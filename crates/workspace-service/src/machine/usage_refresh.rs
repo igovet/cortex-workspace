@@ -1,4 +1,4 @@
-//! Plan-window and credit refresh for Codex and Claude: the service's reader of the
+//! Plan-window and credit refresh for Codex, Claude and OpenKodo: the service's reader of the
 //! authenticated account state that settings and route selection rely on.
 //!
 //! Neither a settings read nor a route selection ever waits for it or reads a
@@ -13,12 +13,15 @@
 //! connection's failure never gates another. A pass stops starting reads when it is
 //! told to stop (shutdown) or after [`credit_renewal::PASS_BUDGET`]. The reader
 //! belongs to the Workspace service ([`service_renewer`]); the standalone ACP stdio
-//! agent reads the cache it writes and starts no read. Both reads are free and start
+//! agent reads the cache it writes and starts no read. The CLI reads are free and start
 //! no model turn: Claude Code's local `/usage` and the Codex app server's
 //! `account/rateLimits/read`. Each runs the verified native CLI of the qualified
 //! adapter with the user's real `HOME` and the connection's own native directory
 //! (`CLAUDE_CONFIG_DIR`/`CODEX_HOME`): the account a session uses, never a copied
 //! credential or a login. Nothing is written when no verified CLI exists.
+//! OpenKodo uses a separate HTTPS usage read for explicitly configured accounts
+//! with its own per-credential cadence, also without a model turn.
+use super::openkodo_usage;
 use crate::{
     config_read_model::{usage_refresh, ConfigurationReader},
     native_routes::{credit_renewal, RouteEnvironment},
@@ -82,6 +85,11 @@ impl CliReader {
         }
         found
     }
+    fn openkodo(&self) -> Vec<openkodo_usage::Provider> {
+        ConfigurationReader::new(self.env.clone())
+            .and_then(|reader| reader.openkodo_targets())
+            .unwrap_or_default()
+    }
     /// The verified CLI of `engine`, looked for at most once a minute while absent.
     fn cli(&self, engine: &'static str) -> Option<PathBuf> {
         let mut missing = self.missing.lock().unwrap_or_else(|e| e.into_inner());
@@ -102,12 +110,38 @@ impl CliReader {
 }
 impl credit_renewal::Renewer for CliReader {
     fn connections(&self) -> Vec<String> {
-        self.targets().into_iter().map(|(_, id, _)| id).collect()
+        let mut openkodo = std::collections::BTreeSet::new();
+        self.targets()
+            .into_iter()
+            .map(|(_, id, _)| id)
+            .chain(
+                self.openkodo()
+                    .iter()
+                    .filter_map(|p| p.target())
+                    .filter_map(|id| openkodo.insert(id.to_owned()).then(|| id.to_owned())),
+            )
+            .collect()
     }
     fn due(&self, id: &str) -> bool {
-        now().is_some_and(|now| !usage_refresh::checked_recently(&self.env.state, id, now))
+        now().is_some_and(|now| {
+            if openkodo_usage::is_target(id) {
+                openkodo_usage::due(&self.env.state, id, now)
+            } else {
+                !usage_refresh::checked_recently(&self.env.state, id, now)
+            }
+        })
     }
     fn read(&self, id: &str, stop: &AtomicBool) {
+        if openkodo_usage::is_target(id) {
+            // Reload settings immediately before the probe to drop disabled,
+            // removed and re-keyed targets from a pass that was already queued.
+            if !stop.load(Ordering::SeqCst) {
+                if let Some(provider) = self.openkodo().iter().find(|p| p.target() == Some(id)) {
+                    openkodo_usage::refresh(&self.env, provider, stop);
+                }
+            }
+            return;
+        }
         let env = &self.env;
         let Some(now) = now() else {
             return;

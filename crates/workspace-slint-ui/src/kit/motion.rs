@@ -360,11 +360,9 @@ mod tests {
         let model = model();
         model.set_items(rows(&["a", "b"]));
         model.set_items(rows(&["a", "b"]));
-        assert!(
-            shown(&model)
-                .iter()
-                .all(|(_, m)| *m == RowMotion::default())
-        );
+        assert!(shown(&model)
+            .iter()
+            .all(|(_, m)| *m == RowMotion::default()));
     }
 
     #[test]

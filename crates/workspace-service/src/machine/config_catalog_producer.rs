@@ -19,11 +19,11 @@ mod install;
 mod observation;
 #[path = "config_catalog_opencode_v2.rs"]
 mod v2;
+use crate::machine::config_action::opencode_engine as oc;
+use crate::machine::mcp_redact as redaction;
 /// The loopback stand-in for OpenCode's v2 API that fake `opencode serve` installs use.
 #[cfg(test)]
 pub(in crate::machine) use v2::tests::FakeApi;
-use crate::machine::config_action::opencode_engine as oc;
-use crate::machine::mcp_redact as redaction;
 
 // Unqualified package candidates retain Python before effects (`codex::retained` names
 // why). Unresolved two-argument launches, including Codex packages Python certainly
@@ -1152,8 +1152,17 @@ exec sleep 120
         assert_eq!(body["entries"][0]["route"]["model"], "p/m-a");
         assert_eq!(body["entries"][0]["context_window_tokens"], 200000);
         let requests = api.requests.lock().unwrap().clone();
-        assert!(requests.iter().all(|(_, authorized)| *authorized), "{requests:?}");
-        assert_eq!(requests.iter().filter(|(p, _)| p == "/api/provider").count(), 1);
+        assert!(
+            requests.iter().all(|(_, authorized)| *authorized),
+            "{requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(p, _)| p == "/api/provider")
+                .count(),
+            1
+        );
         // The owner's own configuration was never modified.
         assert_eq!(
             fs::read_to_string(f.env.home.join(".aws/credentials")).unwrap(),
@@ -1195,7 +1204,10 @@ exec sleep 120
                     for name in ["observations.jsonl", "stderr.log"] {
                         let text = fs::read_to_string(instance.as_ref().unwrap().path().join(name))
                             .unwrap_or_default();
-                        println!("REAL_OPENCODE {name}: {}", text.chars().take(2500).collect::<String>());
+                        println!(
+                            "REAL_OPENCODE {name}: {}",
+                            text.chars().take(2500).collect::<String>()
+                        );
                     }
                 }
                 panic!("real OpenCode catalogue failed: {reason}");
@@ -1204,7 +1216,12 @@ exec sleep 120
         let with_efforts = observed
             .models
             .iter()
-            .filter(|m| observed.levels.get(m["value"].as_str().unwrap()).is_some_and(|l| !l.is_empty()))
+            .filter(|m| {
+                observed
+                    .levels
+                    .get(m["value"].as_str().unwrap())
+                    .is_some_and(|l| !l.is_empty())
+            })
             .count();
         let nexum: Vec<_> = observed
             .models

@@ -46,6 +46,11 @@ pub enum ClientRequest {
     MachineOverview {
         machine: MachineId,
     },
+    /// The machine's settings as the Settings pages show them (`config.read`), an
+    /// owner read that changes nothing.
+    MachineSettings {
+        machine: MachineId,
+    },
     SearchDirectories {
         machine: MachineId,
         session: String,
@@ -105,6 +110,9 @@ pub enum ClientReply {
     ProjectStatus(ProjectStatus),
     Repository(RepositorySnapshot),
     MachineOverview(MachineOverview),
+    /// The settings read model (`{config, connections, ...}`); its files use different
+    /// saved schemas, so it stays JSON (see `views::settings`).
+    MachineSettings(serde_json::Value),
     DirectorySearch(DirectorySearch),
     FolderListing(FolderListing),
     ReportTitle(ReportTitle),

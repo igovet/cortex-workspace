@@ -97,6 +97,37 @@ impl TaskView {
             .is_none_or(|m| m.connection.state != ConnectionState::Connected)
     }
 
+    pub(crate) fn dependency_owner_input(&self) -> bool {
+        self.task.projection.as_ref().is_some_and(|projection| {
+            projection
+                .orchestration_waits
+                .iter()
+                .any(|wait| wait.reason == "dependency_handoff_owner_input")
+        })
+    }
+
+    pub(crate) fn runtime_activity_wait(&self) -> Option<&'static str> {
+        (self.task.status == Some(TaskStatus::Working)
+            && warning(self, "execution_activity_unconfirmed"))
+        .then_some("Waiting for runtime activity")
+    }
+
+    pub(crate) fn checkout_wait_work_continues(&self) -> Option<bool> {
+        let projection = self.task.projection.as_ref()?;
+        if !projection
+            .warnings
+            .iter()
+            .any(|w| matches!(w.as_str(), "waiting_for_files" | "waiting_for_sprint_turn"))
+        {
+            return None;
+        }
+        Some(
+            projection
+                .checkout_wait_work_continues()
+                .unwrap_or(self.running > 0),
+        )
+    }
+
     pub fn checkout(&self) -> Option<&Checkout> {
         self.overlay
             .as_ref()
@@ -303,8 +334,19 @@ impl WorkspaceIndex {
                         execution_id: id.clone(),
                     })
                 });
+                let authoring = task.projection.as_ref().is_some_and(|p| {
+                    p.warnings
+                        .iter()
+                        .any(|w| w == "owner_question_authoring_pending")
+                });
                 let decision = session
-                    .and_then(|session| session.decisions.iter().find(|d| decision_open(d)))
+                    .and_then(|session| {
+                        session.decisions.iter().find(|d| {
+                            decision_open(d)
+                                && !(authoring
+                                    && matches!(d, Decision::Question(q) if q.worker_id.is_none()))
+                        })
+                    })
                     .cloned();
                 let sprint = task
                     .sprint_id
@@ -337,7 +379,7 @@ impl WorkspaceIndex {
                 let queue_hold = sprint
                     .and_then(|s| automatic_queue(s))
                     .filter(|hold| hold.task_id.as_ref() == Some(id));
-                let owner_hold = queue_hold.map(|hold| OwnerHold {
+                let owner_hold = queue_hold.filter(|_| !authoring).map(|hold| OwnerHold {
                     code: hold.code.clone(),
                     reason: hold.reason.clone(),
                     needs_owner: hold.needs_owner,
@@ -416,6 +458,9 @@ impl WorkspaceIndex {
                     }),
                     owner_hold,
                 };
+                if view.runtime_activity_wait().is_some() {
+                    view.running = 0;
+                }
                 view.resource_wait = wait_fact(&view, rows);
                 view.fact = task_fact(&view, rows, pending, held);
                 if task.planning_sprint_id.is_some() || planning_ids.contains(id) {
@@ -966,7 +1011,14 @@ fn wait_fact(view: &TaskView, rows: &ProjectSnapshot) -> Option<String> {
     }
     let projection = view.task.projection.as_ref()?;
     let status = view.task.status?;
-    let text = (status == Working)
+    if projection
+        .warnings
+        .iter()
+        .any(|w| w == "owner_question_authoring_pending")
+    {
+        return Some("The coordinator is deciding the next step".into());
+    }
+    let resource = (status == Working)
         .then(|| {
             projection
                 .warnings
@@ -974,7 +1026,11 @@ fn wait_fact(view: &TaskView, rows: &ProjectSnapshot) -> Option<String> {
                 .find_map(|w| resource_wait_label(Some(w)))
         })
         .flatten()
-        .map(str::to_owned)
+        .map(str::to_owned);
+    let text = view
+        .dependency_owner_input()
+        .then(|| "Send an update to unblock the dependency".to_owned())
+        .or(resource)
         .or_else(|| {
             projection
                 .warnings
@@ -988,13 +1044,21 @@ fn wait_fact(view: &TaskView, rows: &ProjectSnapshot) -> Option<String> {
                 .then(|| plain_reason(issue(view), "Waiting for an engine connection"))
         })
         .or_else(|| {
-            if !matches!(status, Working | NeedsYou) || !warning(view, "waiting_for_files") {
+            let sprint_queue = warning(view, "waiting_for_sprint_turn");
+            if !matches!(status, Working | NeedsYou)
+                || !(sprint_queue || warning(view, "waiting_for_files"))
+            {
                 return None;
             }
             if let Some(wait) = &projection.files_wait {
                 let holder = TaskId::from(wait.holder_task_id.as_str());
                 if holder != view.key.task_id {
                     if let Some(title) = rows.tasks.get(&holder).and_then(|task| task_title(task)) {
+                        if sprint_queue {
+                            return Some(format!(
+                                "Waiting for the task “{title}” in the sprint queue"
+                            ));
+                        }
                         return Some(format!(
                             "Waiting for the task “{title}” to release {}",
                             wait.release_target
@@ -1003,8 +1067,12 @@ fn wait_fact(view: &TaskView, rows: &ProjectSnapshot) -> Option<String> {
                 }
             }
             Some(plain_reason(
-                issue(view),
-                "Waiting for another task to release files",
+                projection.wait_reason.as_deref().or_else(|| issue(view)),
+                if sprint_queue {
+                    "Waiting for a turn in the sprint queue"
+                } else {
+                    "Waiting for another task to release files"
+                },
             ))
         })
         .or_else(|| {
@@ -1014,8 +1082,13 @@ fn wait_fact(view: &TaskView, rows: &ProjectSnapshot) -> Option<String> {
                     .iter()
                     .any(|w| w.reason == "external_outage"))
             .then(|| "Waiting for service".into())
-        })?;
-    if view.running > 0 && status == Working {
+        })
+        .or_else(|| view.runtime_activity_wait().map(str::to_owned))?;
+    if status == Working
+        && view
+            .checkout_wait_work_continues()
+            .unwrap_or(view.running > 0)
+    {
         let mut chars = text.chars();
         if let Some(first) = chars.next() {
             return Some(format!(
@@ -1397,7 +1470,12 @@ fn task_fact(
         return fact(plain_reason(Some(&hold.reason), ""), "st-warn", "merge");
     }
     if let Some(wait) = &view.resource_wait {
-        return fact(wait, "st-warn", "hourglass");
+        let icon = if view.dependency_owner_input() {
+            "question"
+        } else {
+            "hourglass"
+        };
+        return fact(wait, "st-warn", icon);
     }
     automatic_status_fact(view, rows.board_acceptance(&view.key.task_id))
         .unwrap_or_else(|| status_fact(view, rows, pending, held))
@@ -1552,6 +1630,21 @@ pub fn side_word(view: &TaskView) -> &str {
         ColumnId::Work => {
             if view.task.status == Some(TaskStatus::Stopping) {
                 "Stopping"
+            } else if let Some(continues) = view
+                .resource_wait
+                .as_ref()
+                .and_then(|_| view.checkout_wait_work_continues())
+            {
+                if continues && view.task.status == Some(TaskStatus::Working) {
+                    "Working"
+                } else {
+                    "Waiting"
+                }
+            } else if view.resource_wait.is_some()
+                && view.running == 0
+                && (view.dependency_owner_input() || view.runtime_activity_wait().is_some())
+            {
+                "Waiting"
             } else if view.running > 0 {
                 "Working"
             } else {

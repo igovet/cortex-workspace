@@ -66,6 +66,19 @@ const inspectorState = () => [...document.querySelectorAll(".ins-sec")].find(s =
 const guidance = () => `${strip()} ${inspectorState()} ${$(".tb-actions")?.textContent ?? ""}`;
 
 describe("the one state-to-action rule", () => {
+  it.each([
+    ["technical_consultation_pending", "Waiting for the coordinator's recovery decision"],
+    ["technical_consultation_unavailable", "Waiting for an available coordinator recovery decision"],
+  ] as const)("shows %s as a runtime wait without an owner decision", async (reason, label) => {
+    const s = world("recovering");
+    s.tasks[0] = { ...s.tasks[0], automaticContinuation: { ...continuation, lastContinuationReason: reason } };
+    const index = buildIndex(s, 0);
+    expect(index.byId.get("t")?.automaticFact).toMatchObject({ text: label, icon: "hourglass" });
+    expect(sessionModel(index, "t")?.open).toHaveLength(0);
+    await mount(s);
+    expect(document.querySelector('[aria-label="Pending decisions"]')).toBeNull();
+  });
+
   it("maps each confirmed paused, recovery, wait and ending state to its kind and its single action", () => {
     expect(state(world("paused"))).toMatchObject({ kind: "paused", action: "continue_task", text: "Paused by you" });
     expect(state(world("interrupted"))).toMatchObject({ kind: "held", action: "retry_task", text: "Interrupted" });
@@ -145,6 +158,36 @@ describe("the file-wait display", () => {
     expect(sideWord(card())).toBe("Working");
   });
 
+  it.each([
+    ["review_checkout_wait", "Independent review"],
+    ["verification_checkout_wait", "Verification"],
+  ] as const)("names the checkout stage for %s and clears it after release", async (warning, stage) => {
+    const s = world("running");
+    const task = waiting();
+    task.warnings = [...task.warnings!, warning];
+    task.filesWait!.holder!.paths = [""];
+    task.filesWait!.holder!.releaseTarget = "the shared project folder";
+    s.tasks = [task, holder()];
+    const port = await mount(s);
+    const notice = () => $(".timeline .ws-file-wait");
+    expect(notice()?.textContent).toContain(stage + " is waiting for checkout access");
+    expect(notice()?.querySelector("a")?.getAttribute("href")).toContain("/t/holder");
+    expect(cardFact(buildIndex(s, 0).byId.get("t")!).text).toContain(stage + " is waiting");
+    port.emit(projection("2", { ...s, tasks: [world("running").tasks[0], s.tasks[1]] }));
+    await settle();
+    expect(notice()).toBeNull();
+  });
+
+  it("keeps concurrent work visible on the card after automatic continuation", () => {
+    const s = world("running"), task = waiting();
+    task.automaticContinuation = { ...continuation, lastContinuationReason: "review_incomplete" };
+    task.filesWait!.workContinues = true;
+    s.tasks = [task, holder()];
+    const view = buildIndex(s, 0).byId.get("t")!;
+    expect(sideWord(view)).toBe("Working");
+    expect(cardFact(view).text).toMatch(/^Work continues/);
+  });
+
   it("keeps an automatic recovery file wait live rather than treating it as an interruption", () => {
     const s = world("recovering");
     s.tasks = [mapTask(wireTask({ ...WIRE.recovering, taskId: "t", executionId: "e", waitReason: message,
@@ -179,6 +222,23 @@ describe("the file-wait display", () => {
 
     const resumed = { ...s, tasks: [world("running").tasks[0], s.tasks[1]] };
     port.emit(projection("2", resumed)); await settle();
+    expect(notice()).toBeNull();
+  });
+
+  it("links the sprint queue to its holder without presenting the waiting step’s scope as held files", async () => {
+    const s = world("running");
+    const queued = mapTask(wireTask({ ...running, taskId: "t", title: "Work", warnings: ["waiting_for_sprint_turn"],
+      waitReason: "Waiting for a turn in the sprint queue",
+      filesWait: { holderTaskId: "holder", releaseTarget: "the shared sprint checkout", paths: ["a.rs", "b.rs"] } }), { projectId: "p" });
+    s.tasks = [queued, holder()];
+    const text = `Waiting for the task “${s.tasks[1].title}” in the sprint queue`;
+    expect(cardFact(buildIndex(s, 0).byId.get("t")!).text).toBe(text);
+    const port = await mount(s);
+    const notice = () => $(".timeline .ws-waiting");
+    expect(notice()?.textContent).toBe(text);
+    expect(notice()?.querySelector("a")?.getAttribute("href")).toContain("/t/holder");
+    expect(notice()?.querySelector(".ws-file-wait-path")).toBeNull();
+    port.emit(projection("2", { ...s, tasks: [world("running").tasks[0], s.tasks[1]] })); await settle();
     expect(notice()).toBeNull();
   });
 

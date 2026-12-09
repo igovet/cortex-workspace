@@ -288,7 +288,12 @@ fn later_graph_approval_keeps_the_code_review_binding_and_still_detects_file_dri
         ports::CommandObservation,
     };
 
-    for drift in [false, true] {
+    for (sealed, task_file_changed, checkout_changed) in [
+        (false, false, true), // An unbound checkout change does not invalidate this live check.
+        (false, true, true),
+        (true, false, false),
+        (true, false, true), // The sealed check also binds the whole source snapshot.
+    ] {
         let (_p, s) = setup();
         let owner = OwnerEpoch {
             owner: "owner".into(),
@@ -303,7 +308,11 @@ fn later_graph_approval_keeps_the_code_review_binding_and_still_detects_file_dri
         };
         let paths = ["src/lib.rs".to_owned()];
         let reviewed_digest = task_files_digest(&paths, &evidence).unwrap();
-        let argv = ["test".into(), "-f".into(), "src/lib.rs".into()];
+        let argv: Vec<String> = if sealed {
+            vec!["cortex-verify-container".into()]
+        } else {
+            vec!["test".into(), "-f".into(), "src/lib.rs".into()]
+        };
         let trigger = s.write(|db| {
             sprint_impact::bind_tx(db, "t", "sp", &["d1".into()])?;
             db.execute("UPDATE runtime_tasks SET state='VERIFYING',revision=1,plan_json=? WHERE task_id='t'",
@@ -319,6 +328,15 @@ fn later_graph_approval_keeps_the_code_review_binding_and_still_detects_file_dri
                 json!({"assignment_ref":"code-review","binding":{"kind":"task_files","paths":paths}}))?;
             let approved = lifecycle::event_tx(db, "t", "WORKER_COMPLETED",
                 json!({"assignment_ref":"code-review","result":result}))?;
+            if sealed {
+                let output = json!({
+                    "tool_call_ref":"check",
+                    "source_evidence":{"kind":"immutable_snapshot","source_digest":evidence.project_digest},
+                    "observation":{"complete":true,"exit_code":0,"output_truncated":false}
+                });
+                lifecycle::request_tx(db, "t", "native-verifier-output", "check",
+                    "native_command_output", &output, || Ok(output.clone()))?;
+            }
             let check = completion::retain_check_tx(db, "t", &owner, "check", &argv,
                 &CommandObservation { complete: true, exit_code: Some(0), receipt_ref: "check".into() },
                 &evidence)?;
@@ -344,17 +362,38 @@ fn later_graph_approval_keeps_the_code_review_binding_and_still_detects_file_dri
             assert_eq!(completion::current_binding_digest(db, "t", &evidence)?, reviewed_digest);
             Ok(())
         }).unwrap();
-        if drift {
+        if task_file_changed {
             evidence
                 .task_files
                 .insert("src/lib.rs".into(), "sha256:changed".into());
         }
+        if checkout_changed {
+            evidence.project_digest = Some("c".repeat(64));
+        }
         let result = s.write(|db| complete_tx(db, "t", &evidence));
-        if drift {
-            assert_eq!(
-                result.unwrap_err().code(),
-                "completion_project_revision_changed"
-            );
+        if task_file_changed || (sealed && checkout_changed) {
+            let refusal = result.unwrap_err();
+            assert_eq!(refusal.code(), "completion_project_revision_changed");
+            let cortex_core::CoreError::CompletionRevisionDrift(evidence) = refusal else {
+                panic!("expected structured drift evidence");
+            };
+            if task_file_changed {
+                assert_eq!(evidence["scope"], "task_files");
+                assert_eq!(evidence["expected_digest"], reviewed_digest);
+                assert_ne!(evidence["observed_digest"], reviewed_digest);
+                assert_eq!(evidence["inputs"]["changed_paths"], json!(["src/lib.rs"]));
+                assert_eq!(evidence["inputs"]["changed_path_count"], 1);
+            } else {
+                assert_eq!(
+                    evidence["comparison"],
+                    "sealed_source_vs_completion_snapshot"
+                );
+                assert_eq!(evidence["scope"], "checkout");
+                assert_eq!(evidence["expected_digest"], "a".repeat(64));
+                assert_eq!(evidence["observed_digest"], "c".repeat(64));
+                assert_eq!(evidence["check_index"], 0);
+                assert!(evidence["inputs"].is_null());
+            }
             assert_eq!(state(&s), "RECONCILING");
         } else {
             result.unwrap();

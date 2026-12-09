@@ -542,13 +542,17 @@ pub fn task_actions_for(v: &TaskView, ws: &ActionScope<'_>) -> Vec<TaskAction> {
         );
     }
     let unconfirmed = session.and_then(unconfirmed_state).map(|s| s.kind);
+    let working = session.map_or_else(
+        || v.running > 0 || v.task.status == Some(TaskStatus::Working) && v.resource_wait.is_none(),
+        SessionModel::working_now,
+    );
     let needed = matches!(
         unconfirmed,
         Some(UnconfirmedKind::ExitUnconfirmed | UnconfirmedKind::Records)
-    ) || if needs_owner(v) {
+    ) || if needs_owner(v) && !working {
         open == 0 || !answering
     } else {
-        open == 0 && review_dead_end(v) && mode != ComposerMode::Unconfirmed
+        open == 0 && !working && review_dead_end(v) && mode != ComposerMode::Unconfirmed
     };
     if needed {
         add(

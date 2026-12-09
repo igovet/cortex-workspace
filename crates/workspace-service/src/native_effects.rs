@@ -35,7 +35,7 @@ const OUTPUT: usize = 1024 * 1024;
 const LISTING_OUTPUT: usize = 256 * 1024 * 1024;
 const LISTING_DEADLINE: Duration = Duration::from_secs(120);
 // Leave startup/cleanup margin above a 900-second bounded build or test step.
-const VERIFICATION_DEADLINE: Duration = Duration::from_secs(20 * 60);
+pub(super) const VERIFICATION_DEADLINE: Duration = Duration::from_secs(20 * 60);
 pub(super) fn identity() -> CoreResult<String> {
     let mut bytes = [0u8; 32];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -731,7 +731,11 @@ pub(super) async fn plan_preflight(
     plan: &Value,
 ) -> CoreResult<()> {
     let canonical = cortex_core::lifecycle::plan::validate(plan)?;
-    let tasks = canonical["tasks"].as_array().unwrap();
+    validate_plan_scope_availability(&root, canonical["tasks"].as_array().unwrap())?;
+    checkout_preflight(root, logical, &canonical["verification"]).await
+}
+
+fn validate_plan_scope_availability(root: &Path, tasks: &[Value]) -> CoreResult<()> {
     fn depends(tasks: &[Value], id: &str, target: &str) -> bool {
         let mut visited = BTreeSet::new();
         let mut pending = vec![id];
@@ -751,10 +755,44 @@ pub(super) async fn plan_preflight(
         false
     }
     for n in tasks {
+        let scope = n["scope"].as_array().unwrap();
         if !cortex_core::scheduler::policy::plan_node_read_only(n) {
+            for path in scope.iter().filter_map(Value::as_str) {
+                if path.contains(['*', '?']) {
+                    continue;
+                }
+                // Validate concrete scopes against the observed checkout. An ordered
+                // writer can prepare a missing directory for its dependent.
+                let parents = super::native_project::missing_parents(root, path, |parent| {
+                    let covers = |scope: &[Value]| {
+                        scope
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|s| cortex_core::scheduler::policy::scope_covers(s, parent))
+                    };
+                    if covers(scope)
+                        || tasks.iter().any(|w| {
+                            !cortex_core::scheduler::policy::plan_node_read_only(w)
+                                && covers(w["scope"].as_array().unwrap())
+                                && depends(
+                                    tasks,
+                                    n["id"].as_str().unwrap(),
+                                    w["id"].as_str().unwrap(),
+                                )
+                        })
+                    {
+                        Ok(())
+                    } else {
+                        Err(CoreError::Refused("plan_scope_missing_parent"))
+                    }
+                });
+                if let Err(CoreError::Refused("plan_scope_missing_parent")) = parents {
+                    return Err(CoreError::Refused("plan_scope_missing_parent"));
+                }
+            }
             continue;
         }
-        for path in n["scope"].as_array().unwrap() {
+        for path in scope {
             let path = path.as_str().unwrap();
             if path.contains(['*', '?', '[']) || root.join(path).exists() {
                 continue;
@@ -772,7 +810,7 @@ pub(super) async fn plan_preflight(
             }
         }
     }
-    checkout_preflight(root, logical, &canonical["verification"]).await
+    Ok(())
 }
 
 /// Probe executables in the sparse worktree command namespace, not the broader
@@ -1164,6 +1202,7 @@ struct Observed {
     digest: String,
     head: Option<String>,
     branch: Option<String>,
+    index_digest: Option<String>,
     ignored: Option<String>,
     flags: Flags,
     /// Per-file identity of the top-level checkout (only when asked for): a content
@@ -1178,6 +1217,7 @@ enum ManifestMode {
     None,
     Identity,
     Review,
+    ReviewWithIndex,
     Commit,
 }
 
@@ -1316,7 +1356,7 @@ pub(super) async fn observe_manifest(
 )> {
     #[cfg(test)]
     let _ = MANIFEST_OBSERVATIONS.try_with(|count| count.set(count.get() + 1));
-    let (snapshot, manifest, _) = observe_with(root, ManifestMode::Identity).await?;
+    let (snapshot, manifest, _, _) = observe_with(root, ManifestMode::Identity).await?;
     let usable = !(snapshot.incomplete || snapshot.metadata_only || snapshot.cap_reached);
     Ok((snapshot, usable.then_some(manifest)))
 }
@@ -1330,9 +1370,30 @@ pub(super) async fn observe_review_manifest(
     Option<std::collections::BTreeMap<String, String>>,
     std::collections::BTreeMap<String, String>,
 )> {
-    let (snapshot, manifest, raw) = observe_with(root, ManifestMode::Review).await?;
+    let (snapshot, manifest, raw, _) = observe_with(root, ManifestMode::Review).await?;
     let usable = !(snapshot.incomplete || snapshot.metadata_only || snapshot.cap_reached);
     Ok((snapshot, usable.then_some(manifest), raw))
+}
+
+/// Include the exact semantic index from the same observation. This lets a
+/// private review compare staged state even when its branch ref is different.
+pub(super) async fn observe_review_manifest_with_index(
+    root: PathBuf,
+) -> CoreResult<(
+    EvidenceSnapshot,
+    Option<std::collections::BTreeMap<String, String>>,
+    std::collections::BTreeMap<String, String>,
+    Option<String>,
+)> {
+    let (snapshot, manifest, raw, index) =
+        observe_with(root, ManifestMode::ReviewWithIndex).await?;
+    let usable = !(snapshot.incomplete || snapshot.metadata_only || snapshot.cap_reached);
+    Ok((
+        snapshot,
+        usable.then_some(manifest),
+        raw,
+        index.filter(|_| usable),
+    ))
 }
 async fn observe_with(
     root: PathBuf,
@@ -1341,6 +1402,7 @@ async fn observe_with(
     EvidenceSnapshot,
     std::collections::BTreeMap<String, String>,
     std::collections::BTreeMap<String, String>,
+    Option<String>,
 )> {
     let o = observe_checkout(root, 0, with_manifest, true).await?;
     let manifest = o.manifest;
@@ -1360,6 +1422,7 @@ async fn observe_with(
         },
         manifest,
         o.raw_manifest,
+        o.index_digest,
     ))
 }
 type ObservedFuture =
@@ -1728,12 +1791,17 @@ async fn observe_listed(
         digest_input,
     } = head;
     let for_commit = with_manifest == ManifestMode::Commit;
+    let staged_review = with_manifest == ManifestMode::ReviewWithIndex && commit.is_some();
+    let index_digest = staged_review.then(|| {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(&index))
+    });
     let git_oid_len = if for_commit {
         Some(commit.as_ref().ok_or_else(refused)?.len())
     } else {
         None
     };
-    let commit_listing = for_commit.then(|| {
+    let witnessed_listing = (for_commit || staged_review).then(|| {
         (
             paths.clone(),
             index.clone(),
@@ -1753,8 +1821,11 @@ async fn observe_listed(
             &heads,
             (FILE_LIMIT, TOTAL_LIMIT, TIME_LIMIT),
             (with_manifest != ManifestMode::None).then_some(&mut manifest),
-            matches!(with_manifest, ManifestMode::Review | ManifestMode::Commit)
-                .then_some(&mut raw_manifest),
+            matches!(
+                with_manifest,
+                ManifestMode::Review | ManifestMode::ReviewWithIndex | ManifestMode::Commit
+            )
+            .then_some(&mut raw_manifest),
             pruned.as_ref(),
             git_oid_len,
         )?;
@@ -1763,9 +1834,9 @@ async fn observe_listed(
     })
     .await
     .map_err(|_| refused())??;
-    // A commit witness cannot bridge a mixed HEAD/index observation. The standard
+    // A commit or review witness cannot bridge a mixed HEAD/index observation. The standard
     // verifier's digest and its other observation modes stay byte-for-byte unchanged.
-    if let Some((paths, index, pruned, head)) = commit_listing {
+    if let Some((paths, index, pruned, head)) = witnessed_listing {
         let current = git_listing(&observed_root, false).await?;
         if paths != current.paths
             || index != current.index
@@ -1804,6 +1875,7 @@ async fn observe_listed(
         digest: digest.0,
         head: commit,
         branch,
+        index_digest,
         ignored,
         flags,
         manifest,
@@ -1995,7 +2067,10 @@ mod tests {
         let (snapshot, manifest) = observe_manifest(plain.clone()).await.unwrap();
         assert_eq!(snapshot.project_digest.as_deref(), Some(d0.as_str()));
         assert_eq!(manifest.unwrap().keys().collect::<Vec<_>>(), ["src/a.rs"]);
-        assert!(plain_paths(&plain).unwrap().windows(4).all(|w| w != b".tmp"));
+        assert!(plain_paths(&plain)
+            .unwrap()
+            .windows(4)
+            .all(|w| w != b".tmp"));
         // A nested `.tmp` is ordinary project content.
         std::fs::create_dir_all(plain.join("web/.tmp")).unwrap();
         std::fs::write(plain.join("web/.tmp/note"), "kept").unwrap();
@@ -2012,7 +2087,10 @@ mod tests {
         let before = observe(repo.clone()).await.unwrap();
         std::fs::create_dir(repo.join(".tmp")).unwrap();
         let empty_scratch = observe(repo.clone()).await.unwrap();
-        assert_eq!(empty_scratch.project_digest, before.project_digest, "empty scratch");
+        assert_eq!(
+            empty_scratch.project_digest, before.project_digest,
+            "empty scratch"
+        );
         let scratch = cortex_core::project_tmp::scratch(&repo, "command").unwrap();
         std::fs::write(scratch.join("file"), "x").unwrap();
         let ignored_locally = observe(repo.clone()).await.unwrap();
@@ -2119,6 +2197,90 @@ mod tests {
         std::fs::write(dir.join("lib"), "lib").unwrap();
         git_cmd(dir, &["add", "lib"]);
         git_cmd(dir, &["commit", "-qm", "init"]);
+    }
+
+    #[tokio::test]
+    async fn linked_commands_and_verifier_share_opt_in_compose_project_name() {
+        let fixture = Fixture::new();
+        let main = fixture.0.join("main");
+        init_repo(&main);
+        let first = fixture.0.join("first");
+        let second = fixture.0.join("second");
+        struct Worktrees<'a>(&'a Path, [&'a Path; 2]);
+        impl Drop for Worktrees<'_> {
+            fn drop(&mut self) {
+                for root in self.1 {
+                    if root.exists() {
+                        git_cmd(self.0, &["worktree", "remove", root.to_str().unwrap()]);
+                    }
+                }
+            }
+        }
+        let _worktrees = Worktrees(&main, [&first, &second]);
+        for root in [&first, &second] {
+            git_cmd(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "--detach",
+                    root.to_str().unwrap(),
+                    "HEAD",
+                ],
+            );
+            std::fs::create_dir(root.join("subdir")).unwrap();
+        }
+        let argv = [
+            "/bin/sh",
+            "-ec",
+            "printf '%s' \"${CORTEX_COMPOSE_PROJECT_NAME-unset}\"",
+        ]
+        .map(str::to_owned);
+        let main_receipt = verify(main.clone(), &argv).await.unwrap();
+        assert_eq!(
+            main_receipt["observation"]["exit_code"], 0,
+            "{main_receipt}"
+        );
+        assert_eq!(main_receipt["observation"]["stdout"], "unset");
+        let mut names = Vec::new();
+        for root in [&first, &second] {
+            let sandbox =
+                crate::native_command_sandbox::Sandbox::prepare_worktree(root, &main, &[]).unwrap();
+            let local = sandbox
+                .command_at(&argv, Some(&root.join("subdir")))
+                .unwrap()
+                .output()
+                .unwrap();
+            assert!(local.status.success());
+            let (_stop, cancel) = tokio::sync::watch::channel(false);
+            let receipt = verify_worktree(root.to_path_buf(), main.clone(), &argv, cancel)
+                .await
+                .unwrap();
+            assert_eq!(receipt["observation"]["exit_code"], 0, "{receipt}");
+            let name = String::from_utf8(local.stdout).unwrap();
+            assert_eq!(receipt["observation"]["stdout"], name);
+            let suffix = name.strip_prefix("cortex-").unwrap();
+            assert_eq!(suffix.len(), 32);
+            assert!(suffix
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+            names.push(name);
+        }
+        assert_ne!(names[0], names[1]);
+        let mut outside = std::process::Command::new("/bin/true");
+        outside.env("COMPOSE_PROJECT_NAME", "owner-specified");
+        crate::native_command_sandbox::set_compose_scope(&mut outside, Some(&first));
+        let environment = outside
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            environment[std::ffi::OsStr::new("CORTEX_COMPOSE_PROJECT_NAME")].unwrap(),
+            names[0].as_str()
+        );
+        assert_eq!(
+            environment[std::ffi::OsStr::new("COMPOSE_PROJECT_NAME")].unwrap(),
+            "owner-specified"
+        );
     }
     #[tokio::test]
     async fn snapshot_reports_the_checkout_head_but_not_an_unborn_head() {
@@ -2472,6 +2634,26 @@ mod tests {
             observe_digest(repo).await.unwrap(),
             observe_digest(plain).await.unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn review_index_witness_detects_staging_without_a_working_file_change() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("repo");
+        init_repo(&root);
+        std::fs::write(root.join("lib"), "working bytes").unwrap();
+        let (before, files, raw, index) = observe_review_manifest_with_index(root.clone())
+            .await
+            .unwrap();
+        git_cmd(&root, &["add", "lib"]);
+        let (after, after_files, after_raw, after_index) =
+            observe_review_manifest_with_index(root).await.unwrap();
+        assert_eq!(files, after_files);
+        assert_eq!(raw, after_raw);
+        assert_eq!(before.head, after.head);
+        assert_ne!(before.project_digest, after.project_digest);
+        assert!(index.is_some() && after_index.is_some());
+        assert_ne!(index, after_index);
     }
     #[tokio::test]
     async fn nested_dirty_state_empty_directories_and_metadata_only_are_observed() {
@@ -2835,8 +3017,14 @@ mod tests {
             .unwrap();
         let stdout = receipt["observation"]["stdout"].as_str().unwrap();
         assert!(clean_verifier_receipt(&receipt, stdout), "{receipt}");
-        assert!(stdout.contains("cortexverify"), "ran in a budgeted slice: {stdout}");
-        assert!(!home.join("unapproved").exists(), "the ruleset still applies");
+        assert!(
+            stdout.contains("cortexverify"),
+            "ran in a budgeted slice: {stdout}"
+        );
+        assert!(
+            !home.join("unapproved").exists(),
+            "the ruleset still applies"
+        );
     }
 
     #[tokio::test]
@@ -3291,7 +3479,10 @@ mod tests {
         );
         let excerpt = diagnostic_excerpt(&receipt, &argv);
         for kept in [DEADLINE, LOOK, UNKNOWN] {
-            assert!(excerpt.lines().any(|l| l == kept), "{kept} lost from:\n{excerpt}");
+            assert!(
+                excerpt.lines().any(|l| l == kept),
+                "{kept} lost from:\n{excerpt}"
+            );
         }
         assert!(!excerpt.contains("18446744073709551616"), "{excerpt}");
     }
@@ -3580,6 +3771,30 @@ mod tests {
                 .unwrap_err();
         assert_eq!(dangling.code(), "verification_executable_unavailable");
     }
+    #[test]
+    fn plan_preflight_checks_missing_parents_of_concrete_write_scopes() {
+        let fixture = Fixture::new();
+        let mut tasks = vec![json!({
+            "id":"leaf", "role":"worker-backend-dev", "scope":["outer/inner/leaf"],
+            "dependencies":[]
+        })];
+        let error = validate_plan_scope_availability(&fixture.0, &tasks).unwrap_err();
+        assert_eq!(error.code(), "plan_scope_missing_parent");
+
+        tasks.push(json!({
+            "id":"parent", "role":"worker-backend-dev", "scope":["outer"], "dependencies":[]
+        }));
+        let unordered = validate_plan_scope_availability(&fixture.0, &tasks).unwrap_err();
+        assert_eq!(unordered.code(), "plan_scope_missing_parent");
+        tasks[0]["dependencies"] = json!(["parent"]);
+        validate_plan_scope_availability(&fixture.0, &tasks).unwrap();
+
+        tasks.pop();
+        tasks[0]["dependencies"] = json!([]);
+        std::fs::create_dir_all(fixture.0.join("outer/inner")).unwrap();
+        validate_plan_scope_availability(&fixture.0, &tasks).unwrap();
+    }
+
     /// The standard read-only file checks a plan may use (`test -f`, `grep -q`) are
     /// found where the verifier launches them, both on the owner's tool path and on
     /// the fixed system fallback (2026-11-25: a plan with them was refused).
@@ -3645,15 +3860,28 @@ mod tests {
         let original = "export const compiled: number = 42;\n";
         std::fs::write(&source, original).unwrap();
         let environment = crate::tool_path::environment();
-        let argv = ["tsc", "--pretty", "false", "--skipLibCheck", "input.ts", "--outDir", "dist"]
-            .map(str::to_owned);
+        let argv = [
+            "tsc",
+            "--pretty",
+            "false",
+            "--skipLibCheck",
+            "input.ts",
+            "--outDir",
+            "dist",
+        ]
+        .map(str::to_owned);
         verification_preflight_in(project.0.clone(), &json!([argv]), environment.clone())
             .await
             .expect("TypeScript and the real verifier namespace are required");
         let (_stop, cancel) = tokio::sync::watch::channel(false);
-        let denied = verify_in(project.0.clone(), &argv, cancel.clone(), Some(environment.clone()))
-            .await
-            .unwrap();
+        let denied = verify_in(
+            project.0.clone(),
+            &argv,
+            cancel.clone(),
+            Some(environment.clone()),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             cortex_core::lifecycle::completion::verifier_environment(&denied["observation"], false),
             Some("verification_output_write_denied"),
@@ -3671,10 +3899,181 @@ mod tests {
         let stdout = emitted["observation"]["stdout"].as_str().unwrap();
         assert!(clean_verifier_receipt(&emitted, stdout), "{emitted}");
         let artifact = Path::new(stdout.trim().strip_prefix("TSFILE: ").expect(stdout));
-        assert!(artifact.is_absolute() && artifact.ends_with("dist/input.js"), "{emitted}");
+        assert!(
+            artifact.is_absolute() && artifact.ends_with("dist/input.js"),
+            "{emitted}"
+        );
         assert!(!artifact.exists(), "verifier scratch was not removed");
-        assert!(!project.0.join("dist").exists(), "verifier wrote in reviewed source");
+        assert!(
+            !project.0.join("dist").exists(),
+            "verifier wrote in reviewed source"
+        );
         assert_eq!(std::fs::read_to_string(source).unwrap(), original);
+    }
+
+    /// Exercise npm's real prefix handling and a compiler in the installed local dependency tree.
+    #[tokio::test]
+    #[ignore = "requires npm, TypeScript and Landlock on the verification host"]
+    async fn verifier_npm_build_isolates_dist_after_live_emit_denial() {
+        let project = Fixture::new();
+        init_repo(&project.0);
+        let parent = Fixture::new();
+        let root = parent.0.join("worktree");
+        git_cmd(
+            &project.0,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                root.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        std::fs::create_dir(root.join(".cortex-dev")).unwrap();
+        std::fs::write(root.join(".cortex-dev/private"), "worktree-private").unwrap();
+        let package = root.join("backend");
+        let dependency = package.join("node_modules/fixture-input");
+        let bin = package.join("node_modules/.bin");
+        std::fs::create_dir_all(&dependency).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(root.join(".gitignore"), "node_modules/\ndist/\n").unwrap();
+        std::fs::write(
+            dependency.join("index.d.ts"),
+            "export const order: number;\n",
+        )
+        .unwrap();
+        let source =
+            "import { order } from 'fixture-input'; export const checked: number = order;\n";
+        std::fs::write(package.join("input.ts"), source).unwrap();
+        let environment = crate::tool_path::environment();
+        let tool_path = environment.get(std::ffi::OsStr::new("PATH")).unwrap();
+        let tsc = std::env::split_paths(tool_path)
+            .map(|dir| dir.join("tsc"))
+            .find(|path| path.is_file())
+            .expect("TypeScript executable on verifier PATH");
+        std::os::unix::fs::symlink(tsc, bin.join("tsc")).unwrap();
+        let script = format!(
+            "tsc --pretty false --skipLibCheck input.ts --listEmittedFiles --outDir dist && \
+             test -f dist/input.js && \
+             ! (printf overwrite > input.ts) && \
+             ! (printf overwrite > '{}') && \
+             ! (printf overwrite > node_modules/fixture-input/index.d.ts) && \
+             test -r '{}' && ! (printf overwrite > '{}') && ! cat '{}' && ! cat '{}'",
+            package.join("input.ts").display(),
+            project.0.join("lib").display(),
+            project.0.join("lib").display(),
+            project.0.join(".cortex-dev/private").display(),
+            root.join(".cortex-dev/private").display(),
+        );
+        std::fs::write(
+            package.join("package.json"),
+            json!({"scripts":{"build":script}}).to_string(),
+        )
+        .unwrap();
+        let argv = ["npm", "--prefix", "backend", "run", "build"].map(str::to_owned);
+        verification_preflight_in(root.clone(), &json!([argv]), environment.clone())
+            .await
+            .unwrap();
+        let (_stop, cancel) = tokio::sync::watch::channel(false);
+        let deadline = Duration::from_secs(30);
+        let sandbox = Sandbox::prepare_worktree_with_environment(
+            &root,
+            &project.0,
+            &[],
+            &[],
+            environment.clone(),
+        )
+        .unwrap();
+        let command = verifier_command(&sandbox, &argv, None).unwrap();
+        let live = run_verifier(command, root.clone(), &argv, cancel.clone(), deadline)
+            .await
+            .unwrap();
+        drop(sandbox);
+        let digest = observe_result_checkout(root.clone()).await.unwrap().0;
+        let wrong_prefix = ["npm", "--prefix", "elsewhere", "run", "build"].map(str::to_owned);
+        let mut outside_dist = live.clone();
+        outside_dist["argv"] = json!(wrong_prefix);
+        let unchanged = crate::native_npm_verification::retry_denied_dist(
+            root.clone(),
+            Some(project.0.clone()),
+            &wrong_prefix,
+            outside_dist.clone(),
+            Some(&digest),
+            cancel.clone(),
+            Some(environment.clone()),
+            deadline,
+        )
+        .await;
+        assert_eq!(unchanged, outside_dist);
+        let refused = crate::native_npm_verification::retry_denied_dist(
+            root.clone(),
+            Some(project.0.clone()),
+            &argv,
+            live.clone(),
+            Some("different source"),
+            cancel.clone(),
+            Some(environment.clone()),
+            deadline,
+        )
+        .await;
+        assert_eq!(
+            refused["observation"]["failure"],
+            crate::native_npm_verification::UNAVAILABLE
+        );
+        assert!(refused["observation"]["exit_code"].is_null());
+        let receipt = crate::native_npm_verification::retry_denied_dist(
+            root.clone(),
+            Some(project.0.clone()),
+            &argv,
+            live.clone(),
+            Some(&digest),
+            cancel,
+            Some(environment),
+            deadline,
+        )
+        .await;
+        assert_eq!(receipt["initial_live_verification"], live);
+        assert_eq!(receipt["observation"]["complete"], true, "{receipt}");
+        assert_eq!(receipt["observation"]["exit_code"], 0, "{receipt}");
+        assert_eq!(receipt["argv"], json!(argv));
+        assert_eq!(receipt["cwd"], json!(root));
+        assert_eq!(receipt["source_evidence"]["source_digest"], digest);
+        assert_eq!(receipt["source_evidence"]["after_checkout_digest"], digest);
+        assert_eq!(receipt["source_evidence"]["cleanup_confirmed"], true);
+        assert_eq!(
+            receipt["source_evidence"]["dependency_directories_stable"],
+            true
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.0.join("lib")).unwrap(),
+            "lib"
+        );
+        assert_eq!(
+            receipt["source_evidence"]["installed_dependency_paths"],
+            json!(["backend/node_modules"])
+        );
+        let cwd = Path::new(
+            receipt["source_evidence"]["execution_cwd"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(!cwd.exists(), "verifier snapshot was not removed");
+        assert!(
+            !package.join("dist").exists(),
+            "verifier wrote in reviewed checkout"
+        );
+        assert_eq!(
+            std::fs::read_to_string(package.join("input.ts")).unwrap(),
+            source
+        );
+        assert_eq!(
+            std::fs::read_to_string(dependency.join("index.d.ts")).unwrap(),
+            "export const order: number;\n"
+        );
+        git_cmd(
+            &project.0,
+            &["worktree", "remove", "--force", root.to_str().unwrap()],
+        );
     }
 
     /// No-paid host check: run the unchanged UI stage through the production

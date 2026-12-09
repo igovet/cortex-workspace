@@ -157,7 +157,8 @@ fn validate(r: &Value) -> CoreResult<()> {
             if s.as_object().is_none_or(|m| {
                 m.len() != 4 + usize::from(coordinator.is_some())
                     || m.keys().any(|k| {
-                        !["model", "effort", "mode", "language", "coordinator"].contains(&k.as_str())
+                        !["model", "effort", "mode", "language", "coordinator"]
+                            .contains(&k.as_str())
                     })
             }) || coordinator
                 .is_some_and(|c| workspace_protocol::validate("CoordinatorSettings", c).is_err())
@@ -357,7 +358,13 @@ impl Runtime {
                 let strategy = coordinator["strategy"].as_str().unwrap_or("balanced");
                 let adaptive = coordinator["adaptiveEscalation"].as_bool().unwrap_or(true);
                 if matches!(
-                    routes.auto_coordinator_pin(&root, &probe, strategy, adaptive, "auto_provisional"),
+                    routes.auto_coordinator_pin(
+                        &root,
+                        &probe,
+                        strategy,
+                        adaptive,
+                        "auto_provisional"
+                    ),
                     Ok(Some(_))
                 ) {
                     return Ok(());
@@ -1384,6 +1391,7 @@ pub(super) fn worker_status(node: &str, process: &str, task_state: &str) -> &'st
         // A worker that reported its assignment failed stays failed (with its dead end, `blockerKind`) whatever the task does
         // next: read as cancelled while the task waited for the owner, it flipped Cancelled -> Failed once the task moved on.
         ("failed", _) => "failed",
+        ("unknown", _) => "unknown",
         // No outcome is recorded yet (its session ended, or stopped while the task waits
         // for the owner): never a terminal label the runtime has not recorded. Inferred
         // from the task state, it read Cancelled -> Failed -> its real dead end
@@ -1548,6 +1556,78 @@ impl Runtime {
             .await?;
         Ok(facts["workers"].clone())
     }
+    /// Read the current plan of exactly one task in this registered project.
+    pub(crate) async fn owner_plan(&self, project: &str, params: Value) -> CoreResult<Value> {
+        let task_id = text(&params, "taskId")?.to_owned();
+        let project = project.to_owned();
+        let root = self.host.root.clone();
+        recv(self.host.executor.read(move |db| {
+            let task: Option<String> = db.query_row(
+                "SELECT e.runtime_task_id FROM workspace_tasks t
+                 JOIN workspace_projects p ON p.project_id=t.project_id
+                 JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
+                 JOIN tasks base ON base.id=e.runtime_task_id
+                 WHERE t.project_id=?1 AND p.project_root=?2 AND base.project_root=p.project_root AND t.task_id=?3",
+                (&project, root.to_str(), &task_id), |r| r.get(0)).optional()?;
+            let task = task.ok_or(CoreError::Refused("invalid_task"))?;
+            let (revision, reopened, plan): (i64, Option<i64>, Option<String>) = db.query_row(
+                "SELECT revision,(SELECT max(json_extract(payload_json,'$.revision')) FROM runtime_events WHERE task_id=runtime_tasks.task_id AND type='TASK_REOPENED'),plan_json FROM runtime_tasks WHERE task_id=?",
+                [&task], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            if reopened.is_some_and(|r| r >= revision) { return Ok(Value::Null); }
+            let mut rows = db.prepare(&worker_rows_sql())?.query_map((&task, Option::<&str>::None, Option::<&str>::None), |r|
+                Ok((r.get::<_,String>(0)?,r.get::<_,i64>(7)?,r.get::<_,Option<String>>(9)?,r.get::<_,bool>(13)?)))?
+                .collect::<Result<Vec<_>,_>>()?;
+            rows.truncate(1000);
+            rows.reverse();
+            let assignments = rows.iter().filter(|n| n.1 == revision && !n.3)
+                .filter_map(|n| n.2.as_deref().map(|id| (id,n.0.as_str())))
+                .collect::<std::collections::HashMap<_,_>>();
+            let plan = plan.as_deref().and_then(|p| serde_json::from_str(p).ok()).unwrap_or(Value::Null);
+            Ok(worker_plan(&plan, revision, &assignments))
+        })?).await
+    }
+
+    /// Read one run of unowned verification commands, bound to the selected task.
+    pub(crate) async fn owner_verification_run(
+        &self,
+        project: &str,
+        params: Value,
+    ) -> CoreResult<Value> {
+        let task_id = text(&params, "taskId")?.to_owned();
+        let selection = params
+            .get("verificationRun")
+            .and_then(Value::as_object)
+            .ok_or(CoreError::Refused("invalid_verification_run"))?;
+        let run = match selection.get("runId") {
+            Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 => Some(s.clone()),
+            _ => return refused("invalid_verification_run"),
+        };
+        let cursor = match params.get("cursor") {
+            None | Some(Value::Null) => 0,
+            Some(Value::String(s)) => s
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or(CoreError::Refused("invalid_cursor"))?,
+            _ => return refused("invalid_cursor"),
+        };
+        let project = project.to_owned();
+        let root = self.host.root.clone();
+        recv(self.host.executor.read(move |db| {
+            let task: Option<String> = db.query_row(
+                "SELECT e.runtime_task_id FROM workspace_tasks t
+                 JOIN workspace_projects p ON p.project_id=t.project_id
+                 JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
+                 JOIN tasks base ON base.id=e.runtime_task_id
+                 WHERE t.project_id=?1 AND p.project_root=?2 AND base.project_root=p.project_root AND t.task_id=?3",
+                (&project, root.to_str(), &task_id), |r| r.get(0)).optional()?;
+            let task = task.ok_or(CoreError::Refused("invalid_task"))?;
+            let commands = present_worker_commands(&worker_command_rows(db, &task)?, None);
+            verification_run_page(&commands, run.as_deref(), cursor)
+        })?).await
+    }
+
     async fn owner_read(
         &self,
         project: &str,
@@ -1573,7 +1653,8 @@ impl Runtime {
         let registered = project.to_owned();
         let root = self.host.root.clone();
         let (mut facts, completed) = recv(self.host.executor.read(move |db| {
-            let selected = scoped.then(|| params["taskIds"].to_string());
+            let selected = (scoped || workers_only && params["taskIds"].is_array())
+                .then(|| params["taskIds"].to_string());
             let scope = selected.as_deref();
             let filter = crate::machine::task_scope_sql(scope, 3);
             let tasks=db.prepare(&format!("SELECT t.task_id,e.execution_id,e.runtime_task_id,r.state,r.synthesis,t.description FROM workspace_tasks t
@@ -1654,13 +1735,20 @@ impl Runtime {
                     let (elapsed, running_since, tokens) = crate::machine::coordinator_metrics(db, &task, &usage)?;
                     product["tasks"][&draft]["coordinatorMetrics"] = json!({"elapsedMs":elapsed,"runningSince":running_since,"usage":tokens});
                     // The runtime's own verification commands belong to no worker; the Runtime verification page lists them.
-                    let unowned=present_worker_commands(&worker_command_rows(db,&task)?,None);
-                    if !unowned.is_empty() {product["tasks"][&draft]["verificationCommands"]=json!(unowned);}
+                    let compact = params["verificationSummaryOnly"] == true;
+                    let unowned=present_worker_commands(&worker_command_rows_with_details(db,&task,!compact)?,None);
+                    let summaries = verification_summaries(&unowned);
+                    product["tasks"][&draft]["verificationRuns"] = json!(summaries);
+                    // Existing clients still consume this field. New clients opt into the
+                    // compact projection and read a run only when its disclosure opens.
+                    if params["verificationSummaryOnly"] != true && !unowned.is_empty() {
+                        product["tasks"][&draft]["verificationCommands"]=json!(unowned);
+                    } else {
+                        product["tasks"][&draft].as_object_mut().map(|t| t.remove("verificationCommands"));
+                    }
                 }
-                let nodes=db.prepare(&format!("SELECT n.assignment_ref,n.role,n.objective,n.status,p.status,n.scope_json,n.result_json,n.revision,p.attempt_id,n.node_id,{},{},p.instruction_delivery FROM runtime_nodes n
-                    JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
-                    WHERE n.task_id=? ORDER BY n.rowid DESC LIMIT 1001",ms("p.created_at"),ms("p.updated_at")))?
-                    .query_map([&task],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,i64>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<String>>(9)?,r.get::<_,Option<i64>>(10)?,r.get::<_,Option<i64>>(11)?,r.get::<_,Option<String>>(12)?)))?
+                let nodes=db.prepare(&worker_rows_sql())?
+                    .query_map((&task,params["workerId"].as_str(),params["runtimeAttemptId"].as_str()),|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,i64>(7)?,r.get::<_,Option<String>>(8)?,r.get::<_,Option<String>>(9)?,r.get::<_,Option<i64>>(10)?,r.get::<_,Option<i64>>(11)?,r.get::<_,Option<String>>(12)?,r.get::<_,bool>(13)?)))?
                     .collect::<Result<Vec<_>,_>>()?;
                 let mut nodes=nodes;
                 if nodes.len()>1000 {nodes.truncate(1000);partial.insert("workers".into(),json!(true));}
@@ -1679,18 +1767,26 @@ impl Runtime {
                 let (current_revision,reopened,plan):(i64,Option<i64>,Option<String>)=db.query_row("SELECT revision,(SELECT max(json_extract(payload_json,'$.revision')) FROM runtime_events WHERE task_id=runtime_tasks.task_id AND type='TASK_REOPENED'),plan_json FROM runtime_tasks WHERE task_id=?",
                     [&task],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
                 if !workers_only && reopened.is_none_or(|r| r < current_revision) && product["tasks"][&draft].is_object() {
-                    let assignments=nodes.iter().filter(|n|n.7==current_revision)
+                    let assignments=nodes.iter().filter(|n|n.7==current_revision && !n.13)
                         .filter_map(|n|n.9.as_deref().map(|node|(node,n.0.as_str())))
                         .collect::<std::collections::HashMap<_,_>>();
                     let plan=plan.as_deref().and_then(|p|serde_json::from_str(p).ok()).unwrap_or(Value::Null);
                     let preview=worker_plan(&plan,current_revision,&assignments);
-                    if !preview.is_null() {product["tasks"][&draft]["workerPlan"]=preview;}
+                    if !preview.is_null() {
+                        if params["planSummaryOnly"] == true {
+                            let steps = preview["nodes"].as_array().unwrap();
+                            let done = steps.iter().filter(|step| step["workerId"].as_str().is_some_and(|id|
+                                nodes.iter().any(|n| n.0 == id && n.3 == "completed"))).count();
+                            product["tasks"][&draft]["workerPlan"] = json!({"revision":current_revision,"done":done,"total":steps.len()});
+                        } else { product["tasks"][&draft]["workerPlan"]=preview; }
+                    }
                 }
                 // The task timeline's own retained tool rows, grouped by call: a worker's
                 // page shows its reads, searches, skill reads and other steps from them.
                 let session:Option<String>=db.query_row("SELECT acp_session_id FROM workspace_executions WHERE execution_id=?",[&execution],|r|r.get(0)).optional()?;
                 let mut calls=std::collections::HashMap::<String,Vec<(String,i64,i64,Option<i64>)>>::new();
-                if let Some(session)=&session {
+                let compact_workers = !workers_only && params["workerSummaryOnly"] == true;
+                if let Some(session)=session.as_ref().filter(|_| !compact_workers) {
                     let mut query=db.prepare(&format!("WITH calls AS (
                             SELECT json_extract(update_json,'$.toolCallId') AS call,min(seq) AS first,max(seq) AS last
                             FROM host_updates WHERE session_id=?1 AND json_valid(update_json)
@@ -1698,7 +1794,7 @@ impl Runtime {
                             GROUP BY 1)
                         SELECT call,first,last,{} FROM calls
                         JOIN host_updates ON session_id=?1 AND seq=first ORDER BY first DESC",ms("created_at")))?;
-                    for (id, _, _, _, _, _, _, _, attempt, _, _, _, _) in &nodes {
+                    for (id, _, _, _, _, _, _, _, attempt, _, _, _, _, _) in &nodes {
                         if params["workerId"].as_str().is_some_and(|wanted|wanted!=id) {continue;}
                         let Some(attempt)=attempt else {continue;};
                         let rows=query.query_map((session,format!("{attempt}:"),format!("{attempt};")),|r|
@@ -1714,9 +1810,17 @@ impl Runtime {
                 // The plan revisions the workers ran under: a superseded worker names the one that replaced it.
                 let revisions:std::collections::BTreeSet<i64>=nodes.iter().map(|n|n.7).collect();
                 let mut worker_waits = external_job_displays(db, &task)?;
-                for (id,role,goal,status,process,scope,node_result,revision,attempt,node,started,updated,delivery) in nodes {
+                for (id,role,goal,status,process,scope,node_result,revision,attempt,node,started,updated,delivery,historical) in nodes {
                     if params["workerId"].as_str().is_some_and(|w|w!=id) {continue;}
-                    let superseded=revision<current_revision || reopened.is_some_and(|r|revision<=r);
+                    let superseded=historical || revision<current_revision || reopened.is_some_and(|r|revision<=r);
+                    let refusals = if let Some(attempt) = attempt.as_deref() {
+                        worker_refusal_summary(db, &task, attempt)?
+                    } else {
+                        Value::Null
+                    };
+                    let (mut activity, edits, worker_messages, page_cursor) = if compact_workers {
+                        (Vec::new(), Vec::new(), Vec::new(), None)
+                    } else {
                     if command_rows.is_none() {
                         command_rows=Some(worker_command_rows(db, &task)?);
                     }
@@ -1808,11 +1912,7 @@ impl Runtime {
                     // newest steps fill what the bound leaves; a cut keeps `activityPartial` and its `activityCursor`.
                     // Refusals of this attempt's result submissions, by code only, oldest first.
                     // With each code, the outstanding items it named (paths, report ids or parts), if any.
-                    let refusals = if let Some(attempt) = attempt.as_deref() {
-                        worker_refusal_summary(db, &task, attempt)?
-                    } else {
-                        Value::Null
-                    };
+
                     if let (Some(session),Some(own))=(&session,attempt.as_deref().and_then(|a|calls.get(a))) {
                         let mut steps=Vec::new();
                         for (call,first,last,stamp) in own {
@@ -1877,8 +1977,12 @@ impl Runtime {
                         None=>(Vec::new(),guidance_floor),
                     };
                     let page_cursor=cursor_text(if more {activity.first().map(key).or(floor)} else {None},message_next);
+                    (activity, edits, worker_messages, page_cursor)
+                    };
+
                     let worker_result=node_result.as_deref().and_then(|raw|serde_json::from_str::<Value>(raw).ok())
-                        .filter(|r|r.is_object() && (status=="completed" || (status=="failed" && r["assignment_outcome"]=="failed")))
+                        .filter(|r|r.is_object() && (status=="completed" || (status=="failed"
+                            && (r["assignment_outcome"]=="failed" || historical && r["report_ref"].is_string()))))
                         .map(|r|{
                             let reported=r["checks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                             if let Some(attempt)=attempt.as_deref() {mark_worker_checks(&mut activity,attempt,reported);}
@@ -1945,6 +2049,7 @@ impl Runtime {
                         "context":null,"usage":tokens,"activity":activity,"result":worker_result,"review":review_info,"messages":[]}));
                     // Present only when they apply, so a current worker keeps its recorded shape.
                     let worker=workers.last_mut().expect("pushed above");
+                    if compact_workers {worker["activityDeferred"]=json!(true);}
                     if let Some(attempt)=&attempt {worker["runtimeAttemptId"]=json!(attempt);}
                     if workspace_protocol::worker_labels::is_adaptive(&role) {
                         let modules = worker_display_competencies(db, &task, &id, delivery.as_deref())?;
@@ -1971,7 +2076,7 @@ impl Runtime {
                             worker["stopReason"]=json!(reason);
                             if process=="ambiguous" {worker["stopUnconfirmed"]=json!(true);}
                             Some("stopped_by_coordinator")
-                        } else if stopped {Some("stopped_by_owner")} else if status=="cancelled" {Some("cancelled_by_coordinator")} else if lost {Some("worker_lost")} else {None};
+                        } else if stopped {Some("stopped_by_owner")} else if status=="cancelled" && !historical {Some("cancelled_by_coordinator")} else if lost {Some("worker_lost")} else {None};
                         if let Some(ended) = ended {worker["endedReason"]=json!(ended);}
                     }
                     if !refusals.is_null() {
@@ -2152,6 +2257,75 @@ fn fit_scoped_facts(facts: &mut Value, scoped: bool) -> CoreResult<()> {
     }
     Ok(())
 }
+/// A retry reuses the plan node, but the original provisioning row, dispatch
+/// and result retain their independent identities. Never borrow the successor's
+/// status, scope or result to fill an older attempt.
+fn worker_rows_sql() -> String {
+    format!(
+        "WITH projected AS (
+            SELECT n.assignment_ref,n.role AS role_id,n.objective,n.status AS node_status,p.status AS process,
+                n.scope_json,n.result_json,n.revision,p.attempt_id,n.node_id,p.created_at,p.updated_at,
+                p.instruction_delivery,0 AS historical,p.rowid AS position
+            FROM runtime_nodes n JOIN delegation_provisioning p
+              ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+            WHERE n.task_id=?1 AND (?2 IS NULL OR n.assignment_ref=?2)
+              AND (?3 IS NULL OR p.attempt_id=?3)
+            UNION ALL
+            SELECT p.idempotency_key,p.role_id,
+                coalesce(json_extract(b.payload_json,'$.brief.objective'),''),
+                CASE result.type WHEN 'WORKER_COMPLETED' THEN 'completed'
+                    WHEN 'WORKER_FAILED' THEN 'failed'
+                    ELSE CASE json_extract(ending.payload_json,'$.failure_class')
+                        WHEN 'owner_paused' THEN 'cancelled'
+                        WHEN 'runtime_restart' THEN 'cancelled' ELSE
+                            CASE WHEN ending.id IS NOT NULL THEN 'failed' ELSE 'unknown' END
+                    END END,
+                p.status,coalesce(json_extract(b.payload_json,'$.brief.scope'),'[]'),
+                json_extract(result.payload_json,'$.result'),
+                json_extract(created.payload_json,'$.revision'),p.attempt_id,
+                json_extract(created.payload_json,'$.node'),p.created_at,p.updated_at,
+                p.instruction_delivery,1,p.rowid
+            FROM delegation_provisioning p
+            JOIN runtime_events created ON created.id=(
+                SELECT min(id) FROM runtime_events WHERE task_id=p.task_id
+                  AND type='ASSIGNMENT_CREATED' AND actor='runtime' AND json_valid(payload_json)
+                  AND json_extract(payload_json,'$.assignment_ref')=p.idempotency_key
+                  AND json_type(payload_json,'$.revision')='integer'
+                  AND json_type(payload_json,'$.node')='text')
+            LEFT JOIN runtime_events b ON b.id=(
+                SELECT max(id) FROM runtime_events WHERE task_id=p.task_id
+                  AND type='NATIVE_WORKER_BRIEF_RETAINED' AND actor='runtime' AND json_valid(payload_json) AND id>created.id
+                  AND json_extract(payload_json,'$.brief.assignment_ref')=p.idempotency_key)
+            LEFT JOIN runtime_events result ON result.id=(
+                SELECT min(id) FROM runtime_events WHERE task_id=p.task_id AND actor='runtime'
+                  AND type IN ('WORKER_FAILED','WORKER_COMPLETED') AND json_valid(payload_json)
+                  AND json_extract(payload_json,'$.assignment_ref')=p.idempotency_key
+                  AND json_extract(payload_json,'$.attempt_id')=p.attempt_id
+                HAVING count(*)=1)
+            LEFT JOIN runtime_events ending ON ending.id=(
+                SELECT min(id) FROM runtime_events WHERE task_id=p.task_id AND actor='runtime'
+                  AND type='ATTEMPT_ENDED' AND json_valid(payload_json)
+                  AND json_extract(payload_json,'$.assignment_ref')=p.idempotency_key
+                  AND json_extract(payload_json,'$.attempt')=p.attempt_id
+                HAVING count(*)=1)
+            WHERE p.task_id=?1 AND p.role_id!='orchestrator'
+              AND (?2 IS NULL OR p.idempotency_key=?2) AND (?3 IS NULL OR p.attempt_id=?3)
+              AND NOT EXISTS(SELECT 1 FROM runtime_nodes n
+                    WHERE n.task_id=p.task_id AND n.assignment_ref=p.idempotency_key)
+              AND EXISTS(SELECT 1 FROM runtime_events delivery WHERE delivery.task_id=p.task_id
+                  AND delivery.type='NATIVE_ATTEMPT_DELIVERY' AND delivery.actor='runtime'
+                  AND json_valid(delivery.payload_json)
+                  AND json_extract(delivery.payload_json,'$.attempt')=p.attempt_id
+                  AND json_extract(delivery.payload_json,'$.assignment_ref')=p.idempotency_key
+                  AND json_extract(delivery.payload_json,'$.role')='worker')
+        )
+        SELECT assignment_ref,role_id,objective,node_status,process,scope_json,result_json,revision,
+            attempt_id,node_id,{},{},instruction_delivery,historical
+        FROM projected ORDER BY historical,position DESC LIMIT 1001",
+        ms("created_at"), ms("updated_at"),
+    )
+}
+
 type WorkerCommandRow = (
     i64,
     String,
@@ -2163,6 +2337,14 @@ type WorkerCommandRow = (
 );
 
 fn worker_command_rows(db: &rusqlite::Connection, task: &str) -> CoreResult<Vec<WorkerCommandRow>> {
+    worker_command_rows_with_details(db, task, true)
+}
+
+fn worker_command_rows_with_details(
+    db: &rusqlite::Connection,
+    task: &str,
+    details: bool,
+) -> CoreResult<Vec<WorkerCommandRow>> {
     let mut q = db.prepare(&format!(
         "WITH broker AS MATERIALIZED (
             SELECT actor, json_extract(result_json,'$.tool_call_ref') AS ref
@@ -2176,13 +2358,13 @@ fn worker_command_rows(db: &rusqlite::Connection, task: &str) -> CoreResult<Vec<
          )
          SELECT e.id,e.type,
                 CASE WHEN e.type='NATIVE_COMMAND_STARTED' THEN json_object(
-                    'ref',json_extract(e.payload_json,'$.ref'),'argv',json_extract(e.payload_json,'$.argv'),
+                    'ref',json_extract(e.payload_json,'$.ref'),'argv',CASE WHEN ?2 THEN json_extract(e.payload_json,'$.argv') END,
                     'verificationRun',json_extract(e.payload_json,'$.verificationRun'),
                     'verificationIndex',json_extract(e.payload_json,'$.verificationIndex'),
                     'revision',json_extract(e.payload_json,'$.revision'))
                 ELSE json_object('receipt',json_object(
                     'tool_call_ref',json_extract(e.payload_json,'$.receipt.tool_call_ref'),
-                    'argv',json_extract(e.payload_json,'$.receipt.argv'),
+                    'argv',CASE WHEN ?2 THEN json_extract(e.payload_json,'$.receipt.argv') END,
                     'observation',json_object(
                         'complete',e.payload_json -> '$.receipt.observation.complete',
                         'exit_code',json_extract(e.payload_json,'$.receipt.observation.exit_code'),
@@ -2197,7 +2379,7 @@ fn worker_command_rows(db: &rusqlite::Connection, task: &str) -> CoreResult<Vec<
          WHERE e.task_id=?1 AND e.type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED')
          ORDER BY e.id", ms("e.created_at")
     ))?;
-    let rows = q.query_map([task], |r| {
+    let rows = q.query_map((task, details), |r| {
         Ok((
             r.get(0)?,
             r.get(1)?,
@@ -2348,6 +2530,67 @@ fn present_worker_commands(rows: &[WorkerCommandRow], worker: Option<&str>) -> V
     result
 }
 
+// The run identity is the recorded runtime ID; null denotes older unidentified commands.
+fn verification_summaries(commands: &[Value]) -> Vec<Value> {
+    let mut groups: Vec<Value> = Vec::new();
+    for command in commands {
+        let run = command
+            .get("verificationRun")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let index = groups.iter().position(|g| g["runId"] == run);
+        let i = match index {
+            Some(i) => i,
+            None => {
+                groups.push(json!({"runId":run,"count":0,"at":command["at"],"state":"passed"}));
+                groups.len() - 1
+            }
+        };
+        let group = &mut groups[i];
+        group["count"] = json!(group["count"].as_u64().unwrap_or(0) + 1);
+        let rank = |state: &str| match state {
+            "failed" => 3,
+            "stopped" => 2,
+            "running" => 1,
+            _ => 0,
+        };
+        let state = command["command"]["state"].as_str().unwrap_or("failed");
+        if rank(state) > rank(group["state"].as_str().unwrap_or("passed")) {
+            group["state"] = json!(state);
+        }
+    }
+    groups
+}
+
+fn verification_run_page(commands: &[Value], run: Option<&str>, cursor: i64) -> CoreResult<Value> {
+    let mut matching: Vec<Value> = commands
+        .iter()
+        .filter(|c| c["verificationRun"].as_str() == run)
+        .cloned()
+        .collect();
+    if matching.is_empty() {
+        return refused("verification_run_not_found");
+    }
+    matching.sort_by_key(|c| c["sequence"].as_i64().unwrap_or(0));
+    let mut page: Vec<Value> = matching
+        .into_iter()
+        .filter(|c| c["sequence"].as_i64().unwrap_or(0) > cursor)
+        .take(51)
+        .collect();
+    let more = page.len() > 50;
+    if more {
+        page.truncate(50);
+    }
+    let next = if more {
+        page.last()
+            .and_then(|v| v["sequence"].as_i64())
+            .map(|n| n.to_string())
+    } else {
+        None
+    };
+    Ok(json!({"commands":page,"nextCursor":next}))
+}
+
 fn mark_worker_checks(activity: &mut [Value], attempt: &str, checks: &[Value]) {
     for row in activity {
         if row["commandOutputRef"]["attemptId"] != attempt {
@@ -2374,6 +2617,287 @@ fn mark_worker_checks(activity: &mut [Value], attempt: &str, checks: &[Value]) {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn workers_read_historical_result_and_activity_after_a_replacement() {
+        use super::*;
+        use cortex_core::workspace;
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "cortex-worker-history-{}",
+            native_effects::identity().unwrap()
+        )));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let root = scratch.0.clone();
+        let runtime = tokio::task::spawn_blocking(move || {
+            Runtime::open(
+                &root,
+                "p",
+                Arc::new(crate::native_runtime::UnqualifiedRoutes),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let draft = recv(runtime.host.executor.publication(move |store| {
+            let protocol = json!({"major":1,"minor":28});
+            let actor = actor();
+            let created = workspace::create_draft(store, "p", &actor, &json!({
+                "protocol":protocol,"projectId":"p","actorId":actor,"operation":"tasks.create",
+                "requestId":"create","target":"p","expectedVersion":"0","ownerEpoch":null,
+                "payload":{"description":"Worker history"}
+            }))?.receipt;
+            let draft = created["target"].as_str().unwrap().to_owned();
+            let started = workspace::start_native(store, "p", &actor, &json!({
+                "protocol":protocol,"projectId":"p","actorId":actor,"operation":"tasks.start",
+                "requestId":"start","target":draft,"expectedVersion":"1","ownerEpoch":null,"payload":{}
+            }))?;
+            let task = started["task"].as_str().unwrap();
+            store.write(|db| {
+                db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=4 WHERE task_id=?", [task])?;
+                db.execute("INSERT INTO runtime_nodes VALUES (?1,4,'check','worker-general','Successor','[]','[]','execution','completed','next',
+                    '{\"summary\":\"successor only\",\"report_ref\":\"next-report\"}')", [task])?;
+                db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,owner_epoch,created_at,updated_at)
+                  VALUES ('old',?1,'old-attempt','worker-general','ready','terminated',1,'2026-12-09T09:40:00Z','2026-12-09T09:43:00Z'),
+                         ('next',?1,'next-attempt','worker-general','ready','terminated',1,'2026-12-09T09:44:00Z','2026-12-09T09:48:00Z')", [task])?;
+                lifecycle::event_tx(db, task, "NATIVE_COMMAND_STARTED", json!({"ref":"verify-a","argv":["check-a"],"verificationRun":"run-a"}))?;
+                lifecycle::event_tx(db, task, "NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":"verify-a","argv":["check-a"],"observation":{"complete":true,"exit_code":0}}}))?;
+                lifecycle::event_tx(db, task, "NATIVE_COMMAND_STARTED", json!({"ref":"verify-b","argv":["check-b"],"verificationRun":"run-b"}))?;
+                lifecycle::event_tx(db, task, "ASSIGNMENT_CREATED", json!({"assignment_ref":"old","revision":4,"node":"check"}))?;
+                lifecycle::event_tx(db, task, "NATIVE_ATTEMPT_DELIVERY", json!({"assignment_ref":"old","attempt":"old-attempt","role":"worker"}))?;
+                lifecycle::event_tx(db, task, "WORKER_FAILED", json!({"assignment_ref":"old","attempt_id":"old-attempt",
+                    "result":{"assignment_outcome":"failed","summary":"original only","report_ref":"old-report","blocker":{"kind":"other_role_work","detail":"Original blocker"}}}))?;
+                let session: String = db.query_row("SELECT acp_session_id FROM workspace_executions WHERE task_id=?", [&draft], |r| r.get(0))?;
+                db.execute("INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at) VALUES
+                    (?1,1,'agent_message','historical narration','old-attempt:1','2026-12-09T09:41:00Z'),
+                    (?1,2,'agent_message','successor narration','next-attempt:1','2026-12-09T09:45:00Z')", [&session])?;
+                Ok(())
+            })?;
+            Ok(draft)
+        }).unwrap()).await.unwrap();
+        let list = runtime
+            .owner_workers("p", json!({"taskIds":[draft]}))
+            .await
+            .unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
+        let details = runtime
+            .owner_workers("p", json!({"taskIds":[draft],"workerId":"old"}))
+            .await
+            .unwrap();
+        assert_eq!(details.as_array().unwrap().len(), 1);
+        let old = &details[0];
+        assert_eq!(old["runtimeAttemptId"], "old-attempt");
+        assert_eq!(old["superseded"], true);
+        assert_eq!(old["status"], "failed");
+        assert_eq!(old["result"]["reportId"], "old-report");
+        assert_eq!(old["result"]["blockerDetail"], "Original blocker");
+        let activity = old["activity"].to_string();
+        assert!(activity.contains("historical narration"), "{old}");
+        assert!(!activity.contains("successor narration"), "{old}");
+        let wrong = runtime
+            .owner_workers(
+                "p",
+                json!({"taskIds":[draft],"workerId":"old","runtimeAttemptId":"next-attempt"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong, json!([]));
+        let product = json!({"tasks":{(draft.clone()):{}},"sprints":[],"messages":[]});
+        let facts = runtime
+            .owner_facts(
+                "p",
+                product.clone(),
+                json!({"taskIds":[draft],"verificationSummaryOnly":true,"workerSummaryOnly":true}),
+            )
+            .await
+            .unwrap();
+        let summary = facts["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "old")
+            .unwrap();
+        assert_eq!(summary["activityDeferred"], true);
+        assert_eq!(summary["runtimeAttemptId"], "old-attempt");
+        assert_eq!(summary["status"], "failed");
+        assert_eq!(summary["activity"], json!([]));
+        assert!(summary.get("activityCursor").is_none());
+        let task = &facts["product"]["tasks"][&draft];
+        assert!(task.get("verificationCommands").is_none(), "{task}");
+        assert_eq!(task["verificationRuns"].as_array().unwrap().len(), 2);
+        assert_eq!(task["verificationRuns"][0]["runId"], "run-a");
+        assert_eq!(task["verificationRuns"][0]["count"], 1);
+        assert_eq!(task["verificationRuns"][0]["state"], "passed");
+        assert_eq!(task["verificationRuns"][1]["state"], "running");
+        let page = runtime
+            .owner_verification_run(
+                "p",
+                json!({"taskId":draft,
+            "verificationRun":{"runId":"run-a"}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page["commands"].as_array().unwrap().len(), 1);
+        assert_eq!(page["commands"][0]["text"], "check-a");
+        assert!(page["nextCursor"].is_null());
+        assert!(runtime
+            .owner_verification_run(
+                "p",
+                json!({"taskId":draft,
+            "verificationRun":{"runId":"missing"}})
+            )
+            .await
+            .is_err());
+        let second = recv(runtime.host.executor.publication(move |store| {
+            let protocol = json!({"major":1,"minor":28});
+            let created = workspace::create_draft(store, "p", &actor(), &json!({
+                "protocol":protocol,"projectId":"p","actorId":actor(),"operation":"tasks.create",
+                "requestId":"create-foreign","target":"p","expectedVersion":"0","ownerEpoch":null,
+                "payload":{"description":"Other task"}
+            }))?.receipt;
+            let other = created["target"].as_str().unwrap().to_owned();
+            workspace::start_native(store, "p", &actor(), &json!({
+                "protocol":protocol,"projectId":"p","actorId":actor(),"operation":"tasks.start",
+                "requestId":"start-foreign","target":other,"expectedVersion":"1","ownerEpoch":null,"payload":{}
+            }))?;
+            Ok(other)
+        }).unwrap()).await.unwrap();
+        let foreign = runtime
+            .owner_verification_run(
+                "p",
+                json!({"taskId":second,
+            "verificationRun":{"runId":"run-a"}}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(foreign.code(), "verification_run_not_found");
+        let draft_for_event = draft.clone();
+        recv(runtime.host.executor.publication(move |store| store.write(|db| {
+            let task: String = db.query_row("SELECT runtime_task_id FROM workspace_executions WHERE task_id=?", [&draft_for_event], |r| r.get(0))?;
+            lifecycle::event_tx(db, &task, "NATIVE_COMMAND_FINISHED", json!({"receipt":{"tool_call_ref":"verify-b","argv":["check-b"],"observation":{"complete":true,"exit_code":1}}}))?;
+            lifecycle::event_tx(db, &task, "NATIVE_COMMAND_STARTED", json!({"ref":"verify-c","argv":["check-c"],"verificationRun":"run-a"}))?;
+            Ok(())
+        })).unwrap()).await.unwrap();
+        let updated = runtime
+            .owner_facts(
+                "p",
+                product.clone(),
+                json!({"taskIds":[draft],"verificationSummaryOnly":true}),
+            )
+            .await
+            .unwrap();
+        let runs = &updated["product"]["tasks"][&draft]["verificationRuns"];
+        assert_eq!(runs[0]["count"], 2);
+        assert_eq!(runs[0]["state"], "running");
+        assert_eq!(runs[1]["state"], "failed");
+        let compatible = runtime
+            .owner_facts("p", product, json!({"taskIds":[draft]}))
+            .await
+            .unwrap();
+        assert_eq!(
+            compatible["product"]["tasks"][&draft]["verificationCommands"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        runtime.shutdown().await;
+    }
+
+    #[test]
+    fn verification_run_pages_are_scoped_and_bounded() {
+        let mut commands: Vec<Value> = (1..=51)
+            .map(|n| {
+                json!({"sequence":n,"at":n,
+            "verificationRun":"a","command":{"state":"passed"}})
+            })
+            .collect();
+        commands.push(
+            json!({"sequence":100,"at":100,"verificationRun":"b","command":{"state":"failed"}}),
+        );
+        let summaries = verification_summaries(&commands);
+        assert_eq!(summaries[0]["count"], 51);
+        assert_eq!(summaries[0]["state"], "passed");
+        assert_eq!(summaries[1]["state"], "failed");
+        let first = verification_run_page(&commands, Some("a"), 0).unwrap();
+        assert_eq!(first["commands"].as_array().unwrap().len(), 50);
+        assert_eq!(first["nextCursor"], "50");
+        let last = verification_run_page(&commands, Some("a"), 50).unwrap();
+        assert_eq!(last["commands"].as_array().unwrap().len(), 1);
+        assert_eq!(last["commands"][0]["sequence"], 51);
+        assert!(last["nextCursor"].is_null());
+        assert!(verification_run_page(&commands, Some("unknown"), 0).is_err());
+    }
+
+    #[test]
+    fn worker_history_keeps_a_failed_assignment_when_a_retry_reuses_its_node() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE runtime_nodes(task_id TEXT,assignment_ref TEXT,role TEXT,objective TEXT,
+                status TEXT,scope_json TEXT,result_json TEXT,revision INTEGER,node_id TEXT);
+             CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,role_id TEXT,
+                status TEXT,attempt_id TEXT,created_at TEXT,updated_at TEXT,instruction_delivery TEXT);
+             CREATE TABLE runtime_events(id INTEGER PRIMARY KEY,task_id TEXT,type TEXT,actor TEXT,payload_json TEXT);
+             INSERT INTO runtime_nodes VALUES
+                ('task','retry','worker-general','Successor objective','completed','[\"next\"]',
+                    '{\"report_ref\":\"successor-report\"}',4,'check');
+             INSERT INTO delegation_provisioning VALUES
+                ('task','failed','worker-general','terminated','old-attempt','now','now',NULL),
+                ('task','retry','worker-general','terminated','retry-attempt','now','now',NULL),
+                ('task','no-proof','worker-general','terminated','other-attempt','now','now',NULL);
+             INSERT INTO runtime_events(task_id,type,actor,payload_json) VALUES
+                ('task','ASSIGNMENT_CREATED','runtime','{\"assignment_ref\":\"failed\",\"revision\":4,\"node\":\"check\"}'),
+                ('task','ASSIGNMENT_CREATED','runtime','{\"assignment_ref\":\"no-proof\",\"revision\":4,\"node\":\"check\"}'),
+                ('task','NATIVE_WORKER_BRIEF_RETAINED','runtime','{\"brief\":{\"assignment_ref\":\"failed\",\"objective\":\"Original objective\",\"scope\":[\"original\"]}}'),
+                ('task','NATIVE_ATTEMPT_DELIVERY','runtime','{\"assignment_ref\":\"failed\",\"attempt\":\"old-attempt\",\"role\":\"worker\"}'),
+                ('task','NATIVE_ATTEMPT_DELIVERY','runtime','{\"assignment_ref\":\"no-proof\",\"attempt\":\"unrelated\",\"role\":\"worker\"}'),
+                ('task','WORKER_COMPLETED','runtime','{\"assignment_ref\":\"failed\",\"attempt_id\":\"retry-attempt\",\"result\":{\"report_ref\":\"wrong-attempt\"}}'),
+                ('other','WORKER_COMPLETED','runtime','{\"assignment_ref\":\"failed\",\"attempt_id\":\"old-attempt\",\"result\":{\"report_ref\":\"wrong-task\"}}'),
+                ('task','WORKER_FAILED','runtime','{\"assignment_ref\":\"failed\",\"attempt_id\":\"old-attempt\",\"result\":{\"assignment_outcome\":\"failed\",\"report_ref\":\"original-report\"}}');",
+        ).unwrap();
+        let rows = |worker: Option<&str>, attempt: Option<&str>| {
+            db.prepare(&super::worker_rows_sql())
+                .unwrap()
+                .query_map(("task", worker, attempt), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, bool>(13)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let all = rows(None, None);
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            (&all[0].0[..], &all[0].3[..], all[0].6),
+            ("retry", "[\"next\"]", false)
+        );
+        let old = &all[1];
+        assert_eq!(
+            (&old.0[..], &old.1[..], &old.2[..], &old.3[..]),
+            ("failed", "Original objective", "failed", "[\"original\"]")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&old.4).unwrap()["report_ref"],
+            "original-report"
+        );
+        assert_eq!((&old.5[..], old.6), ("old-attempt", true));
+        assert_eq!(rows(Some("failed"), Some("old-attempt")), [old.clone()]);
+        assert!(rows(Some("failed"), Some("retry-attempt")).is_empty());
+        assert!(rows(Some("no-proof"), None).is_empty());
+    }
+
     #[test]
     fn worker_route_requires_the_exact_attempt() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
@@ -2443,9 +2967,12 @@ mod tests {
         let rows = super::external_job_displays(&db, "t").unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[&("w".into(), "old".into())]["nextCheck"], 456);
-        db.execute_batch("CREATE TABLE external_job_poll_checkpoints(event_id INTEGER PRIMARY KEY,
+        db.execute_batch(
+            "CREATE TABLE external_job_poll_checkpoints(event_id INTEGER PRIMARY KEY,
             generation INTEGER, observed_at_ms INTEGER, next_probe_ms INTEGER);
-            INSERT INTO external_job_poll_checkpoints VALUES (1,1,321,654);").unwrap();
+            INSERT INTO external_job_poll_checkpoints VALUES (1,1,321,654);",
+        )
+        .unwrap();
         let rows = super::external_job_displays(&db, "t").unwrap();
         assert_eq!(
             rows[&("w".into(), "old".into())],
@@ -2519,7 +3046,10 @@ mod tests {
         assert!(worker_plan(&Value::Null, 0, &std::collections::HashMap::new()).is_null());
 
         // The popup shows the whole objective, scope and dependencies: nothing is clipped.
-        let long = format!("{} Fix: (1) the end is kept.", "Objective text. ".repeat(400));
+        let long = format!(
+            "{} Fix: (1) the end is kept.",
+            "Objective text. ".repeat(400)
+        );
         let preview = worker_plan(
             &json!({"tasks":[{"id":"q","role":"worker-general","objective":long,
                 "scope":["crates/a/**","docs/**"],"dependencies":["ui","scan"]}]}),
@@ -2528,7 +3058,10 @@ mod tests {
         );
         assert!(long.chars().count() > 6000);
         assert_eq!(preview["nodes"][0]["title"], long.as_str());
-        assert_eq!(preview["nodes"][0]["scope"], json!(["crates/a/**", "docs/**"]));
+        assert_eq!(
+            preview["nodes"][0]["scope"],
+            json!(["crates/a/**", "docs/**"])
+        );
         assert_eq!(preview["nodes"][0]["dependencies"], json!(["ui", "scan"]));
 
         // No current plan tables are needed to label an already delivered historical attempt.
@@ -3064,6 +3597,18 @@ impl NativeHost {
             }
             let before = native_effects::observe_result_checkout(root.clone()).await.ok()
                 .map(|(digest, _)| digest);
+            let binding = if intent.is_some() {
+                let mut snapshot = cortex_core::lifecycle::completion::EvidenceSnapshot {
+                    checkout_evidence: checkout.evidence(owner.epoch),
+                    project_digest: before.clone(),
+                    incomplete: before.is_none(),
+                    ..Default::default()
+                };
+                crate::native_change_set::bind_task_files(&self.executor, &root, task, &mut snapshot).await?;
+                Some(snapshot)
+            } else {
+                None
+            };
             if rerun_source.as_ref().is_some_and(|(expected, _)| before.as_deref() != Some(*expected)) {
                 return Err(CoreError::Refused("stale_result"));
             }
@@ -3071,9 +3616,10 @@ impl NativeHost {
                 return Err(CoreError::Refused("owner_stopped"));
             }
             let rerun_version = rerun_source.map(|(_, version)| version);
-            let revision = recv(self.executor.write(move |db| {
+            let (revision, expected_paths) = recv(self.executor.write(move |db| {
                 if let Some((intent, _)) = &run {
                     intent.check(db, &t, &o)?;
+                    intent.check_observation(db, &t, binding.as_ref().ok_or(CoreError::Refused("verification_intent_missing"))?)?;
                 }
                 ownership::check_tx(db, &t, &o)?;
                 let (state, revision) = domain::task_tx(db, &t)?;
@@ -3093,12 +3639,12 @@ impl NativeHost {
                     "NATIVE_COMMAND_STARTED",
                     json!({"ref":reference_copy,"argv":a,"revision":revision,"verificationRun":run.as_ref().map(|r| &r.0.run),"verificationIndex":run.as_ref().map(|r| r.1)}),
                 )?;
-                Ok(revision)
+                Ok((revision, binding.map(|snapshot| snapshot.task_files).unwrap_or_default()))
             })?).await?;
-            Ok::<_, CoreError>((revision, permit, before))
+            Ok::<_, CoreError>((revision, permit, before, expected_paths))
         }
         .await;
-        let (revision, _permit, before) = match prepared {
+        let (revision, _permit, before, expected_paths) = match prepared {
             Ok(admitted) => admitted,
             Err(error) => {
                 done.send_replace(true);
@@ -3107,7 +3653,16 @@ impl NativeHost {
             }
         };
         let result = if let Some(spec) = shared {
-            let pending = crate::native_shared_verification::verify(root.clone(), spec, receiver);
+            let expected = intent.as_ref().map_or(before.as_deref(), |intent| {
+                intent.checkout_digest.as_deref()
+            });
+            let pending = crate::native_shared_verification::verify_bound(
+                root.clone(),
+                spec,
+                expected,
+                expected_paths,
+                receiver,
+            );
             tokio::pin!(pending);
             loop {
                 tokio::select! {
@@ -3147,12 +3702,34 @@ impl NativeHost {
         } else {
             native_effects::verify_cancelled(root.clone(), argv, receiver).await
         };
+        // Keep the witnessed live failure with the isolated retry. The private
+        // dist route is selected only when the exact command hit that boundary.
+        let result = match result {
+            Ok(live) if live_checkout => {
+                let expected = intent.as_ref().map_or(before.as_deref(), |intent| {
+                    intent.checkout_digest.as_deref()
+                });
+                Ok(crate::native_npm_verification::retry_denied_dist(
+                    root.clone(),
+                    checkout.worktree.as_ref().map(|_| self.root.clone()),
+                    argv,
+                    live,
+                    expected.filter(|digest| Some(*digest) == before.as_deref()),
+                    cancel.subscribe(),
+                    None,
+                    native_effects::VERIFICATION_DEADLINE,
+                )
+                .await)
+            }
+            result => result,
+        };
         let mut receipt = match result {
             Ok(r) => r,
             Err(e) => {
                 json!({"argv":argv,"observation":{"complete":false,"exit_code":null,"failure":e.code()}})
             }
         };
+        let live_checkout = live_checkout && !receipt["initial_live_verification"].is_object();
         receipt["argv"] = json!(argv);
         receipt["tool_call_ref"] = json!(reference);
         receipt["owner_epoch"] = json!(owner.epoch);
@@ -3195,6 +3772,16 @@ impl NativeHost {
                         "after_checkout_digest":observed,
                     });
                 }
+                if receipt["initial_live_verification"].is_object()
+                    && receipt["observation"]["complete"] == true
+                    && (observed.is_none()
+                        || before != observed
+                        || receipt["source_evidence"]["source_digest"] != json!(observed))
+                {
+                    receipt["observation"]["complete"] = json!(false);
+                    receipt["observation"]["failure"] =
+                        json!(crate::native_npm_verification::UNAVAILABLE);
+                }
                 if before.is_some()
                     && before == observed
                     && (live_checkout
@@ -3205,7 +3792,12 @@ impl NativeHost {
             }
             Err(error) => {
                 receipt["observation"]["complete"] = json!(false);
-                receipt["observation"]["failure"] = json!(error.code());
+                receipt["observation"]["failure"] =
+                    if receipt["initial_live_verification"].is_object() {
+                        json!(crate::native_npm_verification::UNAVAILABLE)
+                    } else {
+                        json!(error.code())
+                    };
             }
         }
         if receipt.get("rerun_checkout_digest").is_none() {
@@ -3259,9 +3851,13 @@ mod auto_settings_tests {
             validate(&request(s))
         };
         for strategy in ["fast", "balanced", "quality"] {
-            assert!(with(json!({"mode":"auto","strategy":strategy,"adaptiveEscalation":true})).is_ok());
+            assert!(
+                with(json!({"mode":"auto","strategy":strategy,"adaptiveEscalation":true})).is_ok()
+            );
         }
-        assert!(with(json!({"mode":"manual","strategy":"balanced","adaptiveEscalation":false})).is_ok());
+        assert!(
+            with(json!({"mode":"manual","strategy":"balanced","adaptiveEscalation":false})).is_ok()
+        );
         for bad in [
             json!({"mode":"auto"}),
             json!({"mode":"auto","strategy":"cheapest","adaptiveEscalation":true}),
@@ -3271,11 +3867,18 @@ mod auto_settings_tests {
             json!("auto"),
             Value::Null,
         ] {
-            assert_eq!(with(bad.clone()).unwrap_err().code(), "invalid_settings", "{bad}");
+            assert_eq!(
+                with(bad.clone()).unwrap_err().code(),
+                "invalid_settings",
+                "{bad}"
+            );
         }
         // An unknown fifth key is still refused.
         let mut s = base();
         s["routing"] = json!("x");
-        assert_eq!(validate(&request(s)).unwrap_err().code(), "invalid_settings");
+        assert_eq!(
+            validate(&request(s)).unwrap_err().code(),
+            "invalid_settings"
+        );
     }
 }

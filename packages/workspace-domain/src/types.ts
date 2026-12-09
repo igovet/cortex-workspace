@@ -190,6 +190,7 @@ export type Task = {
   releaseQualification?: ReleaseQualification;
   /** Current accepted plan for the bound execution, when supplied by the service. */
   workerPlan?: TaskSession["plan"];
+  workerPlanSummary?: { revision: number; done: number; total: number };
   id: string; projectId: string; sprintId: string | null; description: string;
   /** Present when the board omits the saved text; the preview is never editable. */
   descriptionPreview?: string;
@@ -244,7 +245,7 @@ export type Task = {
   lastConfirmedAt?: number | null;
   observedPhase?: string; warnings?: string[]; automaticContinuation?: AutomaticContinuation;
   /** Display-only file wait; separate from issue, which can be replaced by a pending decision. */
-  filesWait?: { message: string | null; holder?: { holderTaskId: string; releaseTarget: string; paths?: string[] } };
+  filesWait?: { message: string | null; workContinues?: boolean; holder?: { holderTaskId: string; releaseTarget: string; paths?: string[] } };
   /** Assignment-local waits reconstructed from durable runtime events. */
   orchestrationWaits?: { node: string | null; revision: number; assignmentRef: string | null; reason: string; nextActor: string; resumeWhen: string; recheckAt?: string | null }[];
   /** Confirmed runtime route, separate from editable task settings. */
@@ -459,7 +460,7 @@ export type Worker = {
   routeAttempts?: { n: number; route: WorkerRoute | null }[];
   elapsedMs: number | null; runningSince: number | null;
   context: { used: number; window: number } | null; usage: number | null;
-  activity: Activity[]; result: WorkerResult | null; review?: WorkerReview; messages?: Message[]; activityPartial?: boolean; activityCursor?: string | null; mock?: true;
+  activity: Activity[]; result: WorkerResult | null; review?: WorkerReview; messages?: Message[]; activityPartial?: boolean; activityCursor?: string | null; activityDeferred?: true; mock?: true;
   /** A worker of an earlier version of the result (the task was reopened or replanned after it). Its checks are history. */
   superseded?: true;
   /** Set by the app, never read from the machine: the last facts showed this worker running, but the task has since ended, so its state is no longer confirmed. */
@@ -546,6 +547,8 @@ export type TimelineEntry =
   | { id: string; kind: "divider"; text: string };
 export type NewEntry = TimelineEntry extends infer E ? E extends TimelineEntry ? Omit<E, "id"> : never : never;
 /** The conversation and facts of one task. Tasks with no recorded session start from an empty one. */
+export type VerificationRunSummary = { runId: string | null; count: number; at: number | null; state: "failed" | "stopped" | "running" | "passed" };
+
 export type TaskSession = {
   taskId: string; createdAt: number | null; base: { branch: string; commit: string } | null;
   plan: { revision: number; note: string; nodes: PlanNode[] } | null;
@@ -565,6 +568,7 @@ export type TaskSession = {
   coordinator: { note: string; elapsedMs: number | null; runningSince?: number | null; usage: number | null };
   /** Commands the runtime itself ran to verify the task (owned by no worker). */
   verificationCommands?: Activity[];
+  verificationRuns?: VerificationRunSummary[];
   verification: string[]; changes: { files: number; add: number; del: number } | null; mock?: true;
 };
 export type GitStatus = "M" | "A" | "D" | "U";

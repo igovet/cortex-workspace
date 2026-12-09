@@ -90,9 +90,7 @@ impl FakeApi {
                                     false,
                                 )
                             }
-                            "/api/provider" => {
-                                (json!({"data":[{"id":"p","name":"Prov"}]}), false)
-                            }
+                            "/api/provider" => (json!({"data":[{"id":"p","name":"Prov"}]}), false),
                             "/api/model" => (models(), true),
                             _ => (json!({"error":"unknown"}), false),
                         };
@@ -161,7 +159,10 @@ impl Scratch {
     fn new() -> Self {
         use std::os::unix::fs::DirBuilderExt;
         let root = std::env::temp_dir().join(format!("cw-oc-v2-{}", random_id().unwrap()));
-        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
         Self(root)
     }
     fn env(&self) -> RouteEnvironment {
@@ -259,7 +260,9 @@ fn http_framing_is_read_by_length_chunks_or_close() {
     let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\n{\"a\":1}";
     assert_eq!(parse_response(ok, false).unwrap().unwrap().0, 200);
     // Incomplete: more bytes are needed, never a partial body.
-    assert!(parse_response(&ok[..ok.len() - 2], false).unwrap().is_none());
+    assert!(parse_response(&ok[..ok.len() - 2], false)
+        .unwrap()
+        .is_none());
     assert!(parse_response(&ok[..20], false).unwrap().is_none());
     let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n{\"a\r\n4\r\n\":1}\r\n0\r\n\r\n";
     let (_, body) = parse_response(chunked, false).unwrap().unwrap();
@@ -274,7 +277,11 @@ fn http_framing_is_read_by_length_chunks_or_close() {
     let denied = b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n";
     assert_eq!(parse_response(denied, false).unwrap().unwrap().0, 401);
     assert!(parse_response(b"nonsense\r\n\r\n", true).is_err());
-    assert!(parse_response(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n", false).is_err());
+    assert!(parse_response(
+        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
+        false
+    )
+    .is_err());
 }
 
 #[test]
@@ -340,9 +347,14 @@ async fn requests_carry_the_servers_basic_auth_password() {
     let api = FakeApi::start("cortex", 0, Some(file));
     let logs = Logs::new(&env).unwrap();
     // The wrong password is a protocol failure, never a catalogue.
-    let wrong = Server::start(listening(api.port), logs.clone(), "wrong", Duration::from_secs(20))
-        .await
-        .unwrap();
+    let wrong = Server::start(
+        listening(api.port),
+        logs.clone(),
+        "wrong",
+        Duration::from_secs(20),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         read(&wrong, Path::new("/w")).await.err().unwrap(),
         "engine_unreachable:EngineProtocolError"

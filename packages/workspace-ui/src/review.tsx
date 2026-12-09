@@ -5,7 +5,7 @@ import { acceptedVersionSuffix, type Check, type FileDiff, type GitFile, type Re
 import { useWs } from "./ctx";
 import { REQUESTING, RequestLabel } from "./request-feedback";
 import { Counts, Diff, GitLetter, type HunkActions } from "./diff";
-import { A, I, Keyed, MenuItem, Pop } from "./kit";
+import { A, I, Keyed, LazyDetails, MenuItem, Pop } from "./kit";
 import { ActionBar, Page, Region, Row, SectionHead, Strip, Toolbar, revealWhenCut } from "./layout";
 import type { Route } from "./router";
 import { automaticAcceptanceHold, automaticFinishOffer, automaticStaleResultHold, checkCounts, clock, humanStatus, ownerHold, readyStep, sameBranch } from "./selectors";
@@ -42,8 +42,8 @@ function RerunCheck(props: { taskId: string; check: Check; readOnly?: boolean })
     <button class="btn btn-line btn-sm" aria-label={`Rerun ${props.check.name}`} {...ws.needs("rerun_check")} onClick={() => ws.run({ type: "rerun_check", taskId: props.taskId, digest: task().result!.digest, checkIndex: task().result!.checks.indexOf(props.check) })}>Rerun check</button>
   </Show>}><span role="status">{ws.t("rerunning")}</span></Show>;
 }
-const CommandOutput = (props: { c: Check }) => <Show when={props.c.command?.length}><details class="rv-cmd"><summary>Command and output</summary><pre>{props.c.command!.join(" ")}</pre>
-  <Show when={props.c.cwd}><div>Working folder: {props.c.cwd}</div></Show><Show when={props.c.exitCode !== undefined}><div>Exit code: {props.c.exitCode}</div></Show><pre>{props.c.output || "No command output recorded."}</pre></details></Show>;
+const CommandOutput = (props: { c: Check }) => <Show when={props.c.command?.length}><LazyDetails class="rv-cmd" open={!!props.c.output} summary={<summary>Command and output</summary>}><pre>{props.c.command!.join(" ")}</pre>
+  <Show when={props.c.cwd}><div>Working folder: {props.c.cwd}</div></Show><Show when={props.c.exitCode !== undefined}><div>Exit code: {props.c.exitCode}</div></Show><pre>{props.c.output || "No command output recorded."}</pre></LazyDetails></Show>;
 
 /**
  * The checks of a result by kind, each under its own heading on the rows' edge: what a person has to judge, what did not pass,
@@ -65,9 +65,9 @@ export function CheckRows(props: { checks: Check[]; taskId?: string; all?: boole
   const source = (c: Check) => `${OUTCOME_WORD[c.outcome]}, ${sourceLabel(c, ws.t("unsourcedCheck")).toLowerCase()}`;
   const passedRows = () => <Keyed each={passed()} by={key}>{c => <><Row lead={icon(c())} title={<ReportText text={c().name} />} detail={detail(c())} end={<span>{sourceLabel(c(), ws.t("unsourcedCheck"))}</span>} /><CommandOutput c={c()} /></>}</Keyed>;
   return <>
-    <Show when={advisory().length > 0}><details class="rv-checks rv-advisory"><summary class="rv-adv-h"><SectionHead lead={<I n="chevron-right" s={12} class="faint rv-adv-chev" />} title="Informational evidence" count={advisory().length} /></summary>
+    <Show when={advisory().length > 0}><LazyDetails class="rv-checks rv-advisory" summary={<summary class="rv-adv-h"><SectionHead lead={<I n="chevron-right" s={12} class="faint rv-adv-chev" />} title="Informational evidence" count={advisory().length} /></summary>}>
       <Keyed each={advisory()} by={key}>{c => <Row lead={icon(c())} title={<ReportText text={c().name} />} detail={detail(c()) || "Recorded as informational evidence; it does not block this result."} end={<span>{source(c())}</span>} />}</Keyed>
-    </details></Show>
+    </LazyDetails></Show>
     <Show when={manual().length > 0}><section class="rv-checks" aria-label="Check manually"><SectionHead title="Check manually" count={manual().length} />
       <Keyed each={manual()} by={key}>{c => <Row lead={<I n="eye" s={14} class="faint" />} title={<ReportText text={c().name} />} detail={<ReportText text={c().detail || "Needs a person’s judgement. Not counted as passed or failed; does not block Accept."} />} />}</Keyed>
     </section></Show>
@@ -82,7 +82,7 @@ export function CheckRows(props: { checks: Check[]; taskId?: string; all?: boole
     </section></Show>
     <Show when={passed().length > 0}><Show when={props.foldPassed} fallback={<section class="rv-checks" aria-label="Passed">
       <SectionHead title="Passed" count={passed().length} />{passedRows()}
-    </section>}><details class="rv-checks rv-advisory"><summary class="rv-adv-h">
+    </section>}><details class="rv-checks rv-advisory" open={false}><summary class="rv-adv-h">
       <SectionHead lead={<I n="chevron-right" s={12} class="faint rv-adv-chev" />} title="Passed checks" count={passed().length} />
     </summary>{passedRows()}</details></Show></Show>
   </>;
@@ -135,15 +135,15 @@ export function ResultScope(props: { result: Result; machineId: string }) {
       <For each={props.result.openChecks}>{(check, i) => <Row title={<ReportText text={check.name} />} detail={<><Show when={check.detail}>{d => <ReportText text={d()} />}</Show><For each={notes().attached.get(i())}>{note => <div><ReportText text={note} /></div>}</For></>} />}</For>
       <For each={notes().extra}>{note => <p class="rv-verification-note"><ReportText text={note} /></p>}</For>
     </section></Show>
-    <Show when={closed().length}><details class="rv-checks rv-advisory"><summary class="rv-adv-h">
+    <Show when={closed().length}><details class="rv-checks rv-advisory" open={false}><summary class="rv-adv-h">
       <SectionHead lead={<I n="chevron-right" s={12} class="faint rv-adv-chev" />} title="Reported and closed criteria" count={closed().length} />
     </summary>{rows(closed())}</details></Show>
   </>;
 }
 
 /** The checks a result card lists: what is not proven, before it offers Accept. */
-export function OpenChecks(props: { checks: Check[]; taskId?: string; readOnly?: boolean }) {
-  return <CheckRows checks={props.checks} taskId={props.taskId} readOnly={props.readOnly} all foldPassed />;
+export function OpenChecks(props: { checks: Check[]; taskId?: string; readOnly?: boolean; foldPassed?: boolean }) {
+  return <CheckRows checks={props.checks} taskId={props.taskId} readOnly={props.readOnly} all foldPassed={props.foldPassed ?? true} />;
 }
 
 /** Whether the strip that says why Accept is off is on screen, so Accept can point at it. */
@@ -282,6 +282,29 @@ function ResultSummary(props: { m: SessionModel }) {
   </div>;
 }
 
+/** Remove only the exact runtime-generated suffix represented by the structured rows. */
+export function resultCardSummary(result: Pick<Result, "summary" | "openChecks">): string {
+  const checks = result.openChecks ?? [];
+  if (!checks.length || checks.some(c => !c.name || !c.detail)) return result.summary;
+  const groups: { key: string; detail: string; names: string[] }[] = [];
+  for (const check of checks) {
+    const detail = check.detail!;
+    const key = detail.trim().replace(/\s+/gu, " ").toLowerCase();
+    const group = groups.find(g => g.key === key);
+    if (group) group.names.push(check.name);
+    else groups.push({ key, detail, names: [check.name] });
+  }
+  // Keep stripping the legacy Russian heading from persisted reports without putting
+  // localized chrome back into the source catalogue. The old heading is data, not UI copy.
+  const legacyHeading = "\u041d\u0435 \u043f\u0440\u043e\u0432\u0435\u0440\u0435\u043d\u043e";
+  const legacyLabel = "\u043f\u0440\u0438\u0447\u0438\u043d\u0430";
+  for (const [heading, label] of [["Not verified", "blocker"], [legacyHeading, legacyLabel]]) {
+    const suffix = `\n\n## ${heading}\n\n` + groups.map(g => `- ${g.names.join("; ")} — ${label}: ${g.detail}`).join("\n");
+    if (result.summary.endsWith(suffix)) return result.summary.slice(0, -suffix.length);
+  }
+  return result.summary;
+}
+
 /** The result in the conversation. It says what is not proven before it offers Accept. */
 export function ResultCard(props: { m: SessionModel; reviewInDock?: boolean; actionsMount?: HTMLElement; requestChanges?: () => void; askAboutResult?: () => void }) {
   const ws = useWs();
@@ -317,11 +340,11 @@ export function ResultCard(props: { m: SessionModel; reviewInDock?: boolean; act
     <div class="rcard-h"><span class="rv-result-meta">{r().at != null ? `${clock(r().at!)}, ` : ""}{t().acceptance ? `accepted ${t().acceptance!.automatic ? "automatically" : "by you"}${t().acceptance!.at != null ? ` ${clock(t().acceptance!.at!)}` : ""}` : ws.store.mode === "real" ? "Runtime result" : "reviewed and checked"}</span><Show when={props.m.view.project.hasGit !== false && c()}>{x => <span class="cap muted tnum">{x().files} files, <Counts add={x().add} del={x().del} /></span>}</Show><Show when={r().summary}><CopySource text={r().summary} label="Copy the result as Markdown" /></Show></div>
     <h2 class="rcard-title">Result v{r().version}</h2>
     <Show when={props.m.view.sprint?.queueState === "paused" && props.m.view.sprint?.automaticQueue?.taskId === t().id}><div class="rcard-note cap st-warn">The task result is available. The sprint queue is paused; its decision is shown below.</div></Show>
-    <div class="rcard-b"><ResultText text={r().summary} /></div>
+    <div class="rcard-b"><ResultText text={resultCardSummary(r())} /></div>
     <For each={warnings().filter((warning, index) => !informational(warning) && !(index >= verification().start && index < verification().end))}>{warning => <div class="rcard-note cap st-warn"><ReportText text={humanStatus(warning)} /></div>}</For>
-    <Show when={notes().length}><details class="rcard-note cap"><summary>Verification notes</summary><For each={notes()}>{warning => <p><ReportText text={humanStatus(warning)} /></p>}</For></details></Show>
+    <Show when={notes().length}><details class="rcard-note cap" open={false}><summary>Verification notes</summary><For each={notes()}>{warning => <p><ReportText text={humanStatus(warning)} /></p>}</For></details></Show>
     <ResultScope result={r()} machineId={props.m.view.machine.id} />
-    <OpenChecks checks={r().checks} taskId={t().id} readOnly={!reviewHere()} />
+    <OpenChecks checks={r().checks} taskId={t().id} readOnly={!reviewHere()} foldPassed={props.m.view.project.hasGit !== false} />
     <Show when={stale(t()) && !mergedAndRemoved()}><Row class="rv-stale" lead={<I n="alert" s={14} class="st-warn" />} title="Stale result" detail={props.m.view.project.hasGit === false ? "The project folder has changed since this result was checked." : "The worktree has changed since this result was checked."} end={<span>Recorded by runtime</span>} /></Show>
     <Show when={reviewHere() && !automaticAcceptanceHold(props.m.view)}><AcceptBlocker m={props.m} id={why} /></Show>
     <Show when={props.actionsMount} fallback={actions()}>{mount => <Portal mount={mount()}>{actions()}</Portal>}</Show>
@@ -350,14 +373,16 @@ function Evidence(props: { m: SessionModel; onAsk: (c: Check) => void }) {
   const counts = () => checkCounts(visibleChecks(checks(), t().acceptance?.automatic === true || (t().status === "ready_to_merge" && t().result?.automaticReady === true)));
   const canAsk = () => !t().integrationFacts?.alreadyInTarget && reviewActionsShown(props.m) && t().reviewActions?.pending !== true && (t().status === "review" || (t().status === "ready_to_merge" && !t().integration));
   const settled = () => checks().every(c => c.kind !== "manual" && c.outcome === "passed");
-  return <details class="evid" open={!settled()}>
-    <summary class="evid-h"><I n="chevron-right" s={12} class="faint" /><span class="w500">Evidence</span><span class="grow"></span>
+  // Keep fresh command output and no-Git result checks readable without an extra click. A
+  // passed check with no output in a Git review remains folded to keep the compact review surface.
+  const startsOpen = () => !settled() || props.m.view.project.hasGit === false || checks().some(c => !!c.output);
+  return <LazyDetails class="evid" open={startsOpen()} summary={<summary class="evid-h"><I n="chevron-right" s={12} class="faint" /><span class="w500">Evidence</span><span class="grow"></span>
       <Show when={counts().passed}><span class="st st-ok"><I n="check-circle" s={12} />{counts().passed} passed</span></Show>
       <Show when={counts().failed}><span class="st st-bad"><I n="x-circle" s={12} />{counts().failed} failed</span></Show>
       <Show when={counts().not_run}><span class="st st-idle"><I n="circle" s={12} />{counts().not_run} not run</span></Show>
-      <Show when={counts().unverified}><span class="st st-idle"><I n="help" s={12} />{counts().unverified} unverified</span></Show></summary>
+      <Show when={counts().unverified}><span class="st st-idle"><I n="help" s={12} />{counts().unverified} unverified</span></Show></summary>}>
     <div class="evid-b"><CheckRows checks={checks()} taskId={t().id} all onAsk={canAsk() ? props.onAsk : undefined} /></div>
-  </details>;
+  </LazyDetails>;
 }
 
 /**

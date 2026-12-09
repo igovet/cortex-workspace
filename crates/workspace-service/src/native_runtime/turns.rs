@@ -40,7 +40,8 @@ impl Runtime {
             | SessionRole::OwnerDecision { .. }
             | SessionRole::Handoff { .. }
             | SessionRole::DependencyHandoff { .. }
-            | SessionRole::SharedConflict { .. } => None,
+            | SessionRole::SharedConflict { .. }
+            | SessionRole::TechnicalRecovery { .. } => None,
         };
         let retry = route.clone();
         let before = self.turn_marker(task).await?;
@@ -149,9 +150,9 @@ impl Runtime {
         }
         // Even a manual task's alternate never lands on a route a retained hold applies to.
         let (holds, _) = self.read_holds().await?;
-        let Some(pin) = self
-            .routes
-            .alternate_coordinator_pin_held(&self.host.root, current, &holds)?
+        let Some(pin) =
+            self.routes
+                .alternate_coordinator_pin_held(&self.host.root, current, &holds)?
         else {
             return Ok(None);
         };
@@ -245,7 +246,10 @@ impl Runtime {
         let owner_decision = matches!(role, SessionRole::OwnerDecision { .. });
         let scoped_coordination = matches!(
             role,
-            SessionRole::PeerCoordination { .. } | SessionRole::DependencyHandoff { .. } | SessionRole::SharedConflict { .. }
+            SessionRole::PeerCoordination { .. }
+                | SessionRole::DependencyHandoff { .. }
+                | SessionRole::SharedConflict { .. }
+                | SessionRole::TechnicalRecovery { .. }
         );
         let coordinator =
             active_steering || owner_decision || matches!(role, SessionRole::Coordinator);
@@ -306,9 +310,14 @@ impl Runtime {
         }
         if coordinator && !active_steering && !owner_decision {
             let current_task = task.to_owned();
-            let handoff_pending = self.host.executor.read(move |db| {
-                cortex_core::scheduler::policy::shared_file_handoff_pending(db, &current_task)
-            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+            let handoff_pending = self
+                .host
+                .executor
+                .read(move |db| {
+                    cortex_core::scheduler::policy::shared_file_handoff_pending(db, &current_task)
+                })?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
             if handoff_pending && !scoped_coordination {
                 prompt.push_str("\n\nSome shared-file proposals are pending because the original assignment could not take responsibility. Read them with shared_file_coordination and account for any remaining change in the current plan and verification. Proposals are unverified worker input.");
             }
@@ -326,7 +335,7 @@ impl Runtime {
                     .await
                     .map_err(|_| CoreError::Refused("native_host_closed"))?;
                 match summary {
-                    Ok(Some(summary)) => prompt.push_str(&format!("\n\nSprint dependencies (Workspace records). Use sprint_graph to explore the graph and sprint_task_result to read a member’s outcome. For each prerequisite your work uses, read its relevant reports through the final page, check their result bindings, and verify inputs in this checkout. A settled card alone does not establish that its result or files are available here. Treat missing, stale, or partial evidence as unresolved and raise a blocker if work needs it.\n{summary}")),
+                    Ok(Some(summary)) => prompt.push_str(&format!("\n\nSprint dependencies (Workspace records). Use sprint_graph to explore the graph and sprint_task_result to read a member’s outcome. Those tools are available to the coordinator. Before submitting worker objectives, read the relevant reports through the final page, check their result bindings, and verify inputs in this checkout. Give the worker the verified facts and source references it needs in the objective, or point it to verified project files it can read within its assignment. A settled card alone does not establish that its result or files are available here. Treat missing, stale, or partial evidence as unresolved and raise a blocker if work needs it.\n{summary}")),
                     Ok(None) => {},
                     Err(error) => prompt.push_str(&format!("\n\nSprint context unavailable ({}).", error.code())),
                 }
@@ -555,8 +564,15 @@ impl Runtime {
             _ => None,
         };
         let is_worker = assignment.is_some();
-        let peer_deadline = matches!(role, SessionRole::PeerCoordination { .. } | SessionRole::DependencyHandoff { .. } | SessionRole::SharedConflict { .. })
+        let technical_start = matches!(role, SessionRole::TechnicalRecovery { .. })
             .then(|| tokio::time::Instant::now() + route.deadline);
+        let peer_deadline = matches!(
+            role,
+            SessionRole::PeerCoordination { .. }
+                | SessionRole::DependencyHandoff { .. }
+                | SessionRole::SharedConflict { .. }
+        )
+        .then(|| tokio::time::Instant::now() + route.deadline);
         let decision = match &role {
             SessionRole::OwnerDecision { obstacle } => Some((
                 obstacle.clone(),
@@ -601,6 +617,7 @@ impl Runtime {
                         service: stop.clone(),
                         batch: cancelled.clone(),
                         worker: worker_cancelled.clone(),
+                        technical_start,
                     },
                 )),
             )
@@ -700,6 +717,24 @@ impl Runtime {
             driver.shutdown_managed(None).await?;
             fallback?;
             return Ok(TurnOutcome::Ordinary);
+        }
+        if let Some(deadline) = technical_start {
+            let reply_budget = self.routes.owner_decision_timeout(&self.host.root);
+            let result = if *stop.borrow_and_update() || *cancelled.borrow() {
+                Err(CoreError::Refused("native_task_interrupted"))
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = stop.changed() => Err(CoreError::Refused("native_service_stopped")),
+                    _ = cancelled.changed() => Err(CoreError::Refused("native_task_interrupted")),
+                    result = driver.prompt_technical(prompt, deadline, reply_budget) => result.map(|_| ()),
+                }
+            };
+            driver.shutdown_managed(None).await?;
+            if result.is_ok() {
+                attempt.succeeded();
+            }
+            return result.map(|_| TurnOutcome::Ordinary);
         }
         if let Some(deadline) = peer_deadline {
             let result = if *stop.borrow_and_update() || *cancelled.borrow() {

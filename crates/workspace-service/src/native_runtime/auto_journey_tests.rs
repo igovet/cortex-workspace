@@ -159,7 +159,9 @@ impl NativeRoutes for Scripted {
         adaptive: bool,
         source: &str,
     ) -> CoreResult<Option<Value>> {
-        if self.auto_route_unavailable.load(Ordering::SeqCst) { return Ok(None); }
+        if self.auto_route_unavailable.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         Ok(self.make_pin(classification, strategy, adaptive, source, false))
     }
 
@@ -173,7 +175,9 @@ impl NativeRoutes for Scripted {
         holds: &[Value],
     ) -> CoreResult<Option<Value>> {
         self.pin_holds.lock().unwrap().push(holds.to_vec());
-        if self.auto_route_unavailable.load(Ordering::SeqCst) { return Ok(None); }
+        if self.auto_route_unavailable.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         if source != "auto_provisional" && self.classified_none.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -192,7 +196,13 @@ impl NativeRoutes for Scripted {
                 .unwrap()
                 .unwrap();
         }
-        Ok(self.make_pin(classification, strategy, adaptive, source, !holds.is_empty()))
+        Ok(self.make_pin(
+            classification,
+            strategy,
+            adaptive,
+            source,
+            !holds.is_empty(),
+        ))
     }
 
     fn automatic_coordinator_health_held(
@@ -201,7 +211,13 @@ impl NativeRoutes for Scripted {
         route: &SessionRoute,
         _holds: &[Value],
     ) -> CoreResult<()> {
-        if self.held_models.lock().unwrap().iter().any(|m| *m == route.model) {
+        if self
+            .held_models
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| *m == route.model)
+        {
             return Err(CoreError::Refused("engine_unavailable"));
         }
         Ok(())
@@ -370,9 +386,8 @@ impl Fixture {
             .host
             .executor
             .read(move |db| {
-                let mut stmt = db.prepare(
-                    "SELECT payload_json FROM runtime_events WHERE type=?1 ORDER BY id",
-                )?;
+                let mut stmt = db
+                    .prepare("SELECT payload_json FROM runtime_events WHERE type=?1 ORDER BY id")?;
                 let rows = stmt.query_map([kind], |r| r.get::<_, String>(0))?;
                 let mut out = Vec::new();
                 for row in rows {
@@ -472,7 +487,11 @@ async fn a_running_manual_task_that_enters_auto_is_resolved_afresh_and_follows_i
     .await;
     fx.settings("manual", "balanced", true).await;
     assert_eq!(fx.model().await, "xr_manual");
-    assert_eq!(fx.checkpoint().await, None, "a manual task is never resolved");
+    assert_eq!(
+        fx.checkpoint().await,
+        None,
+        "a manual task is never resolved"
+    );
     assert!(fx.events("NATIVE_COORDINATOR_ROUTE").await.len() == 1);
 
     // Back to Auto: the pre-manual pin is not reused.
@@ -531,7 +550,10 @@ async fn an_owner_edit_during_classification_wins_over_the_classification_result
         .runtime
         .pin_auto_route(TASK, &balanced, &classification, generation)
         .await;
-    assert!(late.is_none(), "a stale classification must not pin a route");
+    assert!(
+        late.is_none(),
+        "a stale classification must not pin a route"
+    );
     assert_eq!(fx.events("NATIVE_COORDINATOR_ROUTE").await.len(), 1);
 
     // The checkpoint resolves under the owner's edit.
@@ -585,7 +607,11 @@ async fn an_accepted_request_is_applied_at_the_checkpoint_on_the_state_it_was_de
     *fx.routes.decision.lock().unwrap() = json!({"accepted":false,"code":"route_available"});
     assert_eq!(fx.checkpoint().await, None);
     assert_eq!(fx.events("NATIVE_COORDINATOR_ESCALATED").await.len(), 1);
-    assert_eq!(fx.routes.asks.lock().unwrap().len(), 2, "only availability asked");
+    assert_eq!(
+        fx.routes.asks.lock().unwrap().len(),
+        2,
+        "only availability asked"
+    );
     fx.close().await;
 }
 
@@ -610,7 +636,10 @@ async fn an_accepted_request_does_not_apply_after_the_owner_disables_escalation(
     );
     assert!(fx.events("NATIVE_COORDINATOR_ESCALATED").await.is_empty());
     assert_eq!(fx.model().await, "xr_balanced_2");
-    assert!(fx.routes.asks.lock().unwrap().is_empty(), "nothing was decided");
+    assert!(
+        fx.routes.asks.lock().unwrap().is_empty(),
+        "nothing was decided"
+    );
     *fx.routes.decision.lock().unwrap() = json!({"accepted":false,"code":"route_available"});
     assert_eq!(fx.checkpoint().await, None);
     assert_eq!(fx.model().await, "xr_balanced_2");
@@ -639,11 +668,19 @@ async fn a_hold_recorded_while_a_request_is_decided_is_not_pinned_over() {
         json!({"accepted":false,"code":"no_sufficient_route"}),
     ));
 
-    assert_eq!(fx.checkpoint().await, None, "the stale decision is never applied");
+    assert_eq!(
+        fx.checkpoint().await,
+        None,
+        "the stale decision is never applied"
+    );
     let asks = fx.routes.asks.lock().unwrap().clone();
     // The request decided on no holds, the request decided again on the hold, and
     // the availability look that follows the closed request.
-    assert_eq!(asks.len(), 3, "decided again after the hold arrived: {asks:?}");
+    assert_eq!(
+        asks.len(),
+        3,
+        "decided again after the hold arrived: {asks:?}"
+    );
     assert_eq!(asks[0]["holds"], json!([]));
     for ask in &asks[1..] {
         assert_eq!(ask["holds"].as_array().map(Vec::len), Some(1));
@@ -692,7 +729,10 @@ async fn an_accepted_request_is_closed_when_a_strategy_edit_moved_the_resolution
     assert!(fx.checkpoint().await.is_some());
     assert_eq!(fx.model().await, "xr_quality_2");
     assert_eq!(fx.checkpoint().await, None);
-    assert!(fx.routes.asks.lock().unwrap().len() <= 1, "only availability may ask");
+    assert!(
+        fx.routes.asks.lock().unwrap().len() <= 1,
+        "only availability may ask"
+    );
     assert_eq!(
         codes(&fx.events("COORDINATOR_ROUTE_REFUSED").await),
         ["state_changed"]
@@ -734,7 +774,11 @@ async fn a_settings_change_while_a_request_is_decided_wins_over_the_decision() {
     );
     assert!(fx.events("NATIVE_COORDINATOR_ESCALATED").await.is_empty());
     assert_eq!(fx.model().await, "xr_balanced_2");
-    assert_eq!(fx.routes.asks.lock().unwrap().len(), 1, "never decided again");
+    assert_eq!(
+        fx.routes.asks.lock().unwrap().len(),
+        1,
+        "never decided again"
+    );
     fx.close().await;
 }
 
@@ -820,7 +864,11 @@ async fn a_hold_recorded_while_a_strategy_edit_is_resolved_is_decided_again() {
 
     assert!(fx.checkpoint().await.is_some());
     let seen = fx.routes.pin_holds.lock().unwrap().clone();
-    assert_eq!(seen.len(), 3, "decided again once the hold had landed: {seen:?}");
+    assert_eq!(
+        seen.len(),
+        3,
+        "decided again once the hold had landed: {seen:?}"
+    );
     assert!(seen[1].is_empty());
     assert_eq!(seen[2].len(), 1);
     assert_eq!(fx.model().await, "xr_quality_3_viable");
@@ -952,18 +1000,43 @@ async fn start_refuses_auto_when_only_manual_route_is_usable() {
             "actorId":crate::actor(),"operation":operation,"target":target,
             "expectedVersion":version,"ownerEpoch":null,"payload":payload})
     };
-    let draft = fx.runtime.command("project".into(), request(
-        "draft", "tasks.create", json!("project"), json!("0"),
-        json!({"description":"Investigate rendering","checkout":{"kind":"main"},
+    let draft = fx
+        .runtime
+        .command(
+            "project".into(),
+            request(
+                "draft",
+                "tasks.create",
+                json!("project"),
+                json!("0"),
+                json!({"description":"Investigate rendering","checkout":{"kind":"main"},
             "settings":{"model":"xr_manual","effort":"","mode":"development",
                 "language":"en","coordinator":{"mode":"auto","strategy":"balanced",
                     "adaptiveEscalation":true}}}),
-    )).await.unwrap();
-    fx.routes.auto_route_unavailable.store(true, Ordering::SeqCst);
-    let result = fx.runtime.command("project".into(), request(
-        "start", "tasks.start", draft["target"].clone(), draft["entityVersion"].clone(), json!({}),
-    )).await;
-    assert!(result.unwrap_err().to_string().contains("auto_route_unavailable"));
+            ),
+        )
+        .await
+        .unwrap();
+    fx.routes
+        .auto_route_unavailable
+        .store(true, Ordering::SeqCst);
+    let result = fx
+        .runtime
+        .command(
+            "project".into(),
+            request(
+                "start",
+                "tasks.start",
+                draft["target"].clone(),
+                draft["entityVersion"].clone(),
+                json!({}),
+            ),
+        )
+        .await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("auto_route_unavailable"));
     assert!(fx.events("NATIVE_TASK_STARTED").await.is_empty());
     fx.close().await;
 }
@@ -993,19 +1066,27 @@ async fn an_authentication_retry_of_an_auto_coordinator_uses_the_availability_de
     assert_eq!(holds.len(), 1, "{holds:?}");
     assert_eq!(holds[0]["connection_id"], "fixture");
     assert_eq!(holds[0]["reason"], "engine_authentication_required");
-    assert!(holds[0]["model"].is_null(), "the account, not one model, is ruled out");
+    assert!(
+        holds[0]["model"].is_null(),
+        "the account, not one model, is ruled out"
+    );
     let moved = fx.events("NATIVE_COORDINATOR_ESCALATED").await;
     assert_eq!(moved.len(), 1);
-    assert_eq!((moved[0]["auto"].clone(), moved[0]["kind"].clone()), (json!(true), json!("availability")));
+    assert_eq!(
+        (moved[0]["auto"].clone(), moved[0]["kind"].clone()),
+        (json!(true), json!("availability"))
+    );
     assert_eq!(fx.model().await, "xr_fallback");
-    assert!(fx.events("ROUTE_UNAVAILABLE").await.is_empty(), "the hold is local to the decision");
+    assert!(
+        fx.events("ROUTE_UNAVAILABLE").await.is_empty(),
+        "the hold is local to the decision"
+    );
     fx.close().await;
 
     // No allowed route keeps the requirement: no substitute, the gap is recorded.
     let fx = fixture(true, true).await;
     assert_eq!(fx.resolved("balanced", true).await, "xr_balanced_1");
-    *fx.routes.decision.lock().unwrap() =
-        json!({"accepted":false,"code":"no_adequate_fallback"});
+    *fx.routes.decision.lock().unwrap() = json!({"accepted":false,"code":"no_adequate_fallback"});
     let none = fx
         .runtime
         .escalate_coordinator(TASK, &session(&fx.root, "xr_balanced_1"), "authentication")
@@ -1013,7 +1094,10 @@ async fn an_authentication_retry_of_an_auto_coordinator_uses_the_availability_de
         .unwrap();
     assert!(none.is_none());
     assert!(fx.events("NATIVE_COORDINATOR_ESCALATED").await.is_empty());
-    assert_eq!(codes(&fx.events("COORDINATOR_ROUTE_REFUSED").await), ["no_adequate_fallback"]);
+    assert_eq!(
+        codes(&fx.events("COORDINATOR_ROUTE_REFUSED").await),
+        ["no_adequate_fallback"]
+    );
     assert_eq!(fx.model().await, "xr_balanced_1");
     fx.close().await;
 
@@ -1037,7 +1121,11 @@ async fn an_authentication_retry_of_an_auto_coordinator_uses_the_availability_de
 async fn an_unresolvable_auto_pin_recovers_through_the_decision_not_the_manual_route() {
     let fx = fixture(true, true).await;
     assert_eq!(fx.resolved("balanced", true).await, "xr_balanced_1");
-    fx.routes.unresolvable.lock().unwrap().push("xr_balanced_1".into());
+    fx.routes
+        .unresolvable
+        .lock()
+        .unwrap()
+        .push("xr_balanced_1".into());
     *fx.routes.decision.lock().unwrap() = fallback();
     assert_eq!(fx.model().await, "xr_fallback", "not the manual route");
     let asks = fx.routes.asks.lock().unwrap().clone();
@@ -1048,9 +1136,12 @@ async fn an_unresolvable_auto_pin_recovers_through_the_decision_not_the_manual_r
 
     let fx = fixture(true, true).await;
     assert_eq!(fx.resolved("balanced", true).await, "xr_balanced_1");
-    fx.routes.unresolvable.lock().unwrap().push("xr_balanced_1".into());
-    *fx.routes.decision.lock().unwrap() =
-        json!({"accepted":false,"code":"no_adequate_fallback"});
+    fx.routes
+        .unresolvable
+        .lock()
+        .unwrap()
+        .push("xr_balanced_1".into());
+    *fx.routes.decision.lock().unwrap() = json!({"accepted":false,"code":"no_adequate_fallback"});
     let error = fx
         .runtime
         .coordinator_route(TASK, None)
@@ -1121,9 +1212,16 @@ async fn a_hold_landing_before_the_provisional_pin_is_written_leaves_it_unrecord
     // Give a (wrongly) recorded provisional pin the time to show up.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let pins = fx.events("NATIVE_COORDINATOR_ROUTE").await;
-    assert_eq!(pins.len(), 1, "only the classified pin is recorded: {pins:?}");
+    assert_eq!(
+        pins.len(),
+        1,
+        "only the classified pin is recorded: {pins:?}"
+    );
     assert_eq!(pins[0]["resolution"]["source"], "auto_fallback");
-    assert_eq!(pins[0]["route_id"], "xr_balanced_1_viable", "decided on the new hold");
+    assert_eq!(
+        pins[0]["route_id"], "xr_balanced_1_viable",
+        "decided on the new hold"
+    );
     fx.close().await;
 }
 
@@ -1135,7 +1233,9 @@ async fn a_hold_landing_before_the_provisional_pin_is_written_leaves_it_unrecord
 async fn an_auto_task_without_a_route_never_runs_on_its_manual_route() {
     let fx = fixture(true, true).await;
     fx.settings("auto", "balanced", true).await;
-    fx.routes.auto_route_unavailable.store(true, Ordering::SeqCst);
+    fx.routes
+        .auto_route_unavailable
+        .store(true, Ordering::SeqCst);
     let error = fx
         .runtime
         .coordinator_route(TASK, None)
@@ -1145,10 +1245,14 @@ async fn an_auto_task_without_a_route_never_runs_on_its_manual_route() {
     assert_eq!(error.code(), "auto_route_unavailable");
     assert!(fx.events("NATIVE_COORDINATOR_ROUTE").await.is_empty());
     // The reason is a typed route block: the task pauses on it and retries.
-    assert!(cortex_core::lifecycle::automatic::route_blocked(error.code()));
+    assert!(cortex_core::lifecycle::automatic::route_blocked(
+        error.code()
+    ));
 
     // The holds clear: the same call resolves an Auto route (the viable control).
-    fx.routes.auto_route_unavailable.store(false, Ordering::SeqCst);
+    fx.routes
+        .auto_route_unavailable
+        .store(false, Ordering::SeqCst);
     let route = fx.runtime.coordinator_route(TASK, None).await.unwrap();
     assert_ne!(route.model, "xr_manual");
     assert!(route.model.starts_with("xr_balanced_"), "{}", route.model);
@@ -1159,12 +1263,16 @@ async fn an_auto_task_without_a_route_never_runs_on_its_manual_route() {
 /// The settings of an automatic sprint member: a route the runtime chose from
 /// the declared complexity, or an explicit owner choice (no `sprintRoute`).
 async fn member(fx: &Fixture, automatic: bool) {
-    let mut settings = json!({"model":"xr_manual","effort":"","mode":"development","language":"en"});
+    let mut settings =
+        json!({"model":"xr_manual","effort":"","mode":"development","language":"en"});
     if automatic {
         settings["sprintRoute"] = json!({"origin":"automatic","complexity":"high"});
     }
-    fx.event("NATIVE_TASK_SETTINGS", json!({"settings":settings,"activation":"initial"}))
-        .await;
+    fx.event(
+        "NATIVE_TASK_SETTINGS",
+        json!({"settings":settings,"activation":"initial"}),
+    )
+    .await;
 }
 
 /// A held route of an automatic sprint member is replaced, at dispatch, by the
@@ -1181,17 +1289,27 @@ async fn a_held_automatic_sprint_member_moves_to_a_sufficient_route_at_dispatch(
     assert_eq!(fx.checkpoint().await, None);
     assert!(fx.routes.sprint_calls.lock().unwrap().is_empty());
 
-    fx.routes.held_models.lock().unwrap().push("xr_manual".into());
+    fx.routes
+        .held_models
+        .lock()
+        .unwrap()
+        .push("xr_manual".into());
     let note = fx.checkpoint().await.expect("the held route is replaced");
     assert!(note.contains("xr_sprint_high_ok"), "{note}");
     let calls = fx.routes.sprint_calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0, "high", "the declared complexity is the requirement");
+    assert_eq!(
+        calls[0].0, "high",
+        "the declared complexity is the requirement"
+    );
     // The route actually loaded for the next coordinator session.
     assert_eq!(fx.model().await, "xr_sprint_high_ok");
     let moved = fx.events("NATIVE_COORDINATOR_ESCALATED").await;
     assert_eq!(moved.len(), 1);
-    assert_eq!((moved[0]["auto"].clone(), moved[0]["kind"].clone()), (json!(true), json!("availability")));
+    assert_eq!(
+        (moved[0]["auto"].clone(), moved[0]["kind"].clone()),
+        (json!(true), json!("availability"))
+    );
     // No manual alternate and no Auto escalation decision was consulted.
     assert!(fx.routes.asks.lock().unwrap().is_empty());
     // The moved route is current: the next checkpoint finds nothing to do.
@@ -1211,7 +1329,11 @@ async fn a_held_automatic_sprint_member_moves_to_a_sufficient_route_at_dispatch(
         .expect("a sufficient route exists");
     assert_eq!(alternate.model, "xr_sprint_high_ok");
     let calls = fx.routes.sprint_calls.lock().unwrap().clone();
-    assert_eq!(calls[0].1.len(), 1, "the failed route joined the holds: {calls:?}");
+    assert_eq!(
+        calls[0].1.len(),
+        1,
+        "the failed route joined the holds: {calls:?}"
+    );
     assert_eq!(fx.model().await, "xr_sprint_high_ok");
     fx.close().await;
 }
@@ -1224,7 +1346,11 @@ async fn an_automatic_sprint_member_never_takes_an_insufficient_route() {
     let fx = fixture(true, true).await;
     member(&fx, true).await;
     fx.routes.sprint_sufficient.store(false, Ordering::SeqCst);
-    fx.routes.held_models.lock().unwrap().push("xr_manual".into());
+    fx.routes
+        .held_models
+        .lock()
+        .unwrap()
+        .push("xr_manual".into());
     assert_eq!(fx.checkpoint().await, None);
     assert!(fx.events("NATIVE_COORDINATOR_ESCALATED").await.is_empty());
     assert_eq!(fx.model().await, "xr_manual");
@@ -1241,7 +1367,11 @@ async fn an_automatic_sprint_member_never_takes_an_insufficient_route() {
     let fx = fixture(true, true).await;
     member(&fx, false).await;
     assert_eq!(fx.state().await.sprint, None);
-    fx.routes.held_models.lock().unwrap().push("xr_manual".into());
+    fx.routes
+        .held_models
+        .lock()
+        .unwrap()
+        .push("xr_manual".into());
     assert_eq!(fx.checkpoint().await, None);
     assert!(fx.routes.sprint_calls.lock().unwrap().is_empty());
     assert!(fx.events("NATIVE_COORDINATOR_ESCALATED").await.is_empty());
@@ -1349,7 +1479,9 @@ async fn start_auto(fx: &Fixture) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_classified_route_below_the_requirement_never_runs_and_is_decided_again() {
     let fx = fixture(true, false).await;
-    fx.routes.classified_insufficient.store(true, Ordering::SeqCst);
+    fx.routes
+        .classified_insufficient
+        .store(true, Ordering::SeqCst);
     let task = start_auto(&fx).await;
     let pins = fx.events("NATIVE_COORDINATOR_ROUTE").await;
     assert_eq!(pins[0]["resolution"]["source"], "auto_provisional");
@@ -1362,19 +1494,26 @@ async fn a_classified_route_below_the_requirement_never_runs_and_is_decided_agai
         .err()
         .expect("the insufficient pair is not a route to run");
     assert_eq!(error.code(), "auto_route_unavailable");
-    assert!(cortex_core::lifecycle::automatic::route_blocked(error.code()));
+    assert!(cortex_core::lifecycle::automatic::route_blocked(
+        error.code()
+    ));
     assert!(fx.events("NATIVE_COORDINATOR_ESCALATED").await.is_empty());
     assert_eq!(fx.events("NATIVE_COORDINATOR_ROUTE").await.len(), 2);
 
     // A covering route is available now: the recorded classification is decided
     // again (its source says it was not classified anew) and that route runs.
-    fx.routes.classified_insufficient.store(false, Ordering::SeqCst);
+    fx.routes
+        .classified_insufficient
+        .store(false, Ordering::SeqCst);
     let route = fx.runtime.coordinator_route(&task, None).await.unwrap();
     assert!(route.model.starts_with("xr_balanced_"), "{}", route.model);
     assert_ne!(route.model, "xr_balanced_0", "not the provisional route");
     let pins = fx.events("NATIVE_COORDINATOR_ROUTE").await;
     assert_eq!(pins.len(), 3, "{pins:?}");
-    assert_eq!(pins[2]["resolution"]["source"], pins[1]["resolution"]["source"]);
+    assert_eq!(
+        pins[2]["resolution"]["source"],
+        pins[1]["resolution"]["source"]
+    );
     assert_eq!(
         pins[2]["resolution"]["classification"],
         pins[1]["resolution"]["classification"]
@@ -1388,7 +1527,9 @@ async fn a_classified_route_below_the_requirement_never_runs_and_is_decided_agai
 #[tokio::test(flavor = "multi_thread")]
 async fn an_insufficient_provisional_pin_neither_refuses_start_nor_runs() {
     let fx = fixture(true, false).await;
-    fx.routes.provisional_insufficient.store(true, Ordering::SeqCst);
+    fx.routes
+        .provisional_insufficient
+        .store(true, Ordering::SeqCst);
     let task = start_auto(&fx).await;
     let pins = fx.events("NATIVE_COORDINATOR_ROUTE").await;
     assert_eq!(pins[0]["resolution"]["source"], "auto_provisional");
@@ -1414,7 +1555,12 @@ async fn a_provisional_route_never_runs_after_the_classified_decision_finds_none
     assert!(pins[1]["route_id"].is_null(), "{pins:?}");
     assert!(pins[1]["resolution"]["selection"].is_null());
     assert!(pins[1]["resolution"]["classification"].is_object());
-    let error = fx.runtime.coordinator_route(&task, None).await.err().expect("stops");
+    let error = fx
+        .runtime
+        .coordinator_route(&task, None)
+        .await
+        .err()
+        .expect("stops");
     assert_eq!(error.code(), "auto_route_unavailable");
 
     fx.routes.classified_none.store(false, Ordering::SeqCst);
@@ -1438,8 +1584,15 @@ async fn a_manual_pin_under_auto_settings_is_not_an_automatic_route() {
         json!({"route_id":"xr_manual","parameters":{}}),
     )
     .await;
-    fx.routes.auto_route_unavailable.store(true, Ordering::SeqCst);
-    let error = fx.runtime.coordinator_route(TASK, None).await.err().expect("stops");
+    fx.routes
+        .auto_route_unavailable
+        .store(true, Ordering::SeqCst);
+    let error = fx
+        .runtime
+        .coordinator_route(TASK, None)
+        .await
+        .err()
+        .expect("stops");
     assert_eq!(error.code(), "auto_route_unavailable");
     let current = session(&fx.root, "xr_manual");
     assert!(fx
@@ -1452,7 +1605,9 @@ async fn a_manual_pin_under_auto_settings_is_not_an_automatic_route() {
     assert!(fx.events("NATIVE_COORDINATOR_ESCALATED").await.is_empty());
 
     // The viable control: the policy resolves the task itself.
-    fx.routes.auto_route_unavailable.store(false, Ordering::SeqCst);
+    fx.routes
+        .auto_route_unavailable
+        .store(false, Ordering::SeqCst);
     let route = fx.runtime.coordinator_route(TASK, None).await.unwrap();
     assert!(route.model.starts_with("xr_balanced_"), "{}", route.model);
     fx.close().await;
@@ -1464,10 +1619,19 @@ async fn the_start_route_follows_the_policy_for_auto_and_for_unbound_sprint_memb
     let fx = fixture(true, false).await;
     let auto = json!({"model":"xr_manual","effort":"","mode":"development","language":"en",
         "coordinator":{"mode":"auto","strategy":"balanced","adaptiveEscalation":true}});
-    fx.routes.auto_route_unavailable.store(true, Ordering::SeqCst);
-    let refused = fx.runtime.start_route(Some(&auto)).await.err().expect("refused");
+    fx.routes
+        .auto_route_unavailable
+        .store(true, Ordering::SeqCst);
+    let refused = fx
+        .runtime
+        .start_route(Some(&auto))
+        .await
+        .err()
+        .expect("refused");
     assert_eq!(refused.code(), "auto_route_unavailable");
-    fx.routes.auto_route_unavailable.store(false, Ordering::SeqCst);
+    fx.routes
+        .auto_route_unavailable
+        .store(false, Ordering::SeqCst);
     let start = fx.runtime.start_route(Some(&auto)).await.unwrap();
     assert_eq!(start.route.model, "xr_balanced_0");
     assert!(start.pin.is_some() && start.decided_on.is_some());
@@ -1483,7 +1647,12 @@ async fn the_start_route_follows_the_policy_for_auto_and_for_unbound_sprint_memb
     let member = json!({"mode":"auto","language":"en",
         "sprintRoute":{"origin":"automatic","complexity":"high"}});
     fx.routes.sprint_sufficient.store(false, Ordering::SeqCst);
-    let refused = fx.runtime.start_route(Some(&member)).await.err().expect("refused");
+    let refused = fx
+        .runtime
+        .start_route(Some(&member))
+        .await
+        .err()
+        .expect("refused");
     assert_eq!(refused.code(), "auto_route_unavailable");
     fx.routes.sprint_sufficient.store(true, Ordering::SeqCst);
     let start = fx.runtime.start_route(Some(&member)).await.unwrap();
@@ -1508,7 +1677,12 @@ async fn an_unbound_automatic_sprint_member_is_routed_at_dispatch_or_stops() {
     .await;
     assert_eq!(fx.state().await.sprint.as_deref(), Some("high"));
     fx.routes.sprint_sufficient.store(false, Ordering::SeqCst);
-    let error = fx.runtime.coordinator_route(TASK, None).await.err().expect("stops");
+    let error = fx
+        .runtime
+        .coordinator_route(TASK, None)
+        .await
+        .err()
+        .expect("stops");
     assert_eq!(error.code(), "auto_route_unavailable");
     assert!(fx.events("NATIVE_COORDINATOR_ESCALATED").await.is_empty());
 

@@ -16,7 +16,10 @@ use std::{collections::BTreeSet, os::unix::fs::MetadataExt, path::Path};
 mod coordination;
 pub mod peer_task_wait;
 pub mod peer_yield;
-pub use coordination::{handoff_pending as shared_file_handoff_pending, incoming_proposals, shared_file_coordination, SHARED_FILE_COORDINATION};
+pub use coordination::{
+    handoff_pending as shared_file_handoff_pending, incoming_proposals, shared_file_coordination,
+    SHARED_FILE_COORDINATION,
+};
 pub use peer_yield::peer_pending_turn;
 mod peer;
 pub use peer::{
@@ -112,6 +115,74 @@ fn prefix_overlaps((a, aw): &(String, bool), (b, bw): &(String, bool)) -> bool {
 pub fn overlaps(left: &str, right: &str) -> bool {
     prefix_overlaps(&scope_prefix(left), &scope_prefix(right))
 }
+/// One-way containment, never the scheduler's symmetric conflict approximation.
+/// Literal paths include descendants; '*' and '?' match within a component;
+/// a whole '**' component matches zero or more components. Brackets are literal.
+pub fn scope_covers(scope: &str, path: &str) -> bool {
+    if scope == "." {
+        return true;
+    }
+    if scope.starts_with('/') || scope.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        return false;
+    }
+    if !scope.contains(['*', '?']) {
+        return Path::new(path).starts_with(scope);
+    }
+    scope_pattern_matches(scope, path, false)
+}
+
+fn scope_pattern_matches(scope: &str, path: &str, descendant: bool) -> bool {
+    let parts: Vec<_> = path.split('/').collect();
+    let mut reachable = vec![false; parts.len() + 1];
+    reachable[0] = true;
+    for pattern in scope.split('/') {
+        // Once the concrete path prefix has matched, remaining pattern
+        // components can name descendants of that path.
+        if descendant && reachable[parts.len()] {
+            return true;
+        }
+        if pattern == "**" {
+            for n in 0..parts.len() {
+                reachable[n + 1] |= reachable[n];
+            }
+        } else {
+            for n in (0..parts.len()).rev() {
+                reachable[n + 1] = reachable[n] && segment_matches(pattern, parts[n]);
+            }
+            reachable[0] = false;
+        }
+    }
+    reachable[parts.len()]
+}
+
+pub(crate) fn scope_intersects_literal(scope: &str, file: &Path) -> bool {
+    if !scope.contains(['*', '?']) {
+        let path = Path::new(scope);
+        return file.starts_with(path) || path.starts_with(file);
+    }
+    file.to_str()
+        .is_none_or(|file| scope_pattern_matches(scope, file, true))
+}
+
+fn segment_matches(pattern: &str, segment: &str) -> bool {
+    let chars: Vec<_> = segment.chars().collect();
+    let mut reachable = vec![false; chars.len() + 1];
+    reachable[0] = true;
+    for ch in pattern.chars() {
+        if ch == '*' {
+            for n in 0..chars.len() {
+                reachable[n + 1] |= reachable[n];
+            }
+        } else {
+            for n in (0..chars.len()).rev() {
+                reachable[n + 1] = reachable[n] && (ch == '?' || ch == chars[n]);
+            }
+            reachable[0] = false;
+        }
+    }
+    reachable[chars.len()]
+}
+
 fn strings(v: &Value) -> CoreResult<Vec<String>> {
     v.as_array()
         .ok_or(CoreError::Refused("invalid_scope"))?
@@ -157,6 +228,13 @@ pub(crate) fn file_write_holder(
 ) -> CoreResult<Option<String>> {
     let file = root.join(path);
     let checkout = root.to_str().ok_or(CoreError::Refused("invalid_project"))?;
+    if let Some(task) =
+        crate::workspace::worktrees::assignments::integration_overlaps(db, checkout, |changed| {
+            file.starts_with(changed) || changed.starts_with(&file)
+        })?
+    {
+        return Ok(Some(task));
+    }
     if let Some((task, _)) = review_holders(db, None, checkout, None, None, |held| {
         file.starts_with(held) || held.starts_with(&file)
     })? {
@@ -406,6 +484,19 @@ fn holdings_tx(db: &Connection) -> CoreResult<Vec<Holding>> {
     }
     Ok(out)
 }
+pub fn snapshot_verification_only(db: &Connection, task: &str) -> CoreResult<bool> {
+    let Some(plan) = crate::lifecycle::plan::plan_in_force(db, task)? else {
+        return Ok(false);
+    };
+    let Some(commands) = plan["verification"].as_array() else {
+        return Ok(false);
+    };
+    Ok(!commands.is_empty()
+        && commands
+            .iter()
+            .all(|argv| argv[0] == "cortex-verify-container"))
+}
+
 enum ReviewCheckout {
     Entry,
     Holder,
@@ -437,6 +528,12 @@ fn review_paths(
                 )
                 .optional()?;
             if let Some((node, assignment, checkout_bound)) = review {
+                if let Some(assignment) = &assignment {
+                    if crate::workspace::worktrees::assignments::review_bound(db, task, assignment)?
+                    {
+                        return Ok(Vec::new());
+                    }
+                }
                 if sprint_planning::is_plan_review(&node) {
                     if matches!(purpose, ReviewCheckout::Entry) {
                         return Ok(Vec::new());
@@ -467,7 +564,11 @@ fn review_paths(
                 }
             }
         }
-        // Host check commands may read any part of the checkout.
+        // The container route refuses unrecognized shapes before launching and
+        // checks sealed inputs independently of the live writer. Mixed plans
+        // keep the normal checkout hold for their opaque host commands.
+        "VERIFYING" if snapshot_verification_only(db, task)? => return Ok(Vec::new()),
+        // Host commands and reconciliation may read any part of the checkout.
         "VERIFYING" | "RECONCILING" | "ANSWER_READY" => {
             return Ok(if sprint_planning::uses_runtime_verification(db, task)? {
                 Vec::new()
@@ -488,19 +589,37 @@ fn review_paths(
 
 /// A live writer of a scoped result can still alter its canonical paths,
 /// including through later integration of an isolated checkout.
-pub(crate) fn outcome_write_pending(db: &Connection, task: &str, scope: &[String]) -> CoreResult<bool> {
+pub(crate) fn outcome_write_pending(
+    db: &Connection,
+    task: &str,
+    scope: &[String],
+) -> CoreResult<bool> {
     let root = root_tx(db, task)?;
     let paths = absolute(&root, scope);
+    if crate::workspace::worktrees::assignments::integration_overlaps(db, &root, |changed| {
+        paths
+            .iter()
+            .any(|path| scope_intersects_literal(path, changed))
+    })?
+    .is_some()
+    {
+        return Ok(true);
+    }
     if owner_blocker_tx(db, &root, &paths)?.is_some() {
         return Ok(true);
     }
     for holding in holdings_tx(db)? {
-        let Some(held_root) = holding.root.as_deref() else { continue };
+        let Some(held_root) = holding.root.as_deref() else {
+            continue;
+        };
         if held_root != root && root_tx(db, &holding.task)? != root {
             continue;
         }
         let held = absolute(held_root, scope);
-        if held.iter().any(|path| holding.paths.iter().any(|writer| overlaps(writer, path))) {
+        if held
+            .iter()
+            .any(|path| holding.paths.iter().any(|writer| overlaps(writer, path)))
+        {
             return Ok(true);
         }
     }
@@ -519,7 +638,9 @@ fn scoped_review_holder(
          WHERE t.state='EXECUTING' AND n.revision=t.revision AND n.stage='outcome_review'
            AND n.status='running' AND coalesce(w.workspace_root,b.project_root)=?",
     )?;
-    let rows = query.query_map([root], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)))?;
+    let rows = query.query_map([root], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
     for row in rows {
         let (task, relative) = row?;
         let path = Path::new(root).join(relative);
@@ -555,6 +676,40 @@ fn review_holder_for_node(
     review_holders(db, Some(task), root, None, Some(node), |held| {
         paths.iter().any(|scope| overlaps_file(scope, held))
     })
+}
+
+/// Whether an independent task prevents a claim in the ordinary checkout.
+/// Integration independently rechecks the destination before applying.
+pub(crate) fn ordinary_isolation_blocker(
+    db: &Connection,
+    task: &str,
+    node: &str,
+    root: &str,
+    scope: &[String],
+) -> CoreResult<bool> {
+    let paths = absolute(root, scope);
+    if scoped_review_holder(db, root, &paths)?.is_some_and(|(holder, _)| holder != task)
+        || review_holder_for_node(db, task, node, root, &paths)?.is_some()
+        || crate::workspace::worktrees::assignments::integration_overlaps(db, root, |changed| {
+            paths
+                .iter()
+                .any(|path| scope_intersects_literal(path, changed))
+        })?
+        .is_some()
+    {
+        return Ok(true);
+    }
+    for holding in holdings_tx(db)? {
+        if holding.task != task
+            && paths
+                .iter()
+                .any(|path| holding.paths.iter().any(|held| overlaps(path, held)))
+            && root_tx(db, &holding.task)? == root
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn review_holders(
@@ -594,6 +749,11 @@ fn review_holders(
     for row in rows {
         let (candidate, state, revision) = row?;
         if state == "EXECUTING" {
+            // These writers must integrate before review can bind the
+            // destination. Reserving it here can deadlock two integrations.
+            if crate::workspace::worktrees::assignments::ordinary_unsettled(db, &candidate)? {
+                continue;
+            }
             if let Some(task) = task {
                 if crate::workspace::worktrees::assignments::sprint::review_waits_on_batch(
                     db, &candidate, task,
@@ -617,6 +777,16 @@ fn review_holders(
             .collect();
         if overlapping.is_empty() {
             continue;
+        }
+        // The destination is already reserved by this integration's committed
+        // intent. A newly queued review must wait for that intent to settle.
+        if let Some(task) = task {
+            if crate::workspace::worktrees::assignments::integration_holder(db, root)?.as_deref()
+                == Some(task)
+                && review_not_admitted(db, &candidate, &state, revision)?
+            {
+                continue;
+            }
         }
         // A queued review has priority over new writers. It cannot require
         // an existing writer to release the very scope it is waiting for
@@ -655,6 +825,24 @@ fn review_not_admitted(
     state: &str,
     revision: i64,
 ) -> CoreResult<bool> {
+    if state == "VERIFYING" {
+        return Ok(db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM runtime_requests i
+             WHERE i.task_id=?1 AND i.actor='native-verifier'
+               AND i.operation='native_verification_intent'
+               AND json_extract(i.result_json,'$.revision')=?2
+               AND NOT EXISTS(SELECT 1 FROM runtime_requests f WHERE f.task_id=i.task_id
+                   AND f.actor='native-verifier-finish' AND f.request_key=i.request_key
+                   AND f.operation='native_verification_finished'))",
+            (task, revision),
+            |row| row.get(0),
+        )?);
+    }
+    if matches!(state, "RECONCILING" | "ANSWER_READY") && snapshot_verification_only(db, task)? {
+        // A sealed run can transition while a canonical writer is still active.
+        // That earlier writer must be able to finish or expand its reservation.
+        return Ok(true);
+    }
     if !matches!(state, "EXECUTING" | "REVIEWING") {
         return Ok(false);
     }
@@ -683,6 +871,7 @@ pub(crate) fn require_assignment_integration(
 ) -> CoreResult<()> {
     if root_tx(db, task)? != root
         || review_holder_tx(db, task, &absolute(root, scope))?.is_some()
+        || integration_blocks_paths(db, task, root, &absolute(root, scope))?
         || holdings_tx(db)?
             .iter()
             .any(|h| h.root.as_deref() == Some(root))
@@ -691,6 +880,53 @@ pub(crate) fn require_assignment_integration(
         return crate::error::refuse("assignment_worktree_target_busy");
     }
     Ok(())
+}
+
+/// Ordinary integration verifies and applies only these concrete paths.
+pub(crate) fn require_ordinary_assignment_integration(
+    db: &Connection,
+    task: &str,
+    root: &str,
+    scope: &[String],
+) -> CoreResult<()> {
+    let paths = absolute(root, scope);
+    if root_tx(db, task)? != root
+        || review_holder_tx(db, task, &paths)?.is_some()
+        || integration_blocks_paths(db, task, root, &paths)?
+        || holdings_tx(db)?.iter().any(|holding| {
+            holding.root.as_deref() == Some(root)
+                && holding.paths.iter().any(|held| {
+                    paths
+                        .iter()
+                        .any(|path| scope_intersects_literal(held, Path::new(path)))
+                })
+        })
+        || owner_blocker_tx(db, root, &paths)?.is_some()
+    {
+        return crate::error::refuse("assignment_worktree_target_busy");
+    }
+    Ok(())
+}
+
+fn integration_blocks_paths(
+    db: &Connection,
+    task: &str,
+    root: &str,
+    paths: &[String],
+) -> CoreResult<bool> {
+    Ok(
+        crate::workspace::worktrees::assignments::integration_overlaps_except(
+            db,
+            root,
+            Some(task),
+            |changed| {
+                paths
+                    .iter()
+                    .any(|path| scope_intersects_literal(path, changed))
+            },
+        )?
+        .is_some(),
+    )
 }
 
 /// Check before entering review, in the transaction that reserves its inputs.
@@ -706,7 +942,7 @@ pub fn review_writer_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>
         if let Some(peer) = crate::workspace::worktrees::assignments::sprint::review_peer(db, task)?
         {
             return Ok(Some(
-                json!({"node":"review","holder_task":peer,"paths":[root]}),
+                json!({"node":"review","holder_task":peer,"paths":[],"sprint_settlement":true}),
             ));
         }
     }
@@ -718,7 +954,13 @@ pub fn review_writer_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>
             json!({"node":"review","holder_task":holder,"paths":paths}),
         ));
     }
-    if let Some(holder) = crate::workspace::worktrees::assignments::integration_holder(db, &root)? {
+    if let Some(holder) =
+        crate::workspace::worktrees::assignments::integration_overlaps(db, &root, |changed| {
+            paths
+                .iter()
+                .any(|path| scope_intersects_literal(path, changed))
+        })?
+    {
         return Ok(Some(
             json!({"node":"review","holder_task":holder,"paths":[root]}),
         ));
@@ -753,6 +995,40 @@ pub fn review_writer_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>
         }
     }
     Ok(None)
+}
+
+/// A reviewer in a private checkout can work while a canonical writer is
+/// active. Owner leases and other ordering barriers use their normal admission.
+pub fn review_snapshot_candidate(db: &Connection, task: &str) -> CoreResult<bool> {
+    let (state, revision): (String, i64) = db.query_row(
+        "SELECT state,revision FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if !matches!(state.as_str(), "EXECUTING" | "REVIEWING")
+        || sprint_planning::enabled(db, task)?
+        || crate::lifecycle::plan::plan_in_force(db, task)?
+            .is_some_and(|p| p.get("private_handoff_review").is_some())
+    {
+        return Ok(false);
+    }
+    let (deferrals, source_changes): (i64, i64) = db.query_row(
+        "SELECT count(*), count(*) FILTER(WHERE json_extract(payload_json,'$.reason')='review_worktree_source_changed')
+         FROM runtime_events WHERE task_id=? AND actor='runtime'
+           AND type='REVIEW_WORKTREE_DEFERRED' AND json_extract(payload_json,'$.revision')=?",
+        (task, revision),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    // A changed source invalidates that copy before launch. Give this revision
+    // one new capture while the current canonical writer still holds its gate.
+    if deferrals > 0 && (deferrals != 1 || source_changes != 1) {
+        return Ok(false);
+    }
+    let root = root_tx(db, task)?;
+    if !Path::new(&root).join(".git").exists() {
+        return Ok(false);
+    }
+    Ok(review_writer_tx(db, task)?.is_some_and(|blocker| blocker["holder_assignment"].is_string()))
 }
 /// Explain contention at intake. Reservations are still granted by the
 /// transactional claim path because a current holder can change at any time.
@@ -1057,19 +1333,35 @@ pub fn ready_retry_deadline_tx(
 
 impl SchedulingPolicy for NativePolicy {
     fn may_claim(&self, db: &Transaction<'_>, task: &str, node: &str) -> CoreResult<bool> {
-        self.may_claim_with_checkout(db, task, node, false, None)
+        self.may_claim_scoped(db, task, node, ClaimCheckout::Canonical, &[])
     }
 }
+
+#[derive(Clone, Copy)]
+enum ClaimCheckout<'a> {
+    Canonical,
+    Isolated { shared_peer: Option<&'a str> },
+    OrdinaryIsolation,
+}
+
 impl NativePolicy {
     pub(crate) fn may_claim_with_checkout(
         &self,
         db: &Transaction<'_>,
         task: &str,
         node: &str,
-        isolated: bool,
         shared_peer: Option<&str>,
     ) -> CoreResult<bool> {
-        self.may_claim_scoped(db, task, node, isolated, shared_peer, &[])
+        self.may_claim_scoped(db, task, node, ClaimCheckout::Isolated { shared_peer }, &[])
+    }
+
+    pub(crate) fn may_claim_ordinary_isolation(
+        &self,
+        db: &Transaction<'_>,
+        task: &str,
+        node: &str,
+    ) -> CoreResult<bool> {
+        self.may_claim_scoped(db, task, node, ClaimCheckout::OrdinaryIsolation, &[])
     }
 
     pub(crate) fn may_claim_with_proposals(
@@ -1079,7 +1371,7 @@ impl NativePolicy {
         node: &str,
         files: &[SharedProposalFile],
     ) -> CoreResult<bool> {
-        self.may_claim_scoped(db, task, node, false, None, files)
+        self.may_claim_scoped(db, task, node, ClaimCheckout::Canonical, files)
     }
 
     fn may_claim_scoped(
@@ -1087,20 +1379,15 @@ impl NativePolicy {
         db: &Transaction<'_>,
         task: &str,
         node: &str,
-        isolated: bool,
-        shared_peer: Option<&str>,
+        checkout: ClaimCheckout<'_>,
         proposals: &[SharedProposalFile],
     ) -> CoreResult<bool> {
+        let isolated = !matches!(checkout, ClaimCheckout::Canonical);
         let (role,stage,scope,assignment,revision):(String,String,String,Option<String>,i64)=db.query_row(
             "SELECT role,stage,scope_json,assignment_ref,revision FROM runtime_nodes WHERE task_id=? AND revision=(SELECT revision FROM runtime_tasks WHERE task_id=?) AND node_id=?",
             (task,task,node),|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         if node_retry_deadline(db, task, revision, node)?
             .is_some_and(|due| due.is_finite() && due > self.now_seconds)
-        {
-            return Ok(false);
-        }
-        if crate::workspace::worktrees::assignments::integration_holder(db, &root_tx(db, task)?)?
-            .is_some()
         {
             return Ok(false);
         }
@@ -1122,6 +1409,20 @@ impl NativePolicy {
         }
         let root = root_tx(db, task)?;
         let paths = absolute(&root, &scope);
+        if !isolated
+            && crate::workspace::worktrees::assignments::integration_overlaps(
+                db,
+                &root,
+                |changed| {
+                    paths
+                        .iter()
+                        .any(|path| scope_intersects_literal(path, changed))
+                },
+            )?
+            .is_some()
+        {
+            return Ok(false);
+        }
         let peer_blocked = if isolated {
             peer_yield::ready_beneficiary(db, task, node)?
         } else {
@@ -1130,8 +1431,10 @@ impl NativePolicy {
         if peer_blocked {
             return Ok(false);
         }
-        if !isolated && (scoped_review_holder(db, &root, &paths)?.is_some()
-            || review_holder_for_node(db, task, node, &root, &paths)?.is_some()) {
+        if !isolated
+            && (scoped_review_holder(db, &root, &paths)?.is_some()
+                || review_holder_for_node(db, task, node, &root, &paths)?.is_some())
+        {
             return Ok(false);
         }
         if owner_blocker_tx(db, &root, &paths)?.is_some() {
@@ -1140,6 +1443,26 @@ impl NativePolicy {
         for h in holdings_tx(db)? {
             if !paths.iter().any(|a| h.paths.iter().any(|b| overlaps(a, b))) {
                 continue;
+            }
+            // The reservation's paths are expressed at the logical checkout
+            // even after its holder binds a private working copy. A second
+            // ordinary copy has independent write authority until integration.
+            if matches!(checkout, ClaimCheckout::OrdinaryIsolation)
+                && h.task != task
+                && root_tx(db, &h.task)? == root
+            {
+                continue;
+            }
+            if let Some(assignment) = &h.assignment {
+                if crate::workspace::worktrees::assignments::sprint::separate_dirty_holding(
+                    db,
+                    task,
+                    &h.task,
+                    assignment,
+                    matches!(checkout, ClaimCheckout::OrdinaryIsolation),
+                )? {
+                    continue;
+                }
             }
             if isolated
                 && h.task != task
@@ -1156,7 +1479,9 @@ impl NativePolicy {
                     }
                 }
             }
-            if isolated && h.task == task && shared_peer == Some(h.node.as_str()) {
+            if h.task == task
+                && matches!(checkout, ClaimCheckout::Isolated { shared_peer: Some(peer) } if peer == h.node)
+            {
                 if let Some(assignment) = &h.assignment {
                     if crate::workspace::worktrees::assignments::shares_with(
                         db, task, assignment, node,
@@ -1171,10 +1496,18 @@ impl NativePolicy {
             return Ok(false);
         }
         for w in pending_tx(db)? {
-            let p = absolute(
-                &root_tx(db, waits::field(&w, "task_id")?)?,
-                &strings(&w["paths"])?,
-            );
+            let other = waits::field(&w, "task_id")?;
+            let other_assignment = waits::field(&w, "assignment_ref")?;
+            if crate::workspace::worktrees::assignments::sprint::separate_dirty_holding(
+                db,
+                task,
+                other,
+                other_assignment,
+                matches!(checkout, ClaimCheckout::OrdinaryIsolation),
+            )? {
+                continue;
+            }
+            let p = absolute(&root_tx(db, other)?, &strings(&w["paths"])?);
             if paths.iter().any(|a| p.iter().any(|b| overlaps(a, b))) {
                 return Ok(false);
             }
@@ -1201,7 +1534,10 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
     else {
         return Ok(None);
     };
-    if matches!(state.as_str(), "REVIEWING" | "VERIFYING") {
+    if matches!(state.as_str(), "REVIEWING" | "VERIFYING")
+        || (matches!(state.as_str(), "RECONCILING" | "ANSWER_READY")
+            && snapshot_verification_only(db, task)?)
+    {
         if let Some(conflict) = review_writer_tx(db, task)? {
             return Ok(Some(conflict));
         }
@@ -1248,10 +1584,10 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
             &effective_scope_tx(db, task, assignment.as_deref(), &scope)?,
         );
         if node_stage == "execution" {
-            use crate::workspace::worktrees::assignments::sprint::{self, Admission};
-            if let Admission::Wait(holder) = sprint::admission(db, task, revision, &node)? {
+            use crate::workspace::worktrees::assignments::sprint;
+            if let Some(holder) = sprint::admission(db, task, revision, &node)?.blocker() {
                 return Ok(Some(
-                    json!({"node":node,"holder_task":holder,"paths":paths,"sprint_settlement":true}),
+                    json!({"node":node,"holder_task":holder,"paths":[],"sprint_settlement":true}),
                 ));
             }
         }
@@ -1267,6 +1603,13 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
             })));
         }
         for h in holdings.iter().filter(|h| h.task != task) {
+            if let Some(assignment) = &h.assignment {
+                if crate::workspace::worktrees::assignments::sprint::separate_dirty_holding(
+                    db, task, &h.task, assignment, false,
+                )? {
+                    continue;
+                }
+            }
             let held: Vec<&String> = h
                 .paths
                 .iter()
@@ -1542,11 +1885,35 @@ fn predicate_tx(
         return Ok(Some("deny_write_policy"));
     }
     use crate::workspace::worktrees::assignments;
-    let holdings = holdings_tx(db)?;
+    let distinct = |other: &str, other_assignment: Option<&str>| -> CoreResult<bool> {
+        use crate::workspace::worktrees::assignments::sprint;
+        if sprint::separate_dirty_holding(db, other, task, assignment, false)? {
+            return Ok(true);
+        }
+        match other_assignment {
+            Some(other_assignment) => {
+                sprint::separate_dirty_holding(db, task, other, other_assignment, false)
+            }
+            None => Ok(false),
+        }
+    };
+    let mut holdings = holdings_tx(db)?;
+    for index in (0..holdings.len()).rev() {
+        let holding = &holdings[index];
+        if distinct(&holding.task, holding.assignment.as_deref())? {
+            holdings.remove(index);
+        }
+    }
     let added = absolute(&root, paths);
     if assignments::root_on(db, task, assignment)?.is_none()
         && !assignments::selected(db, task, assignment)?
         && (!peer_yield::permits_access(db, task, assignment, &root, &added)?
+            || assignments::integration_overlaps(db, &root, |changed| {
+                added
+                    .iter()
+                    .any(|scope| scope_intersects_literal(scope, changed))
+            })?
+            .is_some()
             || review_holders(
                 db,
                 Some(task),
@@ -1571,10 +1938,14 @@ fn predicate_tx(
     for other in &pending {
         if other["request_id"] != w["request_id"] {
             let task = waits::field(other, "task_id")?;
+            let assignment = waits::field(other, "assignment_ref")?;
+            if distinct(task, Some(assignment))? {
+                continue;
+            }
             requests.push(AccessRequest {
                 wait: other,
                 task,
-                assignment: waits::field(other, "assignment_ref")?,
+                assignment,
                 paths: absolute(&root_tx(db, task)?, &strings(&other["paths"])?),
             });
         }
@@ -1806,7 +2177,56 @@ pub fn revalidate_access_tx(db: &Transaction<'_>, w: &mut Value) -> CoreResult<(
 }
 #[cfg(test)]
 mod reviewer_policy_tests {
-    use super::read_only;
+    use super::{read_only, review_paths, ReviewCheckout};
+    use serde_json::json;
+
+    #[test]
+    fn only_a_snapshot_plan_releases_checkout_during_verification() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE runtime_tasks (task_id TEXT, plan_json TEXT);")
+            .unwrap();
+        db.execute("INSERT INTO runtime_tasks VALUES ('task', NULL)", [])
+            .unwrap();
+        let snapshot = json!(["cortex-verify-container", "sha256:example", "--", "cargo"]);
+        let live = json!(["npm", "run", "build"]);
+        for (verification, expected) in [
+            (json!([snapshot]), true),
+            (json!([live]), false),
+            (json!([snapshot, live]), false),
+        ] {
+            db.execute(
+                "UPDATE runtime_tasks SET plan_json=?",
+                [json!({"verification":verification}).to_string()],
+            )
+            .unwrap();
+            assert_eq!(
+                super::snapshot_verification_only(&db, "task").unwrap(),
+                expected
+            );
+            if expected {
+                assert!(review_paths(
+                    &db,
+                    "task",
+                    "/project",
+                    "VERIFYING",
+                    1,
+                    ReviewCheckout::Entry
+                )
+                .unwrap()
+                .is_empty());
+                assert!(review_paths(
+                    &db,
+                    "task",
+                    "/project",
+                    "VERIFYING",
+                    1,
+                    ReviewCheckout::Holder
+                )
+                .unwrap()
+                .is_empty());
+            }
+        }
+    }
     /// The review stage and the reviewer role are read-only for native edit tools,
     /// whichever stage a reviewer role is recorded under.
     #[test]

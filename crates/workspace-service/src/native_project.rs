@@ -148,7 +148,8 @@ pub(super) fn writable_for_command(
     }
     if let Some(path) = path {
         safe(path)?;
-        if policy::proposal_scope(db, &i.task, a)?.iter()
+        if policy::proposal_scope(db, &i.task, a)?
+            .iter()
             .any(|file| policy::overlaps(path, &file.path))
         {
             return Err(CoreError::Refused("shared_file_proposal_only"));
@@ -333,55 +334,7 @@ pub(super) fn effective_write_scope(
     policy::effective_scope_tx(db, &i.task, i.assignment.as_deref(), &scope)
 }
 
-/// One-way containment, never the scheduler's symmetric conflict approximation.
-/// Literal paths include descendants; '*' and '?' match within a component;
-/// a whole '**' component matches zero or more components. Brackets are literal.
-pub(super) fn scope_covers(scope: &str, path: &str) -> bool {
-    if scope == "." {
-        return true;
-    }
-    if scope.starts_with('/') || scope.split('/').any(|p| matches!(p, "" | "." | "..")) {
-        return false;
-    }
-    if !scope.contains(['*', '?']) {
-        return Path::new(path).starts_with(scope);
-    }
-    let parts: Vec<_> = path.split('/').collect();
-    let mut reachable = vec![false; parts.len() + 1];
-    reachable[0] = true;
-    for pattern in scope.split('/') {
-        if pattern == "**" {
-            for n in 0..parts.len() {
-                reachable[n + 1] |= reachable[n];
-            }
-        } else {
-            for n in (0..parts.len()).rev() {
-                reachable[n + 1] = reachable[n] && segment_matches(pattern, parts[n]);
-            }
-            reachable[0] = false;
-        }
-    }
-    reachable[parts.len()]
-}
-
-fn segment_matches(pattern: &str, segment: &str) -> bool {
-    let chars: Vec<_> = segment.chars().collect();
-    let mut reachable = vec![false; chars.len() + 1];
-    reachable[0] = true;
-    for ch in pattern.chars() {
-        if ch == '*' {
-            for n in 0..chars.len() {
-                reachable[n + 1] |= reachable[n];
-            }
-        } else {
-            for n in (0..chars.len()).rev() {
-                reachable[n + 1] = reachable[n] && (ch == '?' || ch == chars[n]);
-            }
-            reachable[0] = false;
-        }
-    }
-    reachable[chars.len()]
-}
+pub(super) use policy::scope_covers;
 
 /// Check the target against the writer's current policy. This does not
 /// replace descriptor-relative, no-follow traversal for the effect.
@@ -421,7 +374,7 @@ pub(super) fn missing_parents(
     mut check: impl FnMut(&str) -> CoreResult<()>,
 ) -> CoreResult<Vec<String>> {
     let mut missing = Vec::new();
-    for (end, _) in path.match_indices('/') {
+    for (index, (end, _)) in path.match_indices('/').enumerate() {
         let prefix = &path[..end];
         match root.join(prefix).symlink_metadata() {
             Ok(m) if m.is_dir() => {}
@@ -430,7 +383,12 @@ pub(super) fn missing_parents(
             }
             Ok(_) => return Err(CoreError::Refused("gateway_path_exists")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                check(prefix)?;
+                check(prefix).map_err(|error| match error {
+                    CoreError::Refused("write_outside_assignment_scope") => {
+                        CoreError::MissingParentOutsideAssignmentScope { depth: index + 1 }
+                    }
+                    other => other,
+                })?;
                 missing.push(prefix.to_owned());
             }
             Err(e) => return Err(e.into()),
@@ -735,22 +693,35 @@ pub(super) fn review_read_progress(
     c: &Credential,
 ) -> CoreResult<Option<(i64, i64, u64)>> {
     let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
-    let Some(assignment) = i.assignment.filter(|_| i.stage.as_deref() == Some("review")) else {
+    let Some(assignment) = i
+        .assignment
+        .filter(|_| i.stage.as_deref() == Some("review"))
+    else {
         return Ok(None);
     };
-    let packet: Option<(i64, String)> = db.query_row(
-        "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_PACKET'
+    let packet: Option<(i64, String)> = db
+        .query_row(
+            "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_PACKET'
          AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
-        (&i.task, &assignment), |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional()?;
-    let Some((id, raw)) = packet else { return Ok(None) };
+            (&i.task, &assignment),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, raw)) = packet else {
+        return Ok(None);
+    };
     let packet: Value = serde_json::from_str(&raw)?;
-    let binding: Option<(i64, String)> = db.query_row(
-        "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED'
+    let binding: Option<(i64, String)> = db
+        .query_row(
+            "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED'
          AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
-        (&i.task, &assignment), |r| Ok((r.get(0)?, r.get(1)?)),
-    ).optional()?;
-    let Some((bound, binding)) = binding else { return Ok(None) };
+            (&i.task, &assignment),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((bound, binding)) = binding else {
+        return Ok(None);
+    };
     let binding: Value = serde_json::from_str(&binding)?;
     let current_packet = if binding["rebind"].is_number() {
         id > bound && packet["refreshed_from"].is_number()
@@ -762,24 +733,40 @@ pub(super) fn review_read_progress(
     }
     let mut covered = 0u64;
     let mut seen = std::collections::BTreeSet::new();
-    let mut read = db.prepare("SELECT result_json FROM runtime_requests WHERE
-        task_id=? AND request_key=? AND actor=? AND operation='native_file_read'")?;
-    for file in packet["packet"]["changed_files"]["files"].as_array().into_iter().flatten() {
-        let Some(path) = file["path"].as_str().filter(|path| seen.insert(*path)) else { continue };
+    let mut read = db.prepare(
+        "SELECT result_json FROM runtime_requests WHERE
+        task_id=? AND request_key=? AND actor=? AND operation='native_file_read'",
+    )?;
+    for file in packet["packet"]["changed_files"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(path) = file["path"].as_str().filter(|path| seen.insert(*path)) else {
+            continue;
+        };
         if file["required"] == false || !file["current_sha256"].is_string() {
             continue;
         }
-        let receipt: Option<String> = read.query_row(
-            (&i.task, coverage_key(path), &c.channel_id), |r| r.get(0),
-        ).optional()?;
+        let receipt: Option<String> = read
+            .query_row((&i.task, coverage_key(path), &c.channel_id), |r| r.get(0))
+            .optional()?;
         let Some(raw) = receipt else { continue };
         let receipt: Value = serde_json::from_str(&raw)?;
         if receipt["sha256"] != file["current_sha256"] || receipt["observed"] != true {
             continue;
         }
         // A newly complete line outweighs its formerly partial prefix.
-        covered += receipt["lines"].as_array().map_or(0, |lines| lines.len() as u64) * (1 << 32);
-        covered += receipt["partial_lines"].as_object().into_iter().flat_map(|lines| lines.values()).filter_map(Value::as_u64).sum::<u64>();
+        covered += receipt["lines"]
+            .as_array()
+            .map_or(0, |lines| lines.len() as u64)
+            * (1 << 32);
+        covered += receipt["partial_lines"]
+            .as_object()
+            .into_iter()
+            .flat_map(|lines| lines.values())
+            .filter_map(Value::as_u64)
+            .sum::<u64>();
         covered += u64::from(receipt["complete"] == true);
     }
     Ok(Some((id, bound, covered)))
@@ -1091,18 +1078,19 @@ pub(super) fn read_dependency_file(
     if path == "." || protected(store.key().checkout_root(), path).is_some() {
         return Err(unavailable());
     }
-    let (root, expected) =
-        cortex_core::workspace::worktrees::assignments::dependency_file_binding(
-            store, db, identity, wait, path,
-        )?;
+    let (root, expected) = cortex_core::workspace::worktrees::assignments::dependency_file_binding(
+        store, db, identity, wait, path,
+    )?;
     let root = root.as_path();
-    let file = PreparedRead::capture(root, &open_project_root(root)?, path)?
-        .ok_or_else(unavailable)?;
+    let file =
+        PreparedRead::capture(root, &open_project_root(root)?, path)?.ok_or_else(unavailable)?;
     if file.hash != expected {
         return Err(CoreError::Refused("dependency_result_file_changed"));
     }
     let value = std::str::from_utf8(&file.bytes)
-        .ok().filter(|text| !text.contains('\0')).ok_or_else(unavailable)?;
+        .ok()
+        .filter(|text| !text.contains('\0'))
+        .ok_or_else(unavailable)?;
     let start = args["offset"].as_u64().unwrap_or(0) as usize;
     if !value.is_char_boundary(start) {
         return Err(CoreError::Refused("invalid_arguments"));
@@ -1861,7 +1849,10 @@ mod effective_scope_tests {
             Ok(())
         }).unwrap();
         assert_eq!(check("src/a.rs"), Some("shared_file_proposal_only"));
-        assert_eq!(check_with_scope("src/a.rs", false), Some("shared_file_proposal_only"));
+        assert_eq!(
+            check_with_scope("src/a.rs", false),
+            Some("shared_file_proposal_only")
+        );
         assert_eq!(check("src/b.rs"), None);
         store
             .write(|db| {
@@ -2994,10 +2985,11 @@ pub(super) fn execute(
         }
         _ => None,
     };
-    let error_reply = |code| {
+    let error_reply = |error: &CoreError| {
         let mut reply = match &failed_field {
-            Some(field) => crate::native_tool_errors::reply_at(code, field),
-            None => file_error(code),
+            Some(field) => crate::native_tool_errors::reply_at(error.code(), field),
+            None => crate::native_tool_errors::core_detail(error)
+                .unwrap_or_else(|| file_error(error.code())),
         };
         if let Some(page) = &page {
             if let Some(detail) = reply.get_mut("structuredContent").filter(|d| d.is_object()) {
@@ -3014,7 +3006,7 @@ pub(super) fn execute(
     if let (Err(e), Some(key)) = (&result, args["request_key"].as_str()) {
         if matches!(name, "project_write" | "project_edit") {
             let hash = digest(&serde_json::to_vec(&json!([name, args]))?);
-            let reply = error_reply(e.code());
+            let reply = error_reply(e);
             store.write(|db| {
                 let mut receipt = json!({"complete":true,"reply":reply});
                 if let Some(binding) = &binding {
@@ -3029,7 +3021,7 @@ pub(super) fn execute(
         }
     }
     match result {
-        Err(e) if failed_field.is_some() => Ok(error_reply(e.code())),
+        Err(e) if failed_field.is_some() => Ok(error_reply(&e)),
         Err(e)
             if matches!(
                 e.code(),
@@ -3149,16 +3141,20 @@ fn execute_inner(
         return Ok(denied);
     }
     let writes_entire_file = name == "project_write"
-        || args["edits"].as_array().is_some_and(|edits| {
-            edits.iter().any(|edit| edit["replace_all"] == true)
-        });
+        || args["edits"]
+            .as_array()
+            .is_some_and(|edits| edits.iter().any(|edit| edit["replace_all"] == true));
     if writes_entire_file && scoped {
         if let Some(assignment) = &i.assignment {
             let shared = store.read(|db| {
-                cortex_core::workspace::worktrees::assignments::shared_paths(db, &i.task, assignment)
+                cortex_core::workspace::worktrees::assignments::shared_paths(
+                    db, &i.task, assignment,
+                )
             })?;
             if shared.iter().any(|shared| shared == path) {
-                return Err(CoreError::Refused("assignment_shared_file_precise_edit_required"));
+                return Err(CoreError::Refused(
+                    "assignment_shared_file_precise_edit_required",
+                ));
             }
         }
     }

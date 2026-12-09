@@ -3,7 +3,7 @@
 use slint::ComponentHandle;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
-use workspace_slint_ui::reduced_motion::{STARTUP_BUDGET, apply_and_watch_from};
+use workspace_slint_ui::reduced_motion::{apply_and_watch_from, STARTUP_BUDGET};
 use workspace_slint_ui::{ConceptEWindow, MotionKind, MotionMode, MotionTokens, Theme};
 
 fn assert_preference(window: &ConceptEWindow, reduced: bool) {

@@ -480,7 +480,10 @@ pub(super) fn sprint_auto(sprint: &Value) -> Option<(&'static str, bool)> {
 /// declared complexity: a small mechanical task runs Fast, a genuinely complex or
 /// risky one Quality, everything else Balanced. A task with no declared complexity
 /// uses the strategy the owner chose for the sprint.
-pub(super) fn auto_strategy(sprint_strategy: &'static str, complexity: Option<&str>) -> &'static str {
+pub(super) fn auto_strategy(
+    sprint_strategy: &'static str,
+    complexity: Option<&str>,
+) -> &'static str {
     match complexity {
         Some("low") => "fast",
         Some("high") => "quality",
@@ -643,7 +646,9 @@ fn ordered(items: &[Value]) -> Result<Vec<Item<'_>>> {
             title,
             depends,
             complexity,
-            declared: item["complexity"].as_str().filter(|_| !item["complexity"].is_null()),
+            declared: item["complexity"]
+                .as_str()
+                .filter(|_| !item["complexity"].is_null()),
             checkout: item.get("checkout").filter(|c| !c.is_null()),
             produces: cortex_core::deliverables::outputs(item).expect("validated outputs"),
             consumes: cortex_core::deliverables::inputs(item).expect("validated inputs"),

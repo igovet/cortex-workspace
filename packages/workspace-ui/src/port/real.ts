@@ -7,9 +7,9 @@ import { ACCESS_MODES, readRemoteStatus, readSudoPrompts, capabilityOf, checksPa
 import { nativeDelta, nativeVersion } from "./native";
 import { followPage, type FollowHistory, type FollowPage, type HistoryFollowRequest } from "./history-follow";
 import { readOwnerActionReply, readOwnerActions, type OwnerActionRequests } from "@cortex/workspace-domain";
-import { applyNativeTaskDelta, nativeTaskAt as nativeTask, weeklyUsage } from "@cortex/workspace-domain";
+import { applyNativeTaskDelta, isCheckoutWait, nativeTaskAt as nativeTask, weeklyUsage } from "@cortex/workspace-domain";
 import type { NativeHistoryHead, NativeTaskDelta, NativeTaskDeltaScope, NativeTaskSnapshot, ResultTextPage } from "@cortex/workspace-domain";
-import { conversationOf, ordinal, sequenceOrder, shownFold, type Dated } from "./history";
+import { conversationOf, inertHistoryUpdate, ordinal, sequenceOrder, shownFold, type Dated } from "./history";
 import { firstWindowEntries, slowRead, type SessionReads } from "../first-view";
 import { CODE_LANGUAGE, CodeRefusal, type CodeEvent, type CodeFile, type LocalCodePort } from "../code-support";
 import { same } from "../stable";
@@ -662,8 +662,17 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     // Only a product state: `product.read` for attachments answers a list.
     if ((op === "product.read" || op === "product.board") && reply.result && !Array.isArray(reply.result) && typeof (reply.result as { tasks?: unknown }).tasks === "object") reply.result = withChosenSettings(usableProduct(reply.result as unknown as Product), began) as unknown as T;
     if (op === "product.facts" && (reply.result as { product?: Product } | undefined)?.product) {
-      const bundle = reply.result as unknown as { product: Product };
-      reply.result = { ...bundle, product: withChosenSettings(usableProduct(bundle.product), began) } as T;
+      const bundle = reply.result as unknown as { product: Omit<Product, "tasks"> & {
+        tasks: Record<string, Omit<TaskOverlay, "workerPlan"> & { workerPlan?: TaskOverlay["workerPlan"] | TaskOverlay["workerPlanSummary"] }>;
+      } };
+      const usable = usableProduct(bundle.product);
+      const product: Product = { ...usable, tasks: Object.fromEntries(
+        Object.entries(usable.tasks).map(([id, task]) => {
+          const { workerPlan, ...rest } = task;
+          return [id, workerPlan && "done" in workerPlan ? { ...rest, workerPlanSummary: workerPlan } : { ...rest, workerPlan }];
+        }),
+      ) };
+      reply.result = { ...bundle, product: withChosenSettings(product, began) } as T;
     }
     if (op === "product.read" && projectId && !(params as { attachments?: boolean } | undefined)?.attachments) rememberSprints(projectId, reply.result as Product);
     return reply.result as T;
@@ -861,7 +870,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     // Independent reads overlap; neither Git nor workers delays sending the product read.
     const [bundle, repository] = await Promise.all([
       machine<{ product: Product; workers: Worker[] }>("product.facts", id, { taskIds: only ? [...only] : scope,
-        ...(only && {scoped:true}), ...(settle ? {} : { defer: true }) }),
+        workerSummaryOnly: true, verificationSummaryOnly: true, planSummaryOnly: true, ...(only && {scoped:true}), ...(settle ? {} : { defer: true }) }),
       only ? cachedRepo : git || !cachedRepo ? repositoryFacts(id, fresh) : cachedRepo,
     ]);
     if (sourceEpoch !== nativeEpoch.get(id)) throw new BoardPending();
@@ -1159,6 +1168,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     if (next === undefined) throw new Error("The service did not confirm the conversation and its decisions together");
     if (previous !== undefined && previous !== next) throw new ConversationChanged();
   }
+  // The board and the visible conversation read the same execution independently.
+  const decisionCoverage = new WeakMap<WireDecision, HistoryCoverage>();
+  function decisionsAhead(first: WireDecision | undefined, history: HistoryCoverage | undefined) {
+    const read = first && decisionCoverage.get(first);
+    return !!read && read.generation === history?.generation && BigInt(read.highWatermark) > BigInt(history.highWatermark);
+  }
   const decisionReads = new Map<string, Promise<DecisionSnapshot>>();
   function executionDecisions(project: ProjectLocator, executionId: string): Promise<DecisionSnapshot> {
     const key = JSON.stringify([project.projectId, executionId]);
@@ -1166,6 +1181,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     if (running) return running;
     const work = (async () => {
       const items: WireDecision[] = [];
+      const generation = nativeSnapshots.get(project.projectId)?.generation;
+      let firstWatermark: string | undefined;
       let cursor: string | null = null, revision: string | undefined;
       const seen = new Set<string>();
       for (let page = 0; page < PAGE_LIMIT; page++) {
@@ -1177,6 +1194,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           throw error;
         }
         requireRevision(revision, next.decisionRevision);
+        firstWatermark ??= next.highWatermark;
         revision = next.decisionRevision;
         if (orderedConversations && next.items.some(d => d.conversationSequence === undefined || d.conversationTieBreaker === undefined)) {
           throw new Error("The service did not confirm a decision's conversation position");
@@ -1190,6 +1208,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         if (cursor === null) break;
       }
       if (cursor !== null) throw new Error("Question history exceeds the read budget");
+      if (generation && nativeVersion(firstWatermark) && nativeSnapshots.get(project.projectId)?.generation === generation) {
+        const coverage = {generation, highWatermark:firstWatermark};
+        for (const card of items) decisionCoverage.set(card, coverage);
+      }
       return { items, revision };
     })();
     decisionReads.set(key, work);
@@ -1248,11 +1270,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   type HistoryWindow = { rows: HistoryRow[]; tail: string | null; earlier: string | null; limit?: number; decisionRevision?: string;
     coverage?: HistoryCoverage; position?: string; anchors?: PageAnchor[]; later?: boolean; seekingReply?: ReplySearch };
   const pageAnchor = (rows: HistoryRow[], cursor: string | null) => rows.length && cursor ? [{sequence:rows[rows.length - 1].sequence, cursor}] : [];
-  const historyReads = new Map<string, { projectId: string; version: string; executionId: string; rows: HistoryRow[]; tail?: string | null; earlier?: string | null; limit?: number; reset?: boolean; cards?: DecisionSnapshot; pinnedCards?: ReadonlySet<string>; coverage?: HistoryCoverage; position?: string; anchors?: PageAnchor[]; later?: boolean; seekingReply?: ReplySearch }>();
-  // The working set of closed views keeps the exact server cursors. Larger histories
-  // leave a bounded bookmark so the same range can be rebuilt with current cursors.
+  const historyReads = new Map<string, { projectId: string; version: string; executionId: string; rows: HistoryRow[]; tail?: string | null; earlier?: string | null; limit?: number; reset?: boolean; cards?: DecisionSnapshot; pinnedCards?: ReadonlySet<string>; coverage?: HistoryCoverage; position?: string; anchors?: PageAnchor[]; later?: boolean; seekingReply?: ReplySearch; provisional?: boolean }>();
+  // The working set of closed views keeps exact server cursors and a bounded
+  // neighborhood around the reading position for large conversations.
   const closedHistories = new Map<string, { rows: number; bytes: number }>();
   const historyBookmarks = new Map<string, {projectId: string; executionId: string; cursor: string; limit: number; sequence: string}>();
+  const readingSequences = new Map<string, string>();
   function setHistoryBookmark(taskId: string, bookmark: NonNullable<ReturnType<typeof historyBookmarks.get>>) {
     historyBookmarks.delete(taskId);
     historyBookmarks.set(taskId, bookmark);
@@ -1262,6 +1285,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const held = historyReads.get(taskId);
     if (held?.projectId !== projectId || held.executionId !== executionId) return;
     historyBookmarks.delete(taskId);
+    readingSequences.delete(taskId);
     if (!rowId || !held.limit) return;
     const rowKey = rowId.startsWith("history:cut-reply:") ? rowId.slice("history:cut-reply:".length)
       : rowId.startsWith("history:") ? rowId.slice("history:".length, rowId.lastIndexOf(":")) : undefined;
@@ -1269,26 +1293,66 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const card = rowId.startsWith("decision:") ? held.cards?.items.find(d => d.decisionId === rowId.slice("decision:".length)) : undefined;
     const sequence = at === undefined ? card?.conversationSequence : held.rows[at].sequence;
     if (sequence === undefined) return;
+    readingSequences.set(taskId, sequence);
+    if (readingSequences.size > 128) readingSequences.delete(readingSequences.keys().next().value!);
     const markers = held.anchors ?? [];
     const nearest = markers.findIndex(anchor => sequenceOrder(anchor.sequence, sequence) >= 0);
     const marker = nearest < 0 ? undefined : markers[nearest + 1] ?? markers[nearest];
     if (marker) setHistoryBookmark(taskId, {projectId, executionId, cursor:marker.cursor, limit:held.limit, sequence});
   }
+  // Cache row sizes when a page is incorporated, never while a view is being closed.
+  const rowBytes = new WeakMap<HistoryRow, number>();
+  const arrayBytes = new WeakMap<HistoryRow[], number>();
+  const sizeRow = (row: HistoryRow) => {
+    let bytes = rowBytes.get(row);
+    if (bytes === undefined) { bytes = 2 * JSON.stringify(row).length; rowBytes.set(row, bytes); }
+    return bytes;
+  };
+  const sizeRows = (rows: HistoryRow[]) => {
+    let bytes = arrayBytes.get(rows);
+    if (bytes === undefined) { bytes = rows.reduce((sum, row) => sum + sizeRow(row), 0); arrayBytes.set(rows, bytes); }
+    indexHistory(rows);
+    return bytes;
+  };
   const CLOSED_HISTORY_ROWS = 2_000, CLOSED_HISTORY_BYTES = 4 * 1024 * 1024, CLOSED_HISTORIES = 8;
+  /** Keep whole page boundaries so both retained cursors still name exactly the adjacent ranges. */
+  function historyFragment(held: NonNullable<ReturnType<typeof historyReads.get>>, sequence?: string) {
+    const markers = held.anchors;
+    if (!markers?.length || !held.limit || !held.cards || held.provisional) return;
+    const lowerBound = <T>(items: readonly T[], before: (item: T) => boolean) => {
+      let low = 0, high = items.length;
+      while (low < high) { const mid = (low + high) >>> 1; if (before(items[mid])) low = mid + 1; else high = mid; }
+      return low;
+    };
+    const center = sequence === undefined ? markers.length - 1 : Math.min(markers.length - 1,
+      lowerBound(markers, marker => sequenceOrder(marker.sequence, sequence) < 0));
+    const left = Math.max(0, center - 1), right = Math.min(markers.length - 1, center + 1);
+    const previous = left ? markers[left - 1] : undefined, last = markers[right];
+    const start = previous ? lowerBound(held.rows, row => sequenceOrder(row.sequence, previous.sequence) <= 0) : 0;
+    const end = lowerBound(held.rows, row => sequenceOrder(row.sequence, last.sequence) <= 0);
+    if (end <= start || end - start > 3 * HISTORY_PAGE_ROWS) return;
+    const rows = held.rows.slice(start, end);
+    const bytes = sizeRows(rows);
+    if (rows.length > CLOSED_HISTORY_ROWS || bytes > CLOSED_HISTORY_BYTES) return;
+    return {...held, rows, anchors:markers.slice(left, right + 1), earlier:previous?.cursor ?? held.earlier,
+      tail:last.cursor, later:right < markers.length - 1 || held.later === true, seekingReply:undefined};
+  }
   function closeHistory(projectId: string, taskId: string) {
     if (!perTaskHistory() || conversationShown(projectId, taskId)) return;
-    const held = historyReads.get(taskId);
+    let held = historyReads.get(taskId);
     if (!held || held.projectId !== projectId) return;
-    let bytes = 0;
-    for (const row of held.rows) {
-      // The serialized payload accounts for variable-size text and command metadata.
-      bytes += 2 * JSON.stringify(row).length;
-      if (bytes > CLOSED_HISTORY_BYTES) break;
-    }
+    let bytes = arrayBytes.get(held.rows);
+    // Only fully accounted arrays can enter the closed cache. Never serialize a whole history here.
+    if (bytes === undefined) { discardClosedHistory(taskId); return; }
     closedHistories.delete(taskId);
     if (held.rows.length > CLOSED_HISTORY_ROWS || bytes > CLOSED_HISTORY_BYTES) {
-      discardClosedHistory(taskId);
-      return;
+      const fragment = historyFragment(held, readingSequences.get(taskId));
+      if (!fragment) { discardClosedHistory(taskId); return; }
+      held = fragment; bytes = arrayBytes.get(held.rows)!;
+      historyReads.set(taskId, held);
+      const project = projects.find(p => p.projectId === projectId);
+      if (project) void publishHistory(project, taskId);
+      historyChanged(taskId);
     }
     closedHistories.set(taskId, {rows:held.rows.length, bytes});
     let heldRows = 0, heldBytes = 0;
@@ -1303,6 +1367,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   function discardClosedHistory(id: string) {
     const cached = historyReads.get(id);
     closedHistories.delete(id);
+    readingSequences.delete(id);
     if (!cached) return;
     historyReads.delete(id);
     earlierReads.delete(id); laterReads.delete(id);
@@ -1342,6 +1407,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
    *  (absent: the service's default), asked for by every page of this read. */
   async function readHistory(projectId: string, taskId: string, from: string | null = null, limit?: number, current?: () => boolean) {
     const rows: HistoryRow[] = [], anchors: PageAnchor[] = [];
+    let bytes = 0;
     const seen = new Set<string>();
     let cursor: string | null = from, tail: string | null = null, decisionRevision: string | undefined;
     let coverage: HistoryCoverage | undefined, position: string | undefined;
@@ -1362,13 +1428,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       }
       requireRevision(decisionRevision, next.decisionRevision);
       decisionRevision = next.decisionRevision;
-      rows.push(...next.items); cursor = next.nextCursor;
+      rows.push(...next.items); bytes += sizeRows(next.items); cursor = next.nextCursor;
       const forward = (next as { tailCursor?: unknown }).tailCursor;
       tail = typeof forward === "string" ? forward : null;
       anchors.push(...pageAnchor(next.items, tail));
       if (cursor === null) break;
       if (seen.has(cursor)) throw new Error("The conversation read stopped moving forward");
     }
+    arrayBytes.set(rows, bytes);
     return { rows, tail, decisionRevision, coverage, position, anchors };
   }
   /** Whether conversations are read from their end (`history.earlier`): a native service that refuses the operation does not. */
@@ -1398,13 +1465,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     };
   };
   const firstWindow = () => Math.max(1, options.firstWindow?.() ?? firstWindowEntries());
-  async function readLatest(projectId: string, taskId: string, current: () => boolean): Promise<HistoryWindow> {
+  async function readLatest(projectId: string, taskId: string, current: () => boolean, first?: (page: HistoryWindow) => Promise<void>): Promise<HistoryWindow> {
     if (backward()) {
       try {
         const description = nativeSnapshots.get(projectId)?.items.find(t => t.taskId === taskId)?.description ?? "";
         const screen = firstWindow(), normalLimit = Math.min(HISTORY_PAGE_ROWS, screen);
         const normalPages = Math.ceil(HISTORY_FIRST_ROWS / normalLimit);
-        let rows: HistoryRow[] = [], anchors: PageAnchor[] = [], seen = new Set<string>();
+        let rows: HistoryRow[] = [], anchors: PageAnchor[] = [], seen = new Set<string>(), bytes = 0;
+        let probeRows: HistoryRow[] = [], reading: ReturnType<typeof firstWindowReading> | undefined;
+        let probeDirty = true;
         let earlier: string | null = null, tail: string | null = null, decisionRevision: string | undefined;
         let coverage: HistoryCoverage | undefined, position: string | undefined, limit = normalLimit;
         let lookingForReply = false;
@@ -1414,11 +1483,36 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           requireRevision(decisionRevision, next.decisionRevision);
           decisionRevision = next.decisionRevision;
           rows.unshift(...next.rows);
+          bytes += sizeRows(next.rows);
           anchors.unshift(...pageAnchor(next.rows, next.tail));
           if (page === 0) { tail = next.tail; coverage = next.coverage; position = next.position; }
           earlier = next.earlier;
+          // Classify each page once. Pages of service updates do not invalidate
+          // the probe. For visible rows, join at bounded checkpoints because
+          // reply fragments and tool updates can span page boundaries.
+          const relevant = next.rows.filter(row => !inertHistoryUpdate(row));
+          if (relevant.length) {
+            probeRows.unshift(...relevant);
+            probeDirty = true;
+          }
+          const countPages = page + 1;
+          const checkpoint = countPages === 1 || (countPages & (countPages - 1)) === 0 || countPages === pages || earlier === null;
+          const pageCanReveal = first && relevant.length > 0 && firstWindowReading(description, relevant).count > 0;
+          if ((checkpoint || pageCanReveal) && probeDirty) {
+            reading = firstWindowReading(description, probeRows);
+            probeDirty = false;
+          }
+          if (first && reading && reading.count > 0) {
+            await first({rows:rows.slice(), anchors:anchors.slice(), tail, earlier, limit, decisionRevision, coverage, position});
+            first = undefined;
+            // Leave a task boundary for the published view before scanning more
+            // pages, even if a local transport settles its reads in microtasks.
+            if (earlier !== null) await new Promise(resolve => setTimeout(resolve, 0));
+            if (!current()) throw new ConversationChanged();
+          }
           if (earlier === null) break;
-          const { reply, cut, count } = firstWindowReading(description, rows);
+          if (!reading || probeDirty) continue;
+          const { reply, cut, count } = reading;
           if (lookingForReply) {
             if (reply) break;
           } else if ((reply || !orderedConversations && !cut) && count >= screen) {
@@ -1431,13 +1525,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             if (limit !== HISTORY_PAGE_ROWS) {
               limit = HISTORY_PAGE_ROWS;
               page = -1;
-              rows = []; anchors = []; seen = new Set<string>();
+              rows = []; anchors = []; seen = new Set<string>(); bytes = 0;
+              probeRows = []; reading = undefined; probeDirty = true;
               earlier = null; decisionRevision = undefined;
             }
           }
         }
-        const seekingReply = earlier !== null && !firstWindowReading(description, rows).reply
+        const seekingReply = earlier !== null && !(probeDirty ? firstWindowReading(description, probeRows) : reading)?.reply
           ? lookingForReply ? "continuing" : orderedConversations ? "bounded" : undefined : undefined;
+        arrayBytes.set(rows, bytes);
         return { rows, tail, earlier, limit, decisionRevision, coverage, position, anchors, seekingReply };
       }
       catch (error) {
@@ -1479,22 +1575,24 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     if (!rows.length) return held;
     const index = indexHistory(held);
     const additions: HistoryRow[] = [];
-    let updated: HistoryRow[] | undefined, reposition = false;
+    let updated: HistoryRow[] | undefined, reposition = false, bytes = sizeRows(held);
     for (const row of orderedConversations ? orderedHistory(rows) : rows) {
       const i = index.get(row.historyId);
-      if (i === undefined) { additions.push(row); continue; }
+      if (i === undefined) { additions.push(row); bytes += sizeRow(row); continue; }
       // A repeated snapshot identity with the same revision carries the same row.
       if (sequenceOrder(held[i].revision, row.revision) >= 0) continue;
       (updated ??= held.slice())[i] = row;
+      bytes += sizeRow(row) - sizeRow(held[i]);
       reposition ||= orderedConversations && historyOrder(held[i], row) !== 0;
     }
     const original = updated ?? held;
-    if (reposition) return orderedHistory(original.concat(additions));
-    if (orderedConversations && additions.length && original.length && historyOrder(original[original.length - 1], additions[0]) > 0) {
-      return mergeOrdered(original, additions, historyOrder);
-    }
     if (!additions.length && !updated) return held;
+    if (reposition) { const result = orderedHistory(original.concat(additions)); arrayBytes.set(result, bytes); return result; }
+    if (orderedConversations && additions.length && original.length && historyOrder(original[original.length - 1], additions[0]) > 0) {
+      const result = mergeOrdered(original, additions, historyOrder); arrayBytes.set(result, bytes); return result;
+    }
     const next = additions.length ? original.concat(additions) : original;
+    arrayBytes.set(next, bytes);
     // The old array is immutable for its in-flight readers. Transfer the index
     // with the active version, rebuilding it only if an old reader needs it.
     historyIndexes.delete(held);
@@ -1504,7 +1602,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   };
   /** One conversation brought up to date: only what was written after the rows held when the service can read forward
    *  from them, else the whole of it again (the first read, another execution, a history that was reset). */
-  async function updateHistory(projectId: string, task: WireTask, current: () => boolean): Promise<HistoryWindow & {continued: ReturnType<typeof historyReads.get> | null}> {
+  async function updateHistory(projectId: string, task: WireTask, current: () => boolean, first?: (page: HistoryWindow) => Promise<void>): Promise<HistoryWindow & {continued: ReturnType<typeof historyReads.get> | null}> {
     const held = historyReads.get(task.taskId);
     if (held?.later && !held.reset && held.executionId === task.executionId && held.projectId === projectId) {
       const latest = await readBackPage(projectId, task.taskId, null, new Set(), 1);
@@ -1529,7 +1627,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         if (!historyMoved(error) && !(error instanceof Error && /invalid_request|unsupported_operation/.test(error.message))) throw error;
       }
     }
-    return {...await readLatest(projectId, task.taskId, current), continued:null};
+    return {...await readLatest(projectId, task.taskId, current, first), continued:null};
   }
   /** Whether a conversation is read in the background: its task is on view (`interest`). With no screen declaring what it
    *  shows (a headless store), every conversation is. Another conversation is read when it is opened, from where it was. */
@@ -1609,6 +1707,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       tail:page.tailCursor, limit:watch.request.limit, coverage, position:page.highWatermark,
       anchors: [...(continued?.anchors ?? []), ...pageAnchor(page.items, page.tailCursor)] };
     // An older-page read keeps the same held object while prepending to it.
+    sizeRows(rows);
     if (continued) Object.assign(continued, record); else historyReads.set(task.taskId, record);
     historyIssues.delete(task.taskId);
     historyFailures.delete(task.taskId);
@@ -1617,6 +1716,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     if (due && coversHistory(coverage, due)) historyDeltaDue.delete(task.taskId);
     // Install addressable decision identities before exposing buttons for the pushed revision.
     const previous = boardDecisions(project.projectId, task.executionId);
+    if (decisionsAhead(previous[0], coverage)) return false;
+    for (const card of cards.items) decisionCoverage.set(card, coverage);
     if (!same(previous, cards.items)) {
       rememberDecisions(project.projectId, watch.request.executionId, cards.items);
       return true;
@@ -1749,7 +1850,13 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             const rowsBefore = before?.rows, tailBefore = before?.tail, confirmed = before?.cards;
             const readCards = () => executionDecisions(project, task.executionId!);
             // Start the cold reads together. After that, pure streaming with the same revision needs no decision reread.
-            const [page, firstCards] = await Promise.allSettled([updateHistory(project.projectId, task, stillCurrent),
+            const preview = !before ? async (page: HistoryWindow) => {
+              if (!stillCurrent() || !observers.size || epoch !== commandEpoch || historyReads.has(task.taskId)) return;
+              sizeRows(page.rows);
+              historyReads.set(task.taskId, {projectId:project.projectId, version:task.version, executionId:task.executionId!, ...page, provisional:true});
+              await publishHistory(project, task.taskId);
+            } : undefined;
+            const [page, firstCards] = await Promise.allSettled([updateHistory(project.projectId, task, stillCurrent, preview),
               !confirmed && offered.includes("decisions.list") ? readCards() : undefined]);
             if (page.status === "rejected") throw page.reason;
             if (firstCards.status === "rejected") throw firstCards.reason;
@@ -1775,6 +1882,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             const now = nativeSnapshots.get(project.projectId)!;
             const latest = nativeTask(now, task.taskId)!;
             const version = coversHistory(coverage, now) ? latest.version : task.version;
+            sizeRows(rows);
             if (continued) Object.assign(continued, {version, rows, tail, cards, pinnedCards, coverage, position,
               anchors: anchors?.length ? [...(continued.anchors ?? []), ...anchors] : continued.anchors});
             else {
@@ -1787,7 +1895,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             if (deltaDue && (deltaDue.generation !== now.generation || coversHistory(coverage, deltaDue))) historyDeltaDue.delete(task.taskId);
             const currentTurn = historyDue.get(task.taskId) === due && !historyDeltaDue.has(task.taskId);
             if (historyDue.get(task.taskId) === due) historyDue.delete(task.taskId);
-            if (typedTaskDeltas && orderedConversations && currentTurn && !same(boardDecisions(project.projectId, task.executionId), cards.items)) {
+            const boardCards = boardDecisions(project.projectId, task.executionId);
+            if (typedTaskDeltas && orderedConversations && currentTurn && !decisionsAhead(boardCards[0], coverage) && !same(boardCards, cards.items)) {
               rememberDecisions(project.projectId, task.executionId!, cards.items);
               publishEnrichment(taskPatch(project, now, new Set([task.taskId])));
             }
@@ -1860,19 +1969,23 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   function renderConversation(projectId: string, task: WireTask, asked: WireDecision[], session: ReturnType<typeof emptySession>) {
     const cached = historyReads.get(task.taskId);
     const held = cached?.executionId === task.executionId && cached.projectId === projectId
-      && (!orderedConversations || cached.cards?.revision !== undefined) ? cached : undefined;
+      && (!orderedConversations || cached.cards?.revision !== undefined || cached.provisional) ? cached : undefined;
     const issue = historyIssues.get(task.taskId);
     if (issue?.executionId === task.executionId) session.historyRead = {state:"failed", reason:issue.reason};
     const reads: SessionReads = { conversationRead: {state:"ready"}, orderedConversation: orderedConversations };
     Object.assign(session, reads);
-    if (task.executionId !== null && offered.includes("history.page") && !held) {
+    // A provisional preview is independent only when the server gives us a real backward
+    // cursor (there is more transcript to recover) or this is a one-message initial chat.
+    // A compact cold page without that cursor stays atomic with its decision cards.
+    const provisionalPreview = held?.provisional && (held.earlier != null || held.rows.length === 1);
+    if (task.executionId !== null && offered.includes("history.page") && (!held || (held.provisional && !provisionalPreview))) {
       // The board may already know there is a question, but its read cannot supply feed entries.
       session.historyRead ??= {state:"loading"};
       Object.assign(session, { conversationRead: session.historyRead } satisfies SessionReads);
       session.timeline = [];
       return;
     }
-    const own = held?.cards?.items ?? asked.filter(d => d.executionId === task.executionId);
+    const own = held?.provisional ? [] : held?.cards?.items ?? asked.filter(d => d.executionId === task.executionId);
     const partial = typeof held?.earlier === "string";
     const cachedView = held && conversationViews.get(held);
     const view = cachedView && cachedView.rows === held?.rows && cachedView.cards === held.cards
@@ -1881,13 +1994,18 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const projected = view ?? (() => {
       const rows = held?.rows ?? [];
       const { dated, since } = projectedConversation(rows, task.description, own, partial, orderedConversations, held?.pinnedCards);
-      const timeline = dated.map(d => d.entry), decisions = held?.cards ? own.map(mapDecision) : session.decisions;
+      const timeline = dated.map(d => d.entry), decisions = held?.provisional ? [] : held?.cards ? own.map(mapDecision) : session.decisions;
       if (held?.cards) conversationViews.set(held, {rows, cards:held.cards, pinnedCards:held.pinnedCards, description:task.description,
         partial, ordered:orderedConversations, timeline, since, decisions});
       return {timeline, since, decisions};
     })();
     session.timeline = projected.timeline;
     session.decisions = projected.decisions;
+    // Keep the transcript at its verified position. Its older decision list must not remove
+    // an actionable question or restore an answered one after the board read a newer list.
+    if (decisionsAhead(asked.find(d => d.executionId === task.executionId), held?.coverage)) {
+      session.decisions = asked.filter(d => d.executionId === task.executionId).map(mapDecision);
+    }
     if (held?.later) session.historyLater = {...(laterReads.get(task.taskId) ?? {state:"available"}), until:historyStamp(held.rows) ?? null};
     if (partial) session.historyEarlier = {...(earlierReads.get(task.taskId) ?? {state:"available" as const}), since:projected.since};
   }
@@ -1962,6 +2080,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           cursor = earlier;
           const batchDone = search && ++pages >= HISTORY_REPLY_PAGES;
           if (!rows.length && cursor !== null && !batchDone) continue;
+          // Search batches can span many fragments of one reply. Reassemble at
+          // doubling checkpoints, rather than repeatedly parsing every prefix.
+          if (search && cursor !== null && !batchDone && (pages & (pages - 1)) !== 0) continue;
 
           // Compare against the same current tail both times. Rows streamed during this read are not prepend progress.
           const heldIds = indexHistory(held.rows), seen = new Set<string>();
@@ -1981,6 +2102,8 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             // viewport and cursor when a speculative probe finds no reply.
             if (search === "bounded" && !reply && !held.seekingReply) break;
           } else if (cursor !== null && (!older.length || !addsVisibleHistory(held.rows, candidate, task.description, cards, showAllTools(), orderedConversations, held.pinnedCards))) continue;
+          arrayBytes.set(candidate, sizeRows(held.rows) + sizeRows(older));
+          indexHistory(candidate);
           held.rows = candidate;
           if (markers.length) held.anchors = [...markers, ...(held.anchors ?? [])];
           held.earlier = cursor;
@@ -2040,6 +2163,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         const anchors = latest ? page.anchors : [...(held.anchors ?? []), ...(page.anchors ?? [])];
         const pinnedCards = new Set(held.pinnedCards);
         for (const card of cards?.items ?? []) if (card.status === "pending") pinnedCards.add(card.decisionId);
+        sizeRows(rows);
         Object.assign(held, {...page, earlier:latest ? page.earlier : held.earlier, rows, anchors, cards, pinnedCards,
           version:task.version, later:page.later === true});
         if (latest) earlierReads.delete(taskId);
@@ -2150,7 +2274,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (cards) requireRevision(decisionRevision, cards.revision);
       requireCurrentSource();
       histories.set(task.taskId, rows);
-      historyReads.set(task.taskId, {projectId:project.projectId, version:task.version, executionId:task.executionId!, rows:orderedConversations ? orderedHistory(rows) : rows, cards});
+      const orderedRows = orderedConversations ? orderedHistory(rows) : rows;
+      sizeRows(orderedRows);
+      historyReads.set(task.taskId, {projectId:project.projectId, version:task.version, executionId:task.executionId!, rows:orderedRows, cards});
       if (historyDue.get(task.taskId) === due) historyDue.delete(task.taskId);
     }
     // Questions and results read here are at least as new as the snapshot they were read for, so they are kept even when a
@@ -2342,10 +2468,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       return [id, { ...(result !== undefined ? { result } : {}), ...(reviewActions !== undefined ? { reviewActions } : {}),
         ...(workspaceDigest !== undefined ? { workspaceDigest } : {}), ...(integrationFacts !== undefined ? { integrationFacts } : {}),
         // A preview is for the same recorded execution, not a replacement or reopened one.
-        ...(known.workerPlan && execution != null && previous?.workerExecutions?.[id] === execution ? { workerPlan: known.workerPlan } : {}),
+        ...(execution != null && previous?.workerExecutions?.[id] === execution
+          ? { workerPlan: known.workerPlan, workerPlanSummary: known.workerPlanSummary } : {}),
         // Timing is also read with task facts, not the saved board.
         ...(known.spend !== undefined ? { spend: known.spend } : {}),
-        ...(known.coordinatorMetrics !== undefined ? { coordinatorMetrics: known.coordinatorMetrics } : {}), ...(known.verificationCommands !== undefined ? { verificationCommands: known.verificationCommands } : {}), ...saved }];
+        ...(known.coordinatorMetrics !== undefined ? { coordinatorMetrics: known.coordinatorMetrics } : {}), ...(known.verificationCommands !== undefined ? { verificationCommands: known.verificationCommands } : {}),
+        ...(known.verificationRuns !== undefined && execution != null && previous?.workerExecutions?.[id] === execution ? { verificationRuns: known.verificationRuns } : {}), ...saved }];
     }));
     // A project board owns every task overlay, even if the cached worker rows came from a selected task.
     return {...previous,taskScope:undefined,projectId:project.projectId,hasGit:product.hasGit ?? previous?.hasGit,openBranch:previous?.openBranch ?? "",defaultBranch:previous?.defaultBranch ?? "",
@@ -2751,7 +2879,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (!known || BigInt(task.version) >= BigInt(known.version)) {
         tasks.set(taskId, {projectId:id, version:task.version, executionId:task.executionId, runtimeState:task.runtimeState});
       }
-      if (scope.card || executionMoved) {
+      // Even a history-only publication carries the current checkout wait. Its holder can
+      // settle in another task's transaction before the waiting task's next driver event.
+      const checkoutChanged = (prior?.warnings.some(isCheckoutWait) || task.warnings.some(isCheckoutWait))
+        && (prior?.waitReason !== task.waitReason || !same(prior?.filesWait, task.filesWait) || !same(prior?.warnings, task.warnings));
+      if (scope.card || executionMoved || checkoutChanged) {
         cards.add(taskId);
         if (shownTasks.get(id)?.has(taskId)) factsMoved.add(taskId);
       }
@@ -3665,6 +3797,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     return send(envelope);
   }
 
+  async function readWorkerAttempt(taskId: string, workerId: string, attemptId?: string, cursor?: string): Promise<Worker | null> {
+    const projectId = projectOfTask(taskId);
+    if (!projectId) throw new Refusal("unknown_task", "Unknown task.");
+    const rows = await machine<Worker[]>("workers", projectId, {taskIds:[taskId], workerId, runtimeAttemptId: attemptId, cursor});
+    const matches = rows.filter(w => w.id === workerId && w.taskId === taskId && (!attemptId || w.runtimeAttemptId === attemptId));
+    return matches.length === 1 ? matches[0] : null;
+  }
+
   return {
     mode: "real",
     get readsFacts() { return machineOn; },
@@ -4105,11 +4245,28 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       let released = false;
       return () => { if (!released) { released = true; overviewWatchers--; } };
     },
-    async readWorkerActivity(taskId, workerId, cursor) {
-      const projectId = projectOfTask(taskId);
-      if (!projectId) throw new Refusal("unknown_task", "Unknown task.");
-      const rows = await machine<Worker[]>("workers", projectId, {taskIds:[taskId],workerId,cursor});
-      const row = rows.find(w => w.id === workerId && w.taskId === taskId);
+    readWorkerAttempt,
+    async readTaskPlan(taskId) {
+      const projectId = projectOfTask(taskId), execution = tasks.get(taskId)?.executionId;
+      if (!projectId || !execution) throw new Error("Unknown execution.");
+      const plan = await machine<Awaited<ReturnType<NonNullable<WorkspacePort["readTaskPlan"]>>>>("workers", projectId,
+        { taskId, planDetail: true });
+      if (tasks.get(taskId)?.executionId !== execution || (plan !== null && (!Number.isSafeInteger(plan?.revision) || !Array.isArray(plan?.nodes))))
+        throw new Error("Task plan could not be confirmed.");
+      return plan;
+    },
+    async readVerificationRun(taskId, runId, cursor) {
+      const projectId = projectOfTask(taskId), execution = tasks.get(taskId)?.executionId;
+      if (!projectId || !execution) throw new Error("Unknown execution.");
+      const page = await machine<Awaited<ReturnType<NonNullable<WorkspacePort["readVerificationRun"]>>>>("workers", projectId,
+        { taskId, verificationRun: { runId }, cursor: cursor ?? null });
+      if (tasks.get(taskId)?.executionId !== execution || !Array.isArray(page?.commands)
+        || page.commands.some(command => (command.verificationRun ?? null) !== runId)
+        || (page.nextCursor !== null && typeof page.nextCursor !== "string")) throw new Error("Verification page could not be confirmed.");
+      return page;
+    },
+    async readWorkerActivity(taskId, workerId, cursor, attemptId) {
+      const row = await readWorkerAttempt(taskId, workerId, attemptId, cursor);
       if (!row) throw new Refusal("worker_unavailable", "This worker attempt is no longer available.");
       return {activity:row.activity,activityCursor:row.activityCursor,messages:row.messages};
     },

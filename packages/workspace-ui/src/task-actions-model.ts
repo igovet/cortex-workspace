@@ -5,7 +5,7 @@ import { archiveBlocked, archiveLabel, gitItems } from "./git-actions-model";
 import { revealCard, revealKey } from "./reveal-intent";
 import { repoOf, taskCheckout } from "./review-model";
 import type { Route } from "./router";
-import { closeBlocked, EXTERNAL_DONE_LABEL, externalDoneBlocked, offersExternalDone, pausedExternalClose, pausedExternalCloseBlocked, REWORK_LABEL, resumeState, reworkBinding, sessionModel, stopTaskBlocked, unconfirmedState } from "./session-model";
+import { closeBlocked, EXTERNAL_DONE_LABEL, externalDoneBlocked, offersExternalDone, pausedExternalClose, pausedExternalCloseBlocked, REWORK_LABEL, resumeState, reworkBinding, sessionModel, stopTaskBlocked, unconfirmedState, workingNow } from "./session-model";
 import { automaticAcceptanceHold, decisionRoute, ownerHold, REVISION_WAIT, reviewDeadEnd, type TaskView } from "./selectors";
 
 export type TaskAction = {
@@ -63,7 +63,7 @@ export function taskActionsFor(v: TaskView, ws: ActionScope): TaskAction[] {
     const kind = unconfirmedState(model)?.kind;
     const open = model.open.length;
     const needed = kind === "exit_unconfirmed" || kind === "records"
-      || (ownerHold(v)?.nextActor === "owner" ? open === 0 || !answering : open === 0 && !!reviewDeadEnd(task) && model.mode !== "unconfirmed");
+      || (ownerHold(v)?.nextActor === "owner" && !workingNow(model) ? open === 0 || !answering : open === 0 && !workingNow(model) && !!reviewDeadEnd(task) && model.mode !== "unconfirmed");
     if (needed) add("needed", "See what is needed", "help", () => reveal([".chat-review-hold", ".dc:not(.dc-done), .dc-panel"]));
   }
   if (taskEditable(task)) add("edit", "Edit task…", "pencil", () => ws.open({ kind: "edit-task", taskId: id }), gate("edit_task", unknown));

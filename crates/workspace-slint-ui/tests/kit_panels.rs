@@ -250,7 +250,11 @@ fn inspector_docks_from_1172_px_beside_the_sidebar() {
     advance(0);
     advance(400);
     assert_eq!(ui.get_sidebar(), P::Docked);
-    assert_eq!(ui.get_inspector(), P::Hidden, "the inspector gives way first");
+    assert_eq!(
+        ui.get_inspector(),
+        P::Hidden,
+        "the inspector gives way first"
+    );
     set_width(&ui, 1172.);
     assert_eq!(ui.get_inspector(), P::Docked);
     assert_eq!(ui.get_conversation_width(), 560.);
@@ -313,7 +317,11 @@ fn rules_match_the_host_at_every_boundary() {
         (1731., true, true, false),
         (1732., true, true, true),
     ] {
-        assert_eq!(rules.invoke_sidebar_docks(width, true), sidebar, "sidebar at {width}");
+        assert_eq!(
+            rules.invoke_sidebar_docks(width, true),
+            sidebar,
+            "sidebar at {width}"
+        );
         assert_eq!(
             rules.invoke_inspector_docks(width, true, true),
             inspector,
@@ -338,26 +346,48 @@ fn saved_sidebar_width_changes_inspector_threshold_and_sheet() {
     ui.set_sidebar_width(360.);
     ui.set_inspector_open(true);
     advance(0);
-    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Docked));
+    assert_eq!(
+        (ui.get_sidebar(), ui.get_inspector()),
+        (P::Docked, P::Docked)
+    );
     assert_eq!(ui.get_conversation_width(), 560.);
     set_width(&ui, 1259.);
-    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Hidden));
+    assert_eq!(
+        (ui.get_sidebar(), ui.get_inspector()),
+        (P::Docked, P::Hidden)
+    );
     assert_eq!(ui.get_conversation_width(), 899.);
     set_width(&ui, 1172.);
-    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Hidden));
+    assert_eq!(
+        (ui.get_sidebar(), ui.get_inspector()),
+        (P::Docked, P::Hidden)
+    );
     assert_eq!(ui.get_conversation_width(), 812.);
     set_width(&ui, 920.);
-    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Hidden));
+    assert_eq!(
+        (ui.get_sidebar(), ui.get_inspector()),
+        (P::Docked, P::Hidden)
+    );
     assert_eq!(ui.get_conversation_width(), 560.);
     set_width(&ui, 919.);
-    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Hidden, P::Hidden));
+    assert_eq!(
+        (ui.get_sidebar(), ui.get_inspector()),
+        (P::Hidden, P::Hidden)
+    );
     ui.set_sidebar_open(false);
     advance(0);
-    assert_eq!(ui.get_inspector(), P::Docked, "an explicitly closed sidebar claims no width");
+    assert_eq!(
+        ui.get_inspector(),
+        P::Docked,
+        "an explicitly closed sidebar claims no width"
+    );
     ui.set_sidebar_open(true);
     advance(0);
     set_width(&ui, 920.);
-    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Hidden));
+    assert_eq!(
+        (ui.get_sidebar(), ui.get_inspector()),
+        (P::Docked, P::Hidden)
+    );
     set_width(&ui, 1259.);
     assert_eq!(ui.get_inspector(), P::Hidden);
     set_width(&ui, 1172.);
@@ -366,7 +396,10 @@ fn saved_sidebar_width_changes_inspector_threshold_and_sheet() {
     assert_eq!(ui.get_inspector(), P::Sheet);
     assert_eq!(ui.get_sidebar(), P::Docked);
     set_width(&ui, 1260.);
-    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Docked));
+    assert_eq!(
+        (ui.get_sidebar(), ui.get_inspector()),
+        (P::Docked, P::Docked)
+    );
 
     let sidebar = fixture(700.);
     sidebar.set_sidebar_width(360.);
@@ -388,7 +421,10 @@ fn at_1280_px_the_layout_matches_the_webview() {
     ui.invoke_open(KitPane::Inspector);
     advance(0);
     advance(400);
-    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Docked));
+    assert_eq!(
+        (ui.get_sidebar(), ui.get_inspector()),
+        (P::Docked, P::Docked)
+    );
     assert_eq!(ui.get_conversation_width(), 668.);
     assert_eq!(ui.get_laid_out_conversation(), 668.);
     assert!(!ui.get_sheet_presented());
@@ -509,7 +545,10 @@ fn escape_closes_the_sheet_and_returns_focus_to_the_opener() {
 
     key(&ui, Key::Escape);
     assert_eq!(ui.get_inspector(), P::Hidden);
-    assert!(ui.get_sheet_presented(), "mounted until the closing slide ends");
+    assert!(
+        ui.get_sheet_presented(),
+        "mounted until the closing slide ends"
+    );
     advance(90);
     assert!(ui.get_sheet_animating());
     assert_eq!(ui.get_displayed_sheet_pane(), KitPane::Inspector);
@@ -564,7 +603,11 @@ fn a_sidebar_sheet_keeps_its_edge_and_can_reverse_before_closing() {
     advance(200);
     assert!(ui.get_sheet_presented());
     assert_eq!(ui.get_sheet_x(), 0.);
-    assert_eq!(ui.get_restored(), "", "a reversed close must not return focus");
+    assert_eq!(
+        ui.get_restored(),
+        "",
+        "a reversed close must not return focus"
+    );
     assert!(!ui.get_sidebar_opener_focused());
 
     key(&ui, Key::Escape);
@@ -671,8 +714,14 @@ fn sheet_scrim_and_back_carry_accessible_roles_and_names() {
             .filter_map(|e| e.accessible_role())
             .collect()
     };
-    assert!(roles("Inspector").contains(&AccessibleRole::Groupbox), "the sheet surface");
-    assert!(roles("Close inspector").contains(&AccessibleRole::Button), "the scrim");
+    assert!(
+        roles("Inspector").contains(&AccessibleRole::Groupbox),
+        "the sheet surface"
+    );
+    assert!(
+        roles("Close inspector").contains(&AccessibleRole::Button),
+        "the scrim"
+    );
 
     let ui = fixture(390.);
     ui.invoke_open(KitPane::Inspector);
@@ -683,8 +732,14 @@ fn sheet_scrim_and_back_carry_accessible_roles_and_names() {
             .filter_map(|e| e.accessible_role())
             .collect()
     };
-    assert!(roles("Inspector").contains(&AccessibleRole::Groupbox), "the page");
-    assert!(roles("Back").contains(&AccessibleRole::Button), "the Back control");
+    assert!(
+        roles("Inspector").contains(&AccessibleRole::Groupbox),
+        "the page"
+    );
+    assert!(
+        roles("Back").contains(&AccessibleRole::Button),
+        "the Back control"
+    );
 }
 
 #[test]

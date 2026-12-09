@@ -150,6 +150,7 @@ export const STATUS_TEXT: Record<string, string> = {
   unverified: "Unverified",
   not_started: "Not started",
   waiting_for_files: "Waiting for another task to release files",
+  waiting_for_sprint_turn: "Waiting for a turn in the sprint queue",
   automatic_continuation_unavailable: "Automatic continuation is unavailable",
   workspace_unobservable: "The workspace could not be read",
   task_paused: "Task paused",

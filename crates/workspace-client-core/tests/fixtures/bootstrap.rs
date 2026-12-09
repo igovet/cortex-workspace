@@ -21,6 +21,7 @@ pub struct Peer {
     refuse_projects: Arc<AtomicBool>,
     held_boards: Option<Arc<tokio::sync::Semaphore>>,
     board_arrived: Arc<Notify>,
+    held_settings: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Peer {
@@ -38,7 +39,17 @@ impl Peer {
             refuse_projects: Arc::default(),
             held_boards: None,
             board_arrived: Arc::default(),
+            held_settings: None,
         }
+    }
+
+    /// Settings reads (`config.read`) wait for a permit of the returned gate before
+    /// they are answered.
+    #[allow(dead_code)]
+    pub fn hold_settings(&mut self) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.held_settings = Some(gate.clone());
+        gate
     }
 
     #[allow(dead_code)]
@@ -104,7 +115,14 @@ impl Peer {
             }
             "projects.list"
                 if self.refuse_projects.load(Ordering::SeqCst)
-                    && self.calls.lock().unwrap().iter().filter(|call| call["method"] == method).count() == 2 =>
+                    && self
+                        .calls
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|call| call["method"] == method)
+                        .count()
+                        == 2 =>
             {
                 // The subscription handshake's first list still succeeds.
                 Value::Null
@@ -113,8 +131,15 @@ impl Peer {
             "machine.call" if request["params"] == json!({"op":"overview","params":{}}) => {
                 json!({"ok":true,"result":self.reads["overview"]})
             }
+            "machine.call" if request["params"]["op"] == "config.read" => {
+                if let Some(gate) = &self.held_settings {
+                    gate.acquire().await.unwrap().forget();
+                }
+                json!({"ok":true,"result":{"config":{"fixture":true}}})
+            }
             "native.board.snapshot"
-                if self.held_boards.is_some() || request["params"]["projectId"] == "other-project" =>
+                if self.held_boards.is_some()
+                    || request["params"]["projectId"] == "other-project" =>
             {
                 if let Some(gate) = &self.held_boards {
                     self.board_arrived.notify_one();

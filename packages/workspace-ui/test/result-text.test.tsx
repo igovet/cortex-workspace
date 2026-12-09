@@ -546,3 +546,35 @@ it("updates a refreshed document in place: unchanged blocks keep their elements 
   expect(scroller.querySelector("h1")).toBe(h1);
   expect(scroller.querySelector("p")).toBe(first);
 });
+
+it.each(["facts", "workspace"] as const)("keeps Open in Code pressed across a %s refresh", async kind => {
+  let port!: ReturnType<typeof scriptedPort>;
+  let state!: WorkspaceState;
+  const [link] = await mountConversation("See [Menu evidence](src/app.ts:42:7).", undefined, undefined, undefined, [], (p, s) => {
+    port = p;
+    state = s;
+  });
+  const button = contextActions(link).find(action => action.textContent === "Open in Code")!;
+  button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  button.focus();
+  const next = structuredClone(state);
+  next.repos[0].fetchedAt = 123456;
+  if (kind === "facts") {
+    port.emit({ kind: "facts", facts: {
+      projectId: "p", openBranch: "main", defaultBranch: "main", repo: next.repos[0],
+      workers: [], reviews: [], overlays: {}, sprints: [],
+    } });
+  } else {
+    port.emit(projection("2", next));
+  }
+  await settle();
+  const current = [...document.querySelectorAll<HTMLButtonElement>(".ws-path-actions button")]
+    .find(action => action.textContent === "Open in Code");
+  expect(current).toBe(button);
+  expect(document.activeElement).toBe(button);
+  button.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+  button.click();
+  await settle();
+  expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/code`);
+  expect(new URLSearchParams(location.search).get("line")).toBe("42");
+});

@@ -4,7 +4,7 @@ import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID } from "@cortex/workspac
 import { readableToolName } from "@cortex/workspace-domain/tool-presentation";
 import { nativeRow } from "@cortex/workspace-domain/worker-panel-groups";
 import { Workspace } from "../src";
-import { STEP_PREFIX, stepWords, viewOfActivity, viewOfText } from "../src/tool-names";
+import { feedOf, isEmptyCommandActivity, STEP_PREFIX, stepWords, viewOfActivity, viewOfText } from "../src/tool-names";
 import { flush, projection, scriptedPort, withTask } from "./support";
 
 let dispose: (() => void) | undefined;
@@ -52,6 +52,15 @@ it("never lets a hidden operation or a blank title leave a row without words", (
   expect(readableToolName(undefined)).toBe("Tool");
   expect(stepWords({ label: "  ", target: "  " })).toBe("Tool");
   expect(stepWords({ label: "Read", target: "src/a.ts" })).toBe("src/a.ts");
+});
+
+it("does not invent a completed command when the engine retained no command facts", () => {
+  const empty = { sequence: 1, kind: "command" as const, text: "", at: null,
+    command: { state: "passed", exit: null, took: null, tail: "", reason: null } };
+  expect(isEmptyCommandActivity(empty)).toBe(true);
+  expect(feedOf([empty])).toEqual([]);
+  expect(isEmptyCommandActivity({ ...empty, command: { ...empty.command, state: "running" } })).toBe(false);
+  expect(isEmptyCommandActivity({ ...empty, output: "recorded" })).toBe(false);
 });
 
 async function mountFold(steps: string[]) {

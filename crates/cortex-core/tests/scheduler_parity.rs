@@ -1434,13 +1434,131 @@ fn shared_checkout_review_waits_for_active_writers_and_queues_new_writers() {
 }
 
 #[test]
-fn a_queued_checkout_review_cannot_block_the_writer_it_is_waiting_for() {
-    for review_node_exists in [false, true] {
-        check_queued_review_against_waiting_writer(review_node_exists);
+fn ordinary_integration_pending_does_not_reserve_checkout_for_review() {
+    let (_project, store, _) = setup();
+    TaskMachine::new(&store)
+        .create("u", "writer", "owner")
+        .unwrap();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1", [])?;
+        node(db, "t", "finished", "worker-backend-dev", &["first"], &[])?;
+        node(db, "u", "next", "worker-backend-dev", &["second"], &[])?;
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='t'", [])?;
+        event_tx(db, "t", "NATIVE_WRITER_TURN_CHANGES", json!({
+            "turn":"uncertain", "native_mutation":true,
+            "changed_paths_complete":false, "changed_paths_reason":"turn_outcome_unknown"
+        }))?;
+        db.execute(
+            "INSERT INTO assignment_worktrees
+             (task_id,revision,node_id,assignment_ref,owner_epoch,state,plan_json,witness_json)
+             VALUES ('t',1,'finished','ordinary',1,'bound',?,'{}')",
+            [json!({"ordinary_baseline":{}}).to_string()],
+        )?;
+        assert!(write_conflict_tx(db, "u")?.is_none());
+        db.execute(
+            "UPDATE assignment_worktrees SET state='integrated',integrated_digest='digest',integrated_event=1
+             WHERE task_id='t'",
+            [],
+        )?;
+        assert_eq!(write_conflict_tx(db, "u")?.unwrap()["holder_task"], "t");
+        db.execute(
+            "INSERT INTO assignment_worktrees
+             (task_id,revision,node_id,assignment_ref,owner_epoch,state,plan_json,witness_json)
+             VALUES ('u',1,'integrator','applying',1,'integrating',?,'{}')",
+            [json!({"ordinary_baseline":{}}).to_string()],
+        )?;
+        assert!(write_conflict_tx(db, "u")?.is_none());
+        assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_task"], "u");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn sealed_verification_can_run_before_the_canonical_writer_releases() {
+    let (_project, store, _) = setup();
+    let writer = TaskMachine::new(&store)
+        .create("writer", "canonical writer", "owner")
+        .unwrap();
+    let live_plan = json!({"verification":[["npm","run","build"]]});
+    let sealed_plan = json!({"verification":[["cortex-verify-container",
+        format!("sha256:{}", "a".repeat(64)), "--", "cargo", "test", "--locked", "--offline", "-p", "project", "--lib"]]});
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='EXECUTING', revision=1 WHERE task_id='writer'",
+                [],
+            )?;
+            node(
+                db,
+                "writer",
+                "editing",
+                "worker-backend-dev",
+                &["src/original.rs"],
+                &[],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let claim = claim_ready(&store, "writer", &writer, "c", &Allow).unwrap();
+    store.write(|db| {
+        use cortex_core::channels::{self, Principal};
+        let channel = channels::issue_tx(db, "writer", &writer, Principal::Worker { assignment: &claim[0] })?;
+        channels::bind_session_tx(db, &channel, "sealed-verification-peer")?;
+        db.execute("UPDATE runtime_tasks SET state='VERIFYING', revision=1, plan_json=? WHERE task_id='t'",
+            [live_plan.to_string()])?;
+        assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_task"], "writer");
+        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'", [sealed_plan.to_string()])?;
+        assert!(review_writer_tx(db, "t")?.is_none());
+        db.execute("UPDATE runtime_tasks SET state='RECONCILING' WHERE task_id='t'", [])?;
+        event_tx(db, "t", "VERIFICATION_PASSED", json!({"revision":1,
+            "source_evidence":{"kind":"immutable_snapshot","source_digest":"a".repeat(64)}}))?;
+        assert_eq!(write_conflict_tx(db, "t")?.unwrap()["holder_task"], "writer");
+        let extra = request_access_tx(db, "writer", &channel.channel_id, "continue-writing", &["src/extra.rs".to_owned()])?;
+        assert_ne!(extra["reason"], "review_checkout_held");
+        Ok(())
+    }).unwrap();
+    store
+        .write(|db| {
+            reconcile_access_tx(db, "writer", "2099-01-01T00:00:00.000000+00:00")?;
+            assert!(projection_tx(db, "writer")?
+                .iter()
+                .all(|wait| wait["status"] != "open"));
+            event_tx(
+                db,
+                "writer",
+                "WORKER_RELEASED",
+                json!({"assignment_ref":claim[0],"observed_session":"absent"}),
+            )?;
+            assert!(write_conflict_tx(db, "t")?.is_none());
+            let snapshot = cortex_core::lifecycle::completion::EvidenceSnapshot {
+                project_digest: Some("b".repeat(64)),
+                ..Default::default()
+            };
+            assert!(
+                cortex_core::lifecycle::completion::refresh_sealed_verification_tx(
+                    db, "t", &snapshot
+                )?
+            );
+            let state: String = db.query_row(
+                "SELECT state FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(state, "VERIFYING");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_queued_checkout_check_cannot_block_the_writer_it_is_waiting_for() {
+    for state in ["EXECUTING", "REVIEWING", "VERIFYING"] {
+        check_queued_review_against_waiting_writer(state);
     }
 }
 
-fn check_queued_review_against_waiting_writer(review_node_exists: bool) {
+fn check_queued_review_against_waiting_writer(state: &str) {
     let (project, store, reviewer) = setup();
     let writer = TaskMachine::new(&store)
         .create("u", "running writer", "owner")
@@ -1523,12 +1641,11 @@ fn check_queued_review_against_waiting_writer(review_node_exists: bool) {
         // The first review ended. A pending follow-up has incomplete writer
         // attribution and must reserve the full checkout before it can enter.
         db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='t' AND node_id='review1'", [])?;
-        if review_node_exists {
+        if state == "REVIEWING" {
             node(db, "t", "review2", "worker-code-reviewer", &["**"], &[])?;
             db.execute("UPDATE runtime_nodes SET stage='review' WHERE task_id='t' AND node_id='review2'", [])?;
-        } else {
-            db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
         }
+        db.execute("UPDATE runtime_tasks SET state=? WHERE task_id='t'", [state])?;
         event_tx(db, "t", "NATIVE_WRITER_TURN_CHANGES", json!({"turn":"uncertain","native_mutation":true,
             "changed_paths_complete":false,"changed_paths_reason":"turn_outcome_unknown"}))?;
         Ok(reply)
@@ -1553,20 +1670,27 @@ fn check_queued_review_against_waiting_writer(review_node_exists: bool) {
         assert_eq!(review_writer_tx(db, "t")?.unwrap()["holder_assignment"], *writer_assignment);
         db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='u'", [])?;
         event_tx(db, "u", "WORKER_RELEASED", json!({"assignment_ref":writer_assignment,"observed_session":"absent"}))?;
-        if !review_node_exists {
+        if state == "EXECUTING" {
             node(db, "t", "review2", "worker-code-reviewer", &["**"], &[])?;
             db.execute("UPDATE runtime_nodes SET stage='review' WHERE task_id='t' AND node_id='review2'", [])?;
             db.execute("UPDATE runtime_tasks SET state='REVIEWING' WHERE task_id='t'", [])?;
         }
         Ok(())
     }).unwrap();
-    assert_eq!(
-        names(
-            &store,
-            &claim_ready(&store, "t", &reviewer, "c", &Allow).unwrap()
-        ),
-        ["review2"]
-    );
+    if state == "VERIFYING" {
+        assert!(store
+            .read(|db| review_writer_tx(db, "t"))
+            .unwrap()
+            .is_none());
+    } else {
+        assert_eq!(
+            names(
+                &store,
+                &claim_ready(&store, "t", &reviewer, "c", &Allow).unwrap()
+            ),
+            ["review2"]
+        );
+    }
     assert!(claim_ready(&store, "v", &downstream, "c", &Allow)
         .unwrap()
         .is_empty());
@@ -2010,6 +2134,21 @@ fn early_dependency_checkpoint_releases_only_after_settlement_and_resumes_once()
             )?;
             channels::bind_session_tx(db, &worker, "worker-session")?;
             let i = channels::authenticate(db, &worker.channel_id, worker.secret(), true)?;
+            db.execute(
+                "INSERT INTO large_outputs VALUES ('lo_checkpoint','t',?,'terminal',NULL,
+                 'checkpoint.bin',3,0,0,NULL,NULL,'now')",
+                [&worker.channel_id],
+            )?;
+            db.execute(
+                "INSERT INTO runtime_requests VALUES ('t','check',?,'command_run','bound',?)",
+                (
+                    &worker.channel_id,
+                    json!({"tool_call_ref":"native-command:checkpoint",
+                    "complete":true,"settled":true,"exit_code":0,
+                    "large_output_id":"lo_checkpoint"})
+                    .to_string(),
+                ),
+            )?;
             let reservation = reserve_tx(
                 db,
                 &Reservation {
@@ -2064,6 +2203,7 @@ fn early_dependency_checkpoint_releases_only_after_settlement_and_resumes_once()
                     Principal::DependencyHandoff {
                         wait: &wait_id,
                         snapshot,
+                        repair: false,
                     },
                 )
             };
@@ -2167,6 +2307,11 @@ fn early_dependency_checkpoint_releases_only_after_settlement_and_resumes_once()
             let brief = dependency::continuation(db, "t", 1, "consumer", &resumed[0])?.unwrap();
             assert_eq!(brief["checkpoint"]["completed_work"], "Read both callers");
             assert_eq!(brief["dependency"]["report_ref"], "r_aaaaaaaaaaaa");
+            assert_eq!(brief["command_receipts"][0]["exit_code"], 0);
+            assert_eq!(
+                brief["command_receipts"][0]["large_output_id"],
+                "lo_checkpoint"
+            );
             event_tx(
                 db,
                 "t",
@@ -2210,6 +2355,99 @@ fn early_dependency_checkpoint_releases_only_after_settlement_and_resumes_once()
 }
 
 #[test]
+fn legacy_parked_dependency_repairs_once_without_restarting_independent_work() {
+    use cortex_core::channels::{self, Principal};
+    use cortex_core::lifecycle::{self, waits::dependency};
+    let (_project, store, owner) = setup();
+    let (snapshot, original_plan, coordinator) = store
+        .write(|db| {
+            node(db, "t", "consumer", "worker-backend-dev", &["src"], &[])?;
+            node(db, "t", "finished", "worker-backend-dev", &["api"], &[])?;
+            node(db, "t", "independent", "worker-backend-dev", &["docs"], &[])?;
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed' WHERE node_id='finished'",
+                [],
+            )?;
+            let mut wait = json!({"wait_id":"legacy-wait","task_id":"t","revision":1,
+            "node_id":"consumer","kind":"dependency","status":"parked",
+            "checkpoint":{"needed_result":"Observe the prerequisite"}});
+            lifecycle::waits::change_tx(db, &mut wait)?;
+            let prompt = dependency::prompt(db, "t", dependency::pending(db, "t")?.unwrap())?;
+            let snapshot = prompt["decision_snapshot"].as_str().unwrap();
+            let first = channels::issue_tx(
+                db,
+                "t",
+                &owner,
+                Principal::DependencyHandoff {
+                    wait: "legacy-wait",
+                    snapshot,
+                    repair: false,
+                },
+            )?;
+            channels::revoke_tx(db, &first.channel_id)?;
+            dependency::unresolved(db, "t", "legacy-wait", snapshot)?;
+            let prompt = dependency::prompt(db, "t", dependency::pending(db, "t")?.unwrap())?;
+            assert_eq!(prompt["repair"], true);
+            let coordinator = channels::issue_tx(
+                db,
+                "t",
+                &owner,
+                Principal::DependencyHandoff {
+                    wait: "legacy-wait",
+                    snapshot,
+                    repair: true,
+                },
+            )?;
+            assert!(dependency::pending(db, "t")?.is_none());
+            Ok((
+                snapshot.to_owned(),
+                prompt["expected_plan"].clone(),
+                coordinator,
+            ))
+        })
+        .unwrap();
+    store
+        .write(|db| {
+            assert!(
+                dependency::pending(db, "t")?.is_none(),
+                "admission survives a new transaction"
+            );
+            channels::revoke_tx(db, &coordinator.channel_id)?;
+            assert!(
+                dependency::pending(db, "t")?.is_none(),
+                "settled repair is never replayed"
+            );
+            dependency::unresolved_turn(db, "t", "legacy-wait", &snapshot, true)?;
+            assert!(
+                dependency::pending(db, "t")?.is_none(),
+                "exhaustion survives settlement"
+            );
+            let ready = claim_ready_tx(db, "t", &owner, "native-host", &Allow)?;
+            assert_eq!(ready.len(), 1);
+            let running: String = db.query_row(
+                "SELECT node_id FROM runtime_nodes WHERE assignment_ref=?",
+                [&ready[0]],
+                |r| r.get(0),
+            )?;
+            assert_eq!(running, "independent");
+            let preserved: String = db.query_row(
+                "SELECT status FROM runtime_nodes WHERE node_id='finished'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(preserved, "completed");
+            let prompt = dependency::prompt(db, "t", dependency::pending(db, "t")?.unwrap())?;
+            assert_eq!(
+                prompt["repair"], false,
+                "changed graph can justify another decision"
+            );
+            assert_eq!(prompt["expected_plan"], original_plan);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn early_dependency_checkpoint_new_step_keeps_live_worker_and_delivers_exact_result() {
     use cortex_core::channels::{self, Principal};
     use cortex_core::lifecycle::{plan, waits::dependency};
@@ -2234,7 +2472,7 @@ fn early_dependency_checkpoint_new_step_keeps_live_worker_and_delivers_exact_res
         let wait_id = response["wait_id"].as_str().unwrap();
         let snapshot = dependency::prompt(db,"t",dependency::pending(db,"t")?.unwrap())?;
         let coord = channels::issue_tx(db,"t",&owner,Principal::DependencyHandoff {
-            wait:wait_id, snapshot:snapshot["decision_snapshot"].as_str().unwrap(),
+            wait:wait_id, snapshot:snapshot["decision_snapshot"].as_str().unwrap(), repair:false,
         })?;
         channels::bind_session_tx(db,&coord,"coordinator-session")?;
         let coord_identity = channels::authenticate(db,&coord.channel_id,coord.secret(),true)?;
@@ -2261,4 +2499,171 @@ fn early_dependency_checkpoint_new_step_keeps_live_worker_and_delivers_exact_res
         assert!(claim_tx(db,"t",&consumer,"live-session")?.is_none());
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn dependency_coordinator_restart_reconciles_exact_attempt_before_repair() {
+    use cortex_core::channels::{self, Principal};
+    use cortex_core::lifecycle::{self, waits::dependency};
+
+    for delivered in [false, true] {
+        let (project, store, owner) = setup();
+        let (snapshot, first, reservation) = store
+            .write(|db| {
+                node(db, "t", "consumer", "worker-backend-dev", &["src"], &[])?;
+                let mut wait = json!({"wait_id":"restart-wait","task_id":"t","revision":1,
+                    "node_id":"consumer","kind":"dependency","status":"parked",
+                    "checkpoint":{"needed_result":"Observe the prerequisite"}});
+                lifecycle::waits::change_tx(db, &mut wait)?;
+                let prompt = dependency::prompt(db, "t", dependency::pending(db, "t")?.unwrap())?;
+                let snapshot = prompt["decision_snapshot"].as_str().unwrap();
+                // Before issuance a route/admission error cannot spend a turn.
+                dependency::unresolved_turn(db, "t", "restart-wait", snapshot, false)?;
+                assert_eq!(
+                    dependency::pending(db, "t")?.unwrap()["repair"],
+                    serde_json::Value::Null
+                );
+                let principal = || Principal::DependencyHandoff {
+                    wait: "restart-wait",
+                    snapshot,
+                    repair: false,
+                };
+                let first = channels::issue_tx(db, "t", &owner, principal())?;
+                let identity =
+                    channels::authenticate(db, &first.channel_id, first.secret(), false)?;
+                let reservation = reserve_tx(
+                    db,
+                    &Reservation {
+                        task: "t",
+                        connection: "fixture",
+                        assignment: None,
+                        attempt: &identity.attempt,
+                        kind: ReservationKind::Coordinator,
+                        connection_limit: 1,
+                    },
+                )?
+                .unwrap();
+                assert_eq!(
+                    channels::issue_tx(db, "t", &owner, principal())
+                        .err()
+                        .unwrap()
+                        .code(),
+                    "dependency_handoff_not_expected"
+                );
+                if delivered {
+                    for _ in 0..2 {
+                        event_tx(
+                            db,
+                            "t",
+                            "NATIVE_ATTEMPT_DELIVERY",
+                            json!({"attempt":identity.attempt,"first":true}),
+                        )?;
+                    }
+                }
+                channels::revoke_tx(db, &first.channel_id)?;
+                settle_tx(db, &reservation, ProcessObservation::Unknown)?;
+                Ok((snapshot.to_owned(), first.channel_id, reservation))
+            })
+            .unwrap();
+        drop(store);
+        let store = project.open();
+        store
+            .write(|db| {
+                assert!(dependency::pending(db, "t")?.is_none());
+                db.execute(
+                    "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+                    [&first],
+                )?;
+                assert!(
+                    dependency::pending(db, "t")?.is_none(),
+                    "unknown capacity cannot prove settlement"
+                );
+                settle_tx(db, &reservation, ProcessObservation::ConfirmedExited)?;
+                // Service can restart after settlement but before unresolved_turn.
+                let pending = dependency::pending(db, "t")?.expect("settled decision can progress");
+                assert_eq!(pending["repair"] == true, delivered);
+                assert!(claim_ready_tx(db, "t", &owner, "native-host", &Allow)?.is_empty());
+                let next = channels::issue_tx(
+                    db,
+                    "t",
+                    &owner,
+                    Principal::DependencyHandoff {
+                        wait: "restart-wait",
+                        snapshot: &snapshot,
+                        repair: delivered,
+                    },
+                )?;
+                assert_ne!(next.channel_id, first);
+                assert!(
+                    dependency::pending(db, "t")?.is_none(),
+                    "second notification cannot issue another turn"
+                );
+                if delivered {
+                    let identity =
+                        channels::authenticate(db, &next.channel_id, next.secret(), false)?;
+                    let reservation = reserve_tx(
+                        db,
+                        &Reservation {
+                            task: "t",
+                            connection: "fixture",
+                            assignment: None,
+                            attempt: &identity.attempt,
+                            kind: ReservationKind::Coordinator,
+                            connection_limit: 1,
+                        },
+                    )?
+                    .unwrap();
+                    channels::revoke_tx(db, &next.channel_id)?;
+                    dependency::unresolved_turn(db, "t", "restart-wait", &snapshot, true)?;
+                    db.execute(
+                        "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+                        [&next.channel_id],
+                    )?;
+                    settle_tx(db, &reservation, ProcessObservation::ConfirmedExited)?;
+                    assert!(
+                        dependency::pending(db, "t")?.is_none(),
+                        "cooldown prevents a hot loop"
+                    );
+                    db.execute(
+                        "UPDATE runtime_events SET created_at=datetime('now','-2 minutes')
+                    WHERE task_id='t' AND type='DEPENDENCY_COORDINATOR_STARTED'
+                      AND json_extract(payload_json,'$.channel_id')=?",
+                        [&next.channel_id],
+                    )?;
+                    let again = dependency::pending(db, "t")?
+                        .expect("the coordinator owns a settled failed repair");
+                    assert_eq!(again["repair"], true);
+                    let channel = channels::issue_tx(
+                        db,
+                        "t",
+                        &owner,
+                        Principal::DependencyHandoff {
+                            wait: "restart-wait",
+                            snapshot: &snapshot,
+                            repair: true,
+                        },
+                    )?;
+                    assert_ne!(channel.channel_id, next.channel_id);
+                    assert!(dependency::pending(db, "t")?.is_none());
+                }
+                event_tx(db, "t", "USER_STEERING", json!({}))?;
+                dependency::unresolved_turn(db, "t", "restart-wait", &snapshot, delivered)?;
+                let refreshed =
+                    dependency::prompt(db, "t", dependency::pending(db, "t")?.unwrap())?;
+                assert_ne!(refreshed["decision_snapshot"], snapshot);
+                assert_eq!(refreshed["repair"], false);
+                node(db, "t", "independent", "worker-backend-dev", &["docs"], &[])?;
+                let claims = claim_ready_tx(db, "t", &owner, "native-host", &Allow)?;
+                assert_eq!(claims.len(), 1);
+                let name: String = db.query_row(
+                    "SELECT node_id FROM runtime_nodes WHERE assignment_ref=?",
+                    [&claims[0]],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(name, "independent");
+                assert!(claim_ready_tx(db, "t", &owner, "native-host", &Allow)?.is_empty());
+                Ok(())
+            })
+            .unwrap();
+    }
 }

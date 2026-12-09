@@ -395,6 +395,13 @@ pub fn submit_tx(
     request_tx(db, task, actor, key, "sprint_revision_submit", args, || {
         let requested_trigger = args["trigger"].as_i64();
         check_submission(db, task, requested_trigger)?;
+        if checked.is_some() {
+            if let Some(hold) =
+                crate::workspace::worktrees::assignments::hold_submission_tx(db, task)?
+            {
+                return Ok(hold);
+            }
+        }
         let from = domain::task_tx(db, task)?.0;
         let reason = args["reason"].as_str().unwrap_or("");
         let trigger = match requested_trigger {

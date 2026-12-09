@@ -26,6 +26,7 @@ pub(crate) mod maintenance;
 mod mcp_discovery;
 mod mcp_marketplace;
 mod mcp_redact;
+pub(crate) mod openkodo_usage;
 pub(crate) mod usage_refresh;
 // Display activity redacts selected tool inputs with the same credential rules.
 pub(crate) use mcp_redact::{redact as redact_display_text, secret_name};
@@ -168,6 +169,48 @@ fn worktree_directory(state: &std::path::Path) -> cortex_core::CoreResult<std::p
     Ok(directory)
 }
 
+pub(crate) fn prepare_review_checkout(
+    store: &cortex_core::Store,
+    state: Option<&std::path::Path>,
+    task: &str,
+    owner: &cortex_core::ownership::OwnerEpoch,
+    assignment: &str,
+) -> cortex_core::CoreResult<Option<cortex_core::workspace::worktrees::ExecutionCheckout>> {
+    use cortex_core::{workspace::worktrees::assignments, CoreError};
+    let prepared = (|| {
+        let state = state.ok_or(CoreError::Refused("worktree_host_unavailable"))?;
+        let directory = worktree_directory(state)?;
+        let root = store.key().root();
+        let _repo = settings::Lock::try_new(state, &git::repo_lock(root))
+            .map_err(|error| CoreError::Refused(error.code))?
+            .ok_or(CoreError::Refused("assignment_worktree_target_busy"))?;
+        assignments::provision_review(store, task, owner, assignment, &directory)
+    })();
+    match prepared {
+        Ok(checkout) => Ok(Some(checkout)),
+        Err(error) => {
+            // Custody permits a fallback only before any uncertain Git effect.
+            store
+                .write(|db| assignments::defer_review(db, task, owner, assignment, error.code()))?;
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn cleanup_review_checkout(
+    store: &cortex_core::Store,
+    state: &std::path::Path,
+    task: &str,
+    owner: &cortex_core::ownership::OwnerEpoch,
+    assignment: &str,
+) -> cortex_core::CoreResult<()> {
+    use cortex_core::{workspace::worktrees::assignments, CoreError};
+    let _repo = settings::Lock::try_new(state, &git::repo_lock(store.key().root()))
+        .map_err(|error| CoreError::Refused(error.code))?
+        .ok_or(CoreError::Refused("assignment_worktree_target_busy"))?;
+    assignments::cleanup_review(store, task, owner, assignment).map(|_| ())
+}
+
 pub(crate) fn prepare_assignment_checkout(
     store: &cortex_core::Store,
     state: Option<&std::path::Path>,
@@ -177,6 +220,29 @@ pub(crate) fn prepare_assignment_checkout(
     engine_supported: bool,
 ) -> cortex_core::CoreResult<bool> {
     use cortex_core::{workspace::worktrees::assignments, CoreError};
+    if store.read(|db| assignments::review_selected(db, task, assignment))? {
+        if engine_supported {
+            return Ok(true);
+        }
+        store.write(|db| {
+            assignments::defer_review(
+                db,
+                task,
+                owner,
+                assignment,
+                "worktree_engine_route_unavailable",
+            )
+        })?;
+        if let Some(state) = state {
+            if let Err(error) = cleanup_review_checkout(store, state, task, owner, assignment) {
+                eprintln!(
+                    "workspace-service: unlaunched review checkout remains retained ({})",
+                    error.code()
+                );
+            }
+        }
+        return Ok(false);
+    }
     let selected = store.read(|db| assignments::selected(db, task, assignment))?;
     if !selected {
         return Ok(true);
@@ -912,6 +978,23 @@ impl crate::Service {
                         task_facts::materialized(&bound, "").map_err(|e| failure(e.code))
                     });
                     check.await.map_err(|_| failure("machine_tool_failed"))??;
+                    if call.params["planDetail"] == true {
+                        let plan = runtime
+                            .owner_plan(call.project_id.as_deref().unwrap(), call.params)
+                            .await
+                            .map_err(|e| failure(e.code()))?;
+                        return Ok(json!({"ok":true,"result":plan}));
+                    }
+                    if call.params.get("verificationRun").is_some() {
+                        let page = runtime
+                            .owner_verification_run(
+                                call.project_id.as_deref().unwrap(),
+                                call.params,
+                            )
+                            .await
+                            .map_err(|e| failure(e.code()))?;
+                        return Ok(json!({"ok":true,"result":page}));
+                    }
                     let workers = runtime
                         .owner_workers(call.project_id.as_deref().unwrap(), call.params)
                         .await
@@ -1242,6 +1325,89 @@ impl crate::Service {
 mod lane_tests {
     use super::*;
     use crate::{Config, LaunchSpec, Service};
+
+    #[tokio::test]
+    async fn busy_checkout_admits_independent_work_before_and_after_restart() {
+        use crate::native_runtime::{Runtime, UnqualifiedRoutes};
+        use cortex_core::lifecycle::{domain, TaskMachine};
+        use std::{fs, sync::Arc};
+
+        let fixture =
+            std::env::temp_dir().join(format!("checkout-wake-{}", crate::identity().unwrap()));
+        let root = fixture.join("project");
+        let state = fixture.join("state");
+        fs::create_dir(&fixture).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&state).unwrap();
+        let repo = settings::Lock::try_new(&state, &git::repo_lock(&root))
+            .unwrap()
+            .unwrap();
+        let open = || {
+            let root = root.clone();
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut runtime =
+                    Runtime::open(&root, "project", Arc::new(UnqualifiedRoutes)).unwrap();
+                Arc::get_mut(&mut runtime.host).unwrap().workspace_state = Some(state);
+                runtime
+            })
+        };
+        let runtime = open().await.unwrap();
+        let owner = runtime.host.executor.publication(|store| {
+            let owner = TaskMachine::new(store).create("checkout", "Checkout", "owner")?;
+            store.write(|db| {
+                db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='checkout'", [])?;
+                db.execute_batch("INSERT INTO runtime_nodes VALUES
+                    ('checkout',1,'retained','worker-explorer','Retained','[]','[]','execution','completed','retained-assignment','{}'),
+                    ('checkout',1,'dependent','worker-explorer','Dependent','[\"retained\"]','[]','execution','pending',NULL,NULL),
+                    ('checkout',1,'independent','worker-explorer','Independent','[]','[]','execution','pending',NULL,NULL);")?;
+                // The lock is acquired before any checkout is opened. Its durable
+                // binding is all the admission decision needs in this fixture.
+                db.execute("INSERT INTO assignment_worktrees
+                    VALUES ('checkout',1,'retained','retained-assignment',?,'bound','{}','{}',NULL,NULL)", [owner.epoch])?;
+                Ok(())
+            })?;
+            Ok(owner)
+        }).unwrap().await.unwrap().unwrap();
+        let step = runtime
+            .host
+            .advance("checkout".into(), owner.clone())
+            .await
+            .unwrap();
+        assert_eq!(step["assignments"].as_array().unwrap().len(), 1);
+        assert_eq!(step["assignments"][0]["node"], "independent");
+        runtime.host.executor.write(|db| {
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='checkout' AND node_id='independent'", [])?;
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+        runtime.shutdown().await;
+        drop(runtime);
+
+        let runtime = Arc::new(open().await.unwrap());
+        let step = runtime
+            .host
+            .advance("checkout".into(), owner)
+            .await
+            .unwrap();
+        assert_eq!(step["checkoutWait"], true);
+        assert_eq!(step["assignments"], json!([]));
+        let state = runtime
+            .host
+            .executor
+            .write(|db| domain::task_tx(db, "checkout"))
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state, (cortex_core::TaskState::Executing, 1));
+        runtime.recover_fixture().await.unwrap();
+        assert!(runtime.driven("checkout").await);
+        runtime.shutdown().await;
+        drop(runtime);
+        drop(repo);
+        fs::remove_dir_all(fixture).unwrap();
+    }
+
     /// The first screen waits for the machine's settings. They are read from local files, so a repository inspection that holds
     /// every inspection slot (a slow Git call on a large or remote-backed project) must not make them wait or refuse.
     #[tokio::test]

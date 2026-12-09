@@ -73,6 +73,21 @@ it.each([1440, 390])("keeps actionable questions in conversation without a futur
   } finally { Object.defineProperty(window, "innerWidth", { configurable: true, value: previous }); }
 });
 
+it("shows retained checkout review without inventing a conflict or owner question", async () => {
+  const state = world({
+    phase: "execution", runtimeState: "EXECUTING", executionState: "running",
+    orchestrationWaits: [{
+      node: null, assignmentRef: "retained", revision: "3", reason: "checkout_consultation",
+      nextActor: "agent", resumeWhen: "The coordinator is reviewing how to handle the retained checkout.",
+    }],
+  });
+  await mount(state);
+  expect(sideWord(view(state))).toBe("Waiting");
+  expect(document.body.textContent).toContain("Waiting for the coordinator to review the retained checkout");
+  expect(document.body.textContent).not.toContain("checkout conflict");
+  expect(model(state).open).toHaveLength(0);
+});
+
 it("shows a measured command wait only on the assigned worker", async () => {
   const reason = "Memory at cgroup ancestor 1: 900.0 MiB available, 1536.0 MiB reserve";
   const state = world({
@@ -84,6 +99,59 @@ it("shows a measured command wait only on the assigned worker", async () => {
   expect(model(state).running.map(w => w.id)).toEqual(["sibling"]);
   expect(document.body.textContent).toContain(reason);
   expect(workerState(worker({ status: "working", resourceWait: reason + " /untrusted/path" })).label).not.toContain("untrusted");
+});
+
+it("shows unconfirmed activity until the runtime confirms work, with specific waits taking priority", async () => {
+  const running: Wire = { phase: "execution", runtimeState: "EXECUTING", executionState: "running" };
+  const pending: Wire = { ...running, warnings: ["execution_activity_unconfirmed"] };
+  const options = { workers: [worker({ status: "working" })], automatic: true };
+  const state = world(pending, options);
+  const port = await mount(state);
+  expect(sideWord(view(state))).toBe("Waiting");
+  expect(stateChip(model(state))).toMatchObject({ icon: "hourglass", text: "Waiting for runtime activity" });
+  expect(model(state).running).toHaveLength(0);
+  const line = () => document.querySelector(".timeline .ws-waiting")?.textContent;
+  expect(line()).toBe("Waiting for runtime activity");
+
+  const owner = world({ ...pending, orchestrationWaits: [{
+    node: "consumer", assignmentRef: "w", revision: "3", reason: "dependency_handoff_owner_input",
+    nextActor: "owner", resumeWhen: "owner_message",
+  }] }, options);
+  port.emit(projection("2", owner)); await settle();
+  expect(line()).toBe("Send an update to unblock the dependency");
+  expect(view(owner).fact.text).toBe(line());
+
+  const resumed = world(running, options);
+  port.emit(projection("3", resumed)); await settle();
+  expect(line()).toBeUndefined();
+  expect(sideWord(view(resumed))).toBe("Working");
+  expect(model(resumed).running.map(w => w.id)).toEqual(["w"]);
+});
+
+it("shows a runtime wait until the coordinator's actual question arrives", async () => {
+  const waiting: Wire = { phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user" };
+  const pending = world({ ...waiting, warnings: ["owner_question_authoring_pending"], automaticContinuation: {
+    policy: "automatic_continuation", continuationCount: 2, pause: null, reviewDeadEnd: { item: "README.md", count: 2 },
+  } });
+  pending.sessions = world(waiting, { decision: true }).sessions;
+  pending.sessions[0].decisions[0].workerId = null;
+  const port = await mount(pending);
+  expect(view(pending).column).toBe("work");
+  expect(model(pending).open).toHaveLength(0);
+  expect(stateChip(model(pending)).text).toBe("The coordinator is deciding the next step");
+  expect(document.body.textContent).toContain("The coordinator is deciding the next step");
+  expect(document.body.textContent).not.toContain("Which branch?");
+  expect(document.body.textContent).not.toContain("Waiting for you");
+  expect(document.querySelector("#decision-issue")).toBeNull();
+  expect(document.querySelector(".chat-review-hold")).toBeNull();
+
+  const authored = world(waiting, { decision: true });
+  Object.assign(authored.sessions[0].decisions[0], { workerId: null, from: "coordinator", text: "Which verified checkout should I keep?" });
+  port.emit(projection("2", authored)); await settle();
+  expect(view(authored).column).toBe("needs");
+  expect(model(authored).open).toHaveLength(1);
+  expect(document.body.textContent).toContain("Which verified checkout should I keep?");
+  expect(document.querySelector("#decision-issue")).toBeNull();
 });
 
 it("shows host memory waits without asking the owner or labelling another worker as waiting", async () => {
@@ -291,13 +359,31 @@ describe("a review that cannot be completed", () => {
     expect(attemptsSpentOn({ automaticContinuation: continuation({ spentOn: [{ reason: "review_incomplete", count: 7 }, { reason: "native_session_lost", count: 1 }] }) }))
       .toBe("The attempts went to: the review is incomplete (7 times); the engine session was lost (once).");
   });
-  it("pins a card with Close as is, which the header brings into view", async () => {
-    await mount(world({ phase: "review", runtimeState: "REVIEWING", executionState: "running",
-      automaticContinuation: continuation({ reviewDeadEnd: { item: "README.md", count: 2 } }) }, { automatic: true }));
+  it("pins the dead end when stopped for the owner", async () => {
+    const deadEnd = continuation({ reviewDeadEnd: { item: "README.md", count: 2 } });
+    const port = await mount(world({ phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user",
+      automaticContinuation: deadEnd }, { automatic: true }));
     const card = document.querySelector<HTMLElement>(".chat-review-hold")!;
     expect(card?.textContent).toContain("The reviewer cannot read README.md with its tools");
     expect(button(card, "Close as is…")).toBeTruthy();
     expect(button(document, "See what is needed")).toBeTruthy();
+    port.emit(projection("2", world({ phase: "execution", runtimeState: "EXECUTING", executionState: "running", automaticContinuation: deadEnd }, { automatic: true })));
+    await settle();
+    expect(document.body.textContent).not.toContain("This review cannot be completed");
+    expect(button(document, "See what is needed")).toBeFalsy();
+    port.emit(projection("3", world({ phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user", automaticContinuation: continuation({ lastContinuationReason: "verification_failed" }) }, { automatic: true })));
+    await settle();
+    expect(document.querySelector(".chat-review-hold")).toBeNull();
+    port.emit(projection("4", world({ phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user", automaticContinuation: continuation({ reviewDeadEnd: { item: "README.md", count: 3 } }) }, { automatic: true })));
+    await settle();
+    expect(document.querySelector(".chat-review-hold")?.textContent).toContain("This review cannot be completed");
+  });
+  it("does not pin a stale dead end while the coordinator is working", async () => {
+    await mount(world({ phase: "review", runtimeState: "REVIEWING", executionState: "running",
+      automaticContinuation: continuation({ reviewDeadEnd: { item: "README.md", count: 2 } }) }, { automatic: true }));
+    expect(document.body.textContent).toContain("Working…");
+    expect(document.body.textContent).not.toContain("This review cannot be completed");
+    expect(button(document, "See what is needed")).toBeFalsy();
   });
 });
 
@@ -354,6 +440,16 @@ describe("See what is needed", () => {
     await mount(world({ phase: "failed", runtimeState: "FAILED", executionState: "failed" }, { hold }));
     expect(document.querySelector(".chat-review-hold")).toBeTruthy();
     expect(button(document, "See what is needed")).toBeTruthy();
+  });
+  it("hides a stale hold and shortcut while work resumes", async () => {
+    await mount(world({ phase: "execution", runtimeState: "EXECUTING", executionState: "running" }, { hold, workers: [worker({ status: "working" })] }));
+    expect(document.querySelector(".chat-review-hold")).toBeNull();
+    expect(button(document, "See what is needed")).toBeFalsy();
+  });
+  it("hides a stale owner hold while a worker is working even with a waiting snapshot", async () => {
+    await mount(world({ phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user" }, { hold, workers: [worker({ status: "working" })] }));
+    expect(document.querySelector(".chat-review-hold")).toBeNull();
+    expect(button(document, "See what is needed")).toBeFalsy();
   });
   it("is not offered while an open question hides the card and Answer already leads there", async () => {
     await mount(world({ phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user" }, { hold, decision: true }));

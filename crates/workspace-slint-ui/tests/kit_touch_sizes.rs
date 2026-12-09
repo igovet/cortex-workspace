@@ -79,7 +79,12 @@ struct Rect {
 impl Rect {
     fn of(element: &ElementHandle) -> Self {
         let (at, size) = (element.absolute_position(), element.size());
-        Rect { x: at.x, y: at.y, w: size.width, h: size.height }
+        Rect {
+            x: at.x,
+            y: at.y,
+            w: size.width,
+            h: size.height,
+        }
     }
     fn overlaps(&self, other: &Rect) -> bool {
         self.x < other.x + other.w - 0.01
@@ -113,7 +118,10 @@ fn named(ui: &SizesFixture, name: &str) -> ElementHandle {
 
 /// The label Text of a named control (its first Text with that string).
 fn label_of(control: &ElementHandle, text: &str) -> Rect {
-    let labels = control.query_descendants().match_type_name("Text").find_all();
+    let labels = control
+        .query_descendants()
+        .match_type_name("Text")
+        .find_all();
     assert!(!labels.is_empty(), "{text}: no label Text found");
     Rect::of(&labels[0])
 }
@@ -145,7 +153,11 @@ fn hit_regions(ui: &SizesFixture) -> Vec<Rect> {
 fn touch_layout_paints_enlarged_controls() {
     let ui = fixture(true);
     assert_eq!(
-        (ui.get_small_height(), ui.get_standard_height(), ui.get_large_height()),
+        (
+            ui.get_small_height(),
+            ui.get_standard_height(),
+            ui.get_large_height()
+        ),
         (44., 44., 44.),
         "small, standard and large buttons"
     );
@@ -153,7 +165,11 @@ fn touch_layout_paints_enlarged_controls() {
     for segment in ["List", "Board", "Graph"] {
         assert_eq!(Rect::of(&named(&ui, segment)).h, 44., "segment {segment}");
     }
-    assert_eq!(ui.get_track_height(), 48., "44 px segments inside the 2 px track inset");
+    assert_eq!(
+        ui.get_track_height(),
+        48.,
+        "44 px segments inside the 2 px track inset"
+    );
     assert_eq!(ui.get_field_height(), 48.);
     assert_eq!(ui.get_pick_height(), 48.);
     assert_eq!(ui.get_row_height(), 52.);
@@ -167,7 +183,11 @@ fn touch_layout_paints_enlarged_controls() {
 fn pointer_layout_keeps_webview_sizes() {
     let ui = fixture(false);
     assert_eq!(
-        (ui.get_small_height(), ui.get_standard_height(), ui.get_large_height()),
+        (
+            ui.get_small_height(),
+            ui.get_standard_height(),
+            ui.get_large_height()
+        ),
         (24., 28., 32.)
     );
     assert_eq!((ui.get_icon_width(), ui.get_icon_height()), (28., 28.));
@@ -192,7 +212,10 @@ fn touch_targets_are_full_and_disjoint() {
     let regions = hit_regions(&ui);
     assert!(regions.len() >= 10, "found {} press areas", regions.len());
     for hit in &regions {
-        assert!(hit.w >= 44. - 0.01 && hit.h >= 44. - 0.01, "press area {hit:?} below 44 px");
+        assert!(
+            hit.w >= 44. - 0.01 && hit.h >= 44. - 0.01,
+            "press area {hit:?} below 44 px"
+        );
     }
     for (index, hit) in regions.iter().enumerate() {
         for other in &regions[index + 1..] {
@@ -213,13 +236,19 @@ fn labels_stay_centred_in_both_layouts() {
                 (label.centre_y() - paint.centre_y()).abs() <= 1.,
                 "{name} (touch {touch}): label {label:?} not centred in {paint:?}"
             );
-            assert!(label.h <= paint.h + 0.01, "{name}: label taller than its control");
+            assert!(
+                label.h <= paint.h + 0.01,
+                "{name}: label taller than its control"
+            );
         }
         // The switch caption shares the track's centre line.
         let toggle = named(&ui, "Auto");
         let paint = Rect::of(&toggle);
         let caption = label_of(&toggle, "Auto");
-        assert!((caption.centre_y() - paint.centre_y()).abs() <= 1., "switch caption (touch {touch})");
+        assert!(
+            (caption.centre_y() - paint.centre_y()).abs() <= 1.,
+            "switch caption (touch {touch})"
+        );
     }
 }
 
@@ -233,5 +262,9 @@ fn touch_sizes_follow_os_text_scale() {
     assert_eq!(ui.get_row_height(), 78.);
     ui.global::<Typography>().set_text_scale(1.0);
     mock_elapsed_time(Duration::ZERO);
-    assert_eq!(ui.get_standard_height(), 44., "100% text scale gives the approved sizes");
+    assert_eq!(
+        ui.get_standard_height(),
+        44.,
+        "100% text scale gives the approved sizes"
+    );
 }

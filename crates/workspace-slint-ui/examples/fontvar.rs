@@ -37,16 +37,28 @@ slint::slint! {
 }
 
 fn main() {
-    let path = std::env::var("SPIKE_VARIABLE_FONT").expect("SPIKE_VARIABLE_FONT names the font file");
-    let family = std::env::var("SPIKE_VARIABLE_FAMILY").expect("SPIKE_VARIABLE_FAMILY names the family");
+    let path =
+        std::env::var("SPIKE_VARIABLE_FONT").expect("SPIKE_VARIABLE_FONT names the font file");
+    let family =
+        std::env::var("SPIKE_VARIABLE_FAMILY").expect("SPIKE_VARIABLE_FAMILY names the family");
     // The window creation initialises the platform, which the shared collection needs.
     let window = WeightWindow::new().expect("create the weight window");
     let data = std::fs::read(&path).expect("read the font file");
     let mut collection = slint::fontique_012::shared_collection();
-    let fonts = collection.register_fonts(slint::fontique_012::fontique::Blob::new(std::sync::Arc::new(data)), None);
-    println!("registered {path}: {} family(ies), {} face(s)", fonts.len(), fonts.iter().map(|(_, f)| f.len()).sum::<usize>());
+    let fonts = collection.register_fonts(
+        slint::fontique_012::fontique::Blob::new(std::sync::Arc::new(data)),
+        None,
+    );
+    println!(
+        "registered {path}: {} family(ies), {} face(s)",
+        fonts.len(),
+        fonts.iter().map(|(_, f)| f.len()).sum::<usize>()
+    );
     window.set_family(family.into());
-    if let Some(ms) = std::env::var("SPIKE_EXIT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(ms) = std::env::var("SPIKE_EXIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
         slint::Timer::single_shot(std::time::Duration::from_millis(ms), || {
             slint::quit_event_loop().ok();
         });

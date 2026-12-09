@@ -14,7 +14,21 @@ use std::{
     ffi::OsString,
     io,
     path::{Path, PathBuf},
+    process::Command,
 };
+
+const COMPOSE_SCOPE: &str = "CORTEX_COMPOSE_PROJECT_NAME";
+
+pub(super) fn set_compose_scope(command: &mut Command, checkout: Option<&Path>) {
+    // Use the physical checkout, so subdirectories and restarts keep the same scope.
+    // Keep Docker's own environment and command-line project selection intact.
+    if let Some(checkout) = checkout {
+        let digest = crate::native_project::digest(checkout.as_os_str().as_encoded_bytes());
+        command.env(COMPOSE_SCOPE, format!("cortex-{}", &digest[..32]));
+    } else {
+        command.env_remove(COMPOSE_SCOPE);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
@@ -45,6 +59,22 @@ impl Sandbox {
         logical: &Path,
         protected: &[PathBuf],
     ) -> io::Result<Self> {
+        Self::prepare_worktree_with_environment(
+            root,
+            logical,
+            &[],
+            protected,
+            crate::tool_path::environment(),
+        )
+    }
+
+    pub(crate) fn prepare_worktree_with_environment(
+        root: &Path,
+        logical: &Path,
+        writes: &[PathBuf],
+        protected: &[PathBuf],
+        environment: BTreeMap<OsString, OsString>,
+    ) -> io::Result<Self> {
         if root.canonicalize()? != root
             || logical.canonicalize()? != logical
             || root.starts_with(logical)
@@ -58,8 +88,16 @@ impl Sandbox {
         {
             return Err(unavailable("invalid_worktree_view"));
         }
-        let mut s = Self::prepare(root, Profile::ReadOnly, &[], protected, false)?;
+        let mut s = Self::with_environment(
+            root,
+            Profile::ReadOnly,
+            writes,
+            protected,
+            false,
+            environment,
+        )?;
         s.confine_cwd();
+        s.linked_checkout = true;
         Ok(s)
     }
 

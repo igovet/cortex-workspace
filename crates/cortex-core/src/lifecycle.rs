@@ -22,6 +22,7 @@ pub mod plan;
 mod probe_correction;
 pub mod progress;
 pub mod project_release;
+pub mod question_routing;
 pub mod reconciliation;
 pub mod release_qualification;
 pub mod repair_checks;
@@ -68,7 +69,7 @@ pub fn allowed(source: TaskState, target: TaskState) -> bool {
         Executing => matches!(target, Reviewing | Verifying | WaitingUser),
         Reviewing => matches!(target, Executing | Verifying | WaitingUser),
         Verifying => matches!(target, Reconciling | Planning | Reviewing),
-        Reconciling => matches!(target, Completed | WaitingUser | Reviewing),
+        Reconciling => matches!(target, Completed | WaitingUser | Reviewing | Verifying),
         WaitingUser => matches!(target, Planning | Reconciling | Executing | Reviewing),
         Recovering => matches!(
             target,
@@ -87,6 +88,11 @@ pub fn attempt_allowed(source: AssignmentState, target: AssignmentState) -> bool
     }
 }
 pub fn event_tx(db: &Connection, task: &str, kind: &str, mut payload: Value) -> CoreResult<i64> {
+    if kind == "USER_QUESTION_REQUESTED"
+        && matches!(payload["asked_by"].as_str(), Some("runtime" | "system"))
+    {
+        return refuse("owner_question_requires_model_author");
+    }
     if matches!(
         kind,
         "USER_QUESTION_REQUESTED" | "NATIVE_PERMISSION_DECISION_OPENED"

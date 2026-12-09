@@ -206,8 +206,7 @@ impl Runtime {
             return Ok(None);
         }
         let changed = pin["route_id"].as_str() != state.route_id.as_deref()
-            || pin["resolution"]["selection"]["effort"]
-                != state.resolution["selection"]["effort"];
+            || pin["resolution"]["selection"]["effort"] != state.resolution["selection"]["effort"];
         let note = auto_route::route_note(&pin);
         if !self
             .commit_held_pin(task, pin, state.settings_id, &marks)
@@ -273,7 +272,12 @@ impl Runtime {
                 .await;
         }
         let Asked { mut ask, marks } = self
-            .ask_for(state, pending["target"].as_str().unwrap_or("effort"), "coordinator", Value::Null)
+            .ask_for(
+                state,
+                pending["target"].as_str().unwrap_or("effort"),
+                "coordinator",
+                Value::Null,
+            )
             .await?;
         ask["target_tier"] = pending["target_tier"].clone();
         ask["evidence"] = json!(pending["evidence"].as_array().map_or(0, Vec::len));
@@ -281,7 +285,10 @@ impl Runtime {
             Ok(d) if d["accepted"] == true => d,
             other => {
                 let code = match &other {
-                    Ok(d) => d["code"].as_str().unwrap_or("no_sufficient_route").to_owned(),
+                    Ok(d) => d["code"]
+                        .as_str()
+                        .unwrap_or("no_sufficient_route")
+                        .to_owned(),
                     Err(error) => error.code().to_owned(),
                 };
                 return self
@@ -367,7 +374,10 @@ impl Runtime {
             Ok(d) if d["accepted"] == true => d,
             other => {
                 let code = match &other {
-                    Ok(d) => d["code"].as_str().unwrap_or("no_sufficient_route").to_owned(),
+                    Ok(d) => d["code"]
+                        .as_str()
+                        .unwrap_or("no_sufficient_route")
+                        .to_owned(),
                     Err(error) => error.code().to_owned(),
                 };
                 self.refuse_route(task, &code, "runtime", detail, state, Some(&marks))
@@ -380,8 +390,15 @@ impl Runtime {
             .pinned_route(&self.host.root, &decided["pin"], None)
             .is_err()
         {
-            self.refuse_route(task, "route_unavailable", "runtime", detail, state, Some(&marks))
-                .await?;
+            self.refuse_route(
+                task,
+                "route_unavailable",
+                "runtime",
+                detail,
+                state,
+                Some(&marks),
+            )
+            .await?;
             return Ok(None);
         }
         let reason = format!("Runtime trigger: {}.", trigger.replace('_', " "));
@@ -690,9 +707,9 @@ impl Runtime {
         if let Some(hold) = excluded.and_then(|(route, reason)| excluded_hold(route, reason)) {
             holds.push(hold);
         }
-        let Ok(Some(pin)) = self
-            .routes
-            .sprint_coordinator_pin_held(&self.host.root, complexity, &holds)
+        let Ok(Some(pin)) =
+            self.routes
+                .sprint_coordinator_pin_held(&self.host.root, complexity, &holds)
         else {
             return Ok((Step::Stopped, None));
         };
@@ -855,15 +872,24 @@ mod tests {
             "pin":{"route_id":"xr_a","parameters":{"thought_level":"xhigh"},"resolution":{"source":"escalation"}},
             "from":{"model":"sol","effort":"high"},"to":{"model":"sol","effort":"xhigh"},
             "capability":{"from":6,"to":7}});
-        let record = escalation_record(&decided, "request", "coordinator", "Wider than described.",
-            &json!(["r_0123456789ab"]), Some(41));
+        let record = escalation_record(
+            &decided,
+            "request",
+            "coordinator",
+            "Wider than described.",
+            &json!(["r_0123456789ab"]),
+            Some(41),
+        );
         assert_eq!(record["auto"], true);
         assert_eq!(record["pin"]["route_id"], "xr_a");
         assert_eq!(record["kind"], "effort");
         assert_eq!(record["request_event"], 41);
         assert_eq!(record["evidence"], json!(["r_0123456789ab"]));
         let note = handoff_note(&record);
-        assert!(note.contains("sol at high effort to sol at xhigh effort"), "{note}");
+        assert!(
+            note.contains("sol at high effort to sol at xhigh effort"),
+            "{note}"
+        );
         assert!(note.contains("Wider than described."), "{note}");
         assert!(note.contains("do not repeat finished work"), "{note}");
     }
@@ -883,7 +909,14 @@ mod tests {
     #[test]
     fn a_long_reason_is_bounded() {
         let decided = json!({"kind":"model","pin":{}, "from":{}, "to":{}, "capability":{}});
-        let record = escalation_record(&decided, "request", "coordinator", &"x".repeat(5000), &json!([]), None);
+        let record = escalation_record(
+            &decided,
+            "request",
+            "coordinator",
+            &"x".repeat(5000),
+            &json!([]),
+            None,
+        );
         assert_eq!(record["reason"].as_str().unwrap().chars().count(), 1000);
     }
 }

@@ -194,7 +194,10 @@ fn owner_v2_providers_are_carried_with_their_limits_and_capabilities() {
     let model = &owner.config["providers"]["nexum"]["models"]["m"];
     assert_eq!(model["limit"]["context"], 200000);
     assert_eq!(model["capabilities"]["input"], json!(["text", "image"]));
-    assert_eq!(owner.config["providers"]["nexum"]["env"], json!(["NEXUM_API_KEY"]));
+    assert_eq!(
+        owner.config["providers"]["nexum"]["env"],
+        json!(["NEXUM_API_KEY"])
+    );
     assert!(owner.config["provider"]["nexum"]["models"].is_object());
     // Both tables reach the process configuration.
     let env = process_environment("/jail/tmp/prompt.md", &owner.config);

@@ -87,8 +87,19 @@ it("docks the new task panel and preserves the machine inspector, with only sele
   const detail = document.querySelector<HTMLDetailsElement>(".task-workspace__machine")!;
   expect(detail.firstElementChild?.textContent).toBe("Machine details");
   expect(detail.open).toBe(false);
+  expect(detail.children).toHaveLength(1);
   (detail.firstElementChild as HTMLElement).click();
   expect(detail.open).toBe(true);
+  await settle();
+  const openNodes = detail.querySelectorAll("*").length;
+  expect(detail.children.length).toBeGreaterThan(1);
+  (detail.firstElementChild as HTMLElement).click();
+  await settle();
+  expect(detail.children).toHaveLength(1);
+  expect(detail.open).toBe(false);
+  (detail.firstElementChild as HTMLElement).click();
+  await settle();
+  expect(detail.querySelectorAll("*")).toHaveLength(openNodes);
   expect(panel().textContent).toContain("No checkout status has been read yet.");
   expect(panel().textContent).toContain("Other task states have not been confirmed yet.");
 

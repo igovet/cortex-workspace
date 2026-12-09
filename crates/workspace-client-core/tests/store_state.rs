@@ -132,6 +132,53 @@ fn board(
 }
 
 #[test]
+fn dependency_owner_input_stops_the_sidebar_working_indicator() {
+    let mut store = store();
+    let mut task = native_task("a", "Dependency", 1);
+    task.phase = "execution".into();
+    task.runtime_state = Some("EXECUTING".into());
+    task.execution_state = "running".into();
+    task.orchestration_waits = serde_json::from_value(json!([{
+        "revision": "1", "reason": "dependency_handoff_owner_input",
+        "nextActor": "owner", "resumeWhen": "owner_message"
+    }]))
+    .unwrap();
+    board(&mut store, 1, 1, vec![task]);
+    let mut index = WorkspaceIndex::default();
+    index.reconcile(store.snapshot());
+    let view = index.task(&task_key()).unwrap();
+    assert_eq!(view.running, 0);
+    assert_eq!(side_word(view), "Waiting");
+    let card = card_fact(view);
+    assert_eq!(card.text, "Send an update to unblock the dependency");
+    assert_eq!(card.icon, "question");
+}
+
+#[test]
+fn runtime_activity_wait_clears_after_the_board_confirms_execution_again() {
+    let mut store = store();
+    let mut task = native_task("a", "Awaiting execution", 1);
+    task.phase = "execution".into();
+    task.runtime_state = Some("EXECUTING".into());
+    task.execution_state = "running".into();
+    task.warnings.push("execution_activity_unconfirmed".into());
+    let mut index = WorkspaceIndex::default();
+    board(&mut store, 1, 1, vec![task.clone()]);
+    index.reconcile(store.snapshot());
+    let view = index.task(&task_key()).unwrap();
+    assert_eq!(side_word(view), "Waiting");
+    assert_eq!(card_fact(view).text, "Waiting for runtime activity");
+
+    task.version = version(2);
+    task.warnings.clear();
+    board(&mut store, 2, 2, vec![task]);
+    index.reconcile(store.snapshot());
+    let resumed = index.task(&task_key()).unwrap();
+    assert_eq!(side_word(resumed), "Working");
+    assert!(resumed.resource_wait.is_none());
+}
+
+#[test]
 fn same_confirmed_board_keeps_identity_and_notifies_only_the_changed_row() {
     let mut store = store();
     let mut index = WorkspaceIndex::default();

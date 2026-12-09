@@ -4376,8 +4376,9 @@ impl Runtime {
                      WHERE task_id=r.task_id AND type='TASK_STATE_CHANGED'
                      ORDER BY id DESC LIMIT 1)
                  WHERE r.type='NATIVE_COORDINATOR_RELAUNCH_REQUIRED'
-                   AND t.state='PLANNING'
-                   AND json_extract(transition.payload_json,'$.state')='PLANNING'
+                   AND t.state IN ('PLANNING','RECONCILING')
+                   AND t.state=json_extract(r.payload_json,'$.resume_state')
+                   AND json_extract(transition.payload_json,'$.state')=t.state
                    AND json_extract(transition.payload_json,'$.previous')='WAITING_USER'
                    AND r.id < transition.id
                    AND r.id > coalesce((SELECT max(id) FROM runtime_events
@@ -4613,6 +4614,122 @@ impl Runtime {
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
         Ok(())
     }
+    async fn continue_technical_recovery(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        owed: lifecycle::automatic::Owed,
+    ) -> CoreResult<Continuation> {
+        use lifecycle::automatic::{self, ConsultationAdmission, ConsultationDecision};
+        let Ok(_active) = self.technical_consultations.try_lock() else {
+            return Ok(Continuation::Later);
+        };
+        let (t, o, event) = (task.to_owned(), owner.clone(), owed.event);
+        let admission = self
+            .host
+            .executor
+            .write(move |db| {
+                cortex_core::ownership::check_tx(db, &t, &o)?;
+                automatic::admit_consultation_tx(db, &t, event)
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        let stop = &owed.evidence["technical_stop"];
+        let (admission, interrupted) = match admission {
+            ConsultationAdmission::Gone => return Ok(Continuation::Done),
+            ConsultationAdmission::Waiting => return Ok(Continuation::Later),
+            ConsultationAdmission::Interrupted(admission) => (admission, true),
+            ConsultationAdmission::Run(admission) => (admission, false),
+        };
+        let request = format!("stop:{event}:{admission}");
+        let action = "retry";
+        let action_request = request.clone();
+        let action_task = task.to_owned();
+        let actions = self
+            .host
+            .executor
+            .read(move |db| {
+                automatic::consultation_question_actions(db, &action_task, &action_request)
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        let context = json!({"stop":stop["reason"],"revision":stop["revision"],
+            "retained_events":owed.evidence["events"],"retained_reports":owed.evidence["reports"],
+            "owner_question_actions":actions,"stop_summary":stop["text"],
+            "verification":owed.evidence["verification_environment"]["reason"],"previous_recovery":stop["previous_recovery"]});
+        let prompt = format!("Resolve this exact technical stop in the current task. Read the retained evidence and previous decisions in your task context. Choose retry if a specific fresh observation would make the original action safe or you can give the next planning turn a different grounded approach to assign. If there was a previous recovery, name what will change this time. Request the owner only when the recorded constraints require the owner's input or leave no safe automatic route. If asking the owner, write the question and its option labels in the task language. Explain the specific decision and consequences in your own words. Use the exact listed action IDs in order, and include only an authorized recommendation. Preserve plan obligations, settled effects and completed evidence. Never retry a command whose earlier effect is unsettled.\n\n{context}");
+        let recorded = if interrupted {
+            let (t, request) = (task.to_owned(), request.clone());
+            self.host
+                .executor
+                .read(move |db| {
+                    cortex_core::channels::technical_recovery_decision(db, &t, &request)
+                })?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))?
+        } else {
+            self.consult_runtime_recovery(
+                task,
+                owner,
+                &request,
+                action,
+                &prompt,
+                self.stop.subscribe(),
+            )
+            .await
+        };
+        if *self.stop.borrow() {
+            return Ok(Continuation::Done);
+        }
+        let outcome = match recorded {
+            Ok(Some(decision)) if decision == "ask_owner" => ConsultationDecision::AskOwner,
+            Ok(Some(decision)) if decision == "retry" => {
+                if owed.evidence["path_observation"].is_object() {
+                    let checkout = self.host.execution_checkout(task, owner).await?;
+                    if crate::native_effects::observe(checkout.path().to_owned())
+                        .await
+                        .is_err()
+                    {
+                        ConsultationDecision::Unavailable("consultation_observation_still_blocked")
+                    } else {
+                        ConsultationDecision::Retry
+                    }
+                } else if stop["recheck_verifier"] == true {
+                    let argv = &owed.evidence["verification_environment"]["argv"];
+                    let checkout = self.host.execution_checkout(task, owner).await?;
+                    if crate::native_effects::verification_preflight(
+                        checkout.path().to_owned(),
+                        &json!([argv]),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        ConsultationDecision::Unavailable(
+                            "consultation_verification_environment_still_blocked",
+                        )
+                    } else {
+                        ConsultationDecision::Retry
+                    }
+                } else {
+                    ConsultationDecision::Retry
+                }
+            }
+            Ok(_) if interrupted => ConsultationDecision::Unavailable("consultation_interrupted"),
+            Ok(_) => ConsultationDecision::Unavailable("consultation_no_decision"),
+            Err(error) => ConsultationDecision::Unavailable(error.code()),
+        };
+        let (t, o) = (task.to_owned(), owner.clone());
+        self.host
+            .executor
+            .write(move |db| {
+                cortex_core::ownership::check_tx(db, &t, &o)?;
+                automatic::finish_consultation_tx(db, &t, event, outcome)
+            })?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))??;
+        Ok(Continuation::Later)
+    }
+
     /// One attempt to continue one task the no-stop policy holds. `Done`: launched, or
     /// nothing is owed any more. `Later`: the runtime still waits for its own
     /// evidence (a driver still ending, an unconfirmed exit or command, a route).
@@ -4685,6 +4802,9 @@ impl Runtime {
         let Some(owed) = owed else {
             return Ok(Continuation::Done);
         };
+        if owed.evidence["strategy"] == automatic::TECHNICAL_CONSULTATION {
+            return self.continue_technical_recovery(task, &owner, owed).await;
+        }
         // A task parked behind missing access or an outage is the runtime's own wait:
         // it rechecks what is due (a host probe, an environment preflight) without any
         // model call, and resumes only once every obstacle closed.
@@ -5125,6 +5245,9 @@ pub(crate) fn continuation_prompt(evidence: &Value) -> String {
             "Continue the task with a fresh plan and finish it. {instruction} Retain all mandatory checks. Read the current capsule and cited reports. Runtime evidence: {refs}"
         )
     };
+    if let Some(reason) = evidence["consultation_guidance"].as_str() {
+        prompt.push_str(&format!("\n\nThe previous scoped decision of this task's coordinator: {reason}\nValidate that approach against the current evidence and assign the necessary workers through the normal plan. Keep scope, authority and verification requirements."));
+    }
     let uncertain = evidence["uncertainty"]
         .as_array()
         .or_else(|| evidence["unknown_effects"].as_array())

@@ -205,7 +205,11 @@ impl TurnGuard {
     pub(crate) fn enter(&self, name: &str) -> Result<InFlight<'_>, &'static str> {
         let mut state = self.state.lock().unwrap();
         if let Some(trip) = &state.trip {
-            return Err(if trip.rule == REVIEW_BUDGET { REVIEW_BUDGET } else { REFUSED });
+            return Err(if trip.rule == REVIEW_BUDGET {
+                REVIEW_BUDGET
+            } else {
+                REFUSED
+            });
         }
         state.calls += 1;
         let ceiling = if self.worker {
@@ -215,9 +219,17 @@ impl TurnGuard {
         };
         if state.calls > ceiling {
             let calls = state.calls;
-            let rule = if state.review { REVIEW_BUDGET } else { "tool_calls" };
+            let rule = if state.review {
+                REVIEW_BUDGET
+            } else {
+                "tool_calls"
+            };
             self.trip(&mut state, rule, name, calls);
-            return Err(if rule == REVIEW_BUDGET { REVIEW_BUDGET } else { REFUSED });
+            return Err(if rule == REVIEW_BUDGET {
+                REVIEW_BUDGET
+            } else {
+                REFUSED
+            });
         }
         state.in_flight += 1;
         state.last_activity = Instant::now();
@@ -482,7 +494,10 @@ mod tests {
     #[test]
     fn review_call_ceiling_is_distinct_from_repeated_call_abort() {
         let g = TurnGuard::new(
-            TurnLimits { worker_calls: REPEATED_REFUSAL_LIMIT, ..TurnLimits::default() },
+            TurnLimits {
+                worker_calls: REPEATED_REFUSAL_LIMIT,
+                ..TurnLimits::default()
+            },
             true,
         );
         g.begin_review_turn(true);
@@ -493,7 +508,12 @@ mod tests {
         assert_eq!(g.take_trip().unwrap().rule, REVIEW_BUDGET);
         g.begin_review_turn(true);
         for _ in 0..REPEATED_REFUSAL_LIMIT {
-            refuse(&g, "project_read", &json!({"path":"same"}), "invalid_arguments");
+            refuse(
+                &g,
+                "project_read",
+                &json!({"path":"same"}),
+                "invalid_arguments",
+            );
         }
         assert_eq!(g.enter("project_read").err(), Some(REFUSED));
         assert_eq!(g.take_trip().unwrap().rule, "tool_loop");

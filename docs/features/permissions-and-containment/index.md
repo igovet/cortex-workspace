@@ -141,9 +141,9 @@ inventory and `unified_exec`](../codex-engine/index.md#codex-shell-tool-inventor
 **Runtime answers.** Cortex gateway and attached external MCP tools pass for
 every channel, because the gateway or relay re-checks the channel and operation.
 Native subagent and question tools, and every non-Cortex tool of the consultant,
-are refused. Every other native request of Claude and Codex is decided by this
-table (`classify` in `crates/cortex-engine/src/permission.rs`, path classes in
-`native_engine_policy.rs`):
+are refused. Cortex uses the same table for native requests from Claude, Codex
+and OpenCode (`classify` in `crates/cortex-engine/src/permission.rs`, path classes
+in `native_engine_policy.rs`):
 
 | Target | Guarded | Development | Auto |
 | --- | --- | --- | --- |
@@ -212,9 +212,10 @@ paths, why, Allow once and Deny), counted as needing the owner and raised as a
 desktop question notification. A pause, stop or ended session withdraws it and
 cancels the engine's request, and a service start withdraws any left open. Neither
 engine adapter limits how long a permission request may wait. Cortex's own
-`outside_write` and `outside_command` use the same table and card. OpenCode requests outside Auto that
-the table does not settle keep the client route. Which cells each engine can
-enforce is listed in [SECURITY.md](../../../SECURITY.md#native-engine-tools).
+`outside_write` and `outside_command` use the same table and card. A native
+request without a verifiable operation or target requires an owner decision
+where the channel can request that operation. Which tools each adapter exposes
+is listed in [SECURITY.md](../../../SECURITY.md#native-engine-tools).
 Display titles and raw argument text are never an authority. Channeled engine
 sessions cannot enable ACP filesystem or terminal bridges.
 
@@ -487,7 +488,15 @@ component is refused with `gateway_parent_not_directory` naming it. A non-`absen
 `expected_sha256`, expected `absent`) and creates nothing. `project_mkdir` also
 creates missing parents; an existing real directory returns `created: false`, a
 file at the path or at a parent component is `gateway_path_exists`, and a symlink
-component is `symlink_refused` (never followed).
+component is `symlink_refused` (never followed). When the target is in scope
+but a missing parent is outside it, the tool returns
+`missing_parent_outside_assignment_scope` before creating anything.
+`parent_depth` gives the denied parent's position in the submitted path,
+starting at 1 for the first component from the checkout root. The coordinator
+can arrange for the parent directories to exist or authorize creation of each
+missing parent. Plan preflight checks concrete write scopes
+against the available checkout and allows an ordered writer to prepare a
+missing parent.
 
 `project_write` replaces the whole content of one file and never appends. An
 existing file requires `expected_sha256` equal to `full_content_sha256` from
@@ -688,6 +697,11 @@ the real host, for example to use a host service or run a nested sandbox.
 Guarded and Development ask for that command, and Auto authorizes it directly.
 The request receipt records the decision and the outcome. A refused operation
 remains unexecuted. Runtime verification continues to use its verification profile.
+
+The host preflight records `password_needed` when `sudo -n true` fails.
+For an authorized privileged operation, the worker can request plain `sudo` through
+`outside_command` and check its outcome in the command receipt. An owner restriction
+on a particular operation stays attached to that operation.
 
 `sudo` on the host asks the owner. Each host command gets a private askpass route
 (`SUDO_ASKPASS`, a `sudo` shim first on `PATH` that adds `-A`, a per-command socket and

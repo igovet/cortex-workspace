@@ -11,12 +11,12 @@ import "./work-dock.css";
 type TaskRoute = Extract<Route, { name: "task" }>;
 
 export function WorkFold(props: { label: string; icon: string; value?: string; tone?: string; children: JSX.Element; defer?: boolean }) {
-  const [visited, setVisited] = createSignal(false);
-  return <details class="work-fold" onToggle={e => { if (e.currentTarget.open) setVisited(true); }}>
+  const [open, setOpen] = createSignal(false);
+  return <details class="work-fold" onToggle={e => setOpen(e.currentTarget.open)}>
     <summary><I n={props.icon} s={14} /><span class="work-fold-label">{props.label}</span>
       <Show when={props.value}><span class={`work-fold-value ${props.tone ?? ""}`}>{props.value}</span></Show>
       <I n="chevron-right" class="work-fold-chevron" s={12} /></summary>
-    <div class="work-fold-body"><Show when={!props.defer || visited()}>{props.children}</Show></div>
+    <div class="work-fold-body"><Show when={!props.defer || open()}>{props.children}</Show></div>
   </details>;
 }
 

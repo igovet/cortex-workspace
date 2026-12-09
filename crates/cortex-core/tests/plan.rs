@@ -466,6 +466,42 @@ fn graph_scope_roles_and_argv_reject_unsafe_or_incomplete_plans() {
 }
 
 #[test]
+fn verification_refusal_names_all_independent_entries_without_arguments() {
+    let mut p = proposal();
+    p["verification"] = json!([
+        ["test", "-f", "private-path"],
+        ["grep", "-q", "private-pattern", "private-path"],
+        ["sh", "-c", "cargo test && cargo check"],
+        ["echo", "private-value"],
+        ["echo", "$(private-command)"]
+    ]);
+    let error = plan::validate(&p).unwrap_err();
+    assert_eq!(error.code(), "verification_shell_syntax");
+    match error {
+        cortex_core::CoreError::VerificationEntries { entries, .. } => assert_eq!(
+            entries,
+            vec![
+                (2, "verification_compound_command"),
+                (3, "verification_trivial_command"),
+                (4, "verification_shell_syntax")
+            ]
+        ),
+        other => panic!("missing indexed detail: {other:?}"),
+    }
+    p["verification"] = json!([["test", "-f", "x"], ["grep", "-q", "x", "y"]]);
+    assert!(plan::validate(&p).is_ok());
+    let error = plan::verification(&json!([
+        ["test", "-f", "x"],
+        ["echo", "$(secret)"],
+        ["x", "|", "y"]
+    ]))
+    .unwrap_err();
+    assert!(
+        matches!(error, cortex_core::CoreError::VerificationEntries { entries, .. } if entries == vec![(1, "verification_shell_syntax"), (2, "verification_shell_syntax")])
+    );
+}
+
+#[test]
 fn a_plan_whose_verification_checks_nothing_is_refused() {
     let base = proposal();
     assert!(plan::validate(&base).is_ok());

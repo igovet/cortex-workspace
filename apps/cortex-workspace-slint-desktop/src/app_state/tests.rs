@@ -55,13 +55,15 @@ async fn event(inbox: &mut mpsc::UnboundedReceiver<Event>) -> Event {
 async fn refresh_finished(inbox: &mut mpsc::UnboundedReceiver<Event>, ui: &mut WindowModels) {
     loop {
         match event(inbox).await {
-            Event::MachineReadsFinished { registry_read: true } => return,
+            Event::MachineReadsFinished {
+                registry_read: true,
+            } => return,
             Event::SubmitFailed(error) => panic!("unexpected submit failure: {error:?}"),
             Event::RequestFailed(error) => panic!("unexpected read failure: {error:?}"),
             Event::StoreRejected | Event::PersistenceUnavailable => {
                 panic!("unexpected store or persistence failure");
             }
-            Event::HistoryReady(_) | Event::Address(_) | Event::Store(_) => {
+            Event::HistoryReady(..) | Event::Address(_) | Event::Store(_) => {
                 panic!("automatic project, execution or address selection");
             }
             update => ui.accept(update),
@@ -212,9 +214,13 @@ async fn local_bootstrap_delivers_incremental_rows_without_selecting_and_closes_
         execution_id: "fixture-execution".into(),
     };
     client.follow_execution(execution.clone()).unwrap();
-    let Event::HistoryReady(stream) = event(&mut inbox).await else {
+    let Event::HistoryReady(stream, ready) = event(&mut inbox).await else {
         panic!("no ready history stream for the explicitly selected execution");
     };
+    assert_eq!(
+        ready, execution,
+        "the stream says which execution it follows"
+    );
     client.next_history_frame(stream).unwrap();
     let Event::Store(changes) = event(&mut inbox).await else {
         panic!("no changes from the explicitly requested history frame");
@@ -283,7 +289,10 @@ async fn the_shell_client_index_mirrors_the_real_bootstrap_rows() {
     }
     assert!(index.connected());
     assert!(index.has_read_issue());
-    assert!(!index.loaded(), "a refused registry is not a successful empty read");
+    assert!(
+        !index.loaded(),
+        "a refused registry is not a successful empty read"
+    );
     peer.refuse_projects(false);
     client.refresh().unwrap();
     loop {
@@ -331,14 +340,23 @@ async fn the_shell_client_index_mirrors_the_real_bootstrap_rows() {
         .into_iter()
         .find(|summary| summary.project.id == first.project_id)
         .unwrap();
-    assert!(!summary.views.is_empty(), "the board's tasks reach the index");
     assert!(
-        summary.views.iter().all(|view| sent.contains(&view.key.task_id.to_string())),
+        !summary.views.is_empty(),
+        "the board's tasks reach the index"
+    );
+    assert!(
+        summary
+            .views
+            .iter()
+            .all(|view| sent.contains(&view.key.task_id.to_string())),
         "every mirrored task is one the producer sent"
     );
     assert!(index.task(summary.views[0].key.task_id.as_str()).is_some());
     assert!(!index.has_read_issue());
-    assert!(!index.settled(), "the populated board does not complete the empty board");
+    assert!(
+        !index.settled(),
+        "the populated board does not complete the empty board"
+    );
     client.open_project(empty.clone()).unwrap();
     let update = event(&mut inbox).await;
     assert!(matches!(&update, Event::Store(changes)
@@ -351,7 +369,12 @@ async fn the_shell_client_index_mirrors_the_real_bootstrap_rows() {
     loop {
         let update = event(&mut inbox).await;
         index.accept(&update);
-        if matches!(update, Event::MachineReadsFinished { registry_read: true }) {
+        if matches!(
+            update,
+            Event::MachineReadsFinished {
+                registry_read: true
+            }
+        ) {
             break;
         }
     }
@@ -375,7 +398,10 @@ async fn the_shell_client_index_mirrors_the_real_bootstrap_rows() {
                 && !changes.rows_changed() && changes.effects.is_empty()));
         index.accept(&update);
     }
-    assert!(index.settled(), "identical boards complete the reconnect reads");
+    assert!(
+        index.settled(),
+        "identical boards complete the reconnect reads"
+    );
     assert!(index.task(summary.views[0].key.task_id.as_str()).is_some());
     client.shutdown().unwrap();
     timeout(WAIT, peer.wait_for_close()).await.unwrap();
@@ -426,7 +452,12 @@ async fn the_sidebar_settles_after_transport_board_admission_saturation() {
     loop {
         let update = event(&mut inbox).await;
         index.accept(&update);
-        if matches!(update, Event::MachineReadsFinished { registry_read: true }) {
+        if matches!(
+            update,
+            Event::MachineReadsFinished {
+                registry_read: true
+            }
+        ) {
             break;
         }
     }
@@ -440,9 +471,12 @@ async fn the_sidebar_settles_after_transport_board_admission_saturation() {
     assert!(!index.settled());
     client.open_project(last.clone()).unwrap();
     assert!(
-        timeout(Duration::from_millis(200), peer.wait_for_boards(CAPACITY + 1))
-            .await
-            .is_err(),
+        timeout(
+            Duration::from_millis(200),
+            peer.wait_for_boards(CAPACITY + 1)
+        )
+        .await
+        .is_err(),
         "the extra board cannot reach the peer while all replies are held"
     );
     let mut completed = std::collections::BTreeSet::new();
@@ -506,15 +540,22 @@ async fn missing_local_socket_reports_disconnected_and_joins() {
         let offline = matches!(&update, Event::State(StartupState::Connection(info))
             if info.state == ConnectionState::Disconnected || info.state == ConnectionState::Unavailable);
         index.accept(&update);
-        if offline { break; }
+        if offline {
+            break;
+        }
     }
     assert!(index.unreachable());
     client.refresh().unwrap();
     loop {
         let update = event(&mut inbox).await;
-        let failed = matches!(&update, Event::RequestFailed(workspace_client_core::client::ClientError::Disconnected));
+        let failed = matches!(
+            &update,
+            Event::RequestFailed(workspace_client_core::client::ClientError::Disconnected)
+        );
         index.accept(&update);
-        if failed { break; }
+        if failed {
+            break;
+        }
     }
     assert!(index.unreachable());
     assert_eq!(index.read_issue(), None);
@@ -524,6 +565,281 @@ async fn missing_local_socket_reports_disconnected_and_joins() {
         inbox.try_recv(),
         Err(mpsc::error::TryRecvError::Disconnected)
     ));
+}
+
+/// Serves `peer` on a private socket and starts the real bootstrap against it.
+fn serve(
+    peer: &fixture::Peer,
+) -> (
+    tempfile::TempDir,
+    Bootstrap,
+    mpsc::UnboundedReceiver<Event>,
+    tokio::task::JoinHandle<()>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("service.sock");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let parent = fs::File::open(dir.path()).unwrap();
+    let listener =
+        UnixListener::bind(format!("/proc/self/fd/{}/service.sock", parent.as_raw_fd())).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let server = {
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            let mut peers = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.unwrap();
+                        let peer = peer.clone();
+                        peers.spawn(async move { peer.run(stream).await });
+                    }
+                    completed = peers.join_next(), if !peers.is_empty() => {
+                        completed.unwrap().unwrap();
+                    }
+                }
+            }
+        })
+    };
+    let (dispatch, inbox) = mpsc::unbounded_channel();
+    let client = start_in(
+        dir.path().join("data"),
+        LocalConfig::socket_only(socket),
+        move |event| dispatch.send(event).unwrap(),
+    )
+    .unwrap();
+    (dir, client, inbox, server)
+}
+
+/// Applies bootstrap events to the shell's index until one satisfies `done`.
+async fn until(
+    inbox: &mut mpsc::UnboundedReceiver<Event>,
+    index: &mut crate::shell::client::ClientIndex,
+    done: impl Fn(&Event) -> bool,
+) {
+    loop {
+        let update = event(inbox).await;
+        index.accept(&update);
+        if done(&update) {
+            return;
+        }
+    }
+}
+
+fn settings_reads(peer: &fixture::Peer) -> usize {
+    peer.calls()
+        .iter()
+        .filter(|call| call["method"] == "machine.call" && call["params"]["op"] == "config.read")
+        .count()
+}
+
+async fn stop(client: Bootstrap, peer: &fixture::Peer, server: tokio::task::JoinHandle<()>) {
+    client.shutdown().unwrap();
+    timeout(WAIT, peer.wait_for_close()).await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+/// The settings read through the real bootstrap: a read asked while one is out reaches
+/// the service once, the answer is shown, and a new connection drops the values read on
+/// the old one and reads them again.
+#[tokio::test]
+async fn settings_are_read_once_per_connection_and_again_after_a_reconnect() {
+    use crate::shell::client::{ClientIndex, SettingsRead};
+    let mut peer = fixture::Peer::new();
+    let gate = peer.hold_settings();
+    let (_dir, client, mut inbox, server) = serve(&peer);
+    let mut index = ClientIndex::new("local", None);
+    let finished = |e: &Event| {
+        matches!(
+            e,
+            Event::MachineReadsFinished {
+                registry_read: true
+            }
+        )
+    };
+    until(&mut inbox, &mut index, finished).await;
+
+    assert!(index.want_settings());
+    client.read_settings().unwrap();
+    client.read_settings().unwrap();
+    timeout(WAIT, async {
+        while settings_reads(&peer) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        settings_reads(&peer),
+        1,
+        "a read already out is not asked again"
+    );
+    assert!(
+        !index.want_settings(),
+        "the shell does not ask twice either"
+    );
+    assert_eq!(index.settings(), &SettingsRead::Reading);
+    gate.add_permits(1);
+    until(&mut inbox, &mut index, |e| matches!(e, Event::Settings(_))).await;
+    let SettingsRead::Read(first) = index.settings().clone() else {
+        panic!("the answer is shown: {:?}", index.settings());
+    };
+    assert!(!index.want_settings(), "read once on this connection");
+
+    peer.disconnect();
+    until(&mut inbox, &mut index, |e| {
+        matches!(
+            e,
+            Event::MachineReadsStarted {
+                new_connection: true
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        index.settings(),
+        &SettingsRead::NotRead,
+        "values read on the old connection are not shown as current"
+    );
+    until(&mut inbox, &mut index, finished).await;
+    assert!(index.want_settings(), "the new connection reads them again");
+    client.read_settings().unwrap();
+    gate.add_permits(1);
+    until(&mut inbox, &mut index, |e| matches!(e, Event::Settings(_))).await;
+    assert!(matches!(index.settings(), SettingsRead::Read(value) if *value == first));
+    assert_eq!(settings_reads(&peer), 2);
+    stop(client, &peer, server).await;
+}
+
+/// A settings read the transport cannot take now (every request slot holds a board read)
+/// fails with the transport's reason instead of loading forever; Try again reads it.
+#[tokio::test]
+async fn a_settings_read_the_transport_cannot_take_fails_and_is_tried_again() {
+    use crate::shell::client::{ClientIndex, SettingsRead};
+    const CAPACITY: usize = 48;
+    let mut peer = fixture::Peer::new();
+    let release = peer.hold_boards(CAPACITY);
+    let (_dir, client, mut inbox, server) = serve(&peer);
+    let mut index = ClientIndex::new("local", None);
+    until(&mut inbox, &mut index, |e| {
+        matches!(
+            e,
+            Event::MachineReadsFinished {
+                registry_read: true
+            }
+        )
+    })
+    .await;
+    let wanted = index.take_wanted_boards();
+    assert_eq!(wanted.len(), CAPACITY);
+    for (n, key) in wanted.iter().enumerate() {
+        client.open_project(key.clone()).unwrap();
+        timeout(WAIT, peer.wait_for_boards(n + 1)).await.unwrap();
+    }
+
+    assert!(index.want_settings());
+    client.read_settings().unwrap();
+    until(&mut inbox, &mut index, |e| matches!(e, Event::Settings(_))).await;
+    match index.settings() {
+        SettingsRead::Failed(reason) => assert!(reason.contains("busy"), "{reason}"),
+        other => panic!("the read failed with a reason, not {other:?}"),
+    }
+    assert!(!index.want_settings(), "a failed read waits for Try again");
+    assert_eq!(
+        settings_reads(&peer),
+        0,
+        "the read never reached the service"
+    );
+
+    release.add_permits(CAPACITY);
+    for _ in 0..CAPACITY {
+        let update = event(&mut inbox).await;
+        assert!(matches!(&update, Event::Store(changes) if changes.board.is_some()));
+        index.accept(&update);
+    }
+    assert!(index.retry_settings());
+    assert!(index.want_settings());
+    client.read_settings().unwrap();
+    until(&mut inbox, &mut index, |e| matches!(e, Event::Settings(_))).await;
+    assert!(
+        matches!(index.settings(), SettingsRead::Read(_)),
+        "{:?}",
+        index.settings()
+    );
+    assert_eq!(settings_reads(&peer), 1);
+    stop(client, &peer, server).await;
+}
+
+/// A quick A then B follow through the real bootstrap and transport: whatever A's stream
+/// does meanwhile (ready, then ended by B's), B's stream is the one followed and B's first
+/// page is read; no frame of A is pulled.
+#[tokio::test]
+async fn a_quick_follow_switch_reads_the_second_executions_first_page() {
+    use crate::shell::client::ClientIndex;
+    let peer = fixture::Peer::new();
+    let (_dir, client, mut inbox, server) = serve(&peer);
+    let mut index = ClientIndex::new("local", None);
+    until(&mut inbox, &mut index, |e| {
+        matches!(
+            e,
+            Event::MachineReadsFinished {
+                registry_read: true
+            }
+        )
+    })
+    .await;
+    let project = ProjectKey {
+        machine_id: "local".into(),
+        project_id: "fixture-project".into(),
+    };
+    // The board names the task's current execution: a history page counts only for it.
+    client.open_project(project.clone()).unwrap();
+    until(&mut inbox, &mut index, |e| {
+        matches!(e, Event::Store(changes) if changes.board.as_ref().is_some_and(|b| b.project == project))
+    })
+    .await;
+    let execution = |id: &str| ExecutionKey {
+        task: TaskKey {
+            project: project.clone(),
+            task_id: "fixture-task".into(),
+        },
+        execution_id: id.into(),
+    };
+    let (a, b) = (
+        execution("earlier-execution"),
+        execution("fixture-execution"),
+    );
+    assert!(index.want_follow(&a));
+    client.follow_execution(a.clone()).unwrap();
+    assert!(index.want_follow(&b));
+    client.follow_execution(b.clone()).unwrap();
+    let mut ready = Vec::new();
+    while !index.conversation(&b).is_some_and(|c| c.read) {
+        let update = event(&mut inbox).await;
+        if let Event::HistoryReady(_, execution) = &update {
+            ready.push(execution.clone());
+        }
+        index.accept(&update);
+        if let Some(stream) = index.take_frame_pull() {
+            client.next_history_frame(stream).unwrap();
+        }
+    }
+    assert_eq!(ready.last(), Some(&b), "B's stream is ready last");
+    assert_eq!(index.following(), Some(&b));
+    assert!(
+        index.conversation(&a).is_none(),
+        "nothing of A is shown for B"
+    );
+    let pulled: Vec<_> = peer
+        .calls()
+        .iter()
+        .filter(|call| call["method"] == "native.history.follow")
+        .map(|call| call["params"]["executionId"].clone())
+        .collect();
+    assert_eq!(pulled, ["fixture-execution"], "only B's frame is pulled");
+    stop(client, &peer, server).await;
 }
 
 #[test]

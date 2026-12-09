@@ -85,8 +85,7 @@ pub const OPENCODE_AGENT: &str = "cortex";
 ///   permission bridge); `task`, `question` and `skill` are denied.
 /// - No update check and no sharing.
 ///
-/// The agent has no prompt of its own: the role instructions travel in the turn
-/// text. The result is secret-free and carries no path.
+/// Session launches attach their private role instruction file before spawning.
 pub fn opencode_config_content() -> String {
     serde_json::json!({
         "autoupdate": false,
@@ -99,9 +98,34 @@ pub fn opencode_config_content() -> String {
             "plan": {"disable": true},
             "title": {"disable": true},
         },
-        "permission": {"*": "ask", "task": "deny", "question": "deny", "skill": "deny"},
+        "permission": {
+            "*": "ask",
+            "task": "deny",
+            "question": "deny",
+            "skill": "deny"
+        },
     })
     .to_string()
+}
+
+pub(crate) fn opencode_config_with_instructions(content: &str, path: &Path) -> Result<String> {
+    let path = path
+        .to_str()
+        .filter(|path| !path.contains(['{', '}', '\n', '\r']))
+        .ok_or_else(|| invalid("model_instructions_file", "invalid_opencode_file_reference"))?;
+    let invalid_config = || invalid("opencode_config", "invalid_runtime_config");
+    let mut config: serde_json::Value =
+        serde_json::from_str(content).map_err(|_| invalid_config())?;
+    let agent = config
+        .get_mut("agent")
+        .and_then(|agents| agents.get_mut(OPENCODE_AGENT))
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(invalid_config)?;
+    agent.insert(
+        "prompt".into(),
+        serde_json::json!(format!("{{file:{path}}}")),
+    );
+    Ok(config.to_string())
 }
 /// An `invalid_arguments` refusal naming the launch field and a static,
 /// secret-free reason (never a path or value).
@@ -209,9 +233,11 @@ impl LaunchSpec {
         let mut env = BTreeMap::new();
         // The temp variables name the project's scratch (`cortex_core::project_tmp`); the
         // caller never passes the service's own system temp directory.
-        for key in ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME"]
-            .into_iter()
-            .chain(cortex_core::project_tmp::VARIABLES)
+        for key in [
+            "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME",
+        ]
+        .into_iter()
+        .chain(cortex_core::project_tmp::VARIABLES)
         {
             if let Some(v) = self.base_environment.get(key) {
                 let v = if key == "PATH" {

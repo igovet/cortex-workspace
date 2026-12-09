@@ -112,7 +112,13 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         ) || schema::active_steering_read(name);
     }
     if stage == Some(cortex_core::lifecycle::obstacles::DECISION_STAGE) {
-        return matches!(name, "owner_decision_retry" | "user_question_request")
+        return matches!(
+            name,
+            "owner_decision_retry" | "user_question_request" | "worker_question_resolve"
+        ) || schema::active_steering_read(name);
+    }
+    if stage == Some("technical_recovery") {
+        return name == cortex_core::channels::TECHNICAL_RECOVERY_TOOL
             || schema::active_steering_read(name);
     }
     use cortex_core::lifecycle::waits::dependency;
@@ -276,6 +282,8 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     text.push_str("\n## Native capability boundary\n\nThis host is partially migrated. Only the tools advertised on this channel are available. Missing capabilities must be reported, never replaced with native engine mutations or invented receipts.\n");
     if tools.iter().any(|tool| tool["name"] == "outside_command") {
         text.push_str("\nFor an in-scope host operation that needs outside_command, request it through this channel. In Workspace Auto this includes writing probes and installing dependencies in a linked checkout for any role. Use the tool directly without asking the owner to authorize ordinary writes. The runtime evaluates each request under the current access mode. Report an access blocker with the actual refusal and respect a denial.\n");
+        text.push_str("\nA sudo preflight result of password_needed records that sudo -n true did not succeed. When the task permits the privileged operation and allows password prompts, submit the exact operation through outside_command with plain sudo so Workspace can show the owner its private Password for sudo prompt if needed. Keep passwords out of chat, questions and command arguments. Follow the command receipt through settlement and respect an actual refusal or cancellation.\n");
+        text.push_str("\nBefore a Docker test on a shared daemon, read the launcher and Compose files from the actual execution checkout. Check explicit project and resource names, host ports and paths, external volumes and networks, and the lock shared by all callers. A linked checkout can have a different lock inode while Docker resource names stay global. For a new disposable stack whose launcher and project rules permit a distinct name, opt into CORTEX_COMPOSE_PROJECT_NAME from the linked worker checkout by passing it to the supported launcher or Compose project option. Use the same name for inspection and cleanup, and isolate the other resources as well. If the launcher lacks an override, use a private copy only when project rules permit it and the same check and cleanup still apply. A project-required fixed name needs an authorized isolated daemon or verified exclusive use across all callers. Do not start or clean that stack while another run owns it or its ownership is unknown.\n");
     }
     if tools.iter().any(|tool| {
         matches!(
@@ -289,7 +297,9 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
             )
         )
     }) {
+        text.push_str("\nIn new and revised plans, keep each owner restriction attached to the operation it governs. A failed sudo -n true preflight is a host observation. Record it separately from owner restrictions. Preserve an explicit no-sudo restriction for its stated scope. If a later owner request needs privilege and the earlier restriction may still cover it, ask whether the restriction applies to that operation before assigning privileged work. Use the owner question tool when offered or ask in the conversation during live steering. For a permitted privileged host operation, plan for the owner's private sudo prompt if authentication is needed.\n");
         text.push_str("\nIf an existing external operation is still making progress, keep its identity and completed evidence in the next plan or handoff. Give the observer the exact run identity and a verified status source that updates while the observer is idle. When observation needs only reads, plan it as read-only and keep notes in the private report, without writing a checkout log. This lets independent review run during the wait. Keep a compatible wait on its existing assignment. If no compatible publisher is available, make that an explicit prerequisite or use a supported producer notification. Reassign monitoring only when the observation route or required work has changed.\n");
+        text.push_str("\nTreat Docker availability in host preflight as daemon reachability. Plan Docker verification using the actual execution checkout's launcher and project rules. Prefer an authorized separate test stack with isolated ports, volumes, networks, paths and locks when the project permits it. Preserve a required fixed project name and confirm how all callers share exclusive access or use an authorized isolated daemon. If an exact resource is busy, gather scoped evidence of the holder and use a supported producer status or notification if available. Continue independent checks while that resource is occupied. A Compose label alone does not establish a live holder or a compatible status source.\n");
     }
     if tools.iter().any(|tool| tool["name"] == "external_job_wait") {
         text.push_str("\nWhen the only remaining work is to observe an existing external operation, check whether its producer already updates a supported status artifact independently of this worker. Use external_job_wait for the verified source and exact run, then end the turn when Cortex confirms the wait. After a deadline, a read-only observer can continue waiting for that same run in the current assignment. If the available evidence is an unsupported snapshot or needs this worker to keep polling, preserve the observations and request a revised observation route when that tool is offered. In-progress status by itself is not a failure or work for another role. Treat the producer's status as an observation when you verify the result.\n");
@@ -309,6 +319,21 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
     ));
     if engine == EngineKind::Claude {
         text.push_str(CLAUDE_TOOL_NAMES);
+    }
+    if engine == EngineKind::OpenCode {
+        text.push_str("\nIn OpenCode Code Mode, use the tool's advertised name and argument schema. Use the Cortex tools under `tools.cortex`. If native Shell is declined, continue through the tools advertised for this session.\n");
+        if tools.iter().any(|tool| tool["name"] == "project_read") {
+            text.push_str("Use `tools.cortex.project_read` for file contents.\n");
+        }
+        if tools.iter().any(|tool| tool["name"] == "project_git") {
+            text.push_str("Use `tools.cortex.project_git` for Git diagnostics.\n");
+        }
+        if tools.iter().any(|tool| tool["name"] == "command_run") {
+            text.push_str("Use `tools.cortex.command_run` for authorized project commands.\n");
+        }
+        if tools.iter().any(|tool| tool["name"] == "result_submit") {
+            text.push_str("Submit the worker result through `tools.cortex.result_submit`.\n");
+        }
     }
     if engine == EngineKind::Codex {
         let start = text.len();
@@ -470,9 +495,59 @@ mod tests {
             ] {
                 let instructions = compose(name, stage, engine).unwrap();
                 assert_eq!(instructions.contains("needs outside_command"), offered);
+                assert_eq!(
+                    instructions.contains("private Password for sudo prompt"),
+                    offered
+                );
+                if offered {
+                    assert!(instructions.contains("sudo preflight result of password_needed"));
+                    assert!(instructions.contains("When the task permits the privileged operation"));
+                    assert!(instructions.contains("outside_command with plain sudo"));
+                    assert!(instructions.contains("Keep passwords out of chat"));
+                }
             }
         }
     }
+
+    #[test]
+    fn shared_compose_guidance_preserves_project_rules_and_uses_actual_checkout() {
+        for engine in [EngineKind::Claude, EngineKind::Codex] {
+            let worker = compose("worker-devops-engineer", Some("execution"), engine).unwrap();
+            assert!(worker.contains("Compose files from the actual execution checkout"));
+            assert!(worker.contains("opt into CORTEX_COMPOSE_PROJECT_NAME"));
+            assert!(worker.contains("different lock inode while Docker resource names stay global"));
+            assert!(worker.contains("verified exclusive use across all callers"));
+
+            let coordinator = compose("orchestrator", None, engine).unwrap();
+            assert!(coordinator
+                .contains("Docker availability in host preflight as daemon reachability"));
+            assert!(coordinator.contains("Preserve a required fixed project name"));
+            assert!(coordinator.contains("A Compose label alone does not establish a live holder"));
+        }
+    }
+
+    #[test]
+    fn plan_guidance_preserves_owner_restrictions_and_separates_sudo_preflight() {
+        for engine in [EngineKind::Claude, EngineKind::Codex] {
+            for stage in [None, Some(cortex_core::lifecycle::steering::ACTIVE_STAGE)] {
+                let instructions = compose("orchestrator", stage, engine).unwrap();
+                assert!(instructions
+                    .contains("keep each owner restriction attached to the operation it governs"));
+                assert!(
+                    instructions.contains("A failed sudo -n true preflight is a host observation")
+                );
+                assert!(instructions
+                    .contains("Preserve an explicit no-sudo restriction for its stated scope"));
+                assert!(
+                    instructions.contains("ask whether the restriction applies to that operation")
+                );
+            }
+            let worker = compose("worker-devops-engineer", Some("execution"), engine).unwrap();
+            assert!(!worker
+                .contains("keep each owner restriction attached to the operation it governs"));
+        }
+    }
+
     #[test]
     fn worker_instructions_keep_cross_call_evidence_in_authorized_checkout() {
         for engine in [EngineKind::Claude, EngineKind::Codex] {

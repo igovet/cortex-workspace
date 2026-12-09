@@ -81,7 +81,10 @@ impl PermissionPolicy for DenyAll {
 struct Scratch(PathBuf);
 impl Scratch {
     fn new(project: &std::path::Path) -> std::io::Result<Self> {
-        Ok(Self(cortex_core::project_tmp::scratch(project, "short-text")?))
+        Ok(Self(cortex_core::project_tmp::scratch(
+            project,
+            "short-text",
+        )?))
     }
 }
 impl Drop for Scratch {
@@ -327,21 +330,21 @@ async fn turn(
     let asked = Arc::new(AtomicBool::new(false));
     let prompt_dir = Scratch::new(&project).map_err(|_| "no_private_directory")?;
     let path = prompt_dir.0.join("model-instructions.md");
-    if codex {
+    if codex || opencode {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)
-            .and_then(|mut f| f.write_all(system.as_bytes()))
+            .and_then(|mut f| f.write_all(if opencode { system.trim() } else { system }.as_bytes()))
             .map_err(|_| "no_private_directory")?;
     }
     let startup = engine_start_slot(budget).await?;
     let engine = Engine::launch_with_model_instructions(
         launch,
         Arc::new(DenyAll(asked.clone(), side)),
-        codex.then_some(path.as_path()),
+        (codex || opencode).then_some(path.as_path()),
     )
     .await
     .map_err(|_| "engine_unavailable")?;
@@ -417,14 +420,6 @@ async fn turn(
                 Some("tool_call" | "tool_call_update") => acted = true,
                 _ => {}
             }
-        };
-        // OpenCode has no system-prompt channel here: its instructions lead the turn.
-        let opencode_prompt;
-        let prompt = if opencode {
-            opencode_prompt = format!("{system}\n\n{prompt}");
-            opencode_prompt.as_str()
-        } else {
-            prompt
         };
         let pending = engine.prompt(&session, prompt);
         tokio::pin!(pending);
@@ -505,7 +500,9 @@ mod tests {
         });
         tokio::pin!(waiter);
         assert_eq!(
-            waiter.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            waiter
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
             Poll::Pending
         );
         let released = Instant::now();

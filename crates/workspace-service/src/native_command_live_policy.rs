@@ -468,7 +468,7 @@ pub(crate) fn git_dirs(root: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-pub(super) fn cleanup_scratch(path: &Path) -> io::Result<()> {
+pub(crate) fn cleanup_scratch(path: &Path) -> io::Result<()> {
     // Overlay work directories may have mode 000. Reopen/chmod only pinned,
     // owner-owned directories within this launch\'s scratch, never aliases.
     fn permit(file: File) -> io::Result<()> {

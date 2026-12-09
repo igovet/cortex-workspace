@@ -16,9 +16,13 @@
 //! ([`seed::Seed::offline`]), a failed first read (`Event::RequestFailed` before the
 //! machine reads finish) and Not found ([`Shell::open_href`] with an unknown address).
 
+pub mod board;
 pub mod client;
+pub mod conversation;
+pub mod home;
 pub mod nav;
 pub mod seed;
+pub mod settings;
 pub mod sidebar;
 pub mod startup;
 pub mod view;
@@ -31,11 +35,21 @@ use self::{
     view::{MachineView, PageKind},
 };
 use serde_json::json;
-use slint::{ComponentHandle, LogicalSize, ModelRc, SharedString, Timer, TimerMode, VecModel};
-use std::{cell::RefCell, io, path::Path, rc::Rc, time::Duration};
+use slint::{
+    ComponentHandle, LogicalSize, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
+};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    io,
+    path::Path,
+    rc::Rc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use workspace_client_core::{
     bootstrap::Event,
-    model::{ProjectKey, SprintKey},
+    client::SubscriptionId,
+    model::{ExecutionKey, ProjectKey, SprintKey},
     nav::{
         router::{Route, Scope},
         tabs::tab_title,
@@ -45,11 +59,69 @@ use workspace_client_core::{
         storage::{FileStorage, MemoryStorage, Storage},
     },
     store::{selectors::sprint_title, unseen::VisibleRow},
+    views::task_actions::task_route,
 };
 use workspace_slint_ui::{
-    KitHost, KitPane, KitTab, ShellBand, ShellFact, ShellKv, ShellNavItem, ShellPage, ShellSideKind,
+    kit::motion::MotionListModel, BoardCard, ConvItem, ConvState, HomeNeed, HomeProject, KitHost,
+    KitPane, KitTab, ShellBand, ShellFact, ShellKv, ShellNavItem, ShellPage, ShellSideKind,
     ShellSideRow, ShellStartupState, ShellWindow,
 };
+
+/// Replaces a list model's rows, updating them in place when the count is unchanged so
+/// the rows keep their elements (and keyboard focus) across a refresh.
+fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+    if model.row_count() != rows.len() {
+        model.set_vec(rows);
+        return;
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if model.row_data(index).as_ref() != Some(&row) {
+            model.set_row_data(index, row);
+        }
+    }
+}
+
+/// Reconciles a keyed list model with `rows`, both listed in the same stable order: rows
+/// whose key left are removed, new keys are inserted at their place and the surviving
+/// rows are updated in place. Each surviving row keeps its element, so a Board card
+/// keeps crossing when the same refresh also adds or removes other cards. Survivors
+/// listed in another order are placed afresh.
+fn sync_keyed_rows<T: Clone + PartialEq + 'static>(
+    model: &VecModel<T>,
+    rows: Vec<T>,
+    key: impl Fn(&T) -> SharedString,
+) {
+    let wanted: HashSet<SharedString> = rows.iter().map(&key).collect();
+    for index in (0..model.row_count()).rev() {
+        if model
+            .row_data(index)
+            .is_some_and(|row| !wanted.contains(&key(&row)))
+        {
+            model.remove(index);
+        }
+    }
+    let surviving: Vec<SharedString> = model.iter().map(|row| key(&row)).collect();
+    let kept: HashSet<&SharedString> = surviving.iter().collect();
+    let order: Vec<SharedString> = rows
+        .iter()
+        .map(&key)
+        .filter(|row| kept.contains(row))
+        .collect();
+    if surviving != order {
+        model.set_vec(rows);
+        return;
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        match model.row_data(index) {
+            Some(have) if key(&have) == key(&row) => {
+                if have != row {
+                    model.set_row_data(index, row);
+                }
+            }
+            _ => model.insert(index, row),
+        }
+    }
+}
 
 /// The preference that remembers the sidebar width (prefs.ts, 220 to 360 px, 272 default).
 pub const SIDEBAR_WIDTH_KEY: &str = "cw.ws.sidebarWidth";
@@ -210,6 +282,15 @@ impl TabWork for NoWork {
 }
 
 type BoardRequest = Rc<dyn Fn(&ProjectKey) -> bool>;
+type FollowRequest = Rc<dyn Fn(&ExecutionKey) -> bool>;
+type FrameRequest = Rc<dyn Fn(SubscriptionId) -> bool>;
+type SettingsRequest = Rc<dyn Fn() -> bool>;
+
+/// The Conversation page on view: its task and whether its first read had arrived.
+struct OpenConversation {
+    task: String,
+    read: bool,
+}
 
 struct State {
     nav: Navigator,
@@ -222,6 +303,29 @@ struct State {
     ops: Rc<dyn WindowOps>,
     on_retry: Option<Rc<dyn Fn()>>,
     on_board: Option<BoardRequest>,
+    on_follow: Option<FollowRequest>,
+    on_frame: Option<FrameRequest>,
+    on_settings: Option<SettingsRequest>,
+    /// The settings read (and reachability) the Settings page shows now, so a redraw
+    /// that changes neither keeps the page's controls, and their focus, as they are.
+    settings_shown: Option<(client::SettingsRead, bool)>,
+    /// The Conversation page's feed rows (set on the window once, updated in place).
+    conv_items: Rc<MotionListModel<ConvItem>>,
+    conv_open: Option<OpenConversation>,
+    open_serial: i32,
+    /// The Board page's cards (set on the window once; rows are updated in place so each
+    /// card keeps its element and crosses between columns).
+    board_cards: Rc<VecModel<BoardCard>>,
+    board_motion: board::BoardMotion,
+    /// The scope of the Board on view (`Some(None)` for every project).
+    board_open: Option<Option<String>>,
+    board_places: Vec<(String, usize, usize)>,
+    board_focus_serial: i32,
+    /// Home's lines (set on the window once, updated in place) and the addresses they
+    /// open, while Home is on view.
+    home_needs: Rc<VecModel<HomeNeed>>,
+    home_projects: Rc<VecModel<HomeProject>>,
+    home_open: Option<home::HomeModel>,
     work: Rc<dyn TabWork>,
     live: Option<(u64, String)>,
     saved_marks: Option<String>,
@@ -273,6 +377,22 @@ impl Shell {
         let sidebar = SidebarPrefs::read(&prefs);
         let framed = !options.startup;
         window.set_framed(framed);
+        let conv_items = Rc::new(MotionListModel::new(
+            |item: &ConvItem| item.key.clone(),
+            |item, motion| ConvItem {
+                entering: motion.entering,
+                leaving: motion.leaving,
+                moved_from: motion.moved_from,
+                ..item.clone()
+            },
+        ));
+        window.set_conversation_items(ModelRc::from(conv_items.clone()));
+        let board_cards = Rc::new(VecModel::<BoardCard>::default());
+        window.set_board_cards(ModelRc::from(board_cards.clone()));
+        let home_needs = Rc::new(VecModel::<HomeNeed>::default());
+        window.set_home_needs(ModelRc::from(home_needs.clone()));
+        let home_projects = Rc::new(VecModel::<HomeProject>::default());
+        window.set_home_projects(ModelRc::from(home_projects.clone()));
         let state = Rc::new(RefCell::new(State {
             nav: Navigator::new(options.machine, Some(Box::new(store.clone()))),
             prefs,
@@ -284,6 +404,21 @@ impl Shell {
             ops: Rc::new(SystemWindow),
             on_retry: None,
             on_board: None,
+            on_follow: None,
+            on_frame: None,
+            on_settings: None,
+            settings_shown: None,
+            conv_items,
+            conv_open: None,
+            open_serial: 0,
+            board_cards,
+            board_motion: board::BoardMotion::default(),
+            board_open: None,
+            board_places: Vec::new(),
+            board_focus_serial: 0,
+            home_needs,
+            home_projects,
+            home_open: None,
             work: Rc::new(NoWork),
             live: None,
             saved_marks: marks,
@@ -340,6 +475,150 @@ impl Shell {
         self.request_boards();
     }
 
+    /// How the app follows the history of the execution on view (`follow_execution`).
+    /// Returns false when the request could not be queued; the shell asks again later.
+    pub fn on_follow_wanted(&self, follow: impl Fn(&ExecutionKey) -> bool + 'static) {
+        self.state.borrow_mut().on_follow = Some(Rc::new(follow));
+        self.request_follow();
+    }
+
+    /// How the app pulls the next frame of the followed history (`next_history_frame`).
+    /// Returns false when the request could not be queued.
+    pub fn on_history_frame(&self, pull: impl Fn(SubscriptionId) -> bool + 'static) {
+        self.state.borrow_mut().on_frame = Some(Rc::new(pull));
+        self.request_follow();
+    }
+
+    /// How the app reads the machine's settings (`read_settings`), asked when a Settings
+    /// page is on view and they were not read on this connection. Returns false when the
+    /// request could not be queued; the shell asks again with a later event.
+    pub fn on_settings_wanted(&self, read: impl Fn() -> bool + 'static) {
+        self.state.borrow_mut().on_settings = Some(Rc::new(read));
+        self.request_settings();
+    }
+
+    /// Try again on the Settings page after a failed read.
+    pub fn retry_settings(&self) {
+        if self.state.borrow_mut().client.retry_settings() {
+            self.refresh();
+        }
+    }
+
+    /// Reads the settings when the page on view needs them.
+    fn request_settings(&self) {
+        let read = {
+            let mut state = self.state.borrow_mut();
+            let on_view =
+                view::page(&state.nav.route(), state.nav.machine()).kind == PageKind::Settings;
+            match state.on_settings.clone() {
+                Some(read) if on_view && state.client.want_settings() => read,
+                _ => return,
+            }
+        };
+        if !read() {
+            self.state.borrow_mut().client.settings_not_requested();
+        }
+    }
+
+    /// Opens a Board card's task where it is decided (`taskRoute`).
+    pub fn open_board_card(&self, key: &str) {
+        let route = self
+            .state
+            .borrow()
+            .client
+            .task(key)
+            .map(|view| task_route(view));
+        if let Some(route) = route {
+            self.open(&route);
+        }
+    }
+
+    /// Opens a Home line (`t:<task>`, `s:<project>/<sprint>` or `p:<project>`) where it
+    /// is decided or shown.
+    pub fn open_home_line(&self, key: &str) {
+        let route = {
+            let state = self.state.borrow();
+            state
+                .home_open
+                .as_ref()
+                .and_then(|model| model.route(key).cloned())
+        };
+        if let Some(route) = route {
+            self.open(&route);
+        }
+    }
+
+    /// A Board card's title takes `lines` lines at its width: the cards are placed again
+    /// from the new count on the next turn of the event loop (the report comes from the
+    /// card's own layout, which must not change its model while it is laid out).
+    pub fn board_card_measured(&self, key: &str, lines: i32) {
+        let schedule = self.state.borrow_mut().board_motion.measured(key, lines);
+        if !schedule {
+            return;
+        }
+        let state = Rc::downgrade(&self.state);
+        let window = self.window.as_weak();
+        Timer::single_shot(Duration::ZERO, move || {
+            if let (Some(state), Some(window)) = (state.upgrade(), window.upgrade()) {
+                let shell = Shell { window, state };
+                shell.state.borrow_mut().board_motion.placed();
+                shell.draw();
+            }
+        });
+    }
+
+    /// Moves keyboard focus from a Board card by `dx` columns or `dy` rows.
+    pub fn move_board_focus(&self, key: &str, dx: i32, dy: i32) {
+        let target = {
+            let mut state = self.state.borrow_mut();
+            let target = board::neighbour(&state.board_places, key, dx, dy);
+            if target.is_some() {
+                state.board_focus_serial += 1;
+            }
+            target.map(|target| (target, state.board_focus_serial))
+        };
+        if let Some((target, serial)) = target {
+            self.window.set_board_focus_key(target.into());
+            self.window.set_board_focus_serial(serial);
+        }
+    }
+
+    /// The Conversation page's row identities on view, leaving rows included.
+    pub fn conversation_keys(&self) -> Vec<String> {
+        let items = self.state.borrow().conv_items.clone();
+        items
+            .keys()
+            .into_iter()
+            .map(|key| key.to_string())
+            .collect()
+    }
+
+    /// Follows the execution of the task on view and pulls its next history frame.
+    fn request_follow(&self) {
+        let (follow, frame, want, pull) = {
+            let mut state = self.state.borrow_mut();
+            let key = match state.nav.route() {
+                Route::Task {
+                    task, tab: None, ..
+                } => state.client.execution_of(&task),
+                _ => None,
+            };
+            let want = key.filter(|key| state.client.want_follow(key));
+            let pull = state.client.take_frame_pull();
+            (state.on_follow.clone(), state.on_frame.clone(), want, pull)
+        };
+        if let (Some(follow), Some(key)) = (follow, want) {
+            if !follow(&key) {
+                self.state.borrow_mut().client.follow_not_requested();
+            }
+        }
+        if let (Some(frame), Some(subscription)) = (frame, pull) {
+            if !frame(subscription) {
+                self.state.borrow_mut().client.frame_not_requested();
+            }
+        }
+    }
+
     /// Applies one bootstrap event (UI thread only).
     pub fn accept(&self, event: &Event) {
         let changed = {
@@ -357,6 +636,9 @@ impl Shell {
         if changed {
             self.request_boards();
             self.refresh();
+        } else {
+            // A history stream became ready or ended: nothing shown changed.
+            self.request_follow();
         }
     }
 
@@ -432,18 +714,25 @@ impl Shell {
 
     fn start_startup_timers(&self) {
         let mut timers = Vec::new();
-        for (ms, waited) in [(startup::SLOW_MS, Waited::Slow), (startup::LONG_MS, Waited::Long)] {
+        for (ms, waited) in [
+            (startup::SLOW_MS, Waited::Slow),
+            (startup::LONG_MS, Waited::Long),
+        ] {
             let timer = Timer::default();
             let state = Rc::downgrade(&self.state);
             let window = self.window.as_weak();
-            timer.start(TimerMode::SingleShot, Duration::from_millis(ms), move || {
-                if let (Some(state), Some(window)) = (state.upgrade(), window.upgrade()) {
-                    let shell = Shell { window, state };
-                    if !shell.state.borrow().framed {
-                        shell.set_waited(waited);
+            timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(ms),
+                move || {
+                    if let (Some(state), Some(window)) = (state.upgrade(), window.upgrade()) {
+                        let shell = Shell { window, state };
+                        if !shell.state.borrow().framed {
+                            shell.set_waited(waited);
+                        }
                     }
-                }
-            });
+                },
+            );
             timers.push(timer);
         }
         self.state.borrow_mut().timers = timers;
@@ -496,7 +785,12 @@ impl Shell {
         let offset = self.window.get_page_offset();
         let mut state = self.state.borrow_mut();
         let active = state.nav.active();
-        state.nav.keep_layout(active, TabLayout { page_offset: offset });
+        state.nav.keep_layout(
+            active,
+            TabLayout {
+                page_offset: offset,
+            },
+        );
     }
 
     fn show_layout(&self) {
@@ -659,6 +953,8 @@ impl Shell {
         let on = with.clone();
         w.on_home_requested(move || on(&|shell| shell.home()));
         let on = with.clone();
+        w.on_settings_retry_requested(move || on(&|shell| shell.retry_settings()));
+        let on = with.clone();
         w.on_nav_requested(move |id| {
             on(&|shell| {
                 let machine = shell.state.borrow().nav.machine().to_owned();
@@ -667,6 +963,8 @@ impl Shell {
                 }
             })
         });
+        let on = with.clone();
+        w.on_settings_requested(move || on(&|shell| shell.open(&view::settings_route())));
         let on = with.clone();
         w.on_next_action_requested(move || {
             on(&|shell| {
@@ -683,7 +981,9 @@ impl Shell {
             on(&|shell| shell.activate_side_row(index.max(0) as usize))
         });
         let on = with.clone();
-        w.on_side_row_toggled(move |index| on(&|shell| shell.toggle_side_row(index.max(0) as usize)));
+        w.on_side_row_toggled(move |index| {
+            on(&|shell| shell.toggle_side_row(index.max(0) as usize))
+        });
         let on = with.clone();
         w.on_sidebar_view_selected(move |id| {
             on(&|shell| {
@@ -711,8 +1011,13 @@ impl Shell {
         let on = with.clone();
         w.on_tab_move_requested(move |id, to| {
             on(&|shell| {
-                let moved = tab_id(id.as_str())
-                    .is_some_and(|id| shell.state.borrow_mut().nav.move_tab(id, to.max(0) as usize));
+                let moved = tab_id(id.as_str()).is_some_and(|id| {
+                    shell
+                        .state
+                        .borrow_mut()
+                        .nav
+                        .move_tab(id, to.max(0) as usize)
+                });
                 if moved {
                     shell.refresh();
                 }
@@ -722,6 +1027,41 @@ impl Shell {
         w.on_tab_new_requested(move || {
             on(&|shell| {
                 shell.add_tab();
+            })
+        });
+        let on = with.clone();
+        w.on_board_card_opened(move |key| on(&|shell| shell.open_board_card(key.as_str())));
+        let on = with.clone();
+        w.on_board_card_moved(move |key, dx, dy| {
+            on(&|shell| shell.move_board_focus(key.as_str(), dx, dy))
+        });
+        let on = with.clone();
+        w.on_board_card_measured(move |key, lines| {
+            on(&|shell| shell.board_card_measured(key.as_str(), lines))
+        });
+        let on = with.clone();
+        w.on_board_archive_requested(move || {
+            on(&|shell| {
+                let machine = shell.state.borrow().nav.machine().to_owned();
+                shell.open(&Route::Archive { machine });
+            })
+        });
+        let on = with.clone();
+        w.on_home_need_opened(move |key| on(&|shell| shell.open_home_line(key.as_str())));
+        let on = with.clone();
+        w.on_home_project_opened(move |key| on(&|shell| shell.open_home_line(key.as_str())));
+        let on = with.clone();
+        w.on_home_inbox_requested(move || {
+            on(&|shell| {
+                let machine = shell.state.borrow().nav.machine().to_owned();
+                shell.open(&Route::Inbox { machine });
+            })
+        });
+        let on = with.clone();
+        w.on_conversation_item_exited(move |key| {
+            on(&|shell| {
+                let items = shell.state.borrow().conv_items.clone();
+                items.finish_exit(key.as_str());
             })
         });
         let on = with;
@@ -745,8 +1085,12 @@ impl Shell {
             project_id: id.into(),
         };
         match route {
-            Route::Task { task, .. } => client.task(task).map(|view| VisibleRow::Task(view.key.clone())),
-            Route::Sprint { project: p, sprint, .. } => Some(VisibleRow::Sprint(SprintKey {
+            Route::Task { task, .. } => client
+                .task(task)
+                .map(|view| VisibleRow::Task(view.key.clone())),
+            Route::Sprint {
+                project: p, sprint, ..
+            } => Some(VisibleRow::Sprint(SprintKey {
                 project: project(p),
                 sprint_id: sprint.as_str().into(),
             })),
@@ -831,6 +1175,59 @@ impl Shell {
         }
     }
 
+    /// The project a task's or sprint's place starts with (`.crumbs > a` in frame.tsx),
+    /// once its name is read; empty for every other place.
+    fn crumb_project(route: &Route, client: &ClientIndex) -> String {
+        let named = |project: &str| {
+            client
+                .projects()
+                .iter()
+                .find(|summary| summary.project.id.as_str() == project)
+                .map(|summary| summary.project.name.clone())
+        };
+        match route {
+            Route::Task { task, .. } => client.task(task).map(|view| view.project.name.clone()),
+            Route::Sprint { project, .. } => named(project),
+            _ => None,
+        }
+        .unwrap_or_default()
+    }
+
+    /// A task's checkout chip (BranchChip in task-chrome.tsx): its branch in the mono
+    /// face, else Worktree or Project folder; nothing for a project without Git.
+    fn chip(route: &Route, client: &ClientIndex) -> (String, bool) {
+        let Route::Task { task, .. } = route else {
+            return (String::new(), false);
+        };
+        let Some(view) = client.task(task) else {
+            return (String::new(), false);
+        };
+        if view.has_git == Some(false) {
+            return (String::new(), false);
+        }
+        if let Some(branch) = view
+            .presentation()
+            .checkout_branch
+            .as_ref()
+            .filter(|b| !b.is_empty())
+        {
+            return (branch.clone(), true);
+        }
+        let worktree = matches!(
+            view.checkout(),
+            Some(workspace_client_core::model::Checkout::Worktree { .. })
+        );
+        (
+            if worktree {
+                "Worktree"
+            } else {
+                "Project folder"
+            }
+            .into(),
+            false,
+        )
+    }
+
     fn tab_titles(state: &State) -> Vec<KitTab> {
         state
             .nav
@@ -857,6 +1254,8 @@ impl Shell {
                     SideKind::Sprint => ShellSideKind::Sprint,
                     SideKind::Task => ShellSideKind::Task,
                     SideKind::All => ShellSideKind::All,
+                    SideKind::Setting => ShellSideKind::Setting,
+                    SideKind::Machine => ShellSideKind::Machine,
                 },
                 title: item.title.as_str().into(),
                 spoken: item.spoken.as_str().into(),
@@ -871,18 +1270,134 @@ impl Shell {
                 tile: item.tile.as_str().into(),
                 tile_index: item.tile_index as i32,
                 icon: item.icon.into(),
+                tone: item.tone.into(),
             })
             .collect()
     }
 
     /// Pushes the address, page, tabs, title band, sidebar, band and Inspector to the
-    /// window, and keeps seen marks and tab work in step.
+    /// window, keeps seen marks and tab work in step, and follows the conversation on
+    /// view.
     pub fn refresh(&self) {
+        self.draw();
+        self.request_follow();
+        self.request_settings();
+    }
+
+    /// The Conversation page of the task on view: the first read and a newly opened
+    /// conversation show their rows at once; later pages animate what they change.
+    fn draw_conversation(&self, state: &mut State, kind: &PageKind) {
+        let PageKind::Conversation { task } = kind else {
+            state.conv_open = None;
+            return;
+        };
+        let opened = state
+            .conv_open
+            .as_ref()
+            .is_none_or(|open| &open.task != task);
+        if opened {
+            state.open_serial += 1;
+        }
+        let model = conversation::conversation(&state.client, task, state.open_serial);
+        let read = model.view.state != ConvState::Loading;
+        if opened || !state.conv_open.as_ref().is_some_and(|open| open.read) {
+            state.conv_items.reset_items(model.items);
+        } else {
+            state.conv_items.set_items(model.items);
+        }
+        self.window.set_conversation(model.view);
+        state.conv_open = Some(OpenConversation {
+            task: task.clone(),
+            read,
+        });
+    }
+
+    /// The Board page on view: a newly opened board (or another scope) places its cards
+    /// at once; later draws update the cards in place, so a card whose column changed
+    /// crosses to its new place (see [`board::BoardMotion`]).
+    fn draw_board(&self, state: &mut State, kind: &PageKind) {
+        let PageKind::Board { project } = kind else {
+            // Leaving the Board drops its cards; it places them afresh when shown again.
+            if state.board_open.take().is_some() {
+                state.board_cards.set_vec(Vec::new());
+                state.board_places.clear();
+            }
+            return;
+        };
+        let opened = state.board_open.as_ref() != Some(project);
+        if opened {
+            state.board_motion.restart();
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64);
+        let model = board::board(
+            &state.client,
+            project.as_deref(),
+            now,
+            &mut state.board_motion,
+        );
+        // Cards are reconciled by task, so a card that changes column keeps its element
+        // (and crosses) even when the same read adds or removes other cards.
+        if opened {
+            state.board_cards.set_vec(model.cards);
+        } else {
+            sync_keyed_rows(&state.board_cards, model.cards, |card| card.key.clone());
+        }
+        self.window.set_board(model.view);
+        self.window
+            .set_board_columns(ModelRc::new(VecModel::from(model.columns)));
+        state.board_places = model.places;
+        state.board_open = Some(project.clone());
+    }
+
+    /// Home on view: what needs the owner and the machine's projects, with their ages.
+    fn draw_home(&self, state: &mut State, kind: &PageKind) {
+        if *kind != PageKind::Home {
+            if state.home_open.take().is_some() {
+                state.home_needs.set_vec(Vec::new());
+                state.home_projects.set_vec(Vec::new());
+            }
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64);
+        let model = home::home(&state.client, now);
+        sync_rows(&state.home_needs, model.needs.clone());
+        sync_rows(&state.home_projects, model.projects.clone());
+        self.window.set_home(model.view.clone());
+        state.home_open = Some(model);
+    }
+
+    fn draw(&self) {
         self.sync();
         let mut state = self.state.borrow_mut();
         let route = state.nav.route();
-        let items = sidebar::sidebar(&state.client, &route, &state.sidebar);
+        // The Settings pages have their own sidebar (`Nav` in frame.tsx).
+        let items = if matches!(route, Route::Settings { .. }) {
+            sidebar::settings_nav(
+                &route,
+                state.nav.machine(),
+                &state.machine.name,
+                state.machine.connected(),
+                1,
+            )
+        } else {
+            sidebar::sidebar(&state.client, &route, &state.sidebar)
+        };
         state.side_items = items;
+        let kind = view::page(&route, state.nav.machine()).kind;
+        self.draw_conversation(&mut state, &kind);
+        self.draw_board(&mut state, &kind);
+        self.draw_home(&mut state, &kind);
+        if kind == PageKind::Settings {
+            let shown = (state.client.settings().clone(), state.client.unreachable());
+            if state.settings_shown.as_ref() != Some(&shown) {
+                self.window.set_settings(settings::settings(&state.client));
+                state.settings_shown = Some(shown);
+            }
+        }
         let state = &*state;
         let machine = &state.machine;
         let client = &state.client;
@@ -906,12 +1421,16 @@ impl Shell {
 
         // Page.
         let mut page = view::page(&route, state.nav.machine());
-        let first_run = page.kind == PageKind::Home && client.loaded() && client.project_count() == 0;
+        let first_run =
+            page.kind == PageKind::Home && client.loaded() && client.project_count() == 0;
         if first_run {
             page.title = startup::NO_PROJECTS.into();
             page.message = startup::NO_PROJECTS_NOTE.into();
         }
-        if page.kind == PageKind::Placeholder {
+        if matches!(
+            page.kind,
+            PageKind::Placeholder | PageKind::Conversation { .. } | PageKind::Board { .. }
+        ) {
             page.title = Self::named(&route, client);
         }
         w.set_address(state.nav.href().into());
@@ -919,11 +1438,21 @@ impl Shell {
             PageKind::Home if first_run => ShellPage::NoProjects,
             PageKind::Home => ShellPage::Home,
             PageKind::NotFound => ShellPage::NotFound,
+            PageKind::Conversation { .. } => ShellPage::Conversation,
+            PageKind::Board { .. } => ShellPage::Board,
+            PageKind::Settings => ShellPage::Settings,
             PageKind::Placeholder => ShellPage::Placeholder,
         });
         w.set_page_title(page.title.into());
         w.set_page_message(page.message.into());
         w.set_crumb(Self::crumb(&route, client).into());
+        w.set_crumb_project(Self::crumb_project(&route, client).into());
+        let (chip, chip_mono) = Self::chip(&route, client);
+        w.set_chip(chip.into());
+        w.set_chip_mono(chip_mono);
+        w.set_task_menu(matches!(&route, Route::Task { task, .. } if client.task(task).is_some()));
+        w.set_settings_current(matches!(route, Route::Settings { .. }));
+        w.set_phone_back(view::phone_back(&route, state.nav.can_back()));
         w.set_can_go_back(state.nav.can_back());
         w.set_can_go_forward(state.nav.can_forward());
         w.set_next_action_label(view::next_action(&route).unwrap_or_default().into());
@@ -941,13 +1470,21 @@ impl Shell {
             })
             .collect();
         w.set_facts(ModelRc::new(VecModel::from(facts)));
-        let items: Vec<ShellNavItem> = view::destinations(&route)
+        let destinations = if matches!(route, Route::Settings { .. }) {
+            view::settings_destinations()
+        } else {
+            view::destinations(&route)
+        };
+        let items: Vec<ShellNavItem> = destinations
             .into_iter()
             .map(|row| ShellNavItem {
                 id: row.id.into(),
                 label: row.label.into(),
                 current: row.current,
-                count: if client.loaded() {
+                icon: row.icon.into(),
+                strong: row.strong,
+                off_reason: row.off_reason.into(),
+                count: if client.loaded() && row.label != "Back to workspace" {
                     sidebar::destination_count(row.id, client)
                         .map(|count| SharedString::from(count.to_string()))
                         .unwrap_or_default()
@@ -957,7 +1494,9 @@ impl Shell {
             })
             .collect();
         w.set_nav_items(ModelRc::new(VecModel::from(items)));
-        w.set_side_rows(ModelRc::new(VecModel::from(Self::side_rows(&state.side_items))));
+        w.set_side_rows(ModelRc::new(VecModel::from(Self::side_rows(
+            &state.side_items,
+        ))));
         w.set_sidebar_view(state.sidebar.view.id().into());
 
         // Machine, band and Inspector.
@@ -989,5 +1528,13 @@ impl Shell {
     }
 }
 
+#[cfg(test)]
+mod board_tests;
+#[cfg(test)]
+mod conversation_tests;
+#[cfg(test)]
+mod phone_tests;
+#[cfg(test)]
+mod settings_tests;
 #[cfg(test)]
 mod tests;

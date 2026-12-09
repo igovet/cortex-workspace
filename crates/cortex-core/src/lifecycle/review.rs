@@ -328,6 +328,18 @@ pub fn preflight_result_tx(
     if bindings.is_empty() {
         return refuse("review_revision_unavailable");
     }
+    if let Some(source) = bindings
+        .last()
+        .and_then(|binding| binding.get("review_checkout"))
+    {
+        if e.review_checkout_evidence.as_ref() != Some(source)
+            || bindings
+                .last()
+                .is_some_and(|binding| binding["revision_digest"] != d)
+        {
+            return refuse("review_revision_unavailable");
+        }
+    }
     let refused_unstable: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='REVIEW_REVISION_UNSTABLE'
          AND json_extract(payload_json,'$.assignment_ref')=? AND json_extract(payload_json,'$.refused_request_key')=?)",
@@ -1692,26 +1704,41 @@ pub fn unstable_handoff_observation(
     result: &Value,
 ) -> CoreResult<Option<i64>> {
     let nonblank = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
-    if !result["verdict"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("INCOMPLETE"))
-        || !result["not_covered"].as_array().is_some_and(|gaps| !gaps.is_empty()
-            && gaps.iter().all(|gap| valid_blocker(&gap["blocker"])
-                && nonblank(&gap["item"]) && nonblank(&gap["reason"])
-                && gap.get("check_id").is_none()))
+    if !result["verdict"]
+        .as_str()
+        .is_some_and(|v| v.eq_ignore_ascii_case("INCOMPLETE"))
+        || !result["not_covered"].as_array().is_some_and(|gaps| {
+            !gaps.is_empty()
+                && gaps.iter().all(|gap| {
+                    valid_blocker(&gap["blocker"])
+                        && nonblank(&gap["item"])
+                        && nonblank(&gap["reason"])
+                        && gap.get("check_id").is_none()
+                })
+        })
         || !result["checks"].as_array().is_some_and(Vec::is_empty)
-        || ["findings", "replacement_decisions", "goal_coverage"].iter().any(|field|
-            result.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty)))
+        || ["findings", "replacement_decisions", "goal_coverage"]
+            .iter()
+            .any(|field| {
+                result
+                    .get(*field)
+                    .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
+            })
         || result.get("assignment_outcome").is_some()
         || result.get("objective_status").is_some()
     {
         return Ok(None);
     }
-    let node: Option<String> = db.query_row(
-        "SELECT n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+    let node: Option<String> = db
+        .query_row(
+            "SELECT n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
          WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision
            AND n.stage='review' AND n.role='worker-code-reviewer'
            AND n.status='running' AND n.result_json IS NULL AND t.state='REVIEWING'",
-        (task, assignment), |r| r.get(0),
-    ).optional()?;
+            (task, assignment),
+            |r| r.get(0),
+        )
+        .optional()?;
     let Some(node) = node else { return Ok(None) };
     if super::sprint_planning::is_plan_review(&node) {
         return Ok(None);

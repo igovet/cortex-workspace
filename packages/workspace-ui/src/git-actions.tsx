@@ -217,7 +217,9 @@ export function ProjectMenuDetails(props: { summary: ProjectSummary; sprint?: Sp
     onCleanup(() => menu?.removeEventListener("toggle", refresh));
   });
   const path = () => scope.checkout()?.path ?? project().repository;
-  const branch = () => scope.checkout()?.branch ?? (props.sprint?.checkout?.kind === "worktree" ? undefined : project().openBranch);
+  // The project summary may predate the repository read; use its confirmed open branch
+  // before falling back to the summary so the menu never silently shows the Git default.
+  const branch = () => scope.checkout()?.branch ?? (props.sprint?.checkout?.kind === "worktree" ? undefined : ws.store.state().projects.find(p => p.id === project().id)?.openBranch ?? project().openBranch);
   return <div ref={details}>
     <Show when={path()}>{path => <div class="mi-h project-menu-path"><span class="mono">{path()}</span> <CopySource menu text={path()} label="Copy project path" /></div>}</Show>
     <Show when={project().hasGit !== false && branch()}>{branch => <div class="mi-h">Current branch: {branch()}</div>}</Show>

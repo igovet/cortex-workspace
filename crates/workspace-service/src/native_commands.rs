@@ -397,8 +397,8 @@ fn read_output_with_integrity(
         .as_str()
         .ok_or(CoreError::Refused("invalid_output"))?;
     let scope = i.assignment.as_deref().unwrap_or("coordinator");
-    // A replacement assignment may read the command output from its immediate
-    // predecessor's recovered wait. The previous channel keeps ownership.
+    // Recovery and dependency checkpoints grant read access to exact receipts.
+    // The previous channel keeps ownership.
     let (file,count,hash,kind,truncated,code,signal,failure):(String,i64,Option<String>,String,bool,Option<i64>,Option<String>,Option<String>)=store.read(|db| {
         db.query_row(
             "SELECT filename,byte_count,source_ref,source_kind,truncated,exit_code,signal,failure
@@ -431,6 +431,30 @@ fn read_output_with_integrity(
                      AND json_extract(h.payload_json,'$.channel_id')=old.channel_id
                  )
                      AND json_extract(w.payload_json,'$.command_outcome.large_output_id')=l.id
+                 WHERE n.task_id=l.task_id AND n.revision=t.revision AND n.assignment_ref=?5
+                     AND n.status='running' AND n.result_json IS NULL
+             )) OR (?6 AND l.source_kind='terminal' AND EXISTS(
+                 SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+                 JOIN trusted_channels old ON old.task_id=n.task_id AND old.channel_id=l.owner_scope
+                     AND old.role='worker' AND old.revoked_at IS NOT NULL
+                 JOIN runtime_events w ON w.task_id=n.task_id AND w.type='WORKER_WAIT_CHANGED'
+                     AND w.actor='runtime'
+                     AND json_extract(w.payload_json,'$.kind')='dependency'
+                     AND json_extract(w.payload_json,'$.status')='continued'
+                     AND json_extract(w.payload_json,'$.revision')=n.revision
+                     AND json_extract(w.payload_json,'$.node_id')=n.node_id
+                     AND json_extract(w.payload_json,'$.resumed_assignment')=n.assignment_ref
+                     AND json_extract(w.payload_json,'$.assignment_ref')=old.assignment_id
+                     AND json_extract(w.payload_json,'$.attempt_id')=old.attempt_id
+                     AND json_extract(w.payload_json,'$.channel_id')=old.channel_id
+                 JOIN json_each(w.payload_json,'$.command_receipts') saved
+                 JOIN runtime_requests r ON r.task_id=n.task_id AND r.actor=old.channel_id
+                     AND r.operation='command_run'
+                     AND r.request_key=json_extract(saved.value,'$.request_key')
+                     AND json_extract(r.result_json,'$.tool_call_ref')=json_extract(saved.value,'$.tool_call_ref')
+                     AND json_extract(r.result_json,'$.complete')=1
+                     AND json_extract(r.result_json,'$.large_output_id')=l.id
+                     AND coalesce(json_extract(saved.value,'$.large_output_id'),l.id)=l.id
                  WHERE n.task_id=l.task_id AND n.revision=t.revision AND n.assignment_ref=?5
                      AND n.status='running' AND n.result_json IS NULL
              )))",
@@ -584,7 +608,11 @@ fn read_output_with_integrity(
             "integrity_verified":native,"next_offset":if end<count as u64{json!(end)}else{Value::Null},
             "complete":offset==0&&b.len() as i64==count
         });
-        if let Some(reference) = command_ref.as_deref().filter(|_| native).and_then(CommandReference::parse) {
+        if let Some(reference) = command_ref
+            .as_deref()
+            .filter(|_| native)
+            .and_then(CommandReference::parse)
+        {
             page["tool_call_ref"] = json!(reference.as_str());
         } else if !verify_whole && matches!(kind.as_str(), "terminal" | "tool_result") {
             page["command_reference_available"] = json!(false);
@@ -704,10 +732,13 @@ impl<'a> CommandReference<'a> {
     fn parse(value: &'a str) -> Option<Self> {
         let suffix = value.strip_prefix("native-command:")?;
         let hex = |part: &str| {
-            part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            part.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
         let valid = match suffix.split_once('-') {
-            Some((first, second)) => first.len() == 12 && second.len() == 12 && hex(first) && hex(second),
+            Some((first, second)) => {
+                first.len() == 12 && second.len() == 12 && hex(first) && hex(second)
+            }
             None => suffix.len() == 24 && hex(suffix),
         };
         valid.then_some(Self(value))
@@ -767,33 +798,52 @@ pub(super) async fn outside_capture(
     let wait_supported = waiting.started.is_some();
     let confirmed_mode_auto = confirmed_mode == "auto";
     let c = credential.clone();
-    let (identity, dir, project_root, worker, goal) = recv(executor.publication(move |store| {
-        let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
-        if writing_assignment && !confirmed_mode_auto {
-            store.write(|db| writable(db, &i, None))?;
-        }
-        let goal: Option<String> = store.read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT goal FROM runtime_tasks WHERE task_id=?",
-                    [&i.task],
-                    |r| r.get(0),
-                )
-                .optional()?)
-        })?;
-        let worker = i.profile.clone().unwrap_or_else(|| i.role.clone());
-        let dir = store.key().directory().join(&i.task).join(".native-output");
-        cortex_core::store::locks::private_directory(&store.key().directory().join(&i.task), true)?;
-        cortex_core::store::locks::private_directory(&dir, true)?;
-        Ok((
-            i,
-            dir,
-            store.key().checkout_root().to_path_buf(),
-            worker,
-            goal,
-        ))
-    })?)
-    .await?;
+    let cwd = root.clone();
+    let (identity, dir, project_root, worker, goal, checkout) =
+        recv(executor.publication(move |store| {
+            let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
+            if writing_assignment && !confirmed_mode_auto {
+                store.write(|db| writable(db, &i, None))?;
+            }
+            let goal: Option<String> = store.read(|db| {
+                Ok(db
+                    .query_row(
+                        "SELECT goal FROM runtime_tasks WHERE task_id=?",
+                        [&i.task],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            })?;
+            let worker = i.profile.clone().unwrap_or_else(|| i.role.clone());
+            let checkout = if i.assignment.is_some() {
+                crate::native_project::checkout_binding(store, &i)?.filter(|binding| {
+                    binding["root"]
+                        .as_str()
+                        .is_some_and(|checkout_root| cwd.starts_with(checkout_root))
+                })
+            } else {
+                None
+            };
+            let dir = store.key().directory().join(&i.task).join(".native-output");
+            cortex_core::store::locks::private_directory(
+                &store.key().directory().join(&i.task),
+                true,
+            )?;
+            cortex_core::store::locks::private_directory(&dir, true)?;
+            Ok((
+                i,
+                dir,
+                store.key().checkout_root().to_path_buf(),
+                worker,
+                goal,
+                checkout,
+            ))
+        })?)
+        .await?;
+    let observation_root = checkout
+        .as_ref()
+        .and_then(|binding| binding["root"].as_str())
+        .map_or_else(|| project_root.clone(), PathBuf::from);
     let argv: Vec<String> = serde_json::from_value(args["argv"].clone())?;
 
     let secret_file = crate::native_command_credential::request(&argv)?
@@ -804,15 +854,28 @@ pub(super) async fn outside_capture(
     }
     let task = identity.task.clone();
     let fence = crate::native_resources::CommandFence::capture(
-        &executor, &credential, &identity, confirmed_mode,
-    ).await?;
+        &executor,
+        &credential,
+        &identity,
+        confirmed_mode,
+    )
+    .await?;
     let scoped = secret_file.is_some();
-    let placement = tokio::task::spawn_blocking(move || crate::native_command_scope::Placement::select(scoped))
-        .await.map_err(|_| CoreError::Refused("command_placement_unavailable"))?;
+    let placement =
+        tokio::task::spawn_blocking(move || crate::native_command_scope::Placement::select(scoped))
+            .await
+            .map_err(|_| CoreError::Refused("command_placement_unavailable"))?;
     crate::native_resources::command_channel(
-        &executor, &identity, &argv, &placement, None, waiting.wire_cancel.clone(),
-        Some(cancel.clone()), || fence.check(&executor, &credential),
-    ).await?;
+        &executor,
+        &identity,
+        &argv,
+        &placement,
+        None,
+        waiting.wire_cancel.clone(),
+        Some(cancel.clone()),
+        || fence.check(&executor, &credential),
+    )
+    .await?;
     if *cancel.borrow() {
         return Err(CoreError::Refused("channel_or_access_changed"));
     }
@@ -836,8 +899,8 @@ pub(super) async fn outside_capture(
     let (intent_key, mode, c) = (key.clone(), confirmed_mode.to_owned(), credential.clone());
     let _flight = Flight::new(&reference);
     let assignment = identity.assignment.clone();
-    let bind_work =
-        root.starts_with(&project_root) && lifecycle::completion::observes_check_revision(&argv);
+    let bind_work = root.starts_with(&observation_root)
+        && lifecycle::completion::observes_check_revision(&argv);
     let dispatch_args = args["argv"].clone();
     let dispatch_approval = waiting.dispatch_approval.clone();
     let initial_fence = fence.clone();
@@ -866,10 +929,10 @@ pub(super) async fn outside_capture(
     })?).await?;
     let launch = crate::native_change_set::Launch::default();
     let before = {
-        let (r, a) = (project_root.clone(), argv.clone());
+        let (r, a) = (observation_root.clone(), argv.clone());
         crate::native_change_set::Before::start(
             launch.clone(),
-            project_root.clone(),
+            observation_root.clone(),
             async move { check_digest(r, &a).await },
             true,
         )
@@ -909,12 +972,12 @@ pub(super) async fn outside_capture(
     let status_file = format!("{id}.status");
     let stop_file = format!("{id}.stop");
     let spec = crate::native_command_supervisor::Spec {
-        root: project_root.clone(),
+        root: observation_root.clone(),
         cwd: root.clone(),
         argv: launch_argv,
         profile: "outside_confirmed".to_owned(),
         auto: confirmed_mode_auto,
-        checkout: None,
+        checkout: checkout.clone(),
         writes: Vec::new(),
         protected: Vec::new(),
         secrets: None,
@@ -923,7 +986,10 @@ pub(super) async fn outside_capture(
         stop: dir.join(&stop_file),
         reference: reference.clone(),
         timeout: args["timeout_seconds"].as_u64().unwrap_or(600),
-        launch_deadline_ns: waiting.wire_cancel.as_ref().map(cortex_engine::broker::CommandRequest::deadline),
+        launch_deadline_ns: waiting
+            .wire_cancel
+            .as_ref()
+            .map(cortex_engine::broker::CommandRequest::deadline),
         outside: Some(crate::native_command_supervisor::OutsideSpec {
             work_set: work_set.as_ref().map(|(_, paths)| paths.clone()),
             wait_supported,
@@ -992,18 +1058,28 @@ pub(super) async fn outside_capture(
     #[cfg(feature = "test-observations")]
     crate::native_outside_test_gate::before_registration(&argv, pid).await?;
     let mut permit = crate::native_resources::command_channel(
-        &executor, &identity, &argv, &placement, Some(pid), waiting.wire_cancel.clone(),
-        Some(cancel.clone()), || fence.check(&executor, &credential),
-    ).await?;
+        &executor,
+        &identity,
+        &argv,
+        &placement,
+        Some(pid),
+        waiting.wire_cancel.clone(),
+        Some(cancel.clone()),
+        || fence.check(&executor, &credential),
+    )
+    .await?;
     let denials = {
         let t = task.clone();
         recv(executor.read(move |db| denials(db, &t))?).await?
     };
-    let handle = json!({"reference":reference,"identity":message["ready"],"status":status_file,
+    let mut handle = json!({"reference":reference,"identity":message["ready"],"status":status_file,
         "stop":stop_file,"output":filename,"id":id,"argv":argv,"cwd":root,"profile":"outside_confirmed",
         "mode":confirmed_mode,"denied":denials,"wait_supported":wait_supported,"late":late_filename,
         "work_set":work_set,
         "late_id":late_id,"rerouted":rerouted,"rule":waiting.rule,"decider":waiting.decider});
+    if let Some(binding) = checkout {
+        handle["checkout"] = binding;
+    }
     let (bound, c, t, k, mode) = (
         handle.clone(),
         credential.clone(),
@@ -1013,40 +1089,59 @@ pub(super) async fn outside_capture(
     );
     let provider_action = identity.role == "outcome-provider";
     let provider_evidence = if provider_action {
-        let (task, channel,key,argv) = (t.clone(),c.channel_id.clone(),k.clone(),bound["argv"].clone());
+        let (task, channel, key, argv) = (
+            t.clone(),
+            c.channel_id.clone(),
+            k.clone(),
+            bound["argv"].clone(),
+        );
         let current = recv(executor.read(move |db| {
-            lifecycle::outcome_readiness::launch_current(db,&task,&channel,&key,&argv)
-        })?).await?;
-        if let Some((spec,binding)) = current {
+            lifecycle::outcome_readiness::launch_current(db, &task, &channel, &key, &argv)
+        })?)
+        .await?;
+        if let Some((spec, binding)) = current {
             if crate::native_access::github_origin(&root).await? != spec.repository {
                 return Err(CoreError::Refused("outcome_github_origin_unverified"));
             }
-            let (snapshot, work_sets) = crate::native_access::readiness_inputs(&executor,&root,&t,&spec).await?;
-            Some((spec,binding,snapshot,work_sets))
-        } else { None }
-    } else { None };
-    recv(executor.write(move |db| {
-        fence.check_tx(db, &c)?;
-        crate::native_access::still_confirmed(db, &c, &mode)?;
-        if provider_action {
-            let current = lifecycle::outcome_readiness::launch_current(db,&t,&c.channel_id,&k,&bound["argv"])?;
-            if let Some((spec,binding,snapshot,work_sets)) = provider_evidence {
-                if current != Some((spec.clone(),binding.clone())) ||
-                    lifecycle::outcome_readiness::status(db,&t,&spec.id,&snapshot,&work_sets)?["binding"] != binding {
-                    return Err(CoreError::Refused("outcome_not_ready"));
+            let (snapshot, work_sets) =
+                crate::native_access::readiness_inputs(&executor, &root, &t, &spec).await?;
+            Some((spec, binding, snapshot, work_sets))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    recv(executor.publication(move |store| {
+        if bound.get("checkout").is_some()
+            && crate::native_project::checkout_binding(store, &identity)?.as_ref()
+                != bound.get("checkout")
+        {
+            return Err(CoreError::Refused("worktree_binding_invalid"));
+        }
+        store.write(move |db| {
+            fence.check_tx(db, &c)?;
+            crate::native_access::still_confirmed(db, &c, &mode)?;
+            if provider_action {
+                let current = lifecycle::outcome_readiness::launch_current(db,&t,&c.channel_id,&k,&bound["argv"])?;
+                if let Some((spec,binding,snapshot,work_sets)) = provider_evidence {
+                    if current != Some((spec.clone(),binding.clone())) ||
+                        lifecycle::outcome_readiness::status(db,&t,&spec.id,&snapshot,&work_sets)?["binding"] != binding {
+                        return Err(CoreError::Refused("outcome_not_ready"));
+                    }
                 }
             }
-        }
-        if db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.handle',json(?),'$.launch_phase','registered')
-             WHERE task_id=? AND actor=? AND request_key=? AND operation='outside_command'
-             AND json_extract(result_json,'$.tool_call_ref')=? AND json_extract(result_json,'$.launch_protocol')=?
-             AND json_extract(result_json,'$.launch_phase')='preparing' AND json_extract(result_json,'$.settled') IS NOT 1",
-            (bound.to_string(), &t, &c.channel_id, &k, bound["reference"].as_str(), OUTSIDE_LAUNCH_PROTOCOL))? != 1 {
-            return Err(CoreError::Refused("command_outcome_unknown"));
-        }
-        lifecycle::event_tx(db, &t, "NATIVE_COMMAND_PROCESS",
-            json!({"ref":bound["reference"],"process_identity":bound["identity"],"supervised":true}))?;
-        Ok(())
+            if db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.handle',json(?),'$.launch_phase','registered')
+                 WHERE task_id=? AND actor=? AND request_key=? AND operation='outside_command'
+                 AND json_extract(result_json,'$.tool_call_ref')=? AND json_extract(result_json,'$.launch_protocol')=?
+                 AND json_extract(result_json,'$.launch_phase')='preparing' AND json_extract(result_json,'$.settled') IS NOT 1",
+                (bound.to_string(), &t, &c.channel_id, &k, bound["reference"].as_str(), OUTSIDE_LAUNCH_PROTOCOL))? != 1 {
+                return Err(CoreError::Refused("command_outcome_unknown"));
+            }
+            lifecycle::event_tx(db, &t, "NATIVE_COMMAND_PROCESS",
+                json!({"ref":bound["reference"],"process_identity":bound["identity"],"supervised":true}))?;
+            Ok(())
+        })
     })?).await?;
     output_path.retain();
     late_path.retain();
@@ -1097,8 +1192,8 @@ pub(super) async fn outside_capture(
         let observed = before.finish().await;
         let (revision, mut changes) = if status["launched"] == true {
             let (after, snapshot) = tokio::join!(
-                check_digest(project_root.clone(), &argv),
-                crate::native_change_set::snapshot(project_root.clone())
+                check_digest(observation_root.clone(), &argv),
+                crate::native_change_set::snapshot(observation_root.clone())
             );
             let listed = observed.listing.unwrap_or(Err("listing_failed"));
             (
@@ -1314,6 +1409,9 @@ pub(super) fn supervise_outside(
                     cmd
                 };
                 cmd.current_dir(&spec.cwd).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+                let checkout = spec.checkout.as_ref().and_then(|binding| binding["root"].as_str())
+                    .map(std::path::Path::new).filter(|root| spec.cwd.starts_with(root));
+                crate::native_command_sandbox::set_compose_scope(&mut cmd, checkout);
                 if let Ok(Some(scratch)) = &scratch {
                     cmd.env("CORTEX_COMMAND_TMPDIR", &scratch.0);
                     for (name, value) in cortex_core::project_tmp::variables(&scratch.0) {
@@ -1664,32 +1762,65 @@ mod output_tests {
             read(&sibling, "first").unwrap_err().code(),
             "unknown_large_output_ref"
         );
-        let coordinator = store.write(|db| {
-            db.execute("UPDATE runtime_tasks SET state='RECONCILING' WHERE task_id='t'", [])?;
-            let c = channels::issue_tx(db, "t", &owner, Principal::Coordinator)?;
-            channels::bind_session_tx(db, &c, "coordinator-session")?;
-            Ok(c)
-        }).unwrap();
+        let coordinator = store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='RECONCILING' WHERE task_id='t'",
+                    [],
+                )?;
+                let c = channels::issue_tx(db, "t", &owner, Principal::Coordinator)?;
+                channels::bind_session_tx(db, &c, "coordinator-session")?;
+                Ok(c)
+            })
+            .unwrap();
         let publisher = cortex_core::store::documents::Publisher::new(&store);
-        let draft = publisher.create_draft("t", "worker", "general", "report").unwrap();
+        let draft = publisher
+            .create_draft("t", "worker", "general", "report")
+            .unwrap();
         let summary = "Check exited with code 1. Retained output ID: `first`.";
         let body = format!("{}\n\n{summary}", draft.markdown.lines().next().unwrap());
-        publisher.write_draft("t", "worker", &draft.draft_id, &body).unwrap();
-        let published = publisher.publish("t", "worker", &draft.draft_id, "report",
-            cortex_core::store::documents::Publication {
-                title: "Command evidence", summary, author: "worker", source_revision: 0,
-                artifacts: json!([]),
-            }).unwrap();
+        publisher
+            .write_draft("t", "worker", &draft.draft_id, &body)
+            .unwrap();
+        let published = publisher
+            .publish(
+                "t",
+                "worker",
+                &draft.draft_id,
+                "report",
+                cortex_core::store::documents::Publication {
+                    title: "Command evidence",
+                    summary,
+                    author: "worker",
+                    source_revision: 0,
+                    artifacts: json!([]),
+                },
+            )
+            .unwrap();
         for reader in [&coordinator, &sibling] {
-            let (page, _) = crate::native_documents::read_tool(&store, reader, &identity(reader),
-                "read_report", &json!({"report_id":published.report_id})).unwrap();
+            let (page, _) = crate::native_documents::read_tool(
+                &store,
+                reader,
+                &identity(reader),
+                "read_report",
+                &json!({"report_id":published.report_id}),
+            )
+            .unwrap();
             assert!(page["markdown"].as_str().unwrap().contains(summary));
-            assert_eq!(read(reader, "first").unwrap_err().code(), "unknown_large_output_ref");
+            assert_eq!(
+                read(reader, "first").unwrap_err().code(),
+                "unknown_large_output_ref"
+            );
             if reader.channel_id == coordinator.channel_id {
-                store.write(|db| {
-                    db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
-                    Ok(())
-                }).unwrap();
+                store
+                    .write(|db| {
+                        db.execute(
+                            "UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'",
+                            [],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
             }
         }
         assert_eq!(
@@ -1713,6 +1844,56 @@ mod output_tests {
             read(&third, "other-second").unwrap_err().code(),
             "unknown_large_output_ref"
         );
+        store.write(|db| {
+            let filename = "checkpoint.bin";
+            writeln!(
+                super::create_command_output(&output, filename)?,
+                "checkpoint passed"
+            )?;
+            let fingerprints = crate::native_output_index::fingerprint(&mut File::open(
+                output.join(filename),
+            )?)?;
+            db.execute(
+                "INSERT INTO large_outputs VALUES ('checkpoint','t',?,'terminal',?,?,?,0,0,NULL,NULL,'now')",
+                (&replacement.channel_id, &fingerprints.sha256, filename, fingerprints.size as i64),
+            )?;
+            fingerprints.persist(db, "checkpoint")?;
+            let reference = "native-command:checkpoint";
+            db.execute(
+                "INSERT INTO runtime_requests VALUES ('t','checkpoint-command',?,'command_run','bound',?)",
+                (&replacement.channel_id, json!({"tool_call_ref":reference,"settled":true,
+                    "complete":true,"exit_code":0,"large_output_id":"checkpoint"}).to_string()),
+            )?;
+            cortex_core::lifecycle::event_tx(db, "t", "WORKER_WAIT_CHANGED", json!({
+                "kind":"dependency","status":"continued","revision":1,"node_id":"node",
+                "wait_id":"dependency-checkpoint","assignment_ref":"replacement",
+                "attempt_id":db.query_row("SELECT attempt_id FROM trusted_channels WHERE channel_id=?",
+                    [&replacement.channel_id], |r| r.get::<_, String>(0))?,
+                "channel_id":replacement.channel_id,"resumed_assignment":"third",
+                "command_receipts":[{"request_key":"checkpoint-command","tool_call_ref":reference,
+                    "exit_code":0}]
+            }))?;
+            Ok(())
+        }).unwrap();
+        let checkpoint = read(&third, "checkpoint").unwrap();
+        assert_eq!(
+            checkpoint["structuredContent"]["chunk"],
+            "checkpoint passed\n"
+        );
+        assert_eq!(
+            checkpoint["structuredContent"]["exit_status"]["exit_code"],
+            0
+        );
+        assert_eq!(
+            read(&sibling, "checkpoint").unwrap_err().code(),
+            "unknown_large_output_ref"
+        );
+        assert_eq!(
+            verify_output(&store, &identity(&third), &third, "checkpoint")
+                .unwrap_err()
+                .code(),
+            "unknown_large_output_ref"
+        );
         store
             .write(|db| {
                 db.execute("UPDATE runtime_tasks SET revision=2 WHERE task_id='t'", [])?;
@@ -1725,6 +1906,10 @@ mod output_tests {
             .unwrap();
         assert_eq!(
             read(&third, "second").unwrap_err().code(),
+            "unknown_large_output_ref"
+        );
+        assert_eq!(
+            read(&third, "checkpoint").unwrap_err().code(),
             "unknown_large_output_ref"
         );
     }
@@ -1888,9 +2073,15 @@ mod recovery_tests {
             OpenMode::Initialize,
         )
         .unwrap();
-        let owner = TaskMachine::new(&store).create("t", "receipt", "owner").unwrap();
+        let owner = TaskMachine::new(&store)
+            .create("t", "receipt", "owner")
+            .unwrap();
         let directory = store.key().directory().join("t/.native-output");
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&directory).unwrap();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
         let mut file = create_command_output(&directory, "retained.bin").unwrap();
         let reference = "native-command:1234abcdef567890abcdef12";
         let display = "native-command:[HIDDEN_SECRET:1234567890abcdef]";
@@ -1905,17 +2096,41 @@ mod recovery_tests {
                 (&credential.channel_id, &digest, display.len() as i64))?;
             Ok(credential)
         }).unwrap();
-        let identity = store.read(|db| channels::authenticate(db, &credential.channel_id, credential.secret(), true)).unwrap();
-        let page = || read_output(&store, &identity, &credential,
-                                  &json!({"large_output_id":"lo_fixture"}), false).unwrap();
-        assert_eq!(page()["structuredContent"]["command_reference_available"], false);
+        let identity = store
+            .read(|db| {
+                channels::authenticate(db, &credential.channel_id, credential.secret(), true)
+            })
+            .unwrap();
+        let page = || {
+            read_output(
+                &store,
+                &identity,
+                &credential,
+                &json!({"large_output_id":"lo_fixture"}),
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            page()["structuredContent"]["command_reference_available"],
+            false
+        );
         let retain = |key| {
-            store.write(|db| {
-                db.execute("INSERT INTO runtime_requests VALUES ('t',?,?,'command_run','fixture',?)",
-                    (key, &credential.channel_id, json!({"tool_call_ref":reference,"settled":true,
-                        "complete":true,"exit_code":7,"large_output_id":"lo_fixture"}).to_string()))?;
-                Ok(())
-            }).unwrap()
+            store
+                .write(|db| {
+                    db.execute(
+                        "INSERT INTO runtime_requests VALUES ('t',?,?,'command_run','fixture',?)",
+                        (
+                            key,
+                            &credential.channel_id,
+                            json!({"tool_call_ref":reference,"settled":true,
+                        "complete":true,"exit_code":7,"large_output_id":"lo_fixture"})
+                            .to_string(),
+                        ),
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
         };
         retain("first");
         let observed = page();
@@ -1923,7 +2138,9 @@ mod recovery_tests {
         assert_eq!(body["output"], display);
         assert_eq!(body["tool_call_ref"], reference);
         let from_page = body["tool_call_ref"].as_str().unwrap();
-        let receipt = crate::native_command_handles::status(&store, "t", &credential.channel_id, from_page).unwrap();
+        let receipt =
+            crate::native_command_handles::status(&store, "t", &credential.channel_id, from_page)
+                .unwrap();
         assert_eq!(receipt["structuredContent"]["exit_code"], 7);
         retain("ambiguous");
         assert!(page()["structuredContent"]["tool_call_ref"].is_null());
@@ -2027,21 +2244,31 @@ mod recovery_tests {
             let (wire, wire_cancel) = watch::channel(false);
             let args = json!({"argv":["/usr/bin/touch","effect"],"request_key":"queued"});
             let mut launched = false;
-            let command = crate::native_resources::COMMAND_NAMESPACE_FIXTURE.scope(ns, outside_capture(
-                executor.clone(), credential, running.clone(), root.clone(), &args, "auto", cancelled,
-                None, false,
-                OutsideWait {
-                    dispatch_approval: None,
-                    started: None,
-                    wire_cancel: Some(cortex_engine::broker::CommandRequest::new(
-                        wire_cancel,
-                        Duration::from_secs(if reason == "deadline" { 2 } else { 8 }),
-                    )),
-                    rule: "outside_command".into(),
-                    decider: "mode:auto".into(),
-                },
-                &mut launched,
-            ));
+            let command = crate::native_resources::COMMAND_NAMESPACE_FIXTURE.scope(
+                ns,
+                outside_capture(
+                    executor.clone(),
+                    credential,
+                    running.clone(),
+                    root.clone(),
+                    &args,
+                    "auto",
+                    cancelled,
+                    None,
+                    false,
+                    OutsideWait {
+                        dispatch_approval: None,
+                        started: None,
+                        wire_cancel: Some(cortex_engine::broker::CommandRequest::new(
+                            wire_cancel,
+                            Duration::from_secs(if reason == "deadline" { 2 } else { 8 }),
+                        )),
+                        rule: "outside_command".into(),
+                        decider: "mode:auto".into(),
+                    },
+                    &mut launched,
+                ),
+            );
             let change = async {
                 loop {
                     let wait = recv(executor.read(|db| Ok(db.query_row(
@@ -2049,17 +2276,31 @@ mod recovery_tests {
                             WHERE type='NATIVE_RESOURCE_WAITING' AND json_extract(payload_json,'$.reason')='command_launch_cycle')",
                         [], |r| r.get::<_, bool>(0),
                     )?)).unwrap()).await.unwrap();
-                    if wait { break; }
+                    if wait {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 match reason {
-                    "wire" => { wire.send_replace(true); }
+                    "wire" => {
+                        wire.send_replace(true);
+                    }
                     "scope" => {
-                        recv(executor.write(|db| {
-                            lifecycle::event_tx(db, "t", "USER_STEERING",
-                                json!({"deny_write":["effect"],"allow_write":[]}))?;
-                            Ok(())
-                        }).unwrap()).await.unwrap();
+                        recv(
+                            executor
+                                .write(|db| {
+                                    lifecycle::event_tx(
+                                        db,
+                                        "t",
+                                        "USER_STEERING",
+                                        json!({"deny_write":["effect"],"allow_write":[]}),
+                                    )?;
+                                    Ok(())
+                                })
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
                     }
                     "deadline" => {} // Caller stays connected, with no wire cancellation.
                     _ => unreachable!(),
@@ -2067,13 +2308,18 @@ mod recovery_tests {
             };
             let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
                 tokio::join!(command, change)
-            }).await.unwrap();
-            assert_eq!(result.unwrap_err().code(), match reason {
-                "wire" => "command_cancelled_before_start",
-                "scope" => "channel_or_access_changed",
-                "deadline" => "command_request_expired_before_start",
-                _ => unreachable!(),
-            });
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                result.unwrap_err().code(),
+                match reason {
+                    "wire" => "command_cancelled_before_start",
+                    "scope" => "channel_or_access_changed",
+                    "deadline" => "command_request_expired_before_start",
+                    _ => unreachable!(),
+                }
+            );
             drop(held);
             assert!(!launched);
             assert!(!root.join("effect").exists());
@@ -2083,7 +2329,9 @@ mod recovery_tests {
                 [], |r| r.get::<_, i64>(0),
             )?)).unwrap()).await.unwrap();
             assert_eq!(launches, 0);
-            tokio::task::spawn_blocking(move || drop(executor)).await.unwrap();
+            tokio::task::spawn_blocking(move || drop(executor))
+                .await
+                .unwrap();
         }
     }
 
@@ -3085,13 +3333,25 @@ pub(super) async fn execute(
     let (permit, fence) = match git_permit {
         Some(permit) => (permit, None),
         None => {
-            let fence = crate::native_resources::CommandFence::capture(&executor, &credential, &i, &mode).await?;
-            let placement = tokio::task::spawn_blocking(|| crate::native_command_scope::Placement::select(true))
-                .await.map_err(|_| CoreError::Refused("command_placement_unavailable"))?;
+            let fence =
+                crate::native_resources::CommandFence::capture(&executor, &credential, &i, &mode)
+                    .await?;
+            let placement = tokio::task::spawn_blocking(|| {
+                crate::native_command_scope::Placement::select(true)
+            })
+            .await
+            .map_err(|_| CoreError::Refused("command_placement_unavailable"))?;
             let permit = crate::native_resources::command_channel(
-                &executor, &i, &argv, &placement, None, wire_cancel.clone(), None,
+                &executor,
+                &i,
+                &argv,
+                &placement,
+                None,
+                wire_cancel.clone(),
+                None,
                 || fence.check(&executor, &credential),
-            ).await?;
+            )
+            .await?;
             (permit, Some(fence))
         }
     };

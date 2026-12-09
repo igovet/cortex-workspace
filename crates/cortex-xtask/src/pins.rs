@@ -59,15 +59,23 @@ fn check_slint(
         }
     }
     for name in SLINT_PINS {
-        let Some(pin) = pins.get(name).and_then(Value::as_str).filter(|v| version_pin(v)) else {
-            errors.push(format!("{name}: Slint stack requires a reviewed exact x.y.z pin"));
+        let Some(pin) = pins
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|v| version_pin(v))
+        else {
+            errors.push(format!(
+                "{name}: Slint stack requires a reviewed exact x.y.z pin"
+            ));
             continue;
         };
         if !locked.contains(&(name.to_string(), pin.to_string())) {
             errors.push(format!("{name}: reviewed pin missing from Cargo.lock"));
         }
         if !declared.contains(name) {
-            errors.push(format!("{name}: reviewed pin is not declared by any workspace manifest"));
+            errors.push(format!(
+                "{name}: reviewed pin is not declared by any workspace manifest"
+            ));
         }
     }
     let Some(slint) = pins.get("slint").and_then(Value::as_str) else {

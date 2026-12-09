@@ -534,7 +534,12 @@ pub(crate) fn legacy_stop_question_tx(
     if let (Some(p), Value::Object(n)) = (payload.as_object_mut(), notice.payload()) {
         p.extend(n);
     }
-    event_tx(db, task, "USER_QUESTION_REQUESTED", payload)?;
+    crate::workspace::anchor_conversation_decision_tx(db, task, &mut payload)?;
+    db.execute(
+        "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+         VALUES (?,'USER_QUESTION_REQUESTED','runtime',?,?)",
+        (task, payload.to_string(), crate::now()),
+    )?;
     state_tx(db, task, TaskState::WaitingUser, Some(blocker))?;
     Ok(TaskState::WaitingUser)
 }

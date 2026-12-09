@@ -78,6 +78,36 @@ it("discloses unknown, unverified, and external sprint statuses without counting
   expect(sprintRow().getAttribute("data-tooltip")).not.toContain("In progress: 0");
 });
 
+it("keeps Done sprint members in progress after archiving and preserves unverified outcomes", async () => {
+  const s = world(), base = s.tasks[0];
+  const done = (id: string): Task => ({ ...base, id, title: id, status: "done", sprintId: "sp" });
+  const archived = (id: string, previousStatus: Task["status"] = "done"): Task =>
+    ({ ...done(id), archive: { at: 1, previousStatus } });
+  s.tasks = [
+    ...Array.from({ length: 14 }, (_, i) => done(`live-${i}`)),
+    ...Array.from({ length: 6 }, (_, i) => archived(`archived-${i}`)),
+    { ...archived("outside"), closedAs: "external" },
+    { ...archived("as-is"), closedAs: "as_is", notVerifiedByCortex: true },
+  ];
+  const sprint = { ...sprintOf("sp", "automatic", s.tasks.map(t => t.id)), queueState: "complete" as const };
+  s.sprints = [sprint];
+  const port = await mount(s, `/m/${LOCAL_MACHINE_ID}`);
+  expect(sprintRow().querySelector(".sb-sprint-progress")?.textContent).toBe("Done 22 of 22");
+  for (const field of ["Of Done, outside the app: 1", "Of Done, closed without verification: 1", "Archived: 8"]) {
+    expect(sprintRow().getAttribute("data-tooltip")).toContain(field);
+  }
+  const other = [
+    { ...archived("closed"), closedAs: "unconfirmed" },
+    { ...archived("draft", "draft"), status: "draft" },
+    { ...archived("unfinished"), archive: { at: 1, previousStatus: "done", stopUnconfirmed: true } },
+  ] satisfies Task[];
+  port.emit(projection("2", { ...s, tasks: [...s.tasks, ...other], sprints: [{ ...sprint, taskIds: [...sprint.taskIds, ...other.map(t => t.id)] }] }));
+  await settle();
+  expect(sprintRow().querySelector(".sb-sprint-progress")?.textContent).toBe("Done 22 of 25");
+  expect(sprintRow().getAttribute("data-tooltip")).toContain("Closed, not verified: 1");
+  expect(sprintRow().getAttribute("data-tooltip")).toContain("Archived: 11");
+});
+
 it("distinguishes Hybrid automatic acceptance and active conflict resolution from owner action", async () => {
   const s = world(), base = s.tasks[0];
   s.tasks = [

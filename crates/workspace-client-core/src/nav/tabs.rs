@@ -244,7 +244,10 @@ mod tests {
         restored.step(2, -1);
         assert_eq!(restored.tabs[1].href(), "/b");
         restored.move_tab(1, 99);
-        assert_eq!(restored.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [2, 3, 1]);
+        assert_eq!(
+            restored.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [2, 3, 1]
+        );
         restored.close(2);
         assert_eq!(restored.active, 3);
     }

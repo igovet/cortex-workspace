@@ -522,12 +522,14 @@ pub fn review_reports_for_assignment(
     task: &str,
     assignment: &str,
 ) -> CoreResult<Value> {
-    let node: Option<String> = db.query_row(
-        "SELECT n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+    let node: Option<String> = db
+        .query_row(
+            "SELECT n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
          WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision",
-        (task, assignment),
-        |r| r.get(0),
-    ).optional()?;
+            (task, assignment),
+            |r| r.get(0),
+        )
+        .optional()?;
     node.map(|node| review_reports(db, task, &node))
         .transpose()
         .map(Option::unwrap_or_default)
@@ -632,13 +634,15 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
                         .is_some_and(|p| n.continued_after.as_deref() == Some(p.id.as_str())))
         })
         .collect();
+    let active_plan = crate::lifecycle::plan::plan_in_force(db, task)?.unwrap_or(Value::Null);
+    let retained = &active_plan[crate::lifecycle::plan::recovery_execution::KEY];
     let mut chosen: Vec<&Node> = if previous.is_some() || !round.iter().any(|n| n.wrote) {
         round.clone()
     } else {
         round
             .iter()
             .copied()
-            .filter(|n| n.wrote || n.pending_replacement)
+            .filter(|n| n.wrote || n.pending_replacement || retained.get(&n.id).is_some())
             .collect()
     };
     chosen.extend(previous);

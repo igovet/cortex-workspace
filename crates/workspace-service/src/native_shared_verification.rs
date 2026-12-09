@@ -159,7 +159,11 @@ struct Inputs {
     key: String,
     source_digest: String,
 }
-async fn inputs(root: PathBuf, spec: &Spec) -> CoreResult<Inputs> {
+async fn inputs_bound(
+    root: PathBuf,
+    spec: &Spec,
+    expected: BTreeMap<String, String>,
+) -> CoreResult<Inputs> {
     let (observed, manifest, raw) = native_effects::observe_review_manifest(root.clone()).await?;
     let manifest = manifest.ok_or_else(refused)?;
     let source_digest = observed.project_digest.ok_or_else(refused)?;
@@ -172,43 +176,7 @@ async fn inputs(root: PathBuf, spec: &Spec) -> CoreResult<Inputs> {
         let snapshot = scratch.path.join("source");
         std::fs::create_dir(&snapshot)?;
         if snapshot.to_str().is_none_or(|p| p.contains([',', '\n', '\r'])) { return Err(refused()); }
-        let protected = crate::native_sandbox::indexed_project_secrets(&root2)?;
-        let root = std::fs::OpenOptions::new().read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&root2)?;
-        let mut bytes = 0u64;
-        let mut files = BTreeMap::new();
-        for path in manifest.keys() {
-            let relative = Path::new(path);
-            if relative.components().any(|c| !matches!(c, Component::Normal(_)))
-                || relative.components().any(|c| matches!(c, Component::Normal(s) if s == ".git" || s == ".cortex" || s == ".cortex-dev"))
-                || protected.iter().any(|p| root2.join(relative).starts_with(p))
-            { return Err(refused()); }
-            let destination = snapshot.join(relative);
-            let mut input = native_effects::open_snapshot_path(&root, path)?;
-            let metadata = input.metadata()?;
-            if path.ends_with('/') && metadata.is_dir() {
-                std::fs::create_dir_all(&destination)?;
-                continue;
-            }
-            let expected = raw.get(path).ok_or_else(refused)?;
-            if !metadata.is_file() || bytes.saturating_add(metadata.len()) > LIMIT { return Err(refused()); }
-            let mut content = Vec::new();
-            (&mut input).take(metadata.len() + 1).read_to_end(&mut content)?;
-            let actual = format!("{:x}", Sha256::digest(&content));
-            let mut identity = Sha256::new();
-            identity.update([1u8]);
-            identity.update(metadata.mode().to_be_bytes());
-            identity.update(&content);
-            if manifest.get(path) != Some(&format!("{:x}", identity.finalize())) { return Err(refused()); }
-            let after = input.metadata()?;
-            if content.len() as u64 != metadata.len() || &actual != expected || after.mode() != metadata.mode() || after.ino() != metadata.ino() || after.dev() != metadata.dev() { return Err(refused()); }
-            bytes += content.len() as u64;
-            if let Some(parent) = destination.parent() { std::fs::create_dir_all(parent)?; }
-            std::fs::write(&destination, content)?;
-            let mode = if metadata.mode() & 0o111 != 0 { 0o555 } else { 0o444 };
-            std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(mode))?;
-            files.insert(path.clone(), (actual, mode));
-        }
+        let files = copy_source(&root2, &snapshot, &manifest, &raw, &expected)?;
         fn seal(path: &Path) -> std::io::Result<()> {
             for entry in std::fs::read_dir(path)? { let entry = entry?; if entry.file_type()?.is_dir() { seal(&entry.path())?; } }
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))
@@ -221,6 +189,101 @@ async fn inputs(root: PathBuf, spec: &Spec) -> CoreResult<Inputs> {
         return Err(refused());
     }
     Ok(prepared)
+}
+
+#[cfg(test)]
+async fn inputs(root: PathBuf, spec: &Spec) -> CoreResult<Inputs> {
+    inputs_bound(root, spec, BTreeMap::new()).await
+}
+
+/// Materialize regular files and empty directories from a complete checkout witness.
+/// A copied file has the witnessed bytes and executable bit, with writes disabled.
+pub(super) fn copy_source(
+    root: &Path,
+    snapshot: &Path,
+    manifest: &BTreeMap<String, String>,
+    raw: &BTreeMap<String, String>,
+    expected_paths: &BTreeMap<String, String>,
+) -> CoreResult<BTreeMap<String, (String, u32)>> {
+    let protected = crate::native_sandbox::indexed_project_secrets(root)?;
+    let root_dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    let mut bytes = 0u64;
+    let mut files = BTreeMap::new();
+    for (path, expected_identity) in manifest {
+        let relative = Path::new(path);
+        if relative.components().any(|c| !matches!(c, Component::Normal(_)))
+            || relative.components().any(|c| matches!(c, Component::Normal(name) if crate::native_sandbox::secret_name(name)
+                || [".git", ".cortex", ".cortex-dev", ".cortex-dev-owner.json", ".cortex-workspace-dev.json"].iter().any(|entry| name == *entry)))
+            || protected.iter().any(|p| root.join(relative).starts_with(p))
+        { return Err(refused()); }
+        let destination = snapshot.join(relative);
+        let mut input = native_effects::open_snapshot_path(&root_dir, path)?;
+        let metadata = input.metadata()?;
+        if path.ends_with('/') && metadata.is_dir() {
+            std::fs::create_dir_all(&destination)?;
+            continue;
+        }
+        let expected = raw.get(path).ok_or_else(refused)?;
+        if !metadata.is_file() || bytes.saturating_add(metadata.len()) > LIMIT {
+            return Err(refused());
+        }
+        let mut content = Vec::new();
+        (&mut input)
+            .take(metadata.len() + 1)
+            .read_to_end(&mut content)?;
+        let actual = format!("{:x}", Sha256::digest(&content));
+        let mut identity = Sha256::new();
+        identity.update([1u8]);
+        identity.update(metadata.mode().to_be_bytes());
+        identity.update(&content);
+        if expected_identity != &format!("{:x}", identity.finalize()) {
+            return Err(refused());
+        }
+        let after = input.metadata()?;
+        if content.len() as u64 != metadata.len()
+            || &actual != expected
+            || after.mode() != metadata.mode()
+            || after.ino() != metadata.ino()
+            || after.dev() != metadata.dev()
+        {
+            return Err(refused());
+        }
+        if expected_paths.get(path).is_some_and(|expected| {
+            expected != &format!("file:{:o}:{actual}", metadata.mode() & 0o777)
+        }) {
+            return Err(CoreError::Refused("shared_verification_snapshot_mismatch"));
+        }
+        bytes += content.len() as u64;
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&destination, content)?;
+        let mode = if metadata.mode() & 0o111 != 0 {
+            0o555
+        } else {
+            0o444
+        };
+        std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(mode))?;
+        files.insert(path.clone(), (actual, mode));
+    }
+    if expected_paths.iter().any(|(path, state)| {
+        if files.contains_key(path) {
+            return false;
+        }
+        let prefix = format!("{path}/");
+        state != "absent"
+            || manifest.contains_key(path)
+            || manifest
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(entry, _)| entry.starts_with(&prefix))
+    }) {
+        return Err(CoreError::Refused("shared_verification_snapshot_mismatch"));
+    }
+    Ok(files)
 }
 
 struct Flight {
@@ -409,12 +472,29 @@ async fn container_absent(config: &Path, identity: &str) -> CoreResult<(bool, St
     Ok((absent, missing))
 }
 
+#[cfg(test)]
 pub(super) async fn verify(
     root: PathBuf,
     spec: Spec,
+    cancel: watch::Receiver<bool>,
+) -> CoreResult<Value> {
+    let digest = native_effects::observe_result_checkout(root.clone())
+        .await?
+        .0;
+    verify_bound(root, spec, Some(&digest), BTreeMap::new(), cancel).await
+}
+
+pub(super) async fn verify_bound(
+    root: PathBuf,
+    spec: Spec,
+    expected: Option<&str>,
+    expected_paths: BTreeMap<String, String>,
     mut cancel: watch::Receiver<bool>,
 ) -> CoreResult<Value> {
-    let input = inputs(root, &spec).await?;
+    let input = inputs_bound(root, &spec, expected_paths).await?;
+    if Some(input.source_digest.as_str()) != expected {
+        return Err(CoreError::Refused("shared_verification_snapshot_mismatch"));
+    }
     if *cancel.borrow() {
         return Err(CoreError::Refused("owner_stopped"));
     }
@@ -446,6 +526,48 @@ pub(super) async fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn stale_source_is_refused_before_any_container_launch() {
+        let project = Scratch::fixture().unwrap();
+        std::fs::write(project.path.join("lib.rs"), "fn fixture() {}").unwrap();
+        let spec = Spec {
+            image: format!("sha256:{}", "a".repeat(64)),
+            argv: [
+                "cargo",
+                "test",
+                "--locked",
+                "--offline",
+                "-p",
+                "fixture",
+                "--lib",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        };
+        let (_stop, cancel) = watch::channel(false);
+        let refused = verify_bound(
+            project.path.clone(),
+            spec.clone(),
+            Some("different source"),
+            BTreeMap::new(),
+            cancel.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code(), "shared_verification_snapshot_mismatch");
+        // Even a matching checkout digest cannot authorize a snapshot containing
+        // different reviewed bytes.
+        let digest = native_effects::observe_result_checkout(project.path.clone())
+            .await
+            .unwrap()
+            .0;
+        let expected = BTreeMap::from([("lib.rs".to_owned(), "absent".to_owned())]);
+        let refused = verify_bound(project.path.clone(), spec, Some(&digest), expected, cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), "shared_verification_snapshot_mismatch");
+    }
+
     #[test]
     fn image_identity_is_not_a_tag_or_remote_reference() {
         assert!(valid_image(&format!("sha256:{}", "a".repeat(64))));

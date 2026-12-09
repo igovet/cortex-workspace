@@ -157,7 +157,11 @@ fn steps(root: &Path) -> Res<Vec<Step>> {
         },
         // The restart journeys of `workspace-service` give the service a peer registry
         // (see `RESTART_CENSUS_FEATURE`); no shipped build enables that feature.
-        cargo_step("cargo", &CARGO_PACKAGES, &["--features", RESTART_CENSUS_FEATURE]),
+        cargo_step(
+            "cargo",
+            &CARGO_PACKAGES,
+            &["--features", RESTART_CENSUS_FEATURE],
+        ),
         cargo_step(
             "desktop",
             &["cortex-workspace-desktop"],
@@ -617,7 +621,9 @@ mod tests {
         assert_eq!(run(&root, &listing), Ok(0));
         // An unknown step is still its own refusal.
         let unknown = parse(&["--only", "nope"]).unwrap();
-        assert!(run(&root, &unknown).unwrap_err().contains("unknown step nope"));
+        assert!(run(&root, &unknown)
+            .unwrap_err()
+            .contains("unknown step nope"));
     }
 
     #[test]
@@ -633,7 +639,10 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let steps = steps(&root).unwrap();
         let cargo = steps.iter().find(|s| s.name == "cargo").unwrap();
-        assert!(cargo.argv.windows(2).any(|w| w[0] == "-p" && w[1] == "workspace-service"));
+        assert!(cargo
+            .argv
+            .windows(2)
+            .any(|w| w[0] == "-p" && w[1] == "workspace-service"));
         assert!(cargo
             .argv
             .windows(2)

@@ -352,12 +352,14 @@ fn wait_word(v: &TaskView, key: &SprintKey, index: &WorkspaceIndex) -> Option<Wo
     let resource = (status == Some(TaskStatus::Working))
         .then(|| p.warnings.iter().find_map(|w| resource_wait_label(Some(w))))
         .flatten();
-    let mut text = if let Some(label) = resource {
+    let mut text = if v.dependency_owner_input() {
+        "Send an update to unblock the dependency".into()
+    } else if let Some(label) = resource {
         label.into()
     } else if has("waiting_for_provider_capacity") || has("waiting_for_engine_capacity") {
         plain_reason(issue, "Waiting for an engine connection")
     } else if matches!(status, Some(TaskStatus::Working | TaskStatus::NeedsYou))
-        && has("waiting_for_files")
+        && (has("waiting_for_files") || has("waiting_for_sprint_turn"))
     {
         if let Some((holder, context)) = p
             .files_wait
@@ -367,15 +369,26 @@ fn wait_word(v: &TaskView, key: &SprintKey, index: &WorkspaceIndex) -> Option<Wo
             })
             .filter(|(t, _)| t.key != v.key)
         {
-            format!(
-                "Waiting for the task “{}” to release {}",
-                holder.title(),
-                context.release_target
-            )
+            if has("waiting_for_sprint_turn") {
+                format!(
+                    "Waiting for the task “{}” in the sprint queue",
+                    holder.title()
+                )
+            } else {
+                format!(
+                    "Waiting for the task “{}” to release {}",
+                    holder.title(),
+                    context.release_target
+                )
+            }
         } else {
             plain_reason(
                 p.wait_reason.as_deref(),
-                "Waiting for another task to release files",
+                if has("waiting_for_sprint_turn") {
+                    "Waiting for a turn in the sprint queue"
+                } else {
+                    "Waiting for another task to release files"
+                },
             )
         }
     } else if v.running == 0
@@ -384,10 +397,14 @@ fn wait_word(v: &TaskView, key: &SprintKey, index: &WorkspaceIndex) -> Option<Wo
             .any(|w| w.reason == "external_outage")
     {
         "Waiting for service".into()
+    } else if let Some(label) = v.runtime_activity_wait() {
+        label.into()
     } else {
         return None;
     };
-    if v.running > 0 && status == Some(TaskStatus::Working) {
+    if status == Some(TaskStatus::Working)
+        && v.checkout_wait_work_continues().unwrap_or(v.running > 0)
+    {
         let mut chars = text.chars();
         let lower: String = chars
             .next()

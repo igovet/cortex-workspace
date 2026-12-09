@@ -15,6 +15,7 @@ pub mod kit;
 pub mod markdown;
 pub mod reduced_motion;
 pub mod text_scale;
+pub mod vertical_text;
 
 /// A window that hosts the kit. The OS text scale, the reduced-motion preference, the
 /// theme and the motion pause reach every such window the same way.

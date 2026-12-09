@@ -485,6 +485,21 @@ fn plan_usage(records: &Value) -> (Value, Value) {
     records.sort_by_key(|r| r["id"].as_str().unwrap_or(""));
     for r in &records {
         let e = r["engine"].as_str().unwrap_or("");
+        if e == "openkodo" {
+            let windows: Vec<_> = rows(&r["windows"]).map(|w| json!({
+                "name":w["name"],"usedPercent":w["usedPercent"],
+                "resetAt":reset_time(&w["resetsAt"]),"observedAt":reset_time(&w["observedAt"])
+            })).collect();
+            let monthly = windows.iter().find(|w| w["name"] == "monthly");
+            result.push(json!({
+                "engine":"openkodo","providerId":r["id"],"connected":true,
+                "window":"monthly","windows":windows,
+                "usedPercent":monthly.map(|w| &w["usedPercent"]),
+                "resetAt":monthly.map(|w| &w["resetAt"]),
+                "observedAt":monthly.map(|w| &w["observedAt"])
+            }));
+            continue;
+        }
         let name = match e {
             "codex-acp" => "codex",
             "claude-agent-acp" => "claude",

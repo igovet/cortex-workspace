@@ -2,14 +2,13 @@
 //! Parity reference: delegation/evidence.py current_outcomes/accept_checks.
 use super::{
     completion::{
-        compound_checks_diagnostic, diagnostic_exit, trivial_command,
-        unproved_inline_shell,
+        compound_checks_diagnostic, diagnostic_exit, trivial_command, unproved_inline_shell,
     },
     probe_correction,
 };
 use crate::{CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 mod workflow_query;
 
@@ -472,7 +471,11 @@ pub fn accept_recorded_bindings(
             (&check["rerun_binding"], &check["closed_by"])
         } else {
             let primary = &check["revision_binding"];
-            let binding = if primary["kind"] == "work_set" { primary } else { &check["verified_work_set"] };
+            let binding = if primary["kind"] == "work_set" {
+                primary
+            } else {
+                &check["verified_work_set"]
+            };
             (binding, &check["tool_call_ref"])
         };
         if binding["kind"] != "work_set" {
@@ -767,9 +770,8 @@ pub fn evaluate_with_review(
                         })
                         .flatten();
                     c["blocker"] = json!(match guidance {
-                        Some(guidance) => format!(
-                            "Runtime kept this passed claim unverified: {gap}; {guidance}."
-                        ),
+                        Some(guidance) =>
+                            format!("Runtime kept this passed claim unverified: {gap}; {guidance}."),
                         None => format!("Runtime kept this passed claim unverified: {gap}."),
                     });
                 }
@@ -2163,19 +2165,15 @@ mod tests {
             open_items(&evaluate_pair(checks, runs).unwrap(), runs)
         };
         let failed = check("failed", "bad");
-        assert!(
-            items(&[failed.clone()], &[bad.clone()])[0]
-                .starts_with("check [bad]: no_passing_rerun: no later run of the same npm argv")
-        );
+        assert!(items(&[failed.clone()], &[bad.clone()])[0]
+            .starts_with("check [bad]: no_passing_rerun: no later run of the same npm argv"));
         // An uncited exact rerun the runtime observed closes the failure itself (flaky);
         // one that did not observe the submitted checkout still has to be cited.
         assert!(items(&[failed.clone()], &[bad.clone(), good.clone()]).is_empty());
         let mut inexact = good.clone();
         inexact.receipt["revision_digest"] = json!("b".repeat(64));
-        assert!(
-            items(&[failed.clone()], &[bad.clone(), inexact])[0]
-                .starts_with("check [bad]: rerun_not_cited: the latest rerun [good] passed")
-        );
+        assert!(items(&[failed.clone()], &[bad.clone(), inexact])[0]
+            .starts_with("check [bad]: rerun_not_cited: the latest rerun [good] passed"));
         let mut other = check("passed", "good");
         other["name"] = json!("other");
         // The exact passing rerun closes the failure whatever name cites it.
@@ -2206,16 +2204,28 @@ mod tests {
         let mut observed = good.clone();
         observed.receipt["revision_digest"] = json!("b".repeat(64));
         let none = items(&[check("passed", "good")], &[observed.clone()]);
-        assert!(none[0].contains("no work-set scope was recorded"), "{none:?}");
+        assert!(
+            none[0].contains("no work-set scope was recorded"),
+            "{none:?}"
+        );
         observed.receipt["work_set_observation"] =
             json!({"scope":["packages/ui/**"],"stable":true});
         let stale = items(&[check("passed", "good")], &[observed.clone()]);
-        assert!(stale[0].contains("packages/ui/** (recorded and stable during the run, but stale now"), "{stale:?}");
-        assert!(!stale[0].contains("no work-set scope was recorded"), "{stale:?}");
+        assert!(
+            stale[0].contains("packages/ui/** (recorded and stable during the run, but stale now"),
+            "{stale:?}"
+        );
+        assert!(
+            !stale[0].contains("no work-set scope was recorded"),
+            "{stale:?}"
+        );
         observed.receipt["work_set_observation"] =
             json!({"scope":["packages/ui/**"],"stable":false});
         let moving = items(&[check("passed", "good")], &[observed]);
-        assert!(moving[0].contains("changed while the command ran"), "{moving:?}");
+        assert!(
+            moving[0].contains("changed while the command ran"),
+            "{moving:?}"
+        );
         let mut late = run("late", 3, 1, json!(["npm", "test"]), "again");
         late.receipt["tool_call_ref"] = json!("late");
         assert!(
@@ -2225,10 +2235,8 @@ mod tests {
         // A missing receipt proves no exit status.
         assert!(items(&[check("passed", "missing")], &[]).is_empty());
         // A passed claim of a nonzero run is an open failure with its own item.
-        assert!(
-            items(&[check("passed", "bad")], &[bad.clone()])[0]
-                .starts_with("check [bad]: nonzero_exit:")
-        );
+        assert!(items(&[check("passed", "bad")], &[bad.clone()])[0]
+            .starts_with("check [bad]: nonzero_exit:"));
         // A closed failure names nothing.
         let ok = run("ok", 2, 0, json!(["npm", "test"]), "passed");
         assert!(items(&[failed, check("passed", "ok")], &[bad, ok]).is_empty());
@@ -2428,20 +2436,33 @@ mod tests {
         assert_eq!(out[0]["evidence_gap"], "trivial_command");
         let blocker = out[0]["blocker"].as_str().unwrap();
         assert!(blocker.contains("trivial_command"), "{blocker}");
-        assert!(blocker.contains("[\"npx\",\"tsc\",\"--noEmit\"]"), "{blocker}");
-        assert!(blocker.contains("[\"npx\",\"vitest\",\"run\"]"), "{blocker}");
+        assert!(
+            blocker.contains("[\"npx\",\"tsc\",\"--noEmit\"]"),
+            "{blocker}"
+        );
+        assert!(
+            blocker.contains("[\"npx\",\"vitest\",\"run\"]"),
+            "{blocker}"
+        );
         assert!(blocker.contains("inspect the original output"), "{blocker}");
         for script in [
-            "for x in a b; do cargo test; done", "f() { cargo test; }; f",
-            "if cargo check; then cargo test; fi", "cargo check | cargo test",
-            "cargo check || cargo test", "cargo check && cargo test '$HOME'",
-            "cargo check && cargo test $HOME", "cargo check && true",
+            "for x in a b; do cargo test; done",
+            "f() { cargo test; }; f",
+            "if cargo check; then cargo test; fi",
+            "cargo check | cargo test",
+            "cargo check || cargo test",
+            "cargo check && cargo test '$HOME'",
+            "cargo check && cargo test $HOME",
+            "cargo check && true",
         ] {
             let run = run("opaque", 1, 0, json!(["sh", "-c", script]), "passed");
             let out = evaluate_pair(&[check("passed", "opaque")], &[run]).unwrap();
             assert_eq!(out[0]["outcome"], "unverified", "{script}");
             let blocker = out[0]["blocker"].as_str().unwrap();
-            assert!(blocker.contains("inspect the original output") && blocker.contains("opaque"), "{script}: {blocker}");
+            assert!(
+                blocker.contains("inspect the original output") && blocker.contains("opaque"),
+                "{script}: {blocker}"
+            );
             assert!(!blocker.contains("[\""), "{script}: {blocker}");
         }
         // A single trivial command keeps the bare gap text.
@@ -2458,7 +2479,9 @@ mod tests {
         ];
         let out =
             evaluate_pair(&[check("passed", "tsc"), check("passed", "vitest")], &runs).unwrap();
-        assert!(out.iter().all(|c| c["outcome"] == "passed" && c["evidence_strength"] == "verified"));
+        assert!(out
+            .iter()
+            .all(|c| c["outcome"] == "passed" && c["evidence_strength"] == "verified"));
     }
     #[test]
     fn inline_shell_rerun_closes_failed_history_but_never_proves_a_pass() {

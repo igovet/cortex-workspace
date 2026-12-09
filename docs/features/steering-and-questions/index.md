@@ -13,6 +13,12 @@ message. It is refused while a prompt is in flight, including a background
 continuation or open question waiter. Retry in an idle session; the current
 bound task stays protected. See [retention maintenance](../../project/packaging.md#retention-maintenance).
 
+A technical obstacle returns to the coordinator with the facts from the failed step. The coordinator can take a recovery action or ask the owner to choose. When asking, it supplies the question and explains what each available choice does. A retained worker question keeps the worker’s wording if translation fails.
+
+While the coordinator decides how to proceed, Workspace shows that the
+coordinator is deciding the next step. The owner's decision appears when the
+runtime records the question.
+
 The coordinator requests a user question through the advertised
 `user_question_request` schema. The runtime atomically records its delivery
 receipt, pending question, resume phase and `WAITING_USER` transition before
@@ -32,15 +38,17 @@ each member of a batch. It carries the circumstances, evidence and consequences
 that help the owner choose. When a choice depends on inspecting files, the
 description names each verified variant and its path in backticks and says what to compare. Option details
 state what each answer does. Russian worker-question translation preserves
-these paths in the saved card. If that translation fails, Cortex records the
-stage and retains the original question, description, topic, ordered options and
-recommendation for the coordinator. The tool returns the same recorded failure
-for a replay of that input on the same worker channel. Cortex retries translation
-once when a completed translation fails validation. The coordinator receives recent
-retained decisions with the original context and can ask the owner in the task
-language when its question route is available. If an execution assignment fails
-with one untranslated question, Cortex uses the blocked-node coordinator turn
-to prepare the decision while independent work can continue. Workspace opens available checkout files via
+these paths in the saved card. A failed translation turn or an invalid translation
+gets up to two retries with the same source. If translation remains unavailable, or the source exceeds the
+translation service’s input limit, the worker opens the ordinary question in its
+original language. A batch retains each question, description, topic, option
+order and recommendation. For a failed assignment with a previously recorded
+untranslated question, the blocked-node coordinator can prepare the decision.
+If that turn times out, the runtime uses the retained source question.
+Workspace also restores an existing generic fallback card when its opening
+matches one retained source question from that assignment and revision. The
+owner can answer it under the same question ID after reopening the task.
+Workspace opens available checkout files via
 its existing link handling and offers the path when a file cannot be opened.
 Reopening uses the stored heading and description. Older questions continue
 to display their original text. ACP clients with a single question text field
@@ -141,13 +149,12 @@ answered, with the retained and new answers available together in request order.
 
 Ordinary single and batch questions (coordinator and worker) take each option as a plain string label or as an object `{label, detail}`. The optional `detail` is a short explanation (1–1000 characters, like the label); unknown object fields are refused. Plain-string options stay accepted. Workspace shows the detail under the option; selecting the option returns only its label, so answer matching, routing and replay are unchanged. Skill-proposal approve/decline pairs require plain strings, and runtime stop questions keep their own options. Question text should write file paths in backticks so Workspace can make them clickable. A worker's `ask_question` is one short question line: the details, evidence and consequences go once into the worker's message before the call. This is prompt guidance, not runtime enforcement of Markdown or of one line.
 
-When Workspace asks about an unavailable word-for-word check for a private
-handoff, the question shows the recording and transcript paths. Choose
-**Continue the private handoff without the word-for-word check** to omit that
-comparison for the displayed snapshot. **Keep the word-for-word check
-required** leaves it on the review list. A free-text reply leaves the comparison
-required. If the materials change, the new review uses its own snapshot and can
-ask again. The result keeps the comparison visible as not run after an exclusion.
+When the coordinator asks about an unavailable word-for-word check for a private
+handoff, the question shows the recording and transcript paths. Select the option
+to omit that comparison for the displayed snapshot, or choose to keep it on the
+review list. A free-text reply leaves the comparison required. If the materials
+change, the new review uses its own snapshot and can ask again. The result keeps
+the comparison visible as not run after an exclusion.
 
 In Workspace, an owner who wants to answer later can enter `/cortex-defer`
 as free text on an ordinary question. The owner can also say “I'll let you
@@ -238,7 +245,9 @@ The coordinator has two ways to settle it (`OWNER_DECISION_COORDINATOR_STARTED` 
   *Evidence rule.* The cited answer may be any real answered non-permission owner question of the task, of any age or length, but only if the coordinator received its complete question and answer on this decision turn. Two routes count. (1) The decision prompt carried both texts inline and whole (each at most 4,000 characters) and the runtime recorded that prompt as transmitted for the current context generation. (2) On the same decision channel and context generation, the coordinator listed the answer with `list_sources` (`answered_after`, starting at 0 and following `next_answered_after` until it is null; at most eight answered questions per page, each with its `<question_id>:question` and `<question_id>:answer` refs) and then read both refs to the last byte with direct `read_source` calls (pages of at most 2,048 bytes, contiguous from offset 0, with an unchanged content digest). A `read_source` inside `read_batch` does not count. Otherwise `owner_decision_prior_answer_incomplete` is returned with a hint to page both refs in full, and a missing or non-qualifying answer is refused as `owner_decision_prior_answer_required`. The capsule's list of earlier answers is a bounded preview (the eight newest, question clipped at 300 and answer at 400 characters): a clipped entry ends with an ellipsis, is marked `complete: false` and carries `question_chars` and `answer_chars`; it is never enough to cite. The check proves that the cited answer was delivered completely, not that the coordinator interpreted it correctly.
 - **Ask with `user_question_request`.** On this channel the tool requires one non-empty question with 2-8 non-empty option labels and a recommendation, and refuses a `questions` batch or a `skill_proposal`. The coordinator uses plain words in the current chat language. A clearly mismatched publication is refused before the question is shown. It is stored as the same `pending_questions` row (`dedup_key` `obstacle:<id>`, the failed assignment's reference), so the answer follows the ordinary node-question path: the answer must be to the current question, the answer source and any explicit `allow-write` are applied, `OWNER_DECISION_ANSWERED` is recorded, and only that node is retried. A stale or repeated answer is refused.
 
-If the coordinator turn cannot start, fails, times out or ends without either call, the runtime writes one deterministic fallback question with options into the same row. The runtime writes it in the task's language and quotes the worker's blocker text as received. A repeated blocker of the same subject on the same node and revision opens no second decision; both tools and the fallback race on the current trigger under one write transaction, so only one wins.
+If the coordinator turn cannot start, fails, times out or ends without either call, Cortex records the unresolved consultation and returns the failure to ordinary recovery. Closing the consultation and committing either tool disposition compete on the same trigger in one write transaction. An explicit ask that already committed stays available. A retained question from an older worker translation failure uses the original wording, description and options if the coordinator explicitly asks but cannot supply task-language copy.
+
+An authenticated worker's new `ask_question` sends its exact proposal to the task's scoped coordinator. The coordinator can return an English answer or a safe next step with `worker_question_resolve`. The worker gets that guidance in its original tool call, with the coordinator identified as the source. When only the owner can decide, the coordinator uses `user_question_request` with the exact proposal reference. The runtime preserves the assignment-local wait and translates the approved question separately. If translation is unavailable or still invalid after the bounded retries, the owner sees the original question or batch with its description, option order and recommendation. A missing coordinator disposition leaves the worker with an unresolved result. An already published question survives recovery under its existing exact source binding.
 
 The question card's chrome is English whatever the task's resolved language (the question projection's `language`, `ru` or `en`) or the browser locale: its heading, "Asked by", "Question N of M", progress, validation and send labels. A worker role reads as a name (`code-reviewer` as "Code reviewer"); the wire `askedBy` value is unchanged. The question and option text and machine errors are shown as received, and the card marks its content with the question's language.
 
@@ -461,8 +470,10 @@ the current checkout or the specific files bound to that review. If the binding
 changed, the coordinator receives `answer_project_revision_changed` and can
 propose a scoped plan with fresh verification in the same turn. Completion
 rechecks the nodes, report digests, review and verification. A change after
-submission still ends the task `FAILED` with
-`answer_not_certified:completion_project_revision_changed`. A later failed
+submission still ends an ordinary released answer `FAILED` with
+`answer_not_certified:completion_project_revision_changed`. The refusal retains
+the failed comparison, its scope and available fingerprints; an owner-finish
+answer that returns to planning carries that evidence into recovery. A later failed
 verification, an accepted plan, assignment, replan or verification repair, or a
 newly provisioned worker removes the answer option. Previously such a message,
 even one that needed no decision, left the coordinator only refused synthesis

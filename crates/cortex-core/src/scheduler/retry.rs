@@ -243,18 +243,28 @@ pub fn retry_lost_tx(
                     .collect::<Result<Vec<_>, _>>()?;
                 let more_commands = commands.len() > 8;
                 commands.truncate(8);
-                event_tx(db, task, "WORKER_FAILED", json!({
-                    "assignment_ref":assignment,"attempt_id":attempt,"reason":"worker_refusal",
-                    "partial_reports":refs,"more_partial_reports":more_reports,
-                    "command_receipts":commands,"more_command_receipts":more_commands
-                }))?;
-                crate::workspace::record_worker_conversation_outcome_tx(db, task, assignment, attempt)?;
+                event_tx(
+                    db,
+                    task,
+                    "WORKER_FAILED",
+                    json!({
+                        "assignment_ref":assignment,"attempt_id":attempt,"reason":"worker_refusal",
+                        "partial_reports":refs,"more_partial_reports":more_reports,
+                        "command_receipts":commands,"more_command_receipts":more_commands
+                    }),
+                )?;
+                crate::workspace::record_worker_conversation_outcome_tx(
+                    db, task, assignment, attempt,
+                )?;
             }
             return Ok(());
         }
     }
     let mut wait = waits::current_tx(db, task, assignment)?;
-    if wait.as_ref().is_some_and(|wait| wait["kind"] == "dependency" && wait["status"] == "checkpoint") {
+    if wait
+        .as_ref()
+        .is_some_and(|wait| wait["kind"] == "dependency" && wait["status"] == "checkpoint")
+    {
         return refuse("worker_wait_not_ready");
     }
     let preserved = match wait.as_ref() {
@@ -582,11 +592,18 @@ pub fn record_worker_refusal_tx(
         (task, &attempt, code), |row| row.get(0),
     )?;
     if !seen {
-        event_tx(db, task, "WORKER_REFUSAL_OBSERVED", json!({
-            "assignment_ref":assignment,"attempt":attempt,"channel_id":channel,"observation":code
-        }))?;
+        event_tx(
+            db,
+            task,
+            "WORKER_REFUSAL_OBSERVED",
+            json!({
+                "assignment_ref":assignment,"attempt":attempt,"channel_id":channel,"observation":code
+            }),
+        )?;
         crate::workspace::record_conversation_update_tx(
-            db, task, &json!({"sessionUpdate":"workspace_worker_refusal","observation":code}),
+            db,
+            task,
+            &json!({"sessionUpdate":"workspace_worker_refusal","observation":code}),
             &crate::now(),
         )?;
     }

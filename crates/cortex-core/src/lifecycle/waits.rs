@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 mod command;
 pub mod dependency;
 mod external_job;
+pub(crate) mod legacy_mediation;
 pub mod mediation;
+pub mod question_consultation;
 pub use command::{
     check_command_lease_tx, command_wait_history, has_settled_command, refresh_command_tx,
     request_command_tx,
@@ -190,7 +192,10 @@ pub fn valid_tx(db: &Connection, w: &Value) -> CoreResult<bool> {
 }
 pub fn check_mutation_tx(db: &Transaction<'_>, task: &str, assignment: &str) -> CoreResult<()> {
     if let Some(wait) = current_tx(db, task, assignment)? {
-        if matches!(wait["status"].as_str(), Some("open" | "ready" | "checkpoint")) {
+        if matches!(
+            wait["status"].as_str(),
+            Some("open" | "ready" | "checkpoint")
+        ) {
             return refuse(match wait["kind"].as_str() {
                 Some("command") => "worker_waiting_for_command",
                 Some("external_job") => "worker_waiting_for_external_job",
@@ -286,6 +291,7 @@ fn rebind_question_tx(
     attempt: &str,
     session: &Option<String>,
     payload: &Value,
+    cancel_changed: bool,
 ) -> CoreResult<Option<Value>> {
     let digest = crate::digest(&serde_json::to_vec(
         &json!({"operation":"ask_question","payload":payload}),
@@ -305,6 +311,9 @@ fn rebind_question_tx(
             continue;
         }
         let Some(previous) = previous else {
+            if !cancel_changed {
+                continue;
+            }
             // The replacement asked a different decision for this node.
             for id in ids {
                 db.execute("UPDATE pending_questions SET status='cancelled' WHERE task_id=? AND id=? AND status='open'",(task,id))?;
@@ -663,7 +672,15 @@ pub fn request_tx_bound_topics(
     forms: &[QuestionForm],
     topics: &[Option<String>],
 ) -> CoreResult<Value> {
-    request_question(db, task, channel, key, forms, topics, None)
+    request_question(
+        db,
+        task,
+        channel,
+        key,
+        forms,
+        topics,
+        QuestionDelivery::Original,
+    )
 }
 
 /// Avoid a localization turn when every source member already has an answer.
@@ -717,6 +734,34 @@ pub struct QuestionPresentation<'a> {
     pub topics: &'a [Option<String>],
 }
 
+enum QuestionDelivery<'a> {
+    Original,
+    RebindOnly,
+    Translated(QuestionPresentation<'a>),
+    TranslationFallback(&'a str),
+}
+
+pub fn rebind_existing_question_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    key: &str,
+    source: QuestionPresentation<'_>,
+) -> CoreResult<Option<Value>> {
+    match request_question(
+        db,
+        task,
+        channel,
+        key,
+        source.forms,
+        source.topics,
+        QuestionDelivery::RebindOnly,
+    ) {
+        Err(CoreError::Refused("worker_question_rebind_unavailable")) => Ok(None),
+        result => result.map(Some),
+    }
+}
+
 pub fn request_mediated_question_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -732,7 +777,28 @@ pub fn request_mediated_question_tx(
         key,
         source.forms,
         source.topics,
-        Some(owner),
+        QuestionDelivery::Translated(owner),
+    )
+}
+
+/// Publish validated original forms in the normal worker wait when translation
+/// cannot provide owner copy. The publication and diagnostic share the receipt transaction.
+pub fn request_untranslated_question_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    key: &str,
+    source: QuestionPresentation<'_>,
+    failure_code: &str,
+) -> CoreResult<Value> {
+    request_question(
+        db,
+        task,
+        channel,
+        key,
+        source.forms,
+        source.topics,
+        QuestionDelivery::TranslationFallback(failure_code),
     )
 }
 
@@ -752,7 +818,7 @@ fn request_question(
     key: &str,
     forms: &[QuestionForm],
     topics: &[Option<String>],
-    owner: Option<QuestionPresentation<'_>>,
+    delivery: QuestionDelivery<'_>,
 ) -> CoreResult<Value> {
     validate_forms(forms)?;
     let valid_topics = |forms: &[QuestionForm], topics: &[Option<String>]| {
@@ -765,9 +831,12 @@ fn request_question(
     if !valid_topics(forms, topics) {
         return refuse("question_topic_invalid");
     }
-    let mediated = owner.is_some();
-    let (display, display_topics) = match owner {
-        Some(owner) => {
+    let keeps_source = matches!(
+        delivery,
+        QuestionDelivery::Translated(_) | QuestionDelivery::TranslationFallback(_)
+    );
+    let (display, display_topics) = match &delivery {
+        QuestionDelivery::Translated(owner) => {
             validate_forms(owner.forms)?;
             if !valid_topics(owner.forms, owner.topics)
                 || owner.forms.len() != forms.len()
@@ -782,7 +851,9 @@ fn request_question(
             }
             (owner.forms, owner.topics)
         }
-        None => (forms, topics),
+        QuestionDelivery::Original
+        | QuestionDelivery::RebindOnly
+        | QuestionDelivery::TranslationFallback(_) => (forms, topics),
     };
     let topic = |i: usize| display_topics.get(i).cloned().flatten();
     let row:Option<(String,String,Option<String>,i64,String,String)>=db.query_row(
@@ -814,8 +885,12 @@ fn request_question(
             &attempt,
             &session,
             &payload,
+            !matches!(delivery, QuestionDelivery::RebindOnly),
         )? {
             return Ok(receipt);
+        }
+        if matches!(delivery, QuestionDelivery::RebindOnly) {
+            return refuse("worker_question_rebind_unavailable");
         }
         check_mutation_tx(db, task, &assignment)?;
         let node: Option<String> = db
@@ -844,7 +919,7 @@ fn request_question(
             db.execute("INSERT INTO pending_questions(id,task_id,assignment_ref,dedup_key,text,options_json,status,created_at)
                 VALUES (?,?,?,?,?,?,'open',?)",
                 (&id,task,&assignment,format!("{channel}:{key}:{i}"),&f.question,json!(f.options).to_string(),crate::now()))?;
-            if mediated {
+            if keeps_source {
                 let mut source = json!({"question_id":id,"question":forms[i].question,"options":forms[i].options,
                         "topic":topics.get(i).cloned().flatten()});
                 if let Some(description) = &forms[i].description {
@@ -852,7 +927,7 @@ fn request_question(
                 }
                 event_tx(db, task, "WORKER_QUESTION_SOURCE_RECORDED", source)?;
             }
-            if !mediated || f.description.is_some() {
+            if !matches!(delivery, QuestionDelivery::Translated(_)) || f.description.is_some() {
                 record_question_scope_tx(
                     db,
                     task,
@@ -892,6 +967,24 @@ fn request_question(
         if questions.len() > 1 {
             w["batch_id"] = json!(format!("qb_{}", uuid::Uuid::new_v4().simple()));
             w["questions"] = json!(questions);
+        }
+        if let QuestionDelivery::TranslationFallback(failure_code) = delivery {
+            event_tx(
+                db,
+                task,
+                "WORKER_QUESTION_TRANSLATION_FALLBACK",
+                json!({
+                    "failure_code": failure_code,
+                    "revision": revision,
+                    "assignment_ref": assignment,
+                    "attempt_id": attempt,
+                    "session_id": session,
+                    "owner_epoch": epoch,
+                    "question_id": w["question_id"],
+                    "wait_id": session.as_deref().filter(|s| !s.is_empty()).map(|_| &w["wait_id"]),
+                    "request_digest": super::request_digest("ask_question", &payload)?,
+                }),
+            )?;
         }
         if session.as_deref().is_none_or(str::is_empty) {
             event_tx(
@@ -939,8 +1032,10 @@ pub fn cancel_tx(
     status: &str,
 ) -> CoreResult<()> {
     for mut w in projection_tx(db, task)? {
-        if (active(&w) || restart_question(&w) || w["kind"] == "dependency"
-            && matches!(w["status"].as_str(), Some("signalled" | "parked")))
+        if (active(&w)
+            || restart_question(&w)
+            || w["kind"] == "dependency"
+                && matches!(w["status"].as_str(), Some("signalled" | "parked")))
             && assignment.is_none_or(|a| w["assignment_ref"] == a)
         {
             // The loss-retry can run after boot already orphaned the question.
@@ -1081,6 +1176,32 @@ pub fn answer_selected_tx(
     if state == TaskState::Paused {
         return Ok(false);
     }
+    if crate::workspace::worktrees::assignments::disposition::answer_tx(
+        db, task, question, text, selected,
+    )? {
+        db.execute(
+            "UPDATE pending_questions SET status='answered',answer_text=?,answer_source=?,answered_at=?
+             WHERE id=? AND task_id=? AND status='open'",
+            (text, source, crate::now(), question, task),
+        )?;
+        event_tx(
+            db,
+            task,
+            "NATIVE_QUESTION_ANSWERED",
+            json!({
+                "question_id":question,"session_id":session,"answer_source":source
+            }),
+        )?;
+        event_tx(
+            db,
+            task,
+            "OWNER_DECISION_ANSWERED",
+            json!({
+                "question_id":question,"answer_source":source
+            }),
+        )?;
+        return Ok(true);
+    }
     let mut wait = projection_tx(db, task)?
         .into_iter()
         .rev()
@@ -1114,30 +1235,44 @@ pub fn answer_selected_tx(
     if node_question && !super::obstacles::node_question_is_current(db, task, question)? {
         return Ok(false);
     }
+    if node_question {
+        if let Some(card) = legacy_mediation::card(db, task, question)? {
+            card.restore_for_answer(db, task, question, text)?;
+        }
+    }
     let mut worker_answer = None;
     let mut lift_text = text;
-    if let Some(selected) = selected {
-        if let Some(original) = question_source_tx(db, task, question)? {
-            let raw: String = db.query_row(
-                "SELECT options_json FROM pending_questions WHERE task_id=? AND id=?",
-                (task, question),
-                |r| r.get(0),
-            )?;
-            let options: Vec<Value> = serde_json::from_str(&raw)?;
+    if let Some(original) = question_source_tx(db, task, question)? {
+        let raw: String = db.query_row(
+            "SELECT options_json FROM pending_questions WHERE task_id=? AND id=?",
+            (task, question),
+            |r| r.get(0),
+        )?;
+        let options: Vec<Value> = serde_json::from_str(&raw)?;
+        let option_suffix = |label: &str| {
+            text.strip_prefix(label)
+                .filter(|tail| tail.is_empty() || tail.starts_with("\n\n"))
+        };
+        if let Some(selected) = selected {
             let shown = options
                 .get(selected)
                 .and_then(option_label)
                 .ok_or(CoreError::Refused("invalid_question_form"))?;
             let original = option_label(&original["options"][selected])
                 .ok_or(CoreError::Refused("invalid_question_form"))?;
-            let suffix = text
-                .strip_prefix(shown)
-                .ok_or(CoreError::Refused("question_answer_invalid"))?;
-            if !suffix.is_empty() && !suffix.starts_with("\n\n") {
-                return refuse("question_answer_invalid");
-            }
+            let suffix =
+                option_suffix(shown).ok_or(CoreError::Refused("question_answer_invalid"))?;
             worker_answer = Some(format!("{original}{suffix}"));
-            // Only an explicit owner comment can carry a steering directive here.
+            lift_text = suffix.trim_start();
+        } else if let Some(suffix) = options
+            .iter()
+            .chain(original["options"].as_array().into_iter().flatten())
+            .filter_map(option_label)
+            .filter_map(option_suffix)
+            .min_by_key(|suffix| suffix.len())
+        {
+            // ACP/Paseo can return a choice as text. Only the owner's added
+            // comment can carry a steering directive on a worker-authored choice.
             lift_text = suffix.trim_start();
         }
     }
@@ -1525,11 +1660,13 @@ fn recover_waits_tx(db: &Transaction<'_>, task: &str, session_lost: bool) -> Cor
 fn orphan_command_delivery_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
     // The old ACP turn cannot be replayed. Keep the receipt reference even if
     // the command supervisor has not established a terminal outcome yet.
-    wait["reason"] = json!(if matches!(wait["status"].as_str(), Some("open" | "ready")) {
-        "native_session_lost"
-    } else {
-        "command_continuation_interrupted"
-    });
+    wait["reason"] = json!(
+        if matches!(wait["status"].as_str(), Some("open" | "ready")) {
+            "native_session_lost"
+        } else {
+            "command_continuation_interrupted"
+        }
+    );
     wait["status"] = json!("orphaned");
     wait["command_outcome"] = command::retained_outcome(db, wait)?;
     change_tx(db, wait)

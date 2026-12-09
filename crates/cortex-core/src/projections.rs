@@ -14,7 +14,10 @@ use std::{
 use workspace_protocol::{
     core::{CoreCommand, CoreQuery, NativeBody, Protocol, Version},
     events::{DeltaBatch, DeltaOperation, EntityChange, EntityKind, PublicEntity, StreamKey},
-    read::{FilesWait, QueryReply, ReadPage, ReadReply, TaskDescription, TaskProjection},
+    read::{
+        FilesWait, QueryReply, ReadPage, ReadReply, TaskDescription, TaskProjection,
+        CHECKOUT_WAIT_NO_ACTIVE_WORK, CHECKOUT_WAIT_WORK_CONTINUES,
+    },
 };
 
 pub(super) fn row(db: &Connection, sql: &str, params: impl Params) -> CoreResult<Option<Value>> {
@@ -188,8 +191,24 @@ fn read_orchestration_waits(
             recheck_at,
         });
     };
+    if let Some(assignment) =
+        crate::workspace::worktrees::assignments::disposition::consultation::waiting(
+            db, task, revision,
+        )?
+    {
+        add(
+            None,
+            Some(assignment),
+            revision,
+            "checkout_consultation",
+            "agent",
+            "The coordinator is reviewing how to handle the retained checkout.",
+            None,
+        );
+    }
     let mut stmt = db.prepare(
-        "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.assignment_ref')
+        "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.assignment_ref'),
+            json_extract(e.payload_json,'$.holder_task'),coalesce(json_extract(e.payload_json,'$.sprint_settlement'),0)
          FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
           AND n.revision=?2 AND n.node_id=json_extract(e.payload_json,'$.node')
          WHERE e.task_id=?1 AND e.type='NATIVE_WRITE_CONFLICT_WAITING' AND n.status='pending'
@@ -198,22 +217,44 @@ fn read_orchestration_waits(
          AND e.id>coalesce((SELECT max(p.id) FROM runtime_events p WHERE p.task_id=e.task_id
            AND ((p.type='PLAN_ACCEPTED' AND json_extract(p.payload_json,'$.revision')=?2)
              OR p.type='NATIVE_WRITE_CONFLICT_WAIT_ENDED')),0)
+         AND (coalesce(json_extract(e.payload_json,'$.sprint_settlement'),0)=0 OR NOT EXISTS
+             (SELECT 1 FROM runtime_events later WHERE later.task_id=e.task_id AND later.id>e.id AND later.type IN
+              ('ASSIGNMENT_CREATED','NATIVE_WRITE_CONFLICT_WAITING','USER_STEERING','USER_ANSWER_RECEIVED')))
          ORDER BY e.id DESC",
     )?;
     for row in stmt.query_map((task, revision), |r| {
         Ok((
             r.get::<_, Option<String>>(0)?,
             r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, bool>(3)?,
         ))
     })? {
-        let (node, assignment) = row?;
+        let (node, assignment, holder, sprint_queue) = row?;
+        if sprint_queue
+            && !crate::scheduler::policy::write_conflict(db, task)?.is_some_and(|wait| {
+                wait["sprint_settlement"] == true
+                    && wait["node"].as_str() == node.as_deref()
+                    && wait["holder_task"].as_str() == holder.as_deref()
+            })
+        {
+            continue;
+        }
         add(
             node,
             assignment,
             revision,
-            "file_scope",
+            if sprint_queue {
+                "sprint_settlement"
+            } else {
+                "file_scope"
+            },
             "runtime",
-            "file_holder_releases",
+            if sprint_queue {
+                "sprint_peer_settled"
+            } else {
+                "file_holder_releases"
+            },
             None,
         );
     }
@@ -250,7 +291,15 @@ fn read_orchestration_waits(
         } else {
             "resource_slot_released"
         };
-        add(node, assignment, revision, detail.as_deref().unwrap_or(&reason), "runtime", resume, None);
+        add(
+            node,
+            assignment,
+            revision,
+            detail.as_deref().unwrap_or(&reason),
+            "runtime",
+            resume,
+            None,
+        );
     }
     // A pending node whose predecessor is not complete is a real graph wait.
     // Keep the predecessor id in the reason so the detail view names the branch
@@ -279,13 +328,30 @@ fn read_orchestration_waits(
             None,
         );
     }
-    for wait in crate::lifecycle::waits::dependency::parked_waits(db, task, revision)? {
+    use crate::lifecycle::waits::dependency;
+    for wait in dependency::parked_waits(db, task, revision)? {
         let node = wait["node_id"].as_str().map(str::to_owned);
         let assignment = wait["assignment_ref"].as_str().map(str::to_owned);
         if let Some(producer) = wait["producer"].as_str() {
-            add(node, assignment, revision, &format!("dependency:{producer}"), "task", "dependency_completed", None);
+            add(
+                node,
+                assignment,
+                revision,
+                &format!("dependency:{producer}"),
+                "task",
+                "dependency_completed",
+                None,
+            );
         } else {
-            add(node, assignment, revision, "handoff", "runtime", "coordinator_handoff", None);
+            add(
+                node,
+                assignment,
+                revision,
+                "handoff",
+                "runtime",
+                "coordinator_handoff",
+                None,
+            );
         }
     }
     // A handoff is an open, node-local runtime decision. It disappears after
@@ -541,6 +607,7 @@ fn task_card(
     let mut runtime_state = None;
     let mut reason = None;
     let mut files_wait_context = None;
+    let mut checkout_wait_work_continues = None;
     let mut orchestration_waits = Vec::new();
     let mut at = field(&t, "created_at").map(str::to_owned);
     let mut warnings = Vec::new();
@@ -582,7 +649,13 @@ fn task_card(
                     }
                     automatic_continuation = crate::lifecycle::automatic::projection(db, runtime)?;
                     if let Some(value) = automatic_continuation.as_mut() {
-                        automatic_facts(db, runtime, value)?;
+                        let review_stop = (matches!(raw, "WAITING_USER" | "BLOCKED" | "FAILED")
+                            && field(r, "blocker") == Some("review_incomplete"))
+                            || (matches!(
+                                value["pause"]["kind"].as_str(),
+                                Some("continuation_cap" | "owner_blocker")
+                            ) && value["pause"]["reason"] == "review_incomplete");
+                        automatic_facts(db, runtime, review_stop, value)?;
                     }
                     if automatic_continuation
                         .as_ref()
@@ -619,6 +692,12 @@ fn task_card(
                 at = field(r, "updated_at").map(str::to_owned);
                 if state != "unknown" {
                     reason = field(t, "wait_reason").map(str::to_owned);
+                    if raw == "WAITING_USER"
+                        && field(r, "blocker") == Some("owner_question_authoring_pending")
+                        && crate::lifecycle::question_routing::pending(db, runtime)?
+                    {
+                        warnings.push("owner_question_authoring_pending".into());
+                    }
                     if let Some(pause) = automatic_continuation
                         .as_ref()
                         .and_then(|v| v["pause"]["reason"].as_str())
@@ -626,9 +705,21 @@ fn task_card(
                         reason = Some(pause.to_owned());
                     }
                     if matches!(raw, "EXECUTING" | "REVIEWING")
-                        && field(r, "blocker") == Some(crate::lifecycle::automatic::RETRY_LIMIT_WAIT)
+                        && field(r, "blocker")
+                            == Some(crate::lifecycle::automatic::RETRY_LIMIT_WAIT)
                     {
                         reason = Some(crate::lifecycle::automatic::RETRY_LIMIT_WAIT.into());
+                    }
+                    if reason.is_none()
+                        && matches!(raw, "EXECUTING" | "PLANNING" | "RECONCILING")
+                        && crate::workspace::worktrees::assignments::consultation::waiting(
+                            db,
+                            runtime,
+                            number(r, "revision"),
+                        )?
+                        .is_some()
+                    {
+                        reason = Some("checkout_consultation".to_owned());
                     }
                     if reason.is_none() && raw == "RECOVERING" {
                         reason = native_recovery_reason(db, runtime, r)?;
@@ -659,14 +750,14 @@ fn task_card(
                     }
                     // A step queued behind a writer or the owner's Code edit
                     // waits visibly for the affected files; it is not stopped.
-                    if matches!(raw, "EXECUTING" | "REVIEWING")
+                    if matches!(raw, "EXECUTING" | "REVIEWING" | "VERIFYING")
                         || (raw == "RECOVERING"
                             && reason.as_deref() == Some("automatic_continuation_pending"))
                     {
                         if reason.is_none()
                             || reason.as_deref() == Some("automatic_continuation_pending")
                         {
-                            if let Some((message, context)) = files_wait(
+                            if let Some((message, context, warning)) = files_wait(
                                 db,
                                 project,
                                 runtime,
@@ -674,7 +765,14 @@ fn task_card(
                             )? {
                                 reason = Some(message);
                                 files_wait_context = context;
-                                warnings.push("waiting_for_files".into());
+                                checkout_wait_work_continues = Some(false);
+                                if matches!(
+                                    warning,
+                                    "review_checkout_wait" | "verification_checkout_wait"
+                                ) {
+                                    warnings.push("waiting_for_files".into());
+                                }
+                                warnings.push(warning.into());
                             }
                         }
                     }
@@ -685,8 +783,22 @@ fn task_card(
                             "PLANNING" | "EXECUTING" | "REVIEWING" | "VERIFYING" | "RECONCILING"
                         )
                     {
-                        if let Some((_, _, code, detail)) = resource_waits(db, runtime)?.into_iter().next()
-                        {
+                        let resource_waits = resource_waits(db, runtime)?;
+                        if checkout_wait_work_continues.is_some() {
+                            let blocked = resource_waits
+                                .iter()
+                                .filter_map(|(_, assignment, _, _)| assignment.as_deref())
+                                .collect::<Vec<_>>();
+                            checkout_wait_work_continues = Some(checkout_wait_has_work(
+                                db,
+                                runtime,
+                                raw,
+                                number(r, "revision"),
+                                epoch,
+                                &blocked,
+                            )?);
+                        }
+                        if let Some((_, _, code, detail)) = resource_waits.into_iter().next() {
                             let (warning, message) = resource_notice(db, runtime, &code)?;
                             warnings.push(warning.into());
                             if reason.is_none() {
@@ -708,6 +820,17 @@ fn task_card(
                             if reason.is_none() {
                                 reason = Some(engine_capacity_notice(db, runtime)?.into());
                             }
+                        }
+                        if state == "running"
+                            && !execution_activity_confirmed(
+                                db,
+                                runtime,
+                                raw,
+                                number(r, "revision"),
+                                epoch,
+                            )?
+                        {
+                            warnings.push("execution_activity_unconfirmed".into());
                         }
                     }
                 }
@@ -748,12 +871,23 @@ fn task_card(
             runtime_state = None;
             reason = None;
             files_wait_context = None;
+            checkout_wait_work_continues = None;
             at = Some(closed_at);
             route = None;
             coordinator_resolution = None;
             automatic_continuation = None;
             warnings = vec![CONTRADICTORY_EVIDENCE.into(), CLOSED_UNCONFIRMED.into()];
         }
+    }
+    if let Some(continues) = checkout_wait_work_continues {
+        warnings.push(
+            if continues {
+                CHECKOUT_WAIT_WORK_CONTINUES
+            } else {
+                CHECKOUT_WAIT_NO_ACTIVE_WORK
+            }
+            .into(),
+        );
     }
     let mut result = TaskProjection {
         task_id: id.into(),
@@ -896,7 +1030,7 @@ fn resource_waits(db: &Connection, task: &str) -> CoreResult<Vec<ResourceWait>> 
          ORDER BY reason LIKE 'memory_%' DESC, e.id DESC LIMIT 32",
     )?;
     let rows = statement.query_map([task], |row| {
-        Ok((row.get(0)?, row.get(1)?, row.get(2)?,row.get(3)?))
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -1000,9 +1134,72 @@ pub fn worker_capacity_wait(db: &Connection, task: &str) -> CoreResult<bool> {
     )?)
 }
 
-/// Native hosts never write task_orchestration. A recovery with a recorded
-/// blocker states its reason; one whose owned processes all settled is an
-/// ended turn waiting for the owner. Anything else stays unconfirmed.
+/// An executing phase can survive an interrupted driver without a live
+/// executor. Confirm a bound assignment or a current privileged turn. Host
+/// verification has its own lifecycle and does not require either channel.
+fn execution_activity_confirmed(
+    db: &Connection,
+    task: &str,
+    state: &str,
+    revision: i64,
+    epoch: i64,
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delegation_provisioning p
+         JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.task_id=p.task_id
+           AND c.attempt_id=p.attempt_id AND c.owner_epoch=p.owner_epoch
+         WHERE p.task_id=?1 AND p.owner_epoch=?2 AND p.step='ready' AND p.status='ready'
+           AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>?3)
+           AND (c.role='outcome-provider' OR (p.engine_session_ref<>'' AND (
+               c.role='coordinator' OR (c.role='worker' AND EXISTS(
+                   SELECT 1 FROM runtime_nodes n WHERE n.task_id=p.task_id AND n.revision=?4
+                     AND n.assignment_ref=p.idempotency_key AND n.assignment_ref=c.assignment_id
+                     AND n.role=p.role_id AND n.status='running' AND n.result_json IS NULL
+                     AND ((?5='EXECUTING' AND n.stage IN ('execution','outcome_review'))
+                          OR (?5='REVIEWING' AND n.stage='review')))))))
+           AND NOT EXISTS(SELECT 1 FROM task_stopped s WHERE s.task_id=p.task_id))",
+        (task, epoch, crate::now(), revision, state),
+        |r| r.get(0),
+    )?)
+}
+
+/// A claim alone can still be queued for launch, and a bound worker can
+/// itself have an open runtime wait. Read both facts in the card snapshot.
+fn checkout_wait_has_work(
+    db: &Connection,
+    task: &str,
+    state: &str,
+    revision: i64,
+    epoch: i64,
+    blocked: &[&str],
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes n
+         JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+         JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.task_id=n.task_id
+           AND c.assignment_id=n.assignment_ref AND c.attempt_id=p.attempt_id
+         WHERE n.task_id=?1 AND n.revision=?2 AND n.status='running' AND n.result_json IS NULL
+           AND ((?3='EXECUTING' AND n.stage IN ('execution','outcome_review'))
+                OR (?3='REVIEWING' AND n.stage='review'))
+           AND p.step='ready' AND p.status='ready' AND p.role_id=n.role
+           AND p.engine_session_ref<>'' AND p.owner_epoch=?4
+           AND c.owner_epoch=?4 AND c.role='worker' AND c.revoked_at IS NULL
+           AND (c.expires_at IS NULL OR c.expires_at>?5)
+           AND NOT EXISTS(SELECT 1 FROM task_stopped s WHERE s.task_id=n.task_id)
+           AND n.assignment_ref NOT IN (SELECT value FROM json_each(?6))
+           AND NOT EXISTS(
+               SELECT 1 FROM runtime_events w WHERE w.task_id=n.task_id AND w.type='WORKER_WAIT_CHANGED'
+                 AND json_extract(w.payload_json,'$.assignment_ref')=n.assignment_ref
+                 AND json_extract(w.payload_json,'$.channel_id')=c.channel_id
+                 AND json_extract(w.payload_json,'$.status') IN ('open','ready','resuming','checkpoint')
+                 AND NOT EXISTS(SELECT 1 FROM runtime_events later
+                     WHERE later.task_id=w.task_id AND later.type=w.type AND later.id>w.id
+                       AND json_extract(later.payload_json,'$.wait_id')=json_extract(w.payload_json,'$.wait_id'))))",
+        (task, revision, state, epoch, crate::now(), serde_json::to_string(blocked)?),
+        |r| r.get(0),
+    )?)
+}
+
 /// The recorded wait of a ready step for another unfinished task's files, as one
 /// sentence naming that task and the files, while no later plan, owner message or
 /// claimed step has ended it.
@@ -1011,15 +1208,19 @@ fn files_wait(
     project: &str,
     runtime: &str,
     root: &str,
-) -> CoreResult<Option<(String, Option<FilesWait>)>> {
+) -> CoreResult<Option<(String, Option<FilesWait>, &'static str)>> {
     // A historical wait can survive a policy change or the end of its writer.
     // In review, only a live checkout conflict can still justify showing it.
-    let reviewing: bool = db.query_row(
-        "SELECT state='REVIEWING' FROM runtime_tasks WHERE task_id=?",
+    let (state, worker_named_review): (String, bool) = db.query_row(
+        "SELECT t.state, t.state='EXECUTING' AND EXISTS(SELECT 1 FROM runtime_nodes n
+           WHERE n.task_id=t.task_id AND n.revision=t.revision AND n.node_id='review'
+             AND n.stage='execution' AND n.status='pending')
+         FROM runtime_tasks t WHERE t.task_id=?",
         [runtime],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let review_holder = if reviewing {
+    let checkout_stage = |node: Option<&str>| node == Some("review") && !worker_named_review;
+    let review_holder = if matches!(state.as_str(), "REVIEWING" | "VERIFYING") {
         let Some(wait) = crate::scheduler::policy::review_writer_tx(db, runtime)? else {
             return Ok(None);
         };
@@ -1027,15 +1228,19 @@ fn files_wait(
     } else {
         None
     };
-    let recorded_owner_wait: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1
-           AND e.type='NATIVE_WRITE_CONFLICT_WAITING'
-           AND json_extract(e.payload_json,'$.reason')='owner_file_lease_held'
-           AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
-               ('PLAN_ACCEPTED','USER_STEERING','USER_ANSWER_RECEIVED','ASSIGNMENT_CREATED','NATIVE_WRITE_CONFLICT_WAIT_ENDED')),0))",
+    // Each driver poll records a single blocker. Select its latest notice
+    // before inspecting the holder, so a superseded wait cannot reappear.
+    let open_wait: Option<(i64, bool)> = db.query_row(
+        "SELECT id,coalesce(json_extract(payload_json,'$.reason')='owner_file_lease_held',0) FROM runtime_events WHERE task_id=?1 AND type='NATIVE_WRITE_CONFLICT_WAITING'
+         AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
+             ('PLAN_ACCEPTED','USER_STEERING','USER_ANSWER_RECEIVED','ASSIGNMENT_CREATED','NATIVE_WRITE_CONFLICT_WAIT_ENDED')),0)
+         ORDER BY id DESC LIMIT 1",
         [runtime],
-        |r| r.get(0),
-    )?;
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let Some((open_wait, recorded_owner_wait)) = open_wait else {
+        return Ok(None);
+    };
     if recorded_owner_wait {
         // The event establishes that the step waited; it is not evidence that
         // the lease is still active. Recheck its current scope and deadline.
@@ -1051,12 +1256,19 @@ fn files_wait(
                 (None, true) => "Ожидаем, пока вы освободите файл в Code".into(),
                 (None, false) => "Waiting for you to release the file in Code".into(),
             };
-            return Ok(Some((message, None)));
+            return Ok(Some(checkout_wait_notice(
+                message,
+                None,
+                checkout_stage(wait["node"].as_str()),
+                &state,
+                ru,
+            )));
         }
     }
     let Some(w) = row(
         db,
         "SELECT json_extract(e.payload_json,'$.paths') AS paths,
+            json_extract(e.payload_json,'$.node') AS waiting_node,
             json_extract(e.payload_json,'$.sprint_settlement') AS sprint_settlement,
             json_extract(e.payload_json,'$.holder_node') AS holder_node,
             json_extract(e.payload_json,'$.holder_assignment') AS holder_assignment,
@@ -1065,28 +1277,35 @@ fn files_wait(
              WHERE x.runtime_task_id=h.task_id AND d.project_id=?2 AND d.execution_id=x.execution_id) AS workspace_holder,
             coalesce((SELECT d.description FROM workspace_tasks d JOIN workspace_executions x USING(task_id) WHERE x.runtime_task_id=h.task_id),h.goal) AS title
          FROM runtime_events e JOIN runtime_tasks h ON h.task_id=json_extract(e.payload_json,'$.holder_task')
-         WHERE e.task_id=?1 AND e.type='NATIVE_WRITE_CONFLICT_WAITING' AND (h.state NOT IN ('COMPLETED','CANCELLED','FAILED') OR json_extract(e.payload_json,'$.sprint_settlement')=1)
-         AND (?3 IS NULL OR (h.task_id=?3 AND json_extract(e.payload_json,'$.node')='review'))
-         AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
-            ('PLAN_ACCEPTED','USER_STEERING','USER_ANSWER_RECEIVED','ASSIGNMENT_CREATED','NATIVE_WRITE_CONFLICT_WAIT_ENDED')),0)
-         ORDER BY e.id DESC LIMIT 1",
-        (runtime, project, review_holder),
+         WHERE e.id=?1 AND (h.state NOT IN ('COMPLETED','CANCELLED','FAILED') OR json_extract(e.payload_json,'$.sprint_settlement')=1)
+         AND (?3 IS NULL OR (h.task_id=?3 AND json_extract(e.payload_json,'$.node')='review'))",
+        (open_wait, project, review_holder),
     )?
     else {
         return Ok(None);
     };
     let holder_node = field(&w, "holder_node");
-    if holder_node.is_some() || !w["sprint_settlement"].is_null() {
-        // New events name the reservation, so an open record cannot keep
-        // naming a departed worker until the next driver poll.
-        let current = crate::scheduler::policy::write_conflict(db, runtime)?;
-        if current.as_ref().is_none_or(|current| {
-            current["holder_task"].as_str() != field(&w, "runtime_holder")
-                || current["holder_node"].as_str() != holder_node
-                || current["holder_assignment"].as_str() != field(&w, "holder_assignment")
-        }) {
+    let mut sprint_queue = false;
+    let mut paths_json = field(&w, "paths").unwrap_or("[]").to_owned();
+    if holder_node.is_some()
+        || !w["sprint_settlement"].is_null()
+        || field(&w, "waiting_node") == Some("review")
+    {
+        // Review-entry conflicts may name only the task. Recheck that entry
+        // barrier and its paths even if the holder has other work left.
+        let Some(current) = crate::scheduler::policy::write_conflict(db, runtime)? else {
+            return Ok(None);
+        };
+        if current["holder_task"].as_str() != field(&w, "runtime_holder")
+            || current["node"].as_str() != field(&w, "waiting_node")
+            || holder_node.is_some() && current["holder_node"].as_str() != holder_node
+            || field(&w, "holder_assignment")
+                .is_some_and(|id| current["holder_assignment"].as_str() != Some(id))
+        {
             return Ok(None);
         }
+        sprint_queue = current["sprint_settlement"] == true;
+        paths_json = current["paths"].to_string();
     }
     let first = field(&w, "title")
         .unwrap_or("")
@@ -1099,7 +1318,21 @@ fn files_wait(
     } else {
         first.to_owned()
     };
-    let paths: Vec<String> = serde_json::from_str::<Value>(field(&w, "paths").unwrap_or("[]"))
+    let ru = crate::lifecycle::domain::task_language_tx(db, runtime)? == "ru";
+    if sprint_queue {
+        let message = if ru {
+            format!("Ожидаем задачу «{title}» в очереди спринта")
+        } else {
+            format!("Waiting for the task “{title}” in the sprint queue")
+        };
+        let context = field(&w, "workspace_holder").map(|holder| FilesWait {
+            holder_task_id: holder.into(),
+            release_target: "the shared sprint checkout".into(),
+            paths: Vec::new(),
+        });
+        return Ok(Some((message, context, "waiting_for_sprint_turn")));
+    }
+    let paths: Vec<String> = serde_json::from_str::<Value>(&paths_json)
         .ok()
         .and_then(|v| v.as_array().cloned())
         .unwrap_or_default()
@@ -1112,12 +1345,14 @@ fn files_wait(
                 .to_owned()
         })
         .collect();
-    let ru = crate::lifecycle::domain::task_language_tx(db, runtime)? == "ru";
+    let whole_checkout = paths.iter().any(String::is_empty);
     let shown = paths.len().min(3);
     let files = paths[..shown].join(", ");
     let more = paths.len() - shown;
     // Workspace inserts this fragment into its own English sentence.
-    let release_target = if files.is_empty() {
+    let release_target = if whole_checkout {
+        "the shared project folder".into()
+    } else if files.is_empty() {
         "the files this step needs".into()
     } else if more > 0 {
         format!("{files} and {more} more")
@@ -1126,7 +1361,9 @@ fn files_wait(
     };
     let node = field(&w, "holder_node").filter(|s| !s.is_empty());
     let message = if ru {
-        let target = if files.is_empty() {
+        let target = if whole_checkout {
+            "общую папку проекта".into()
+        } else if files.is_empty() {
             "файлы, нужные на этом шаге".into()
         } else if more > 0 {
             format!("{files} и ещё {more}")
@@ -1146,8 +1383,48 @@ fn files_wait(
         }),
         paths,
     });
-    Ok(Some((message, context)))
+    Ok(Some(checkout_wait_notice(
+        message,
+        context,
+        checkout_stage(field(&w, "waiting_node")),
+        &state,
+        ru,
+    )))
 }
+
+fn checkout_wait_notice(
+    message: String,
+    context: Option<FilesWait>,
+    review: bool,
+    state: &str,
+    ru: bool,
+) -> (String, Option<FilesWait>, &'static str) {
+    if !review {
+        return (message, context, "waiting_for_files");
+    }
+    let (stage, warning) = match (state == "VERIFYING", ru) {
+        (true, true) => (
+            "Проверка результата ожидает доступа к рабочей копии.",
+            "verification_checkout_wait",
+        ),
+        (true, false) => (
+            "Verification is waiting for checkout access.",
+            "verification_checkout_wait",
+        ),
+        (false, true) => (
+            "Независимое ревью ожидает доступа к рабочей копии.",
+            "review_checkout_wait",
+        ),
+        (false, false) => (
+            "Independent review is waiting for checkout access.",
+            "review_checkout_wait",
+        ),
+    };
+    (format!("{stage} {message}"), context, warning)
+}
+/// Native hosts never write task_orchestration. A recovery with a recorded
+/// blocker states its reason; one whose owned processes all settled is an
+/// ended turn waiting for the owner. Anything else stays unconfirmed.
 fn native_recovery_reason(db: &Connection, runtime: &str, r: &Value) -> CoreResult<Option<String>> {
     let native = row(
         db,
@@ -1254,12 +1531,14 @@ fn cancelled_worker_stopping(db: &Connection, runtime: &str) -> CoreResult<Optio
 /// only; nothing here decides or holds anything:
 /// - `spentOn`: the stop reasons of the continuations counted against the current budget
 ///   (since the owner last renewed it, or the task was reopened), most frequent first.
-/// - `reviewDeadEnd`: an item that the reviewer reported it cannot reach with its tools
-///   (`tool_unavailable`) in at least two dead-end reviews since the budget was renewed, the task
-///   resumed or reopened, while the newest dead end still names it (`repeated_review_dead_end`,
-///   the same rule that moves the continuation to the `reassign` rung). Items compare by their
-///   name before any detail.
-fn automatic_facts(db: &Connection, runtime: &str, value: &mut Value) -> CoreResult<()> {
+/// - `reviewDeadEnd`: a repeated tool-unavailable review dead end that still stops the task.
+///   Resumption retires the displayed decision without resetting the escalation history.
+fn automatic_facts(
+    db: &Connection,
+    runtime: &str,
+    review_stop: bool,
+    value: &mut Value,
+) -> CoreResult<()> {
     let since: i64 = db.query_row(
         "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?
          AND type IN ('AUTOMATIC_CAP_RENEWED','TASK_REOPENED')",
@@ -1279,10 +1558,41 @@ fn automatic_facts(db: &Connection, runtime: &str, value: &mut Value) -> CoreRes
     if !spent.is_empty() {
         value["spentOn"] = json!(spent);
     }
-    // The same rule the runtime uses to change approach (one definition).
-    if let Some((item, count)) = crate::lifecycle::automatic::repeated_review_dead_end(db, runtime)?
-    {
-        value["reviewDeadEnd"] = json!({"item":item,"count":count});
+    if !review_stop {
+        return Ok(());
+    }
+
+    // Only the latest unresolved decision is actionable. A later stop with the
+    // same reason must not revive it unless another review dead end was routed.
+    let current_dead_end: bool = db.query_row(
+        "WITH latest_dead_end AS (
+            SELECT id FROM runtime_events WHERE task_id=?1
+              AND type='REVIEW_DEAD_END_ROUTED' AND json_valid(payload_json)
+            ORDER BY id DESC LIMIT 1
+         )
+         SELECT EXISTS(SELECT 1 FROM latest_dead_end d WHERE NOT EXISTS(
+            SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.id>d.id AND (
+                e.type IN (
+                    'AUTOMATIC_CAP_RENEWED','USER_STEERING','USER_ANSWER_RECEIVED','TASK_REOPENED',
+                    'AUTOMATIC_RESUMED','OWNER_TASK_RESUMED','PLAN_ACCEPTED','ASSIGNMENT_CREATED',
+                    'REVIEW_STARTED','VERIFICATION_STARTED','NATIVE_TASK_CONTINUED',
+                    'NATIVE_COORDINATOR_CONTINUED','NATIVE_RECOVERY_RESUMED'
+                ) OR (e.type='TASK_STATE_CHANGED' AND json_valid(e.payload_json)
+                    AND json_extract(e.payload_json,'$.state') IN (
+                        'PLANNING','PLAN_READY','EXECUTING','REVIEWING','VERIFYING',
+                        'RECONCILING','ANSWER_READY'
+                    ))
+            )
+         ))",
+        [runtime],
+        |r| r.get(0),
+    )?;
+    if current_dead_end {
+        if let Some((item, count)) =
+            crate::lifecycle::automatic::repeated_review_dead_end(db, runtime)?
+        {
+            value["reviewDeadEnd"] = json!({"item":item,"count":count});
+        }
     }
     Ok(())
 }
@@ -1367,9 +1677,7 @@ fn coordinator_resolution_of(db: &Connection, runtime: &str) -> CoreResult<Optio
         out["resolution"] = resolution;
     }
     if !history.is_empty() {
-        let label = |side: &Value| {
-            json!({"model":side["model"],"effort":side["effort"]})
-        };
+        let label = |side: &Value| json!({"model":side["model"],"effort":side["effort"]});
         out["escalations"] = Value::Array(
             history
                 .iter()
@@ -1400,7 +1708,9 @@ fn auto_escalations(db: &Connection, runtime: &str) -> CoreResult<Vec<(i64, Valu
                   AND coalesce(json_extract(s.payload_json,'$.settings.coordinator.mode'),'')<>'auto')
          ORDER BY e.id DESC LIMIT 6",
     )?;
-    let rows = statement.query_map([runtime], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = statement.query_map([runtime], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
     let mut out = Vec::new();
     for item in rows {
         let (id, raw) = item?;
@@ -2233,7 +2543,7 @@ mod files_wait_tests {
                     "INSERT INTO workspace_executions VALUES ('holder-run','holder-card','h','s',1,1,'now')",
                     [],
                 )?;
-                let (message, context) = super::files_wait(db, "p", "t", &base)?.unwrap();
+                let (message, context, _) = super::files_wait(db, "p", "t", &base)?.unwrap();
                 assert_eq!(
                     message,
                     "Waiting for the task “Description differs from title” to release test/a.js",
@@ -2272,11 +2582,18 @@ mod files_wait_tests {
                         ),
                     ] {
                         db.execute("UPDATE task_language SET language=?1 WHERE task_id='t'", [language])?;
-                        let (message, context) = super::files_wait(db, "p", "t", &base)?.unwrap();
+                        let (message, context, _) = super::files_wait(db, "p", "t", &base)?.unwrap();
                         assert_eq!(message, expected_message);
                         assert_eq!(context.unwrap().release_target, english);
                     }
                 }
+                // A newer notice replaces the older writer, even if the new
+                // owner lease has already expired and the old task is live.
+                lifecycle::event_tx(db, "t", "NATIVE_WRITE_CONFLICT_WAITING",
+                    json!({"node":"reset","reason":"owner_file_lease_held","paths":["a.rs"]}))?;
+                assert_eq!(super::files_wait(db, "p", "t", &base)?, None);
+                lifecycle::event_tx(db, "t", "NATIVE_WRITE_CONFLICT_WAITING",
+                    json!({"node":"reset","holder_task":"h","paths":["a.rs"]}))?;
                 db.execute(
                     "UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='h'",
                     [],
@@ -2313,7 +2630,7 @@ mod files_wait_tests {
             db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'_plan_review_1','worker-code-reviewer','Review','[]','[\"**\"]','review','pending',NULL,NULL)", [])?;
             db.execute("INSERT INTO runtime_nodes VALUES ('h',1,'write','worker-backend-dev','Write','[]','[\"docs/\"]','execution','running','writer',NULL)", [])?;
             lifecycle::event_tx(db, "t", "NATIVE_WRITE_CONFLICT_WAITING",
-                json!({"node":"review","holder_task":"h","paths":[root.join("docs")]}))?;
+                json!({"node":"review","holder_task":"h","paths":[root]}))?;
             assert_eq!(super::files_wait(db, "p", "t", root.to_str().unwrap())?, None);
 
             // A change review also ignores the wait while the writer's scope is disjoint.
@@ -2323,7 +2640,30 @@ mod files_wait_tests {
 
             // Once the review includes a file in that scope, the live wait is visible.
             lifecycle::event_tx(db, "t", "NATIVE_PROJECT_WRITTEN", json!({"path":"docs/guide.md"}))?;
-            assert!(super::files_wait(db, "p", "t", root.to_str().unwrap())?.is_some());
+            let (message, _, warning) = super::files_wait(db, "p", "t", root.to_str().unwrap())?.unwrap();
+            assert_eq!(warning, "review_checkout_wait");
+            assert!(message.contains("docs/guide.md"), "{message}");
+            // Returning to execution without a review-entry conflict clears the
+            // displayed whole-folder wait even before the next driver poll.
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
+            assert_eq!(super::files_wait(db, "p", "t", root.to_str().unwrap())?, None);
+
+            db.execute("UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'", [])?;
+            let verification = crate::scheduler::policy::write_conflict(db, "t")?.unwrap();
+            lifecycle::event_tx(db, "t", "NATIVE_WRITE_CONFLICT_WAITING", verification)?;
+            let (message, _, warning) = super::files_wait(db, "p", "t", root.to_str().unwrap())?.unwrap();
+            assert_eq!(warning, "verification_checkout_wait");
+            assert!(message.contains("shared project folder"), "{message}");
+            lifecycle::event_tx(db, "t", "NATIVE_WRITE_CONFLICT_WAIT_ENDED", json!({}))?;
+            assert_eq!(super::files_wait(db, "p", "t", root.to_str().unwrap())?, None);
+
+            // A plan can also name an ordinary execution node "review".
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'review','worker-backend-dev','Edit','[]',json_array('docs/guide.md'),'execution','pending',NULL,NULL)", [])?;
+            let execution = crate::scheduler::policy::write_conflict(db, "t")?.unwrap();
+            lifecycle::event_tx(db, "t", "NATIVE_WRITE_CONFLICT_WAITING", execution)?;
+            let (_, _, warning) = super::files_wait(db, "p", "t", root.to_str().unwrap())?.unwrap();
+            assert_eq!(warning, "waiting_for_files");
             Ok(())
         }).unwrap();
         drop(store);
@@ -2532,7 +2872,11 @@ mod orchestration_wait_tests {
         let waits = resource_waits(&db, "t").unwrap();
         assert_eq!(waits[0].2, "memory_reserve");
         assert_eq!(waits[0].3.as_deref(), Some(detail));
-        db.execute("DELETE FROM runtime_events WHERE json_extract(payload_json,'$.wait_id')='measured'", []).unwrap();
+        db.execute(
+            "DELETE FROM runtime_events WHERE json_extract(payload_json,'$.wait_id')='measured'",
+            [],
+        )
+        .unwrap();
         db.execute("INSERT INTO task_stopped VALUES ('t')", [])
             .unwrap();
         assert!(resource_waits(&db, "t").unwrap().is_empty());

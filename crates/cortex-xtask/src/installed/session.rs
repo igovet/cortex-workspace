@@ -330,11 +330,9 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
         })?;
         let click = |name: &str, expect: &str, roles: &[&str], contains: bool| -> Res<()> {
             input.click(name, roles, contains)?;
-            wait(&format!("response to {name}"), || {
-                match name {
-                    "Inbox" | "Profiles" => input.has(expect, &["heading"]),
-                    _ => input.seen(expect),
-                }
+            wait(&format!("response to {name}"), || match name {
+                "Inbox" | "Profiles" => input.has(expect, &["heading"]),
+                _ => input.seen(expect),
             })?;
             emit(
                 "real_input",

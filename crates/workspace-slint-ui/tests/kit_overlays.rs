@@ -649,7 +649,11 @@ fn assert_panel_rendered_at(ui: &OverlayFixture, label: &str, placed: (f32, f32,
         .find(|node| node.accessible_role() == Some(AccessibleRole::Groupbox))
         .unwrap_or_else(|| panic!("no rendered manual-copy panel {label}"));
     let size = panel.size();
-    assert_eq!((size.width, size.height), (width, height), "rendered size of {label}");
+    assert_eq!(
+        (size.width, size.height),
+        (width, height),
+        "rendered size of {label}"
+    );
     // ElementHandle positions inside a popup are popup-relative; the window keeps
     // the origin at which the popup is actually composited.
     let inner = WindowInner::from_pub(ui.window());
@@ -667,8 +671,16 @@ fn assert_panel_rendered_at(ui: &OverlayFixture, label: &str, placed: (f32, f32,
 fn assert_inside_window((x, y, width, height): (f32, f32, f32, f32)) {
     assert!(width > 0. && height > 0.);
     assert!(x >= 8. && y >= 8., "origin {x},{y} keeps the window margin");
-    assert!(x + width <= WINDOW.0 - 8., "right edge {} inside", x + width);
-    assert!(y + height <= WINDOW.1 - 8., "bottom edge {} inside", y + height);
+    assert!(
+        x + width <= WINDOW.0 - 8.,
+        "right edge {} inside",
+        x + width
+    );
+    assert!(
+        y + height <= WINDOW.1 - 8.,
+        "bottom edge {} inside",
+        y + height
+    );
 }
 
 fn edge_panel(ui: &OverlayFixture) -> (f32, f32, f32, f32) {
@@ -708,7 +720,10 @@ fn copy_fallback_flips_above_near_the_bottom_edge() {
     key(&ui, Key::Escape);
     assert!(!ui.get_edge_open());
     assert_eq!(ui.get_edge_state(), KitCopyState::Idle);
-    assert!(ui.get_edge_button_focused(), "Escape returns focus to the copy button");
+    assert!(
+        ui.get_edge_button_focused(),
+        "Escape returns focus to the copy button"
+    );
     assert!(!ui.get_edge_manual_focused());
 }
 
@@ -722,7 +737,11 @@ fn copy_fallback_shifts_inside_the_right_edge() {
     assert!(!ui.get_edge_panel_above());
     let placed = edge_panel(&ui);
     assert_eq!(placed.2, 340.);
-    assert_eq!(placed.0 + placed.2, WINDOW.0 - 8., "shifted left to the margin");
+    assert_eq!(
+        placed.0 + placed.2,
+        WINDOW.0 - 8.,
+        "shifted left to the margin"
+    );
     assert!(placed.1 > 60. + 6., "still opens below the trigger");
     assert_panel_rendered_at(&ui, "Copy the edge ID", placed);
 
@@ -999,7 +1018,12 @@ impl Area {
     fn of(node: &ElementHandle) -> Self {
         let at = node.absolute_position();
         let size = node.size();
-        Area { x: at.x, y: at.y, w: size.width, h: size.height }
+        Area {
+            x: at.x,
+            y: at.y,
+            w: size.width,
+            h: size.height,
+        }
     }
     fn right(self) -> f32 {
         self.x + self.w
@@ -1099,7 +1123,13 @@ fn touch_tab_strip_gives_every_tab_action_a_full_disjoint_target() {
         .collect();
     let closes: Vec<Area> = titles
         .iter()
-        .map(|title| Area::of(&labelled(&ui, &format!("Close {title}"), AccessibleRole::Button)))
+        .map(|title| {
+            Area::of(&labelled(
+                &ui,
+                &format!("Close {title}"),
+                AccessibleRole::Button,
+            ))
+        })
         .collect();
     let add = add_box(&ui, TOUCH_TOP, TOUCH_BOTTOM);
 
@@ -1118,46 +1148,156 @@ fn touch_tab_strip_gives_every_tab_action_a_full_disjoint_target() {
     // Only the transparent gaps widen: the next tab starts 8 px after the 4 px end gap.
     for i in 0..2 {
         let after_close = closes[i].right() + 4. + 8.;
-        assert_near(tabs[i + 1].x, after_close, "gap widened by the Close overhang");
+        assert_near(
+            tabs[i + 1].x,
+            after_close,
+            "gap widened by the Close overhang",
+        );
     }
     assert_near(tabs[0].x, 14., "first tab after the 4 px strip padding");
 
     let mid = (TOUCH_TOP + TOUCH_BOTTOM) / 2.;
-    let new_target = Area { x: add.x - 9., y: TOUCH_TOP, w: 44., h: 44. };
+    let new_target = Area {
+        x: add.x - 9.,
+        y: TOUCH_TOP,
+        w: 44.,
+        h: 44.,
+    };
     for i in 0..3 {
         let (tab, close) = (tabs[i], closes[i]);
         // The name target stops where Close's begins (12 px before the painted Close box).
-        let select = Area { x: tab.x, y: TOUCH_TOP, w: tab.w - 12., h: 44. };
-        let shut = Area { x: close.x - 12., y: TOUCH_TOP, w: 44., h: 44. };
-        assert!(select.w >= 44., "selection target of {} is {} px wide", ids[i], select.w);
-        assert_near(select.right(), shut.x, "selection target ends where Close's begins");
+        let select = Area {
+            x: tab.x,
+            y: TOUCH_TOP,
+            w: tab.w - 12.,
+            h: 44.,
+        };
+        let shut = Area {
+            x: close.x - 12.,
+            y: TOUCH_TOP,
+            w: 44.,
+            h: 44.,
+        };
+        assert!(
+            select.w >= 44.,
+            "selection target of {} is {} px wide",
+            ids[i],
+            select.w
+        );
+        assert_near(
+            select.right(),
+            shut.x,
+            "selection target ends where Close's begins",
+        );
         let next = if i < 2 { tabs[i + 1].x } else { new_target.x };
-        assert_near(shut.right(), next, "Close target ends where the next target begins");
+        assert_near(
+            shut.right(),
+            next,
+            "Close target ends where the next target begins",
+        );
 
         let selected = one(format!("select {}", ids[i]));
         let closed = one(format!("close {}", ids[i]));
-        let before = if i == 0 { Vec::new() } else { one(format!("close {}", ids[i - 1])) };
-        let after = if i < 2 { one(format!("select {}", ids[i + 1])) } else { one("new".to_owned()) };
+        let before = if i == 0 {
+            Vec::new()
+        } else {
+            one(format!("close {}", ids[i - 1]))
+        };
+        let after = if i < 2 {
+            one(format!("select {}", ids[i + 1]))
+        } else {
+            one("new".to_owned())
+        };
 
         // Tab selection: every edge of the full-height target.
         let x = select.x + select.w / 2.;
-        assert_eq!(touch_tap(&ui, select.x + EDGE, mid), selected, "left edge of {}", ids[i]);
-        assert_eq!(touch_tap(&ui, select.x - EDGE, mid), before, "left of {}", ids[i]);
-        assert_eq!(touch_tap(&ui, select.right() - EDGE, mid), selected, "right edge of {}", ids[i]);
-        assert_eq!(touch_tap(&ui, x, TOUCH_TOP + EDGE), selected, "top edge of {}", ids[i]);
-        assert_eq!(touch_tap(&ui, x, TOUCH_TOP - EDGE), NONE, "above {}", ids[i]);
-        assert_eq!(touch_tap(&ui, x, TOUCH_BOTTOM - EDGE), selected, "bottom edge of {}", ids[i]);
-        assert_eq!(touch_tap(&ui, x, TOUCH_BOTTOM + EDGE), NONE, "below {}", ids[i]);
+        assert_eq!(
+            touch_tap(&ui, select.x + EDGE, mid),
+            selected,
+            "left edge of {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, select.x - EDGE, mid),
+            before,
+            "left of {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, select.right() - EDGE, mid),
+            selected,
+            "right edge of {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, x, TOUCH_TOP + EDGE),
+            selected,
+            "top edge of {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, x, TOUCH_TOP - EDGE),
+            NONE,
+            "above {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, x, TOUCH_BOTTOM - EDGE),
+            selected,
+            "bottom edge of {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, x, TOUCH_BOTTOM + EDGE),
+            NONE,
+            "below {}",
+            ids[i]
+        );
 
         // Close: a 44 px target around the unchanged 20 px box.
         let x = close.x + close.w / 2.;
-        assert_eq!(touch_tap(&ui, shut.x + EDGE, mid), closed, "left edge of Close {}", ids[i]);
-        assert_eq!(touch_tap(&ui, shut.right() - EDGE, mid), closed, "right edge of Close {}", ids[i]);
-        assert_eq!(touch_tap(&ui, shut.right() + EDGE, mid), after, "right of Close {}", ids[i]);
-        assert_eq!(touch_tap(&ui, x, TOUCH_TOP + EDGE), closed, "top edge of Close {}", ids[i]);
-        assert_eq!(touch_tap(&ui, x, TOUCH_TOP - EDGE), NONE, "above Close {}", ids[i]);
-        assert_eq!(touch_tap(&ui, x, TOUCH_BOTTOM - EDGE), closed, "bottom edge of Close {}", ids[i]);
-        assert_eq!(touch_tap(&ui, x, TOUCH_BOTTOM + EDGE), NONE, "below Close {}", ids[i]);
+        assert_eq!(
+            touch_tap(&ui, shut.x + EDGE, mid),
+            closed,
+            "left edge of Close {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, shut.right() - EDGE, mid),
+            closed,
+            "right edge of Close {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, shut.right() + EDGE, mid),
+            after,
+            "right of Close {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, x, TOUCH_TOP + EDGE),
+            closed,
+            "top edge of Close {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, x, TOUCH_TOP - EDGE),
+            NONE,
+            "above Close {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, x, TOUCH_BOTTOM - EDGE),
+            closed,
+            "bottom edge of Close {}",
+            ids[i]
+        );
+        assert_eq!(
+            touch_tap(&ui, x, TOUCH_BOTTOM + EDGE),
+            NONE,
+            "below Close {}",
+            ids[i]
+        );
     }
 
     // New tab: a 44 px target around the unchanged 26 px box.
@@ -1182,7 +1322,11 @@ fn pointer_tab_strip_keeps_webview_geometry_and_painted_hit_boxes() {
     let alpha = Area::of(&labelled(&ui, "Alpha", AccessibleRole::Tab));
     let close_alpha = Area::of(&labelled(&ui, "Close Alpha", AccessibleRole::Button));
     assert_eq!((alpha.y, alpha.h), (TOUCH_TOP + 6., 32.));
-    assert_near(close_alpha.x, alpha.right(), "Close follows the label area directly");
+    assert_near(
+        close_alpha.x,
+        alpha.right(),
+        "Close follows the label area directly",
+    );
     assert_eq!(close_alpha.y, TOUCH_TOP + 12.);
 
     let (top, bottom) = (80., 118.);
@@ -1195,7 +1339,13 @@ fn pointer_tab_strip_keeps_webview_geometry_and_painted_hit_boxes() {
         .collect();
     let closes: Vec<Area> = titles
         .iter()
-        .map(|title| Area::of(&labelled(&ui, &format!("Close {title}"), AccessibleRole::Button)))
+        .map(|title| {
+            Area::of(&labelled(
+                &ui,
+                &format!("Close {title}"),
+                AccessibleRole::Button,
+            ))
+        })
         .collect();
     let add = add_box(&ui, top, bottom);
     assert_near(tabs[0].x, 14., "first tab after the 4 px strip padding");
@@ -1216,13 +1366,21 @@ fn pointer_tab_strip_keeps_webview_geometry_and_painted_hit_boxes() {
         assert_eq!(pointer_tap(&ui, tab.x + EDGE, mid), selected);
         assert_eq!(pointer_tap(&ui, close.x - EDGE, mid), selected);
         assert_eq!(pointer_tap(&ui, x, tab.y + EDGE), selected);
-        assert_eq!(pointer_tap(&ui, x, tab.y - EDGE), NONE, "the strip's top padding");
+        assert_eq!(
+            pointer_tap(&ui, x, tab.y - EDGE),
+            NONE,
+            "the strip's top padding"
+        );
         assert_eq!(pointer_tap(&ui, x, tab.bottom() - EDGE), selected);
         assert_eq!(pointer_tap(&ui, x, tab.bottom() + EDGE), NONE);
         let x = close.x + close.w / 2.;
         assert_eq!(pointer_tap(&ui, close.x + EDGE, mid), closed);
         assert_eq!(pointer_tap(&ui, close.right() - EDGE, mid), closed);
-        assert_eq!(pointer_tap(&ui, close.right() + EDGE, mid), NONE, "the 4 px end gap");
+        assert_eq!(
+            pointer_tap(&ui, close.right() + EDGE, mid),
+            NONE,
+            "the 4 px end gap"
+        );
         assert_eq!(pointer_tap(&ui, x, close.y - EDGE), NONE);
         assert_eq!(pointer_tap(&ui, x, close.y + EDGE), closed);
         assert_eq!(pointer_tap(&ui, x, close.bottom() - EDGE), closed);
@@ -1298,7 +1456,11 @@ fn in_popup(ui: &ShortCopyFixture, label: &str, role: AccessibleRole) -> Area {
         .unwrap_or_else(|| panic!("no {role:?} named {label} in the popover"));
     let (ox, oy) = popup_origin(ui.window());
     let local = Area::of(&node);
-    Area { x: ox + local.x, y: oy + local.y, ..local }
+    Area {
+        x: ox + local.x,
+        y: oy + local.y,
+        ..local
+    }
 }
 
 fn assert_within(inner: Area, outer: Area, what: &str) {
@@ -1316,7 +1478,10 @@ fn open_short(ui: &ShortCopyFixture) {
     short_key(ui, Key::Return);
     assert_eq!(ui.get_state(), KitCopyState::Manual);
     assert!(ui.get_open());
-    assert!(ui.get_field_focused(), "focus moves into the popover's ID field");
+    assert!(
+        ui.get_field_focused(),
+        "focus moves into the popover's ID field"
+    );
 }
 
 const SHORT_MESSAGE: &str = "Copy the short ID";
@@ -1330,12 +1495,32 @@ fn constrained_copy_fallback_keeps_the_id_and_close_reachable() {
     assert_eq!(ui.global::<KitViewport>().get_height(), 100.);
 
     open_short(&ui);
-    assert!(ui.get_scrolls(), "the natural content is taller than the window allows");
+    assert!(
+        ui.get_scrolls(),
+        "the natural content is taller than the window allows"
+    );
     let panel = short_panel(&ui);
     // Capped to the window less its 8 px margins and shifted inside it.
-    assert_eq!(panel, Area { x: 8., y: 8., w: 284., h: 84. });
-    assert_eq!(popup_origin(ui.window()), (panel.x, panel.y), "composited where placed");
-    let window = Area { x: 0., y: 0., w: 300., h: 100. };
+    assert_eq!(
+        panel,
+        Area {
+            x: 8.,
+            y: 8.,
+            w: 284.,
+            h: 84.
+        }
+    );
+    assert_eq!(
+        popup_origin(ui.window()),
+        (panel.x, panel.y),
+        "composited where placed"
+    );
+    let window = Area {
+        x: 0.,
+        y: 0.,
+        w: 300.,
+        h: 100.,
+    };
     let rendered = in_popup(&ui, SHORT_MESSAGE, AccessibleRole::Groupbox);
     assert_eq!(rendered, panel, "the rendered panel");
     assert_within(rendered, window, "panel");
@@ -1348,13 +1533,23 @@ fn constrained_copy_fallback_keeps_the_id_and_close_reachable() {
 
     // Keyboard: Tab reaches Close and Return closes, returning focus to the button.
     short_key(&ui, Key::Tab);
-    assert!(ui.get_close_focused(), "Tab moves from the ID field to Close");
+    assert!(
+        ui.get_close_focused(),
+        "Tab moves from the ID field to Close"
+    );
     assert!(!ui.get_field_focused());
-    assert_within(in_popup(&ui, "Close", AccessibleRole::Button), panel, "focused Close");
+    assert_within(
+        in_popup(&ui, "Close", AccessibleRole::Button),
+        panel,
+        "focused Close",
+    );
     short_key(&ui, Key::Return);
     assert!(!ui.get_open());
     assert_eq!(ui.get_state(), KitCopyState::Idle);
-    assert!(ui.get_button_focused(), "Close returns focus to the copy button");
+    assert!(
+        ui.get_button_focused(),
+        "Close returns focus to the copy button"
+    );
 
     // Pointer: the field takes a press, and a press on Close closes.
     open_short(&ui);
@@ -1378,14 +1573,33 @@ fn constrained_copy_fallback_keeps_the_id_and_close_reachable() {
     assert_eq!(ui.global::<KitViewport>().get_height(), 90.);
     open_short(&ui);
     let panel = short_panel(&ui);
-    assert_eq!(panel, Area { x: 8., y: 8., w: 284., h: 74. });
+    assert_eq!(
+        panel,
+        Area {
+            x: 8.,
+            y: 8.,
+            w: 284.,
+            h: 74.
+        }
+    );
     assert_eq!(popup_origin(ui.window()), (panel.x, panel.y));
-    assert_within(in_popup(&ui, SHORT_MESSAGE, AccessibleRole::TextInput), panel, "ID field");
-    assert_within(in_popup(&ui, "Close", AccessibleRole::Button), panel, "Close");
+    assert_within(
+        in_popup(&ui, SHORT_MESSAGE, AccessibleRole::TextInput),
+        panel,
+        "ID field",
+    );
+    assert_within(
+        in_popup(&ui, "Close", AccessibleRole::Button),
+        panel,
+        "Close",
+    );
 
     // Escape returns focus to the copy button.
     short_key(&ui, Key::Escape);
     assert!(!ui.get_open());
     assert_eq!(ui.get_state(), KitCopyState::Idle);
-    assert!(ui.get_button_focused(), "Escape returns focus to the copy button");
+    assert!(
+        ui.get_button_focused(),
+        "Escape returns focus to the copy button"
+    );
 }

@@ -1,11 +1,14 @@
 //! Toolkit-independent views of confirmed Workspace state.
 
 pub mod archive;
+pub mod board;
+pub mod conversation;
 pub mod git_actions;
 pub mod phone_words;
 pub mod project_picker;
 pub mod report_titles;
 pub mod review;
+pub mod settings;
 pub mod sprint;
 pub mod sprint_blockers;
 pub mod status_text;

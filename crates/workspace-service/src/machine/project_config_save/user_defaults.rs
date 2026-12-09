@@ -317,8 +317,12 @@ fn workspace(config: &crate::Config, value: &Value) -> Result<(Option<Vec<u8>>, 
             doc.as_object_mut().unwrap().remove("auto_coordinator");
         }
         Some(auto) => {
-            let strategy = auto["strategy"].as_str().filter(|s| ["fast", "balanced", "quality"].contains(s));
-            let (Some(strategy), Some(escalation)) = (strategy, auto["adaptiveEscalation"].as_bool()) else {
+            let strategy = auto["strategy"]
+                .as_str()
+                .filter(|s| ["fast", "balanced", "quality"].contains(s));
+            let (Some(strategy), Some(escalation)) =
+                (strategy, auto["adaptiveEscalation"].as_bool())
+            else {
                 return Err(refuse(
                     "invalid_user_defaults",
                     "The default Auto mode needs a strategy of fast, balanced or quality and an adaptive escalation flag.",

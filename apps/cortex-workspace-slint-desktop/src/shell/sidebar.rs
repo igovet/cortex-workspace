@@ -130,6 +130,11 @@ pub enum SideKind {
     Task,
     /// "All N" under an open project.
     All,
+    /// A Settings page link (`.nav.snav`; `nested` for an Orchestration page); its `id`
+    /// is the address it opens.
+    Setting,
+    /// The Settings sidebar's machine line (`.ws-set-machine`).
+    Machine,
 }
 
 /// One sidebar row, as the window draws it.
@@ -161,6 +166,8 @@ pub struct SideItem {
     pub tile_index: usize,
     /// The row's mark (`pin`, `layers`, a column icon).
     pub icon: &'static str,
+    /// The mark's status colour (`st-ok`, `st-run`, ...; empty for the row's ink).
+    pub tone: &'static str,
 }
 
 impl SideItem {
@@ -183,6 +190,7 @@ impl SideItem {
             tile: String::new(),
             tile_index: 0,
             icon: "",
+            tone: "",
         }
     }
 }
@@ -203,12 +211,14 @@ pub fn active_project(summary: &ProjectSummary) -> Option<ProjectSummary> {
                 return false;
             }
             if awaits_owner(view)
-                || view.owner_hold.as_ref().is_some_and(|hold| hold.needs_owner)
-                || view.owner_decision.is_some()
                 || view
-                    .presentation()
-                    .conflict
-                    .is_some_and(|conflict| conflict != workspace_client_core::model::ConflictState::None)
+                    .owner_hold
+                    .as_ref()
+                    .is_some_and(|hold| hold.needs_owner)
+                || view.owner_decision.is_some()
+                || view.presentation().conflict.is_some_and(|conflict| {
+                    conflict != workspace_client_core::model::ConflictState::None
+                })
             {
                 return true;
             }
@@ -216,7 +226,10 @@ pub fn active_project(summary: &ProjectSummary) -> Option<ProjectSummary> {
                 return view.owner_hold.is_some();
             }
             status == Some(TaskStatus::Paused)
-                || matches!(view.column, ColumnId::Work | ColumnId::Review | ColumnId::Merge)
+                || matches!(
+                    view.column,
+                    ColumnId::Work | ColumnId::Review | ColumnId::Merge
+                )
         })
         .cloned()
         .collect();
@@ -309,12 +322,24 @@ pub fn item_route(item: &SideItem, machine: &str, client: &ClientIndex) -> Optio
     match item.kind {
         SideKind::Project | SideKind::All => Some(project_route(machine, &item.project)),
         SideKind::Task | SideKind::Pinned => Some(task_route(machine, &item.id)),
+        SideKind::Setting => {
+            let (path, search) = super::nav::split_href(&item.id);
+            Some(workspace_client_core::nav::router::parse_route(
+                path, search,
+            ))
+        }
         SideKind::Sprint => {
             let created = client
                 .projects()
                 .iter()
                 .find(|summary| summary.project.id.as_str() == item.project)
-                .and_then(|summary| summary.sprints.iter().find(|s| s.id.as_str() == item.id).cloned())
+                .and_then(|summary| {
+                    summary
+                        .sprints
+                        .iter()
+                        .find(|s| s.id.as_str() == item.id)
+                        .cloned()
+                })
                 .is_none_or(|sprint| sprint.planning == SprintPlanning::Created);
             Some(sprint_route(machine, &item.project, &item.id, created))
         }
@@ -322,17 +347,28 @@ pub fn item_route(item: &SideItem, machine: &str, client: &ClientIndex) -> Optio
     }
 }
 
+/// The row's mark (TaskRow in frame.tsx): the working dot while the shown word is
+/// Working; on Active work the kind of decision waiting on the owner; otherwise
+/// `rowIcon`: the task's fact icon, else its column's (selectors.ts `COLUMNS`).
 fn icon_of(view: &TaskView, working: bool, needs_you: bool) -> &'static str {
     if working {
         return "working";
     }
     if needs_you {
-        return "question";
+        if let Some(decision) = view.owner_decision.as_ref() {
+            return match decision {
+                workspace_client_core::model::Decision::Permission(_) => "shield",
+                workspace_client_core::model::Decision::Question(_) => "question",
+            };
+        }
+    }
+    if !view.fact.icon.is_empty() {
+        return view.fact.icon;
     }
     match view.column {
         ColumnId::Needs => "question",
         ColumnId::Todo => "circle",
-        ColumnId::Work => "working",
+        ColumnId::Work => "loader",
         ColumnId::Review => "eye",
         ColumnId::Merge => "merge",
         ColumnId::Done => "check-circle",
@@ -341,8 +377,19 @@ fn icon_of(view: &TaskView, working: bool, needs_you: bool) -> &'static str {
     }
 }
 
-fn task_item(view: &TaskView, nested: bool, needs_you: bool, client: &ClientIndex, route: &Route) -> SideItem {
-    let word = if needs_you { "Needs you" } else { side_word(view) }.to_owned();
+fn task_item(
+    view: &TaskView,
+    nested: bool,
+    needs_you: bool,
+    client: &ClientIndex,
+    route: &Route,
+) -> SideItem {
+    let word = if needs_you {
+        "Needs you"
+    } else {
+        side_word(view)
+    }
+    .to_owned();
     let working = word == "Working";
     let warn = needs_you || awaits_owner(view);
     let unseen = client.unseen(&view.key.project, &format!("t:{}", view.key.task_id));
@@ -363,8 +410,109 @@ fn task_item(view: &TaskView, nested: bool, needs_you: bool, client: &ClientInde
         unseen,
         nested,
         icon: icon_of(view, working, needs_you),
+        tone: view.fact.tone,
         ..SideItem::new(SideKind::Task, view.title())
     }
+}
+
+/// The Settings sidebar (SettingsNav in frame.tsx, below Back to workspace): App and
+/// its sections, Machines with All machines and this machine's line, then the machine's
+/// sections with the Orchestration pages under Orchestration. Each link's `id` is the
+/// address it opens; the current one is marked as the webview marks it.
+pub fn settings_nav(
+    route: &Route,
+    machine: &str,
+    name: &str,
+    connected: bool,
+    machines: usize,
+) -> Vec<SideItem> {
+    use workspace_client_core::nav::router::{href_of, orchestration_section};
+    let (on_section, on_page) = match route {
+        Route::Settings { section, page, .. } => (section.as_str(), page.is_some()),
+        _ => ("", false),
+    };
+    let on_orchestration = orchestration_section(route, false);
+    let settings = |machine: Option<&str>, section: &str, page: Option<&str>| {
+        href_of(&Route::Settings {
+            machine: machine.map(str::to_owned),
+            section: section.into(),
+            page: page.map(str::to_owned),
+            server: None,
+            tab: None,
+        })
+    };
+    let link = |title: &str, icon: &'static str, href: String, current: bool| SideItem {
+        id: href,
+        icon,
+        current,
+        ..SideItem::new(SideKind::Setting, title)
+    };
+    let section = |id: &str, title: &str, icon: &'static str, machine: Option<&str>| {
+        link(
+            title,
+            icon,
+            settings(machine, id, None),
+            on_section == id && !on_page && id != "orchestration",
+        )
+    };
+    let mut items = vec![SideItem::new(SideKind::Heading, "App")];
+    for (id, title, icon) in [
+        ("appearance", "Appearance", "palette"),
+        ("voice", "Voice input", "mic"),
+        ("updates", "Updates", "download"),
+        ("shortcuts", "Shortcuts", "keyboard"),
+    ] {
+        items.push(section(id, title, icon, None));
+    }
+    items.push(SideItem::new(SideKind::Heading, "Machines"));
+    items.push(SideItem {
+        word: machines.to_string(),
+        ..section("machines", "All machines", "server", None)
+    });
+    let state = if connected { "Connected" } else { "Offline" };
+    items.push(SideItem {
+        spoken: format!("Settings for {name}, {state}"),
+        word: state.into(),
+        working: connected,
+        ..SideItem::new(SideKind::Machine, name)
+    });
+    for (id, title, icon) in [
+        ("overview", "Overview", "laptop"),
+        ("orchestration", "Orchestration", "sliders"),
+        ("worktrees", "Worktrees", "branch"),
+        ("storage", "Storage and archive", "database"),
+        ("diagnostics", "Diagnostics", "activity"),
+        ("remote", "Remote access", "cloud"),
+    ] {
+        items.push(section(id, title, icon, Some(machine)));
+        if id != "orchestration" {
+            continue;
+        }
+        for (page, title) in [
+            ("defaults", "Defaults"),
+            ("coordinator", "Coordinator models"),
+            ("models", "Models"),
+            ("engines", "Engines and models"),
+            ("ceiling", "Project ceiling"),
+            ("routing", "Routing"),
+            ("auxiliary", "Auxiliary models"),
+            ("availability", "Availability"),
+            ("profiles", "Profiles"),
+            ("tools", "MCP servers"),
+            ("connections", "Connections"),
+        ] {
+            let href = if page == "connections" {
+                settings(Some(machine), "connections", None)
+            } else {
+                settings(Some(machine), "orchestration", Some(page))
+            };
+            items.push(SideItem {
+                nested: true,
+                ..link(title, "", href, on_orchestration == Some(page))
+            });
+        }
+    }
+    items
 }
 
 fn sprint_item(
@@ -416,9 +564,11 @@ fn sprint_item(
     }
     let current = route_machine_is(route, key.machine_id.as_str())
         && match route {
-            Route::Sprint { project, sprint: id, .. } => {
-                project == summary.project.id.as_str() && id == sprint.id.as_str()
-            }
+            Route::Sprint {
+                project,
+                sprint: id,
+                ..
+            } => project == summary.project.id.as_str() && id == sprint.id.as_str(),
             Route::Project {
                 project,
                 scope: Scope::Sprint(id),
@@ -462,9 +612,9 @@ fn project_items(
     let open = prefs.expanded.get(id).copied().unwrap_or(open_by_default);
     // The project row speaks for the changes whose own rows are not on view.
     let listed_task = |task: &str| {
-        open && rows
-            .iter()
-            .any(|row| matches!(row, SideRow::Task { view, .. } if view.key.task_id.as_str() == task))
+        open && rows.iter().any(
+            |row| matches!(row, SideRow::Task { view, .. } if view.key.task_id.as_str() == task),
+        )
     };
     let listed_sprint = |sprint: &str| {
         open && rows
@@ -473,12 +623,14 @@ fn project_items(
     };
     let cue = summary.views.iter().any(|view| {
         !listed_task(view.key.task_id.as_str())
-            && !view.sprint.as_ref().is_some_and(|s| listed_sprint(s.id.as_str()))
+            && !view
+                .sprint
+                .as_ref()
+                .is_some_and(|s| listed_sprint(s.id.as_str()))
             && client.unseen(&key, &format!("t:{}", view.key.task_id))
-    }) || summary
-        .sprints
-        .iter()
-        .any(|sprint| !listed_sprint(sprint.id.as_str()) && client.unseen(&key, &format!("s:{}", sprint.id)));
+    }) || summary.sprints.iter().any(|sprint| {
+        !listed_sprint(sprint.id.as_str()) && client.unseen(&key, &format!("s:{}", sprint.id))
+    });
     let current = route_machine_is(route, key.machine_id.as_str())
         && matches!(route, Route::Project { project, scope, .. }
             if project == id && !matches!(scope, Scope::Sprint(_)));
@@ -519,8 +671,7 @@ fn project_items(
             )),
             SideRow::Sprint(sprint) => {
                 let members = sprint.task_ids.iter().any(|task| {
-                    !listed.contains(&task.as_str())
-                        && client.unseen(&key, &format!("m:{task}"))
+                    !listed.contains(&task.as_str()) && client.unseen(&key, &format!("m:{task}"))
                 });
                 out.push(sprint_item(summary, sprint, members, client, route));
             }
@@ -634,7 +785,13 @@ pub fn sprint_complete(client: &ClientIndex, key: &SprintKey) -> bool {
         .projects()
         .iter()
         .find(|summary| summary.project.id == key.project.project_id)
-        .and_then(|summary| summary.sprints.iter().find(|s| s.id == key.sprint_id).cloned())
+        .and_then(|summary| {
+            summary
+                .sprints
+                .iter()
+                .find(|s| s.id == key.sprint_id)
+                .cloned()
+        })
         .is_some_and(|sprint| sprint.queue_state == QueueState::Complete)
 }
 

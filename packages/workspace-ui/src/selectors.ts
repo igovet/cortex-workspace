@@ -55,7 +55,8 @@ export type OwnerHold = {
   holdId?: string;
 };
 export function ownerHold(view: ReviewHoldView): OwnerHold | null {
-  if (view.unknown || view.task.status === "closed_unverified" || view.task.archive) return null;
+  if (view.unknown || view.task.status === "closed_unverified" || view.task.archive
+    || view.task.warnings?.includes("owner_question_authoring_pending")) return null;
   const sprint = view.sprint, hold = automaticQueueOf(sprint);
   if (sprint && hold?.nextActor && hold.taskId === view.id && sprint.queueState === "paused")
     return { source: "queue", mode: sprint.runMode, sprintId: sprint.id, code: hold.code, nextActor: hold.nextActor, reason: hold.reason,
@@ -234,7 +235,7 @@ export type TaskView = {
   column: ColumnId | "archive"; unknown: boolean; fact: Fact; at: number | null;
   target: string; workers: Worker[]; running: number;
   resourceFact?: Fact;
-  waitFact?: Fact;
+  waitFact?: Fact & { workContinues?: boolean };
   filesWait?: { text: string; paths?: string[]; holderTitle?: string; link?: { taskId: string; title: string; before: string; after: string } };
   automaticFact?: Fact; liveDecision?: TaskDecision; ownerDecision?: TaskDecision; ownerIntegration?: NonNullable<Sprint["automaticQueue"]>;
 };
@@ -347,6 +348,10 @@ function automaticStatusFact(task: Task, sprint: Sprint | null): Fact | undefine
   if (hold?.taskId === task.id && hold.kind !== "owner_integration")
     return { text: hold.kind === "continuation" ? stopReason(hold.reason) : humanStatus(hold.reason), tone: "st-warn", icon: hold.kind === "continuation" ? "pause" : "alert" };
   const continuation = task.automaticContinuation;
+  if (continuation?.lastContinuationReason === "technical_consultation_pending")
+    return { text: "Waiting for the coordinator's recovery decision", tone: "st-warn", icon: "hourglass" };
+  if (continuation?.lastContinuationReason === "technical_consultation_unavailable")
+    return { text: "Waiting for an available coordinator recovery decision", tone: "st-warn", icon: "hourglass" };
   if (continuation?.pause && task.status === "paused")
     return { text: stopReason(continuation.pause.reason), tone: "st-warn", icon: "pause" };
   if (continuation && task.status === "working" && continuation.lastContinuationReason)
@@ -537,23 +542,28 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
       return w;
     }).reverse();
     // The machine lists workers oldest first; every screen shows the newest one on top, so the order is turned once, here.
-    const running = own.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel).length;
+    const activityUnconfirmed = phase !== "unknown" && phase !== "archive" && task.process === "live"
+      && task.warnings?.includes("execution_activity_unconfirmed");
+    const running = activityUnconfirmed ? 0 : own.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel).length;
     const target = task.targetBranch ?? (task.sprintId ? sprintById.get(task.sprintId)?.targetBranch : null) ?? project.defaultBranch;
     const unknown = phase === "unknown";
     const resourceLabel = !unknown && phase !== "archive" && task.process === "live" && task.status === "working"
       ? task.warnings?.map(resourceWaitLabel).find(Boolean) : undefined;
     const resourceFact: Fact | undefined = resourceLabel ? { text: resourceLabel, tone: "st-warn", icon: "hourglass" } : undefined;
     let filesWait: TaskView["filesWait"];
+    const sprintQueue = task.warnings?.includes("waiting_for_sprint_turn");
     if (!unknown && phase !== "archive" && task.process === "live"
-      && (task.status === "working" || task.status === "needs_you") && task.warnings?.includes("waiting_for_files")) {
+      && (task.status === "working" || task.status === "needs_you") && (sprintQueue || task.warnings?.includes("waiting_for_files"))) {
       const context = task.filesWait?.holder;
       const holder = context && tasks.get(context.holderTaskId);
       if (context && holder && holder.id !== task.id && holder.projectId === task.projectId) {
-        const before = "Waiting for the task “", after = `” to release ${context.releaseTarget}`;
-        filesWait = { text: before + holder.title + after, paths: context.paths, holderTitle: holder.title,
+        const before = task.warnings?.includes("review_checkout_wait") ? "Independent review is waiting for the task “"
+          : task.warnings?.includes("verification_checkout_wait") ? "Verification is waiting for the task “" : "Waiting for the task “";
+        const after = sprintQueue ? "” in the sprint queue" : `” to release ${context.releaseTarget}`;
+        filesWait = { text: before + holder.title + after, paths: sprintQueue ? undefined : context.paths, holderTitle: holder.title,
           ...(!holder.planningSprintId ? { link: { taskId: holder.id, title: holder.title, before, after } } : {}) };
       } else {
-        filesWait = { text: humanStatus(task.filesWait ? task.filesWait.message : task.issue, "Waiting for another task to release files"), paths: context?.paths };
+        filesWait = { text: humanStatus(task.filesWait ? task.filesWait.message : task.issue, sprintQueue ? "Waiting for a turn in the sprint queue" : "Waiting for another task to release files"), paths: sprintQueue ? undefined : context?.paths };
       }
     }
     const capacityWarning = task.warnings?.find(w => w === "waiting_for_provider_capacity" || w === "waiting_for_engine_capacity");
@@ -562,22 +572,37 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     const externalWait = task.orchestrationWaits?.find(w => w.reason === "external_outage");
     const externalFact: Fact | undefined = !unknown && task.process === "live" && running === 0 && externalWait
       ? { text: "Waiting for service", tone: "st-warn", icon: "hourglass" } : undefined;
-    const waitingFact: Fact | undefined = resourceFact ?? capacityFact ?? (filesWait ? { text: filesWait.text, tone: "st-warn", icon: "hourglass" } : externalFact);
-    // A wait can belong to one assignment while another is still progressing.
-    const waitFact: Fact | undefined = waitingFact && running > 0 && task.status === "working"
-      ? { ...waitingFact, text: `Work continues; ${waitingFact.text.charAt(0).toLowerCase()}${waitingFact.text.slice(1)}` }
-      : waitingFact;
+    const dependencyInput = !unknown && task.process === "live"
+      && task.orchestrationWaits?.some(wait => wait.reason === "dependency_handoff_owner_input");
+    const dependencyFact: Fact | undefined = dependencyInput
+      ? { text: "Send an update to unblock the dependency", tone: "st-warn", icon: "question" } : undefined;
     const retryRecoveryFact: Fact | undefined = task.process === "live" && task.issue === "worker_retry_limit_waiting_for_delivery"
       ? { text: humanStatus(task.issue), tone: "st-warn", icon: "hourglass" } : undefined;
+    const activityFact: Fact | undefined = activityUnconfirmed && task.status === "working"
+      ? retryRecoveryFact ?? { text: "Waiting for runtime activity", tone: "st-warn", icon: "hourglass" } : undefined;
+    const checkoutConsultation: Fact | undefined = !unknown && task.process === "live"
+      && (task.issue === "checkout_consultation" || task.orchestrationWaits?.some(wait => wait.reason === "checkout_consultation"))
+      ? { text: "Waiting for the coordinator to review the retained checkout", tone: "st-warn", icon: "hourglass" }
+      : undefined;
+    const authoringFact: Fact | undefined = !unknown && task.warnings?.includes("owner_question_authoring_pending")
+      ? { text: "The coordinator is deciding the next step", tone: "st-warn", icon: "hourglass" } : undefined;
+    const waitingFact: Fact | undefined = authoringFact ?? dependencyFact ?? checkoutConsultation ?? resourceFact ?? capacityFact ?? (filesWait ? { text: filesWait.text, tone: "st-warn", icon: "hourglass" } : externalFact) ?? activityFact;
+    // A wait can belong to one assignment while another is still progressing.
+    // The board observes checkout contention and concurrent work together, including for unopened tasks.
+    const workContinues = (filesWait && task.filesWait?.workContinues) ?? (running > 0);
+    const waitFact: TaskView["waitFact"] = waitingFact && workContinues && task.status === "working"
+      ? { ...waitingFact, workContinues: true, text: `Work continues; ${waitingFact.text.charAt(0).toLowerCase()}${waitingFact.text.slice(1)}` }
+      : waitingFact;
     const queue = automaticQueueOf(sprint);
     const ownerIntegration = !unknown && phase !== "archive" && task.status === "ready_to_merge" && queue?.kind === "owner_integration" && queue.taskId === task.id ? queue : undefined;
     // Only a real pending question or permission is actionable, not a recovery's text or coarse native "waiting" phase.
     const liveDecision = !ended && !unknown && phase !== "archive" && phase !== "closed_unverified" && task.status !== "stopping"
-      ? sessions.get(task.id)?.decisions.find(d => isOpen(d) && !d.suspended && !d.unavailable) : undefined;
+      ? sessions.get(task.id)?.decisions.find(d => isOpen(d) && !d.suspended && !d.unavailable
+        && !(authoringFact && d.kind === "question" && !d.workerId)) : undefined;
     const ownerDecision = sprint?.runMode === "automatic" ? liveDecision : undefined;
     const automaticFact = !unknown && !ownerIntegration && !ownerDecision ? automaticStatusFact(task, sprint) : undefined;
     const acceptanceHold = automaticAcceptanceHold({ id: task.id, sprint, task, unknown });
-    const unknownEffectHold = !unknown && task.status !== "done" && sprint?.queueState === "paused" && queue?.taskId === task.id
+    const unknownEffectHold = !unknown && !authoringFact && task.status !== "done" && sprint?.queueState === "paused" && queue?.taskId === task.id
       && queue.kind === "settlement_blocked" && queue.code === "task_effects_unsettled" && queue.nextActor === "owner" && queue.needsOwner;
     const column = phase === "archive" || phase === "closed_unverified" ? phase : ownerIntegration ? "merge" : ownerDecision || acceptanceHold || unknownEffectHold ? "needs"
       : automaticFact || (unknown && sprint?.runMode === "automatic" && task.status !== "done" && task.status !== "draft") ? "work"
@@ -664,7 +689,7 @@ export const awaitsOwner = (view: TaskView) => !view.unknown && (view.column ===
  *  one waits in Needs you and says it is paused. */
 export function sideWord(view: TaskView): string {
   if (automaticQueueOf(view.sprint)?.taskId === view.id && view.sprint?.automaticQueue?.needsOwner) return "Needs you";
-  if (view.column === "work" && view.waitFact) return view.running > 0 ? "Working" : view.resourceFact?.text ?? "Waiting";
+  if (view.column === "work" && view.waitFact) return view.waitFact.workContinues ? "Working" : view.resourceFact?.text ?? "Waiting";
   if (view.automaticFact) {
     if (view.task.status === "review") return "Checking";
     if (view.task.status === "ready_to_merge") return "Finishing";
@@ -731,9 +756,6 @@ export function attentionOf(view: TaskView): Decision {
  */
 export function cardFact(view: TaskView): Fact {
   if (view.column === "work" && view.resourceFact) return view.fact;
-  // A current file wait takes precedence over the historical automatic continuation spinner on the card.
-  if (view.column === "work" && view.filesWait && view.automaticFact?.spin)
-    return { text: view.filesWait.text, tone: "st-warn", icon: "hourglass" };
   const notice = !!view.task.warnings?.length || (!!view.task.observedPhase && view.task.observedPhase !== "not_started");
   if (view.unknown || notice || view.automaticFact || view.ownerDecision || view.ownerIntegration) return view.fact;
   // A run that failed or was cancelled waits on the owner too, but its own outcome is the fact to read.
@@ -877,14 +899,17 @@ function sprintProgress(index: WorkspaceIndex, sprint: Sprint): SprintProgress {
       count.unavailable++;
       continue;
     }
-    const task = view.task;
-    if (view.column === "done") {
+    const task = view.task, archive = task.archive;
+    if (archive) count.archived++;
+    // Archive is placement. A confirmed Done member keeps its outcome when the task moves there.
+    const archivedDone = archive?.previousStatus === "done" && !archive.unfinished && !archive.stopUnconfirmed;
+    if (view.column === "closed_unverified" || task.closedAs === "unconfirmed" || archive?.previousStatus === "closed_unverified") count.closed++;
+    else if (view.column === "done" || archivedDone) {
       count.done++;
       if (task.closedAs === "external") count.outside++;
       else if (task.notVerifiedByCortex || (task.closedAs === "as_is" && !task.acceptance && task.result?.automaticReady !== true)) count.unverifiedDone++;
     }
-    else if (view.column === "closed_unverified") count.closed++;
-    else if (task.archive) count.archived++;
+    else if (archive) continue;
     else if (view.liveDecision || (queue?.taskId === id && queue.needsOwner)) count.waiting++;
     else if (task.status === "draft") count.notStarted++;
     // Hybrid accepts a passing result itself. Owner integration and blocked reviews still need the owner.
@@ -914,6 +939,12 @@ function sprintChildren(views: TaskView[], sprintIds: ReadonlySet<string>) {
 /** Finished tasks and sprints the sidebar keeps listed although they no longer ask anything: a finish the owner has not opened yet. */
 export type SideKeep = { task: (view: TaskView) => boolean; sprint: (sprint: Sprint) => boolean };
 const finishedColumn = (view: TaskView) => view.column === "done" || view.column === "closed_unverified";
+
+/** Presence only: a closed project header need not build its task rows or sprint progress. */
+export function hasSideRows(summary: ProjectSummary, keep?: SideKeep): boolean {
+  return summary.sprints.length > 0 || summary.views.some(v => v.column === "needs"
+    || sideColumns.some(c => c.id === v.column) || !!keep && finishedColumn(v) && keep.task(v));
+}
 
 /** At most five visible rows, counting sprint parents and their children alike. Completed sprints
  *  remain until archived. Tasks with no visible sprint group keep the normal column ordering.

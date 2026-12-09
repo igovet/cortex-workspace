@@ -194,6 +194,198 @@ fn publish(db: &Transaction<'_>, a: &str, report: &str) -> CoreResult<()> {
 }
 
 #[test]
+fn worker_failure_replan_keeps_thirteen_accepted_reports_for_fresh_review() {
+    use cortex_core::store::documents::{Publication, Publisher};
+    use sha2::{Digest, Sha256};
+
+    let project = Project::new();
+    let store = project.open();
+    TaskMachine::new(&store)
+        .create("t", "Repair one step", "owner")
+        .unwrap();
+    let mut tasks: Vec<_> = (0..13)
+        .map(|index| {
+            json!({
+                "id":format!("independent_{index}"),"role":"general",
+                "objective":"Implement this part",
+                "scope":[format!("src/part-{index}.rs")],"dependencies":[]
+            })
+        })
+        .collect();
+    tasks[12]["dependencies"] = json!(["independent_11"]);
+    tasks.push(
+        json!({"id":"blocked","role":"general","objective":"Implement the final part",
+        "scope":["src/final.rs"],"dependencies":["independent_12"]}),
+    );
+    let initial = with_goal(&json!({"tasks":tasks,"verification":[["cargo","test"]]}));
+    let mut replacement = initial.clone();
+    replacement["tasks"][13]["id"] = json!("repair");
+    replacement["tasks"][13]["objective"] =
+        json!("Repair the final part using the retained diagnostic");
+    let baseline = evidence('a');
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                [],
+            )?;
+            plan::accept_tx(db, "t", "coordinator", "prior-plan", &initial)?;
+            execution_baseline_tx(db, "t", &baseline)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let record = |node: &str, failed: bool| {
+        let assignment = format!("assignment-{node}");
+        let channel = format!("channel-{node}");
+        let attempt = format!("attempt-{node}");
+        store
+            .write(|db| bind(db, node, &assignment, &attempt, &channel))
+            .unwrap();
+        let publisher = Publisher::new(&store);
+        let draft = publisher
+            .create_draft("t", &channel, "implementation", "draft")
+            .unwrap();
+        publisher
+            .write_draft(
+                "t",
+                &channel,
+                &draft.draft_id,
+                &format!("Cortex draft ID: `{}`\n\nReport for {node}", draft.draft_id),
+            )
+            .unwrap();
+        let report = publisher
+            .publish(
+                "t",
+                &channel,
+                &draft.draft_id,
+                "publish",
+                Publication {
+                    title: "Execution report",
+                    summary: "Observed execution",
+                    author: "worker",
+                    source_revision: 0,
+                    artifacts: json!([]),
+                },
+            )
+            .unwrap();
+        let mut observed = EvidenceSnapshot::default();
+        observed
+            .artifacts
+            .insert(report.report_id.clone(), report.sha256.clone());
+        let mut result = json!({"report_ref":report.report_id,"summary":"Observed execution",
+            "objective_status":"complete","checks":[]});
+        if failed {
+            result["objective_status"] = json!("partial");
+            result["assignment_outcome"] = json!("failed");
+            result["blocker"] = json!({"kind":"tool_unavailable","capability":"Fixture operation",
+                "detail":"The final fixture operation was unavailable."});
+            result["remaining"] = json!(["Repair the final part"]);
+        }
+        store.write(|db| {
+            db.execute("INSERT INTO task_events(task_id,event_type,assignment_ref,dedup_key,payload_json,origin,created_at)
+                VALUES ('t','worker_result',?,?,?,'runtime','now')",
+                (&assignment,format!("report:{node}"),json!({"report_ref":report.report_id}).to_string()))?;
+            record_result_tx(db, "t", &assignment, &result, &observed)
+        }).unwrap();
+    };
+    for index in 0..13 {
+        record(&format!("independent_{index}"), false);
+    }
+    record("blocked", true);
+    store
+        .write(|db| {
+            assert!(return_to_coordinator_tx(db, "t", "worker_failed")?);
+            settle_recovery_tx(db, "t", TaskState::Planning)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Independent edits land between recovery revisions. Older reports remain
+    // available, while their acceptance still needs a review of the current inputs.
+    std::fs::write(project.0.join("other-work.txt"), "A separate edit").unwrap();
+    let mut current = evidence('b');
+    current.project_digest = Some(format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(project.0.join("other-work.txt")).unwrap())
+    ));
+    store
+        .write(|db| {
+            db.execute_batch("SAVEPOINT changed_prerequisite")?;
+            let mut changed = replacement.clone();
+            changed["tasks"][11]["objective"] = json!("An updated prerequisite");
+            let preview = plan::accept_tx(db, "t", "coordinator", "changed-plan", &changed)?;
+            assert_eq!(preview["retained_execution"].as_array().unwrap().len(), 11);
+            db.execute_batch("ROLLBACK TO changed_prerequisite; RELEASE changed_prerequisite")?;
+            let reply = plan::accept_tx(db, "t", "coordinator", "recovery-plan", &replacement)?;
+            assert_eq!(reply["retained_execution"].as_array().unwrap().len(), 13);
+            let retained: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_nodes new JOIN runtime_nodes old
+                ON old.task_id=new.task_id AND old.node_id=new.node_id AND old.revision=1
+               WHERE new.task_id='t' AND new.revision=2 AND new.status='completed'
+                AND new.result_json=old.result_json AND new.assignment_ref IS NULL
+                AND old.assignment_ref IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(retained, 13);
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM runtime_nodes
+            WHERE task_id='t' AND revision=2 AND status='pending' AND node_id='repair'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                1
+            );
+            execution_baseline_tx(db, "t", &current)?;
+            Ok(())
+        })
+        .unwrap();
+    record("repair", false);
+    store
+        .write(|db| {
+            db.execute_batch("SAVEPOINT unchanged_checkout")?;
+            add_review_tx(db, "t", &baseline)?;
+            let state: String = db.query_row(
+                "SELECT state FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                state, "REVIEWING",
+                "a baseline match may not waive the fresh review"
+            );
+            db.execute_batch("ROLLBACK TO unchanged_checkout; RELEASE unchanged_checkout")?;
+            add_review_tx(db, "t", &current)?;
+            let packet = cortex_core::lifecycle::reconciliation::review_packet_tx(
+                db,
+                "t",
+                "_review_1",
+                None,
+                None,
+                &Default::default(),
+            )?;
+            assert_eq!(packet["retained_execution"].as_array().unwrap().len(), 13);
+            assert_eq!(packet["predecessor_reports"].as_array().unwrap().len(), 14);
+            let approvals: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events
+            WHERE task_id='t' AND type IN ('REVIEW_NOT_REQUIRED','VERIFICATION_PASSED')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(approvals, 0);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(state(&store), "REVIEWING");
+    assert_eq!(
+        std::fs::read_to_string(project.0.join("other-work.txt")).unwrap(),
+        "A separate edit"
+    );
+}
+
+#[test]
 fn completed_consultation_report_survives_a_plan_without_consultation() {
     use cortex_core::store::documents::{Publication, Publisher};
 
@@ -803,7 +995,7 @@ fn ask(s: &Store) -> Value {
 #[test]
 fn failed_worker_question_keeps_one_exact_pending_decision() {
     use cortex_core::lifecycle::waits::{mediation, question_replay_tx, QuestionPresentation};
-    let (_p, store, _) = setup();
+    let (_p, store, owner) = setup();
     let identity = cortex_core::channels::Identity {
         task: "t".into(),
         attempt: "xa".into(),
@@ -883,8 +1075,153 @@ fn failed_worker_question_keeps_one_exact_pending_decision() {
         let trigger = cortex_core::lifecycle::obstacles::decision_trigger(db, "t", None)?.unwrap();
         assert_eq!(trigger.assignment, "a");
         assert_eq!(trigger.mediation.unwrap()["original_questions"], pending[0]["original_questions"]);
+        use cortex_core::{channels::{issue_tx, Principal}, lifecycle::obstacles};
+        let coordinator = issue_tx(db, "t", &owner, Principal::OwnerDecision { obstacle: &trigger.obstacle })?;
+        // The coordinator deliberately forwarded the retained choice, but could
+        // not produce task-language copy.
+        obstacles::ask_decision_with_language_tx(
+            db, "t", &coordinator.channel_id, "ask",
+            &json!({"question":"Which output?","description":"Compare `./a.txt` and `./b.txt`.",
+                "options":[{"label":"Detailed","detail":"Keep all notes"},"Brief"],"recommended":1}),
+            false,
+        )?;
+        let (question, options): (String, String) = db.query_row(
+            "SELECT text,options_json FROM pending_questions WHERE task_id='t' AND assignment_ref='a'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let original = &pending[0]["original_questions"][0];
+        assert_eq!(question, original["question"]);
+        assert_eq!(serde_json::from_str::<Value>(&options)?, original["options"]);
+        let opening: String = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'",
+            [], |row| row.get(0),
+        )?;
+        let opening: Value = serde_json::from_str(&opening)?;
+        assert_eq!(opening["description"], original["description"]);
+        assert_eq!(opening["topic"], original["topic"]);
+        assert_eq!(opening["mediation_ref"], receipt["mediation_ref"]);
+        assert_eq!(opening["asked_by"], "backend-dev");
+        assert_eq!(opening["fallback_reason"], "worker_question_mediation_invalid_translation");
+        assert!(mediation::coordinator_pending(db, "t")?.is_empty());
+        let source: String = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='WORKER_QUESTION_SOURCE_RECORDED'",
+            [], |row| row.get(0),
+        )?;
+        let mut expected = original.clone();
+        expected["question_id"] = opening["question_id"].clone();
+        assert_eq!(serde_json::from_str::<Value>(&source)?, expected);
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn interrupted_worker_question_consultation_cannot_open_an_owner_card_after_reopen() {
+    use cortex_core::{
+        channels::{self, Identity, Principal},
+        lifecycle::{
+            obstacles,
+            waits::{question_consultation, QuestionPresentation},
+        },
+    };
+    let (project, store, owner) = setup();
+    let worker = Identity {
+        task: "t".into(),
+        attempt: "xa".into(),
+        principal: "worker".into(),
+        epoch: 1,
+        role: "worker".into(),
+        profile: Some("worker-backend-dev".into()),
+        stage: Some("execution".into()),
+        read_only: false,
+        assignment: Some("a".into()),
+        session: Some("es-xa".into()),
+    };
+    let forms = [QuestionForm {
+        question: "Keep the original output?".into(),
+        description: None,
+        options: vec![json!("Yes"), json!("No")],
+    }];
+    let (proposal, coordinator) = store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'",
+                [],
+            )?;
+            db.execute(
+                "UPDATE trusted_channels SET assignment_id='a' WHERE channel_id='c'",
+                [],
+            )?;
+            let source = || QuestionPresentation {
+                forms: &forms,
+                topics: &[],
+            };
+            let proposal = question_consultation::request(db, &worker, "c", "one", source())?;
+            assert_eq!(
+                question_consultation::request(db, &worker, "c", "alias", source())?,
+                proposal
+            );
+            let coordinator = channels::issue_tx(
+                db,
+                "t",
+                &owner,
+                Principal::OwnerDecision {
+                    obstacle: &proposal,
+                },
+            )?;
+            assert!(
+                obstacles::decision_trigger(db, "t", Some(&proposal))?
+                    .unwrap()
+                    .started
+            );
+            Ok((proposal, coordinator.channel_id))
+        })
+        .unwrap();
+    drop(store);
+    let reopened = project.open();
+    reopened
+        .write(|db| {
+            let current = obstacles::decision_trigger(db, "t", Some(&proposal))?.unwrap();
+            assert!(current.started);
+            assert_eq!(current.assignment, "a");
+            assert!(obstacles::fallback_decision_tx(
+                db,
+                "t",
+                &proposal,
+                "interrupted_turn"
+            )?);
+            assert!(!obstacles::fallback_decision_tx(
+                db,
+                "t",
+                &proposal,
+                "no_decision"
+            )?);
+            let explicit = json!({"worker_question_ref":proposal,"request_key":"late"});
+            assert_eq!(
+                question_consultation::resolve(
+                    db,
+                    "t",
+                    &coordinator,
+                    "late",
+                    "user_question_request",
+                    &explicit
+                )
+                .unwrap_err()
+                .code(),
+                "worker_question_consultation_not_current"
+            );
+            assert_eq!(
+                question_consultation::outcome(db, "t", &proposal)?.unwrap()["disposition"],
+                "unresolved"
+            );
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM pending_questions", [], |row| row
+                    .get::<_, i64>(0))?,
+                0
+            );
+            assert!(obstacles::decision_trigger(db, "t", Some(&proposal))?.is_none());
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -3239,4 +3576,63 @@ fn reviewed_outside_plan_decision(answer_during_repair: bool) {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn textual_worker_choices_do_not_lift_owner_write_denials() {
+    use cortex_core::lifecycle::{steering, waits::QuestionPresentation};
+
+    let label = "Keep the old path named in allow-write: src/protected.rs";
+    let forms = [QuestionForm {
+        question: "Keep it?".into(),
+        description: None,
+        options: vec![label.into(), "Use a different path".into()],
+    }];
+    for (answer, explicit_still_denied) in [
+        (label.to_owned(), true),
+        (format!("{label}\n\nallow-write: src/explicit.rs"), false),
+        (
+            "Proceed with the fallback. allow-write: src/explicit.rs".into(),
+            false,
+        ),
+    ] {
+        let (_project, store, _) = setup();
+        store
+            .write(|db| {
+                event_tx(
+                    db,
+                    "t",
+                    "USER_STEERING",
+                    json!({"deny_write":["src/protected.rs","src/explicit.rs"]}),
+                )?;
+                let presentation = || QuestionPresentation {
+                    forms: &forms,
+                    topics: &[],
+                };
+                let card = waits::request_mediated_question_tx(
+                    db,
+                    "t",
+                    "c",
+                    "ask",
+                    presentation(),
+                    presentation(),
+                )?;
+                assert!(waits::answer_tx(
+                    db,
+                    "t",
+                    card["question_id"].as_str().unwrap(),
+                    &answer,
+                    "text",
+                    Some("owner"),
+                )?);
+                let held = steering::write_denials(db, "t")?;
+                assert!(held.iter().any(|path| path == "src/protected.rs"));
+                assert_eq!(
+                    held.iter().any(|path| path == "src/explicit.rs"),
+                    explicit_still_denied
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
 }

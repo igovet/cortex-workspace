@@ -189,7 +189,8 @@ async fn run() -> std::io::Result<()> {
             service.start_notifications().await;
         }
         // Remove budgeted verification slices of a service that was killed.
-        let _ = tokio::task::spawn_blocking(workspace_service::native_command_budget::sweep_stale).await;
+        let _ = tokio::task::spawn_blocking(workspace_service::native_command_budget::sweep_stale)
+            .await;
     }
     let server = tokio::spawn(service.clone().serve());
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

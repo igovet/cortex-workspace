@@ -47,12 +47,21 @@ it("shows the service role label in the plan, worker list and live status", asyn
   expect([...document.querySelectorAll(".timeline .node .who")].map(n => n.textContent)).toEqual(["Frontend / UX developer", "Security investigator"]);
   // The plan lives with the conversation now, not in Work details.
   expect(panel().querySelector(".work-dock-overview")?.textContent).not.toContain("Plan r3");
-  expect(bar()!.querySelector(".ws-plan-pop-list")?.textContent).toContain("Check permissions");
+  expect([...document.querySelectorAll(".timeline .ws-plan-node")].map(n => n.textContent).join(" ")).toContain("Check permissions");
 });
 
 const planButton = () => bar()!.querySelector<HTMLButtonElement>(".ws-plan-fab")!;
-const planStep = (i: number) => bar()!.querySelectorAll<HTMLButtonElement>(".ws-plan-pop-step")[i];
 const stepDialog = () => document.querySelector<HTMLDialogElement>('dialog[data-dialog="Plan step"][open]');
+/** jsdom does not implement popover; reproduce the native beforetoggle transition used by Pop(lazy). */
+const openPlan = async () => {
+  const button = planButton();
+  button.click();
+  const pop = document.getElementById(button.getAttribute("popovertarget")!)!;
+  pop.dispatchEvent(Object.assign(new Event("beforetoggle"), { newState: "open", source: button }));
+  pop.setAttribute("open", "");
+  await settle();
+  return pop;
+};
 
 it("shows the plan as a button above the composer with its progress and lists the steps with their state", async () => {
   const state = world([worker({ id: "w", status: "completed", result: { summary: "Page built", checks: [] } as never }), worker({ id: "w2", role: "backend-dev" })]);
@@ -68,17 +77,17 @@ it("shows the plan as a button above the composer with its progress and lists th
   expect(button.closest(".task-panel > .dock")).not.toBeNull();
   expect(button.getAttribute("aria-label")).toBe("Plan r2, 1 of 3 done");
   expect(button.querySelector(".ws-plan-fab-count")?.textContent).toBe("1/3");
-  const pop = document.getElementById(button.getAttribute("popovertarget")!)!;
+  const pop = await openPlan();
   expect(pop.querySelector(".wt-h")?.textContent).toContain("1 of 3 done");
   expect(pop.textContent).toContain("Page first");
   expect([...pop.querySelectorAll(".ws-plan-pop-step .st")].map(s => s.textContent)).toEqual(["Done", "Running", "Pending"]);
-  planStep(1).click(); await settle();
+  pop.querySelectorAll<HTMLButtonElement>(".ws-plan-pop-step")[1].click(); await settle();
   const dialog = stepDialog()!;
   expect(dialog.querySelector("h2")?.textContent).toBe("Plan r2 · Step 2");
   expect(dialog.querySelector('[aria-label="Depends on"]')?.textContent).toContain("Step 1 · Build the page");
   dialog.querySelector<HTMLButtonElement>('button[aria-label="Close plan step"]')!.click(); await settle();
   expect(document.activeElement).toBe(button);
-  planStep(0).click(); await settle();
+  document.querySelectorAll<HTMLButtonElement>(".ws-plan-pop-step")[0].click(); await settle();
   expect(stepDialog()!.querySelector('[aria-label="Result"]')?.textContent).toContain("Page built");
 });
 
@@ -93,8 +102,10 @@ it("shows a plan step's whole objective, scope and dependencies, however long, i
   ] };
   await mount(state);
   // The list shows a short line; the popup shows everything.
-  expect(planStep(1).querySelector(".ws-plan-pop-title")!.textContent!.length).toBeLessThanOrEqual(140);
-  planStep(1).click(); await settle();
+  await openPlan();
+  const steps = document.querySelectorAll<HTMLButtonElement>(".ws-plan-pop-step");
+  expect(steps[1].querySelector(".ws-plan-pop-title")!.textContent!.length).toBeLessThanOrEqual(140);
+  steps[1].click(); await settle();
   const dialog = stepDialog()!;
   const body = dialog.querySelector<HTMLElement>(".dlg-b")!;
   const shown = body.querySelector('[aria-label="Objective"] .ws-plan-step-objective')!.textContent!.replace(/\s+/g, " ").trim();
@@ -161,8 +172,9 @@ it("keeps a plan pinned above the composer before a worker has started", async (
   expect(bar()?.querySelector(".ws-team-all")).toBeNull();
   expect(planButton().textContent).toBe("Plan0/1");
   expect(bar()?.closest(".task-panel > .dock")).not.toBeNull();
-  expect(planStep(0).textContent).toContain("Build the page");
-  expect(planStep(0).textContent).toContain("Pending");
+  await openPlan();
+  expect(document.querySelector(".ws-plan-pop-step")?.textContent).toContain("Build the page");
+  expect(document.querySelector(".ws-plan-pop-step")?.textContent).toContain("Pending");
 });
 
 it("pins one worker's bar above the composer, outside the feed's scroller, naming who works now", async () => {
@@ -259,6 +271,8 @@ it("keeps historical failures and informational evidence out of the current work
   check.querySelector("summary")!.click();
   await settle();
   expect(check.open).toBe(true);
+  check.querySelector<HTMLElement>(".rv-advisory > summary")?.click();
+  await settle();
   expect(check.querySelector(".rv-advisory")?.textContent).toContain("Device listening");
   expect(check.textContent).not.toContain("Earlier branch");
   dock.querySelector<HTMLButtonElement>(".work-dock-roster-open")!.click(); await settle();

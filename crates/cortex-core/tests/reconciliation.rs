@@ -137,6 +137,90 @@ fn verify(s: &Store, o: &OwnerEpoch, e: &EvidenceSnapshot, key: &str, code: i32)
     .unwrap();
 }
 #[test]
+fn checkout_drift_after_verification_reaches_the_recovery_capsule() {
+    use sha2::{Digest, Sha256};
+
+    let fingerprint = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let before = b"reviewed fixture contents";
+    let initial = fingerprint(before);
+    let mut verified = EvidenceSnapshot {
+        project_digest: Some(initial.clone()),
+        ignored_digest: Some("1".repeat(64)),
+        ..Default::default()
+    };
+    let (project, store, owner, _) = setup_with_baseline(
+        EvidenceSnapshot {
+            project_digest: verified.project_digest.clone(),
+            ignored_digest: verified.ignored_digest.clone(),
+            ..Default::default()
+        },
+        None,
+    );
+    let foreign_file = project.0.join("foreign.txt");
+    std::fs::write(&foreign_file, before).unwrap();
+    verified.artifacts.insert("r".into(), "f".repeat(64));
+    verify(&store, &owner, &verified, "pass", 0);
+    store
+        .write(|db| {
+            submit_synthesis_tx(
+                db,
+                "t",
+                &json!({
+                    "outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"
+                }),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // A write outside this task produces no task writer event.
+    let after = b"independent writer's fixture contents";
+    std::fs::write(&foreign_file, after).unwrap();
+    let observed = fingerprint(&std::fs::read(&foreign_file).unwrap());
+    verified.project_digest = Some(observed.clone());
+    let refused = store
+        .write(|db| complete_tx(db, "t", &verified))
+        .unwrap_err();
+    assert_eq!(refused.code(), "completion_project_revision_changed");
+    assert_eq!(refused.to_string(), "completion_project_revision_changed");
+    store
+        .write(|db| {
+            assert_eq!(task_tx(db, "t")?.0, cortex_core::TaskState::Reconciling);
+            record_driver_stop_tx(db, "t", &refused)?;
+            stop_tx(db, "t", refused.code())?;
+            Ok(())
+        })
+        .unwrap();
+    store.read(|db| {
+        let classified: String = db.query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='FAILURE_CLASSIFIED' ORDER BY id DESC LIMIT 1",
+            [], |row| row.get(0),
+        )?;
+        let classified: Value = serde_json::from_str(&classified)?;
+        let capsule = cortex_core::recovery_context::snapshot(db, "t")?;
+        let drift = &capsule["completion_drift"]["comparison_evidence"];
+        assert_eq!(classified["completion_drift"], *drift);
+        assert_eq!(drift["comparison"], "binding_vs_completion_snapshot");
+        assert_eq!(drift["scope"], "checkout");
+        assert_eq!(drift["expected_digest"], initial);
+        assert_eq!(drift["observed_digest"], observed);
+        assert!(drift["binding_event"].is_i64());
+        assert!(drift["verification_event"].is_i64());
+        assert!(drift["inputs"].is_null()); // The fixture only retained an aggregate.
+        assert!(!capsule.to_string().contains("independent writer's fixture contents"));
+        Ok(())
+    }).unwrap();
+    store
+        .write(|db| {
+            lifecycle::event_tx(db, "t", "VERIFICATION_REVISED", json!({}))?;
+            let capsule = cortex_core::recovery_context::snapshot(db, "t")?;
+            assert!(capsule["completion_drift"].is_null());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn synthesis_disclosures_conflicts_and_certified_completion() {
     let (_p, s, o, mut e) = setup();
     e.artifacts.insert("r".into(), "f".repeat(64));
@@ -153,15 +237,21 @@ fn synthesis_disclosures_conflicts_and_certified_completion() {
     verify(&s, &o, &e, "pass", 0);
     s.write(|db|{db.execute("UPDATE runtime_nodes SET result_json=? WHERE task_id='t'",
         [json!({"report_ref":"r","report_digest":"f".repeat(64),"checks":[{"name":"Live check","outcome":"not_run","blocker":"No owner approval"}]}).to_string()])?;Ok(())}).unwrap();
-    let refusal = s.write(|db| submit_synthesis_tx(
-            db,
-            "t",
-            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done",
-                "not_verified":[{"item":"Unrecognized item","blocker":"Fixture blocker"}]})
-        )).unwrap_err();
-    assert!(matches!(refusal, cortex_core::CoreError::SynthesisCheckNames {
+    let refusal = s
+        .write(|db| {
+            submit_synthesis_tx(
+                db,
+                "t",
+                &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done",
+                "not_verified":[{"item":"Unrecognized item","blocker":"Fixture blocker"}]}),
+            )
+        })
+        .unwrap_err();
+    assert!(
+        matches!(refusal, cortex_core::CoreError::SynthesisCheckNames {
         code: "synthesis_gaps_undisclosed", missing, unknown,
-    } if missing == ["Live check"] && unknown == ["Unrecognized item"]));
+    } if missing == ["Live check"] && unknown == ["Unrecognized item"])
+    );
     let args = json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done","not_verified":[{"item":"Live check","description":"Live behavior","blocker":"Paid call not authorized"}]});
     s.write(|db| {
         let first = submit_synthesis_tx(db, "t", &args)?;
@@ -224,9 +314,10 @@ fn synthesis_disclosures_conflicts_and_certified_completion() {
         s.write(|db| complete_tx(db, "t", &e)).unwrap_err().code(),
         "completion_effect_unsettled"
     );
-    s.write(|db| lifecycle::automatic::settle_unknown_effects_tx(db,"t")).unwrap();
+    s.write(|db| lifecycle::automatic::settle_unknown_effects_tx(db, "t"))
+        .unwrap();
     assert_eq!(
-        s.write(|db| complete_tx(db,"t",&e)).unwrap_err().code(),
+        s.write(|db| complete_tx(db, "t", &e)).unwrap_err().code(),
         "completion_effect_unsettled"
     );
     s.write(|db| {
@@ -1285,6 +1376,21 @@ fn released_answer_with_changed_project_fails_without_fabricated_certification()
         blocker,
         "answer_not_certified:completion_project_revision_changed"
     );
+    s.read(|db| {
+        let capsule = cortex_core::recovery_context::snapshot(db, "t")?;
+        let drift = &capsule["completion_drift"]["comparison_evidence"];
+        assert_eq!(drift["comparison"], "binding_vs_completion_snapshot");
+        assert_eq!(
+            drift["expected_digest"].as_str(),
+            e.project_digest.as_deref()
+        );
+        assert_eq!(
+            drift["observed_digest"].as_str(),
+            changed.project_digest.as_deref()
+        );
+        Ok(())
+    })
+    .unwrap();
 }
 #[test]
 fn shortening_verification_retains_removed_failure() {

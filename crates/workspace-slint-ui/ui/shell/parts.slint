@@ -7,20 +7,31 @@ import { InputModality, FocusLine } from "../focus.slint";
 import { KitButton, ControlSize, ButtonVariant, KitEmpty } from "../kit/controls/index.slint";
 import { KitScroller } from "../kit/overlays/index.slint";
 import { ShellIcons, ShellGlyph } from "icons.slint";
-import { ShellSideRow, ShellSideList } from "sidebar.slint";
+import { ShellSideRow, ShellSideList, ShellBareIcon } from "sidebar.slint";
+import { MotionKind, MotionTransition } from "../motion.slint";
+import { ConversationScreen, ConvView, ConvItem, BoardScreen, BoardView, BoardColumn,
+         BoardCard, HomeScreen, HomeView, HomeNeed, HomeProject, SettingsScreen,
+         SettingsView } from "../screens/index.slint";
 
 // What the page area shows for the current address. `no-projects` is Home on a
-// machine without projects (the first run).
-export enum ShellPage { home, not-found, placeholder, no-projects }
+// machine without projects (the first run); `conversation` is a task's Conversation;
+// `board` is the machine Board; `settings` is the Orchestration settings' Defaults page.
+export enum ShellPage { home, not-found, placeholder, no-projects, conversation, board, settings }
 // The band at the top of the main area: none, or the lost connection.
 export enum ShellBand { none, lost }
 
-// A sidebar destination (`.nav` in the webview's sidebar top).
+// A sidebar destination (`.nav` in the webview's sidebar top). `icon` names a webview
+// icon (empty: the destination's own); `strong` is the first line's full ink and 600
+// weight (`.sb-top > .nav:first-child`); a non-empty `off-reason` is a destination the
+// native app cannot open yet, shown off with that reason.
 export struct ShellNavItem {
     id: string,
     label: string,
     current: bool,
     count: string,
+    icon: string,
+    strong: bool,
+    off-reason: string,
 }
 
 // One title band fact (`.tb-facts` on Home); `warn` uses the warning status colour.
@@ -35,7 +46,10 @@ export struct ShellKv {
     value: string,
 }
 
-// `.nav`: a 30 px row (a 52 px row on a touch layout), icon, label and count.
+// `.sidebar-e .nav`: a 30 px row (a 52 px row on a touch layout, deviation 10), 10 px
+// in, the icon in the faint ink and the 14 px words in the secondary ink; the first line
+// (New task, Back to workspace) in the full ink at 600; the count 12 px, faint. A
+// destination the native app cannot open yet stays focusable, faint, and says why.
 export component ShellNavRow inherits Rectangle {
     in property <ShellNavItem> item;
     in property <bool> touch-layout;
@@ -43,32 +57,42 @@ export component ShellNavRow inherits Rectangle {
     callback activated();
     public function focus-control() { key.focus(); }
 
+    private property <bool> on: root.item.off-reason == "";
+    private property <string> icon-name: root.item.icon != "" ? root.item.icon : "";
+
     height: root.touch-layout ? Metrics.touch-row : Typography.fit(30px);
-    border-radius: Metrics.control-radius;
+    border-radius: 7px;
     background: root.item.current ? Theme.selected-surface
-        : hit.has-hover && !root.touch-layout ? Theme.hover-surface : transparent;
+        : hit.has-hover && root.on && !root.touch-layout ? Theme.hover-surface : transparent;
     accessible-role: button;
     accessible-label: root.item.label;
-    accessible-description: root.item.current ? "Current page" : "";
-    accessible-action-default => { root.activated(); }
+    accessible-enabled: root.on;
+    accessible-description: !root.on ? root.item.off-reason : root.item.current ? "Current page" : "";
+    accessible-action-default => { if (root.on) { root.activated(); } }
 
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
+        padding-left: 10px;
+        padding-right: 10px;
         spacing: 10px;
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
             ShellGlyph {
-                icon: ShellIcons.for-destination(root.item.id);
+                icon: root.icon-name != "" ? ShellIcons.for-name(root.icon-name)
+                    : ShellIcons.for-destination(root.item.id);
+                box: ShellIcons.box-of(root.icon-name);
+                line: ShellIcons.line-of(root.icon-name);
                 size: root.touch-layout ? Metrics.phone-icon-size : Metrics.hint-size;
+                ink: root.item.strong ? Theme.text : Theme.muted;
+                opacity: root.on ? 1 : 0.6;
             }
         }
         Text {
             text: root.item.label;
             font-family: Typography.ui-family;
             font-size: root.touch-layout ? Typography.reading-size : Typography.ui-size;
-            color: Theme.text;
+            font-weight: root.item.strong ? Typography.group-weight : Typography.regular-weight;
+            color: !root.on ? Theme.muted : root.item.strong ? Theme.text : Theme.secondary;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
@@ -78,7 +102,7 @@ export component ShellNavRow inherits Rectangle {
             text: root.item.count;
             font-family: Typography.ui-family;
             font-size: Typography.cap-size;
-            color: Theme.secondary;
+            color: Theme.muted;
             vertical-alignment: center;
             horizontal-stretch: 0;
             accessible-role: none;
@@ -88,19 +112,95 @@ export component ShellNavRow inherits Rectangle {
         focus-on-click: false;
         key-pressed(event) => {
             InputModality.observe-key(event.text);
-            if (event.text == Key.Return || event.text == " ") {
+            if (root.on && (event.text == Key.Return || event.text == " ")) {
                 root.activated();
                 return accept;
             }
             return reject;
         }
     }
-    FocusLine { focused: key.has-focus; border-radius: Metrics.control-radius; }
+    FocusLine { focused: key.has-focus; border-radius: 7px; }
     hit := TouchArea {
         pointer-event(event) => {
             if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
         }
-        clicked => { root.activated(); }
+        clicked => { if (root.on) { root.activated(); } }
+    }
+}
+
+// `.sidebar-e .sb-foot`: Add project, then Settings and Help at the end (4 px 8 px 8 px,
+// at least 42 px; 44 px controls on a touch layout). The native app has no project
+// picker and no help page yet, so those two are off with their reason; Settings opens
+// the settings.
+export component ShellSideFoot inherits Rectangle {
+    in property <bool> touch-layout;
+    in property <bool> settings-current;
+    callback settings-requested();
+
+    private property <length> control: root.touch-layout ? Metrics.touch-target : 30px;
+    min-height: row.preferred-height;
+    accessible-role: groupbox;
+    accessible-label: "Sidebar actions";
+
+    row := HorizontalLayout {
+        padding-top: 4px;
+        padding-bottom: 8px;
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 0px;
+        min-height: 42px;
+        // `.sb-foot .btn`: 30 px, 8 px padding and gap, 13 px words in the secondary ink.
+        add := Rectangle {
+            height: root.control;
+            width: add-row.preferred-width;
+            border-radius: 7px;
+            accessible-role: button;
+            accessible-label: "Add project";
+            accessible-enabled: false;
+            accessible-description: "Adding a project needs the project picker, which the native app does not have yet.";
+            add-row := HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    ShellGlyph { icon: ShellIcons.plus; size: 16px; ink: Theme.muted; opacity: 0.6; }
+                }
+                Text {
+                    text: "Add project";
+                    font-family: Typography.ui-family;
+                    font-size: root.touch-layout ? Typography.content-size : Typography.section-size;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+            add-key := FocusScope { focus-on-click: false; }
+            FocusLine { focused: add-key.has-focus; border-radius: 7px; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            ShellBareIcon {
+                label: "Settings";
+                icon: ShellIcons.settings;
+                box: 24;
+                line: 2;
+                size: root.touch-layout ? Metrics.touch-target : 28px;
+                accessible-description: root.settings-current ? "Current page" : "";
+                activated => { root.settings-requested(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            ShellBareIcon {
+                label: "Help and shortcuts";
+                icon: ShellIcons.help;
+                size: root.touch-layout ? Metrics.touch-target : 28px;
+                enabled: false;
+                disabled-reason: "Help and shortcuts are not in the native app yet.";
+            }
+        }
     }
 }
 
@@ -115,10 +215,13 @@ export component ShellSidebar inherits Rectangle {
     in property <bool> in-view: true;
     // The docked column draws its own end edge; a sheet or a page has its own frame.
     in property <bool> edge-line: true;
+    // The Settings page is on view (the foot's Settings is the current page).
+    in property <bool> settings-current;
     callback nav-requested(string);
     callback row-activated(int);
     callback row-toggled(int);
     callback view-selected(string);
+    callback settings-requested();
 
     background: Theme.sidebar;
     accessible-role: groupbox;
@@ -147,6 +250,13 @@ export component ShellSidebar inherits Rectangle {
             row-activated(i) => { root.row-activated(i); }
             row-toggled(i) => { root.row-toggled(i); }
             view-selected(id) => { root.view-selected(id); }
+        }
+        // The foot stays at the column's bottom edge, under the scrolling list.
+        ShellSideFoot {
+            vertical-stretch: 0;
+            touch-layout: root.touch-layout;
+            settings-current: root.settings-current;
+            settings-requested => { root.settings-requested(); }
         }
     }
     if root.edge-line: Rectangle {
@@ -293,19 +403,79 @@ export component ShellStrip inherits Rectangle {
 
 // The page area. Home and the screens not yet ported show their title and a line;
 // an address that names nothing shows the webview's Not found note with Back to Home,
-// and Home on a machine without projects says so (home.tsx).
+// and Home on a machine without projects says so (home.tsx). A ported screen fills the
+// area itself (screens/index.slint).
 export component ShellPageArea inherits Rectangle {
     in property <ShellPage> page;
     in property <string> title;
     in property <string> message;
     in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    // The Conversation page (screens/conversation): its facts and its feed rows.
+    in property <ConvView> conversation;
+    in property <[ConvItem]> conversation-items;
+    in property <int> question-focus-request;
+    out property <bool> question-focused: conversation-screen.question-focused;
+    // The Board page (screens/board): its facts, columns and cards, and the card that
+    // should take keyboard focus.
+    in property <BoardView> board;
+    in property <[BoardColumn]> board-columns;
+    in property <[BoardCard]> board-cards;
+    in property <string> board-focus-key;
+    in property <int> board-focus-serial;
+    // Home (screens/home): what needs the owner and the machine's projects.
+    in property <HomeView> home;
+    in property <[HomeNeed]> home-needs;
+    in property <[HomeProject]> home-projects;
+    // The Settings page (screens/settings): its values, and the machine they are for.
+    in property <SettingsView> settings;
+    in property <string> machine-name;
+    in property <bool> connected;
     // How far the page is scrolled (a workspace tab keeps it while in the background).
-    out property <length> offset: scroller.offset;
+    out property <length> offset: root.page == ShellPage.conversation ? conversation-screen.offset
+        : root.page == ShellPage.board ? board-screen.offset
+        : root.page == ShellPage.home ? home-screen.offset
+        : root.page == ShellPage.settings ? settings-screen.offset : scroller.offset;
+    // The page switch: another kind of page fades in over the page-switch motion (a
+    // 120 ms fade under reduced motion); nothing animates unless the page changed.
+    out property <bool> switching: page-fade.running;
     callback home-requested();
-    public function scroll-to(offset: length) { scroller.scroll-to(offset); }
+    callback conversation-item-exited(string);
+    callback question-option-selected(int);
+    callback board-card-opened(string);
+    callback board-card-moved(string, int, int);
+    callback board-card-measured(string, int);
+    callback board-archive-requested();
+    callback home-need-opened(string);
+    callback home-project-opened(string);
+    callback home-inbox-requested();
+    callback settings-retry-requested();
+    public function scroll-to(offset: length) {
+        if (root.page == ShellPage.conversation) {
+            conversation-screen.scroll-to(offset);
+        } else if (root.page == ShellPage.board) {
+            board-screen.scroll-to(offset);
+        } else if (root.page == ShellPage.home) {
+            home-screen.scroll-to(offset);
+        } else if (root.page == ShellPage.settings) {
+            settings-screen.scroll-to(offset);
+        } else {
+            scroller.scroll-to(offset);
+        }
+    }
 
-    private property <bool> note: root.page == ShellPage.not-found || root.page == ShellPage.no-projects;
+    private property <bool> note: root.page == ShellPage.not-found || root.page == ShellPage.no-projects
+        || root.page == ShellPage.conversation || root.page == ShellPage.board
+        || root.page == ShellPage.home || root.page == ShellPage.settings;
 
+    page-fade := MotionTransition {
+        kind: MotionKind.page-switch;
+        target: 1;
+        in-view: root.in-view;
+    }
+    changed page => { page-fade.start-from(0); }
+
+    opacity: page-fade.value;
     background: Theme.canvas;
     accessible-role: groupbox;
     accessible-label: root.page == ShellPage.not-found ? "Not found" : root.title;
@@ -393,5 +563,54 @@ export component ShellPageArea inherits Rectangle {
                 activated => { root.home-requested(); }
             }
         }
+    }
+    // Kept mounted (hidden elsewhere) so a tab shown again can restore its scroll place.
+    conversation-screen := ConversationScreen {
+        visible: root.page == ShellPage.conversation;
+        in-view: self.visible && root.in-view;
+        view: root.conversation;
+        items: root.conversation-items;
+        touch-layout: root.touch-layout;
+        question-focus-request: root.question-focus-request;
+        item-exited(key) => { root.conversation-item-exited(key); }
+        option-selected(index) => { root.question-option-selected(index); }
+    }
+    // Kept mounted for the same reason; its cards keep their identity across refreshes.
+    board-screen := BoardScreen {
+        visible: root.page == ShellPage.board;
+        in-view: self.visible && root.in-view;
+        view: root.board;
+        columns: root.board-columns;
+        cards: root.board-cards;
+        touch-layout: root.touch-layout;
+        focus-key: root.board-focus-key;
+        focus-serial: root.board-focus-serial;
+        card-opened(key) => { root.board-card-opened(key); }
+        card-moved(key, dx, dy) => { root.board-card-moved(key, dx, dy); }
+        card-measured(key, lines) => { root.board-card-measured(key, lines); }
+        archive-requested => { root.board-archive-requested(); }
+        home-requested => { root.home-requested(); }
+    }
+    // Kept mounted for the same reason.
+    home-screen := HomeScreen {
+        visible: root.page == ShellPage.home;
+        in-view: self.visible && root.in-view;
+        view: root.home;
+        needs: root.home-needs;
+        projects: root.home-projects;
+        touch-layout: root.touch-layout;
+        need-opened(key) => { root.home-need-opened(key); }
+        project-opened(key) => { root.home-project-opened(key); }
+        inbox-requested => { root.home-inbox-requested(); }
+    }
+    // Kept mounted for the same reason.
+    settings-screen := SettingsScreen {
+        visible: root.page == ShellPage.settings;
+        in-view: self.visible && root.in-view;
+        view: root.settings;
+        machine-name: root.machine-name;
+        connected: root.connected;
+        touch-layout: root.touch-layout;
+        retry-requested => { root.settings-retry-requested(); }
     }
 }

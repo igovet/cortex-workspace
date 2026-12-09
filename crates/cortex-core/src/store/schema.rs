@@ -221,6 +221,7 @@ pub fn install(db: &Connection) -> CoreResult<()> {
     db.execute_batch(CHECKOUT_ROOTS)?;
     db.execute_batch(crate::workspace::worktrees::SCHEMA)?;
     db.execute_batch(crate::workspace::worktrees::assignments::SCHEMA)?;
+    db.execute_batch(crate::workspace::worktrees::assignments::review::SCHEMA)?;
     db.execute_batch(super::owner_file_leases::SCHEMA)?;
     db.execute_batch(super::routing_history::SCHEMA)?;
     for (t, c, d) in [

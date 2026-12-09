@@ -149,6 +149,15 @@ a coordinator turn or token observation. Ineligible results continue through coo
 
 ## Review after a replan or reopen
 
+After a worker failure, a replacement plan can retain the original accepted
+reports for steps whose definitions and prerequisites are unchanged. The
+runtime checks the report, its original attempt and completion, and whether
+its checkout settled. It dispatches the remaining work, then gives the
+retained reports to a new independent reviewer to check against current
+inputs. Worker check receipts, typed outputs and authorized outcome actions
+follow their own evidence paths. Runtime verification still runs on the
+current plan.
+
 The review packet lists paths changed against the current execution baseline and paths recorded by this task across its plans. For each listed task write, the packet identifies its latest event, node and plan revision. A matching SHA-256 confirms the currently observed bytes. A mismatch calls for a fresh read. A missing comparison or incomplete baseline remains explicit. The reviewer examines the objective and material changes. Each listed file is marked `required` when this task changed it (see [review of the task's own changes](#review-of-the-tasks-own-changes)); approval and verification bind those files' bytes (the whole checkout only when the task changed more than 20,000 files).
 
 ## Review of the task's own changes
@@ -275,8 +284,23 @@ authoritative review-file binding. Tasks with disjoint review inputs can proceed
 in parallel. When attribution is incomplete, or a legacy review has no
 file-level binding, the lease conservatively covers the checkout root. Runtime
 verification and reconciliation keep their full-checkout hold because their
-commands and evidence can depend on the whole project; the path-level review
-lease does not narrow those phases.
+commands and evidence can depend on the whole project. A plan using only the
+explicit offline container route can verify a sealed snapshot while a live writer
+continues. Canonical reconciliation still requires the full checkout hold and
+exact source match. [Shared offline verification](../../project/shared-verification.md)
+
+An eligible writer from another ordinary
+Workspace task can start in a temporary Git worktree while the shared checkout
+is held. On its next scheduling pass, Workspace also reconsiders tasks that
+were already waiting for file access. The isolated writer starts from the
+shared commit and a snapshot of supported uncommitted files, including files
+outside its write scope that it may need to read. Dirty input count and total
+size do not gate scheduling. The writer retains its declared scope. The
+destination lease is checked again before integration, so starting the writer
+leaves the files under review or verification intact. When a canonical writer
+starts first, Workspace can admit an eligible independent reviewer in a
+read-only Git snapshot. The final review binding must still match the intended
+checkout before verification or acceptance can rely on it.
 
 ## Reviewer verification reuse
 
@@ -626,16 +650,21 @@ and reviews again, without a rung of the strategy ladder and without a review cy
 A task-file binding re-binds only when one of the task's own files changed, which the
 reviewer must re-read, so it never counts as external.
 
-When the project changed after the review and the change came from another Cortex
-task's writer in the same project (`state.foreign_project_writers`: a write
-operation or command of a non-read-only role since the review bound its revision),
-verification (including its ordinary preflight) or completion no longer stops for the user. The runtime records
-`PROJECT_CHANGED_BY_OTHER_TASK` (the other task ids), clears the synthesis, adds a
-new review cycle on the current revision and says so in one chat line; review and
-verification then run again. An unattributed change, or one past
-`MAX_REVIEW_CYCLES`, still stops with `verification_review_revision_changed` or
-`completion_project_revision_changed` (observed 2026-10-22: one task's edit
-invalidated another's verified completion three seconds before it finished).
+Completion compares the retained verification fingerprint and a fresh observation
+against the binding that authorized verification. Another task or an independent
+process can change that observation without a write recorded for this task.
+`completion_project_revision_changed` retains the failed comparison, binding
+scope, available expected and observed fingerprints, and references to the
+binding and verification records. When retained file states can be compared,
+the record includes a bounded list of changed project-relative paths; an
+aggregate checkout digest alone cannot identify paths or the writer. If a check's
+sealed source no longer matches the checkout, the record identifies that check
+and the sealed-source comparison, even if the task-file binding still matches.
+
+The existing stop policy still applies. The coordinator's recovery context
+carries the comparison so it can refresh the affected review or checks when
+their inputs are known, without treating stale evidence as valid or claiming
+that unrelated work caused the drift.
 
 A review that requests changes without structured findings, on a plan with more than
 one implementing task, goes back to the coordinator (`RETURNED_TO_COORDINATOR`,
@@ -1254,11 +1283,14 @@ continuation never turns a missing, failed, truncated or unobservable check into
 a pass and never waives independent review, permissions or final verification.
 An outcome caused by the verifier's environment (an incomplete run, exit 126 or 127,
 a full disk, or a failure of a command a worker passed identically on the same
-checkout) is not a failed verification and uses no repair: the runtime reruns it
-once, rechecks it itself after 1, 2, 5 and 10 minutes and then asks the owner one
+checkout) can be transient. The runtime retries a transient outcome once,
+rechecks it after 1, 2, 5 and 10 minutes, then asks the owner one
 question (see the verifier environment in
 [task lifecycle](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)).
-A failed verification carries its `failure_key` for the strategy ladder.
+If an earlier command in the same run has already produced a genuine failure,
+that receipt goes to repair together with the environmental diagnostic.
+Commands that have yet to run remain required. A failed verification carries
+its `failure_key` for the strategy ladder.
 
 #### Repeated failing scenario: diagnosis before the next fix
 
@@ -1473,6 +1505,11 @@ outcome and blocks completion (`completion_verification_missing`). Earlier faile
 verification runs stay in the event history and still count toward the repair
 limit.
 
+If a later verification command hits an environment blocker after an earlier
+check has an observed failure, the runtime records both in the failed
+verification. It returns for repair without retrying the blocked command.
+The failed check, the blocked command and any unrun checks remain due.
+
 **Older results are never rewritten.** Stored node results, `worker_result`
 events and reports keep what an earlier runtime accepted. Reads through the task
 context derive `evidence_strength` for each check under the current rule
@@ -1557,7 +1594,11 @@ extra signal, a
 new command that the plan did not already contain and that the evidence classifier
 treats as checking nothing (`true`, `:`, `echo ...`, `sh -c ...`) is refused outright as
 `verification_trivial_replacement`. At plan acceptance, a plan whose verification
-contains such a command is refused as `verification_trivial_command`.
+contains such a command is refused as `verification_trivial_command`. Plan verification
+refusals identify the first rejected `plan.verification` index and list independent
+failing indexes with stable reason codes, without including command arguments. The
+shared syntax validator provides the same indexed detail for `verification_submit`;
+its existing replacement rules remain unchanged.
 Twice a desktop placement check that failed only for environment reasons was removed
 and the task completed on lint and unit tests while the popup it should have checked
 still moved (2026-10-20/22). Runtime verification runs in one fixed sandbox; the
@@ -1778,7 +1819,11 @@ Both views require a shared checkout, project binding and owner. They carry
 reservation metadata only and never add write authority. The waiter resumes
 through the existing access decision once the holder releases the file and
 the request clears the policy checks again. The owner can open the holding
-task from the file wait and see which step holds the path.
+task from the file wait and see which step holds the path. Workspace shows the
+latest open wait. For a review-entry wait it rechecks the blocking task and
+displays the paths that currently overlap, clearing the notice when review can proceed.
+A step waiting for another sprint member to settle its work shows the peer task
+in the sprint queue. Its own requested paths stay out of the notice.
 
 Through `shared_file_coordination`, the waiting worker can ask the exact holder
 whether the file interface will change or when to recheck. The holder can pull
@@ -1859,7 +1904,11 @@ Materialized sprint coordinators can inspect their authenticated dependency
 graph with `sprint_graph` and read a member's bounded durable outcome and
 published reports with `sprint_task_result`. The runtime supplies direct
 predecessor/dependent context at coordinator start and keeps these reads within
-the current sprint. Each card has its own execution. Assignment-level
+the current sprint. The coordinator reads and validates prerequisite evidence
+before handing the worker verified facts and source references in its bound
+objective or pointing it to project files within its assignment. A worker
+objective that directly instructs a call to a coordinator-only sprint read is
+refused before dispatch. Each card has its own execution. Assignment-level
 `predecessor_reports` remain scoped to the work graph within one execution.
 The report catalogue and report pages distinguish reports
 bound by ID and digest to a completed assignment of the current plan revision
@@ -1992,11 +2041,19 @@ The parked node can resume when the producer's accepted result is available
 and its checkout effects are settled. The runtime delivers the result to a
 healthy live session or restores the checkpoint in a fresh attempt of the same
 node. The worker receives the exact producer report reference and the retained
-verification criteria. A restored isolated checkout keeps the observed
+verification criteria. The restored worker can page the complete command outputs
+referenced by its checkpoint using `read_large_output`. A restored isolated checkout keeps the observed
 checkpoint. Scoped producer file reads verify canonical content before
 returning it to the worker.
 
 Idempotent requests record the signal, checkpoint and decision transactionally.
-A missing decision keeps the node parked and a failed producer follows the
-existing recovery path. During recovery the runtime reuses the recorded
-checkpoint and decision after process settlement.
+A missing decision keeps the node parked. After an unresolved decision turn,
+the runtime admits one scoped coordinator repair for the same plan, graph and
+owner input. It can reuse a producer or add a step that verifies the missing
+prerequisite. The repair uses the existing checkpoint and dependencies, so
+independent work can continue. After a repair ends without a decision, the
+same task coordinator receives the checkpoint again once the process has settled.
+Retries start one minute apart and back off to thirty minutes. A new owner message or a changed
+graph lets the runtime reconsider the dependency. Earlier parked checkpoints
+with a recorded unresolved decision are eligible for the same repair.
+A failed producer follows the existing recovery path.

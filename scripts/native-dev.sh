@@ -13,6 +13,11 @@ if [[ ${1:-} == --driver ]]; then
   [[ -n $auth ]] || unset XAUTHORITY
   export SLINT_BACKEND=winit WINIT_UNIX_BACKEND="$backend"
   if [[ $backend == x11 ]]; then unset WAYLAND_DISPLAY; else unset DISPLAY; fi
+  if [[ ${1:-} == --capture-driver ]]; then
+    shift
+    printf 'Private native display: %s (%s)\n' "$DISPLAY" "$XAUTHORITY"
+    exec bash "$root/scripts/native-service-capture.sh" --driver "$binary" "$@"
+  fi
   exec "$binary" --service-socket "$WEBDEV_SOCKET" --data-dir "$WEBDEV_SCRATCH/client" "$@"
 fi
 
@@ -26,6 +31,10 @@ while (($#)); do
   esac
 done
 case $backend in ''|x11|wayland) ;; *) echo 'Invalid backend' >&2; exit 2 ;; esac
+if [[ ${1:-} == --capture-driver ]] && ((!xvfb)); then
+  echo 'Native service capture requires --xvfb' >&2
+  exit 2
+fi
 if ((xvfb)) && [[ $backend != x11 ]]; then echo '--xvfb requires x11' >&2; exit 2; fi
 # Select the available display when no backend is specified.
 if [[ -z $backend ]]; then
@@ -48,9 +57,11 @@ if ((xvfb)); then
   command -v Xvfb >/dev/null
   command -v xauth >/dev/null
   command -v mcookie >/dev/null
+  screen=1280x800x24
+  [[ ${1:-} != --capture-driver ]] || screen=1920x1080x24
   auth="$scratch/Xauthority"
   touch "$auth"
-  Xvfb -displayfd 3 -screen 0 1280x800x24 -nolisten tcp -auth "$auth" 3>"$scratch/display" >"$scratch/xvfb.log" 2>&1 &
+  Xvfb -displayfd 3 -screen 0 "$screen" -nolisten tcp -auth "$auth" 3>"$scratch/display" >"$scratch/xvfb.log" 2>&1 &
   xpid=$!
   for ((i=0;i<100;i++)); do
     [[ -s $scratch/display ]] && break

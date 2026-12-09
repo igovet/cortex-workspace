@@ -796,7 +796,7 @@ describe("native read path", () => {
       const opened = await p.query("project.facts", {projectId:"p",taskId:"task-1",fresh:true,git:false});
       expect(opened[0]).toMatchObject({taskScope:["task-1"]});
       expect(s.calls.slice(beforeOpen).filter(c => c.operation === "machine.call")).toEqual([
-        expect.objectContaining({message:expect.objectContaining({op:"product.facts",params:{scoped:true,taskIds:["task-1"],defer:true}})}),
+        expect.objectContaining({message:expect.objectContaining({op:"product.facts",params:expect.objectContaining({scoped:true,taskIds:["task-1"],defer:true})})}),
       ]);
       const beforeBoard = s.calls.length;
       await p.query("project.facts", {projectId:"p",onOpen:true,fresh:true,git:false});

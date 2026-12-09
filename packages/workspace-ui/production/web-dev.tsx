@@ -5,9 +5,11 @@ import { capabilities } from "@cortex/workspace-contract";
 import { Workspace, createRealPort } from "../src";
 import { createDesktopTransport } from "../../../apps/cortex-workspace-desktop/src/transport";
 
-const token = location.hash.slice(1) || sessionStorage.getItem("webdev-token") || "";
-if (location.hash) sessionStorage.setItem("webdev-token", token);
-history.replaceState(null, "", "/");
+const launch = location.pathname === "/web-dev.html";
+const supplied = launch ? location.hash.slice(1) : "";
+const token = supplied || sessionStorage.getItem("webdev-token") || "";
+if (supplied) sessionStorage.setItem("webdev-token", supplied);
+if (launch) history.replaceState(null, "", "/");
 async function rpc(operation: string, message: unknown): Promise<any> {
   const response = await fetch("/__webdev/rpc", {
     method: "POST", headers: { "content-type": "application/json", "x-webdev-token": token },

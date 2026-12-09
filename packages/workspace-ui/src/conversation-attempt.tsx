@@ -1,14 +1,14 @@
-import { createMemo, createSignal, createUniqueId, For, Show, type JSX } from "solid-js";
-import type { Activity, Check, TimelineEntry, Worker } from "@cortex/workspace-domain";
+import { createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, onMount, For, Show, type JSX } from "solid-js";
+import type { Activity, Check, TimelineEntry, VerificationRunSummary, Worker } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { RecordedEditStep, VerificationStep, type OpenState } from "./feed";
 import { A, I, Keyed } from "./kit";
 import { ReportLink } from "./report-links";
+import { LoadingStrip } from "./skeleton";
 import { ResultText } from "./result-text";
 import type { Route } from "./router";
-import { duration, elapsedOf, workerFace, workerLabel, workerState } from "./session-model";
+import { dispatchFace, dispatchReason, duration, elapsedOf, workerLabel, workerState } from "./session-model";
 import { clock } from "./selectors";
-import { plainReason } from "./status-text";
 import { useTaskRoutes } from "./task-place";
 import { editDiff, isHiddenActivity, oneRowPerCall, stepFailed, viewOfActivity } from "./tool-names";
 
@@ -27,6 +27,58 @@ function editOf(item: Activity) {
   return { path, label, diff, failed };
 }
 
+/** Owned by the expanded body. Keep the last snapshot on refresh and discard late replies on close. */
+export function createActivityRead<T>(read: () => Promise<T>, live: () => boolean, version: () => unknown) {
+  const [detail, setDetail] = createSignal<T>();
+  const [error, setError] = createSignal(false);
+  let disposed = false, reading = false, queued = false;
+  const load = async (afterCurrent = false) => {
+    if (disposed) return;
+    if (reading) { queued ||= afterCurrent; return; }
+    reading = true;
+    setError(false);
+    try {
+      const value = await read();
+      if (!disposed) setDetail(() => value);
+    } catch { if (!disposed) setError(true); }
+    finally {
+      reading = false;
+      if (queued) { queued = false; void load(); }
+    }
+  };
+  onMount(() => {
+    void load();
+    const timer = setInterval(() => { if (live() && !error()) void load(); }, 4000);
+    onCleanup(() => clearInterval(timer));
+  });
+  createEffect(on(version, () => void load(true), { defer: true }));
+  onCleanup(() => { disposed = true; });
+  return { detail, error, load };
+}
+
+export function ActivityRead<T>(props: { label?: string; failure?: string; read: ReturnType<typeof createActivityRead<T>>; children: (value: () => NonNullable<T>) => JSX.Element }) {
+  return <>
+    <Show when={props.read.error()}>
+      <div role="alert" class="attempt-empty">{props.failure ?? "Activity could not be loaded."} <button type="button" class="lnk" onClick={() => void props.read.load()}>Retry</button></div>
+    </Show>
+    <Show when={props.read.detail()} fallback={<Show when={!props.read.error()}><LoadingStrip label={props.label ?? "Loading recorded activity…"} /></Show>}>
+      {props.children}
+    </Show>
+  </>;
+}
+
+function DeferredAttempt(props: { row: Dispatch; taskId: string; worker?: Worker; state: OpenState }) {
+  const ws = useWs();
+  const read = createActivityRead(async () => {
+    const worker = await ws.store.readWorkerAttempt!(props.taskId, props.row.workerId, props.row.attemptId);
+    if (!worker || worker.id !== props.row.workerId || worker.taskId !== props.taskId || worker.runtimeAttemptId !== props.row.attemptId)
+      throw new Error("Worker attempt unavailable.");
+    return worker;
+  }, () => props.worker?.status === "working" || props.worker?.status === "waiting_you",
+    () => props.worker?.status ?? props.row.terminalStatus);
+  return <ActivityRead read={read}>{worker => <AttemptEvidence w={worker()} state={props.state} scope={props.row.id} />}</ActivityRead>;
+}
+
 /** Only an attempt's recorded edits, verification and final report belong in Conversation. */
 function AttemptEvidence(props: { w: Worker; state: OpenState; scope: string }) {
   const ws = useWs();
@@ -36,18 +88,21 @@ function AttemptEvidence(props: { w: Worker; state: OpenState; scope: string }) 
   const [reading, setReading] = createSignal(false), [error, setError] = createSignal("");
   const next = () => cursor() === undefined ? props.w.activityCursor : cursor();
   const seen = new Set<string>();
+  let disposed = false;
+  onCleanup(() => { disposed = true; });
   const more = async () => {
     const current = next();
     if (!current || reading()) return;
     setReading(true); setError("");
     try {
-      const page = await ws.store.readWorkerActivity(props.w.taskId, props.w.id, current);
+      const page = await ws.store.readWorkerActivity(props.w.taskId, props.w.id, current, props.w.runtimeAttemptId);
+      if (disposed) return;
       if (page.activityCursor && (current === page.activityCursor || seen.has(page.activityCursor))) throw new Error();
       seen.add(current);
       setOlder(rows => [...page.activity, ...rows]);
       setCursor(page.activityCursor ?? null);
-    } catch { setError("Earlier activity could not be loaded."); }
-    finally { setReading(false); }
+    } catch { if (!disposed) setError("Earlier activity could not be loaded."); }
+    finally { if (!disposed) setReading(false); }
   };
   const steps = createMemo(() => {
     const rows = new Map([...older(), ...props.w.activity].map(row => [row.sequence, row]));
@@ -77,17 +132,18 @@ function AttemptEvidence(props: { w: Worker; state: OpenState; scope: string }) 
     </>}</Keyed>
     <For each={reportedEdits()}>{row => <RecordedEditStep path={row.path} label="Reported edit" add={row.add} del={row.del}
       taskId={props.w.taskId} state={props.state} stateKey={props.scope + ":reported:" + row.path} />}</For>
+    <Show when={result()?.blockerDetail}>{detail => <div class="attempt-report"><ResultText breaks text={detail()} /></div>}</Show>
     <Show when={result()?.summary || result()?.reportId}><div class="attempt-report">
       <Show when={result()?.summary}>{summary => <ResultText breaks text={summary()} />}</Show>
       <Show when={result()?.reportId}>{id => <ReportLink class="lnk" id={id()} caption="Open final report" button />}</Show>
     </div></Show>
-    <Show when={!steps().length && !reportedEdits().length && !result()?.summary && !result()?.reportId}>
+    <Show when={!steps().length && !reportedEdits().length && !result()?.summary && !result()?.reportId && !result()?.blockerDetail}>
       <p class="attempt-empty">{next() ? "No edits, checks or report on this page." : "No edits, checks or report recorded."}</p>
     </Show>
   </>;
 }
 
-export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; machine: string; taskId: string; now: number; state: OpenState }) {
+export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; archived: boolean; machine: string; taskId: string; now: number; state: OpenState }) {
   const ws = useWs();
   const routes = useTaskRoutes(() => ({ machine: props.machine, id: props.taskId }));
   const w = () => props.worker;
@@ -98,9 +154,7 @@ export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; mac
   const face = () => {
     const worker = w();
     const terminal = props.row.terminalStatus;
-    if (terminal === "interrupted") return { label: "Interrupted", tone: "st-idle" };
-    if (terminal && (worker?.stale || terminal !== worker?.status)) return workerFace(terminal);
-    if (!worker || worker.stale) return { label: "Status unavailable", tone: "st-idle" };
+    if (!worker || worker.stale || (terminal && terminal !== worker.status)) return dispatchFace(props.row);
     if (worker.result?.objectiveStatus === "partial") return { label: "Partially delivered", tone: "st-warn" };
     return workerState(worker);
   };
@@ -112,32 +166,80 @@ export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; mac
   const open = () => props.state.is(props.row.id);
   const toggle = () => props.state.toggle(props.row.id);
   return <ActivityDisclosure class="conversation-attempt" workerId={props.row.workerId} label={name() + " attempt"}
-    name={name() + suffix()} to={w() ? routes.workers(props.row.workerId) : undefined} route={route()} status={face().label} tone={face().tone}
+    name={name() + suffix()} to={w() || props.archived ? routes.workers(props.row.workerId) : undefined} route={route()} status={face().label} tone={face().tone}
     time={timing()} open={open()} toggle={toggle}>
-    <Show when={props.row.terminalReason}>{reason => <p class="attempt-empty">{props.row.terminalStatus === "interrupted" && reason() === "native_task_interrupted" ? "The owner paused the task" : plainReason(reason())}</p>}</Show>
-    <Show when={w()} fallback={<p class="attempt-empty">This attempt’s details are unavailable in the current worker list.</p>}>
+    <Show when={dispatchReason(props.row)}>{reason => <p class="attempt-empty">{reason()}</p>}</Show>
+    <Show when={ws.store.readWorkerAttempt && (w()?.activityDeferred || props.archived && !w())} fallback={<Show when={w()} fallback={<p class="attempt-empty">{props.archived ? <A class="lnk" to={routes.workers(props.row.workerId)}>Open worker activity</A> : "This attempt’s details are unavailable in the current worker list."}</p>}>
       {worker => <AttemptEvidence w={worker()} state={props.state} scope={props.row.id} />}
+    </Show>}>
+      <DeferredAttempt row={props.row} taskId={props.taskId} worker={w()} state={props.state} />
     </Show>
   </ActivityDisclosure>;
 }
 
 /** Runtime verification is a task-level event with its own run id. Keep every observed command attempt in recorded order. */
-export function ConversationVerification(props: { row: Extract<TimelineEntry, {kind: "runtime_verification"}>; commands: Activity[]; taskId: string; state: OpenState }) {
-  const items = createMemo(() => props.commands.filter(item => item.verificationRun === props.row.runId && item.command));
+export function ConversationVerification(props: { row: {id: string; runId: string | null; at?: number}; commands: Activity[]; summary?: VerificationRunSummary; taskId: string; state: OpenState }) {
+  const items = createMemo(() => props.commands.filter(item => (item.verificationRun ?? null) === props.row.runId && item.command));
   const status = () => {
-    const n = items().length;
+    const n = props.summary?.count ?? items().length;
     return n ? n + (n === 1 ? " command recorded" : " commands recorded") : "Start recorded";
   };
   return <ActivityDisclosure class="conversation-verification" label="Verification run" name="Runtime verification"
     status={status()} time={props.row.at == null ? undefined : clock(props.row.at)} open={props.state.is(props.row.id)} toggle={() => props.state.toggle(props.row.id)}>
-    <For each={items()} fallback={<p class="attempt-empty">Command details are unavailable for this run.</p>}>{item => {
-      const c = item.command!;
-      const skipped = c.exit === null && c.reason === "native_verification_sandbox_unavailable";
-      const check: Check = { name: item.text, outcome: skipped ? "not_run" : c.state === "passed" || c.state === "failed" ? c.state : "unverified",
-        running: c.state === "running", source: "runtime", detail: c.reason || (c.state === "stopped" ? "Stopped" : ""), exitCode: c.exit ?? undefined };
-      return <VerificationStep activity={item} check={check} taskId={props.taskId} state={props.state} stateKey={props.row.id + ":command:" + item.sequence} />;
-    }}</For>
+    <Show when={props.summary} fallback={<VerificationCommands items={items()} taskId={props.taskId} scope={props.row.id} state={props.state} />}>
+      {summary => <DeferredVerification summary={summary()} taskId={props.taskId} scope={props.row.id} state={props.state} />}
+    </Show>
   </ActivityDisclosure>;
+}
+
+function DeferredVerification(props: {summary: VerificationRunSummary; taskId: string; scope: string; state: OpenState}) {
+  const ws = useWs();
+  const fetchPage = (cursor?: string) => ws.store.readVerificationRun!(props.taskId, props.summary.runId, cursor);
+  const read = createActivityRead(() => fetchPage(), () => props.summary.state === "running",
+    () => JSON.stringify([props.summary.count, props.summary.state]));
+  const [pages, setPages] = createSignal<Activity[]>([]);
+  const [cursor, setCursor] = createSignal<string | null>();
+  const next = () => cursor() === undefined ? read.detail()?.nextCursor : cursor();
+  const [busy, setBusy] = createSignal(false), [error, setError] = createSignal(false);
+  const visited = new Set<string>();
+  let disposed = false;
+  onCleanup(() => { disposed = true; });
+  const more = async () => {
+    const current = next();
+    if (!current || busy()) return;
+    setBusy(true); setError(false);
+    try {
+      const page = await fetchPage(current);
+      if (disposed) return;
+      if (page.nextCursor && (page.nextCursor === current || visited.has(page.nextCursor))) throw new Error("Repeated cursor.");
+      visited.add(current);
+      setPages(rows => [...rows, ...page.commands]);
+      setCursor(page.nextCursor);
+    } catch { if (!disposed) setError(true); }
+    finally { if (!disposed) setBusy(false); }
+  };
+  const items = createMemo(() => [...new Map([...pages(), ...(read.detail()?.commands ?? [])].map(item => [item.sequence, item])).values()]
+    .sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.sequence - b.sequence));
+  return <ActivityRead read={read}>{() => <>
+    <VerificationCommands items={items()} taskId={props.taskId} scope={props.scope} state={props.state} />
+    <Show when={next()}><button type="button" class="lnk attempt-earlier" disabled={busy()} onClick={() => void more()}>
+      {busy() ? "Loading more commands…" : error() ? "Retry loading commands" : "Show more commands"}
+    </button></Show>
+    <Show when={error()}><div role="alert" class="attempt-empty">More commands could not be loaded.</div></Show>
+  </>}</ActivityRead>;
+}
+
+function VerificationCommands(props: {items: Activity[]; taskId: string; scope: string; state: OpenState}) {
+  return <Show when={props.items.length} fallback={<p class="attempt-empty">Command details are unavailable for this run.</p>}><Keyed each={props.items} by={item => String(item.sequence)}>{item => {
+      const c = () => item().command!;
+      const check = (): Check => {
+        const { exit, reason, state } = c();
+        return { name: item().text, outcome: exit === null && reason === "native_verification_sandbox_unavailable" ? "not_run"
+          : state === "passed" || state === "failed" ? state : "unverified", running: state === "running",
+          source: "runtime", detail: reason || (state === "stopped" ? "Stopped" : ""), exitCode: exit ?? undefined };
+      };
+      return <VerificationStep activity={item()} check={check()} taskId={props.taskId} state={props.state} stateKey={props.scope + ":command:" + item().sequence} />;
+    }}</Keyed></Show>;
 }
 
 function ActivityDisclosure(props: { class: string; workerId?: string; label: string; name: string; to?: Route; route?: string | null;

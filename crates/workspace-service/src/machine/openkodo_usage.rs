@@ -1,0 +1,463 @@
+//! OpenKodo subscription observations, independent of engine token and wallet accounting.
+use super::config_action::opencode_engine::{
+    provider_id, read_native_owner_configuration, substitute, NATIVE_OWNER_FILES,
+};
+use crate::{
+    config_read_model::{usage_refresh::write_private, usage_windows},
+    native_routes::{read, RouteEnvironment},
+};
+use cortex_core::store::locks::{private_directory, AccessLock};
+use reqwest::{header, Client, StatusCode, Url};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, SystemTime},
+};
+
+#[cfg(test)]
+#[path = "openkodo_usage_tests.rs"]
+pub(crate) mod tests;
+
+const ENDPOINT: &str = "https://api.openkodo.ai/api/plugin/usage";
+const POLL: f64 = 60.0;
+const MAX_AGE: f64 = 180.0;
+const TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_BODY: usize = 64 * 1024;
+const TARGET_PREFIX: &str = "openkodo:";
+const WINDOWS: [(&str, &str, &str, u64); 3] = [
+    ("monthly", "plan_used_pct", "period_end", 0),
+    ("five_hour", "window_5h_used_pct", "resets_5h_at", 300),
+    ("seven_day", "window_7d_used_pct", "resets_7d_at", 10080),
+];
+
+fn trusted_base(s: &str) -> bool {
+    Url::parse(s).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("api.openkodo.ai")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+pub(crate) struct Provider {
+    pub id: String,
+    credential: Option<Credential>,
+}
+struct Credential {
+    // No Debug, serde or error forwarding: only the request's sensitive header sees this value.
+    bearer: header::HeaderValue,
+    target: String,
+}
+impl Credential {
+    fn new(key: &str) -> Option<Self> {
+        // Do not turn arbitrary file content, OAuth or another provider's key into a Bearer value.
+        let token = key.strip_prefix("ok_live_")?;
+        if token.is_empty()
+            || token.len() > 512
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        let mut bearer = header::HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
+        bearer.set_sensitive(true);
+        // Only private cache filenames contain this digest. Exact-key aliases of this
+        // fixed origin share a cadence and an account observation.
+        let mut hash = Sha256::new();
+        hash.update(ENDPOINT.as_bytes());
+        hash.update([0]);
+        hash.update(key.as_bytes());
+        Some(Self {
+            bearer,
+            target: format!("{TARGET_PREFIX}{:x}", hash.finalize()),
+        })
+    }
+}
+
+/// Read the native OpenCode 2 global layer using the existing catalogue parser.
+/// ACP disables project config and launches with an allowlisted
+/// environment; do not treat a service-only secret env var as an ACP credential.
+/// The credential database and dynamically authored plugin routes are not read.
+pub(crate) fn providers(home: &Path) -> Vec<Provider> {
+    let dir = home.join(".config/opencode");
+    let (config, problems) = read_native_owner_configuration(&dir);
+    if !problems.is_empty()
+        || NATIVE_OWNER_FILES.iter().any(|name| {
+            Path::new("/etc/opencode")
+                .join(name)
+                .try_exists()
+                .unwrap_or(true)
+        })
+        || [dir.as_path(), Path::new("/etc/opencode")]
+            .into_iter()
+            .any(|root| {
+                ["plugins", "plugin"].into_iter().any(|name| {
+                    match std::fs::read_dir(root.join(name)) {
+                        Ok(mut entries) => entries.next().is_some(),
+                        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                    }
+                })
+            })
+    {
+        return vec![];
+    }
+    extract(&config, home, &dir)
+}
+
+fn extract(config: &Map<String, Value>, home: &Path, dir: &Path) -> Vec<Provider> {
+    fn list<'a>(config: &'a Map<String, Value>, key: &str) -> Option<Option<&'a Vec<Value>>> {
+        match config.get(key) {
+            None => Some(None),
+            Some(v) => {
+                Some(Some(v.as_array().filter(|a| {
+                    a.iter().all(|v| v.as_str().is_some_and(provider_id))
+                })?))
+            }
+        }
+    }
+    let (Some(allow), Some(deny)) = (
+        list(config, "enabled_providers"),
+        list(config, "disabled_providers"),
+    ) else {
+        return vec![];
+    };
+    let tables = [("providers", "settings"), ("provider", "options")];
+    if tables
+        .iter()
+        .any(|(t, _)| config.get(*t).is_some_and(|v| !v.is_object()))
+    {
+        return vec![];
+    }
+    let mut matched = Vec::new();
+    for (table, options) in tables {
+        let Some(entries) = config.get(table).and_then(Value::as_object) else {
+            continue;
+        };
+        for (id, provider) in entries {
+            if !provider_id(id)
+                || deny.is_some_and(|a| a.iter().any(|v| v == id))
+                || allow.is_some_and(|a| !a.iter().any(|v| v == id))
+                // No guess about keys or options across conflicting legacy/native entries.
+                || config.get(if table == "provider" { "providers" } else { "provider" })
+                    .is_some_and(|v| v.get(id).is_some())
+            {
+                continue;
+            }
+            if provider.get("enabled") == Some(&Value::Bool(false))
+                || !provider[options]["baseURL"]
+                    .as_str()
+                    .is_some_and(trusted_base)
+            {
+                continue;
+            }
+            // Only a supported OpenAI-compatible provider with ordinary config auth.
+            // Provider/model header, transport and endpoint overrides are not inferred.
+            let package = if table == "providers" {
+                provider["package"] == "@opencode/ai/providers/openai-compatible"
+                    || provider["package"] == "@opencode/ai/providers/openai"
+            } else {
+                provider["npm"] == "@ai-sdk/openai-compatible"
+                    || provider["npm"] == "@ai-sdk/openai"
+            };
+            let safe_setting = |key: &str| matches!(key, "apiKey" | "baseURL" | "timeout" | "name");
+            let overrides = provider.get("headers").is_some()
+                || provider.get("api").is_some()
+                || provider[options]
+                    .as_object()
+                    .is_none_or(|o| o.keys().any(|k| !safe_setting(k)))
+                || provider.get("models").is_some_and(|v| {
+                    v.as_object()
+                        .is_none_or(|models| models.values().any(has_model_override))
+                });
+            let credential = if package && !overrides {
+                provider[options]["apiKey"].as_str().and_then(|raw| {
+                    if raw.contains("{env:") {
+                        return None;
+                    }
+                    substitute(raw, home, dir, &BTreeMap::new())
+                        .ok()
+                        .and_then(|key| Credential::new(&key))
+                })
+            } else {
+                None
+            };
+            matched.push(Provider {
+                id: id.clone(),
+                credential,
+            });
+        }
+    }
+    matched.sort_by(|a, b| a.id.cmp(&b.id));
+    matched
+}
+
+fn has_model_override(model: &Value) -> bool {
+    model.as_object().is_none_or(|m| {
+        m.iter().any(|(name, value)| match name.as_str() {
+            "variants" => value
+                .as_object()
+                .is_none_or(|v| v.values().any(has_model_override)),
+            "api" | "provider" | "settings" | "options" | "headers" | "apiKey" | "baseURL"
+            | "package" | "npm" | "transport" | "endpoint" => true,
+            _ => false,
+        })
+    })
+}
+
+pub(crate) fn active_connection(record: &Value) -> bool {
+    record["engine"] == "opencode"
+        && record["qualified"] == true
+        && record["state"] == "configured"
+        && record["auth_mode"] == "native_account"
+}
+
+pub(crate) fn targets(env: &RouteEnvironment, registry: &Value) -> Vec<Provider> {
+    if !registry["connections"]
+        .as_object()
+        .is_some_and(|r| r.values().any(active_connection))
+    {
+        return vec![];
+    }
+    providers(&env.home)
+}
+
+impl Provider {
+    pub(crate) fn target(&self) -> Option<&str> {
+        self.credential.as_ref().map(|c| c.target.as_str())
+    }
+    pub(crate) fn windows(&self, state: &Path, now: f64) -> Value {
+        let Some(cache) = self
+            .credential
+            .as_ref()
+            .and_then(|c| cached(state, &c.target))
+        else {
+            return json!({});
+        };
+        if !cache["observed_at"]
+            .as_f64()
+            .is_some_and(|at| (0.0..MAX_AGE).contains(&(now - at)))
+        {
+            return json!({});
+        }
+        // Filter each window independently. The cache's scheduling metadata never
+        // reaches the settings/Routing projection.
+        Value::Object(
+            WINDOWS
+                .into_iter()
+                .filter_map(|(name, _, _, _)| {
+                    let item = &cache["windows"][name];
+                    item["resets_at"].as_f64().filter(|at| *at > now)?;
+                    percent(&item["used"])?;
+                    Some((name.into(), item.clone()))
+                })
+                .collect(),
+        )
+    }
+    pub(crate) fn usage_record(&self, state: &Path, now: f64) -> Value {
+        json!({
+            "id":self.id,"engine":"openkodo",
+            "windows":usage_windows("openkodo", &self.windows(state, now), now)
+        })
+    }
+}
+
+fn cache_path(state: &Path, target: &str) -> PathBuf {
+    let suffix = target
+        .strip_prefix(TARGET_PREFIX)
+        .expect("internal OpenKodo target");
+    state
+        .join("cortex/quota/openkodo")
+        .join(format!("{suffix}.json"))
+}
+fn cached(state: &Path, target: &str) -> Option<Value> {
+    read(&cache_path(state, target), true)
+        .ok()
+        .flatten()
+        .filter(Value::is_object)
+}
+pub(super) fn is_target(id: &str) -> bool {
+    id.starts_with(TARGET_PREFIX)
+}
+fn not_due(cache: &Value, now: f64) -> bool {
+    cache["next_at"].as_f64().is_some_and(|at| now < at)
+}
+pub(super) fn due(state: &Path, target: &str, now: f64) -> bool {
+    !cached(state, target).is_some_and(|cache| not_due(&cache, now))
+}
+fn now() -> Option<f64> {
+    Some(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?
+            .as_secs_f64(),
+    )
+}
+
+pub(super) fn refresh(env: &RouteEnvironment, provider: &Provider, stop: &AtomicBool) {
+    if let Some(credential) = &provider.credential {
+        let _ = refresh_with(&env.state, &credential.target, now, || {
+            if stop.load(Ordering::SeqCst) {
+                return Observed::Failed;
+            }
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return Observed::Failed;
+            };
+            runtime.block_on(async {
+                let Some(client) = client(true) else {
+                    return Observed::Failed;
+                };
+                fetch(&client, ENDPOINT, &credential.bearer).await
+            })
+        });
+    }
+}
+
+fn refresh_with(
+    state: &Path,
+    target: &str,
+    clock: impl Fn() -> Option<f64>,
+    get: impl FnOnce() -> Observed,
+) -> Option<()> {
+    for sub in ["cortex", "cortex/quota", "cortex/quota/openkodo"] {
+        private_directory(&state.join(sub), true).ok()?;
+    }
+    let path = cache_path(state, target);
+    let _lock =
+        AccessLock::acquire(&path.with_extension("lock"), true, true, Duration::ZERO).ok()?;
+    let start = clock()?;
+    let mut cache = read(&path, true).ok()?.unwrap_or(json!({}));
+    if !cache.is_object() || not_due(&cache, start) {
+        return None;
+    }
+    // Reserve the cadence before sending, including crash/timeout/failure paths.
+    cache["next_at"] = json!(start + POLL);
+    write_private(&path, &cache).ok()?;
+    let result = get();
+    let received = clock()?.max(start);
+    match result {
+        Observed::Windows(windows) => {
+            let Some(windows) = parse(&windows, received) else {
+                return None;
+            };
+            cache["windows"] = Value::Object(windows);
+            cache["observed_at"] = json!(received);
+        }
+        Observed::Backoff(seconds) => {
+            cache["next_at"] = json!((received + seconds).max(start + POLL));
+        }
+        Observed::Failed => return None,
+    }
+    write_private(&path, &cache).ok()
+}
+
+fn client(https_only: bool) -> Option<Client> {
+    // reqwest's no-provider feature uses the application's rustls crypto provider.
+    // Install ring before the first construction unless another initializer won.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    Client::builder()
+        .https_only(https_only)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .timeout(TIMEOUT)
+        .build()
+        .ok()
+}
+enum Observed {
+    Windows(Value),
+    Backoff(f64),
+    Failed,
+}
+fn retry_seconds(header: &header::HeaderValue, received: SystemTime) -> Option<f64> {
+    let text = header.to_str().ok()?;
+    if !text.is_empty() && text.bytes().all(|v| v.is_ascii_digit()) {
+        // Overflow is a huge interval, not grounds for early retry.
+        return Some(text.parse::<u64>().unwrap_or(u64::MAX) as f64);
+    }
+    Some(
+        httpdate::parse_http_date(text)
+            .ok()?
+            .duration_since(received)
+            .unwrap_or_default()
+            .as_secs_f64(),
+    )
+}
+async fn fetch(client: &Client, url: &str, bearer: &header::HeaderValue) -> Observed {
+    let Ok(mut response) = client
+        .get(url)
+        .header(header::AUTHORIZATION, bearer.clone())
+        .send()
+        .await
+    else {
+        return Observed::Failed;
+    };
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        return Observed::Backoff(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|h| retry_seconds(h, SystemTime::now()))
+                .unwrap_or(POLL),
+        );
+    }
+    if response.status() != StatusCode::OK
+        || response
+            .content_length()
+            .is_some_and(|n| n > MAX_BODY as u64)
+    {
+        return Observed::Failed;
+    }
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_BODY - body.len() => {
+                body.extend_from_slice(&chunk)
+            }
+            Ok(None) => break,
+            _ => return Observed::Failed,
+        }
+    }
+    serde_json::from_slice(&body).map_or(Observed::Failed, Observed::Windows)
+}
+fn percent(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|n| (0.0..=100.0).contains(n))
+}
+fn parse(response: &Value, at: f64) -> Option<Map<String, Value>> {
+    if response["api_version"].as_u64() != Some(1) {
+        return None;
+    }
+    Some(
+        WINDOWS
+            .into_iter()
+            .filter_map(|(name, used, reset, minutes)| {
+                let used = percent(&response[used])?;
+                let reset = crate::native_routes::quota::timestamp(response[reset].as_str()?)?;
+                let max = if minutes == 0 {
+                    32.0 * 86400.0
+                } else {
+                    minutes as f64 * 60.0 + POLL
+                };
+                if !(0.0 < reset - at && reset - at <= max) {
+                    return None;
+                }
+                let mut item = json!({"used":used,"resets_at":reset,"observed_at":at});
+                if minutes > 0 {
+                    item["window_minutes"] = json!(minutes);
+                }
+                Some((name.into(), item))
+            })
+            .collect(),
+    )
+}

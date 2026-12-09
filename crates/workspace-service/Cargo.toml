@@ -62,6 +62,10 @@ libc = "=0.2.191"
 portable-pty = "=0.9.0"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }
 futures = "=0.3.34"
+# Bounded authenticated OpenKodo quota read; no proxy, redirects or retries.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring"] }
+httpdate = "=1.0.3"
 
 [dev-dependencies]
 tokio = { version = "=1.54.1", features = ["test-util"] }

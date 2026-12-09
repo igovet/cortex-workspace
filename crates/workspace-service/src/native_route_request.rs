@@ -262,7 +262,10 @@ impl State {
     /// since: the first route is chosen again under the current strategy.
     pub(crate) fn needs_reselection(&self) -> bool {
         self.auto
-            && matches!(self.resolution["source"].as_str(), Some("auto" | "auto_fallback"))
+            && matches!(
+                self.resolution["source"].as_str(),
+                Some("auto" | "auto_fallback")
+            )
             && (self.resolution["strategy"].as_str() != Some(self.strategy.as_str())
                 || self.resolution["adaptive_escalation"].as_bool() != Some(self.adaptive))
     }
@@ -434,7 +437,9 @@ pub(crate) fn contradiction(db: &Connection, task: &str) -> CoreResult<Option<St
             if check["evidence_strength"] != "verified" {
                 continue;
             }
-            let entry = seen.entry((digest.to_owned(), name.to_owned())).or_default();
+            let entry = seen
+                .entry((digest.to_owned(), name.to_owned()))
+                .or_default();
             match check["outcome"].as_str() {
                 Some("passed") => entry.0.push(assignment.clone()),
                 Some("failed")
@@ -491,7 +496,13 @@ pub(crate) fn trigger(state: &State) -> Option<&'static str> {
     let low_confidence = state.resolution["classification"]["confidence"]
         .as_f64()
         .is_some_and(|c| c < auto::LOW_CONFIDENCE);
-    let armed = |threshold: i64| if low_confidence { (threshold - 1).max(1) } else { threshold };
+    let armed = |threshold: i64| {
+        if low_confidence {
+            (threshold - 1).max(1)
+        } else {
+            threshold
+        }
+    };
     let plans = if state.strategy == Strategy::Quality {
         PLAN_REFUSALS_QUALITY
     } else {
@@ -568,7 +579,10 @@ pub(crate) fn counts_as_plan_refusal(code: &str) -> bool {
     !(code.starts_with("native_")
         || code.starts_with("channel_")
         || code.starts_with("gateway_")
-        || matches!(code, "tool_refused" | "invalid_request_key" | "request_key_conflict"))
+        || matches!(
+            code,
+            "tool_refused" | "invalid_request_key" | "request_key_conflict"
+        ))
 }
 
 /// The recorded reply of an earlier call with this key. With `args` (the
@@ -737,7 +751,10 @@ async fn execute_once(
         Some(routes) => routes.coordinator_escalation(&root, &ask),
         None => Err(CoreError::Refused("route_escalation_unavailable")),
     };
-    let key = arguments["request_key"].as_str().unwrap_or_default().to_owned();
+    let key = arguments["request_key"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let (c, args) = (credential, arguments);
     executor
         .write(move |db| {
@@ -921,7 +938,14 @@ mod tests {
                 event(db, PLAN_REFUSED, json!({"code":"b"}));
                 event(db, PLAN_REFUSED, json!({"code":"c"}));
                 assert_eq!(trigger(&state(db, "t")?), Some("plan_refusals"));
-                refuse_tx(db, "t", "already_at_ceiling", "runtime", json!({"trigger":"plan_refusals"})).unwrap();
+                refuse_tx(
+                    db,
+                    "t",
+                    "already_at_ceiling",
+                    "runtime",
+                    json!({"trigger":"plan_refusals"}),
+                )
+                .unwrap();
                 assert_eq!(trigger(&state(db, "t")?), None);
                 Ok(())
             })
@@ -969,9 +993,17 @@ mod tests {
                 assert_eq!(trigger(&state(db, "t")?), Some("failed_verification"));
                 event(db, "VERIFICATION_PASSED", json!({"revision":3}));
                 assert_eq!(trigger(&state(db, "t")?), None);
-                event(db, "AUTOMATIC_CONTINUATION", json!({"strategy":"repair","count":1}));
+                event(
+                    db,
+                    "AUTOMATIC_CONTINUATION",
+                    json!({"strategy":"repair","count":1}),
+                );
                 assert_eq!(trigger(&state(db, "t")?), None);
-                event(db, "AUTOMATIC_CONTINUATION", json!({"strategy":"escalate_route","count":2}));
+                event(
+                    db,
+                    "AUTOMATIC_CONTINUATION",
+                    json!({"strategy":"escalate_route","count":2}),
+                );
                 assert_eq!(trigger(&state(db, "t")?), Some("fix_loop_escalated"));
                 Ok(())
             })
@@ -987,17 +1019,28 @@ mod tests {
             .write(|db| {
                 settings(db, "auto", "balanced", true);
                 resolved(db, 0.9);
-                event(db, REQUESTED, json!({"requested_by":"coordinator","request_key":"k",
-                    "reply":{"decision":"accepted"},"pin":{"route_id":"xr_b"}}));
+                event(
+                    db,
+                    REQUESTED,
+                    json!({"requested_by":"coordinator","request_key":"k",
+                    "reply":{"decision":"accepted"},"pin":{"route_id":"xr_b"}}),
+                );
                 let s = state(db, "t")?;
                 assert!(s.pending.is_some());
                 assert_eq!(pre_check(&s), Err("request_pending"));
                 assert_eq!(trigger(&s), None);
-                assert_eq!(replay(db, "t", "k", None)?, Some(json!({"decision":"accepted"})));
+                assert_eq!(
+                    replay(db, "t", "k", None)?,
+                    Some(json!({"decision":"accepted"}))
+                );
                 assert_eq!(replay(db, "t", "other", None)?, None);
-                event(db, ESCALATED, json!({"auto":true,"kind":"effort","pin":{"route_id":"xr_b",
+                event(
+                    db,
+                    ESCALATED,
+                    json!({"auto":true,"kind":"effort","pin":{"route_id":"xr_b",
                     "parameters":{"thought_level":"xhigh"},
-                    "resolution":{"source":"escalation","selection":{"effort":"xhigh"}}}}));
+                    "resolution":{"source":"escalation","selection":{"effort":"xhigh"}}}}),
+                );
                 let s = state(db, "t")?;
                 assert!(s.pending.is_none());
                 assert_eq!(s.prior_changes, 1);
@@ -1017,8 +1060,12 @@ mod tests {
             .write(|db| {
                 settings(db, "auto", "balanced", true);
                 resolved(db, 0.9);
-                event(db, ESCALATED, json!({"auto":true,"kind":"model","pin":{"route_id":"xr_b",
-                    "parameters":{},"resolution":{"source":"escalation"}}}));
+                event(
+                    db,
+                    ESCALATED,
+                    json!({"auto":true,"kind":"model","pin":{"route_id":"xr_b",
+                    "parameters":{},"resolution":{"source":"escalation"}}}),
+                );
                 // The owner changes only the strategy: the escalation stays.
                 settings(db, "auto", "quality", true);
                 assert!(latest_auto_escalation(db, "t")?.is_some());
@@ -1043,7 +1090,11 @@ mod tests {
                 settings(db, "auto", "balanced", true);
                 resolved(db, 0.9);
                 assert!(!state(db, "t")?.stale);
-                event(db, ESCALATED, json!({"pin":{"route_id":"xr_other"},"reason":"native_turn_degenerate"}));
+                event(
+                    db,
+                    ESCALATED,
+                    json!({"pin":{"route_id":"xr_other"},"reason":"native_turn_degenerate"}),
+                );
                 let s = state(db, "t")?;
                 assert!(s.stale);
                 assert_eq!(pre_check(&s), Err("route_unavailable"));
@@ -1109,11 +1160,20 @@ mod tests {
         // Ordinary disagreement or absent evidence promotes nothing.
         for (a, b) in [
             // another digest: a different state of the checkout
-            (check("unit tests", "passed", "d1"), check("unit tests", "failed", "d2")),
+            (
+                check("unit tests", "passed", "d1"),
+                check("unit tests", "failed", "d2"),
+            ),
             // another check
-            (check("unit tests", "passed", "d1"), check("lint", "failed", "d1")),
+            (
+                check("unit tests", "passed", "d1"),
+                check("lint", "failed", "d1"),
+            ),
             // the same outcome
-            (check("unit tests", "passed", "d1"), check("unit tests", "passed", "d1")),
+            (
+                check("unit tests", "passed", "d1"),
+                check("unit tests", "passed", "d1"),
+            ),
             // an unverified claim
             (check("unit tests", "passed", "d1"), {
                 let mut c = check("unit tests", "failed", "d1");
@@ -1143,7 +1203,12 @@ mod tests {
                 settings(db, "auto", "balanced", true);
                 resolved(db, 0.9);
                 db.execute("UPDATE runtime_tasks SET revision=1 WHERE task_id='t'", [])?;
-                node(db, "a", "asg-a", vec![check("x", "passed", "d"), check("x", "failed", "d")]);
+                node(
+                    db,
+                    "a",
+                    "asg-a",
+                    vec![check("x", "passed", "d"), check("x", "failed", "d")],
+                );
                 assert_eq!(state(db, "t")?.contradiction, None);
                 Ok(())
             })
@@ -1163,9 +1228,14 @@ mod tests {
                 node(db, "a", "asg-a", vec![check("unit", "passed", "d1")]);
                 node(db, "b", "asg-b", vec![check("unit", "failed", "d1")]);
                 let fingerprint = state(db, "t")?.contradiction.expect("contradiction");
-                refuse_tx(db, "t", "already_at_ceiling", "runtime",
-                    json!({"trigger":"contradictory_results","contradiction":fingerprint}))
-                    .unwrap();
+                refuse_tx(
+                    db,
+                    "t",
+                    "already_at_ceiling",
+                    "runtime",
+                    json!({"trigger":"contradictory_results","contradiction":fingerprint}),
+                )
+                .unwrap();
                 let s = state(db, "t")?;
                 assert_eq!(s.contradiction, None);
                 assert_eq!(trigger(&s), None);
@@ -1216,10 +1286,19 @@ mod tests {
             .write(|db| {
                 settings(db, "auto", "balanced", true);
                 resolved(db, 0.9);
-                let first = normalized(&json!({"target":"effort","reason":"wider","evidence":["r_aaaaaaaaaaaa"]}));
-                event(db, REFUSED, json!({"requested_by":"coordinator","request_key":"k",
-                    "reply":{"decision":"refused"},"args":first}));
-                assert_eq!(replay(db, "t", "k", Some(&first))?, Some(json!({"decision":"refused"})));
+                let first = normalized(
+                    &json!({"target":"effort","reason":"wider","evidence":["r_aaaaaaaaaaaa"]}),
+                );
+                event(
+                    db,
+                    REFUSED,
+                    json!({"requested_by":"coordinator","request_key":"k",
+                    "reply":{"decision":"refused"},"args":first}),
+                );
+                assert_eq!(
+                    replay(db, "t", "k", Some(&first))?,
+                    Some(json!({"decision":"refused"}))
+                );
                 let changed = normalized(&json!({"target":"model","reason":"wider"}));
                 assert_eq!(
                     replay(db, "t", "k", Some(&changed)).unwrap_err().code(),
@@ -1248,8 +1327,12 @@ mod tests {
                 // A route move since the decision changes it too.
                 settings(db, "auto", "balanced", true);
                 assert_eq!(state(db, "t")?.basis(), decided);
-                event(db, ESCALATED, json!({"auto":true,"kind":"effort","pin":{"route_id":"xr_b",
-                    "parameters":{},"resolution":{"source":"escalation"}}}));
+                event(
+                    db,
+                    ESCALATED,
+                    json!({"auto":true,"kind":"effort","pin":{"route_id":"xr_b",
+                    "parameters":{},"resolution":{"source":"escalation"}}}),
+                );
                 assert_ne!(state(db, "t")?.basis(), decided);
                 Ok(())
             })
@@ -1265,7 +1348,11 @@ mod tests {
             .write(|db| {
                 // A manual task's pin carries no Auto resolution.
                 settings(db, "manual", "balanced", true);
-                event(db, "NATIVE_COORDINATOR_ROUTE", json!({"route_id":"xr_m","parameters":{}}));
+                event(
+                    db,
+                    "NATIVE_COORDINATOR_ROUTE",
+                    json!({"route_id":"xr_m","parameters":{}}),
+                );
                 settings(db, "auto", "balanced", true);
                 assert!(state(db, "t")?.needs_resolution());
                 // An Auto resolution from before a manual period is not reused either.
@@ -1283,8 +1370,12 @@ mod tests {
                 settings(db, "auto", "quality", true);
                 assert!(state(db, "t")?.needs_reselection());
                 // An unfinished classification is also unresolved.
-                event(db, "NATIVE_COORDINATOR_ROUTE", json!({"route_id":"xr_a","parameters":{},
-                    "resolution":{"source":"auto_provisional","strategy":"quality"}}));
+                event(
+                    db,
+                    "NATIVE_COORDINATOR_ROUTE",
+                    json!({"route_id":"xr_a","parameters":{},
+                    "resolution":{"source":"auto_provisional","strategy":"quality"}}),
+                );
                 assert!(state(db, "t")?.needs_resolution());
                 // The generation moves with every settings event.
                 let before = settings_generation(db, "t")?;

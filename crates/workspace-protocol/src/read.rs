@@ -42,6 +42,25 @@ pub struct TaskProjection {
     pub description_preview: Option<String>,
 }
 
+pub const CHECKOUT_WAIT_WORK_CONTINUES: &str = "checkout_wait_work_continues";
+pub const CHECKOUT_WAIT_NO_ACTIVE_WORK: &str = "checkout_wait_no_active_work";
+
+impl TaskProjection {
+    /// During a checkout wait, whether a current worker is still executing independently.
+    /// Legacy cards and cards outside a checkout wait omit both codes.
+    pub fn checkout_wait_work_continues(&self) -> Option<bool> {
+        let has = |code| self.warnings.iter().any(|warning| warning == code);
+        match (
+            has(CHECKOUT_WAIT_WORK_CONTINUES),
+            has(CHECKOUT_WAIT_NO_ACTIVE_WORK),
+        ) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrchestrationWait {

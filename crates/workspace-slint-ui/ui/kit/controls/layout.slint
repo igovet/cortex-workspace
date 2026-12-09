@@ -299,8 +299,11 @@ export component KitError inherits KitHelp {
 }
 
 // .set-main / .set-in: caller hosts the scroll surface and supplies the sections.
+// `page-surface` follows page-surfaces.css, which the webview's settings pages use: a
+// 24 px top padding and 16 px between the title block and the groups.
 export component KitSettingsForm inherits Rectangle {
     in property <bool> wide: false;
+    in property <bool> page-surface: false;
     min-height: body.min-height;
     preferred-height: body.preferred-height;
     accessible-role: form;
@@ -309,9 +312,9 @@ export component KitSettingsForm inherits Rectangle {
         x: (root.width - self.width) / 2;
         width: max(0px, min(root.width - 2 * Metrics.settings-inline-padding,
             root.wide ? Metrics.settings-wide-width : Metrics.settings-form-width));
-        padding-top: Metrics.settings-top-padding;
+        padding-top: root.page-surface ? 24px : Metrics.settings-top-padding;
         padding-bottom: Metrics.settings-bottom-padding;
-        spacing: Metrics.inset;
+        spacing: root.page-surface ? 16px : Metrics.inset;
         alignment: start;
         @children
     }
@@ -322,6 +325,14 @@ export component KitSettingsSection inherits VerticalLayout {
     in property <string> description;
     in property <string> recommendation;
     in property <bool> touch-layout: false;
+    // page-surfaces.css / workspace.css `.set-in { --inset: 0 }`: a settings page's group
+    // heading starts at the page title's edge, not 12 px in.
+    in property <bool> page-surface: false;
+    // `SetH` count (`.l-sect` count at the heading's end) and the help mark (`Hint`,
+    // `.ws-hint`: a 16 px circle with "?"); `hint` is its words, `hint-label` its name.
+    in property <string> count;
+    in property <string> hint;
+    in property <string> hint-label;
     // .set-wrap .set-grp: an 8 px grid gap between the heading, the lead and the rows.
     spacing: Metrics.group-gap;
     alignment: start;
@@ -334,8 +345,9 @@ export component KitSettingsSection inherits VerticalLayout {
         padding-top: 6px;
         spacing: Metrics.group-gap - 2px;
         HorizontalLayout {
-            padding-left: Metrics.inset;
-            padding-right: Metrics.inset;
+            padding-left: root.page-surface ? 0px : Metrics.inset;
+            padding-right: root.page-surface ? 0px : Metrics.inset;
+            spacing: 8px;
             min-height: Typography.fit(root.touch-layout ? Metrics.phone-section-height : Metrics.section-height);
             // Webview parity: .l-sect-t is `overflow: hidden`, so its line box clips what
             // reaches below it (the tails of Charter's p, g and y). Drawing whole letters
@@ -362,6 +374,39 @@ export component KitSettingsSection inherits VerticalLayout {
                     }
                 }
             }
+            if root.count != "": Text {
+                horizontal-stretch: 0;
+                text: root.count;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: Theme.secondary;
+                vertical-alignment: center;
+            }
+            if root.hint-label != "": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.control-line;
+                    background: Theme.input-surface;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: @tr("Help: {}", root.hint-label);
+                    accessible-description: root.hint;
+                    Text {
+                        text: "?";
+                        font-family: Typography.ui-family;
+                        font-size: Typography.small-size;
+                        font-weight: Typography.control-weight;
+                        color: Theme.secondary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+            }
         }
         if root.description != "": Text {
             text: root.description;
@@ -377,53 +422,77 @@ export component KitSettingsSection inherits VerticalLayout {
 }
 
 // Srow: the copy is separate from controls, so a reason never resizes the control itself.
+// `page-surface` follows page-surfaces.css `.set-in .srow`, which the webview's settings
+// pages use: 12 px 8 px padding, a 15 px title and 14 px details at a 1.45 line height,
+// the details 3 px below the title.
 export component KitSettingsRow inherits Rectangle {
     in property <string> title;
     in property <string> description;
     in property <string> recommendation;
     in property <string> disabled-reason;
     in property <bool> first: false;
+    in property <bool> page-surface: false;
+    // workspace.css `@container page (max-width: 560px) .srow`: the name and description,
+    // then the control on the next line at the start edge (the grid's 4 px row gap),
+    // never a word a line beside it. The host sets it from the page's width.
+    in property <bool> stacked: false;
     // .srow is border-box: the 1 px top line is inside the 48 px row and above its padding.
     private property <length> line: root.first ? 0px : 1px;
-    min-height: max(Typography.fit(Metrics.settings-row-height), band.min-height + line);
+    private property <length> pad-inline: root.page-surface ? 8px : Metrics.settings-row-inline-padding;
+    private property <length> pad-block: root.page-surface ? 12px : Metrics.settings-row-block-padding;
+    private property <length> ctl-width: ctl.preferred-width;
+    private property <length> ctl-height: ctl.preferred-height;
+    private property <length> inner: max(0px, root.width - 2 * root.pad-inline);
+    private property <length> body: root.stacked
+        ? copy.preferred-height + (root.ctl-height > 0 ? 4px + root.ctl-height : 0px)
+        : max(copy.preferred-height, root.ctl-height);
+    min-height: max(Typography.fit(Metrics.settings-row-height), root.body + 2 * root.pad-block + root.line);
     preferred-height: self.min-height;
 
     if !root.first: Rectangle { y: 0px; height: 1px; background: Theme.line; }
-    band := HorizontalLayout {
-        y: root.line;
-        height: root.height - root.line;
-        padding-left: Metrics.settings-row-inline-padding;
-        padding-right: self.padding-left;
-        padding-top: Metrics.settings-row-block-padding;
-        padding-bottom: self.padding-top;
-        spacing: Metrics.settings-row-column-gap;
-
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
+    // Side by side: the copy takes the room the auto-width control column leaves and both
+    // are centred in the row (.srow align-items: center). Stacked: one column.
+    copy := VerticalLayout {
+            x: root.pad-inline;
+            width: root.stacked ? root.inner
+                : max(0px, root.inner - root.ctl-width - (root.ctl-width > 0 ? Metrics.settings-row-column-gap : 0px));
+            height: self.preferred-height;
+            y: root.stacked ? root.line + root.pad-block
+                : root.line + (root.height - root.line - self.preferred-height) / 2;
+            spacing: root.page-surface && root.description != "" ? 3px : 0px;
             Text {
                 text: root.title;
                 font-family: Typography.ui-family;
-                font-size: Typography.section-size;
+                font-size: root.page-surface ? Typography.row-title-size : Typography.section-size;
                 font-weight: Typography.control-weight;
-                line-height-factor: KitSizing.line-factor(Typography.section-line-height, self.font-metrics.ascent, self.font-metrics.descent);
+                line-height-factor: KitSizing.line-factor(
+                    root.page-surface ? 1.45 * Typography.row-title-size : Typography.section-line-height,
+                    self.font-metrics.ascent, self.font-metrics.descent);
                 color: Theme.text;
                 wrap: word-wrap;
             }
-            if root.description != "": KitHelp { text: root.description; color: Theme.secondary; }
+            if root.description != "" && root.page-surface: Text {
+                text: root.description;
+                color: Theme.secondary;
+                font-family: Typography.ui-family;
+                font-size: Typography.detail-size;
+                line-height-factor: KitSizing.line-factor(1.45 * Typography.detail-size, self.font-metrics.ascent, self.font-metrics.descent);
+                wrap: word-wrap;
+            }
+            if root.description != "" && !root.page-surface: KitHelp { text: root.description; color: Theme.secondary; }
             if root.recommendation != "": KitHelp { text: @tr("Recommended: {}", root.recommendation); }
             if root.disabled-reason != "": KitReason { text: root.disabled-reason; }
-        }
-        // .srow .ctl: the auto-width grid column, controls aligned to the row's end.
-        HorizontalLayout {
-            horizontal-stretch: 0;
-            spacing: Metrics.control-gap;
-            alignment: end;
-            VerticalLayout {
-                alignment: center;
-                HorizontalLayout { spacing: Metrics.control-gap; @children }
-            }
-        }
+    }
+    // .srow .ctl: the auto-width grid column, controls aligned to the row's end; at the
+    // start edge below the copy when stacked.
+    ctl := HorizontalLayout {
+        spacing: Metrics.control-gap;
+        width: min(self.preferred-width, root.inner);
+        height: self.preferred-height;
+        x: root.stacked ? root.pad-inline : root.width - root.pad-inline - self.width;
+        y: root.stacked ? copy.y + copy.height + 4px
+            : root.line + (root.height - root.line - self.height) / 2;
+        @children
     }
 }
 

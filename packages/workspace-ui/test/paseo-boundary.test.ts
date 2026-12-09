@@ -7,6 +7,8 @@ import { expect, it } from "vitest";
 const at = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 const config = at("../tsconfig.json");
 
+// Building the whole program took 5.7 s under CPU contention. Allow about
+// twice that here without changing the deadline for the rest of the suite.
 it("the entire TypeScript program, including type-only imports and tests, excludes Paseo", () => {
   const loaded = ts.readConfigFile(config, ts.sys.readFile);
   expect(loaded.error).toBeUndefined();
@@ -16,7 +18,7 @@ it("the entire TypeScript program, including type-only imports and tests, exclud
   const files = program.getSourceFiles().map(file => file.fileName.replaceAll("\\", "/"));
   expect(files.some(file => file.includes("/workspace-ui/src/tool-names.ts"))).toBe(true);
   expect(files.filter(file => file.includes("/integrations/paseo/"))).toEqual([]);
-});
+}, 12_000);
 
 it("the self-contained Paseo distribution retains exactly the same pure presentation implementation", () => {
   // Paseo is installed as a standalone directory; keep its vendored pure files

@@ -23,13 +23,24 @@ fn every_bundled_font_directory_has_a_licence_and_a_readme_entry() {
         let fonts: Vec<&String> = files.iter().filter(|f| f.ends_with(".ttf")).collect();
         assert!(!fonts.is_empty(), "{name}: no .ttf file");
         assert!(
-            files.iter().any(|f| f.starts_with("LICENSE") || f.starts_with("OFL")),
+            files
+                .iter()
+                .any(|f| f.starts_with("LICENSE") || f.starts_with("OFL")),
             "{name}: no licence file next to the fonts"
         );
-        assert!(readme.contains(&format!("`{name}/`")), "{name}: not listed in the README table");
+        assert!(
+            readme.contains(&format!("`{name}/`")),
+            "{name}: not listed in the README table"
+        );
         for font in fonts {
-            assert!(readme.contains(font.as_str()), "{name}/{font}: not listed in the README");
+            assert!(
+                readme.contains(font.as_str()),
+                "{name}/{font}: not listed in the README"
+            );
         }
     }
-    assert_eq!(families, 5, "Inter, JetBrains Mono, Noto Sans, Noto Serif and Charter");
+    assert_eq!(
+        families, 5,
+        "Inter, JetBrains Mono, Noto Sans, Noto Serif and Charter"
+    );
 }

@@ -53,23 +53,21 @@ fn questions(
             })?.collect::<Result<Vec<_>,_>>()?;
     for record in &mut records {
         let id = record["question_id"].as_str().unwrap().to_owned();
-        let dedup: String = db.query_row(
-            "SELECT dedup_key FROM pending_questions WHERE task_id=? AND id=?",
-            (&i.task, &id),
-            |r| r.get(0),
+        let (dedup, authored): (String, Option<String>) = db.query_row(
+            "SELECT q.dedup_key,(SELECT json_extract(e.payload_json,'$.asked_by') FROM runtime_events e
+             WHERE e.task_id=q.task_id AND e.type='USER_QUESTION_REQUESTED' AND e.actor='runtime'
+               AND json_extract(e.payload_json,'$.question_id')=q.id
+               AND (q.dedup_key GLOB 'obstacle:*' OR
+                 (json_extract(e.payload_json,'$.asked_by')='coordinator' AND
+                  (json_type(e.payload_json,'$.consultation_request')='text' OR
+                   json_type(e.payload_json,'$.technical_recovery_request')='text')))
+             ORDER BY e.id DESC LIMIT 1)
+             FROM pending_questions q WHERE q.task_id=? AND q.id=?",
+            (&i.task, &id), |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if dedup.starts_with("obstacle:") {
-            let actor: Option<String> = db.query_row(
-                    "SELECT json_extract(payload_json,'$.asked_by') FROM runtime_events
-                     WHERE task_id=? AND type='USER_QUESTION_REQUESTED' AND json_extract(payload_json,'$.question_id')=?
-                     ORDER BY id DESC LIMIT 1",
-                    (&i.task,&id), |r|r.get::<_, Option<String>>(0),
-                ).optional()?.flatten();
-            if let Some(actor) = actor {
-                record["asked_by"] = json!(actor);
-            }
-        }
-        if let Some(rest) = dedup
+        if let Some(author) = authored {
+            record["asked_by"] = json!(author);
+        } else if let Some(rest) = dedup
             .strip_prefix("runtime:")
             .filter(|r| !r.starts_with("stop:"))
         {

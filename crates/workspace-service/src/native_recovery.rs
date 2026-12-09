@@ -497,7 +497,15 @@ struct Candidate {
 
 impl Candidate {
     fn new(pid: u32, opaque: bool, why: &'static str, errno: Option<i32>) -> Self {
-        Self { pid, opaque, why, errno, expected: None, observed: None, comm: "?".to_owned() }
+        Self {
+            pid,
+            opaque,
+            why,
+            errno,
+            expected: None,
+            observed: None,
+            comm: "?".to_owned(),
+        }
     }
 
     /// Attach the identity this decision saw: the registered one (when there is one) and
@@ -670,8 +678,7 @@ fn visit_registered(
         }
         // What this scan observed of the registered pid, kept with the candidate: the
         // registry's identity is the claim, this read is the observation.
-        let observed = match std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat"))
-        {
+        let observed = match std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")) {
             Ok(stat) => match stat_start(&stat) {
                 Some(now) if now == start => now.to_owned(),
                 Some(_) => continue,
@@ -783,7 +790,10 @@ impl Fence {
 
 fn process_start_in(proc_root: &std::path::Path, pid: u32) -> Option<String> {
     let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
-    let fields: Vec<&str> = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().collect();
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .collect();
     Some((*fields.get(19)?).to_owned())
 }
 
@@ -799,13 +809,19 @@ fn comm_while(proc_root: &std::path::Path, pid: u32, start: &str) -> String {
 }
 
 fn safe_comm(proc_root: &std::path::Path, pid: u32) -> String {
-    let raw = std::fs::read_to_string(proc_root.join(pid.to_string()).join("comm"))
-        .unwrap_or_default();
+    let raw =
+        std::fs::read_to_string(proc_root.join(pid.to_string()).join("comm")).unwrap_or_default();
     let comm: String = raw
         .trim()
         .chars()
         .take(15)
-        .map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if comm.is_empty() {
         "?".to_owned()
@@ -834,7 +850,11 @@ fn fence_scan(proc_root: &std::path::Path, roots: &[std::path::PathBuf]) -> Fenc
         .take(HOLDER_LIMIT)
         .map(|candidate| Holder { candidate })
         .collect();
-    Fence { holders, total, table }
+    Fence {
+        holders,
+        total,
+        table,
+    }
 }
 
 /// One bounded, single-line account of a recovery decision for the service log: which
@@ -902,9 +922,7 @@ impl crate::Service {
     pub fn recovery_process_observation(
         roots: &[std::path::PathBuf],
     ) -> std::io::Result<(bool, std::collections::BTreeSet<(u32, String)>)> {
-        observation_of(|visit| {
-            visit_candidates(std::path::Path::new(SYSTEM_PROC), roots, visit)
-        })
+        observation_of(|visit| visit_candidates(std::path::Path::new(SYSTEM_PROC), roots, visit))
     }
 
     /// The same observation over the peers one test registry names (a `restart-census`
@@ -1817,6 +1835,11 @@ fn recover_task_tx(
     if archive_fenced {
         return Ok(None);
     }
+    let state = if lifecycle::automatic::mediate_legacy_stop_tx(db, task)? {
+        TaskState::Recovering
+    } else {
+        state
+    };
     // A legacy build could leave an answered close-as-is card in RECOVERING.
     // Apply that exact, still-current owner decision before any tree re-check or
     // recovery stop can create another question. The helper is transactional and
@@ -1847,7 +1870,8 @@ fn recover_task_tx(
     } else if unknown
         || legacy_settled
         || (interrupted
-            && (state == TaskState::WaitingUser
+            && ((state == TaskState::WaitingUser
+                && !lifecycle::question_routing::pending(db, task)?)
                 || waits::projection_tx(db, &task)?
                     .iter()
                     .any(|w| matches!(w["status"].as_str(), Some("open" | "ready")))))
@@ -2239,6 +2263,9 @@ impl Runtime {
         for (task, code) in failures {
             eprintln!("workspace-service: recovery left task {task} unsettled ({code})");
         }
+        if let Some(state) = self.host.workspace_state.clone() {
+            self.recover_review_checkouts(state).await;
+        }
         for (task, owner, state) in tasks {
             // Recovery can settle old evidence, but an archived or restored-held
             // Workspace task must not be driven on startup.
@@ -2274,6 +2301,41 @@ impl Runtime {
             .await;
         }
         Ok(())
+    }
+
+    async fn recover_review_checkouts(&self, state: std::path::PathBuf) {
+        let mut after: Option<(String, String)> = None;
+        loop {
+            let state = state.clone();
+            let cursor = after.clone();
+            let reply = self.host.executor.publication(move |store| {
+                let batch = cortex_core::workspace::worktrees::assignments::retired_review_batch(
+                    store, cursor.as_ref().map(|(task, assignment)| (task.as_str(), assignment.as_str())),
+                )?;
+                let mut next = None;
+                for (task, owner, assignment) in batch {
+                    if let Err(error) =
+                        crate::machine::cleanup_review_checkout(store, &state, &task, &owner, &assignment)
+                    {
+                        eprintln!("workspace-service: recovery retained private review {assignment} for {task} ({})", error.code());
+                    }
+                    next = Some((task, assignment));
+                }
+                Ok(next)
+            });
+            let Ok(reply) = reply else { break };
+            match reply.await {
+                Ok(Ok(Some(next))) => after = Some(next),
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "workspace-service: review checkout recovery was unavailable ({})",
+                        error.code()
+                    );
+                    break;
+                }
+                _ => break,
+            }
+        }
     }
 }
 
@@ -2559,8 +2621,11 @@ mod tests {
         for pid in 4_000_000_000u32..4_000_000_012 {
             let entry = proc_root.join(pid.to_string());
             std::fs::create_dir(&entry).unwrap();
-            std::fs::write(entry.join("cmdline"), b"/secret/bin/codex-acp\0--token=hunter2\0")
-                .unwrap();
+            std::fs::write(
+                entry.join("cmdline"),
+                b"/secret/bin/codex-acp\0--token=hunter2\0",
+            )
+            .unwrap();
             std::fs::write(entry.join("cwd"), b"not a symlink").unwrap();
             std::fs::write(entry.join("comm"), format!("evil\ncomm/{pid} with spaces")).unwrap();
             std::fs::write(
@@ -2582,7 +2647,11 @@ mod tests {
             1_700_000_000,
             "system",
         );
-        assert!(!line.contains('\n') && line.len() < 1200, "{} bytes", line.len());
+        assert!(
+            !line.contains('\n') && line.len() < 1200,
+            "{} bytes",
+            line.len()
+        );
         for expected in [
             "decision=recheck outcome=fenced",
             "at=1700000000",
@@ -2594,30 +2663,43 @@ mod tests {
             assert!(line.contains(expected), "{expected} missing from {line}");
         }
         for leaked in ["secret", "hunter2", "spaces", "/"] {
-            assert!(!line.replace("task-1/attempt-1", "").contains(leaked), "{leaked}: {line}");
+            assert!(
+                !line.replace("task-1/attempt-1", "").contains(leaked),
+                "{leaked}: {line}"
+            );
         }
         // An unreadable table is its own named reason, never a silent clear.
         let missing = fence_scan(&proc_root.join("missing"), std::slice::from_ref(&root));
         assert!(!missing.clear() && missing.table.is_some());
         let unreadable = decision_line("startup", &[], &missing, 1, "system");
-        assert!(unreadable.contains("outcome=unreadable") && unreadable.contains("table_unreadable errno=2"));
+        assert!(
+            unreadable.contains("outcome=unreadable")
+                && unreadable.contains("table_unreadable errno=2")
+        );
         // A clear decision is logged too, so "clear" and "no decision" differ afterwards.
         let clear = decision_line(
             "startup",
             &[("t".into(), "a".into())],
-            &fence_scan(&fixture::engine_proc(&scratch.join("empty").join("project")), &[]),
+            &fence_scan(
+                &fixture::engine_proc(&scratch.join("empty").join("project")),
+                &[],
+            ),
             2,
             "registry",
         );
         assert!(
-            clear.contains("decision=startup outcome=clear") && clear.contains("view=registry holders=0"),
+            clear.contains("decision=startup outcome=clear")
+                && clear.contains("view=registry holders=0"),
             "{clear}"
         );
         // A visible process inside the project is the other reason a decision stays fenced.
         let other = scratch.join("other").join("project");
         let visible = fixture::engine(&other, &other);
         let fence = fence_scan(&fixture::engine_proc(&other), std::slice::from_ref(&other));
-        assert_eq!((fence.total, fence.holders[0].candidate.why), (1, "cwd_in_project"));
+        assert_eq!(
+            (fence.total, fence.holders[0].candidate.why),
+            (1, "cwd_in_project")
+        );
         assert!(!fence.holders[0].candidate.opaque && fence.holders[0].candidate.errno.is_none());
         drop(visible);
         std::fs::remove_dir_all(scratch).unwrap();
@@ -2632,16 +2714,30 @@ mod tests {
             [(10, "111".to_owned()), (20, "222".to_owned())]
         );
         assert!(parse_registry("").unwrap().is_empty());
-        for bad in ["10", "10 ", "x 1", "10 1x", "10 1 2", " 10 1", "10  1", "-1 1", "10 123456789012345678901"] {
+        for bad in [
+            "10",
+            "10 ",
+            "x 1",
+            "10 1x",
+            "10 1 2",
+            " 10 1",
+            "10  1",
+            "-1 1",
+            "10 123456789012345678901",
+        ] {
             assert_eq!(
                 parse_registry(bad).unwrap_err().kind(),
                 std::io::ErrorKind::InvalidData,
                 "{bad:?}"
             );
         }
-        let many: String = (1..=REGISTRY_LIMIT + 1).map(|pid| format!("{pid} 1\n")).collect();
+        let many: String = (1..=REGISTRY_LIMIT + 1)
+            .map(|pid| format!("{pid} 1\n"))
+            .collect();
         assert!(parse_registry(&many).is_err());
-        let most: String = (1..=REGISTRY_LIMIT).map(|pid| format!("{pid} 1\n")).collect();
+        let most: String = (1..=REGISTRY_LIMIT)
+            .map(|pid| format!("{pid} 1\n"))
+            .collect();
         assert_eq!(parse_registry(&most).unwrap().len(), REGISTRY_LIMIT);
     }
 
@@ -2666,7 +2762,10 @@ mod tests {
         assert!(scan("").clear());
         // A registered, readable peer inside the project holds the decision.
         let held = scan("4000000101 501\n");
-        assert_eq!((held.total, held.holders[0].candidate.why), (1, "cwd_in_project"));
+        assert_eq!(
+            (held.total, held.holders[0].candidate.why),
+            (1, "cwd_in_project")
+        );
         assert_eq!(held.holders[0].candidate.expected.as_deref(), Some("501"));
         assert_eq!(held.holders[0].candidate.observed.as_deref(), Some("501"));
         assert!(!held.holders[0].candidate.opaque);
@@ -2680,13 +2779,19 @@ mod tests {
         // An owned peer whose working directory cannot be read counts, with its errno.
         peer_entry(&table, 4_000_000_103, "503", None);
         let opaque = scan("4000000103 503\n");
-        assert_eq!((opaque.total, opaque.holders[0].candidate.why), (1, "cwd_unreadable"));
+        assert_eq!(
+            (opaque.total, opaque.holders[0].candidate.why),
+            (1, "cwd_unreadable")
+        );
         assert!(opaque.holders[0].candidate.opaque);
         // An owned peer whose stat cannot be read counts as opaque too (fail-closed).
         let entry = table.join("4000000104");
         std::fs::create_dir_all(entry.join("stat")).unwrap();
         let stat = scan("4000000104 1\n");
-        assert_eq!((stat.total, stat.holders[0].candidate.why), (1, "registered_stat_unreadable"));
+        assert_eq!(
+            (stat.total, stat.holders[0].candidate.why),
+            (1, "registered_stat_unreadable")
+        );
         std::fs::remove_dir_all(&entry).unwrap();
         // A damaged or missing registry holds the decision and names the table error.
         let damaged = scan("4000000101\n");
@@ -2694,7 +2799,13 @@ mod tests {
         std::fs::remove_file(&registry).unwrap();
         // Without a registry the same table is the whole-table scan, and the neighbor holds.
         let whole = fence_scan(&table, &roots);
-        assert!(!whole.clear() && whole.holders.iter().any(|h| h.candidate.pid == 4_000_000_100));
+        assert!(
+            !whole.clear()
+                && whole
+                    .holders
+                    .iter()
+                    .any(|h| h.candidate.pid == 4_000_000_100)
+        );
         std::fs::remove_dir_all(scratch).unwrap();
     }
 
@@ -2721,12 +2832,19 @@ mod tests {
         std::fs::create_dir_all(table.join("4000000104").join("stat")).unwrap();
         let unreadable = scan("4000000104 77\n");
         let holder = &unreadable.holders[0].candidate;
-        assert_eq!((holder.pid, holder.why), (4_000_000_104, "registered_stat_unreadable"));
-        assert_eq!((holder.expected.as_deref(), holder.observed.as_deref()), (Some("77"), None));
+        assert_eq!(
+            (holder.pid, holder.why),
+            (4_000_000_104, "registered_stat_unreadable")
+        );
+        assert_eq!(
+            (holder.expected.as_deref(), holder.observed.as_deref()),
+            (Some("77"), None)
+        );
         let line = line_of(&unreadable);
         assert!(
-            line.contains("[pid=4000000104 start=unobserved comm=? why=registered_stat_unreadable errno=")
-                && line.contains(" registered=77]"),
+            line.contains(
+                "[pid=4000000104 start=unobserved comm=? why=registered_stat_unreadable errno="
+            ) && line.contains(" registered=77]"),
             "{line}"
         );
         // The same holds for a stat that is readable but not a stat.
@@ -2768,7 +2886,10 @@ mod tests {
             after.contains("start=701 comm=codex-acp") && after.contains("registered=701"),
             "{after}"
         );
-        assert!(!after.contains("999") && !after.contains("successor"), "{after}");
+        assert!(
+            !after.contains("999") && !after.contains("successor"),
+            "{after}"
+        );
         // A name read under a start identity that has since changed is not trusted.
         assert_eq!(comm_while(&table, 4_000_000_107, "701"), "?");
         assert_eq!(comm_while(&table, 4_000_000_107, "999"), "successor");
@@ -2781,7 +2902,8 @@ mod tests {
         let whole = fence_scan(&table, &roots);
         let line = decision_line("startup", &[], &whole, 1, "system");
         assert!(
-            line.contains("[pid=4000000108 start=unobserved comm=? why=") && !line.contains("registered="),
+            line.contains("[pid=4000000108 start=unobserved comm=? why=")
+                && !line.contains("registered="),
             "{line}"
         );
         std::fs::remove_dir_all(scratch).unwrap();
@@ -2863,7 +2985,14 @@ mod tests {
         std::fs::write(table.join(".peer-registry"), "4000000302 701\n").unwrap();
         assert!(!decide("startup") && !decide("recheck"));
         let fence = fence_scan(&table, std::slice::from_ref(&root));
-        assert_eq!(fence.holders.iter().map(|h| h.candidate.pid).collect::<Vec<_>>(), [4_000_000_302]);
+        assert_eq!(
+            fence
+                .holders
+                .iter()
+                .map(|h| h.candidate.pid)
+                .collect::<Vec<_>>(),
+            [4_000_000_302]
+        );
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3114,8 +3243,14 @@ done
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let path = std::env::temp_dir().join(format!("command-wait-restart-{}", crate::identity().unwrap()));
-        std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "command-wait-restart-{}",
+            crate::identity().unwrap()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
         let _scratch = Scratch(path.clone());
         let open = || {
             let path = path.clone();
@@ -3783,6 +3918,133 @@ mod restart_tests {
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn legacy_runtime_stop_is_mediated_once_after_restart_and_keeps_credential_prompts() {
+        let (root, store) = empty_store();
+        TaskMachine::new(&store)
+            .create("credential", "Install", "owner")
+            .unwrap();
+        store.write(|db| {
+            for (task, id, key, credential) in [
+                ("t", "legacy-stop", "runtime:stop:legacy-stop", false),
+                ("credential", "credential-card", "sudo:credential-card", true),
+            ] {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='WAITING_USER',blocker='native_session_start_failed' WHERE task_id=?",
+                    [task],
+                )?;
+                db.execute(
+                    "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
+                     VALUES (?,?,?,'Retained original question','[]','open','now')",
+                    (id, task, key),
+                )?;
+                // Seed the persisted event as it was written by the old service.
+                db.execute(
+                    "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+                     VALUES (?,'USER_QUESTION_REQUESTED','runtime',?,'now')",
+                    (task, json!({"question_id":id,"revision":0,"asked_by":"runtime","runtime_stop":!credential,
+                        "blocker":"native_session_start_failed","credential_prompt":credential}).to_string()),
+                )?;
+            }
+            Ok(())
+        }).unwrap();
+        drop(store);
+        for boot in ["first", "second"] {
+            let store = Store::open(
+                ProjectKey::new(&root, StoreChannel::Dev).unwrap(),
+                OpenMode::Initialize,
+            )
+            .unwrap();
+            store
+                .write(|db| {
+                    for task in ["t", "credential"] {
+                        let state = domain::task_tx(db, task)?.0;
+                        recover_task_tx(
+                            db,
+                            task,
+                            state.as_str(),
+                            "owner".into(),
+                            1,
+                            false,
+                            false,
+                            Some(boot),
+                            false,
+                        )?;
+                    }
+                    let owed = lifecycle::automatic::owed(db, "t")?.unwrap();
+                    assert_eq!(
+                        owed.evidence["strategy"],
+                        lifecycle::automatic::TECHNICAL_CONSULTATION
+                    );
+                    assert_eq!(owed.evidence["legacy_question"], "legacy-stop");
+                    let old: String = db.query_row(
+                        "SELECT status FROM pending_questions WHERE id='legacy-stop'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let credential: String = db.query_row(
+                        "SELECT status FROM pending_questions WHERE id='credential-card'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!((old.as_str(), credential.as_str()), ("superseded", "open"));
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                count(&store, "RUNTIME_QUESTION_SUPERSEDED_FOR_MEDIATION"),
+                1
+            );
+            assert_eq!(count(&store, "USER_QUESTION_REQUESTED"), 1);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_question_authoring_recovers_the_driver_without_requesting_owner_input() {
+        use cortex_core::lifecycle::question_routing::{self, Request};
+        let (root, store) = empty_store();
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'",
+                    [],
+                )?;
+                question_routing::stage(
+                    db,
+                    "t",
+                    Request {
+                        kind: "integration",
+                        facts: json!({"revision":0}),
+                        ordered_actions: &[("retry", "Retry after inspecting the saved result")],
+                        required_literals: vec![],
+                        opening: json!({}),
+                        retry: true,
+                    },
+                )?;
+                let restored = recover_task_tx(
+                    db,
+                    "t",
+                    "WAITING_USER",
+                    "owner".into(),
+                    1,
+                    false,
+                    true,
+                    Some("next-boot"),
+                    false,
+                )?;
+                assert!(restored.is_some());
+                assert!(question_routing::pending(db, "t")?);
+                assert!(question_routing::begin(db, "t", &restored.unwrap().1)?.is_some());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(count(&store, "USER_QUESTION_REQUESTED"), 0);
+        assert_eq!(count(&store, "NATIVE_RECOVERY_REQUIRED"), 0);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_restart_restores_an_owner_wait_without_recording_a_resume() {
         let (root, store) = empty_store();

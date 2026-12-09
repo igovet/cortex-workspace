@@ -63,6 +63,11 @@ The native runtime issues no `situational_skill_required` refusal: it does not g
 
 A `result_submit.report` value is a report reference only when it is exactly `r_` followed by twelve lowercase hexadecimal digits; any other text, including prose that starts with `r_`, is an inline report. A reference must still be this principal's own publication.
 
+An inline report that contains the Cortex draft ID header is refused with
+`inline_report_contains_draft_marker` on `report`. Submit the complete Markdown
+without the header or supply the attempt's published report ID. An empty
+inline body is refused with `native_inline_report_required`.
+
 An inline report is bound to the result's request key: its draft and publication
 use store delivery keys derived from the channel and that key, and the retained
 request stores the Markdown's SHA-256 instead of a second copy. The report is

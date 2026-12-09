@@ -1454,15 +1454,20 @@ pub(super) fn background_fetch_for_test() -> Permit {
 
 pub(super) fn auxiliary_engine() -> Result<Permit, &'static str> {
     let namespace = admission_namespace();
-    try_admit(Host::sample_engine, Limits::host(), Work::Engine, &namespace)
-        .map_err(|_| "resource_admission_unavailable")?
-        .map_err(|reason| {
-            if reason == "engine_start_slot" {
-                "engine_start_busy"
-            } else {
-                "waiting_for_memory"
-            }
-        })
+    try_admit(
+        Host::sample_engine,
+        Limits::host(),
+        Work::Engine,
+        &namespace,
+    )
+    .map_err(|_| "resource_admission_unavailable")?
+    .map_err(|reason| {
+        if reason == "engine_start_slot" {
+            "engine_start_busy"
+        } else {
+            "waiting_for_memory"
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1494,7 +1499,8 @@ mod tests {
                 limits,
                 Work::Engine,
                 &namespace,
-            ).unwrap(),
+            )
+            .unwrap(),
             Err("engine_start_slot")
         ));
         drop(startup);
@@ -1504,7 +1510,8 @@ mod tests {
                 limits,
                 Work::Engine,
                 &namespace,
-            ).unwrap(),
+            )
+            .unwrap(),
             Err("memory_headroom")
         ));
         assert!(start().is_ok());
@@ -1577,7 +1584,9 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("a refused launch must release its startup lease");
+        })
+        .await
+        .expect("a refused launch must release its startup lease");
         assert_eq!(
             cycle.measured.as_ref().unwrap().1.host_headroom,
             Some(19398656)
@@ -2201,7 +2210,12 @@ some avg10=24.0
                 .err(),
             Some("heavy_command_slot")
         );
-        let search = Work::command(&["rg".into(), "-n".into(), "fixture".into(), "build.sh".into()]);
+        let search = Work::command(&[
+            "rg".into(),
+            "-n".into(),
+            "fixture".into(),
+            "build.sh".into(),
+        ]);
         assert!(search == Work::Light);
         assert!(try_admit(sample, limits, search, &namespace)
             .unwrap()

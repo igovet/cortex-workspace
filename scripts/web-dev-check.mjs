@@ -77,13 +77,18 @@ try {
     if(r.exceptionDetails) throw Error("Browser evaluation failed");
     return r.result.value;
   }
-  let ready=false;
-  for(let i=0;i<300;i++) {
-    ready=await evaluate("document.body.innerText.includes('Connected') && document.body.innerText.includes('Web development')");
-    if(ready) break;
-    await delay(100);
+  async function until(expression,failure,attempts=150) {
+    for(let i=0;i<attempts;i++) { if(await evaluate(expression)) return; await delay(100); }
+    throw Error(failure);
   }
-  if(!ready) throw Error("Connected fixture did not render");
+  const connected = "document.body.innerText.includes('Connected') && document.body.innerText.includes('Web development')";
+  await until(connected,"Connected fixture did not render",300);
+  // Reload a History API route as Vite does after a full hot update.
+  const diagnostics = new URL("/settings/machine/local/diagnostics", url);
+  await call("Page.navigate",{url:diagnostics.href},sessionId);
+  await until("location.pathname === '/settings/machine/local/diagnostics' && document.body.innerText.includes('Run diagnostics')","Deep link lost the disposable web transport or its route");
+  await call("Page.navigate",{url},sessionId);
+  await until(connected,"Fixture did not reconnect");
   // Edit an actual development UI module, observe Vite update this same page,
   // then restore its exact bytes. Refuse to overwrite a concurrent change.
   const probe=resolve(process.cwd(),"packages/workspace-ui/production/web-dev-hmr.ts");
@@ -438,10 +443,6 @@ try {
     await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...point},sessionId);
     await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...point},sessionId);
   };
-  const until=async (expression,failure) => {
-    for(let i=0;i<150;i++) { if(await evaluate(expression)) return; await delay(100); }
-    throw Error(failure);
-  };
   await until(`!!${menuExpr}?.querySelector('[role="menuitem"]') && document.querySelector('[data-route-model]')?.textContent==='Auto'`,"Coordinator section did not render Auto for the scripted task");
   const openMenu=async () => {
     if(await evaluate(`${menuExpr}.matches(':popover-open')`)) return;
@@ -470,7 +471,11 @@ try {
   await writeFile(resolve(out,"coordinator-auto.png"),Buffer.from(autoShot.data,"base64"),{mode:0o600});
   const closedToggle="document.querySelector('.titlebar button[aria-label=\"Work panel\"][aria-pressed=false]')";
   if(await evaluate(`Boolean(${closedToggle})`)) await pressAt(closedToggle);
-  await until("!!document.querySelector('[data-auto-route]')","The resolved Auto route did not render in the task's run details");
+  const runDetails = `[...document.querySelectorAll('.work-dock .work-fold > summary')].find(el=>el.textContent.includes('Run details'))`;
+  await until(`!!(${runDetails})`,"Run details summary did not render");
+  if(await evaluate("!!document.querySelector('[data-auto-route]')")) throw Error("Closed Run details rendered its route");
+  await pressAt(runDetails);
+  await until("!!document.querySelector('[data-auto-route]')","The resolved Auto route did not render after opening Run details");
   const route=(await evaluate("document.querySelector('[data-auto-route]').textContent")).replace(/\s+/g,"");
   for(const part of ["Autorouting","Resolvedmodel6Sol","Selectionreason","Classificationconfidence92%"]) if(!route.includes(part)) throw Error("Resolved Auto route is missing: "+part);
   console.log("Resolved Auto route (model, selection reason, confidence) rendered from scripted data.");

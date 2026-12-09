@@ -10,6 +10,13 @@
 //! What the board reply does not carry to the UI thread (card facts, the archived set,
 //! the project status read) stays out of the mirror, so the shell's views treat those
 //! as not read yet, never as empty.
+//!
+//! Conversations: the shell follows the execution of the task on view (one at a time,
+//! [`ClientIndex::want_follow`]) and pulls its history frames one by one
+//! ([`ClientIndex::take_frame_pull`]); each accepted page's row changes and the
+//! session installed with its decisions are applied to [`Conversation`]. A stream
+//! counts only for the execution it was opened for: when tasks are switched quickly, an
+//! earlier task's stream (and its end) never stands in for the task now on view.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,11 +24,12 @@ use std::{
 };
 use workspace_client_core::{
     bootstrap::{Event, StartupState},
-    client::ClientError,
+    client::{ClientError, SubscriptionId},
     diff::{ChangeSet, KeyedRows, RowOp},
     model::{
-        ConnectionInfo, ConnectionState, Machine, MachineId, MachineKind, Project, ProjectKey,
-        Sprint, SprintId, Task, TaskId, TaskOverlay,
+        ConnectionInfo, ConnectionState, ConversationKey, ConversationRow, ExecutionKey, Machine,
+        MachineId, MachineKind, Project, ProjectKey, Sprint, SprintId, Task, TaskId, TaskKey,
+        TaskOverlay, TaskSession,
     },
     store::{
         selectors::{home_view, inbox_items, HomeView, InboxRow},
@@ -79,6 +87,42 @@ struct Board {
     read: bool,
 }
 
+/// One execution's conversation as the bootstrap delivered it: its retained rows in the
+/// store's order and the session installed with its decisions (workers and decisions).
+#[derive(Default)]
+pub struct Conversation {
+    pub rows: Vec<(ConversationKey, Arc<ConversationRow>)>,
+    pub session: Option<Arc<TaskSession>>,
+    /// A history page was accepted: an empty list means nothing was said yet.
+    pub read: bool,
+}
+
+/// The execution the shell follows and where its history stream stands.
+struct Follow {
+    execution: ExecutionKey,
+    subscription: Option<SubscriptionId>,
+    /// The next frame should be pulled (the stream is ready, or a page just arrived).
+    pull: bool,
+    /// The stream ended; it is not followed again until the address or connection changes.
+    ended: bool,
+    /// The transport did not take the follow or the frame pull. It is asked again once
+    /// another answer arrives (which frees room in its queue), never at once.
+    deferred: bool,
+}
+
+/// Where the machine's settings read (`config.read`, for the Settings pages) stands.
+/// It is read when a Settings page first needs it and kept for the connection; a new
+/// connection reads it again, so values read before it are never shown as current.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum SettingsRead {
+    #[default]
+    NotRead,
+    Reading,
+    Read(Arc<serde_json::Value>),
+    /// The read failed, with the service's words when it gave any.
+    Failed(String),
+}
+
 /// The storage key of the device-local seen marks of a machine (shared with `bootstrap`).
 pub fn unseen_key(machine: &str) -> String {
     format!("native.unseen.v1:{machine}")
@@ -100,6 +144,9 @@ pub struct ClientIndex {
     wanted: Vec<ProjectKey>,
     requested: BTreeSet<ProjectKey>,
     out_of_step: bool,
+    conversations: BTreeMap<ExecutionKey, Conversation>,
+    follow: Option<Follow>,
+    settings: SettingsRead,
 }
 
 impl ClientIndex {
@@ -129,6 +176,124 @@ impl ClientIndex {
             wanted: Vec::new(),
             requested: BTreeSet::new(),
             out_of_step: false,
+            conversations: BTreeMap::new(),
+            follow: None,
+            settings: SettingsRead::NotRead,
+        }
+    }
+
+    /// The machine's settings read.
+    pub fn settings(&self) -> &SettingsRead {
+        &self.settings
+    }
+
+    /// Whether the shell should read the settings now: connected and not read (or read
+    /// out) on this connection. A failed read is read again only after [`Self::retry_settings`].
+    pub fn want_settings(&mut self) -> bool {
+        if !self.connected() || self.settings != SettingsRead::NotRead {
+            return false;
+        }
+        self.settings = SettingsRead::Reading;
+        true
+    }
+
+    /// The settings read could not be queued: ask again with a later refresh.
+    pub fn settings_not_requested(&mut self) {
+        if self.settings == SettingsRead::Reading {
+            self.settings = SettingsRead::NotRead;
+        }
+    }
+
+    /// Try again after a failed settings read.
+    pub fn retry_settings(&mut self) -> bool {
+        if !matches!(self.settings, SettingsRead::Failed(_)) {
+            return false;
+        }
+        self.settings = SettingsRead::NotRead;
+        true
+    }
+
+    /// The conversation of an execution, once anything of it arrived.
+    pub fn conversation(&self, execution: &ExecutionKey) -> Option<&Conversation> {
+        self.conversations.get(execution)
+    }
+
+    /// The current execution of a task of the shell's machine, when it has started.
+    pub fn execution_of(&self, task: &str) -> Option<ExecutionKey> {
+        let view = self.task(task)?;
+        let execution_id = view
+            .overlay
+            .as_ref()
+            .and_then(|overlay| overlay.execution_id.clone())
+            .or_else(|| view.task.execution_id.clone())?;
+        Some(ExecutionKey {
+            task: TaskKey {
+                project: view.key.project.clone(),
+                task_id: view.key.task_id.clone(),
+            },
+            execution_id,
+        })
+    }
+
+    /// Whether the shell should start following `execution` now: connected, and not
+    /// already following it (or its stream ended). Following another execution
+    /// replaces the previous one; the transport ends the old stream.
+    pub fn want_follow(&mut self, execution: &ExecutionKey) -> bool {
+        if !self.connected()
+            || self
+                .follow
+                .as_ref()
+                .is_some_and(|f| &f.execution == execution)
+        {
+            return false;
+        }
+        self.follow = Some(Follow {
+            execution: execution.clone(),
+            subscription: None,
+            pull: false,
+            ended: false,
+            deferred: false,
+        });
+        true
+    }
+
+    /// After an answer: a follow or frame pull the transport did not take is asked again.
+    fn resume_deferred(&mut self) {
+        let Some(follow) = self.follow.as_mut().filter(|f| f.deferred) else {
+            return;
+        };
+        if follow.subscription.is_none() {
+            self.follow = None;
+        } else {
+            follow.deferred = false;
+            follow.pull = !follow.ended;
+        }
+    }
+
+    /// A follow request could not be queued: ask again with a later refresh.
+    pub fn follow_not_requested(&mut self) {
+        self.follow = None;
+    }
+
+    /// The execution followed now, unless its stream ended.
+    pub fn following(&self) -> Option<&ExecutionKey> {
+        self.follow
+            .as_ref()
+            .filter(|f| !f.ended)
+            .map(|f| &f.execution)
+    }
+
+    /// The history frame to pull now, once per ready stream or accepted page.
+    pub fn take_frame_pull(&mut self) -> Option<SubscriptionId> {
+        let follow = self.follow.as_mut().filter(|f| f.pull && !f.ended)?;
+        follow.pull = false;
+        follow.subscription
+    }
+
+    /// A frame request could not be queued: pull again with the next event.
+    pub fn frame_not_requested(&mut self) {
+        if let Some(follow) = self.follow.as_mut() {
+            follow.pull = true;
         }
     }
 
@@ -319,6 +484,11 @@ impl ClientIndex {
                         board.read = false;
                     }
                     self.wanted = self.registry.iter().map(|(key, _)| key.clone()).collect();
+                    // A new connection has no stream: follow the task on view again.
+                    self.follow = None;
+                    // A read out on the old connection gets no answer, and values read
+                    // on it may have changed while the service was away: read again.
+                    self.settings = SettingsRead::NotRead;
                 }
                 if !self.loaded {
                     self.read_issue = None;
@@ -329,7 +499,8 @@ impl ClientIndex {
                 self.step(ok);
             }
             Event::Projects(changes) => {
-                let before: BTreeSet<_> = self.registry.iter().map(|(key, _)| key.clone()).collect();
+                let before: BTreeSet<_> =
+                    self.registry.iter().map(|(key, _)| key.clone()).collect();
                 let ok = apply_rows(&mut self.registry, changes);
                 self.step(ok);
                 for (key, _) in &self.registry {
@@ -339,6 +510,60 @@ impl ClientIndex {
                 }
             }
             Event::Store(changes) => self.store(changes),
+            Event::Settings(result) => {
+                self.resume_deferred();
+                self.settings = match result {
+                    Ok(value) => SettingsRead::Read(Arc::new(value.clone())),
+                    Err(error) => SettingsRead::Failed(match error {
+                        ClientError::Refused { message, .. } => message.clone(),
+                        ClientError::Unavailable { reason } => reason.clone(),
+                        _ => String::new(),
+                    }),
+                };
+                return true;
+            }
+            Event::HistoryReady(id, execution) => {
+                // Only a stream of the execution on view counts. The transport keeps one
+                // stream, so the latest one ready for it replaces an earlier one: an
+                // A, B, A switch can deliver A's first stream and its end before A's new one.
+                let Some(follow) = self.follow.as_mut().filter(|f| &f.execution == execution)
+                else {
+                    return false;
+                };
+                follow.subscription = Some(*id);
+                follow.pull = true;
+                follow.ended = false;
+                follow.deferred = false;
+                return false;
+            }
+            Event::HistoryEnded(id, _) => {
+                if let Some(follow) = self.follow.as_mut().filter(|f| f.subscription == Some(*id)) {
+                    follow.ended = true;
+                    follow.pull = false;
+                }
+                return false;
+            }
+            Event::FollowNotAdmitted(execution, _) => {
+                // No stream opens for it: follow it again after the next answer.
+                if let Some(follow) = self
+                    .follow
+                    .as_mut()
+                    .filter(|f| &f.execution == execution && f.subscription.is_none())
+                {
+                    follow.deferred = true;
+                }
+                return false;
+            }
+            Event::FrameNotAdmitted(id, _) => {
+                if let Some(follow) = self
+                    .follow
+                    .as_mut()
+                    .filter(|f| f.subscription == Some(*id) && !f.ended)
+                {
+                    follow.deferred = true;
+                }
+                return false;
+            }
             Event::MachineReadsFinished { registry_read } => {
                 self.loaded = *registry_read;
                 if !registry_read {
@@ -358,6 +583,7 @@ impl ClientIndex {
             }
             _ => return false,
         }
+        self.resume_deferred();
         self.rebuild();
         true
     }
@@ -379,6 +605,21 @@ impl ClientIndex {
             rows.read = true;
             self.step(ok);
         }
+        if let Some((execution, changes)) = &changes.history {
+            let conversation = self.conversations.entry(execution.clone()).or_default();
+            let ok = apply_rows(&mut conversation.rows, changes);
+            conversation.read = true;
+            self.step(ok);
+            if let Some(follow) = self.follow.as_mut().filter(|f| &f.execution == execution) {
+                follow.pull = true;
+            }
+        }
+        if let Some(session) = &changes.session {
+            self.conversations
+                .entry(session.execution.clone())
+                .or_default()
+                .session = Some(session.clone());
+        }
     }
 
     fn rebuild(&mut self) {
@@ -399,7 +640,9 @@ impl ClientIndex {
                 Some(board) => {
                     let _ = rows.tasks.reconcile_shared(board.tasks.iter().cloned());
                     let _ = rows.sprints.reconcile_shared(board.sprints.iter().cloned());
-                    let _ = rows.overlays.reconcile_shared(board.overlays.iter().cloned());
+                    let _ = rows
+                        .overlays
+                        .reconcile_shared(board.overlays.iter().cloned());
                     rows.status = if board.read {
                         StoreStatus::Confirmed
                     } else {
@@ -423,9 +666,13 @@ impl ClientIndex {
             .map(|(key, _)| key.clone())
             .collect();
         for key in keys {
-            if let Some(input) =
-                UnseenInput::project_rows(&self.index, &self.snapshot, &key, self.open.as_ref(), true)
-            {
+            if let Some(input) = UnseenInput::project_rows(
+                &self.index,
+                &self.snapshot,
+                &key,
+                self.open.as_ref(),
+                true,
+            ) {
                 self.unseen.update(input);
             }
         }
@@ -440,6 +687,14 @@ pub struct Seed {
     pub name: String,
     pub projects: Vec<Project>,
     pub boards: Vec<(String, Vec<Task>, Vec<Sprint>)>,
+    /// Hydrated task facts (a result, the execution) by project, sent with its board.
+    pub overlays: Vec<(String, TaskOverlay)>,
+    /// Conversations by execution: the retained rows and the installed session, sent
+    /// after the boards as the history follow delivers them.
+    pub conversations: Vec<(ExecutionKey, Vec<ConversationRow>, Option<TaskSession>)>,
+    /// The machine's settings read model (`config.read`), answered as the bootstrap
+    /// answers a settings read; None leaves the settings unread.
+    pub settings: Option<serde_json::Value>,
 }
 
 impl Seed {
@@ -449,6 +704,9 @@ impl Seed {
             name: "This computer".into(),
             projects: Vec::new(),
             boards: Vec::new(),
+            overlays: Vec::new(),
+            conversations: Vec::new(),
+            settings: None,
         }
     }
 
@@ -504,7 +762,9 @@ impl Seed {
                 )
                 .expect("unique projects"),
         ));
-        events.push(Event::MachineReadsFinished { registry_read: true });
+        events.push(Event::MachineReadsFinished {
+            registry_read: true,
+        });
         for (project, tasks, sprints) in &self.boards {
             events.push(Event::Store(Box::new(StoreChanges {
                 board: Some(BoardChanges {
@@ -513,15 +773,83 @@ impl Seed {
                         .reconcile(tasks.iter().map(|task| (task.id.clone(), task.clone())))
                         .expect("unique tasks"),
                     sprints: KeyedRows::default()
-                        .reconcile(sprints.iter().map(|sprint| (sprint.id.clone(), sprint.clone())))
+                        .reconcile(
+                            sprints
+                                .iter()
+                                .map(|sprint| (sprint.id.clone(), sprint.clone())),
+                        )
                         .expect("unique sprints"),
-                    overlays: ChangeSet::default(),
+                    overlays: KeyedRows::default()
+                        .reconcile(
+                            self.overlays
+                                .iter()
+                                .filter(|(p, _)| p == project)
+                                .map(|(_, overlay)| (overlay.task_id.clone(), overlay.clone())),
+                        )
+                        .expect("unique overlays"),
                     metadata_changed: false,
                 }),
                 ..StoreChanges::default()
             })));
         }
+        events.extend(self.conversation_events());
+        if let Some(settings) = &self.settings {
+            events.push(Event::Settings(Ok(settings.clone())));
+        }
         events
+    }
+
+    /// Each seeded conversation's first history page and its session, as the bootstrap
+    /// delivers an accepted page with its decisions.
+    pub fn conversation_events(&self) -> Vec<Event> {
+        self.conversations
+            .iter()
+            .map(|(execution, rows, session)| {
+                let history = KeyedRows::default()
+                    .reconcile(rows.iter().map(|row| (row.key.clone(), row.clone())))
+                    .expect("unique conversation rows");
+                Event::Store(Box::new(StoreChanges {
+                    history: Some((execution.clone(), history)),
+                    decisions_changed: session.as_ref().map(|_| execution.clone()),
+                    session: session.clone().map(Arc::new),
+                    ..StoreChanges::default()
+                }))
+            })
+            .collect()
+    }
+
+    /// A later board reply of `project` whose tasks are now `tasks`: the row changes from
+    /// this seed's board to them, as the bootstrap delivers a refreshed board. Feed it
+    /// after [`Seed::events`]; a task whose status moved it to another column crosses
+    /// there on the Board. Tests and the board crossing demonstration use it; nothing in
+    /// the app sends it.
+    pub fn board_update(&self, project: &str, tasks: &[Task]) -> Event {
+        let before = self
+            .boards
+            .iter()
+            .find(|(id, ..)| id == project)
+            .map(|(_, tasks, _)| tasks.clone())
+            .unwrap_or_default();
+        let mut rows = KeyedRows::default();
+        rows.reconcile(before.into_iter().map(|task| (task.id.clone(), task)))
+            .expect("unique tasks");
+        let tasks = rows
+            .reconcile(tasks.iter().map(|task| (task.id.clone(), task.clone())))
+            .expect("unique tasks");
+        Event::Store(Box::new(StoreChanges {
+            board: Some(BoardChanges {
+                project: self.key(project),
+                tasks,
+                sprints: KeyedRows::<SprintId, Sprint>::default()
+                    .reconcile(std::iter::empty())
+                    .expect("no sprints"),
+                overlays: KeyedRows::<TaskId, TaskOverlay>::default()
+                    .reconcile(std::iter::empty())
+                    .expect("no overlays"),
+                metadata_changed: false,
+            }),
+            ..StoreChanges::default()
+        }))
     }
 
     /// The machine going offline after the seeded reads.

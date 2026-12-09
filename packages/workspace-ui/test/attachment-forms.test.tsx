@@ -535,11 +535,11 @@ describe("attachment overlay", () => {
     await open(s, TASK);
     button("Task actions").click();
     $<HTMLButtonElement>('[data-task-action="edit"]')!.click();
-    await settled();
+    await vi.waitFor(() => expect(field("Task description")?.disabled).toBe(false), { timeout: 3_000 });
     const value = "x".repeat(MAX_TEXT_CHARACTERS) + "\n😀";
     fill("Task description", value);
     button("Save changes").click();
-    await settled();
+    await vi.waitFor(() => expect(machineCalls(s, "product.task").some(c => c.action === "edit")).toBe(true), { timeout: 3_000 });
     const [saved] = machineCalls(s, "product.attachment").find(p => p.action === "upload")!.files as typeof png[];
     expect(Buffer.from(saved.data, "base64").toString("utf8")).toBe(value);
     expect(machineCalls(s, "product.task").find(c => c.action === "edit")).toMatchObject({
@@ -841,11 +841,12 @@ describe("every message form sends its files", () => {
     optionOf("API").click();
     fill("Your answer", "start with auth");
     pick($(".dc-answer")!, [new File(["a"], "api.png", { type: "image/png" })]);
-    await settled();
+    await vi.waitFor(() => expect($('.dc-answer [aria-label="Remove api.png"]')).not.toBeNull(), { timeout: 3_000 });
     button("Send answer").click();
-    await settled();
-    const note = machineCalls(s, "product.sprint").find(c => c.action === "note");
-    expect(note).toMatchObject({ kind: "answer", text: "API\n\nstart with auth", attachments: [{ name: "api.png" }] });
+    await vi.waitFor(() => {
+      const note = machineCalls(s, "product.sprint").find(c => c.action === "note");
+      expect(note).toMatchObject({ kind: "answer", text: "API\n\nstart with auth", attachments: [{ name: "api.png" }] });
+    }, { timeout: 3_000 });
   });
 
   it("a planning answer and a message to the planner carry their files", async () => {

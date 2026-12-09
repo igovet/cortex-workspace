@@ -34,6 +34,8 @@ impl PromptFailure {
 pub enum CoreError {
     #[error("{0}")]
     Refused(&'static str),
+    #[error("completion_project_revision_changed")]
+    CompletionRevisionDrift(serde_json::Value),
     #[error("{code}")]
     SynthesisCheckNames {
         code: &'static str,
@@ -42,6 +44,11 @@ pub enum CoreError {
     },
     #[error("question_state")]
     QuestionState { current: crate::TaskState },
+    #[error("{code}")]
+    VerificationEntries {
+        code: &'static str,
+        entries: Vec<(usize, &'static str)>,
+    },
     #[error("invalid_required_reports")]
     IndirectRequiredReport { node: usize, entry: usize },
     #[error("plan_outcome_limit")]
@@ -57,6 +64,8 @@ pub enum CoreError {
         role: String,
         reference: Option<String>,
     },
+    #[error("missing_parent_outside_assignment_scope")]
+    MissingParentOutsideAssignmentScope { depth: usize },
     #[error("owner_file_lease_held")]
     OwnerFileLeaseHeld {
         path: crate::store::owner_file_leases::RelativePath,
@@ -76,12 +85,17 @@ impl CoreError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Refused(code) => code,
+            Self::VerificationEntries { code, .. } => code,
+            Self::CompletionRevisionDrift(_) => "completion_project_revision_changed",
             Self::QuestionState { .. } => "question_state",
             Self::IndirectRequiredReport { .. } => "invalid_required_reports",
             Self::PlanOutcomeLimit { .. } => "plan_outcome_limit",
             Self::SynthesisCheckNames { code, .. } => code,
             Self::PromptOutcomeUnknown(_) => "native_turn_outcome_unknown",
             Self::ExternalStopPending { .. } => "external_stop_pending",
+            Self::MissingParentOutsideAssignmentScope { .. } => {
+                "missing_parent_outside_assignment_scope"
+            }
             Self::OwnerFileLeaseHeld { .. } => "owner_file_lease_held",
             Self::TaskFileLeaseHeld { .. } => "task_file_lease_held",
             Self::UnsupportedStorageFormat10 => "unsupported_storage",

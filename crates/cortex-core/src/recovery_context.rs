@@ -388,7 +388,9 @@ fn evidence_refs(kind: &str, payload: &Value) -> Vec<Value> {
     fn is_report_id(s: &str) -> bool {
         s.len() == 14
             && s.starts_with("r_")
-            && s[2..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && s[2..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     }
     fn walk(v: &Value, depth: usize, out: &mut Vec<Value>) {
         if depth > 3 || out.len() >= 4 {
@@ -487,11 +489,16 @@ fn verification_failure(db: &Connection, task: &str) -> CoreResult<Value> {
         .take(3)
         .cloned()
         .collect();
-    Ok(
-        json!({"event":id,"revision":failed["revision"],"failed_commands":commands,"diagnostics":diagnostics,
+    let mut result = json!({"event":id,"revision":failed["revision"],"failed_commands":commands,"diagnostics":diagnostics,
         "diagnosis_required":crate::lifecycle::diagnosis::coordinator_view(db, task)?,
-        "note":"what the runtime's own verification found; the full verifier output is the runtime's record and not readable from a worker channel. Start from these lines instead of rerunning the whole suite."}),
-    )
+        "note":"what the runtime's own verification found; the full verifier output is the runtime's record and not readable from a worker channel. Start from these lines instead of rerunning the whole suite."});
+    if let Some(blocked) = failed.get("environment_blocker") {
+        result["environment_blocker"] = json!({
+            "argv":clipped_value(&blocked["argv"],300),
+            "reason":blocked["reason"],
+        });
+    }
+    Ok(result)
 }
 fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<Value> {
     let Some(plan) = plan else {
@@ -536,7 +543,7 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
     // Outcomes the independent review of the plan in force approved as delivered: a
     // replacement plan may carry each forward (`plan.carried_outcomes`) instead of
     // listing it in a task's delivers, and needs a delivering task only for new work.
-    let ready_actions = crate::lifecycle::outcome_readiness::retained_summary(db,task)?;
+    let ready_actions = crate::lifecycle::outcome_readiness::retained_summary(db, task)?;
     if !ready_actions.is_empty() {
         summary["outcome_actions"] = json!(ready_actions);
     }
@@ -742,6 +749,20 @@ pub fn snapshot_for(
         "unresolved_commands":unresolved,"command_events_not_restated":command_events.min(COMMAND_EVENT_COUNT_LIMIT),
         "access_mode":crate::access::current(db,task)?,"clipping":notices});
     if own_assignment.is_none() {
+        let retained_checkouts =
+            crate::workspace::worktrees::assignments::recovery::planning_summary(db, task)?;
+        if !retained_checkouts.is_empty() {
+            context["assignment_checkout_recovery"] = json!({
+                "candidates":retained_checkouts,
+                "note":"The previous result remains in its assignment checkout. Keep its exact file scope and delivered outcome statements on the corresponding execution responsibility. The runtime can integrate the previous result before starting workers after it checks custody, process exit and the destination. Use the retained report to plan only remaining implementation and checks. Do not copy the checkout or redo completed implementation."
+            });
+        }
+        if let Some(drift) = crate::lifecycle::completion::latest_completion_drift(db, task)? {
+            context["completion_drift"] = json!({
+                "comparison_evidence":drift,
+                "guidance":"Use the recorded scope and input references to refresh only the invalidated review or checks when their dependencies are known. A checkout digest alone cannot identify changed files or attribute a writer. Preserve applicable evidence; do not reuse evidence whose bound inputs changed."
+            });
+        }
         let question: Option<String> = db.query_row(
             "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'
              ORDER BY id DESC LIMIT 1", [task], |r| r.get(0),
@@ -792,7 +813,12 @@ pub fn snapshot_for(
     }
     Ok(context)
 }
-fn owner_constraints(db: &Connection, task: &str, goal: &str, n: &mut Vec<Value>) -> CoreResult<Vec<Value>> {
+fn owner_constraints(
+    db: &Connection,
+    task: &str,
+    goal: &str,
+    n: &mut Vec<Value>,
+) -> CoreResult<Vec<Value>> {
     // Owner constraints: the native runtime records each owner message to a working
     // task as a USER_STEERING event (with its deny-write/allow-write paths); stores of
     // the former runtime carry them as task_events rows. Both are listed, newest first.
@@ -856,7 +882,9 @@ fn owner_denials(db: &Connection, task: &str) -> CoreResult<Value> {
         }
         denials.push(path.clone());
     }
-    Ok(json!({"paths":denials,"complete":denials.len()==all_denials.len(),"total":all_denials.len()}))
+    Ok(
+        json!({"paths":denials,"complete":denials.len()==all_denials.len(),"total":all_denials.len()}),
+    )
 }
 
 fn source_descriptors(db: &Connection, task: &str, n: &mut Vec<Value>) -> CoreResult<Vec<Value>> {
@@ -910,15 +938,20 @@ pub fn reviewer_snapshot(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        row.map(|(id, raw)| Ok((id, serde_json::from_str(&raw)?))).transpose()
+        row.map(|(id, raw)| Ok((id, serde_json::from_str(&raw)?)))
+            .transpose()
     };
     let mut packet = match (latest("REVIEW_PACKET")?, latest("REVIEW_STARTED")?) {
         (None, _) | (_, None) => json!({"status":"missing"}),
         (Some((edition, mut event)), Some((bound, binding)))
             if event["node"].as_str() == Some(node.as_str())
                 && event["packet"].is_object()
-                && binding.get("revision").is_none_or(|r| r.as_i64() == Some(revision))
-                && binding.get("node").is_none_or(|n| n.as_str() == Some(node.as_str()))
+                && binding
+                    .get("revision")
+                    .is_none_or(|r| r.as_i64() == Some(revision))
+                && binding
+                    .get("node")
+                    .is_none_or(|n| n.as_str() == Some(node.as_str()))
                 && (if binding["rebind"].is_number() {
                     edition > bound && event["refreshed_from"].is_number()
                 } else {
@@ -932,8 +965,11 @@ pub fn reviewer_snapshot(
             if full {
                 view["packet"] = body;
             } else {
-                let report_refs = json!(body["predecessor_reports"].as_array().into_iter()
-                    .flatten().map(|r| json!({"node":r["node"],"report_id":r["report_id"]}))
+                let report_refs = json!(body["predecessor_reports"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|r| json!({"node":r["node"],"report_id":r["report_id"]}))
                     .collect::<Vec<_>>());
                 view["predecessor_reports"] = clipped_value(&report_refs, 6_000);
                 view["previous_review_report"] = body["previous_review"]["report_id"].clone();
@@ -959,7 +995,8 @@ pub fn reviewer_snapshot(
     let scope: Value = serde_json::from_str(&scope)?;
     let mut original_goal = clipped_text(&goal, 4_000);
     if original_goal.is_object() {
-        original_goal["how_to_read"] = json!("list_sources, then read_source for the complete original request");
+        original_goal["how_to_read"] =
+            json!("list_sources, then read_source for the complete original request");
     }
     let plan = plan_summary(db, &i.task, plan.as_deref())?;
     let sources = source_descriptors(db, &i.task, &mut clipping)?;
@@ -1053,6 +1090,7 @@ pub fn delivery_tx(db: &Transaction<'_>, c: &Credential) -> CoreResult<(String, 
         [&session],|r|r.get(0))?;
     let mut context = match reviewer_snapshot(db, &i, false)? {
         Some(review) => review,
+        None if i.role == "coordinator" => snapshot(db, &i.task)?,
         None => snapshot_for(db, &i.task, i.assignment.as_deref())?,
     };
     context["recipient"] = json!({"role":i.role,"assignment":i.assignment,"attempt":i.attempt,"context_generation":generation});
@@ -1085,6 +1123,9 @@ pub fn delivery_tx(db: &Transaction<'_>, c: &Credential) -> CoreResult<(String, 
         // The coordinator never depends on a large read to replan: the goal outcomes
         // of the plan in force travel with every prompt, verbatim and compact.
         if i.role == "coordinator" {
+            if let Some(drift) = context.get("completion_drift") {
+                reference.push_str(&format!("\ncompletion_drift: {drift}"));
+            }
             if let Some(advice) = context.get("previous_consultation") {
                 reference.push_str(&format!(
                     "\nprevious_consultation (read the report by its exact ID and reuse applicable advice): {advice}"

@@ -125,11 +125,15 @@ pub(super) fn from_catalog(
     contexts: BTreeMap<String, u64>,
     mode: &str,
 ) -> Observation {
-    let mut options = vec![json!({"id":"mode","name":"Session Mode","type":"select","category":"mode",
-        "currentValue":mode,"options":[{"value":mode,"name":mode}]})];
+    let mut options = vec![
+        json!({"id":"mode","name":"Session Mode","type":"select","category":"mode",
+        "currentValue":mode,"options":[{"value":mode,"name":mode}]}),
+    ];
     if let Some(first) = models.first() {
-        options.push(json!({"id":"model","name":"Model","type":"select","category":"model",
-            "currentValue":first["value"],"options":models}));
+        options.push(
+            json!({"id":"model","name":"Model","type":"select","category":"model",
+            "currentValue":first["value"],"options":models}),
+        );
     }
     Observation {
         options,
@@ -247,10 +251,12 @@ pub(super) fn snapshot(r: &Value, mut observation: Observation) -> Result<Value>
         );
         let mut route = body;
         route["id"] = json!(route_id);
-        entries.push(json!({"route":route,"connection_id":r["id"],"label":label,"disambiguated_label":label,
+        entries.push(
+            json!({"route":route,"connection_id":r["id"],"label":label,"disambiguated_label":label,
             "evidence":evidence,"catalog_snapshot_id":id,"model_name":model["name"],
             "model_description":model["description"].as_str().filter(|s| !s.is_empty()),
-            "context_window_tokens":observation.contexts.get(value)}));
+            "context_window_tokens":observation.contexts.get(value)}),
+        );
     }
     let mut counts = BTreeMap::<String, usize>::new();
     for e in &entries {

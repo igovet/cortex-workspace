@@ -2,7 +2,7 @@ import { emptyWorkspace, type Activity, type Worker } from "@cortex/workspace-do
 import type { HistoryRow } from "@cortex/workspace-contract";
 import { capabilitiesWire, scriptedTransport, snapshot, wireTask } from "./support";
 
-export function attemptMachine(runningRetry = false) {
+export function attemptMachine(runningRetry = false, compact = false) {
   const revision = "b".repeat(64), taskId = "task-1";
   const config = emptyWorkspace().machines[0].config;
   const task = wireTask({ taskId, title: "Retry handling", titleAvailability: "available", description: "Fix retry delays in the sync client.",
@@ -24,6 +24,7 @@ export function attemptMachine(runningRetry = false) {
     ],
     result: runningRetry ? null : { checks: [{ name: "Docker containers", outcome: "passed", detail: "", source: "worker" }], summary: "The sync client now backs off when a response omits Retry-After.", reportId: "r_aabbccddeeff" } };
   const workers = [last, first];
+  const archived: Worker[] = [];
   const older: Activity = { sequence: 7, at: 99, kind: "edit", text: "Edited", code: "tests/retry.rs", diff: { add: 1, del: 0, lines: ["+assert!(delay > 0);"] } };
   const runtime: Activity = { sequence: 20, at: 105, kind: "command", text: "npm run verify", verificationRun: "verification-3", verificationIndex: 0,
     command: { state: "failed", exit: 1, reason: null, took: null, tail: "Retry timing assertion failed." } };
@@ -40,6 +41,13 @@ export function attemptMachine(runningRetry = false) {
     ]),
   ].map((row, i) => ({ ...row, historyId: "h" + i, sequence: String(i + 1), revision: "1", recordedAt: new Date(1700000000000 + i * 1000).toISOString(), availability: "available", toolStatus: null }));
   const pages = [items.slice(0, 3), items.slice(3)];
+  const gate: { read?: () => Promise<void>; plan?: () => Promise<void> } = {};
+  const plan = { revision: 1, note: "Keep API compatibility", nodes: [
+    { id: "retry", workerId: last.id, who: last.role, title: "Check retry policy" },
+    { id: "review", workerId: null, who: "code-reviewer", title: "Review retry policy" },
+  ] };
+  const planSummary = { revision: plan.revision, done: 1, total: plan.nodes.length };
+  const planFacts: number[] = [];
   const transport = scriptedTransport({
     "service.capabilities": () => ({ methods: ["machine.call", "executions.control", "native.open_editor", "native.open_editor.vscode", "native.reveal_file"], machine: true }),
     "projects.list": () => [{ projectId: "p", displayName: "Sync", canonicalRoot: "/sync", activation: {} }],
@@ -52,14 +60,26 @@ export function attemptMachine(runningRetry = false) {
     },
     "executions.get": () => ({ executionId: "e", taskId, version: "2", runtimeTaskId: "runtime", acpSessionId: "session", runtimePlanRevision: "1", ownerEpoch: "1", state: "running", warnings: [], resultId: null }),
     "reports.read": () => ({ reportId: "r_aabbccddeeff", title: "Sync retry verification", sha256: "a".repeat(64), markdown: "The sync tests passed.", totalCharacters: 22, nextCursor: null, partial: false }),
-    "machine.call": raw => {
-      const { op, params } = raw as { op: string; params?: { workerId?: string; cursor?: string; attemptId?: string; toolCallRef?: string } };
-      if (op === "workers") return { ok: true, result: params?.cursor === "earlier" && params.workerId === last.id ? [{ ...last, activity: [older], activityCursor: null }] : workers };
+    "machine.call": async raw => {
+      const { op, params } = raw as { op: string; params?: { taskId?: string; planDetail?: boolean; planSummaryOnly?: boolean; workerId?: string; cursor?: string; attemptId?: string; toolCallRef?: string; workerSummaryOnly?: boolean; verificationSummaryOnly?: boolean; verificationRun?: {runId: string} } };
+      if (op === "workers" && params?.planDetail) {
+        await gate.plan?.();
+        return params.taskId === taskId ? { ok: true, result: structuredClone(plan) } : { ok: false, code: "invalid_task" };
+      }
+      if (op === "workers" && (params?.workerId || params?.verificationRun)) await gate.read?.();
+      if (op === "workers" && params?.verificationRun) return { ok: true, result: { commands: [runtime, skipped], nextCursor: null } };
+      if (op === "workers" && compact && params?.workerSummaryOnly) return {ok:true,result:workers.map(w => ({...w, activity: [], activityCursor: undefined, activityDeferred: true, result: null}))};
+      if (op === "workers") return { ok: true, result: structuredClone(params?.cursor === "earlier" && params.workerId === last.id ? [{ ...last, activity: [older], activityCursor: null }] : params?.workerId ? [...workers, ...archived].filter(w => w.id === params.workerId) : workers) };
       if (op === "repo.snapshot") return { ok: true, result: { projectId: "p", openBranch: "main", defaultBranch: "main", remote: "", tree: ["src/sync/retry.rs"], sources: {}, commits: [], branches: [], fetchedAt: null,
         checkouts: [{ id: "p:main", projectId: "p", kind: "main", branch: "main", path: "/sync", taskId: null, label: null, base: "main", ahead: 0, behind: 0, behindOf: {}, files: [], draft: "", sources: {}, updateConflict: null }] } };
       if (op === "config.read") return { ok: true, result: { config, connections: [], tokens: {}, usage: [] } };
       if (op === "project.config.read") return { ok: true, result: { value: { revisions: {} }, tokens: {} } };
-      if (op === "product.read") return { ok: true, result: { tasks: { [taskId]: { verificationCommands: [runtime, skipped] } }, sprints: [], messages: [] } };
+      if (op === "product.read") {
+        const workerPlan = compact && params?.planSummaryOnly ? planSummary : plan;
+        if (params?.planSummaryOnly) planFacts.push("nodes" in workerPlan ? workerPlan.nodes.length : 0);
+        return { ok: true, result: { tasks: { [taskId]: { workerPlan,
+          ...(compact && params?.verificationSummaryOnly ? { verificationRuns: [{runId: runtime.verificationRun, count: 2, state: "failed", at: runtime.at}] } : { verificationCommands: [runtime, skipped] }) } }, sprints: [], messages: [] } };
+      }
       if (op === "command.output" && params?.attemptId === "attempt-b" && params.toolCallRef === "native-command:1234") {
         const chunk = "test retry::backs_off ... ok\ntest result: 1 passed, 0 failed";
         return { ok: true, result: { operation: "command_run", status: "passed", argv: ["cargo", "test", "-p", "sync", "retry"], cwd: "/sync", exitCode: 0, signal: null, failure: null,
@@ -68,5 +88,5 @@ export function attemptMachine(runningRetry = false) {
       return { ok: true, result: {} };
     },
   });
-  return { ...transport, workers, pages };
+  return { ...transport, workers, archived, pages, gate, plan, planSummary, planFacts };
 }

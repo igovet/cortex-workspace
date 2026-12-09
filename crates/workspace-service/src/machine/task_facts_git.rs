@@ -40,7 +40,12 @@ pub(super) fn integrated_sprint_paths(
          ORDER BY e.id LIMIT 1001",
     )?;
     let rows = statement.query_map((task, before), |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+        ))
     })?;
     let mut content = BTreeMap::new();
     for (index, row) in rows.enumerate() {
@@ -54,7 +59,10 @@ pub(super) fn integrated_sprint_paths(
 }
 
 fn valid_sha(sha: &str) -> bool {
-    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    sha.len() == 64
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn recorded_writes(

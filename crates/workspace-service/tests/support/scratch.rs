@@ -48,7 +48,8 @@ fn pick(
         Some(temp.clone()),
         explicit.and_then(absolute),
         xdg.and_then(absolute).map(|p| p.join("cortex-scratch")),
-        home.and_then(absolute).map(|p| p.join(".cache/cortex-scratch")),
+        home.and_then(absolute)
+            .map(|p| p.join(".cache/cortex-scratch")),
     ];
     let mut rejected = Vec::new();
     for dir in candidates.into_iter().flatten() {
@@ -64,7 +65,11 @@ fn pick(
         if made && dir.is_dir() && !inside_project(&dir) {
             return dir;
         }
-        rejected.push(format!("{} (made {made}, inside project {})", dir.display(), inside_project(&dir)));
+        rejected.push(format!(
+            "{} (made {made}, inside project {})",
+            dir.display(),
+            inside_project(&dir)
+        ));
     }
     panic!(
         "no disk-backed scratch outside every project: set CORTEX_TEST_SCRATCH; rejected {rejected:?}"

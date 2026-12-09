@@ -13,6 +13,13 @@ use serde_json::{json, Value};
 pub const POLICY: &str = "automatic_continuation";
 const PENDING: &str = "automatic_continuation_pending";
 const PAUSED: &str = "automatic_continuation_paused";
+pub const TECHNICAL_CONSULTATION: &str = "technical_consultation";
+mod technical;
+pub(super) use technical::technical_question_tx;
+pub use technical::{
+    admit_consultation_tx, consultation_admitted, consultation_question_actions,
+    finish_consultation_tx, mediate_legacy_stop_tx, ConsultationAdmission, ConsultationDecision,
+};
 /// The stop reason of a store error inside a runtime transition (`CoreError::Sql` or
 /// `Io`), and the blocker the task keeps in its own state after the driver retried it.
 pub const STORAGE_HELD_REASON: &str = "storage_unavailable";
@@ -89,8 +96,9 @@ pub fn enabled(db: &Connection, task: &str) -> CoreResult<bool> {
 fn count(db: &Connection, task: &str) -> CoreResult<i64> {
     Ok(db.query_row(
         "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='AUTOMATIC_CONTINUATION'
-         AND coalesce(json_extract(payload_json,'$.class'),'technical')='technical'",
-        [task],
+         AND coalesce(json_extract(payload_json,'$.class'),'technical')='technical'
+         AND coalesce(json_extract(payload_json,'$.strategy'),'')<>?",
+        (task, TECHNICAL_CONSULTATION),
         |r| r.get(0),
     )?)
 }
@@ -154,6 +162,15 @@ pub fn owed(db: &Connection, task: &str) -> CoreResult<Option<Owed>> {
     let Some((event, mut evidence)) = latest(db, task, kind)? else {
         return Ok(None);
     };
+    if evidence["strategy"] == TECHNICAL_CONSULTATION {
+        evidence["technical_consultation"] = technical::status(db, task, event)?;
+        return Ok(Some(Owed {
+            event,
+            evidence,
+            external: false,
+            waiting: Vec::new(),
+        }));
+    }
     // A broken loop continues only after its wait (`not_before`): until then the
     // runtime waits without any model call.
     let backoff: Vec<Value> = evidence["not_before"]
@@ -338,9 +355,22 @@ pub fn projection(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
     } else {
         None
     };
+    let reason = match &last {
+        Some((id, evidence))
+            if evidence["strategy"] == TECHNICAL_CONSULTATION && held(db, task)? =>
+        {
+            let status = technical::status(db, task, *id)?;
+            json!(if status["last_reason"].is_string() {
+                "technical_consultation_unavailable"
+            } else {
+                "technical_consultation_pending"
+            })
+        }
+        _ => last.map_or(Value::Null, |(_, evidence)| evidence["reason"].clone()),
+    };
     Ok(Some(json!({
         "policy":POLICY, "continuationCount":count(db, task)?,
-        "lastContinuationReason":last.map(|(_, v)| v["reason"].clone()), "pause":pause,
+        "lastContinuationReason":reason, "pause":pause,
         "strategy":strategy,
     })))
 }
@@ -1189,6 +1219,14 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         return Ok(state);
     }
     let mut details = evidence(db, task, revision, reason)?;
+    let completion_drift = if reason == "completion_project_revision_changed" {
+        super::completion::latest_completion_drift(db, task)?
+    } else {
+        None
+    };
+    if let Some(drift) = &completion_drift {
+        details["completion_drift"] = drift.clone();
+    }
     let count = count(db, task)?;
     if reason == "project_unobservable_too_many_paths" {
         // A path-cap refusal is a deterministic observation blocker. Ask the
@@ -1225,7 +1263,7 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         details["pause_kind"] = json!(OBSTACLE_PAUSE);
         details["resume_state"] = json!(state.as_str());
         details["revision"] = json!(revision);
-        return runtime_question_tx(
+        return technical_question_tx(
             db,
             task,
             revision,
@@ -1288,6 +1326,9 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
             c["revision"] = json!(revision);
             c["stop"] = json!(reason);
             c["obstacle"] = json!(obstacle);
+            if let Some(drift) = &completion_drift {
+                c["completion_drift"] = drift.clone();
+            }
             if let Some(infra) = infra {
                 c["infrastructure"] = json!(infra);
             }
@@ -1550,7 +1591,7 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
                 )
             };
             let attempt = question_attempt(db, task, &history.key)?;
-            return runtime_question_tx(
+            return technical_question_tx(
                 db,
                 task,
                 revision,
@@ -1704,24 +1745,6 @@ fn question_options(
     }
 }
 
-/// The options as stored for the owner, in the same shape as model questions: the safe
-/// default carries `recommended` (retry now after an interruption, retry later after a
-/// broken loop).
-fn recommended_question_options(interruption: bool, options: &[&str]) -> Vec<Value> {
-    let recommended = if interruption { 0 } else { options.len() - 1 };
-    options
-        .iter()
-        .enumerate()
-        .map(|(i, label)| {
-            if i == recommended {
-                json!({"label":label,"recommended":true})
-            } else {
-                json!({"label":label})
-            }
-        })
-        .collect()
-}
-
 fn interruption_question(details: &Value) -> bool {
     details["reason"] == COORDINATOR_TURN_INTERRUPTED && details["loop"]["kind"] == "infrastructure"
 }
@@ -1858,7 +1881,7 @@ pub(super) fn loop_question_tx(
             "Task \"{name}\": {failure}{detail}. The recovery limit was reached.{recovery}{work} How should it continue? Question {attempt}."
         )
     };
-    runtime_question_tx(
+    technical_question_tx(
         db, task, revision, reason, history, items, details, &text, attempt, ru,
     )
 }
@@ -1917,6 +1940,9 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
         "WITH owner_input AS (
             SELECT coalesce(max(id),0) AS since FROM runtime_events WHERE task_id=?1 AND type IN
               ('USER_ANSWER_RECEIVED','USER_STEERING','TASK_REOPENED','OWNER_TASK_RESUMED')
+              OR task_id=?1 AND type='AUTOMATIC_RESUMED'
+                AND json_extract(payload_json,'$.evidence.consultation_event') IS NOT NULL
+                AND json_extract(payload_json,'$.evidence.initial_planning')=1
         )
         SELECT count(*) FROM (
             SELECT e.id FROM runtime_events e JOIN delegation_provisioning p
@@ -1926,6 +1952,9 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
               AND p.role_id='orchestrator'
               AND json_extract(e.payload_json,'$.stop_reason')='end_turn'
               AND e.id>owner_input.since
+              AND NOT EXISTS(SELECT 1 FROM runtime_events consultation WHERE consultation.task_id=e.task_id
+                AND consultation.type='TECHNICAL_RECOVERY_CHANNEL'
+                AND json_extract(consultation.payload_json,'$.channel_id')=p.channel_id)
               AND EXISTS(SELECT 1 FROM runtime_events opened WHERE opened.task_id=e.task_id
                 AND opened.type='NATIVE_SESSION_CONFIGURED' AND opened.id>owner_input.since
                 AND opened.id<e.id AND json_extract(opened.payload_json,'$.channel_id')=p.channel_id)
@@ -1965,7 +1994,7 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
             "Task \"{name}\" is still incomplete: two coordinator turns ended without an accepted plan or result. Automatic retries are paused. Add missing information or choose how to continue."
         )
     };
-    runtime_question_tx(
+    technical_question_tx(
         db,
         task,
         0,
@@ -2002,7 +2031,7 @@ pub(crate) fn replan_limit_question_tx(
             "Observed {observed} confirmed failed handoffs in the current chain without an accepted result or check for the blocked node. The runtime has not established that every strategy was tried. Provide new facts or choose how to continue."
         )
     };
-    let state = runtime_question_tx(
+    let state = technical_question_tx(
         db,
         task,
         revision,
@@ -2014,13 +2043,8 @@ pub(crate) fn replan_limit_question_tx(
         observed,
         ru,
     )?;
-    let question_id: String = db.query_row(
-        "SELECT id FROM pending_questions WHERE task_id=? AND status='open' ORDER BY rowid DESC LIMIT 1",
-        [task],
-        |r| r.get(0),
-    )?;
     Ok(json!({"accepted":false,"state":state.as_str(),
-        "decision":"owner_input_required","question_id":question_id}))
+        "decision":TECHNICAL_CONSULTATION}))
 }
 
 /// Count the concrete native driver stops for this runtime execution.
@@ -2043,13 +2067,22 @@ pub(crate) fn native_driver_stopped_count(
     )?)
 }
 
-/// Records the runtime's own loop question (`text`, already in the task's language)
-/// with its fixed answer options, the continuation that waits on it and
-/// the task's move to WAITING_USER; the answer is applied like a loop question's.
-/// Also used for a verification its environment keeps failing
-/// (`completion::record_verification_wait_tx`).
+fn loop_question_actions(details: &Value, reason: &str) -> &'static [&'static str] {
+    if details["path_observation"].is_object() {
+        &PATH_OPTIONS
+    } else {
+        question_options(
+            interruption_question(details) || details["initial_planning"] == true,
+            reason == "goal_not_met",
+            false,
+        )
+        .0
+    }
+}
+
+/// Publish the authenticated coordinator's wording with the runtime's continuation binding.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn runtime_question_tx(
+fn runtime_question_tx(
     db: &Transaction<'_>,
     task: &str,
     revision: i64,
@@ -2057,23 +2090,14 @@ pub(crate) fn runtime_question_tx(
     history: &super::loop_guard::History,
     items: &[String],
     mut details: Value,
-    text: &str,
+    authored: crate::channels::TechnicalRecoveryQuestion,
+    request: &str,
     attempt: i64,
-    ru: bool,
 ) -> CoreResult<TaskState> {
     let interruption = interruption_question(&details);
-    let path_question = details["path_observation"].is_object();
-    let retry_only = interruption || details["initial_planning"] == true;
-    let (option_ids, options) = if path_question {
-        if ru {
-            (&PATH_OPTIONS[..], &PATH_OPTIONS_RU[..])
-        } else {
-            (&PATH_OPTIONS[..], &PATH_OPTIONS_EN[..])
-        }
-    } else {
-        question_options(retry_only, reason == "goal_not_met", ru)
-    };
-    let stored = recommended_question_options(retry_only, options);
+    let stored = authored.stored_options();
+    let option_ids = authored.action_ids();
+    let text = &authored.text;
     let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
     // A runtime transition can be retried after the question transaction has
     // already committed. Reuse that still-open durable question instead of
@@ -2108,7 +2132,12 @@ pub(crate) fn runtime_question_tx(
     )?;
     details["owner_question"] = json!(question);
     details["loop_attempt"] = json!(attempt);
-    let details_notice = details["owner_notice"].clone();
+    details["authored_option_labels"] = json!(stored
+        .iter()
+        .filter_map(super::waits::option_label)
+        .collect::<Vec<_>>());
+    details["authored_option_ids"] = json!(option_ids);
+    let legacy_question = details["legacy_question"].clone();
     let id = event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
     super::loop_guard::broken_tx(
         db,
@@ -2123,16 +2152,18 @@ pub(crate) fn runtime_question_tx(
         json!([]),
         json!({"stop":reason,"question_id":question,"attempt":attempt,"items":items}),
     )?;
-    let mut requested = json!({"question_id":question,"question":text,"options":options,"recommended":stored.iter().position(|o| o["recommended"]==true).map(|i| i+1),"option_ids":option_ids,
+    let mut requested = json!({"question_id":question,"question":text,
+        "options":stored.iter().filter_map(super::waits::option_label).collect::<Vec<_>>(),
+        "recommended":stored.iter().position(|o| o["recommended"]==true).map(|i| i+1),"option_ids":option_ids,
         "resume_state":"RECOVERING","revision":revision,"blocker":reason,
-        "runtime_loop":{"key":history.key,"attempt":attempt,"continuation_event":id,"stop":reason},"asked_by":"runtime"});
-    // The work-level description and its report targets, when the stop has them.
-    if let (Some(payload), Some(notice)) = (requested.as_object_mut(), details_notice.as_object()) {
-        for key in ["headline", "explanation", "targets"] {
-            if let Some(value) = notice.get(key) {
-                payload.insert(key.into(), value.clone());
-            }
-        }
+        "runtime_loop":{"key":history.key,"attempt":attempt,"continuation_event":id,"stop":reason},
+        "asked_by":"coordinator","consultation_request":request});
+    if legacy_question.is_string() {
+        requested["supersedes"] = json!([legacy_question]);
+    }
+    if let Some(description) = authored.description.as_deref() {
+        requested["description"] = json!(description);
+        super::waits::record_question_scope_tx(db, task, &question, None, Some(description))?;
     }
     event_tx(db, task, "USER_QUESTION_REQUESTED", requested)?;
     domain::state_tx(db, task, TaskState::WaitingUser, Some(reason))?;
@@ -2244,12 +2275,35 @@ fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec
     let initial_planning = evidence["initial_planning"] == true;
     let (choice, words, at) = match answer {
         Some((text, at)) => {
-            let (choice, words) = loop_choice(
-                &text,
-                interruption || initial_planning,
-                evidence["reason"] == "goal_not_met",
-                path_question,
-            );
+            let canonical = evidence["authored_option_labels"]
+                .as_array()
+                .and_then(|labels| {
+                    let first = text.lines().next()?.trim();
+                    let actions = evidence["authored_option_ids"].as_array()?;
+                    let index = labels
+                        .iter()
+                        .position(|label| label.as_str().map(str::trim) == Some(first))
+                        .or_else(|| {
+                            actions
+                                .iter()
+                                .position(|action| action.as_str() == Some(first))
+                        })
+                        .or_else(|| first.parse::<usize>().ok()?.checked_sub(1))?;
+                    let action = actions.get(index)?.as_str()?;
+                    let words = text.split_once("\n\n").map_or("", |(_, rest)| rest);
+                    Some(format!("{action}\n\n{words}"))
+                });
+            let (choice, words) =
+                if evidence["authored_option_labels"].is_array() && canonical.is_none() {
+                    ("other_approach", text.trim().to_owned())
+                } else {
+                    loop_choice(
+                        canonical.as_deref().unwrap_or(&text),
+                        interruption || initial_planning,
+                        evidence["reason"] == "goal_not_met",
+                        path_question,
+                    )
+                };
             (choice, words, at)
         }
         // A question another authority replaced: continue as on `retry_now`.
@@ -2541,6 +2595,9 @@ pub fn resume_tx(db: &Transaction<'_>, task: &str, event: i64) -> CoreResult<Opt
     let Some(owed) = owed(db, task)?.filter(|o| o.event == event) else {
         return Ok(None);
     };
+    if owed.evidence["strategy"] == TECHNICAL_CONSULTATION {
+        return Ok(None);
+    }
     // An obstacle pause resumes only once its owner actions and external waits closed.
     if !owed.waiting.is_empty() {
         return Ok(None);

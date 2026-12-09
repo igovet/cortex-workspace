@@ -2,6 +2,55 @@
 #[cfg(test)]
 mod coordinator_card_tests {
     use super::*;
+
+    #[test]
+    fn retained_checkout_decision_is_an_option_only_owner_card() {
+        let root =
+            std::env::temp_dir().join(format!("retained-checkout-card-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let key = crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap();
+        let store = Store::open(key, crate::OpenMode::Initialize).unwrap();
+        let owner = lifecycle::TaskMachine::new(&store)
+            .create("t", "g", "o")
+            .unwrap();
+        let binding = Binding {
+            task: "t".into(),
+            draft: "d".into(),
+            session: "s".into(),
+            owner: owner.clone(),
+            version: 1,
+            execution_version: 1,
+            goal: "g".into(),
+        };
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=2 WHERE task_id='t'", [])?;
+            db.execute(
+                "INSERT INTO pending_questions (id,task_id,assignment_ref,dedup_key,text,options_json,status,created_at)
+                 VALUES ('q','t','old','assignment-checkout-disposition:q','Retain the checkout?',
+                   '[\"Keep it and continue\",\"Keep integration required\"]','open','now')",
+                [],
+            )?;
+            let historical = json!({
+                "question_id":"q","assignment_ref":"old","question":"Retain the checkout?",
+                "description":"The isolated checkout remains available.","asked_by":"runtime","node_question":true,
+                "assignment_checkout_disposition":{"current_revision":2,"current_plan_event":0,"owner_epoch":owner.epoch}
+            });
+            db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+                VALUES ('t','USER_QUESTION_REQUESTED','runtime',?,?)",
+                (historical.to_string(),crate::now()))?;
+            let card = decisions_tx(db, &binding)?.remove(0);
+            assert_eq!(card["status"], "pending");
+            assert_eq!(card["optionsOnly"], true);
+            assert_eq!(card["description"], "The isolated checkout remains available.");
+            assert_eq!(card["allowedOperations"], json!(["decisions.answer"]));
+            lifecycle::event_tx(db, "t", "PLAN_AMENDED", json!({"revision":2}))?;
+            assert_eq!(decisions_tx(db, &binding)?[0]["status"], "superseded");
+            Ok(())
+        }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn deferred_owner_answer_preserves_the_question_and_resumes_planning() {
         let root = std::env::temp_dir().join(format!("deferred-answer-{}", uuid::Uuid::new_v4()));
@@ -1005,10 +1054,7 @@ pub fn owner_resolution_current(db: &Connection, task: &str) -> CoreResult<bool>
 /// revision, an exact offered close-as-is label, and the matching answer are
 /// trusted.  A comment, later steering, another answer, or a reopen invalidates
 /// the binding.
-pub fn recover_owner_close_as_is_tx(
-    db: &Transaction<'_>,
-    task: &str,
-) -> CoreResult<bool> {
+pub fn recover_owner_close_as_is_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     let row: Option<(i64, String, String, String, i64, Option<i64>)> = db
         .query_row(
             "SELECT q.id,q.payload_json,a.id,a.answer_text,e.id,
@@ -1035,10 +1081,20 @@ pub fn recover_owner_close_as_is_tx(
                     'VERIFICATION_REVISED','REPLAN_REQUEST_ACCEPTED','ASSIGNMENT_CREATED',
                     'USER_ANSWER_RECEIVED','ANSWER_SUBMITTED'))",
             [task],
-             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((question_event, raw_question, question_id, answer, answer_event, selected)) = row else {
+    let Some((question_event, raw_question, question_id, answer, answer_event, selected)) = row
+    else {
         return Ok(false);
     };
     let question: Value = serde_json::from_str(&raw_question)?;
@@ -1069,18 +1125,23 @@ pub fn recover_owner_close_as_is_tx(
             as_is.then_some(label)
         })
         .collect::<Vec<_>>();
-    let coordinator_question = question["coordinator"] == true
-        && question["asked_by"] == "coordinator";
+    let coordinator_question =
+        question["coordinator"] == true && question["asked_by"] == "coordinator";
     // Recovery may apply only a typed close decision. A matching phrase in an
     // old free-form coordinator question is insufficient evidence, because it
     // could have been an ordinary question that happened to offer that label.
     let typed_close = question["owner_action"] == "close_as_is";
     let selected_close = selected.and_then(|index| {
-        question["option_details"].as_array()?.get(index as usize)
+        question["option_details"]
+            .as_array()?
+            .get(index as usize)
             .and_then(|option| option["action"].as_str())
             .map(|action| action == "close_as_is" || action == "finish")
     }) == Some(true);
-    if !coordinator_question || !typed_close || !selected_close || offered.is_empty()
+    if !coordinator_question
+        || !typed_close
+        || !selected_close
+        || offered.is_empty()
         || !offered.iter().any(|label| label == &answer)
     {
         return Ok(false);
@@ -1767,14 +1828,27 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
             && w["continuation_required"]==true) && !resumable;
         let paused_question=paused_saved.as_ref().is_some_and(|saved|saved["resumeState"]=="WAITING_USER"
             &&saved["questionIds"].as_array().is_some_and(|ids|ids.contains(&json!(id))));
-        let node_question = dedup.starts_with("obstacle:");
-        let valid=if node_question {
+        let checkout_disposition = dedup.starts_with(crate::workspace::worktrees::assignments::disposition::DEDUP_PREFIX);
+        let node_question = dedup.starts_with("obstacle:") || checkout_disposition;
+        let valid=if checkout_disposition {
+            crate::workspace::worktrees::assignments::disposition::question_is_current(db,&b.task,&id)?
+        } else if node_question {
             lifecycle::obstacles::node_question_is_current(db,&b.task,&id)?
         } else {
             match w {Some(w)=>retain_answer || w["status"]=="open"&&(interrupted||resumable),None=>assignment.is_none()&&(state==TaskState::WaitingUser||paused_question)}
         };
         let status=match status.as_str() {"answered"=>"answered","open" if valid=>"pending",_=>"superseded"};
-        let stored: Vec<Value> = serde_json::from_str(options.as_deref().unwrap_or("[]"))?;
+        let legacy = if node_question && matches!(status,"pending"|"answered") {
+            waits::legacy_mediation::card(db,&b.task,&id)?
+        } else {None};
+        let stored: Vec<Value> = match &legacy {
+            Some(card) => card.form.options.clone(),
+            None => serde_json::from_str(options.as_deref().unwrap_or("[]"))?,
+        };
+        let (text, description) = match &legacy {
+            Some(card) => (card.form.question.clone(), card.form.description.clone()),
+            None => (text, description),
+        };
         let options = stored.iter().enumerate().map(|(i, option)| {
             let label = waits::option_label(option).ok_or(CoreError::Refused("invalid_question_form"))?;
             let mut wire = json!({"optionId":format!("wo_{}", &crate::digest(format!("{id}:{i}:{label}").as_bytes())[..40]),"label":label});
@@ -1803,9 +1877,13 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
         } else if assignment.is_none() || node_question {
             opening.as_ref().map(|(event,_)|*event)
         } else { None };
-        let version=question_version.unwrap_or(b.execution_version).to_string();
+        // A pre-upgrade command must fail its CAS even for free-text answers.
+        // The exact source event supplies a distinct version from the old opening.
+        let version=legacy.as_ref().map(|card|card.version).or(question_version)
+            .unwrap_or(b.execution_version).to_string();
         // Runtime journal actors cannot establish who authored a question.
-        let recorded_by = w.unwrap_or(&saved_batch)["asked_by"].as_str();
+        let recorded_by = legacy.as_ref().map(|card|card.asked_by.as_str())
+            .or_else(||w.unwrap_or(&saved_batch)["asked_by"].as_str());
         let asked_by: Option<String> = match (&assignment,recorded_by) {
             (_,Some(source)) => Some(source.trim_start_matches("worker-").to_owned()),
             (None,None) if saved_batch["coordinator"]==true => Some("coordinator".into()),
@@ -1823,6 +1901,7 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
             "createdAt":created,"answeredAt":answered,"answerText":answer});
         if let Some(role)=asked_by {value["askedBy"]=json!(role);}
         if let Some(description)=description {value["description"]=json!(description);}
+        if checkout_disposition {value["optionsOnly"]=json!(true);}
         if let Some(action) = saved_batch["owner_action"].as_str() {
             value["ownerAction"] = json!(action);
             if let (Some(options), Some(details)) =
@@ -1837,9 +1916,12 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
                 }
             }
         }
-        // A batch member's optional short label, kept with the question it names.
-        let topic=w.unwrap_or(&saved_batch)["questions"].as_array().and_then(|q|q.iter()
-            .find(|q|q["question_id"]==json!(id))).and_then(|q|q["topic"].as_str()).map(str::to_owned);
+        // A single card may carry its topic on the opening, while a batch
+        // attaches each short label to the question it names.
+        let topic=legacy.as_ref().and_then(|card|card.topic.as_deref())
+            .or_else(||w.unwrap_or(&saved_batch)["questions"].as_array().and_then(|q|q.iter()
+                .find(|q|q["question_id"]==json!(id))).and_then(|q|q["topic"].as_str()))
+            .or_else(||saved_batch["topic"].as_str());
         if let Some(topic)=topic {value["topic"]=json!(topic);}
         if !batch.is_null() {value["questionIds"]=json!(w.unwrap_or(&saved_batch)["questions"].as_array().unwrap().iter().map(|q|q["question_id"].clone()).collect::<Vec<_>>());}
         // The runtime's own stop question carries what it explained beside its complete

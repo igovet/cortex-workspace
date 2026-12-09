@@ -4,6 +4,49 @@ use crate::{lifecycle, CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
+/// Classify project-relative credential and key filenames used by Workspace access checks.
+pub fn credential_file(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    name.starts_with(".env")
+        || [
+            "id_rsa",
+            "id_dsa",
+            "id_ecdsa",
+            "id_ed25519",
+            "service-account",
+            "kubeconfig",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+        || [
+            ".netrc",
+            ".npmrc",
+            ".pypirc",
+            ".htpasswd",
+            ".git-credentials",
+            "credentials",
+            "credentials.json",
+        ]
+        .contains(&name)
+        || [
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".keystore",
+            ".jks",
+            ".kdbx",
+            ".tfvars",
+            ".tfstate",
+            ".tfstate.backup",
+        ]
+        .iter()
+        .any(|s| name.ends_with(s))
+        || path == ".kube/config"
+        || path.ends_with("/.kube/config")
+}
+
 pub const MODES: [&str; 3] = ["development", "guarded", "auto"];
 pub fn normalize(mode: &str) -> &str {
     if MODES.contains(&mode) {

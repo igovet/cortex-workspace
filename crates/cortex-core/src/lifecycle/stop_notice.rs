@@ -904,28 +904,26 @@ mod tests {
                 lifecycle::automatic::loop_question_tx(
                     db, "t", 2, "review_cycle_limit", &history, &[], json!({}),
                 )?;
-                let text: String = db.query_row(
-                    "SELECT text FROM pending_questions WHERE task_id='t' AND status='open'",
-                    [],
-                    |r| r.get(0),
+                let continuation: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='AUTOMATIC_CONTINUATION' ORDER BY id DESC LIMIT 1",
+                    [], |r| r.get(0),
                 )?;
-                assert!(text.contains("The proxy chain is not traced."), "{text}");
-                assert!(text.contains("Findings: 2 (Trace the request chain; Document the deployment)"), "{text}");
-                assert!(text.contains("r_0123456789ab"), "{text}");
-                let requested: String = db.query_row(
-                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED' ORDER BY id DESC LIMIT 1",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let requested: Value = serde_json::from_str(&requested)?;
-                assert_eq!(requested["revision"], 2);
-                assert_eq!(requested["targets"], json!([{"kind":"report","reportId":"r_0123456789ab","role":"code-reviewer"}]));
-                assert!(requested["explanation"].as_str().unwrap().contains("Findings: 2"));
-                // The fixed loop options stay the answers; nothing about them changed.
-                assert_eq!(requested["option_ids"], json!(lifecycle::automatic::LOOP_OPTIONS));
-                Ok(())
-            })
-            .unwrap();
+                let continuation: Value = serde_json::from_str(&continuation)?;
+                assert_eq!(continuation["strategy"], "technical_consultation");
+                assert!(continuation["owner_notice"]["explanation"].as_str().unwrap().contains("Findings: 2"));
+                assert_eq!(continuation["owner_notice"]["targets"], json!([{"kind":"report","reportId":"r_0123456789ab","role":"code-reviewer"}]));
+                assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM pending_questions WHERE task_id='t'", [], |r| r.get(0))?, 0);
+                assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'", [], |r| r.get(0))?, 0);
+                let notice = explain_tx(db, "t", "review_cycle_limit", false)?;
+                assert!(notice.what.contains("The proxy chain is not traced."), "{}", notice.what);
+                assert!(notice.what.contains("Findings: 2 (Trace the request chain; Document the deployment)"), "{}", notice.what);
+                assert_eq!(notice.targets, vec![json!({"kind":"report","reportId":"r_0123456789ab","role":"code-reviewer"})]);
+                let payload = notice.payload();
+                assert!(payload["explanation"].as_str().unwrap().contains("Findings: 2"));
+                assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM pending_questions WHERE task_id='t'", [], |r| r.get(0))?, 0);
+                assert_eq!(db.query_row::<i64,_,_>("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='SYSTEM_QUESTION_REQUESTED'", [], |r| r.get(0))?, 0);
+            Ok(())
+        }).unwrap();
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

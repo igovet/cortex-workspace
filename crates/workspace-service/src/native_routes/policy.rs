@@ -1020,14 +1020,9 @@ impl RouteResolver {
                 .map(|(c, class)| (c.route_id().to_owned(), class))
                 .collect()
         };
-        for (index, c) in self
-            .candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                self.allowed(c, false) && self.window_open(c) && !c.route_id().is_empty()
-            })
-        {
+        for (index, c) in self.candidates.iter().enumerate().filter(|(_, c)| {
+            self.allowed(c, false) && self.window_open(c) && !c.route_id().is_empty()
+        }) {
             let placed = self.coordinator_placed(c);
             let mut placements: Vec<(usize, Vec<usize>)> = Vec::new();
             for tier in &placed {
@@ -1284,6 +1279,27 @@ impl RouteResolver {
     /// The observation of one connection: the pass's own when this pass already read
     /// it, else the cache read now (and kept for the rest of the pass).
     pub(super) fn cached_windows(&self, c: &Candidate) -> CoreResult<Value> {
+        if c.engine() == "opencode" {
+            // One OpenCode connection can serve different providers and accounts.
+            // Never use connection-wide observations or attach one provider's window
+            // to another provider's exact model identity.
+            let Some((id, _)) = c.model().split_once('/') else {
+                return Ok(json!({}));
+            };
+            let key = format!("{}:{id}", c.connection_id());
+            if let Some(seen) = pass_observation(&key) {
+                return Ok(seen);
+            }
+            let windows = crate::machine::openkodo_usage::providers(&self.environment.home)
+                .into_iter()
+                .find(|p| p.id == id)
+                .map_or_else(
+                    || json!({}),
+                    |p| p.windows(&self.environment.state, pass_now()),
+                );
+            pass_remember(&key, &windows);
+            return Ok(windows);
+        }
         if let Some(seen) = pass_observation(c.connection_id()) {
             return Ok(seen);
         }

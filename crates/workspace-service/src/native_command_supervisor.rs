@@ -310,7 +310,9 @@ pub fn run() -> io::Result<()> {
     let deadline = spec.launch_deadline_ns;
     // The parent can be scheduled out after authorizing go. Recheck in the
     // forked child after the sandbox's own pre-exec preparation.
-    unsafe { command.pre_exec(move || check_launch_deadline(deadline)); }
+    unsafe {
+        command.pre_exec(move || check_launch_deadline(deadline));
+    }
     let mut failure = None;
     let mut code = None;
     let mut signal = None;

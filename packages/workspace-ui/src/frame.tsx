@@ -13,12 +13,12 @@ import { machineLine, machineRefusal } from "./phone-words";
 import { Confirmed } from "./freshness";
 import { CodePanel } from "./code";
 import { GitPanel } from "./git";
-import { A, BeforeLinkNavigation, closePop, FactLine, I, Keyed, MenuItem, navigateMenu, OverviewShown, Pop, useWantOverview } from "./kit";
+import { A, BeforeLinkNavigation, closePop, FactLine, I, Keyed, LazyDetails, MenuItem, navigateMenu, OverviewShown, Pop, useWantOverview } from "./kit";
 import { revealCutIn, Strip } from "./layout";
 import { SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN } from "./prefs";
 import { APP_SECTIONS, MACHINE_SECTIONS, ORCHESTRATION_LABELS, ORCHESTRATION_SECTIONS, orchestrationSection, type OrchestrationSection, type Route, type SettingsSection } from "./router";
 import { defaultCheckout, repoOf, taskCheckout, unavailableCheckout } from "./review-model";
-import { asOf, awaitsOwner, humanStatus, checkCounts, clock, dayClock, engineLimits, limitsText, newestObserved, homeView, inboxItems, planningNeedsOwner, projectsOn, rowIcon, sameBranch, sideRows, sideWord, sprintModeLabel, sprintRoute, sprintTitle, sprintView, activeProject, type EngineLimit, type LimitWindow, type ProjectSummary, type SideRow, type TaskView } from "./selectors";
+import { asOf, awaitsOwner, humanStatus, checkCounts, clock, dayClock, engineLimits, limitsText, newestObserved, homeView, inboxItems, planningNeedsOwner, projectsOn, rowIcon, sameBranch, hasSideRows, sideRows, sideWord, sprintModeLabel, sprintRoute, sprintTitle, sprintView, activeProject, type EngineLimit, type LimitWindow, type ProjectSummary, type SideRow, type TaskView } from "./selectors";
 import { sessionModel, workerLabel, workerState } from "./session-model";
 import { same } from "./stable";
 import { SprintActions, SprintCrumb } from "./sprint";
@@ -201,15 +201,16 @@ function ProjectRow(props: { summary: ProjectSummary; n: number; openByDefault: 
   const id = () => props.summary.project.id;
   const route = () => ws.router.route();
   const current = () => { const r = route(); return r.name === "project" && r.machine === props.summary.machine.id && r.project === id() && r.scope.kind !== "sprint"; };
-  const rows = () => sideRows(ws.store.index(), props.summary, props.active ? undefined : ws.unseen?.keep, props.active ? Infinity : 5);
-  const hasLive = () => rows().length > 0;
+  const keep = () => props.active ? undefined : ws.unseen?.keep;
+  const hasLive = () => hasSideRows(props.summary, keep());
   // Never tied to the route: opening a project must not push the rows below it, or they would move under the pointer.
   const open = () => ws.panels.expanded()[id()] ?? props.openByDefault;
+  const rows = createMemo(() => open() ? sideRows(ws.store.index(), props.summary, keep(), props.active ? Infinity : 5) : []);
   // The project row speaks for the changes whose own rows are not on view: all of them while it is folded.
   const cue = () => {
     const unseen = ws.unseen;
     if (!unseen) return false;
-    const ids = new Set((open() ? rows() : []).map(r => r.kind === "task" ? `t:${r.view.id}` : `s:${r.sprint.id}`));
+    const ids = new Set(rows().map(r => r.kind === "task" ? `t:${r.view.id}` : `s:${r.sprint.id}`));
     return props.summary.views.some(v => !ids.has(`t:${v.id}`) && !(v.sprint && ids.has(`s:${v.sprint.id}`)) && unseen.task(v))
       || props.summary.sprints.some(s => !ids.has(`s:${s.id}`) && unseen.sprint(s));
   };
@@ -398,7 +399,7 @@ function Sidebar() {
   });
   const activeView = () => ws.panels.sidebarView() === "active";
   const shownProjects = createMemo(() => activeView() ? projects().flatMap(p => activeProject(p) ?? []) : projects());
-  const firstLive = createMemo(() => shownProjects().find(s => sideRows(index(), s, ws.unseen?.keep).length > 0)?.project.id);
+  const firstLive = createMemo(() => shownProjects().find(s => hasSideRows(s, activeView() ? undefined : ws.unseen?.keep))?.project.id);
   const pinned = createMemo(() => ws.panels.pins().flatMap(id => { const v = index().byId.get(id); return v && v.machine.id === m() ? [v] : []; }));
   const settled = createMemo(() => ws.store.mode !== "real" || unreachable(ws) || (ws.store.ready() && projectsOn(index(), m()).every(s => ws.store.projectSettled(s.project))));
   return <SidebarShell label="Workspace">
@@ -476,7 +477,7 @@ function SettingsNav() {
       <Item section="machines" machine={null} />
       <button class="nav ws-set-machine" popovertarget="m-set-machine"><I n={ws.machine().kind === "local" ? "laptop" : "server"} s={14} /><span class="trunc">{ws.machine().name}</span><I n="chevrons-v" s={12} class="faint" />
         <Show when={ws.machine().connection === "connected"} fallback={<span class="st st-idle ws-ml-auto">Offline</span>}><span class="st st-ok ws-ml-auto">Connected</span></Show></button>
-      <Pop id="m-set-machine" class="pop-anchor" align="left" label="Settings for" style={{ width: "250px" }}>
+      <Pop lazy id="m-set-machine" class="pop-anchor" align="left" label="Settings for" style={{ width: "250px" }}>
         <div class="mi-h">Settings for</div>
         <For each={ws.store.state().machines}>{m => <MenuItem icon={m.kind === "local" ? "laptop" : "server"} label={m.name} sub={connection(m)} check={m.id === ws.machine().id} onSelect={() => switchTo(m.id)} />}</For>
       </Pop>
@@ -598,10 +599,9 @@ export function Inspector(props: { taskWorkspaceDock?: (element: HTMLElement) =>
     </Switch>;
   return <aside ref={revealCutIn} class="inspector" id="workspace-inspector" tabindex="-1" aria-label="Inspector" data-task-workspace-dock={props.taskWorkspaceVisible ? "" : undefined}>
     <div hidden={!props.taskWorkspaceVisible} ref={element => props.taskWorkspaceDock?.(element)} />
-    <Show when={props.taskWorkspaceVisible} fallback={<Details />}><details class="task-workspace__machine">
-      <summary>{ws.t("taskWorkspaceMachineDetails")}</summary>
+    <Show when={props.taskWorkspaceVisible} fallback={<Details />}><LazyDetails class="task-workspace__machine" summary={<summary>{ws.t("taskWorkspaceMachineDetails")}</summary>}>
       <Details />
-    </details></Show>
+    </LazyDetails></Show>
   </aside>;
 }
 
@@ -669,7 +669,7 @@ export function Terminal() {
   </section>;
 }
 
-/** Menus that belong to the frame. They stay mounted so their triggers can open them natively. */
+/** Only the menu shells stay mounted so their triggers can open them natively. */
 export function FrameMenus(props: { compactWeb?: boolean }) {
   const ws = useWs();
   const ctx = useRouteContext();
@@ -685,14 +685,14 @@ export function FrameMenus(props: { compactWeb?: boolean }) {
       <div class="mi-sep"></div>
       <MenuItem icon="gauge" label="All limits and windows" onSelect={() => ws.go({ name: "settings", section: "connections", machine: current().id })} />
     </Pop>
-    <Pop id="m-machine" class="pop-tl" label="Machines">
+    <Pop lazy id="m-machine" class="pop-tl" label="Machines">
       <div class="mi-h">Machines</div>
       <For each={machines()}>{m => <MenuItem icon={m.kind === "local" ? "laptop" : "server"} label={m.name} sub={sub(m)} check={m.id === current().id} onSelect={() => ws.go({ name: "home", machine: m.id })} />}</For>
       <div class="mi-sep"></div>
       <MenuItem icon="plus" label="Add remote machine…" needs="pair_machine" onSelect={() => ws.open({ kind: "add-machine" })} />
       <MenuItem icon="settings" label="Machine settings" onSelect={() => ws.go({ name: "settings", section: "overview", machine: current().id })} />
     </Pop>
-    <Pop id="m-new" class="pop-right" align="right" label="New">
+    <Pop lazy id="m-new" class="pop-right" align="right" label="New">
       <MenuItem icon="plus" label="New task" keys="Ctrl+N" onSelect={() => ws.newItem("task")} />
       <MenuItem icon="layers" label="New sprint" keys="Ctrl+Shift+N" needs="create_sprint" onSelect={() => ws.newItem("sprint")} />
     </Pop>
@@ -707,7 +707,7 @@ export function FrameMenus(props: { compactWeb?: boolean }) {
       <div class="mi-sep"></div>
       <MenuItem icon="x" label="Remove project…" danger needs="remove_project" onSelect={() => { const id=projectId(); if (id) ws.open({kind:"confirm",title:"Remove this project?",danger:true,action:"Remove",note:"Stops its work and removes this project from the list. Files, branches and task history are kept. You can add the folder again.",go:async()=>{const result=await ws.run({type:"remove_project",projectId:id,confirmed:true});if(result.ok)ws.go({name:"home",machine:current().id});return result.ok;}}); }} />
     </Pop>
-    <Pop id="m-sort" class="pop-anchor" align="left" label="Sort projects">
+    <Pop lazy id="m-sort" class="pop-anchor" align="left" label="Sort projects">
       <MenuItem label="Default order" check={ws.panels.sort() === "default"} onSelect={() => ws.panels.setSort("default")} />
       <MenuItem label="Name" check={ws.panels.sort() === "name"} onSelect={() => ws.panels.setSort("name")} />
       <MenuItem label="Recent activity" check={ws.panels.sort() === "activity"} onSelect={() => ws.panels.setSort("activity")} />
@@ -789,7 +789,7 @@ export function CompactWebActions(props: { tabs: JSX.Element }) {
         <Show when={ws.inspectable()}><button type="button" class="btn btn-line" aria-pressed={ws.panels.inspectorVisible()} onClick={e => { closePop(e.currentTarget); ws.panels.toggleInspector(); }}><I n="panel-right" s={14} />Inspector</button></Show>
         <button type="button" class="btn btn-line" popovertarget="m-machine"><I n="laptop" s={14} />Machine</button>
         <button type="button" class="btn btn-line" popovertarget="m-new"><I n="plus" s={14} />New task or sprint</button>
-        <Show when={ctx.view() && ctx.object()} keyed>{object => <CopyObjectId object={object} />}</Show>
+        <Show when={ctx.object()} keyed>{object => <CopyObjectId object={object} />}</Show>
       </div>
       <Show when={ctx.view()}>{view => <div class="compact-web-commands">
         <TaskTitle view={view()} />

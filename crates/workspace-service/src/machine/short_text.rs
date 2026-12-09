@@ -549,10 +549,9 @@ pub(super) fn combined_for(
     description: &str,
 ) -> Option<Combined> {
     use crate::native_routes::{classify, RouteResolver};
-    let store = context::open(root, cortex_core::OpenMode::LiveReadOnly)
-        .ok()??;
-    let settings = cortex_core::workspace::draft_settings(&store, project, &crate::actor(), task)
-        .ok()??;
+    let store = context::open(root, cortex_core::OpenMode::LiveReadOnly).ok()??;
+    let settings =
+        cortex_core::workspace::draft_settings(&store, project, &crate::actor(), task).ok()??;
     if settings["coordinator"]["mode"] != "auto" {
         return None;
     }
@@ -581,7 +580,10 @@ pub(super) fn combined_for(
     {
         return None;
     }
-    let effort = classifier.parameters.get("thought_level").map(String::as_str);
+    let effort = classifier
+        .parameters
+        .get("thought_level")
+        .map(String::as_str);
     let label = classify::route_label(classifier.engine(), classifier.model(), effort);
     Some(Combined {
         key: classify::key(description, &attachments, &label),
@@ -1539,7 +1541,8 @@ pub(super) async fn run(
                         .is_err()
                             || owner_titled(&root, &project, &task_for_job).unwrap_or(true)
                     };
-                    let combined = combined_for(&config, &root, &project, &task_for_job, &description);
+                    let combined =
+                        combined_for(&config, &root, &project, &task_for_job, &description);
                     title_job_with(
                         &state,
                         &project,

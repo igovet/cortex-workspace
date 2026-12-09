@@ -29,6 +29,21 @@ const write = (value: string) => { field().value = value; field().dispatchEvent(
 const enter = () => field().dispatchEvent(new KeyboardEvent("keydown", { key:"Enter", bubbles:true, cancelable:true }));
 const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find(b=> !b.closest("[hidden],[data-parked]") && (b.textContent?.trim()===name || b.getAttribute("aria-label")===name));
 const enableQuestions = async () => { button("Ask about result…")!.click(); await settle(); };
+it("releases saved-result chat history when the work panel closes", async () => {
+  const history = vi.fn(async () => [entry("Which check passed?")]);
+  await mount({ ask: vi.fn(), history, poll: async () => null });
+  expect(history).not.toHaveBeenCalled();
+  await enableQuestions();
+  expect(history).toHaveBeenCalledTimes(1);
+  expect(document.querySelector(".result-questions")?.textContent).toContain("Which check passed?");
+  button("Work panel")!.click(); await settle();
+  expect(document.querySelector(".result-questions")).toBeNull();
+  expect(history).toHaveBeenCalledTimes(1);
+  button("Work panel")!.click(); await settle();
+  expect(history).toHaveBeenCalledTimes(2);
+  expect(document.querySelector(".result-questions")?.textContent).toContain("Which check passed?");
+});
+
 it("routes Enter to the exact saved result and restores both sides of the exchange on remount", async () => {
   const rows: SideChatEntry[] = [];
   const ask = vi.fn<ResultQaPort["ask"]>(async ({question}) => { const e=entry(question);rows.push(e);return {ok:true,entry:e}; });

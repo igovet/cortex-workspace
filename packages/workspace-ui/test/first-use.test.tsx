@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { nativeServiceHome, NativeService } from "./native-machine";
+import { NativeService } from "./native-machine";
 import { render } from "solid-js/web";
 import { afterEach, expect, it, vi } from "vitest";
 import { Workspace } from "../src";
@@ -31,9 +32,25 @@ const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(sel
 const button = (text: string) => all("button").find(b => b.textContent?.trim().startsWith(text))!;
 const input = (label: string, text: string) => { const el = document.querySelector<HTMLTextAreaElement>(`[aria-label="${label}"]`)!; el.value=text; el.dispatchEvent(new Event("input",{bubbles:true})); };
 
+/** A run-owned folder outside every Git checkout (the service refuses a worktree folder inside one). It follows the repository's outside-Git scratch convention: CORTEX_TEST_SCRATCH, then XDG_CACHE_HOME/cortex-scratch, then ~/.cache/cortex-scratch. */
+function outsideGitFolder(): string {
+  const inGit = (path: string) => { for (let dir = path; ; dir = dirname(dir)) { if (existsSync(resolve(dir, ".git"))) return true; if (dirname(dir) === dir) return false; } };
+  const bases = [process.env.CORTEX_TEST_SCRATCH, process.env.XDG_CACHE_HOME && resolve(process.env.XDG_CACHE_HOME, "cortex-scratch"), resolve(homedir(), ".cache/cortex-scratch")].filter((b): b is string => !!b);
+  for (const base of bases) {
+    try {
+      mkdirSync(base, { recursive: true });
+      const dir = realpathSync(mkdtempSync(resolve(base, "first-use-")));
+      if (!inGit(dir)) { folders.push(dir); return dir; }
+      rmSync(dir, { recursive: true, force: true });
+    } catch { /* try the next candidate */ }
+  }
+  throw new Error("no writable scratch folder outside every Git checkout; set CORTEX_TEST_SCRATCH");
+}
+
 /** The real native service (configuration, product store, Git), but no account, network, engine or native shell bridge. */
 async function machine() {
-  const home=nativeServiceHome(); folders.push(home);
+  // The whole disposable home is outside every Git checkout: the service refuses a worktree folder (its default included) inside one.
+  const home=outsideGitFolder();
   // The service keeps its state under the dev channel's namespace in XDG_STATE_HOME; its worktrees default is below it.
   const repo=resolve(home,"projects/project"), state=resolve(home,"xdg-state/cortex-workspace-dev");
   mkdirSync(repo,{recursive:true});
@@ -281,8 +298,10 @@ it("keeps Git empty-message refusal and omits Pull for a remote without an upstr
   const root=document.createElement("div");document.body.append(root);
   dispose=render(()=><Workspace port={m.p}/>,root); await settle();
   document.querySelector<HTMLButtonElement>('button[aria-label="Project actions"]')!.click();
+  // jsdom does not implement popover opening; deliver the browser's opening event.
+  document.querySelector("#m-project")!.dispatchEvent(Object.assign(new Event("beforetoggle"), { newState: "open" }));
+  await vi.waitFor(() => expect(all('#m-project [role="menuitem"]').some(item => item.textContent?.trim() === "Fetch")).toBe(true));
   const actions=all('#m-project [role="menuitem"]');
-  expect(actions.some(item => item.textContent?.trim() === "Fetch")).toBe(true);
   expect(actions.some(item => item.textContent?.trim().startsWith("Pull"))).toBe(false);
   expect(m.s.calls.filter(c=>c.operation==="machine.call" && (c.message as {op:string}).op==="git" && (c.message as {params?: {action?:string}}).params?.action==="pull")).toHaveLength(0);
 });

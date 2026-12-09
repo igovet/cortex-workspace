@@ -117,8 +117,14 @@ pub(super) fn own_files_intact_since_acceptance(
     let Some(store) = context::open(root, OpenMode::LiveReadOnly)? else {
         return Ok(false);
     };
-    super::task_facts_work::own_files_intact(&store, project, task, path, super::task_facts::own_writes(record))
-        .map_err(context::core)
+    super::task_facts_work::own_files_intact(
+        &store,
+        project,
+        task,
+        path,
+        super::task_facts::own_writes(record),
+    )
+    .map_err(context::core)
 }
 /// The task's current runtime result, bound to the `digest` the owner reviewed: only a
 /// completed execution (no worker still running, nothing paused or failed) whose

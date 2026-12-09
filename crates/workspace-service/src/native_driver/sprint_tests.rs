@@ -415,6 +415,41 @@ fn sprint_cross_task_reads_are_coordinator_only() {
         assert!(!worker.iter().any(|t| t["name"] == "sprint_task_result"));
     }
 }
+
+#[test]
+fn sprint_worker_plan_requires_coordinator_to_pass_predecessor_evidence() {
+    let mut plan = json!({
+        "tasks":[{
+            "id":"consumer","role":"general","objective":"Implement the consumer",
+            "dependencies":[],"scope":["src"],"model":"auto","delivers":["work"],
+            "competencies":["backend"],
+        }],
+        "verification":[["cargo","test"]],
+        "outcomes":[{"id":"work","statement":"The consumer uses the predecessor contract"}],
+    });
+    for objective in [
+        "Use `sprint_task_result` for predecessor evidence",
+        "Read predecessor evidence via mcp__cortex__sprint_task_result",
+        "Call the sprint_graph tool to find the predecessor",
+    ] {
+        plan["tasks"][0]["objective"] = json!(objective);
+        assert_eq!(
+            cortex_core::lifecycle::plan::validate(&plan)
+                .unwrap_err()
+                .code(),
+            "worker_requires_coordinator_sprint_read"
+        );
+    }
+    for objective in [
+        "Implement against the predecessor's status contract, version 2, confirmed in the producer's report.",
+        "Document the sprint_task_result tool implementation.",
+        "Use the supplied version 2 contract. Do not call sprint_task_result.",
+    ] {
+        plan["tasks"][0]["objective"] = json!(objective);
+        assert!(cortex_core::lifecycle::plan::validate(&plan).is_ok(), "{objective}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_sprint_plans_read_only_and_runs_its_queue_in_dependency_order() {
     let root = std::env::temp_dir().join(format!("ns-{}", crate::identity().unwrap()));

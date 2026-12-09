@@ -171,7 +171,8 @@ fn short_runtime_in(
     name: &str,
     budget: usize,
 ) -> Result<PathBuf, &'static str> {
-    let project = cortex_core::project_tmp::ensure(root).map_err(|_| "runtime_directory_unavailable")?;
+    let project =
+        cortex_core::project_tmp::ensure(root).map_err(|_| "runtime_directory_unavailable")?;
     if let Some(candidate) = runtime_candidate(&project, name, budget) {
         return Ok(candidate);
     }
@@ -1422,8 +1423,12 @@ mod tests {
         let longer = base.join("project-dir-longer");
         std::fs::create_dir_all(&longer).unwrap();
         let fallback_budget = base.as_os_str().len() + 30;
-        let fallback =
-            short_runtime_in(&longer, Some(user.clone()), "pw-0123456789ab", fallback_budget);
+        let fallback = short_runtime_in(
+            &longer,
+            Some(user.clone()),
+            "pw-0123456789ab",
+            fallback_budget,
+        );
         // A project path past the budget uses the user's runtime directory when that fits.
         assert_eq!(fallback, Ok(user.join("cortex-pw-0123456789ab")));
         // The system temp directories are never an acceptable fallback.
@@ -1469,21 +1474,19 @@ mod tests {
         assert!(SocketAddr::from_pathname(endpoint(moved.clone())).is_err());
         assert!(runtime_candidate(&normal, name, budget).is_some());
         assert!(runtime_candidate(&moved, name, budget).is_none());
-        assert!(
-            runtime_candidate(
-                Path::new(&format!("/run/user/{uid}")),
-                &format!("cortex-{name}"),
-                budget
-            )
-            .is_some()
-        );
+        assert!(runtime_candidate(
+            Path::new(&format!("/run/user/{uid}")),
+            &format!("cortex-{name}"),
+            budget
+        )
+        .is_some());
         assert_eq!(codebase_memory_runtime_budget(0), 68);
         assert_eq!(codebase_memory_runtime_budget(u32::MAX), 59);
     }
 
     #[test]
     fn codebase_memory_endpoint_requires_a_private_canonical_fallback_parent() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
         let base = scratch("runtime-parent");
         let parent = base.join("runtime");

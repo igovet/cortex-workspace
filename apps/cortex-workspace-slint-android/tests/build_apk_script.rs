@@ -1,7 +1,7 @@
 //! Runs the focused check of `package/build-apk.sh`: its success path and every failure path
 //! (cargo output in another target directory, Kotlin compiler failure, signature-verifier failure,
 //! missing library) that must not publish an APK. The check substitutes stub tools in a private
-//! scratch directory, so it needs only `sh`, `zip`, `unzip`, `cmp` and `sha256sum`.
+//! directory under the caller's private `TMPDIR`; no Android SDK or signing key is needed.
 
 use std::path::PathBuf;
 use std::process::Command;

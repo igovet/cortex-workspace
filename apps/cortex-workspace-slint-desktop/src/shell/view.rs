@@ -7,7 +7,7 @@ use workspace_client_core::{
     bootstrap::StartupState,
     model::{ConnectionState, MachineKind},
     nav::{
-        router::{href_of, Route},
+        router::{href_of, orchestration_section, Route},
         tabs::tab_title,
     },
 };
@@ -16,6 +16,16 @@ use workspace_client_core::{
 pub enum PageKind {
     Home,
     NotFound,
+    /// A task's Conversation (its first tab), `task` by id.
+    Conversation {
+        task: String,
+    },
+    /// The machine Board, of every project or of one (`project` by id).
+    Board {
+        project: Option<String>,
+    },
+    /// The Orchestration settings' Defaults page of the machine.
+    Settings,
     /// A screen that is not ported to the native app yet.
     Placeholder,
 }
@@ -48,8 +58,11 @@ fn route_machine(route: &Route) -> Option<&str> {
 }
 
 /// The page for `route` (Content in workspace.tsx): an unknown address or another
-/// machine's address is Not found with the webview's message; Home is Home; every
-/// other screen is a placeholder until it is ported.
+/// machine's address is Not found with the webview's message; Home is Home; a task's
+/// first tab is its Conversation; the machine Board (its board view, not the list) is
+/// the Board; the machine's Orchestration settings on Defaults (`/settings/machine/<m>/
+/// orchestration`, also `.../defaults` and the machine-scoped `policy` link) is the
+/// Settings page; every other screen is a placeholder until it is ported.
 pub fn page(route: &Route, machine: &str) -> PageView {
     let not_found = |message: &str| PageView {
         kind: PageKind::NotFound,
@@ -66,6 +79,31 @@ pub fn page(route: &Route, machine: &str) -> PageView {
         Route::Root | Route::Home { .. } => PageView {
             kind: PageKind::Home,
             title: "Home".into(),
+            message: String::new(),
+        },
+        Route::Task {
+            task, tab: None, ..
+        } => PageView {
+            kind: PageKind::Conversation { task: task.clone() },
+            title: tab_title(route, |_| None, |_| None, |_| None),
+            message: String::new(),
+        },
+        Route::Board {
+            project,
+            list: false,
+            ..
+        } => PageView {
+            kind: PageKind::Board {
+                project: project.clone(),
+            },
+            title: tab_title(route, |_| None, |_| None, |_| None),
+            message: String::new(),
+        },
+        Route::Settings {
+            machine: Some(_), ..
+        } if orchestration_section(route, false) == Some("defaults") => PageView {
+            kind: PageKind::Settings,
+            title: tab_title(route, |_| None, |_| None, |_| None),
             message: String::new(),
         },
         other => PageView {
@@ -116,19 +154,29 @@ pub fn next_action_route(machine: &str) -> Route {
     }
 }
 
-/// A sidebar destination of `.sb-top`.
+/// A sidebar destination of `.sb-top`. `off_reason` names why the native app cannot
+/// open it yet (empty when it can); `strong` is the first line (`.sb-top >
+/// .nav:first-child`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Destination {
     pub id: &'static str,
     pub label: &'static str,
+    pub icon: &'static str,
     pub current: bool,
+    pub strong: bool,
+    pub off_reason: &'static str,
 }
 
-/// The destinations in the webview's order (Search waits for the palette).
+/// Why Search is off: the webview's Search opens the command palette.
+pub const SEARCH_OFF: &str = "Search is not in the native app yet.";
+
+/// The destinations in the webview's order. Search is shown off until the native app
+/// has the palette it opens.
 pub fn destinations(route: &Route) -> Vec<Destination> {
     [
         ("new", "New task"),
         ("inbox", "Inbox"),
+        ("search", "Search"),
         ("home", "Home"),
         ("board", "Board"),
         ("archive", "Archive"),
@@ -137,6 +185,7 @@ pub fn destinations(route: &Route) -> Vec<Destination> {
     .map(|(id, label)| Destination {
         id,
         label,
+        icon: "",
         current: match (id, route) {
             ("new", Route::New { .. }) => true,
             ("inbox", Route::Inbox { .. }) => true,
@@ -145,8 +194,50 @@ pub fn destinations(route: &Route) -> Vec<Destination> {
             ("archive", Route::Archive { .. }) => true,
             _ => false,
         },
+        strong: id == "new",
+        off_reason: if id == "search" { SEARCH_OFF } else { "" },
     })
     .collect()
+}
+
+/// The Settings sidebar's one destination (SettingsNav in frame.tsx): Back to
+/// workspace, which opens the machine's Home.
+pub fn settings_destinations() -> Vec<Destination> {
+    vec![Destination {
+        id: "home",
+        label: "Back to workspace",
+        icon: "arrow-left",
+        current: false,
+        strong: true,
+        off_reason: "",
+    }]
+}
+
+/// The address the sidebar foot's Settings opens (`/settings/app/appearance`).
+pub fn settings_route() -> Route {
+    Route::Settings {
+        machine: None,
+        section: "appearance".into(),
+        page: None,
+        server: None,
+        tab: None,
+    }
+}
+
+/// Whether the phone's title band offers Back (PhoneBar in frame.tsx): there is history
+/// and the page is not one of the phone's top pages.
+pub fn phone_back(route: &Route, can_back: bool) -> bool {
+    can_back
+        && !matches!(
+            route,
+            Route::Root
+                | Route::Home { .. }
+                | Route::Board { .. }
+                | Route::Inbox { .. }
+                | Route::Archive { .. }
+                | Route::Settings { .. }
+                | Route::NotFound { .. }
+        )
 }
 
 /// The address a destination opens on `machine`.
@@ -226,7 +317,11 @@ pub fn facts(route: &Route, machine: &MachineView) -> Vec<Fact> {
     if !matches!(route, Route::Home { .. }) {
         return Vec::new();
     }
-    let known = if machine.connected() { "" } else { " last known" };
+    let known = if machine.connected() {
+        ""
+    } else {
+        " last known"
+    };
     let mut facts = Vec::new();
     if machine.projects > 0 {
         let plural = if machine.projects == 1 { "" } else { "s" };
@@ -265,7 +360,12 @@ pub fn machine_facts(machine: &MachineView) -> Vec<(&'static str, String)> {
         ),
         (
             "Connection",
-            if machine.connected() { "Connected" } else { "Offline" }.into(),
+            if machine.connected() {
+                "Connected"
+            } else {
+                "Offline"
+            }
+            .into(),
         ),
         ("Projects", machine.projects.to_string()),
     ]
@@ -302,10 +402,19 @@ mod tests {
         assert_eq!(missing.message, "This page does not exist");
         let other = page(&at("/m/elsewhere/inbox"), "local");
         assert_eq!(other.kind, PageKind::NotFound);
-        assert_eq!(other.message, "This machine is not connected to this Workspace");
+        assert_eq!(
+            other.message,
+            "This machine is not connected to this Workspace"
+        );
         let inbox = page(&at("/m/local/inbox"), "local");
-        assert_eq!((inbox.kind, inbox.title.as_str()), (PageKind::Placeholder, "Inbox"));
-        assert_eq!(page(&at("/settings/app/appearance"), "local").title, "Settings");
+        assert_eq!(
+            (inbox.kind, inbox.title.as_str()),
+            (PageKind::Placeholder, "Inbox")
+        );
+        assert_eq!(
+            page(&at("/settings/app/appearance"), "local").title,
+            "Settings"
+        );
     }
 
     #[test]
@@ -336,15 +445,36 @@ mod tests {
         let rows = destinations(&at("/m/local/inbox"));
         assert_eq!(
             rows.iter().map(|row| row.label).collect::<Vec<_>>(),
-            ["New task", "Inbox", "Home", "Board", "Archive"]
+            ["New task", "Inbox", "Search", "Home", "Board", "Archive"]
         );
         assert_eq!(
-            rows.iter().filter(|row| row.current).map(|row| row.id).collect::<Vec<_>>(),
+            rows.iter()
+                .filter(|row| row.current)
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
             ["inbox"]
         );
-        for row in rows {
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.strong)
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["new"]
+        );
+        // Search opens the webview's palette, which the native app does not have: it is
+        // shown, off, with its reason.
+        assert_eq!(
+            rows.iter()
+                .filter(|row| !row.off_reason.is_empty())
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            ["search"]
+        );
+        for row in rows.into_iter().filter(|row| row.off_reason.is_empty()) {
             let route = destination_route(row.id, "local").unwrap();
-            assert!(destinations(&route).iter().any(|other| other.id == row.id && other.current));
+            assert!(destinations(&route)
+                .iter()
+                .any(|other| other.id == row.id && other.current));
         }
         assert_eq!(destination_route("search", "local"), None);
     }
@@ -372,13 +502,19 @@ mod tests {
             state: state(ConnectionState::Connected),
             ..MachineView::default()
         };
-        assert!(facts(&home, &machine).is_empty(), "no project count without projects");
+        assert!(
+            facts(&home, &machine).is_empty(),
+            "no project count without projects"
+        );
         machine.projects = 1;
         machine.working = Some(2);
         machine.needs_you = Some(1);
         let shown = facts(&home, &machine);
         assert_eq!(
-            shown.iter().map(|fact| fact.text.as_str()).collect::<Vec<_>>(),
+            shown
+                .iter()
+                .map(|fact| fact.text.as_str())
+                .collect::<Vec<_>>(),
             ["1 project", "2 working", "1 needs you"]
         );
         assert!(shown[2].warn);
@@ -387,11 +523,21 @@ mod tests {
         machine.state = state(ConnectionState::Disconnected);
         let shown = facts(&home, &machine);
         assert_eq!(
-            shown.iter().map(|fact| fact.text.as_str()).collect::<Vec<_>>(),
-            ["3 projects", "2 working last known", "0 need you last known"]
+            shown
+                .iter()
+                .map(|fact| fact.text.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "3 projects",
+                "2 working last known",
+                "0 need you last known"
+            ]
         );
         assert!(!shown[2].warn);
-        assert!(facts(&at("/m/local/inbox"), &machine).is_empty(), "facts are Home's");
+        assert!(
+            facts(&at("/m/local/inbox"), &machine).is_empty(),
+            "facts are Home's"
+        );
     }
 
     #[test]

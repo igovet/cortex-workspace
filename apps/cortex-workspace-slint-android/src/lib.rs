@@ -1,4 +1,4 @@
-//! Native Slint Android client for Cortex Workspace (spike).
+//! Native Slint Android client for Cortex Workspace.
 //!
 //! On Android the `cdylib` exports `android_main` for the native activity. On every other
 //! target the crate builds as a plain library so `cargo build` and `cargo test` work on
@@ -6,6 +6,7 @@
 
 #[cfg(unix)]
 pub mod app_state;
+pub mod platform;
 
 /// The shared window under the Android shell, created without a backend selection.
 pub fn build_window() -> workspace_slint_ui::ConceptEWindow {
@@ -64,17 +65,21 @@ pub fn hash_memory_bytes(bytes: &[u8]) -> u64 {
 #[no_mangle]
 #[allow(non_snake_case)]
 pub unsafe extern "C" fn _ZNSt6__ndk113__hash_memoryEPKvm(ptr: *const u8, len: usize) -> usize {
-    let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(ptr, len) } };
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    };
     hash_memory_bytes(bytes) as usize
 }
 
 #[cfg(target_os = "android")]
-mod android_probe {
-    //! JNI helpers that run on the activity thread of `android_main`.
+mod motion_settings {
+    //! Reads Android's reduced-motion preference on the native activity thread.
 
     use android_activity::AndroidApp;
-    use jni::objects::{JString, LoaderContext};
-    use jni::{JavaVM, bind_java_type};
+    use jni::objects::JString;
+    use jni::{bind_java_type, JavaVM};
 
     bind_java_type! {
         ProbeContentResolver => "android.content.ContentResolver",
@@ -87,7 +92,6 @@ mod android_probe {
         },
         methods {
             fn get_content_resolver() -> ProbeContentResolver,
-            fn get_class_loader() -> JClassLoader,
         },
     }
 
@@ -98,13 +102,6 @@ mod android_probe {
         },
         methods {
             static fn get_float(resolver: ProbeContentResolver, name: JString, default: jfloat) -> jfloat,
-        },
-    }
-
-    bind_java_type! {
-        SpikeProbe => "dev.cortex.workspace.slintspike.SpikeProbe",
-        methods {
-            static fn describe() -> JString,
         },
     }
 
@@ -135,19 +132,6 @@ mod android_probe {
             SettingsGlobal::get_float(env, &resolver, &name, 1.0)
         })
     }
-
-    /// Calls a static method of a Java class shipped in the APK's own `classes.dex`.
-    ///
-    /// The native thread's `FindClass` only sees the system class loader, so the class is
-    /// looked up through the activity's class loader, as the Slint backend does for its helper.
-    pub fn java_wrapper_probe(app: &AndroidApp) -> Result<String, jni::errors::Error> {
-        with_context(app, |env, context| {
-            let loader = context.get_class_loader(env)?;
-            let _ = SpikeProbeAPI::get(env, &LoaderContext::Loader(&loader))?;
-            let text = SpikeProbe::describe(env)?;
-            Ok(text.to_string())
-        })
-    }
 }
 
 #[cfg(target_os = "android")]
@@ -156,12 +140,15 @@ fn android_main(app: android_activity::AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
-            .with_tag("CortexSlintSpike"),
+            .with_tag("CortexNative"),
     );
     std::panic::set_hook(Box::new(|info| log::error!("panic: {info}")));
-    log::info!("android_main start; crate version {}", env!("CARGO_PKG_VERSION"));
+    log::info!(
+        "android_main start; crate version {}",
+        env!("CARGO_PKG_VERSION")
+    );
 
-    let reduced = match android_probe::animator_duration_scale(&app) {
+    let reduced = match motion_settings::animator_duration_scale(&app) {
         Ok(scale) => {
             let reduced = reduced_motion_from_animator_scale(scale);
             log::info!("animator_duration_scale={scale} reduced_motion={reduced}");
@@ -172,10 +159,6 @@ fn android_main(app: android_activity::AndroidApp) {
             false
         }
     };
-    match android_probe::java_wrapper_probe(&app) {
-        Ok(text) => log::info!("java wrapper probe: {text}"),
-        Err(error) => log::info!("java wrapper probe not available in this APK: {error:?}"),
-    }
 
     use std::sync::Arc;
     use workspace_client_core::{
@@ -244,7 +227,10 @@ mod tests {
             assert_eq!(first, super::hash_memory_bytes(&data[..len]));
             assert!(seen.insert(first), "hash collision at length {len}");
         }
-        assert_ne!(super::hash_memory_bytes(b"abcdefgh"), super::hash_memory_bytes(b"abcdefgi"));
+        assert_ne!(
+            super::hash_memory_bytes(b"abcdefgh"),
+            super::hash_memory_bytes(b"abcdefgi")
+        );
     }
 
     #[test]

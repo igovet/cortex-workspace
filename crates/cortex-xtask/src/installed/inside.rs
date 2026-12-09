@@ -562,16 +562,62 @@ pub fn run(
                     pid.parse::<u32>().is_ok_and(|pid| pid != 0),
                     "installed MCP service has no PID",
                 )?;
-                let exe =
-                    std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| e.to_string())?;
+                Ok(pid)
+            };
+            let service_exe = |pid: &str| {
+                std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| e.to_string())
+            };
+            let verify_service = |pid: &str| -> Res<()> {
+                let exe = service_exe(pid)?;
                 require(
-                    exe == installed,
-                    "MCP fixture did not run the installed service",
+                    service_pid()? == pid && exe == installed,
+                    &format!(
+                        "MCP fixture lost installed service PID {pid}: {}",
+                        exe.display()
+                    ),
+                )
+            };
+            let start_service = || -> Res<String> {
+                ctl(&["start", &unit])?;
+                let pid = service_pid()?;
+                let mut logged_executor = false;
+                // Type=simple may publish the forked MainPID before systemd
+                // has executed the configured binary. Require that same PID
+                // to reach the expected executable.
+                wait_secs("installed MCP service executable", 10, || {
+                    require(service_pid()? == pid, "MCP service PID changed before exec")?;
+                    let exe = service_exe(&pid)?;
+                    if exe == installed {
+                        return Ok(true);
+                    }
+                    require(
+                        exe == Path::new("/usr/lib/systemd/systemd")
+                            || exe == Path::new("/usr/lib/systemd/systemd-executor"),
+                        &format!(
+                            "MCP fixture PID {pid} ran unexpected executable: {}",
+                            exe.display()
+                        ),
+                    )?;
+                    if !logged_executor {
+                        emit(
+                            "installed_mcp_waiting_for_exec",
+                            vec![("pid", s(&pid)), ("executable", s(exe.to_string_lossy()))],
+                        );
+                        logged_executor = true;
+                    }
+                    Ok(false)
+                })?;
+                wait_secs("installed MCP service socket", 10, || {
+                    verify_service(&pid)?;
+                    Ok(channel.socket.exists())
+                })?;
+                require(
+                    sha_file(Path::new(&format!("/proc/{pid}/exe")))? == sha_file(&installed)?,
+                    "installed MCP service executable bytes differ from the installed binary",
                 )?;
                 Ok(pid)
             };
-            ctl(&["start", &unit])?;
-            let first = service_pid()?;
+            let first = start_service()?;
             let run_phase = |stage| -> Res<()> {
                 let root = root.to_str().ok_or("invalid MCP fixture checkout")?;
                 let argv = user_command(&[
@@ -590,24 +636,17 @@ pub fn run(
                 Ok(())
             };
             run_phase("start")?;
-            require(
-                service_pid()? == first,
-                "installed service changed during fresh MCP verification",
-            )?;
+            verify_service(&first)?;
             ctl(&["stop", &unit])?;
             require(
                 !Path::new(&format!("/proc/{first}")).exists(),
                 "old installed MCP service process survived",
             )?;
             prepare_fixture_start(&unit)?;
-            ctl(&["start", &unit])?;
-            let resumed = service_pid()?;
+            let resumed = start_service()?;
             require(first != resumed, "installed service PID did not change")?;
             run_phase("resume")?;
-            require(
-                service_pid()? == resumed,
-                "installed service changed during MCP verification",
-            )?;
+            verify_service(&resumed)?;
             emit(
                 "installed_bundled_mcp_service_restart",
                 vec![

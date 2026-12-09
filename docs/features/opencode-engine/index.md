@@ -8,7 +8,9 @@ this is not a recommendation to copy logins, move the database or enable new rou
 - **Task and short text:** the engine starts directly as the owner (`opencode acp`).
   Every launch carries Cortex's OpenCode configuration in `OPENCODE_CONFIG_CONTENT`
   (`cortex_engine::environment::opencode_config_content`): the one primary agent
-  `cortex` (no prompt of its own; role instructions travel in the turn text),
+  `cortex`. Task and short-text sessions use `agent.cortex.prompt` to load
+  their system instructions from a private file. The owner message and the
+  bound checkout's `AGENTS.md` travel in ordinary task context.
   `build`, `plan` and `title` disabled, the two built-in agent plugins removed,
   every tool call asking, `task`, `question` and `skill` denied, plus
   `OPENCODE_DISABLE_PROJECT_CONFIG=1` and `OPENCODE_DISABLE_AUTOUPDATE=1`. It layers
@@ -180,9 +182,14 @@ In the tested 2.0.19 build, a session's MCP servers are **not** separate model t
 
 `execute` is therefore kept enabled. Observed behaviour:
 
+OpenCode workers discover Cortex tools with `search` and call them through
+`tools.cortex`. The one-shot permission check reads the whole program,
+including local result bindings and explicit calls inside `Promise.all`.
+The receiving gateway checks the role, stage and arguments for each dispatch.
+
 - **Permission requests.** One `execute` call raises one permission request (kind `other`, title `execute`, `rawInput.code`). The calls inside it are not asked one by one. Every Cortex MCP call is still re-checked by the channel-bound gateway.
 - **Catalog.** Code Mode's catalog holds the session's MCP servers, `opencode` (session move/rename, model search, MCP resources) and `browser` (fails without OpenCode's desktop app). It has no shell or file tools, and `fetch` is available.
-- **Timing.** OpenCode connects MCP servers as `session/new` returns and fixes the session's tool catalog at its first prompt. A prompt sent within about 0.1 s of the servers' `tools/list` never sees them, in that turn or any later one. So after `session/new` Cortex waits until the broker observes OpenCode's own `tools/list` on the Cortex gateway, then another 1.0 s (`OPENCODE_MCP_SETTLE_SECONDS`). A gateway that never becomes ready fails the session (`opencode_mcp_not_ready`) instead of running without it. No ACP signal marks the registration, so this margin is a measured heuristic, not a guarantee.
+- **Timing.** OpenCode connects its MCP servers during session startup. After `session/new`, Cortex waits for the broker to record a complete tool list before sending the first prompt. The wait uses the configured session deadline capped at two seconds. If discovery remains incomplete, the runtime reports `opencode_mcp_not_ready`. The receipt records the broker’s response. The subsequent worker call establishes that the engine can actually use the tool.
 - **Tool cards.** OpenCode reports each Code Mode call as the wrapper itself: title `execute`, kind `other`, `rawInput.code`, and at completion `rawOutput.metadata.toolCalls` plus the returned text only in ACP `content`. Before any presenter sees it, Cortex rewrites it into the MCP card format Codex uses:
   - The title becomes `mcp.<server>.<tool>` (for example `mcp.cortex.read_report`). While the call runs, the name comes from the first `tools.<server>.<tool>(` in the code; that is a hint only, and the completed call list replaces it. A top-level helper such as `search` keeps its own name. A call whose inner tool is not known yet is titled `Code Mode`, never `execute`, which presenters would take for a shell. With several inner calls, the card is named after the first MCP call; all calls stay in `rawOutput.metadata.toolCalls`.
   - `rawInput` becomes `{server, tool, arguments, code}`. The original JavaScript is kept in `code`.

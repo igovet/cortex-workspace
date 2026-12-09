@@ -387,7 +387,11 @@ if [ "$1" = linked ]; then
     logical=${2#logical=}
     [ -e "$logical/source.txt" ] || exit 21
 fi
-options='[{"id":"model","currentValue":"fake","options":[{"value":"fake"}]},{"id":"mode","currentValue":"default","options":[{"value":"default"}]}]'
+if [ -n "$OPENCODE_CONFIG_CONTENT" ]; then
+    options='[{"id":"model","currentValue":"fake","options":[{"value":"fake"}]},{"id":"mode","currentValue":"cortex","options":[{"value":"default"},{"value":"cortex"}]}]'
+else
+    options='[{"id":"model","currentValue":"fake","options":[{"value":"fake"}]},{"id":"mode","currentValue":"default","options":[{"value":"default"},{"value":"cortex"}]}]'
+fi
 while IFS= read -r frame; do
     id=$(printf '%s\n' "$frame" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
     case "$frame" in
@@ -525,27 +529,22 @@ fn worktree_native_cwd_and_command_mounts_with_real_namespace() {
             instructions: "Offline fixture only".into(),
             deadline: Duration::from_secs(5),
         };
-        let mut unsupported = route("linked");
-        unsupported.launch.engine = cortex_engine::environment::EngineKind::OpenCode;
-        assert!(matches!(
-            host.dispatch(
-                task.clone(),
-                owner.clone(),
-                SessionRole::Coordinator,
-                unsupported
-            )
-            .await,
-            Err(CoreError::Refused("worktree_engine_route_unavailable"))
-        ));
-        let session = host
+        let mut opencode = route("linked");
+        opencode.launch.engine = cortex_engine::environment::EngineKind::OpenCode;
+        opencode.launch.credential_directory = home.join("opencode");
+        fs::create_dir_all(&opencode.launch.credential_directory).unwrap();
+        let opencode_session = host
             .dispatch(
                 task.clone(),
                 owner.clone(),
                 SessionRole::Coordinator,
-                route("linked"),
+                opencode,
             )
             .await
             .unwrap();
+        assert_eq!(opencode_session.session_id(), root.to_str().unwrap());
+        assert_eq!(opencode_session.policy.logical, logical);
+        let session = opencode_session;
         assert_eq!(session.session_id(), root.to_str().unwrap());
         assert_eq!(session.policy.logical, logical);
         let creds = Credentials::new(

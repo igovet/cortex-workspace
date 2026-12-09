@@ -287,53 +287,7 @@ pub(crate) fn live_store_file(path: &Path) -> bool {
             || (name.starts_with('.') && name.ends_with(".lock")))
 }
 
-/// A credential or key file by its name (any directory), for the gateway's write
-/// decision (`native_project::Protected::Credential`): `.env*`, SSH and service
-/// keys, the package-manager and Git credential files and key-store extensions.
-/// Unlike the native [`path_class`], a name that merely contains `secret`,
-/// `credential`, `password` or `token` (ordinary source such as `token.rs`) is not
-/// one, so writing source code never needs a decision.
-pub(crate) fn credential_file(path: &str) -> bool {
-    let path = path.to_ascii_lowercase();
-    let name = path.rsplit('/').next().unwrap_or(&path);
-    name.starts_with(".env")
-        || [
-            "id_rsa",
-            "id_dsa",
-            "id_ecdsa",
-            "id_ed25519",
-            "service-account",
-            "kubeconfig",
-        ]
-        .iter()
-        .any(|p| name.starts_with(p))
-        || [
-            ".netrc",
-            ".npmrc",
-            ".pypirc",
-            ".htpasswd",
-            ".git-credentials",
-            "credentials",
-            "credentials.json",
-        ]
-        .contains(&name)
-        || [
-            ".pem",
-            ".key",
-            ".p12",
-            ".pfx",
-            ".keystore",
-            ".jks",
-            ".kdbx",
-            ".tfvars",
-            ".tfstate",
-            ".tfstate.backup",
-        ]
-        .iter()
-        .any(|s| name.ends_with(s))
-        || path == ".kube/config"
-        || path.ends_with("/.kube/config")
-}
+pub(crate) use cortex_core::access::credential_file;
 
 /// The class of a resolved absolute path a native request names
 /// ([`permission::PathClass`]): the live store files ([`live_store_file`]);

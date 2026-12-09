@@ -1748,3 +1748,164 @@ fn sprint_members_share_one_worktree_and_per_task_drafts_keep_their_own() {
         true
     );
 }
+
+#[test]
+fn legacy_mediation_card_restores_the_bound_worker_question() {
+    use cortex_core::{
+        lifecycle::{event_tx, waits},
+        workspace::{control, start_native},
+        CoreError,
+    };
+    let (_project, store) = setup();
+    let draft = create_draft(&store, "p", "owner", &command())
+        .unwrap()
+        .receipt;
+    let started = start_native(
+        &store,
+        "p",
+        "owner",
+        &start_command(draft["target"].as_str().unwrap(), "start"),
+    )
+    .unwrap();
+    let task = started["task"].as_str().unwrap();
+    let execution = started["receipt"]["target"].as_str().unwrap();
+    let options = json!([
+        "Continue only with work already authorized",
+        "Skip the blocked action and report what remains"
+    ]);
+    let (old, source) = store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id=?", [task])?;
+        db.execute("INSERT INTO runtime_nodes VALUES (?,1,'work','worker-backend-dev','Work','[]','[]','execution','failed','a',NULL)", [task])?;
+        let original = json!({
+            "question":"Use the existing token?",
+            "description":"Inspect `./settings.toml`.",
+            "topic":"Token",
+            "options":[{"label":"Use the token","detail":"Keeps the configuration","recommended":true},
+                       "Replace the token"]
+        });
+        let source = event_tx(db, task, "WORKER_QUESTION_MEDIATION_FAILED", json!({
+            "mediation_ref":"mq_bound","assignment_ref":"a","revision":1,
+            "worker_role":"worker-backend-dev","original_questions":[original]
+        }))?;
+        // A later failure for the same assignment must never replace the exact source.
+        event_tx(db, task, "WORKER_QUESTION_MEDIATION_FAILED", json!({
+            "mediation_ref":"mq_other","assignment_ref":"a","revision":1,
+            "worker_role":"worker-backend-dev","original_questions":[{"question":"Unrelated?"}]
+        }))?;
+        event_tx(db, task, "OWNER_DECISION_REQUIRED", json!({
+            "id":"od","assignment_ref":"a","revision":1,"mediation_ref":"mq_bound"
+        }))?;
+        db.execute(
+            "INSERT INTO pending_questions (id,task_id,assignment_ref,dedup_key,text,options_json,created_at)
+             VALUES ('q',?,'a','obstacle:od','How should this work continue?',?,'now')",
+            (task, options.to_string()),
+        )?;
+        let historical = json!({
+            "question_id":"q","obstacle":"od","assignment_ref":"a",
+            "question":"How should this work continue?","options":options,
+            "asked_by":"runtime","node_question":true,"fallback_reason":"turn_failed"
+        });
+        db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+            VALUES (?,'USER_QUESTION_REQUESTED','runtime',?,?)",
+            (task,historical.to_string(),cortex_core::now()))?;
+        Ok((db.last_insert_rowid(), source))
+    }).unwrap();
+
+    let read = || {
+        control::decisions(
+            &store,
+            "p",
+            "owner",
+            &json!({"operation":"decisions.list","target":execution,"limit":100}),
+        )
+        .unwrap()["items"][0]
+            .clone()
+    };
+    let card = read();
+    assert_eq!(card["questionId"], "q");
+    assert_eq!(card["decisionId"], "wd_q");
+    assert_eq!(card["version"], source.to_string());
+    assert_ne!(card["version"], old.to_string());
+    assert_eq!(card["status"], "pending");
+    assert_eq!(card["prompt"], "Use the existing token?");
+    assert_eq!(card["description"], "Inspect `./settings.toml`.");
+    assert_eq!(card["topic"], "Token");
+    assert_eq!(card["askedBy"], "backend-dev");
+    assert_eq!(card["options"][0]["label"], "Use the token");
+    assert_eq!(card["options"][0]["detail"], "Keeps the configuration");
+    assert_eq!(card["options"][0]["recommended"], true);
+
+    let submit = |key: &str, version: &Value, option: &Value, text: Value| {
+        control::answer(
+            &store,
+            "p",
+            "owner",
+            &json!({
+                "requestId":key,"target":card["decisionId"],"expectedVersion":version,"ownerEpoch":card["ownerEpoch"],
+                "payload":{"executionId":execution,"acpSessionId":card["acpSessionId"],"batchId":null,"answers":[{
+                    "decisionId":card["decisionId"],"questionId":card["questionId"],"expectedVersion":version,
+                    "optionId":option,"text":text
+                }]}
+            }),
+        )
+    };
+    assert!(matches!(
+        submit(
+            "stale-card",
+            &json!(old.to_string()),
+            &Value::Null,
+            json!("My answer")
+        ),
+        Err(CoreError::Refused("stale_version")),
+    ));
+    assert!(matches!(
+        store.write(|db| waits::answer_tx(
+            db,
+            task,
+            "q",
+            options[0].as_str().unwrap(),
+            "text",
+            None
+        )),
+        Err(CoreError::Refused("stale_version")),
+    ));
+    store
+        .read(|db| {
+            let raw: String = db.query_row(
+                "SELECT options_json FROM pending_questions WHERE id='q' AND status='open'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(raw, options.to_string());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        submit(
+            "bound-answer",
+            &card["version"],
+            &card["options"][1]["optionId"],
+            Value::Null
+        )
+        .unwrap()["outcome"],
+        "recorded"
+    );
+    let answered = read();
+    assert_eq!(answered["status"], "answered");
+    assert_eq!(answered["prompt"], "Use the existing token?");
+    assert_eq!(answered["answerText"], "Replace the token");
+    store
+        .read(|db| {
+            let saved: (String, String) = db.query_row(
+                "SELECT text,answer_text FROM pending_questions WHERE id='q' AND status='answered'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(
+                saved,
+                ("Use the existing token?".into(), "Replace the token".into())
+            );
+            Ok(())
+        })
+        .unwrap();
+}

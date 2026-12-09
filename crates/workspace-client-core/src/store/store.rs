@@ -58,6 +58,9 @@ pub struct StoreChanges {
     pub history: Option<(ExecutionKey, HistoryChanges<ConversationRow>)>,
     /// A conversation's decision snapshot or its confirmed coverage changed.
     pub decisions_changed: Option<ExecutionKey>,
+    /// The session of `decisions_changed` as installed (its decisions and workers), so a
+    /// mirror on another thread can show it without reading the store.
+    pub session: Option<Arc<TaskSession>>,
     pub effects: Vec<StoreEffect>,
 }
 
@@ -835,6 +838,7 @@ impl WorkspaceStore {
                             update.decisions,
                         )
                     {
+                        changes.session = project.sessions.get(&key).cloned();
                         changes.decisions_changed = Some(key);
                     }
                 }
@@ -863,6 +867,7 @@ impl WorkspaceStore {
                     })
                     && install_decisions(project, key, read.order, Some(revision), Some(decisions))
                 {
+                    changes.session = project.sessions.get(key).cloned();
                     changes.decisions_changed = Some(key.clone());
                 }
             }

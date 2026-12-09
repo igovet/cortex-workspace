@@ -23,7 +23,10 @@ fn seeded(seed: &Seed) -> ClientIndex {
 }
 
 fn shape(items: &[SideItem]) -> Vec<(SideKind, String)> {
-    items.iter().map(|item| (item.kind, item.title.clone())).collect()
+    items
+        .iter()
+        .map(|item| (item.kind, item.title.clone()))
+        .collect()
 }
 
 #[test]
@@ -46,7 +49,10 @@ fn the_projects_view_lists_the_tree_with_sprint_nesting() {
         ]
     );
     let alpha = &items[1];
-    assert!(alpha.expanded && alpha.expandable, "the first project with live rows is open");
+    assert!(
+        alpha.expanded && alpha.expandable,
+        "the first project with live rows is open"
+    );
     assert_eq!((alpha.tile.as_str(), alpha.tile_index), ("A", 0));
     let beta = &items[7];
     assert!(!beta.expanded && beta.expandable);
@@ -66,7 +72,9 @@ fn the_projects_view_lists_the_tree_with_sprint_nesting() {
     let standalone = &items[5];
     assert!(!standalone.nested && standalone.working);
     // The finished task is not a live row; "All 4" counts every task of the project.
-    assert!(items.iter().all(|item| item.title != "Write the release notes"));
+    assert!(items
+        .iter()
+        .all(|item| item.title != "Write the release notes"));
 }
 
 #[test]
@@ -82,14 +90,24 @@ fn the_active_work_view_keeps_ongoing_work_and_owner_actions() {
     let titles: Vec<_> = items.iter().map(|item| item.title.as_str()).collect();
     assert!(titles.contains(&"Answer the schema question"));
     assert!(titles.contains(&"Fix the login form"));
-    assert!(!titles.contains(&"Write the release notes"), "done is not active");
+    assert!(
+        !titles.contains(&"Write the release notes"),
+        "done is not active"
+    );
     assert!(titles.contains(&"Beta"));
     // Nothing active on a machine with only finished work.
     let mut quiet = Seed::new("local");
     quiet.projects = vec![project("gamma", "Gamma")];
-    quiet.boards = vec![("gamma".into(), vec![task("d", "gamma", "Done", "done", None)], vec![])];
+    quiet.boards = vec![(
+        "gamma".into(),
+        vec![task("d", "gamma", "Done", "done", None)],
+        vec![],
+    )];
     let items = sidebar(&seeded(&quiet), &at("/m/local"), &prefs);
-    assert_eq!(shape(&items).last().unwrap(), &(Empty, NO_ACTIVE.to_string()));
+    assert_eq!(
+        shape(&items).last().unwrap(),
+        &(Empty, NO_ACTIVE.to_string())
+    );
 }
 
 #[test]
@@ -101,7 +119,8 @@ fn a_folded_project_speaks_for_the_unseen_changes_of_its_rows() {
     later.boards[0].1[0] = task("t1", "alpha", "Fix the login form", "needs_you", None);
     let mut rows = workspace_client_core::diff::KeyedRows::default();
     let (_, tasks, _) = &seed.boards[0];
-    rows.reconcile(tasks.iter().map(|t| (t.id.clone(), t.clone()))).unwrap();
+    rows.reconcile(tasks.iter().map(|t| (t.id.clone(), t.clone())))
+        .unwrap();
     let event = workspace_client_core::bootstrap::Event::Store(Box::new(
         workspace_client_core::store::StoreChanges {
             board: Some(workspace_client_core::store::BoardChanges {
@@ -133,7 +152,10 @@ fn a_folded_project_speaks_for_the_unseen_changes_of_its_rows() {
     let alpha = items.iter().find(|item| item.title == "Alpha").unwrap();
     assert!(alpha.unseen && !alpha.expanded);
     assert_eq!(alpha.spoken, "Alpha, new updates");
-    assert!(items.iter().all(|item| item.id != "t1"), "folded: no task rows");
+    assert!(
+        items.iter().all(|item| item.id != "t1"),
+        "folded: no task rows"
+    );
 }
 
 #[test]
@@ -145,18 +167,49 @@ fn pinned_tasks_come_first_and_rows_mark_the_page_on_view() {
     };
     let items = sidebar(&client, &at("/m/local/t/t1"), &prefs);
     assert_eq!(items[0], SideItem::new(SideKind::Heading, "Pinned"));
-    assert_eq!((items[1].kind, items[1].title.as_str()), (SideKind::Pinned, "Review the cache change"));
+    assert_eq!(
+        (items[1].kind, items[1].title.as_str()),
+        (SideKind::Pinned, "Review the cache change")
+    );
     assert_eq!(items[1].icon, "pin");
-    assert_eq!(items[2].kind, SideKind::ViewHead, "a pin of a missing task is not shown");
-    let current: Vec<_> = items.iter().filter(|item| item.current).map(|item| item.title.as_str()).collect();
+    assert_eq!(
+        items[2].kind,
+        SideKind::ViewHead,
+        "a pin of a missing task is not shown"
+    );
+    let current: Vec<_> = items
+        .iter()
+        .filter(|item| item.current)
+        .map(|item| item.title.as_str())
+        .collect();
     assert_eq!(current, ["Fix the login form"]);
 
-    let items = sidebar(&client, &at("/m/local/p/alpha/board"), &SidebarPrefs::default());
-    let current: Vec<_> = items.iter().filter(|item| item.current).map(|item| item.title.as_str()).collect();
+    let items = sidebar(
+        &client,
+        &at("/m/local/p/alpha/board"),
+        &SidebarPrefs::default(),
+    );
+    let current: Vec<_> = items
+        .iter()
+        .filter(|item| item.current)
+        .map(|item| item.title.as_str())
+        .collect();
     assert_eq!(current, ["Alpha"]);
-    let items = sidebar(&client, &at("/m/local/p/alpha/s/s1/board"), &SidebarPrefs::default());
-    let current: Vec<_> = items.iter().filter(|item| item.current).map(|item| item.title.as_str()).collect();
-    assert_eq!(current, ["Sprint: Native shell"], "a sprint board is the sprint's place");
+    let items = sidebar(
+        &client,
+        &at("/m/local/p/alpha/s/s1/board"),
+        &SidebarPrefs::default(),
+    );
+    let current: Vec<_> = items
+        .iter()
+        .filter(|item| item.current)
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(
+        current,
+        ["Sprint: Native shell"],
+        "a sprint board is the sprint's place"
+    );
 }
 
 #[test]
@@ -176,7 +229,10 @@ fn rows_open_their_addresses() {
         "/m/local/p/alpha/s/s1/planning",
         "a sprint still planning opens its planning"
     );
-    let head = items.iter().find(|item| item.kind == SideKind::ViewHead).unwrap();
+    let head = items
+        .iter()
+        .find(|item| item.kind == SideKind::ViewHead)
+        .unwrap();
     assert_eq!(item_route(head, "local", &client), None);
 }
 
@@ -190,7 +246,11 @@ fn the_list_waits_for_every_board_and_says_when_it_is_empty() {
     let items = sidebar(&client, &at("/m/local"), &SidebarPrefs::default());
     assert_eq!(shape(&items), [(SideKind::Loading, LOADING.to_string())]);
 
-    let items = sidebar(&seeded(&Seed::new("local")), &at("/m/local"), &SidebarPrefs::default());
+    let items = sidebar(
+        &seeded(&Seed::new("local")),
+        &at("/m/local"),
+        &SidebarPrefs::default(),
+    );
     assert_eq!(
         shape(&items),
         [
@@ -228,7 +288,9 @@ fn preferences_are_read_with_the_webview_validation() {
     prefs.set(VIEW_KEY, &json!("active")).unwrap();
     prefs.set(SORT_KEY, &json!("activity")).unwrap();
     prefs.set(PINS_KEY, &json!(["t1", "t2"])).unwrap();
-    prefs.set(EXPANDED_KEY, &json!({"alpha": false, "beta": "yes"})).unwrap();
+    prefs
+        .set(EXPANDED_KEY, &json!({"alpha": false, "beta": "yes"}))
+        .unwrap();
     let read = SidebarPrefs::read(&prefs);
     assert_eq!(read.view, SidebarView::Active);
     assert_eq!(read.sort, ProjectSort::Activity);
@@ -237,9 +299,16 @@ fn preferences_are_read_with_the_webview_validation() {
     // Values written by something else are checked when read.
     prefs.storage.set(VIEW_KEY, r#""board""#).unwrap();
     prefs.storage.set(PINS_KEY, r#"["t1", 2]"#).unwrap();
-    assert!(prefs.set(VIEW_KEY, &json!("board")).is_err(), "and refused when written");
+    assert!(
+        prefs.set(VIEW_KEY, &json!("board")).is_err(),
+        "and refused when written"
+    );
     let read = SidebarPrefs::read(&prefs);
-    assert_eq!(read.view, SidebarView::Projects, "an unknown view is the default");
+    assert_eq!(
+        read.view,
+        SidebarView::Projects,
+        "an unknown view is the default"
+    );
     assert!(read.pins.is_empty(), "a list with a non-string is invalid");
 }
 

@@ -2,6 +2,7 @@
 //! the checkout while its packet is built, but other tasks can commit events.
 use super::{lifecycle, native_effects, ownership, recv, review, review_reading, NativeHost};
 use crate::{native_change_set, native_project};
+use cortex_core::workspace::worktrees::assignments as checkouts;
 use cortex_core::{lifecycle::completion, ownership::OwnerEpoch, scheduler, CoreError, CoreResult};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -24,16 +25,24 @@ impl Observation {
         if let Some(mut packet) = lifecycle::outcome_review::packet(db, task, node, &self.hashes)? {
             if let Some(files) = packet["changed_files"]["files"].as_array_mut() {
                 for file in files {
-                    if file["path"].as_str().and_then(|path| self.evidence.task_files.get(path))
+                    if file["path"]
+                        .as_str()
+                        .and_then(|path| self.evidence.task_files.get(path))
                         .is_some_and(|state| state == "absent")
                     {
                         file["change"] = json!("deleted");
                     }
                 }
             }
-            let excluded: Vec<_> = packet["read_scope"].as_array().into_iter().flatten()
+            let excluded: Vec<_> = packet["read_scope"]
+                .as_array()
+                .into_iter()
+                .flatten()
                 .filter_map(Value::as_str)
-                .filter(|path| native_project::safe(path).is_err() || native_project::protected(&self.root, path).is_some())
+                .filter(|path| {
+                    native_project::safe(path).is_err()
+                        || native_project::protected(&self.root, path).is_some()
+                })
                 .map(str::to_owned)
                 .collect();
             packet["read_scope_covers_change"] = json!(excluded.is_empty());
@@ -173,6 +182,7 @@ fn active(
     Ok(running
         && !lifecycle::automatic::held(db, task)?
         && (lifecycle::outcome_review::scoped_assignment(db, task, assignment)?
+            || checkouts::review_selected(db, task, assignment)?
             || scheduler::policy::review_writer_tx(db, task)?.is_none()))
 }
 
@@ -192,6 +202,33 @@ fn recorded(db: &Connection, task: &str, assignment: &str) -> CoreResult<Option<
 }
 
 impl NativeHost {
+    async fn defer_review_snapshot(
+        &self,
+        task: &str,
+        owner: &OwnerEpoch,
+        assignment: &str,
+    ) -> CoreResult<()> {
+        let (t, o, a) = (task.to_owned(), owner.clone(), assignment.to_owned());
+        let state = self.workspace_state.clone();
+        recv(self.executor.publication(move |store| {
+            store.write(|db| {
+                checkouts::defer_review(db, &t, &o, &a, "review_revision_unavailable")
+            })?;
+            if let Some(state) = state {
+                if let Err(error) =
+                    crate::machine::cleanup_review_checkout(store, &state, &t, &o, &a)
+                {
+                    eprintln!(
+                        "workspace-service: unlaunched review checkout remains retained ({})",
+                        error.code()
+                    );
+                }
+            }
+            Ok(())
+        })?)
+        .await
+    }
+
     pub(super) async fn prepare_review_packet(
         &self,
         task: &str,
@@ -206,11 +243,15 @@ impl NativeHost {
             node.to_owned(),
             assignment.to_owned(),
         );
-        let Some((existing, scoped)) = recv(self.executor.read(move |db| {
+        let Some((existing, scoped, private)) = recv(self.executor.read(move |db| {
             if !active(db, &t, &o, revision, &n, &a)? {
                 return Ok(None);
             }
-            Ok(Some((recorded(db, &t, &a)?, lifecycle::outcome_review::queued(db, &t, &n)?)))
+            Ok(Some((
+                recorded(db, &t, &a)?,
+                lifecycle::outcome_review::queued(db, &t, &n)?,
+                checkouts::review_selected(db, &t, &a)?,
+            )))
         })?)
         .await?
         else {
@@ -221,27 +262,100 @@ impl NativeHost {
             return Ok(existing);
         }
 
-        let checkout = self.execution_checkout(task, owner).await?;
+        let canonical = self.execution_checkout(task, owner).await?;
+        let checkout = if private {
+            let (t, o, a) = (task.to_owned(), owner.clone(), assignment.to_owned());
+            let state = self.workspace_state.clone();
+            let Some(snapshot) = recv(self.executor.publication(move |store| {
+                crate::machine::prepare_review_checkout(store, state.as_deref(), &t, &o, &a)
+            })?)
+            .await?
+            else {
+                return Ok(None);
+            };
+            snapshot
+        } else {
+            canonical.clone()
+        };
         let root = checkout.path().to_owned();
-        let (mut evidence, manifest, hashes) = if let Some(scoped) = scoped {
+        let (mut evidence, manifest, hashes, private_index) = if let Some(scoped) = scoped {
             let paths = serde_json::from_value(scoped["paths"].clone())?;
             let root = root.clone();
-            let states = tokio::task::spawn_blocking(move || native_change_set::identify(&root, paths))
-                .await.map_err(|_| CoreError::Refused("native_effect_unavailable"))?;
-            let hashes = states.iter().filter_map(|(path, state)| {
-                let (_, digest) = state.strip_prefix("file:")?.split_once(':')?;
-                Some((path.clone(), digest.to_owned()))
-            }).collect();
-            (completion::EvidenceSnapshot { task_files:states, ..Default::default() }, None, hashes)
-        } else {
-            match native_effects::observe_review_manifest(root.clone()).await {
+            let states =
+                tokio::task::spawn_blocking(move || native_change_set::identify(&root, paths))
+                    .await
+                    .map_err(|_| CoreError::Refused("native_effect_unavailable"))?;
+            let hashes = states
+                .iter()
+                .filter_map(|(path, state)| {
+                    let (_, digest) = state.strip_prefix("file:")?.split_once(':')?;
+                    Some((path.clone(), digest.to_owned()))
+                })
+                .collect();
+            (
+                completion::EvidenceSnapshot {
+                    task_files: states,
+                    ..Default::default()
+                },
+                None,
+                hashes,
+                None,
+            )
+        } else if private {
+            match native_effects::observe_review_manifest_with_index(root.clone()).await {
                 Err(error) if error.code() == "project_unobservable_changed_while_reading" => {
                     return Ok(None)
                 }
                 observation => observation?,
             }
+        } else {
+            match native_effects::observe_review_manifest(root.clone()).await {
+                Err(error) if error.code() == "project_unobservable_changed_while_reading" => {
+                    return Ok(None)
+                }
+                observation => {
+                    let (evidence, manifest, hashes) = observation?;
+                    (evidence, manifest, hashes, None)
+                }
+            }
         };
-        evidence.checkout_evidence = checkout.evidence(owner.epoch);
+        evidence.checkout_evidence = canonical.evidence(owner.epoch);
+        if private {
+            let Ok((current, canonical_manifest, _, canonical_index)) =
+                native_effects::observe_review_manifest_with_index(canonical.path().to_owned())
+                    .await
+            else {
+                self.defer_review_snapshot(task, owner, assignment).await?;
+                return Ok(None);
+            };
+            let (Some(private_digest), Some(canonical_digest), Some(mut source)) = (
+                evidence.project_digest.as_ref(),
+                current.project_digest.as_ref(),
+                checkout.evidence(owner.epoch),
+            ) else {
+                self.defer_review_snapshot(task, owner, assignment).await?;
+                return Ok(None);
+            };
+            if manifest.is_none()
+                || manifest != canonical_manifest
+                || evidence.head != current.head
+                || private_index.is_none()
+                || private_index != canonical_index
+            {
+                self.defer_review_snapshot(task, owner, assignment).await?;
+                return Ok(None);
+            }
+            // Git refs differ. Keep both observed digests with the exact source
+            // checkout whose complete file inventory matched the destination.
+            source["source_digest"] = json!(private_digest);
+            source["canonical_digest"] = json!(canonical_digest);
+            source["index_digest"] = json!(private_index);
+            source["ignored_digest"] = json!(evidence.ignored_digest);
+            source["canonical_ignored_digest"] = json!(current.ignored_digest);
+            evidence.review_checkout_evidence = Some(source);
+            evidence.project_digest = current.project_digest;
+            evidence.ignored_digest = current.ignored_digest;
+        }
         let observation = Observation {
             root,
             evidence,
@@ -268,6 +382,38 @@ impl NativeHost {
         else {
             return Ok(None);
         };
+        if private {
+            let required = draft["changed_files"]["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|file| file["required"] == true)
+                .filter_map(|file| file["path"].as_str())
+                .chain(
+                    draft["review_binding"]["paths"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str),
+                )
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            let canonical_root = canonical.path().to_owned();
+            let private_root = observation.root.clone();
+            let matches = tokio::task::spawn_blocking(move || {
+                let expected = native_change_set::identify(&canonical_root, required.clone());
+                expected
+                    .values()
+                    .all(|value| value == "absent" || value.starts_with("file:"))
+                    && expected == native_change_set::identify(&private_root, required)
+            })
+            .await
+            .map_err(|_| CoreError::Refused("native_effect_unavailable"))?;
+            if !matches {
+                self.defer_review_snapshot(task, owner, assignment).await?;
+                return Ok(None);
+            }
+        }
 
         #[cfg(test)]
         let barrier = self.review_packet_barrier.lock().unwrap().take();

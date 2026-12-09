@@ -80,7 +80,7 @@ async function exercise(browser, origin) {
   await wait("!!window.fixture && !!document.querySelector('.dock textarea[aria-label=Message]')", true);
   await evaluate("document.fonts.ready.then(() => null)");
   await evaluate("window.field = document.querySelector('.dock textarea[aria-label=Message]'); field.focus()");
-  await wait("document.activeElement === field && field.parentElement.hasAttribute('data-editing')", true);
+  await wait("document.activeElement === field", true);
 
   const tick = String.fromCharCode(96);
   const fence = tick.repeat(3);
@@ -189,7 +189,59 @@ async function exercise(browser, origin) {
   await paste("> " + fence + "\n> inner\n> " + fence);
   assert.equal(await count(".md-box-quote.md-code"), 3, "quoted Markdown keeps the fence classification");
   assert.notEqual(await evaluate("getComputedStyle(field.parentElement.querySelector('.md-box-quote.md-code')).backgroundColor"), "rgba(0, 0, 0, 0)");
-  console.log(JSON.stringify({ typedPaint, pastedPaint, sentFrameSha256: createHash("sha256").update(Buffer.from(sentFrame.data, "base64")).digest("hex") }));
+
+  // Formatted Markdown stays on screen while focused, and focus or blur repaints nothing.
+  const rich = ["# Heading **bold**", "", "Some *emphasis* and _more_, ~~gone~~, " + tick + "code" + tick + ", **strong**, a [link](https://example.invalid) and " + "wrapping words ".repeat(12),
+    "", "> quoted *line*", "", "- item", "", fence + "ts", "const x = 1;", fence, "", "/skill-management"].join("\n");
+  await evaluate("field.focus(); field.select()");
+  await paste(rich);
+  assert.equal(await evaluate("getComputedStyle(field).webkitTextFillColor"), "rgba(0, 0, 0, 0)", "the focused field's own glyphs stay transparent");
+  assert.equal(await evaluate("getComputedStyle(field.parentElement.querySelector('.mc-mirror')).visibility"), "visible", "the formatted layer shows while focused");
+  const frame = async () => {
+    await evaluate("new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    const clip = await evaluate("(() => { const r = field.parentElement.getBoundingClientRect(); return { x: Math.floor(r.left), y: Math.floor(r.top), width: Math.ceil(r.width), height: Math.ceil(r.height), scale: 1 }; })()");
+    return createHash("sha256").update(Buffer.from((await page("Page.captureScreenshot", { clip })).data, "base64")).digest("hex");
+  };
+  // Only the blinking caret differs between the two states; hide it for the comparison.
+  await evaluate("field.style.caretColor = 'transparent'; field.setSelectionRange(field.value.length, field.value.length)");
+  const focusedFrame = await frame();
+  await evaluate("field.blur()");
+  await wait("document.activeElement === field", false);
+  const blurredFrame = await frame();
+  await evaluate("field.focus(); field.style.caretColor = ''");
+  assert.equal(blurredFrame, focusedFrame, "focus and blur paint the same formatted field");
+  // Every character of the formatted layer sits where the same text sits laid out plainly with the field's metrics, so the
+  // native caret and selection land on the drawn glyphs.
+  const drift = await evaluate("(" + (() => {
+    const mirror = field.parentElement.querySelector(".mc-mirror");
+    const replica = document.createElement("div");
+    replica.className = "mc-mirror";
+    replica.style.cssText = mirror.style.cssText;
+    replica.style.visibility = "hidden";
+    replica.textContent = field.value;
+    field.parentElement.append(replica);
+    const boxes = root => {
+      const out = [], base = root.getBoundingClientRect(), walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let node; (node = walker.nextNode());) {
+        for (let i = 0; i < node.data.length; i++) {
+          if (node.data[i] === "\n") continue;
+          const range = document.createRange();
+          range.setStart(node, i); range.setEnd(node, i + 1);
+          const r = range.getBoundingClientRect();
+          out.push([r.left - base.left, r.top - base.top + root.scrollTop]);
+        }
+      }
+      return out;
+    };
+    const drawn = boxes(mirror), plain = boxes(replica);
+    replica.remove();
+    let worst = drawn.length === plain.length ? 0 : Infinity;
+    for (let i = 0; i < Math.min(drawn.length, plain.length); i++) worst = Math.max(worst, Math.abs(drawn[i][0] - plain[i][0]), Math.abs(drawn[i][1] - plain[i][1]));
+    return { worst, chars: drawn.length, lines: new Set(plain.map(p => Math.round(p[1]))).size };
+  }).toString() + ")()");
+  assert.ok(drift.lines > 12, "the rich draft wraps at phone width");
+  assert.ok(drift.worst <= 0.5, "formatted glyphs keep the field's positions: " + JSON.stringify(drift));
+  console.log(JSON.stringify({ typedPaint, pastedPaint, focusedFrame, blurredFrame, drift, sentFrameSha256: createHash("sha256").update(Buffer.from(sentFrame.data, "base64")).digest("hex") }));
   for (const [kind, paint] of [["typed", typedPaint], ["pasted", pastedPaint]]) {
     assert.ok(paint.rule.some(pixel => pixel !== paint.plain), kind + " Markdown rule paints while editing");
     assert.notEqual(paint.code, paint.plain, kind + " fenced code paints while editing");

@@ -10,7 +10,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 for tool in zip unzip cmp sha256sum mktemp; do
     command -v "$tool" >/dev/null 2>&1 || { printf 'check-build-apk: %s not found\n' "$tool" >&2; exit 2; }
 done
-T=$(mktemp -d "${TMPDIR:-/tmp}/slint-apk-check.XXXXXX") || exit 2
+T=$(mktemp -d "${TMPDIR:?Set TMPDIR to private project scratch}/slint-apk-check.XXXXXX") || exit 2
 trap 'rm -rf "$T"' EXIT INT TERM
 failures=0
 note() { printf 'check-build-apk: %s\n' "$*"; }
@@ -18,7 +18,7 @@ ok() { note "ok   - $1"; }
 bad() { note "FAIL - $1"; failures=$((failures + 1)); }
 
 # ---- stubs -------------------------------------------------------------------------------------
-mkdir -p "$T/bin" "$T/home" "$T/kt" "$T/sdk/build-tools/36" "$T/sdk/platforms/android-36" \
+mkdir -p "$T/bin" "$T/home/.cargo/bin" "$T/kt" "$T/sdk/build-tools/36" "$T/sdk/platforms/android-36" \
     "$T/sdk/ndk/28/toolchains/llvm/prebuilt/linux-x86_64/bin"
 : >"$T/sdk/platforms/android-36/android.jar"
 printf '#!/bin/sh\nexit 0\n' >"$T/sdk/ndk/28/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
@@ -64,6 +64,10 @@ printf 'dex\n' >"$o/classes.dex"
 EOF
 cat >"$T/sdk/build-tools/36/aapt2" <<'EOF'
 #!/bin/sh
+if [ "$1" = compile ] && [ "$2" = -o ]; then
+    [ -f "$4" ] && : >"$3/drawable_ic_stat_cortex.xml.flat"
+    exit $?
+fi
 o=
 while [ $# -gt 0 ]; do [ "$1" = -o ] && o=$2; shift; done
 d=$(mktemp -d) && printf 'manifest\n' >"$d/AndroidManifest.xml" && (cd "$d" && zip -q "$o" AndroidManifest.xml)
@@ -81,8 +85,23 @@ cat >"$T/sdk/build-tools/36/apksigner" <<'EOF'
 #!/bin/sh
 case "$1" in
     sign)
-        out= in=
-        while [ $# -gt 0 ]; do [ "$1" = --out ] && out=$2; in=$1; shift; done
+        out= in= file_password_reads=0
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --out) out=$2 ;;
+                --ks-pass|--key-pass)
+                    if [ -f "${CORTEX_ANDROID_KEYSTORE:-/dev/null}" ]; then
+                        [ "$2" = "file:$CORTEX_ANDROID_KEYSTORE.password" ] || exit 1
+                        file_password_reads=$((file_password_reads + 1))
+                    fi ;;
+            esac
+            in=$1
+            shift
+        done
+        if [ -f "${CORTEX_ANDROID_KEYSTORE:-/dev/null}" ]; then
+            # The fixture has one line; the real signer consumes a line per file: argument.
+            [ "$file_password_reads" = 1 ] || exit 1
+        fi
         cp "$in" "$out" ;;
     verify)
         printf 'Verifies\n'
@@ -94,14 +113,18 @@ chmod +x "$T/bin/"* "$T/sdk/build-tools/36/"* "$T/sdk/ndk/28/toolchains/llvm/pre
 
 OUT="$T/out"
 TARGET="$T/target"
-APK="$OUT/cortex-workspace-slint-spike-debug-arm64.apk"
+APK="$OUT/cortex-workspace-native-debug-arm64.apk"
+ln -s "$T/bin/cargo" "$T/home/.cargo/bin/cargo"
+ln -s "$T/bin/rustup" "$T/home/.cargo/bin/rustup"
 # run_build [VAR=value ...] -- [script args]: run the real script against the stubs.
 run_build() {
     _env=
     while [ "$1" != -- ]; do _env="$_env $1"; shift; done
     shift
     # shellcheck disable=SC2086
-    env $_env HOME="$T/home" PATH="$T/bin:$PATH" ANDROID_HOME="$T/sdk" NDK_HOME="$T/sdk/ndk/28" \
+    env -u CORTEX_ANDROID_KEYSTORE -u CORTEX_ANDROID_KEYSTORE_PASSWORD \
+        -u CORTEX_ANDROID_KEY_ALIAS -u CORTEX_ANDROID_DEBUG_KEYSTORE \
+        $_env HOME="$T/home" PATH="$T/bin:$PATH" ANDROID_HOME="$T/sdk" NDK_HOME="$T/sdk/ndk/28" \
         BUILD_TOOLS_DIR="$T/sdk/build-tools/36" KOTLIN_LIB_DIR="$T/kt" \
         CORTEX_SLINT_ANDROID_TARGET_DIR="$TARGET" CORTEX_SLINT_ANDROID_OUT="$OUT" \
         sh "$here/build-apk.sh" "$@" >"$T/run.log" 2>&1
@@ -155,6 +178,25 @@ if run_build -- --skip-cargo && [ "$(unzip -p "$APK" lib/arm64-v8a/libcortex_wor
     ok '--skip-cargo packages the seeded library'
 else
     bad "--skip-cargo with a library failed: $(tail -n 5 "$T/run.log")"
+fi
+
+# Release does not fall back to a debug key when its signing material is missing.
+reset
+RELEASE="$OUT/cortex-workspace-native-release-arm64.apk"
+printf 'fake keystore\n' >"$T/release.jks"
+if run_build "CORTEX_ANDROID_KEYSTORE=$T/release.jks" -- --release; then
+    bad 'release without a password file reported success'
+else
+    [ ! -e "$RELEASE" ] && [ ! -e "$RELEASE.sha256" ] &&
+        ok 'missing release password: no publication' || bad 'missing release password: published'
+fi
+printf 'fixture password\n' >"$T/release.jks.password"
+if run_build "CORTEX_ANDROID_KEYSTORE=$T/release.jks" -- --release &&
+   (cd "$OUT" && sha256sum -c "$(basename "$RELEASE").sha256" >/dev/null) &&
+   [ ! -e "$APK" ]; then
+    ok 'release publishes a separate verified archive'
+else
+    bad "release path failed: $(tail -n 5 "$T/run.log")"
 fi
 
 # 7. The content check rejects an entry that differs from, or is missing in, the archive.
@@ -435,7 +477,7 @@ expect_listing "$BS" 'final.apk final.apk.sha256 stage ' 'backslash directory'
 
 # 9. The whole script publishes into an output directory with a literal backslash.
 OUT_SAVED=$OUT APK_SAVED=$APK
-OUT="$T/back\\slash/out" APK="$T/back\\slash/out/cortex-workspace-slint-spike-debug-arm64.apk"
+OUT="$T/back\\slash/out" APK="$T/back\\slash/out/cortex-workspace-native-debug-arm64.apk"
 reset
 if run_build -- ; then
     [ -f "$APK" ] && (cd "$OUT" && sha256sum -c "$(basename "$APK").sha256" >/dev/null 2>&1) \

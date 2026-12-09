@@ -973,6 +973,7 @@ fn request_name(request: &ClientRequest) -> &'static str {
         }
         ClientRequest::RepositoryFacts { .. } => "machine.call:repo.snapshot",
         ClientRequest::MachineOverview { .. } => "machine.call:overview",
+        ClientRequest::MachineSettings { .. } => "machine.call:config.read",
         ClientRequest::SearchDirectories { .. } => "directories.search",
         ClientRequest::ListFolders { .. } => "machine.call:repo.list",
         ClientRequest::ReportTitle { .. } => "reports.read",

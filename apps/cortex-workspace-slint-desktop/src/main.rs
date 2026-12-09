@@ -2,8 +2,9 @@
 //!
 //! The default view is the shell frame (`cortex_workspace_slint_desktop::shell`), connected
 //! to the local Workspace service. `--service-socket PATH` names a private service socket,
-//! `--data-dir PATH` the client data directory, `--light` the light palette and
-//! `--size WIDTHxHEIGHT` the logical window size. The
+//! `--data-dir PATH` the client data directory, `--light` the light palette,
+//! `--size WIDTHxHEIGHT` the logical window size and `--open ADDRESS` an address to
+//! open at start (for example `/m/local/t/TASK`, a task's Conversation). The
 //! measurement and windowing spike flags are documented on `spike::Options`:
 //! `--renderer`, `--scene`, `--measure`, `--snapshot`, `--snapshot-at-ms`, `--log-events`,
 //! `--framed`, `--no-edge-workaround`, `--window-ops`.
@@ -111,6 +112,76 @@ fn shell_options(options: &Options) -> ShellOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureState {
+    Question,
+    Result,
+    Board,
+    Settings,
+    PhoneHome,
+    PhoneQuestion,
+}
+
+impl std::str::FromStr for CaptureState {
+    type Err = String;
+
+    fn from_str(state: &str) -> Result<Self, Self::Err> {
+        match state {
+            "question" => Ok(Self::Question),
+            "result" => Ok(Self::Result),
+            "board" => Ok(Self::Board),
+            "settings" => Ok(Self::Settings),
+            "phone-home" => Ok(Self::PhoneHome),
+            "phone-question" => Ok(Self::PhoneQuestion),
+            _ => Err(format!("unknown service capture state {state}")),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CaptureState {
+    fn ready(self, shell: &Shell, href: &str) -> bool {
+        use slint::Model;
+        use workspace_slint_ui::{BoardState, ConvState, KitPane, SettingsState, ShellPage};
+
+        let window = shell.window();
+        let phone = matches!(self, Self::PhoneHome | Self::PhoneQuestion);
+        if shell.href() != href
+            || window.get_touch_layout() != phone
+            || (phone && window.get_top_page() != KitPane::Conversation)
+        {
+            return false;
+        }
+        match self {
+            Self::Question | Self::Result | Self::PhoneQuestion => {
+                let conversation = window.get_conversation();
+                window.get_page() == ShellPage::Conversation
+                    && conversation.state == ConvState::Ready
+                    && window.get_conversation_items().row_count() > 0
+                    && if self == Self::Result {
+                        conversation.result.present && !conversation.result.previous
+                    } else {
+                        conversation.question.present
+                    }
+            }
+            Self::Board => {
+                window.get_page() == ShellPage::Board
+                    && window.get_board().state == BoardState::Ready
+                    && window.get_board_cards().row_count() > 0
+            }
+            Self::Settings => {
+                window.get_page() == ShellPage::Settings
+                    && window.get_settings().state == SettingsState::Ready
+            }
+            Self::PhoneHome => {
+                window.get_page() == ShellPage::Home
+                    && window.get_home_projects().row_count() > 0
+                    && window.get_home_needs().row_count() > 0
+            }
+        }
+    }
+}
+
 /// The shell against the local service: the bootstrap reads on its own thread and its
 /// events reach the window through the UI-thread row models.
 #[cfg(target_os = "linux")]
@@ -130,13 +201,31 @@ fn run_shell(options: &Options) -> Result<(), slint::PlatformError> {
             ShellStorage::memory()
         });
     let shell = Shell::new(shell_options(options), storage);
+    if let Some(href) = &options.open {
+        shell.open_href(href);
+    }
     let ui = row_model::WindowSession::new();
     {
         // The shell's client index follows every event the bootstrap delivers.
         let shell = shell.clone();
         let log_events = options.log_events;
+        let capture = options.service_capture.is_some();
         ui.on_event(move |event| {
             shell.accept(event);
+            if capture {
+                use workspace_client_core::{bootstrap::Event, client::ClientError};
+                match event {
+                    Event::RequestFailed(ClientError::InvalidMessage) => {
+                        eprintln!("Capture service read rejected an invalid message")
+                    }
+                    Event::RequestFailed(_) => eprintln!("Capture service read failed"),
+                    Event::SubmitFailed(_) => eprintln!("Capture service read was not admitted"),
+                    Event::StoreRejected => {
+                        eprintln!("Capture service update was rejected by the store")
+                    }
+                    _ => {}
+                }
+            }
             if log_events {
                 use workspace_client_core::{
                     bootstrap::{Event, StartupState},
@@ -158,7 +247,9 @@ fn run_shell(options: &Options) -> Result<(), slint::PlatformError> {
                                 .iter()
                                 .filter(|op| matches!(op, RowOp::Insert { .. }))
                                 .count();
-                            eprintln!("EV client board changes received (task rows added: {added})");
+                            eprintln!(
+                                "EV client board changes received (task rows added: {added})"
+                            );
                         }
                     }
                     Event::RequestFailed(_) => eprintln!("EV client request failed"),
@@ -190,8 +281,46 @@ fn run_shell(options: &Options) -> Result<(), slint::PlatformError> {
         // connection and asks again when the command queue was full.
         let app = app.clone();
         shell.on_board_wanted(move |key| {
-            app.try_borrow()
-                .is_ok_and(|slot| slot.as_ref().is_some_and(|client| client.open_project(key.clone()).is_ok()))
+            app.try_borrow().is_ok_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|client| client.open_project(key.clone()).is_ok())
+            })
+        });
+    }
+    {
+        // The Conversation page follows the history of the task on view and pulls its
+        // frames one at a time.
+        let follow = app.clone();
+        let capture_result = options
+            .service_capture
+            .as_ref()
+            .is_some_and(|(state, _)| *state == CaptureState::Result);
+        shell.on_follow_wanted(move |execution| {
+            follow.try_borrow().is_ok_and(|slot| {
+                slot.as_ref().is_some_and(|client| {
+                    // History supplies the feed, not the current result. The capture
+                    // reads that result through the existing execution-scoped facts route.
+                    if capture_result && client.read_execution_facts(execution.clone()).is_err() {
+                        return false;
+                    }
+                    client.follow_execution(execution.clone()).is_ok()
+                })
+            })
+        });
+        let pull = app.clone();
+        shell.on_history_frame(move |subscription| {
+            pull.try_borrow().is_ok_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|client| client.next_history_frame(subscription).is_ok())
+            })
+        });
+        // The Settings page reads the machine's settings when it is first on view.
+        let settings = app.clone();
+        shell.on_settings_wanted(move || {
+            settings.try_borrow().is_ok_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|client| client.read_settings().is_ok())
+            })
         });
     }
     {
@@ -217,13 +346,71 @@ fn run_shell(options: &Options) -> Result<(), slint::PlatformError> {
     #[cfg(feature = "portal")]
     workspace_slint_ui::reduced_motion::apply_and_watch(shell.window());
     let edge = (!options.framed && options.edge_workaround).then_some(EDGE_BORDER);
+    let capture_timer = slint::Timer::default();
+    let capture_result = Rc::new(RefCell::new(None));
+    if let Some((state, path)) = &options.service_capture {
+        let (state, path) = (*state, path.clone());
+        let href = shell.href();
+        let shell = shell.clone();
+        let capture_result = capture_result.clone();
+        let (width, height) = options.size.expect("validated capture size");
+        let start = Instant::now();
+        let ready_since = std::cell::Cell::new(None::<Instant>);
+        capture_timer.start(slint::TimerMode::Repeated, Duration::from_millis(25), move || {
+            // Gate on applied shell models, not on connection, a stream ID, or sleep.
+            let result = if start.elapsed() >= Duration::from_secs(30) {
+                let window = shell.window();
+                let conversation = window.get_conversation();
+                Err(format!(
+                    "{state:?} not ready on {href} after 30 seconds (page: {:?}, conversation: {:?}, question: {}, result: {})",
+                    window.get_page(),
+                    conversation.state,
+                    conversation.question.present,
+                    conversation.result.present,
+                ))
+            } else if !state.ready(&shell, &href) {
+                ready_since.set(None);
+                return;
+            } else {
+                // The ready view must remain present through its entrance animation.
+                let since = ready_since.get().unwrap_or_else(Instant::now);
+                ready_since.set(Some(since));
+                if since.elapsed() < Duration::from_millis(400) {
+                    return;
+                }
+                shell.window().window().take_snapshot().map_err(|error| error.to_string())
+                    .and_then(|image| {
+                        if (image.width() as f32, image.height() as f32) != (width, height) {
+                            return Err(format!("unexpected snapshot size {}x{}", image.width(), image.height()));
+                        }
+                        let png = spike::encode_png(image.width(), image.height(), image.as_bytes());
+                        use std::io::Write;
+                        std::fs::File::create_new(&path).and_then(|mut file| file.write_all(&png))
+                            .map_err(|error| error.to_string())?;
+                        println!("NATIVE_SERVICE_READY {state:?} {href}");
+                        Ok(())
+                    })
+            };
+            *capture_result.borrow_mut() = Some(result);
+            let _ = slint::quit_event_loop();
+        });
+    }
     let result = run(shell.window().clone_strong(), options, edge, || {});
+    capture_timer.stop();
     let stopped = app.borrow_mut().take();
     if stopped.is_some_and(|app| app.shutdown().is_err()) {
         eprintln!("Workspace client worker stopped unexpectedly");
     }
     drop(ui);
-    result
+    result?;
+    if options.service_capture.is_some() {
+        capture_result
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| Err("window closed before service capture".into()))
+            .map_err(slint::PlatformError::Other)?;
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -276,8 +463,46 @@ mod tests {
         assert_eq!(options.scene, Scene::Shell);
         let shell = Shell::new(shell_options(&options), ShellStorage::memory());
         assert!(!shell.window().get_frameless());
-        let shell = Shell::new(shell_options(&Options::parse([]).unwrap()), ShellStorage::memory());
+        let shell = Shell::new(
+            shell_options(&Options::parse([]).unwrap()),
+            ShellStorage::memory(),
+        );
         assert!(shell.window().get_frameless());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn service_capture_requires_explicit_isolation_and_matching_loaded_view() {
+        i_slint_backend_testing::init_no_event_loop();
+        let flags = [
+            "--service-capture",
+            "settings",
+            "frame.png",
+            "--size",
+            "1280x800",
+            "--service-socket",
+            "private.sock",
+            "--data-dir",
+            "private-client",
+            "--open",
+            "/settings/machine/local/orchestration/defaults",
+        ];
+        assert!(Options::parse(flags[..3].iter().map(ToString::to_string)).is_err());
+        let options = Options::parse(flags.map(str::to_string)).unwrap();
+        assert_eq!(
+            options.service_capture.as_ref().unwrap().0,
+            CaptureState::Settings
+        );
+        let shell = Shell::new(shell_options(&options), ShellStorage::memory());
+        let href = options.open.unwrap();
+        shell.open_href(&href);
+        assert!(!CaptureState::Settings.ready(&shell, &href));
+        let mut settings = shell.window().get_settings();
+        settings.state = workspace_slint_ui::SettingsState::Ready;
+        shell.window().set_settings(settings);
+        assert!(CaptureState::Settings.ready(&shell, &href));
+        assert!(!CaptureState::Settings.ready(&shell, "/m/local/board"));
+        assert!(!CaptureState::Board.ready(&shell, &href));
     }
 
     #[test]

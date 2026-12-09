@@ -6,14 +6,26 @@ Linked worktrees share the logical project's [private home store](../../project/
 
 
 Worker changes normally target the canonical project root for incoming ACP or project-folder execution. The Workspace service can also select an [assignment-level worktree](#assignment-level-worktree-custody) for eligible work. In Workspace's [separate worktree mode](../../cortex-workspace/local-task-execution.md#separate-worktrees), they target the verified linked checkout instead. File and command evidence cannot cross checkout roots, even when the file bytes match.
-The runtime owns checkout provisioning and integration. Workspace can dispatch
-a writer in its own linked checkout while another task's
-independent review reserves the project folder. The runtime requires disjoint,
-literal scopes on existing files, a clean committed project checkout, a supported
-engine route and retained duration estimates. The predicted overlap must exceed
-the conservative checkout cost derived from observed worktree provisioning and
-completed worktree verification. Small nodes and cases without enough evidence
-use the selected execution checkout when its reservation allows.
+The runtime owns checkout provisioning and integration. An independent Workspace
+writer can start in a linked checkout while another task holds the canonical
+checkout for review or verification. Supported Git projects can isolate writes
+scoped to files, directories, new paths, and wildcard patterns. The runtime
+copies supported dirty project files from the observed checkout, including
+files outside the declared write scope that the worker may need to read. The
+number and aggregate size of dirty input files do not determine scheduling
+eligibility. Ordinary integration checks the affected paths and preserves
+unrelated canonical edits and index entries. It can proceed alongside a writer
+whose reserved paths are disjoint, subject to the checkout's review and
+verification holds.
+During execution, a required older checkout can contribute compatible text edits through a three-way merge. For overlapping edits the current coordinator can assign a merge worker. An existing technical question about the same transfer can be reconsidered after an update when the retained evidence identifies the three file versions.
+
+Historical measurements still inform checkout costs and scheduling order.
+
+Eligible independent tasks can edit the same file from separate assignment
+worktrees. Integration compares each candidate with its retained base and the
+current destination. Compatible text changes are combined. An overlapping
+change that cannot be merged retains the candidate and the destination for
+resolution.
 
 Two dependency-ready writers in the same Workspace task can use separate
 assignment worktrees when their literal scopes share tracked text files and
@@ -34,15 +46,26 @@ verification. Each transfer checks the selected branch and base commit and
 matches the destination's patch digest to the last recorded integration for
 that sprint batch. An unexpected destination edit leaves the files in both
 checkouts intact. Commits that include other members’ edits to these files wait
-for those members’ current verified results to be accepted. Without an isolated
-route, read-only work can continue while writers use the shared destination in
-queue order.
+for those members’ current verified results to be accepted. When a clean common base is unavailable, an eligible first member can prepare in isolation under an independent review hold. Later members can start in an
+assignment worktree containing the recorded dirty inputs. Its changes reach
+the exact recorded destination when earlier unresolved scopes are disjoint and
+the destination's review, verification and writer holds allow it. An opaque
+unsettled command or unknown checkout effect keeps the hold. Cortex checks
+the branch, preserves prior unrelated edits and combines nonoverlapping text
+edits when it can verify the earlier write. Explicitly assigned ignored
+evidence paths can carry bounded binary artifacts, such as screenshots. When
+isolation is unsupported, read-only work can continue while canonical writes
+take turns. When sprint members were admitted without a clean shared base,
+eligible independent writers can capture the current working files and start
+in private worktrees. Their integrations follow the recorded batch order.
+Workspace identifies the preceding sprint member when an operation waits for
+its turn. It lists paths for an observed file conflict.
 
 The assignment worktree journal stays in the logical project's existing channel
 store. It
 records an intent before Git provisioning and retains the verified checkout
-identity. Its bounded integration operation applies modifications of tracked
-regular files to the selected destination only after the engine exit is confirmed.
+identity. Its bounded integration operation applies supported regular-file
+changes to the selected destination only after the engine exit is confirmed.
 It rechecks the write scope, target state and file leases, and records success
 only after reading back the resulting files. For an overlapping file, it merges the
 common base, the target version from the task's recorded integration history and
@@ -54,24 +77,41 @@ paths. Larger resolutions can be submitted as contiguous UTF-8 pages and sealed
 after every affected file is complete. The runtime checks the original inputs
 again and applies the resolution
 after confirming the resolver exited. Unresolved effects block dependents, review,
-verification and completion. Final review and verification run on the canonical
-checkout with the integrated changes. The runtime records provisioning,
+verification and completion. Review and verification bind to the integrated
+state of the intended checkout. An eligible independent reviewer blocked by a
+canonical writer can inspect a verified, read-only snapshot instead. The
+runtime rechecks the review input before accepting the canonical result.
+If the source changes during capture, a single fresh attempt is available
+while the canonical writer still holds the checkout.
+[Shared offline verification](../../project/shared-verification.md) describes
+the separate sealed container route. The runtime records provisioning,
 integration and successful verification durations for future scheduling.
+
+Before a recovery plan becomes ready or a sprint revision review is scheduled,
+Cortex checks for unresolved assignment worktrees. It retains the affected
+assignment references and the observed failure category. Where it can verify
+the preserved worktree, Cortex asks the owner to keep it separately or require
+integration. The original checkout stays available while that decision is open.
 
 An isolated execution step can park at a dependency checkpoint. After the
 runtime observes the worker process exit and settles its effects, it records a
-digest of the supported tracked changes. The next assignment for that exact
-step and revision reuses the same checkout only when the recorded Git identity,
-index and patch still match. A changed checkout or unconfirmed process exit
-keeps the work parked for reconciliation. The worker can use the producer's
+digest of the Git-visible regular-file contents, explicitly scoped ignored
+files and staged index. This checkpoint can preserve large files, renames and
+deletions before integration. The next assignment for that exact step and
+revision reuses the same checkout only when the recorded Git identity, index
+and contents still match. Existing checkpoints retain their original
+comparison. A changed checkout or unconfirmed process exit keeps the work
+parked for reconciliation. The worker can use the producer's
 published report and read bounded canonical text through
 `dependency_result_read` when the current bytes match the exact producer's
 integrated file or recorded gateway write. The original checkout keeps its local
 bytes. A missing file digest, inaccessible path or changed canonical file is
 reported as unavailable, and a dependency read grants no write coverage.
 Final integration accepts intervening canonical writes when they match
-the linked producer's gateway receipts. Unattributed canonical changes
-leave both checkouts available for reconciliation.
+the linked producer's gateway receipts. Unexpected changes to an affected canonical file
+leave both checkouts available for reconciliation. The ordinary route compares
+only its affected paths during transfer, preserving unrelated staged and
+unstaged changes.
 
 In Workspace, [closing a sprint](../../cortex-workspace/local-task-execution.md#editing-saved-tasks-and-closing-sprints) archives the sprint and its tasks without changing checkout files or branches. Incomplete started work, disputed completion and an ongoing merge or pull-request operation block closure. Drafts can be archived without starting, and existing purge safeguards still protect unmerged work.
 
@@ -228,8 +268,100 @@ Workspace owner actions operate on the registered checkout or the verified task 
 
 ### Assignment-level worktree custody
 
-The Workspace service can provision a linked checkout for a writing assignment that would otherwise wait behind another task's active review of the canonical checkout. The scopes must be disjoint. Selection uses retained worker and reviewer durations and a conservative cost from matching checkout preparation and verification measurements. The project must have a clean committed checkout, and the selected scope must consist of bounded literal tracked files. Missing timing or unsupported host or engine evidence leaves the ordinary shared-checkout wait in force.
+The Workspace service can provision a linked checkout for an eligible writer
+that would otherwise wait behind review, verification, or another writer in the
+shared checkout. Ordinary isolation works with a supported committed Git base
+and observes supported working changes. Scope matching uses case-sensitive
+paths, descendant directories, single-component `*` and `?`, and a full-component
+`**` for zero or more components. Brackets remain literal. An unsupported
+checkout or engine route uses the applicable shared-checkout admission rules.
 
-The service records the intent before Git runs and binds the observed checkout to the exact assignment, plan revision and owner epoch. The worker uses that checkout for scoped effects. After a completed assignment, the runtime validates and transfers its bounded patch under the repository and destination write fences. It checks scope, base and destination evidence before applying. Both the initial execution pass and the live refill pass settle eligible worktrees and use the same assignment selection policy. Once a patch lands, its dependents can start in a free slot while independent workers continue. Conflicts or uncertain effects retain the checkout and custody record, prevent automatic replay, and block completion. Task-level worktree controls remain separate. See [Core selection and integration](../../../crates/cortex-core/src/workspace_worktrees/assignments.rs) and the [service launch and settlement](../../../crates/workspace-service/src/machine.rs).
+The service records the intent before Git runs and binds the observed checkout
+to the exact assignment, plan revision and owner epoch. After the worker exits,
+the runtime checks its scope, the retained base, and the destination under the
+repository and destination write fences.
+
+The ordinary route transfers scoped regular-file additions, edits and removals
+together. A rename is a removal at the old path and an addition at the new
+path. Both paths must be authorized. A file is removed only if the destination
+still matches its retained original. If an independent change altered that file,
+Cortex leaves the destination and the isolated checkout intact and records the
+conflict. After applying the patch, it checks the index entries, removed paths,
+and the bytes and Git executable flag of resulting files.
+
+The number of supported changes has no fixed cap in the ordinary route. Cortex
+prepares per-file diffs and applies them in one Git operation. The ordinary
+reader still limits each file whose bytes it reads for the patch to 4 MiB. Git
+transport and supported file-type checks still apply. The legacy clean-checkout
+patch route retains its 64-file and bounded patch limits.
+
+Both the initial execution pass and the live refill pass settle eligible
+worktrees. Dependents can use an integrated result when a resource slot is
+free. Uncertain effects retain the checkout and custody record and block
+completion. See [Core selection and integration](../../../crates/cortex-core/src/workspace_worktrees/assignments.rs)
+and [Git patch transport](../../../crates/cortex-core/src/workspace_worktree_git/integration.rs).
+
+A same-revision retry after a service restart or a cleared obstacle uses the
+original isolated checkout when Cortex confirms the predecessor's exit, revokes
+its access and reconciles its commands. Cortex binds the observed files to the
+new assignment and checks them again before launch. The worker's partial
+changes stay in that checkout until a completed result passes integration.
+
+#### Retained checkout decisions
+
+When checking a retained worker checkout, Cortex recognizes reproducible directories from files written by their tools. It checks the signature in `CACHEDIR.TAG` for tagged caches such as Cargo build output, the environment configuration and interpreter for Python virtual environments, and installation metadata against the tracked lockfile for npm packages. These ignored files stay in the source checkout even when the destination has no installation. A declared output inside a cache still requires reconciliation. Changes to tracked source and dependency manifests follow the ordinary transfer rules.
+
+For certain earlier isolated checkouts with a confirmed worker exit and a
+failure before integration began, Workspace can offer **Keep the worktree and
+continue** or **Keep integration required**. The first choice keeps the
+isolated checkout at the path shown in the question. It leaves the intended
+checkout unchanged and requires the current plan to deliver and verify its own
+result. With **Keep integration required**, the runtime retries the transfer
+from the retained worker checkout into the task checkout. This applies to an
+answer recorded before a service restart. The worker's original scope and the
+observed source and destination still govern what can be applied. Independent
+steps can run while the transfer is pending. If a concrete conflict or
+unsupported change prevents the required transfer, the follow-up question
+identifies the retained checkout and reason. The owner can keep it separately
+and continue, or retry integration after reconciliation.
+See [retained-checkout decisions](../../../crates/cortex-core/src/workspace_worktrees/assignments/disposition.rs).
+
+The task coordinator evaluates a technical checkout blocker in the same
+conversation before Workspace opens an owner question. If a witnessed pair
+of different auxiliary files blocks an already required transfer, a checked
+decision can keep each file where it is and continue the source transfer. The runtime
+checks both file versions, the active plan, the recorded scope and the custody
+rules again before applying the transfer. Review and verification still
+apply. A previously open transfer question is superseded after the transfer
+succeeds and its stored answer remains empty. An earlier checkout question
+can suspend planning or reconciliation. A verified transfer restores that
+phase once the task has no other open question for the owner.
+
+For a cancelled checkout with optional changes, the coordinator can keep the
+checkout intact and let the current plan deliver its own result. Workspace checks
+the retained evidence before recording the decision, and protects that checkout
+from purge. A matching open technical question is superseded with no owner
+answer recorded. This action is available only while no saved transfer
+requirement applies.
+
+When the coordinator needs owner input, it writes the question, option labels
+and consequences in the task language. Cortex binds the options to the
+available checkout actions and confirms their evidence before publication.
+An unavailable route, a timeout or an unusable reply leaves a coordinator
+wait. The same evidence is retried using backoff from 60 seconds to 30 minutes,
+including across restart. Changed checkout evidence allows a new coordinator
+turn. An unanswered checkout question from an older runtime is parked with its
+original binding until the coordinator resolves it or supplies a replacement.
+Previously recorded owner choices still govern their original checkout.
+[Coordinator recovery](../../../crates/cortex-core/src/workspace_worktrees/assignments/disposition/consultation.rs)
+
+
+When an ordinary transfer stops before its receipt is recorded, Cortex compares
+the observed destination with the retained versions. A complete match to the
+post-transfer files records the receipt without writing again. A complete match
+to the pre-transfer files allows the normal guarded retry. For a mixed result,
+the coordinator can request one fresh observation of the same retained evidence.
+If the files still disagree, the coordinator asks the owner to restore a complete
+version and request another check. See [transfer recovery](../../../crates/cortex-core/src/workspace_worktrees/assignments/interrupted.rs).
 
 When planning independent package qualification, give the build step the paths it actually modifies. Separate archive-only checks from source changes so they can run without claiming write access to the checkout.

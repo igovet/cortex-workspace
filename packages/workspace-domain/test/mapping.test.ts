@@ -55,6 +55,11 @@ describe("task mapping", () => {
     const mapped = mapProjectSlice(project, [wire], [wireDecision()]).tasks[0];
     expect(mapped.issue).toBe("Which?");
     expect(mapped.filesWait).toEqual({ message, holder });
+    for (const [marker, workContinues] of [["checkout_wait_work_continues", true], ["checkout_wait_no_active_work", false]] as const) {
+      const current = mapTask({ ...wire, warnings: [...wire.warnings, marker] }, ctx);
+      expect(current.filesWait).toEqual({ message, holder, workContinues });
+      expect(current.warnings).toEqual(["waiting_for_files"]);
+    }
     expect(mapTask({ ...wire, warnings: [] }, ctx)).not.toHaveProperty("filesWait");
   });
   it("preserves a pre-link planner identity without adding sprint membership", () => {

@@ -81,11 +81,19 @@ describe("the task's message field", () => {
     // Nothing typed after @ looks nothing up: the list says what to do.
     expect($(".ws-suggest [role='status']")?.textContent).toBe("Type to search project files");
     expect(listbox()).toBeNull();
-    type(el, "Look at @tok");
-    await settle();
-    expect(options()).toEqual([]);
-    await rest();
-    expect(options()).toEqual(["src/auth/token.ts", "test/token.test.ts"]);
+    // Timer turns can outlast the debounce on a busy host. Check the boundary on a controlled clock.
+    vi.useFakeTimers();
+    try {
+      type(el, "Look at @tok");
+      await vi.advanceTimersByTimeAsync(FILE_DEBOUNCE_MS - 1);
+      expect(options()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => {
+      expect(options()).toEqual(["src/auth/token.ts", "test/token.test.ts"]);
+    }, { timeout: 2000 });
     expect(el.getAttribute("aria-activedescendant")).toBe(all('[role="option"]')[0].id);
     press(el, "ArrowDown");
     await settle();
@@ -152,19 +160,24 @@ describe("the task's message field", () => {
       return new Promise(resolve => { answer = resolve as never; });
     }) as typeof p.port.query;
     const el = field();
-    type(el, "@m"); type(el, "@ma"); type(el, "@mai");
-    await settle();
-    expect(asked).toEqual([]);
-    await rest();
-    expect(asked).toEqual([{ projectId: "p", fresh: true, git: true }]);
-    expect($(".ws-suggest [role='status']")?.textContent).toBe("Searching project files…");
-    // The owner typed on while the files were read: the earlier words' answer is never shown.
-    type(el, "@tok");
-    await rest();
-    expect(asked).toHaveLength(1);
-    answer([{ projectId: "p", openBranch: "main", defaultBranch: "main", repo: repo(), workers: [], reviews: [], overlays: {}, sprints: [] }]);
-    await settle();
-    expect(options()).toEqual(["src/auth/token.ts", "test/token.test.ts"]);
+    vi.useFakeTimers();
+    try {
+      type(el, "@m"); type(el, "@ma"); type(el, "@mai");
+      await vi.advanceTimersByTimeAsync(FILE_DEBOUNCE_MS - 1);
+      expect(asked).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(asked).toEqual([{ projectId: "p", fresh: true, git: true }]);
+      expect($(".ws-suggest [role='status']")?.textContent).toBe("Searching project files…");
+      // The owner typed on while the files were read: the earlier words' answer is never shown.
+      type(el, "@tok");
+      await vi.advanceTimersByTimeAsync(FILE_DEBOUNCE_MS);
+      expect(asked).toHaveLength(1);
+      answer([{ projectId: "p", openBranch: "main", defaultBranch: "main", repo: repo(), workers: [], reviews: [], overlays: {}, sprints: [] }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(options()).toEqual(["src/auth/token.ts", "test/token.test.ts"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lists this screen's commands and the project's skills on /, runs a command instead of sending, and writes a skill as a sentence", async () => {
@@ -220,7 +233,10 @@ describe("the task's message field", () => {
     const p = await mount(world(), { skills: [], omitted: 0, cortex: [{ id: "incident", description: "Work an incident" }] });
     const el = field();
     type(el, "/skill-management");
-    const mark = (kind: string) => $(`.mc-field[data-editing] .md-slash-${kind}`)?.textContent;
+    const activeField = el.closest(".mc-field");
+    expect(activeField).not.toBeNull();
+    expect(document.activeElement).toBe(el);
+    const mark = (kind: string) => activeField?.querySelector(`.md-slash-${kind}`)?.textContent;
     expect(mark("skill")).toBe("/skill-management");
     await settle();
     expect(p.listed).toHaveBeenCalledWith("p");

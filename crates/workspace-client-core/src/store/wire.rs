@@ -441,6 +441,7 @@ pub(crate) fn projection_status(row: &TaskProjection) -> Option<TaskStatus> {
         if row.phase == "recovery" && row.execution_state == "recovering" {
             if row.wait_reason.as_deref() == Some("automatic_continuation_pending")
                 || warns("waiting_for_files")
+                || warns("waiting_for_sprint_turn")
             {
                 return Some(TaskStatus::Working);
             }
@@ -478,6 +479,7 @@ pub(crate) fn projection_status(row: &TaskProjection) -> Option<TaskStatus> {
         "not_started" => TaskStatus::Draft,
         "planning" | "execution" | "review" | "verification" | "finalizing" => TaskStatus::Working,
         "paused" => TaskStatus::Paused,
+        "waiting" if warns("owner_question_authoring_pending") => TaskStatus::Working,
         "waiting" | "blocked" => TaskStatus::NeedsYou,
         "failed" => TaskStatus::Failed,
         "stopped" if warns("owner_resolved_without_certification") => TaskStatus::Done,

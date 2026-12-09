@@ -348,6 +348,235 @@ async fn a_step_held_by_another_tasks_writer_waits_until_the_holding_ends() {
     std::fs::remove_dir_all(root).unwrap();
 }
 #[tokio::test]
+async fn retained_checkout_wait_rechecks_workspace_writer_admission_while_holder_runs() {
+    let root =
+        std::env::temp_dir().join(format!("checkout-recheck-{}", crate::identity().unwrap()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.clone();
+    let runtime = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            Runtime::open_with(
+                &path,
+                key(&path)?,
+                "project",
+                Arc::new(UnqualifiedRoutes),
+                false,
+                Some(path.join("machine")),
+            )
+            .map(|(runtime, _)| runtime)
+        })
+        .await
+        .unwrap()
+        .unwrap(),
+    );
+    let owner = runtime
+        .host
+        .executor
+        .publication(|store| {
+            let machine = cortex_core::lifecycle::TaskMachine::new(store);
+            let waiting = machine.create("waiting", "Independent writer", "owner")?;
+            machine.create("holder", "Checkout-wide verification", "owner")?;
+            let root = store.key().checkout_root();
+            store.write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='waiting'",
+                    [],
+                )?;
+                db.execute(
+                    "UPDATE runtime_tasks SET state='VERIFYING',revision=1 WHERE task_id='holder'",
+                    [],
+                )?;
+                db.execute(
+                "INSERT INTO runtime_nodes VALUES ('waiting',1,'write','worker-backend-dev','Edit',
+                 '[]','[\"target.txt\"]','execution','pending',NULL,NULL)",
+                [],
+            )?;
+                let hold =
+                    cortex_core::scheduler::policy::write_conflict_tx(db, "waiting")?.unwrap();
+                assert_eq!(hold["paths"], json!([root]));
+                assert!(hold["sprint_settlement"].is_null());
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    "waiting",
+                    "NATIVE_WRITE_CONFLICT_WAITING",
+                    hold,
+                )?;
+                Ok(())
+            })?;
+            Ok(waiting)
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    let (_cancel, cancelled) = watch::channel(false);
+    assert!(tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.wait_for_write_holding("waiting", &owner, &cancelled),
+    )
+    .await
+    .expect("Workspace should retry admission while the holder is still verifying")
+    .unwrap());
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            let hold = cortex_core::scheduler::policy::write_conflict_tx(db, "waiting")?.unwrap();
+            assert_eq!(
+                hold["holder_task"], "holder",
+                "canonical checkout is still held"
+            );
+            let events: (u32, u32) = db.query_row(
+                "SELECT count(*) FILTER (WHERE type='NATIVE_WRITE_CONFLICT_WAITING'),
+                    count(*) FILTER (WHERE type='NATIVE_WRITE_CONFLICT_WAIT_ENDED')
+             FROM runtime_events WHERE task_id='waiting'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(
+                events,
+                (1, 0),
+                "the retained wait stays open until a claim or release"
+            );
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn retained_review_wait_rechecks_when_the_canonical_writer_changes() {
+    let root = std::env::temp_dir().join(format!("review-wait-{}", crate::identity().unwrap()));
+    std::fs::create_dir(&root).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    let path = root.clone();
+    let runtime = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            Runtime::open_with(
+                &path,
+                key(&path)?,
+                "project",
+                Arc::new(UnqualifiedRoutes),
+                false,
+                Some(path.join("machine")),
+            )
+            .map(|(runtime, _)| runtime)
+        })
+        .await
+        .unwrap()
+        .unwrap(),
+    );
+    let owner = runtime.host.executor.publication(|store| {
+        let machine = cortex_core::lifecycle::TaskMachine::new(store);
+        let owner = machine.create("waiting", "Independent review", "owner")?;
+        machine.create("original", "Unbound writer", "owner")?;
+        machine.create("replacement", "Canonical writer", "owner")?;
+        store.write(|db| {
+            db.execute_batch("UPDATE runtime_tasks SET state='REVIEWING',revision=1 WHERE task_id='waiting';
+                UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id IN ('original','replacement');
+                INSERT INTO runtime_nodes VALUES
+                ('waiting',1,'review','worker-code-reviewer','Review','[]','[]','review','pending',NULL,NULL),
+                ('original',1,'write','worker-backend-dev','Edit','[]','[\"target.txt\"]','execution','running',NULL,NULL),
+                ('replacement',1,'write','worker-backend-dev','Edit','[]','[\"target.txt\"]','execution','pending',NULL,NULL);")?;
+            cortex_core::lifecycle::event_tx(
+                db, "waiting", "NATIVE_PROJECT_WRITTEN", json!({"path":"target.txt"}),
+            )?;
+            Ok(())
+        })?;
+        Ok(owner)
+    }).unwrap().await.unwrap().unwrap();
+    let (_cancel, cancelled) = watch::channel(false);
+    let mut wait = Box::pin(runtime.wait_for_write_holding("waiting", &owner, &cancelled));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            poll_pending(wait.as_mut()).await;
+            let waiting = runtime
+                .host
+                .executor
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id='waiting'
+                AND type='NATIVE_WRITE_CONFLICT_WAITING'
+                AND json_extract(payload_json,'$.holder_task')='original')",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            if waiting {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("review wait was not persisted");
+    runtime
+        .host
+        .executor
+        .write(|db| {
+            assert!(!cortex_core::scheduler::policy::review_snapshot_candidate(
+                db, "waiting"
+            )?);
+            db.execute_batch(
+                "UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='original';
+            UPDATE runtime_nodes SET status='running',assignment_ref='replacement-a'
+            WHERE task_id='replacement';",
+            )?;
+            assert!(cortex_core::scheduler::policy::review_snapshot_candidate(
+                db, "waiting"
+            )?);
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.wake.notify_waiters();
+    assert!(tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("review wait did not return to admission with the replacement still holding")
+        .unwrap());
+    runtime
+        .host
+        .executor
+        .read(|db| {
+            let blocker = cortex_core::scheduler::policy::review_writer_tx(db, "waiting")?.unwrap();
+            assert_eq!(blocker["holder_task"], "replacement");
+            assert_eq!(blocker["holder_assignment"], "replacement-a");
+            let events: (u32, u32, u32) = db.query_row(
+                "SELECT count(*) FILTER (WHERE type='NATIVE_WRITE_CONFLICT_WAITING'),
+                count(*) FILTER (WHERE type='NATIVE_WRITE_CONFLICT_WAIT_ENDED'),
+                count(*) FILTER (WHERE type='ASSIGNMENT_CREATED')
+             FROM runtime_events WHERE task_id='waiting'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(events, (2, 0, 0));
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn owner_file_lease_wait_is_visible_and_rechecks_release_and_expiry() {
     use cortex_core::store::owner_file_leases as leases;
     let root = std::env::temp_dir().join(format!("lease-wait-{}", crate::identity().unwrap()));

@@ -19,6 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub struct EvidenceSnapshot {
     pub checkout_evidence: Option<Value>,
+    /// Physical checkout used by an isolated reviewer. The task checkout
+    /// remains the destination whose contents must match before verification.
+    pub review_checkout_evidence: Option<Value>,
     pub project_digest: Option<String>,
     /// Metadata digest (type, mode, size, mtime, link target) of Git-ignored files.
     /// Absent when they could not be observed; a review waiver then cannot be granted.
@@ -47,6 +50,9 @@ pub(super) fn tag_checkout(mut payload: Value, snapshot: &EvidenceSnapshot) -> V
         payload["checkout"] = binding["checkout"].clone();
         payload["cwd"] = binding["cwd"].clone();
     }
+    if let Some(binding) = &snapshot.review_checkout_evidence {
+        payload["review_checkout"] = binding.clone();
+    }
     payload
 }
 fn require_checkout(
@@ -55,6 +61,14 @@ fn require_checkout(
     snapshot: &EvidenceSnapshot,
 ) -> CoreResult<()> {
     crate::workspace::worktrees::assignments::require_integrated(db, task)?;
+    require_bound_checkout(db, task, snapshot)
+}
+
+fn require_bound_checkout(
+    db: &rusqlite::Connection,
+    task: &str,
+    snapshot: &EvidenceSnapshot,
+) -> CoreResult<()> {
     if !crate::workspace::worktrees::receipt_matches(
         db,
         task,
@@ -132,7 +146,10 @@ pub(super) fn review_digest_tx(
         let paths = review_bound_files(db, task, assignment)?
             .filter(|paths| !paths.is_empty())
             .ok_or(CoreError::Refused("review_revision_unavailable"))?;
-        return Ok((super::outcome_review::digest(&paths, snapshot)?, "task_files"));
+        return Ok((
+            super::outcome_review::digest(&paths, snapshot)?,
+            "task_files",
+        ));
     }
     require_checkout(db, task, snapshot)?;
     match review_bound_files(db, task, assignment)? {
@@ -271,19 +288,161 @@ fn bound_digest_tx(
     task: &str,
     snapshot: &EvidenceSnapshot,
 ) -> CoreResult<String> {
+    Ok(observed_binding_tx(db, task, snapshot)?.0)
+}
+
+fn observed_binding_tx(
+    db: &Connection,
+    task: &str,
+    snapshot: &EvidenceSnapshot,
+) -> CoreResult<(String, &'static str)> {
     require_checkout(db, task, snapshot)?;
     if let Some((_, close)) = owner_close_binding_tx(db, task)? {
         if snapshot.metadata_only || snapshot.incomplete || snapshot.cap_reached {
             return refuse("project_revision_unavailable");
         }
         if close["checkout_digest"].is_string() {
-            return Ok(digest(snapshot)?.to_owned());
+            return Ok((digest(snapshot)?.to_owned(), "checkout"));
         }
     }
     match completion_review(db, task)?.and_then(|r| r.assignment) {
-        Some(assignment) => Ok(review_digest_tx(db, task, &assignment, snapshot)?.0),
-        None => Ok(digest(snapshot)?.to_owned()),
+        Some(assignment) => review_digest_tx(db, task, &assignment, snapshot),
+        None => Ok((digest(snapshot)?.to_owned(), "checkout")),
     }
+}
+
+/// A comparison of exact states can locate paths; an aggregate checkout digest
+/// alone cannot. Keep the references bounded and do not retain file states here.
+fn drift_paths(prior: &Value, current: Option<&BTreeMap<String, String>>) -> Value {
+    let (Some(prior), Some(current)) = (prior.as_object(), current) else {
+        return Value::Null;
+    };
+    let mut paths = Vec::new();
+    let mut count = 0;
+    for (path, expected) in prior {
+        if current.get(path).map(String::as_str) == expected.as_str() {
+            continue;
+        }
+        count += 1;
+        if paths.len() < 8 && path.len() <= 160 && !path.chars().any(char::is_control) {
+            paths.push(path);
+        }
+    }
+    json!({"changed_paths":paths,"changed_path_count":count})
+}
+
+/// The refusal transaction is rolled back; the trusted driver records its
+/// comparison in the subsequent stop transaction, before classifying it.
+pub fn record_driver_stop_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    error: &CoreError,
+) -> CoreResult<()> {
+    let mut payload = json!({"reason":error.code()});
+    if let CoreError::CompletionRevisionDrift(drift) = error {
+        payload["revision"] = json!(domain::task_tx(db, task)?.1);
+        payload["completion_drift"] = drift.clone();
+    }
+    event_tx(db, task, "NATIVE_DRIVER_STOPPED", payload)?;
+    Ok(())
+}
+
+pub(crate) fn latest_completion_drift(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT json_extract(e.payload_json,'$.completion_drift')
+         FROM runtime_events e JOIN runtime_tasks t USING(task_id)
+         WHERE e.task_id=?1 AND e.actor='runtime'
+           AND e.type IN ('NATIVE_DRIVER_STOPPED','ANSWER_NOT_CERTIFIED')
+           AND json_extract(e.payload_json,'$.revision')=t.revision
+           AND json_type(e.payload_json,'$.completion_drift')='object'
+           AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+             AND type IN ('TASK_REOPENED','PLAN_ACCEPTED','PLAN_AMENDED','VERIFICATION_PASSED',
+               'VERIFICATION_REVISED','VERIFICATION_FAILED','VERIFICATION_REVISION_CHANGED')),0)
+         ORDER BY e.id DESC LIMIT 1",
+            [task],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+}
+
+fn immutable_source_matches(snapshot: &EvidenceSnapshot, retained: &Value) -> bool {
+    !snapshot.incomplete
+        && !snapshot.metadata_only
+        && !snapshot.cap_reached
+        && snapshot.project_digest.as_deref().is_some_and(|digest| {
+            retained["kind"] == "immutable_snapshot" && retained["source_digest"] == digest
+        })
+}
+
+/// A live writer may complete after a sealed run. Refresh its checks once the
+/// canonical checkout is readable again. Preflight keeps or renews review based
+/// on the files the verdict actually bound.
+pub fn refresh_sealed_verification_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    snapshot: &EvidenceSnapshot,
+) -> CoreResult<bool> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    if state != TaskState::Reconciling
+        || snapshot.incomplete
+        || snapshot.metadata_only
+        || snapshot.cap_reached
+    {
+        return Ok(false);
+    }
+    let Some((event, verification)) = latest(db, task, "VERIFICATION_PASSED")? else {
+        return Ok(false);
+    };
+    let source = &verification["source_evidence"];
+    if verification["revision"] != revision
+        || source["kind"] != "immutable_snapshot"
+        || immutable_source_matches(snapshot, source)
+    {
+        return Ok(false);
+    }
+    require_checkout(db, task, snapshot)?;
+    let observed = digest(snapshot)?;
+    event_tx(
+        db,
+        task,
+        "VERIFICATION_REVISION_CHANGED",
+        json!({
+            "verification_event":event,"revision":revision,"reason":"sealed_snapshot_input_changed",
+            "expected_digest":source["source_digest"],"observed_digest":observed,
+        }),
+    )?;
+    domain::state_tx(db, task, TaskState::Verifying, None)?;
+    Ok(true)
+}
+
+fn require_observed_binding_tx(
+    db: &Connection,
+    task: &str,
+    snapshot: &EvidenceSnapshot,
+    expected: &str,
+    basis: i64,
+    verification_event: i64,
+    verification: &Value,
+) -> CoreResult<()> {
+    let (observed, scope) = observed_binding_tx(db, task, snapshot)?;
+    if observed == expected {
+        return Ok(());
+    }
+    let inputs = if scope == "task_files" {
+        drift_paths(
+            &verification["reviewed_task_files"],
+            Some(&snapshot.task_files),
+        )
+    } else {
+        Value::Null
+    };
+    Err(CoreError::CompletionRevisionDrift(json!({
+        "comparison":"binding_vs_completion_snapshot","scope":scope,
+        "expected_digest":expected,"observed_digest":observed,
+        "binding_event":basis,"verification_event":verification_event,"inputs":inputs
+    })))
 }
 /// The task's current review-binding digest for the host (verification drift
 /// checks); see `bound_digest_tx`.
@@ -770,7 +929,9 @@ pub fn compound_checks_diagnostic(argv: &[String]) -> Option<String> {
     let advice = "inspect the original output and run the actual checks directly as separate command calls, citing each receipt; retain the original receipt";
     let examples = (|| {
         let commands = shell_script(script)?;
-        if commands.len() < 2 || script.len() > 180 || argv.len() != 3
+        if commands.len() < 2
+            || script.len() > 180
+            || argv.len() != 3
             || !matches!(base(&argv[0]), "sh" | "bash" | "dash")
             || !matches!(argv[1].as_str(), "-c" | "-lc")
         {
@@ -780,8 +941,14 @@ pub fn compound_checks_diagnostic(argv: &[String]) -> Option<String> {
         for command in commands {
             // Quotes, expansion, globbing, shell grammar, setup and wrappers are
             // not translated into argv. Do not invent a partial command either.
-            if command.iter().any(|w| w.raw != w.text || w.raw.is_empty() ||
-                !w.raw.bytes().all(|c| c.is_ascii_alphanumeric() || b"_./:,+@%=-".contains(&c))) {
+            if command.iter().any(|w| {
+                w.raw != w.text
+                    || w.raw.is_empty()
+                    || !w
+                        .raw
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_./:,+@%=-".contains(&c))
+            }) {
                 return None;
             }
             let words: Vec<String> = command.into_iter().map(|w| w.text).collect();
@@ -789,11 +956,18 @@ pub fn compound_checks_diagnostic(argv: &[String]) -> Option<String> {
             // diagnostic. Only exact, known nontrivial check invocations are
             // rendered; all other commands retain generic recovery advice.
             let literal: Vec<&str> = words.iter().map(String::as_str).collect();
-            if !matches!(literal.as_slice(),
-                ["cargo", "check"] | ["cargo", "test"] | ["cargo", "test", "--lib"] |
-                ["cargo", "fmt", "--check"] | ["cargo", "clippy"] |
-                ["npx", "tsc", "--noEmit"] | ["npx", "vitest", "run"] |
-                ["npm", "test"] | ["npm", "run", "lint"]) {
+            if !matches!(
+                literal.as_slice(),
+                ["cargo", "check"]
+                    | ["cargo", "test"]
+                    | ["cargo", "test", "--lib"]
+                    | ["cargo", "fmt", "--check"]
+                    | ["cargo", "clippy"]
+                    | ["npx", "tsc", "--noEmit"]
+                    | ["npx", "vitest", "run"]
+                    | ["npm", "test"]
+                    | ["npm", "run", "lint"]
+            ) {
                 return None;
             }
             result.push(serde_json::to_string(&words).ok()?);
@@ -894,30 +1068,75 @@ mod compound_check_tests {
     #[test]
     fn a_compound_shell_check_names_its_individual_checks_and_the_split() {
         for (script, expected) in [
-            ("npx tsc --noEmit && npx vitest run", vec!["npx tsc", "npx vitest"]),
-            ("umask 022; cargo check; cargo test --lib", vec!["cargo check", "cargo test"]),
-            ("cargo test | tee out.log", vec!["cargo test", "tee out.log"]),
-            ("cargo fmt --check || cargo test", vec!["cargo fmt", "cargo test"]),
-            ("cd web && npm run lint && npm test", vec!["npm run", "npm test"]),
-            ("cargo test 2>&1 && cargo clippy", vec!["cargo test", "cargo clippy"]),
-            ("grep -q 'a && b' f && cargo test", vec!["grep -q", "cargo test"]),
+            (
+                "npx tsc --noEmit && npx vitest run",
+                vec!["npx tsc", "npx vitest"],
+            ),
+            (
+                "umask 022; cargo check; cargo test --lib",
+                vec!["cargo check", "cargo test"],
+            ),
+            (
+                "cargo test | tee out.log",
+                vec!["cargo test", "tee out.log"],
+            ),
+            (
+                "cargo fmt --check || cargo test",
+                vec!["cargo fmt", "cargo test"],
+            ),
+            (
+                "cd web && npm run lint && npm test",
+                vec!["npm run", "npm test"],
+            ),
+            (
+                "cargo test 2>&1 && cargo clippy",
+                vec!["cargo test", "cargo clippy"],
+            ),
+            (
+                "grep -q 'a && b' f && cargo test",
+                vec!["grep -q", "cargo test"],
+            ),
         ] {
             let found = compound_checks(&argv(&["bash", "-c", script]));
-            assert_eq!(found, Some(expected.iter().map(|s| s.to_string()).collect()), "{script}");
+            assert_eq!(
+                found,
+                Some(expected.iter().map(|s| s.to_string()).collect()),
+                "{script}"
+            );
         }
-        let diagnostic = compound_checks_diagnostic(&argv(&["sh", "-c", "npx tsc --noEmit && npx vitest run"])).unwrap();
-        assert!(diagnostic.contains("[\"npx\",\"tsc\",\"--noEmit\"] and then [\"npx\",\"vitest\",\"run\"]"), "{diagnostic}");
-        let three = compound_checks_diagnostic(&argv(&["sh", "-c", "cargo check && cargo test && cargo clippy"])).unwrap();
+        let diagnostic =
+            compound_checks_diagnostic(&argv(&["sh", "-c", "npx tsc --noEmit && npx vitest run"]))
+                .unwrap();
+        assert!(
+            diagnostic
+                .contains("[\"npx\",\"tsc\",\"--noEmit\"] and then [\"npx\",\"vitest\",\"run\"]"),
+            "{diagnostic}"
+        );
+        let three = compound_checks_diagnostic(&argv(&[
+            "sh",
+            "-c",
+            "cargo check && cargo test && cargo clippy",
+        ]))
+        .unwrap();
         assert!(three.contains("[\"cargo\",\"check\"] and then [\"cargo\",\"test\"] and then [\"cargo\",\"clippy\"]"), "{three}");
         for script in [
-            "for x in a b; do cargo test; done", "f() { cargo test; }; f",
-            "if cargo check; then cargo test; fi", "cargo test | cargo check",
-            "cargo check || cargo test", "cargo test && echo ok", "cargo test && true",
-            "cargo test && cargo test '$HOME'", "cargo test && cargo test $HOME",
-            "cargo test && cargo test private-token", "cd web && npm test && npm run lint",
+            "for x in a b; do cargo test; done",
+            "f() { cargo test; }; f",
+            "if cargo check; then cargo test; fi",
+            "cargo test | cargo check",
+            "cargo check || cargo test",
+            "cargo test && echo ok",
+            "cargo test && true",
+            "cargo test && cargo test '$HOME'",
+            "cargo test && cargo test $HOME",
+            "cargo test && cargo test private-token",
+            "cd web && npm test && npm run lint",
         ] {
             let diagnostic = compound_checks_diagnostic(&argv(&["sh", "-c", script])).unwrap();
-            assert!(diagnostic.contains("inspect the original output") && diagnostic.contains("opaque"), "{script}: {diagnostic}");
+            assert!(
+                diagnostic.contains("inspect the original output") && diagnostic.contains("opaque"),
+                "{script}: {diagnostic}"
+            );
             assert!(!diagnostic.contains("[\""), "{script}: {diagnostic}");
         }
         for words in [
@@ -926,7 +1145,10 @@ mod compound_check_tests {
             argv(&["bash", "-c", "cargo check && cargo test", "extra"]),
         ] {
             let diagnostic = compound_checks_diagnostic(&words).unwrap();
-            assert!(diagnostic.contains("opaque") && !diagnostic.contains("[\""), "{diagnostic}");
+            assert!(
+                diagnostic.contains("opaque") && !diagnostic.contains("[\""),
+                "{diagnostic}"
+            );
         }
     }
     /// A single check behind setup commands, a direct argv and a quoted separator are
@@ -954,12 +1176,25 @@ mod evidence_policy_tests {
     #[test]
     fn a_baseline_assertion_script_file_is_a_check_but_an_inverted_inline_shell_is_not() {
         let argv = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(!trivial_command(&argv(&["bash", "scripts/assert-baseline.sh"])));
         assert!(!trivial_command(&argv(&[
-            "timeout", "600", "sh", "tools/assert-failure.sh", "--", "cargo", "test",
+            "bash",
+            "scripts/assert-baseline.sh"
+        ])));
+        assert!(!trivial_command(&argv(&[
+            "timeout",
+            "600",
+            "sh",
+            "tools/assert-failure.sh",
+            "--",
+            "cargo",
+            "test",
         ])));
         assert!(trivial_command(&argv(&["sh", "-c", "! cargo test"])));
-        assert!(trivial_command(&argv(&["sh", "-c", "cargo test; test $? -ne 0"])));
+        assert!(trivial_command(&argv(&[
+            "sh",
+            "-c",
+            "cargo test; test $? -ne 0"
+        ])));
     }
     #[test]
     fn wrappers_searches_git_and_script_files_classify_by_real_command() {
@@ -1100,22 +1335,32 @@ mod evidence_policy_tests {
     #[test]
     fn a_tilde_program_word_is_named_and_the_absolute_form_verifies() {
         let argv = |script: &str| vec!["bash".to_owned(), "-c".into(), script.into()];
-        let tilde = argv("umask 022 && /usr/bin/timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked");
+        let tilde = argv(
+            "umask 022 && /usr/bin/timeout --kill-after=5 900 ~/.cargo/bin/cargo test --locked",
+        );
         assert!(trivial_command(&tilde));
         let reason = unsupported_program_word(&tilde).expect("names the program word");
-        assert!(reason.contains("~/.cargo/bin/cargo") && reason.contains("tilde"), "{reason}");
+        assert!(
+            reason.contains("~/.cargo/bin/cargo") && reason.contains("tilde"),
+            "{reason}"
+        );
         assert!(reason.contains("absolute path"), "{reason}");
         let absolute = argv("umask 022 && /usr/bin/timeout --kill-after=5 900 /home/user/.cargo/bin/cargo test --locked");
         assert!(!trivial_command(&absolute));
         assert_eq!(unsupported_program_word(&absolute), None);
         let variable = argv("umask 022 && $CHECK test");
         assert!(trivial_command(&variable));
-        assert!(unsupported_program_word(&variable)
-            .is_some_and(|r| r.contains("expansion")));
+        assert!(unsupported_program_word(&variable).is_some_and(|r| r.contains("expansion")));
         // Other reasons for a trivial command are not misattributed to the program word.
         assert_eq!(unsupported_program_word(&argv("umask 022; ls")), None);
-        assert_eq!(unsupported_program_word(&argv("cargo test | tail -5")), None);
-        assert_eq!(unsupported_program_word(&["cargo".into(), "test".into()]), None);
+        assert_eq!(
+            unsupported_program_word(&argv("cargo test | tail -5")),
+            None
+        );
+        assert_eq!(
+            unsupported_program_word(&["cargo".into(), "test".into()]),
+            None
+        );
     }
 }
 fn latest(db: &rusqlite::Connection, task: &str, kind: &str) -> CoreResult<Option<(i64, Value)>> {
@@ -1189,6 +1434,27 @@ pub fn execution_baseline_tx(
     require_checkout(db, task, snapshot)?;
     record_execution_baseline_tx(db, task, revision, snapshot)?;
     domain::state_tx(db, task, TaskState::Executing, None)
+}
+
+/// Record the canonical pre-effect baseline before the workspace reconciles old
+/// assignment custody. The caller must run worktree settlement before claiming.
+pub fn begin_checkout_recovery_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    snapshot: &EvidenceSnapshot,
+) -> CoreResult<bool> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    if state != TaskState::PlanReady
+        || !crate::workspace::worktrees::assignments::recovery::needs_execution_recovery(
+            db, task, revision,
+        )?
+    {
+        return Ok(false);
+    }
+    require_bound_checkout(db, task, snapshot)?;
+    record_execution_baseline_tx(db, task, revision, snapshot)?;
+    domain::state_tx(db, task, TaskState::Executing, None)?;
+    Ok(true)
 }
 fn record_execution_baseline_tx(
     db: &Transaction<'_>,
@@ -1285,7 +1551,9 @@ fn schedule_review_tx(
     {
         return refuse("review_not_expected");
     }
-    if !after_drift && crate::workspace::worktrees::assignments::sprint::review_peer(db, task)?.is_some() {
+    if !after_drift
+        && crate::workspace::worktrees::assignments::sprint::review_peer(db, task)?.is_some()
+    {
         return refuse("assignment_worktree_target_busy");
     }
     let nodes=db.prepare("SELECT node_id,stage,status FROM runtime_nodes WHERE task_id=? AND revision=? AND stage!='outcome_review' ORDER BY rowid")?
@@ -1334,6 +1602,7 @@ fn schedule_review_tx(
     // bytes match an earlier baseline. Incomplete observations never waive review.
     let waivable = !after_drift
         && !resolved_conflict
+        && accepted[plan::recovery_execution::KEY].is_null()
         && !snapshot.metadata_only
         && !snapshot.incomplete
         && !typed_outputs
@@ -1433,7 +1702,10 @@ pub fn start_review_tx(
 ) -> CoreResult<()> {
     let state = domain::task_tx(db, task)?.0;
     let scoped = super::outcome_review::scoped_assignment(db, task, assignment)?;
-    if !matches!((state, scoped), (TaskState::Reviewing, false) | (TaskState::Executing, true)) {
+    if !matches!(
+        (state, scoped),
+        (TaskState::Reviewing, false) | (TaskState::Executing, true)
+    ) {
         return refuse("review_not_expected");
     }
     let current: bool = db.query_row(
@@ -1565,11 +1837,15 @@ pub fn review_coverage_status_tx(
         if cursor.is_some() {
             return refuse("invalid_review_coverage_cursor");
         }
-        return Ok(json!({"status":"packet_unavailable","revision":revision,"all_current_versions_read":false}));
+        return Ok(
+            json!({"status":"packet_unavailable","revision":revision,"all_current_versions_read":false}),
+        );
     };
     let changed = &packet["changed_files"];
     let Some(files) = changed["files"].as_array() else {
-        return Ok(json!({"status":"packet_unavailable","revision":revision,"all_current_versions_read":false}));
+        return Ok(
+            json!({"status":"packet_unavailable","revision":revision,"all_current_versions_read":false}),
+        );
     };
     let attributed = changed["attribution_complete"] == true;
     let beyond = if attributed || changed["attribution"]["reason"].is_string() {
@@ -1611,7 +1887,9 @@ pub fn review_coverage_status_tx(
             file["path"].as_str().unwrap_or_default(),
         )
     });
-    let binding = crate::digest(&serde_json::to_vec(&(task, revision, assignment, &before, &packet))?);
+    let binding = crate::digest(&serde_json::to_vec(&(
+        task, revision, assignment, &before, &packet,
+    ))?);
     let start = match cursor {
         None => 0,
         Some(cursor) => {
@@ -1677,8 +1955,13 @@ pub fn review_coverage_status_tx(
             match file_coverage(db, task, assignment, before.as_deref(), file)? {
                 FileCoverage::Covered => "covered",
                 FileCoverage::NoText => "no_reviewable_text",
-                FileCoverage::Missing(_) if expected.is_some_and(|sha|
-                    settled.contains(&(path.to_owned(), sha.to_owned()))) => "settled_unread",
+                FileCoverage::Missing(_)
+                    if expected.is_some_and(|sha| {
+                        settled.contains(&(path.to_owned(), sha.to_owned()))
+                    }) =>
+                {
+                    "settled_unread"
+                }
                 FileCoverage::Missing(_) => "read_required",
             }
         };
@@ -1687,12 +1970,15 @@ pub fn review_coverage_status_tx(
         {
             // The old packet's line ranges cannot prove coverage for different bytes.
             let current = json!({"path":path,"current_sha256":observed,
-                "review_content":if file["review_content"] == SENSITIVE_PROPERTIES {
-                    SENSITIVE_PROPERTIES
-                } else {
-                    ""
-                }});
-            matches!(file_coverage(db, task, assignment, before.as_deref(), &current)?, FileCoverage::Covered)
+            "review_content":if file["review_content"] == SENSITIVE_PROPERTIES {
+                SENSITIVE_PROPERTIES
+            } else {
+                ""
+            }});
+            matches!(
+                file_coverage(db, task, assignment, before.as_deref(), &current)?,
+                FileCoverage::Covered
+            )
         } else {
             status == "covered"
         };
@@ -1715,12 +2001,15 @@ pub fn review_coverage_status_tx(
             && file["review_content"] != SENSITIVE_PROPERTIES
         {
             let key = format!("file-read:{}", crate::digest(path.as_bytes()));
-            let receipt: Option<String> = db.query_row(
-                "SELECT result_json FROM runtime_requests
+            let receipt: Option<String> = db
+                .query_row(
+                    "SELECT result_json FROM runtime_requests
                  WHERE task_id=? AND actor=? AND request_key=? AND operation='native_file_read'
                  AND json_extract(result_json,'$.sha256')=?",
-                (task, before.as_deref(), key, observed.as_deref()), |r| r.get(0),
-            ).optional()?;
+                    (task, before.as_deref(), key, observed.as_deref()),
+                    |r| r.get(0),
+                )
+                .optional()?;
             if let Some(receipt) = receipt {
                 let receipt = serde_json::from_str(&receipt)?;
                 if let Some(next) = review_file_resume(path, &row["review_lines"], &receipt) {
@@ -1757,16 +2046,18 @@ pub fn review_coverage_status_tx(
     }
     let whole_packet = start == 0 && next == required.len();
     let next_cursor = (next < required.len()).then(|| format!("{binding}.{next}"));
-    Ok(json!({"status":"observed","revision":revision,"packet_complete":complete,
-        "listed_packet_versions_current":complete && whole_packet && page_current,
-        "attribution_complete":attribution_complete,
-        "unlisted_required":beyond,"redacted_required":redacted,
-        "all_current_versions_read":complete && whole_packet && page_read
-            && packet["read_scope_covers_change"] == true && before.is_some(),
-        "files":remaining,"covered_count":covered,"deleted_count":deleted,
-        "next_cursor":next_cursor,"all_page_versions_read":page_read && before.is_some(),
-        "message":"This page lists outstanding file reads and limits. Read exact paths through bounded project_read pages. Follow next_cursor until null. After a checkout change, start a fresh read_capsule coverage walk without a cursor. The runtime checks coverage and binding on submission."
-    }))
+    Ok(
+        json!({"status":"observed","revision":revision,"packet_complete":complete,
+            "listed_packet_versions_current":complete && whole_packet && page_current,
+            "attribution_complete":attribution_complete,
+            "unlisted_required":beyond,"redacted_required":redacted,
+            "all_current_versions_read":complete && whole_packet && page_read
+                && packet["read_scope_covers_change"] == true && before.is_some(),
+            "files":remaining,"covered_count":covered,"deleted_count":deleted,
+            "next_cursor":next_cursor,"all_page_versions_read":page_read && before.is_some(),
+            "message":"This page lists outstanding file reads and limits. Read exact paths through bounded project_read pages. Follow next_cursor until null. After a checkout change, start a fresh read_capsule coverage walk without a cursor. The runtime checks coverage and binding on submission."
+        }),
+    )
 }
 
 // A positioned read may leave a gap before its returned continuation. Find
@@ -1834,13 +2125,11 @@ mod review_coverage_status_tests {
         };
         let receipt = |sha: &str| {
             let key = format!("file-read:{}", crate::digest(b"source.rs"));
-            db.execute("DELETE FROM runtime_requests WHERE request_key=?", [&key]).unwrap();
+            db.execute("DELETE FROM runtime_requests WHERE request_key=?", [&key])
+                .unwrap();
             db.execute(
                 "INSERT INTO runtime_requests VALUES('t','native_file_read','channel',?,?)",
-                (
-                    key,
-                    json!({"sha256":sha,"complete":true}).to_string(),
-                ),
+                (key, json!({"sha256":sha,"complete":true}).to_string()),
             )
             .unwrap();
         };
@@ -1867,18 +2156,29 @@ mod review_coverage_status_tests {
                 format!("file-read:{}", crate::digest(b"stable.rs")),
                 json!({"sha256":original,"complete":true}).to_string(),
             ),
-        ).unwrap();
+        )
+        .unwrap();
         let result = status(&original);
         assert_eq!(result["deleted_count"], 1);
         assert_eq!(result["files"][0]["status"], "read_required");
         assert_eq!(result["all_current_versions_read"], false);
         receipt(&original);
         assert_eq!(status(&original)["all_current_versions_read"], true);
-        db.execute("UPDATE trusted_channels SET revoked_at='revoked'", []).unwrap();
-        db.execute("INSERT INTO trusted_channels VALUES('t','a','replacement',NULL)", []).unwrap();
+        db.execute("UPDATE trusted_channels SET revoked_at='revoked'", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO trusted_channels VALUES('t','a','replacement',NULL)",
+            [],
+        )
+        .unwrap();
         assert_eq!(status(&original)["files"][0]["status"], "read_required");
-        db.execute("DELETE FROM trusted_channels WHERE channel_id='replacement'", []).unwrap();
-        db.execute("UPDATE trusted_channels SET revoked_at=NULL", []).unwrap();
+        db.execute(
+            "DELETE FROM trusted_channels WHERE channel_id='replacement'",
+            [],
+        )
+        .unwrap();
+        db.execute("UPDATE trusted_channels SET revoked_at=NULL", [])
+            .unwrap();
         assert_eq!(status(&original)["all_current_versions_read"], true);
         let changed = status(&newer);
         assert_eq!(changed["files"].as_array().unwrap().len(), 1);
@@ -1888,10 +2188,12 @@ mod review_coverage_status_tests {
             "UPDATE runtime_requests SET result_json=? WHERE request_key=?",
             (
                 json!({"sha256":newer,"complete":false,"lines":[15,16],
-                    "next_read":{"path":"source.rs","offset":17}}).to_string(),
+                    "next_read":{"path":"source.rs","offset":17}})
+                .to_string(),
                 format!("file-read:{}", crate::digest(b"source.rs")),
             ),
-        ).unwrap();
+        )
+        .unwrap();
         let partial = status(&newer);
         assert_eq!(partial["files"][0]["current_read"], false);
         assert_eq!(partial["files"][0]["resume_project_read"]["offset"], 1);
@@ -1899,10 +2201,12 @@ mod review_coverage_status_tests {
             "UPDATE runtime_requests SET result_json=? WHERE request_key=?",
             (
                 json!({"sha256":newer,"complete":false,"lines":(1..=16).collect::<Vec<_>>(),
-                    "partial_lines":{"17":2000}}).to_string(),
+                    "partial_lines":{"17":2000}})
+                .to_string(),
                 format!("file-read:{}", crate::digest(b"source.rs")),
             ),
-        ).unwrap();
+        )
+        .unwrap();
         let resumed = status(&newer);
         let resume = &resumed["files"][0]["resume_project_read"];
         assert_eq!(resume["offset"], 17);
@@ -2001,11 +2305,18 @@ mod review_coverage_status_tests {
         };
         let first = status(None).unwrap();
         let first_cursor = first["next_cursor"].as_str().unwrap();
-        db.execute("UPDATE runtime_tasks SET revision=2", []).unwrap();
-        db.execute("UPDATE runtime_nodes SET revision=2", []).unwrap();
-        assert_eq!(status(Some(first_cursor)).unwrap_err().code(), "invalid_review_coverage_cursor");
-        db.execute("UPDATE runtime_tasks SET revision=1", []).unwrap();
-        db.execute("UPDATE runtime_nodes SET revision=1", []).unwrap();
+        db.execute("UPDATE runtime_tasks SET revision=2", [])
+            .unwrap();
+        db.execute("UPDATE runtime_nodes SET revision=2", [])
+            .unwrap();
+        assert_eq!(
+            status(Some(first_cursor)).unwrap_err().code(),
+            "invalid_review_coverage_cursor"
+        );
+        db.execute("UPDATE runtime_tasks SET revision=1", [])
+            .unwrap();
+        db.execute("UPDATE runtime_nodes SET revision=1", [])
+            .unwrap();
         assert!(first["files"]
             .as_array()
             .unwrap()
@@ -2931,13 +3242,22 @@ pub fn outstanding_tx(
             let packet = review_packet_of(db, task, assignment)?.unwrap_or(Value::Null);
             let id = &packet["outcome_review"]["id"];
             let coverage = result["goal_coverage"].as_array();
-            if id.is_string() && coverage.is_some_and(|coverage| {
-                coverage.len() == 1 && coverage[0]["id"] == *id && coverage[0]["delivered"].is_boolean()
-            }) {
+            if id.is_string()
+                && coverage.is_some_and(|coverage| {
+                    coverage.len() == 1
+                        && coverage[0]["id"] == *id
+                        && coverage[0]["delivered"].is_boolean()
+                })
+            {
                 Vec::new()
             } else {
-                vec![format!("{}: {}", id.as_str().unwrap_or_default(),
-                    packet["outcome_review"]["outcome"]["statement"].as_str().unwrap_or_default())]
+                vec![format!(
+                    "{}: {}",
+                    id.as_str().unwrap_or_default(),
+                    packet["outcome_review"]["outcome"]["statement"]
+                        .as_str()
+                        .unwrap_or_default()
+                )]
             }
         } else {
             goal_coverage_missing(db, task, result)?
@@ -3086,10 +3406,15 @@ fn review_independence_tx(
     ).optional()?;
     let reviewed = route(
         "SELECT e.payload_json FROM runtime_events e WHERE e.task_id=? AND e.type='NATIVE_ROUTE_SELECTED'
-        AND json_extract(e.payload_json,'$.revision')=? AND json_extract(e.payload_json,'$.node') IN
-        (SELECT node_id FROM runtime_nodes WHERE task_id=e.task_id AND revision=? AND stage='execution'
-            AND (?4 IS NULL OR node_id=?4)) ORDER BY e.id",
-        &[&task, &revision, &revision, &producer],
+        AND EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+            WHERE n.task_id=e.task_id AND n.revision=?2 AND n.stage='execution'
+              AND n.node_id=json_extract(e.payload_json,'$.node') AND (?3 IS NULL OR n.node_id=?3)
+              AND (json_extract(e.payload_json,'$.revision')=?2 OR
+                (n.assignment_ref IS NULL AND n.status='completed' AND EXISTS(
+                    SELECT 1 FROM json_each(t.plan_json,'$._retained_execution') prior
+                    WHERE prior.key=n.node_id AND json_extract(prior.value,'$.assignment')
+                       =json_extract(e.payload_json,'$.assignment_ref'))))) ORDER BY e.id",
+        &[&task, &revision, &producer],
     )?;
     let (Some(own), false) = (own.first(), reviewed.is_empty()) else {
         return Ok(Independence::Unverified(
@@ -3227,8 +3552,9 @@ pub fn record_unstable_review_result_tx(
     snapshot: &EvidenceSnapshot,
     key: &str,
 ) -> CoreResult<()> {
-    let observation = super::review::unstable_handoff_observation(db, task, assignment, key, result)?
-        .ok_or(CoreError::Refused(super::review::UNSTABLE_CHECKOUT))?;
+    let observation =
+        super::review::unstable_handoff_observation(db, task, assignment, key, result)?
+            .ok_or(CoreError::Refused(super::review::UNSTABLE_CHECKOUT))?;
     record_result(db, task, assignment, result, snapshot, Some(observation))
 }
 
@@ -3253,7 +3579,11 @@ fn record_result(
         return refuse("stale_assignment_result");
     }
     let scoped_review = stage == super::outcome_review::STAGE;
-    let stage = if scoped_review { "review".into() } else { stage };
+    let stage = if scoped_review {
+        "review".into()
+    } else {
+        stage
+    };
     if let Some(old) = old {
         let mut old: Value = serde_json::from_str(&old)?;
         let mut proposed = result.clone();
@@ -3286,7 +3616,9 @@ fn record_result(
         .optional()?
         .flatten();
     let attempt = attempt.ok_or(CoreError::Refused("assignment_report_missing"))?;
-    if unstable_review.is_none() && !crate::required_reports::for_assignment(db, task, assignment)?.is_empty() {
+    if unstable_review.is_none()
+        && !crate::required_reports::for_assignment(db, task, assignment)?.is_empty()
+    {
         let channel: Option<String> = db.query_row(
             "SELECT channel_id FROM delegation_provisioning WHERE task_id=? AND idempotency_key=? AND attempt_id=?",
             (task, assignment, &attempt), |r| r.get(0),
@@ -3321,10 +3653,15 @@ fn record_result(
     result["report_digest"] = json!(artifact);
     if let Some(observation) = unstable_review {
         result["review_binding"] = json!(super::review::UNSTABLE_HANDOFF);
-        event_tx(db, task, "REVIEW_UNSTABLE_HANDOFF", json!({
-            "assignment_ref":assignment, "attempt_id":attempt, "revision":revision,
-            "report_ref":report, "instability_event":observation, "blocked":result["not_covered"]
-        }))?;
+        event_tx(
+            db,
+            task,
+            "REVIEW_UNSTABLE_HANDOFF",
+            json!({
+                "assignment_ref":assignment, "attempt_id":attempt, "revision":revision,
+                "report_ref":report, "instability_event":observation, "blocked":result["not_covered"]
+            }),
+        )?;
         return settle_recorded_result_tx(db, task, assignment, &attempt, &result, false, &stage);
     }
     if let Some(digest) = &snapshot.project_digest {
@@ -3397,7 +3734,13 @@ fn record_result(
         // Corrected failed checks remain historical evidence until this exact,
         // independent review decides their criterion.  Keep the decision on the
         // immutable review result; never mutate the execution result into a pass.
-        super::review::validate_replacement_decisions_tx(db, task, assignment, revision, &mut result)?;
+        super::review::validate_replacement_decisions_tx(
+            db,
+            task,
+            assignment,
+            revision,
+            &mut result,
+        )?;
         let start: String = db
             .query_row(
                 "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED'
@@ -3409,7 +3752,10 @@ fn record_result(
             .ok_or(CoreError::Refused("review_revision_unavailable"))?;
         let start: Value = serde_json::from_str(&start)?;
         let (bound, binding) = review_digest_tx(db, task, assignment, snapshot)?;
-        if start["assignment_ref"] != assignment || start["revision_digest"] != bound {
+        if start["assignment_ref"] != assignment
+            || start["revision_digest"] != bound
+            || start.get("review_checkout") != snapshot.review_checkout_evidence.as_ref()
+        {
             return refuse("review_resubmit_required");
         }
         // Independence rests on the recorded routes: a reviewer on the model of the
@@ -3741,7 +4087,23 @@ fn require_reused_comparisons(
             .and_then(|i| prior["checks"].get(i))
             .ok_or(CoreError::Refused("completion_verification_missing"))?;
         if !reused_comparison(prior, snapshot, &peer) {
-            return refuse("completion_project_revision_changed");
+            let expected = &prior["comparison_inputs"];
+            let current = serde_json::from_value::<Vec<String>>(prior["argv"].clone())
+                .ok()
+                .and_then(|argv| comparison_states(&argv, snapshot));
+            let fingerprint = |states: &Value| {
+                states
+                    .is_object()
+                    .then(|| crate::digest(states.to_string().as_bytes()))
+            };
+            let peer_check_owed = peer.contains(&prior["argv"]);
+            return Err(CoreError::CompletionRevisionDrift(json!({
+                "comparison":if peer_check_owed { "reused_comparison_peer_check_owed" }
+                    else { "reused_comparison_inputs" },
+                "scope":"check_inputs","verification_event":pass,"check_index":index,
+                "expected_digest":fingerprint(expected),"observed_digest":fingerprint(&json!(current)),
+                "inputs":drift_paths(expected,current.as_ref())
+            })));
         }
     }
     Ok(())
@@ -4051,6 +4413,8 @@ pub fn verifier_environment(observation: &Value, worker_passed: bool) -> Option<
     }
     if observation["complete"] != true {
         return Some(match failure {
+            Some("verification_snapshot_unavailable") => "verification_snapshot_unavailable",
+            Some("shared_verification_snapshot_mismatch") => "sealed_snapshot_input_changed",
             Some("command_output_unavailable") => "output_unavailable",
             Some(
                 "native_verification_sandbox_unavailable" | "native_command_sandbox_unavailable",
@@ -4117,9 +4481,14 @@ pub fn verifier_output_write_diagnostic(observation: &Value) -> Option<&str> {
     for line in diagnostics {
         if !line.contains("error TS5033:")
             || !line.contains("Could not write file")
-            || !["EACCES", "EROFS", "Permission denied", "Read-only file system"]
-                .iter()
-                .any(|reason| line.contains(reason))
+            || ![
+                "EACCES",
+                "EROFS",
+                "Permission denied",
+                "Read-only file system",
+            ]
+            .iter()
+            .any(|reason| line.contains(reason))
         {
             // A real compiler error may accompany an emit failure.
             return None;
@@ -4220,6 +4589,18 @@ pub fn record_verification_rerun_tx(
     )?;
     Ok(())
 }
+/// Identity of a complete write-denied diagnostic on an observed checkout.
+pub struct DeterministicVerificationFailure<'a> {
+    pub identity: &'a str,
+    pub repeated_in_run: bool,
+}
+
+#[derive(Default)]
+pub struct VerificationRetryEvidence<'a> {
+    pub deterministic: Option<DeterministicVerificationFailure<'a>>,
+    pub remaining_commands: &'a [Vec<String>],
+}
+
 /// The verification of the current revision failed the same environmental way
 /// after the runtime's own rerun: the task stays VERIFYING as the runtime's own
 /// wait (no replan, no ladder rung, no model call) and the runtime runs the
@@ -4232,30 +4613,67 @@ pub fn record_verification_wait_tx(
     reason: &str,
     receipts: &Value,
     now: f64,
+    evidence: VerificationRetryEvidence<'_>,
 ) -> CoreResult<Value> {
     let (state, revision) = domain::task_tx(db, task)?;
     if state != TaskState::Verifying {
         return refuse("verification_not_expected");
     }
-    let attempt = verification_wait_tx(db, task)?
+    let previous = verification_wait_tx(db, task)?;
+    let attempt = previous
+        .as_ref()
         .and_then(|w| w["attempt"].as_i64())
         .unwrap_or(0)
         + 1;
     let key = super::loop_guard::key("verifier_environment", "", &format!("{argv}|{reason}"));
     let mut wait = json!({"revision":revision,"argv":argv,"reason":reason,"receipts":receipts,
-        "attempt":attempt,"class":"verifier_environment","key":key});
-    let delay = VERIFICATION_WAIT_BACKOFF.get(attempt as usize - 1).copied();
+        "attempt":attempt,"class":"verifier_environment","key":key,
+        "remaining_commands":evidence.remaining_commands});
+    let mut stable = false;
+    if let Some(evidence) = evidence
+        .deterministic
+        .filter(|_| reason == "verification_output_write_denied")
+    {
+        let identity = crate::digest(&serde_json::to_vec(&json!([
+            argv,
+            reason,
+            evidence.identity
+        ]))?);
+        let receipt = receipts
+            .as_array()
+            .and_then(|refs| refs.last())
+            .and_then(Value::as_str);
+        let first = receipts.get(0).and_then(Value::as_str);
+        if let Some(receipt) = receipt {
+            stable = (evidence.repeated_in_run && first.is_some_and(|first| first != receipt))
+                || previous.as_ref().is_some_and(|wait| {
+                    wait["deterministic_key"] == identity
+                        && wait["receipts"].as_array().is_some_and(|refs| {
+                            !refs.is_empty()
+                                && refs.iter().all(|other| {
+                                    other.as_str().is_some_and(|other| other != receipt)
+                                })
+                        })
+                });
+            wait["deterministic_key"] = json!(identity);
+        }
+    }
+    let delay = if stable || reason == "verification_snapshot_unavailable" {
+        None
+    } else {
+        VERIFICATION_WAIT_BACKOFF.get(attempt as usize - 1).copied()
+    };
     if let Some(delay) = delay {
         wait["retry_after_s"] = json!(delay);
         wait["retry_not_before"] = json!(now + delay as f64);
     }
     let id = event_tx(db, task, "VERIFICATION_ENVIRONMENT_WAIT", wait.clone())?;
-    if attempt >= 2 {
+    if attempt >= 2 || stable {
         event_tx(
             db,
             task,
             "LOOP_OBSERVED",
-            json!({"key":key,"kind":"verifier_environment","node":"","count":attempt}),
+            json!({"key":key,"kind":"verifier_environment","node":"","count":attempt.max(2)}),
         )?;
     }
     if delay.is_none() {
@@ -4265,9 +4683,8 @@ pub fn record_verification_wait_tx(
                 [task],
             )?;
         }
-        wait["owner_question"] = json!(verification_environment_question_tx(
-            db, task, revision, argv, reason, &key, id
-        )?);
+        verification_environment_question_tx(db, task, revision, argv, reason, &key, id, stable)?;
+        wait["technical_consultation"] = json!(true);
         db.execute(
             "UPDATE runtime_events SET payload_json=? WHERE id=?",
             (wait.to_string(), id),
@@ -4296,6 +4713,10 @@ fn environment_words(reason: &str, ru: bool) -> &'static str {
         ("disk_full", true) => "диск заполнен",
         ("disk_quota", false) => "the disk quota is exceeded",
         ("disk_quota", true) => "превышена дисковая квота",
+        ("sealed_snapshot_input_changed", false) => "the sealed inputs did not match the canonical checkout and its reviewed files",
+        ("sealed_snapshot_input_changed", true) => "запечатанный снимок не совпал с общей папкой и проверенными файлами",
+        ("verification_snapshot_unavailable", false) => "the verifier could not confirm the npm build snapshot and its private dist directory",
+        ("verification_snapshot_unavailable", true) => "не удалось подтвердить снимок исходников npm-сборки и её приватный каталог dist",
         ("verification_output_write_denied", false) => "the compiler could not write generated output. Direct output to the verifier's temporary directory or use an isolated build with a writable output directory",
         ("verification_output_write_denied", true) => "компилятор не смог записать сгенерированные файлы. Укажите временный каталог проверки или выполните сборку в изолированной среде с доступным для записи каталогом",
         ("network_refused", false) => "a local service it needs refuses the connection inside the verifier's sandbox, while the same command passed for a worker on the same files",
@@ -4320,7 +4741,8 @@ fn verification_environment_question_tx(
     reason: &str,
     key: &str,
     wait_event: i64,
-) -> CoreResult<String> {
+    deterministic_repeated: bool,
+) -> CoreResult<()> {
     let history = super::loop_guard::history(db, task, key, false)?;
     let attempt: i64 = db.query_row(
         "SELECT count(*)+1 FROM runtime_events WHERE task_id=?1 AND type='LOOP_BROKEN'
@@ -4351,16 +4773,24 @@ fn verification_environment_question_tx(
     } else {
         String::new()
     };
+    let retried = match (reason, deterministic_repeated, ru) {
+        ("verification_snapshot_unavailable", _, true) => "Среда проверки требует подтверждённый снимок входных данных. Результат проверки не установлен.",
+        ("verification_snapshot_unavailable", _, false) => "The verifier requires a confirmed input snapshot. The result remains unverified.",
+        (_, true, true) => "Две попытки на тех же входных данных дали одинаковую ошибку записи. Результат проверки не установлен.",
+        (_, true, false) => "Two attempts on the same inputs produced the same write error. The result remains unverified.",
+        (_, false, true) => "Среда выполнения автоматически повторила проверку через 1, 2, 5 и 10 минут; ошибка в самой работе не установлена.",
+        (_, false, false) => "The runtime itself ran it again after 1, 2, 5 and 10 minutes. The result remains unverified.",
+    };
     let text = if ru {
-        format!("{again}Задача «{name}»: итоговая проверка `{command}` не может выполниться в среде проверки: {words}. Среда выполнения автоматически повторила проверку через 1, 2, 5 и 10 минут с тем же результатом; ошибка в самой работе не установлена. Как продолжить?")
+        format!("{again}Задача «{name}»: итоговая проверка `{command}` не может выполниться в среде проверки: {words}. {retried} Как продолжить?")
     } else {
-        format!("{again}Task \"{name}\": the final check `{command}` cannot run in the verifier's environment: {words}. The runtime itself ran it again after 1, 2, 5 and 10 minutes with the same result; nothing shows the work itself is at fault. How should it continue?")
+        format!("{again}Task \"{name}\": the final check `{command}` cannot run in the verifier's environment: {words}. {retried} How should it continue?")
     };
     let details = json!({"class":"verifier_environment","reason":"verifier_environment","revision":revision,
         "strategy":"ask_owner","loop_key":key,"switch_coordinator":false,"reports":[],
         "events":[{"id":wait_event,"type":"VERIFICATION_ENVIRONMENT_WAIT"}],
-        "verification_environment":{"argv":argv,"reason":reason}});
-    super::automatic::runtime_question_tx(
+        "verification_environment":{"argv":argv,"reason":reason,"wait_event":wait_event}});
+    super::automatic::technical_question_tx(
         db,
         task,
         revision,
@@ -4372,13 +4802,7 @@ fn verification_environment_question_tx(
         attempt,
         ru,
     )?;
-    let question: String = db.query_row(
-        "SELECT json_extract(payload_json,'$.owner_question') FROM runtime_events WHERE task_id=?
-         AND type='AUTOMATIC_CONTINUATION' ORDER BY id DESC LIMIT 1",
-        [task],
-        |r| r.get(0),
-    )?;
-    Ok(question)
+    Ok(())
 }
 /// Settles every verification run of the current revision that started and never
 /// finished (a restart or crash mid-run): its outcome is recorded as unknown
@@ -5677,6 +6101,28 @@ pub fn record_verification_tx(
     receipt_keys: &[String],
     snapshot: &EvidenceSnapshot,
 ) -> CoreResult<bool> {
+    record_verification(db, task, receipt_keys, snapshot, None)
+}
+
+/// A later environmental block leaves the remaining commands owed. Keep the
+/// earlier command evidence and route its observed failure normally.
+pub fn record_verification_failure_before_environment_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    receipt_keys: &[String],
+    snapshot: &EvidenceSnapshot,
+    environment: &Value,
+) -> CoreResult<()> {
+    record_verification(db, task, receipt_keys, snapshot, Some(environment)).map(|_| ())
+}
+
+fn record_verification(
+    db: &Transaction<'_>,
+    task: &str,
+    receipt_keys: &[String],
+    snapshot: &EvidenceSnapshot,
+    environment: Option<&Value>,
+) -> CoreResult<bool> {
     let (state, revision) = domain::task_tx(db, task)?;
     if state != TaskState::Verifying {
         return refuse("verification_not_expected");
@@ -5733,6 +6179,7 @@ pub fn record_verification_tx(
     let mut passed = commands.len() == receipt_keys.len();
     let mut unresolved = Vec::new();
     let mut complete_receipts = passed;
+    let mut observed_failure = false;
     let mut verified_handoff_receipts = Vec::new();
     for (index, key) in receipt_keys.iter().enumerate() {
         let s:Option<String>=db.query_row("SELECT result_json FROM runtime_requests WHERE task_id=? AND actor='runtime-verifier'
@@ -5760,7 +6207,9 @@ pub fn record_verification_tx(
             [task],
             |r| r.get(0),
         )?;
+        let sealed = v["argv"][0] == "cortex-verify-container";
         let bound_receipt = v["complete"] == true
+            && (!sealed || immutable_source_matches(snapshot, &v["source_evidence"]))
             && v["exit_code"].as_i64().is_some()
             && v["failure"].is_null()
             && v["signal"].is_null()
@@ -5773,6 +6222,11 @@ pub fn record_verification_tx(
             && crate::workspace::worktrees::receipt_matches(db, task, &v, true)?
             && (v.get("checkout").is_none() || v["task"] == task);
         let untruncated = v["truncated"] != true && v["output_truncated"] != true;
+        observed_failure |= bound_receipt
+            && untruncated
+            && v["exit_code"]
+                .as_i64()
+                .is_some_and(|code| (1..126).contains(&code));
         complete_receipts &= bound_receipt
             && untruncated
             && v["exit_code"]
@@ -5794,6 +6248,15 @@ pub fn record_verification_tx(
         checks.push(v);
     }
     let mut verification = json!({"revision":revision,"revision_digest":reviewed,"review_event":review_event,"checks":checks});
+    if let Some(environment) = environment {
+        if !observed_failure
+            || receipt_keys.len() >= commands.len()
+            || commands.get(receipt_keys.len()) != Some(&environment["argv"])
+        {
+            return refuse("verification_receipt_missing");
+        }
+        verification["environment_blocker"] = environment.clone();
+    }
     if passed && binding.owner_close.is_none() {
         verification["reviewed_task_files"] = verified_task_files(db, task, snapshot)?;
     }
@@ -6069,7 +6532,7 @@ fn outstanding_commands(
     settled_failure: Option<i64>,
 ) -> CoreResult<Vec<Value>> {
     let mut stmt = db.prepare("SELECT id,type,payload_json FROM runtime_events WHERE task_id=?
-        AND type IN ('VERIFICATION_FAILED','VERIFICATION_REVISED','VERIFICATION_PASSED','USER_QUESTION_REQUESTED','USER_ANSWER_RECEIVED','TASK_REOPENED','OWNER_SCOPE_REDUCTION_APPLIED') ORDER BY id")?;
+        AND type IN ('VERIFICATION_FAILED','VERIFICATION_ENVIRONMENT_WAIT','VERIFICATION_REVISED','VERIFICATION_PASSED','USER_QUESTION_REQUESTED','USER_ANSWER_RECEIVED','TASK_REOPENED','OWNER_SCOPE_REDUCTION_APPLIED') ORDER BY id")?;
     let rows = stmt.query_map([task], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -6104,6 +6567,19 @@ fn outstanding_commands(
                 };
                 for argv in unresolved_commands(&v, &planned) {
                     outstanding.insert(argv.to_string(), (argv, None));
+                }
+            }
+            "VERIFICATION_ENVIRONMENT_WAIT"
+                if include_retained
+                    && v["technical_consultation"] == true
+                    && v["owner_question"].is_null() =>
+            {
+                let unchecked = v["remaining_commands"].as_array().into_iter().flatten();
+                for argv in std::iter::once(&v["argv"])
+                    .chain(unchecked)
+                    .filter(|argv| argv.is_array())
+                {
+                    outstanding.insert(argv.to_string(), (argv.clone(), None));
                 }
             }
             super::scope_reduction::APPLIED => {
@@ -6450,7 +6926,7 @@ pub fn complete_tx(
         return refuse("completion_goal_not_met");
     }
     if state == TaskState::Reconciling {
-        super::outcome_readiness::require_provider_confirmation(db,task)?;
+        super::outcome_readiness::require_provider_confirmation(db, task)?;
     }
     if !super::sprint_planning::completion_ready(db, task)? {
         return refuse("sprint_plan_completion_required");
@@ -6804,9 +7280,7 @@ pub fn complete_tx(
             {
                 return refuse("completion_verification_missing");
             }
-            if bound_digest_tx(db, task, snapshot)? != expected_digest {
-                return refuse("completion_project_revision_changed");
-            }
+            require_observed_binding_tx(db, task, snapshot, expected_digest, basis, id, &v)?;
             super::repair_checks::require_prior_worker_repairs(db, task, revision, &v)?;
             return domain::state_tx(db, task, TaskState::Completed, None);
         }
@@ -6825,12 +7299,40 @@ pub fn complete_tx(
                 return refuse("verification_checkout_mismatch");
             }
         }
-        if v["revision_digest"] != expected_digest
-            || bound_digest_tx(db, task, snapshot)? != expected_digest
-        {
-            return refuse("completion_project_revision_changed");
+        if v["revision_digest"] != expected_digest {
+            let scope = if binding.owner_close.is_none() && !bound_files_tx(db, task)?.is_empty() {
+                "task_files"
+            } else {
+                "checkout"
+            };
+            return Err(CoreError::CompletionRevisionDrift(json!({
+                "comparison":"binding_vs_retained_verification","scope":scope,
+                "expected_digest":expected_digest,"observed_digest":v["revision_digest"],
+                "binding_event":basis,"verification_event":id,"inputs":null
+            })));
         }
+        require_observed_binding_tx(db, task, snapshot, expected_digest, basis, id, &v)?;
         require_reused_comparisons(db, task, snapshot)?;
+        for (index, check) in v["checks"].as_array().into_iter().flatten().enumerate() {
+            let source = &check["source_evidence"];
+            if check["complete"] == true
+                && check["exit_code"] == 0
+                && source["kind"] == "immutable_snapshot"
+                && !immutable_source_matches(snapshot, source)
+            {
+                let observed =
+                    if snapshot.incomplete || snapshot.metadata_only || snapshot.cap_reached {
+                        None
+                    } else {
+                        digest(snapshot).ok()
+                    };
+                return Err(CoreError::CompletionRevisionDrift(json!({
+                    "comparison":"sealed_source_vs_completion_snapshot","scope":"checkout",
+                    "expected_digest":source["source_digest"].as_str(),"observed_digest":observed,
+                    "binding_event":basis,"verification_event":id,"check_index":index,"inputs":null
+                })));
+            }
+        }
         // The repair guard considers only independently successful checks.
         let mut verified = v.clone();
         if disposition.is_some() {

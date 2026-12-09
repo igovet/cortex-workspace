@@ -94,8 +94,81 @@ function open(svc: ReturnType<typeof machine>, task = "task-1", boardStorage?: S
     port.subscribe = notify => subscribe(update => { updates.push(update); notify(update); });
   }
   dispose = render(() => <Workspace port={port} />, root);
-  return { root, seen, stop: () => watch.disconnect() };
+  return { root, seen, port, stop: () => watch.disconnect() };
 }
+
+it("updates a background sidebar row from native board deltas while another conversation stays open", async () => {
+  const svc = machine(2);
+  let sequence = 3;
+  const background = svc.tasks[1];
+  const waiting = (reason: string, workContinues: boolean) => ({
+    ...background, version: String(sequence - 2), warnings: [reason, workContinues ? "checkout_wait_work_continues" : "checkout_wait_no_active_work"],
+    waitReason: "Waiting for checkout",
+  });
+  let current = background;
+  svc.s.answers["service.capabilities"] = () => ({ methods: ["native.query", "native.board", "native.board.snapshot"], machine: true, nativeTaskDeltas: true });
+  svc.s.answers["native.board.snapshot"] = () => ({
+    projection: { protocol: { major: 2, mapping: 2 }, projectId: "p", generation: "g", version: String(sequence), highWatermark: String(sequence),
+      data: { type: "board", value: { items: [svc.tasks[0], current], nextCursor: null, highWatermark: String(sequence) } } },
+    boardProduct: { tasks: {}, sprints: [] },
+  });
+  const updates: PortUpdate[] = [], late = hold();
+  const answer = svc.s.answers["machine.call"]!;
+  svc.s.answers["machine.call"] = async raw => {
+    const { op, params } = raw as { op: string; params?: { taskIds?: string[] } };
+    if (op === "workers" && params?.taskIds?.includes("task-2")) {
+      await late.done;
+      return { ok: true, result: [workerOf("old-worker", "task-2", "exec-2", "builder")] };
+    }
+    return answer(raw);
+  };
+  const { root, stop, port } = open(svc, "task-1", undefined, updates);
+  const mark = () => root.querySelector('.sidebar .task-row[href$="/t/task-2"] .sb-row-state > .i');
+  const expectMark = (tone: string) => vi.waitFor(() => expect(mark()?.classList.contains(tone)).toBe(true));
+  const send = (reason?: string, workContinues = false, card = true) => {
+    const baseVersion = current.version;
+    sequence++;
+    current = reason ? waiting(reason, workContinues) : { ...background, version: String(sequence - 2) };
+    const event = { type: "native_delta" as const, projectId: "p",
+      taskChanges: [{ taskId: current.taskId, history: true, card, decisions: false, result: false }],
+      batch: { generation: "g", streamKey: { scope: "project" as const, project_id: "p" }, fromSequence: String(sequence), throughSequence: String(sequence),
+        changes: [{ kind: "task" as const, id: current.taskId, baseVersion, newVersion: current.version,
+          operation: { type: "upsert" as const, data: { kind: "task_projection" as const, data: current } } }] } };
+    svc.s.send(event);
+    return event;
+  };
+  try {
+    await waitForCoordinatorReply();
+    await expectMark("st-run");
+    // A worker request from an earlier view can still finish after a newer board delta.
+    await port.query("project.facts", { projectId: "p", taskId: "task-2", fresh: true, git: false });
+    const start = svc.s.calls.length;
+    const first = send("waiting_for_files");
+    await expectMark("st-warn");
+    late.release();
+    await vi.waitFor(() => expect(updates.some(u => u.kind === "facts" && u.facts.workers.some(w => w.id === "old-worker"))).toBe(true));
+    await expectMark("st-warn");
+    send("waiting_for_files", true);
+    await expectMark("st-run");
+    send("waiting_for_sprint_turn");
+    await expectMark("st-warn");
+    send(undefined, false, false);
+    await expectMark("st-run");
+    svc.s.send(first);
+    await settle();
+    expect(mark()?.classList.contains("st-run")).toBe(true);
+    expect(svc.s.calls.slice(start).filter(r => r.operation === "native.board.snapshot" ||
+      r.operation === "machine.call" && (r.message as {params?: {taskIds?: string[]}}).params?.taskIds?.includes("task-2"))).toEqual([]);
+    expect(svc.historyCalls).not.toContain("task-2");
+    expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/task-1`);
+
+    sequence++;
+    current = waiting("waiting_for_sprint_turn", false);
+    svc.s.send({ type: "refresh" });
+    await expectMark("st-warn");
+    expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/task-1`);
+  } finally { late.release(); stop(); }
+});
 
 it.each([true, false])("keeps the actual question without the duplicate waiting marker (open=%s)", async pending => {
   const marker = "[Ended turn: waiting for the owner's answer]";

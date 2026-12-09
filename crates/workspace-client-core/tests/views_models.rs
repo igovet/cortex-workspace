@@ -377,6 +377,35 @@ fn git_primary_stopped_pull_and_local_checkout_keep_precise_reasons() {
 }
 
 #[test]
+fn needed_shortcut_requires_a_current_stopped_decision() {
+    let scope = actions::ActionScope {
+        session: None, index: &WorkspaceIndex::default(), graph: None, repo: None,
+        inspectable: false, pinned: false, opener_blocked: None,
+        opener_label: "Open editor", confirm_stop_label: "Confirm stop",
+        delete_worktree_title: "Close and delete worktree folder",
+        worktree_unavailable: "Worktree unavailable", no_task_worktrees: "No task worktrees",
+        task_worktrees: false, gate: &|_| None, offered: &|_| false,
+    };
+    let needed = |v: &TaskView| actions::task_actions_for(v, &scope)
+        .iter().any(|a| a.id == actions::TaskActionId::Needed);
+    let mut v = view("task", "needs_you", &[]);
+    Arc::make_mut(&mut v.task).projection = Some(decode(json!({
+        "taskId":"task","description":"task","titleAvailability":"unavailable","version":"1",
+        "executionId":"execution","phase":"waiting","runtimeState":"WAITING_USER","executionState":"waiting_user",
+        "automaticContinuation":{"reviewDeadEnd":{"item":"README.md","count":2}},"warnings":[]
+    })));
+    assert!(needed(&v));
+    Arc::make_mut(&mut v.task).status = Some(TaskStatus::Working);
+    assert!(!needed(&v));
+    Arc::make_mut(&mut v.task).status = Some(TaskStatus::NeedsYou);
+    v.running = 1;
+    assert!(!needed(&v));
+    v.running = 0;
+    Arc::make_mut(&mut v.task).projection.as_mut().unwrap().automatic_continuation = None;
+    assert!(!needed(&v));
+}
+
+#[test]
 fn task_actions_update_in_place_and_read_only_gates_return_no_intent() {
     let mut v = view("task", "working", &[]);
     Arc::make_mut(&mut v.task).presentation.process = Some(ProcessState::Live);
@@ -994,6 +1023,7 @@ fn unknown_conflict_file_list_is_not_reported_as_resolved() {
 fn sprint_working_wait_names_recorded_resource_or_file_wait() {
     let sprint = sprint_with(&["worker"]);
     let mut v = view("worker", "working", &[]);
+    v.column = ColumnId::Work;
     v.running = 1;
     let task = Arc::make_mut(&mut v.task);
     task.presentation.process = Some(ProcessState::Live);
@@ -1016,12 +1046,42 @@ fn sprint_working_wait_names_recorded_resource_or_file_wait() {
         "Work continues; waiting for another task to release files"
     );
     assert_eq!(word.group, sprint::WordGroup::Blocked);
+    let projection = Arc::make_mut(&mut v.task).projection.as_mut().unwrap();
+    projection.warnings = vec!["waiting_for_sprint_turn".into()];
+    projection.wait_reason = Some("Waiting for the task “First” in the sprint queue".into());
+    let word = sprint::word_of(&v, false, &index, &key, &sprint);
+    assert_eq!(
+        word.text,
+        "Work continues; waiting for the task “First” in the sprint queue"
+    );
+    v.resource_wait = Some("Waiting for the task “First” in the sprint queue".into());
+    for (marker, cached_running, label) in [
+        (None, 0, "Waiting"),
+        (None, 1, "Working"),
+        (Some("checkout_wait_work_continues"), 0, "Working"),
+        (Some("checkout_wait_no_active_work"), 1, "Waiting"),
+    ] {
+        let projection = Arc::make_mut(&mut v.task).projection.as_mut().unwrap();
+        projection.warnings = vec!["waiting_for_sprint_turn".into()];
+        projection.warnings.extend(marker.map(str::to_owned));
+        v.running = cached_running;
+        assert_eq!(
+            workspace_client_core::store::selectors::side_word(&v),
+            label
+        );
+        let word = sprint::word_of(&v, false, &index, &key, &sprint);
+        let expected = if label == "Working" {
+            "Work continues; waiting for the task “First” in the sprint queue"
+        } else {
+            "Waiting for the task “First” in the sprint queue"
+        };
+        assert_eq!(word.text, expected);
+    }
     Arc::make_mut(&mut v.task)
         .projection
         .as_mut()
         .unwrap()
-        .warnings
-        .push("memory_headroom".into());
+        .warnings = vec!["memory_headroom".into()];
     let word = sprint::word_of(&v, false, &index, &key, &sprint);
     assert_eq!(word.text, "Work continues; waiting for memory");
 }

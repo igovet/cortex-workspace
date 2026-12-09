@@ -1,5 +1,5 @@
 import { render } from "solid-js/web";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { emptyWorkspace, LOCAL_MACHINE_ID, type Check, type Sprint, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { checksOf, type SessionModel } from "../src/session-model";
@@ -126,7 +126,8 @@ it("a used card action is offered again when a new hold arrives", async () => {
   await settle();
   port.receipt(true);
   await settle();
-  expect(buttons("Let the agent fix it")[0].getAttribute("aria-disabled")).toBe("true");
+  expect(buttons("Let the agent fix it")).toHaveLength(0);
+  expect(document.querySelector(".ws-hold-quiet")?.textContent).toContain("The queue acts on it in its next step.");
   const again = structuredClone(state);
   const second = "The second repair did not pass either.";
   Object.assign(again.sprints[0], {pauseReason:second, automaticQueue:repairHold("task_failed", second)});
@@ -201,7 +202,7 @@ it("puts optional skipped evidence under a collapsed informational section after
   await mount(s, taskPath);
   expect(document.querySelector('[aria-label="Not passed"]')).toBeNull();
   expect(text()).toContain("Informational evidence");
-  expect(text()).toContain("Paid live check not requested by the owner");
+  expect(text()).not.toContain("Paid live check not requested by the owner");
   // One head row: the chevron, the heading and its count share the summary's single section head, with no bare marker beside it.
   const fold = document.querySelector<HTMLDetailsElement>("details.rv-advisory")!;
   const summary = fold.querySelector<HTMLElement>(":scope > summary")!;
@@ -214,13 +215,14 @@ it("puts optional skipped evidence under a collapsed informational section after
   expect(head.querySelector(".n")?.textContent).toBe("1");
   expect(summary.textContent?.trim()).toBe("Informational evidence1");
   // The rows sit after the head, inside the fold, and the head toggles them.
-  const row = [...fold.querySelectorAll<HTMLElement>(":scope > .l-row")];
-  expect(row).toHaveLength(1);
-  expect(row[0].textContent).toContain("Paid live check");
+  expect(fold.querySelectorAll(":scope > .l-row")).toHaveLength(0);
   summary.click();
   expect(fold.open).toBe(true);
+  await vi.waitFor(() => expect(fold.querySelectorAll(":scope > .l-row")).toHaveLength(1));
+  expect(text()).toContain("Paid live check not requested by the owner");
   summary.click();
   expect(fold.open).toBe(false);
+  await vi.waitFor(() => expect(fold.querySelectorAll(":scope > .l-row")).toHaveLength(0));
 });
 it("keeps nonblocking checks informational beside a real failure", async () => {
   const s = withResult("review");
@@ -230,7 +232,9 @@ it("keeps nonblocking checks informational beside a real failure", async () => {
   ];
   await mount(s, taskPath + "/changes");
   const informational = document.querySelector(".rv-advisory")!;
-  expect(informational.textContent).toContain("Optional");
+  expect(informational.textContent).not.toContain("Optional");
+  informational.querySelector("summary")!.click();
+  await vi.waitFor(() => expect(informational.textContent).toContain("Optional"));
   expect(informational.querySelector("button")).toBeNull();
   const failures = [...document.querySelectorAll('[aria-label="Not passed"]')];
   expect(failures.length).toBeGreaterThan(0);
@@ -284,6 +288,46 @@ it.each([false, true])("authorizes Automatic to finish the displayed result from
   confirm.click(); confirm.click(); await settle();
   expect(port.commands.map(c => c.payload)).toEqual([expect.objectContaining({ type: "accept_result", taskId: "t", digest: "digest", sourceVersion: "47", automaticFinish: { sprintId: "sp", targetBranch: "main" }, openChecks: true })]);
 });
+it.each([
+  ["allow_finish", false],
+  ["allow_finish", true],
+  ["accept_result", false],
+  ["accept_result", true],
+] as const)("records confirmed %s only for its original offer, replacement hold=%s", async (action, replacement) => {
+  const state = awaitingFinish(false);
+  const sprint = state.sprints[0];
+  sprint.automaticQueue!.holdId = "h1";
+  const automatic = action === "allow_finish";
+  if (!automatic) {
+    sprint.runMode = "hybrid";
+    sprint.automaticQueue!.ownerActions = ["accept_result", "close_as_is"];
+  }
+  const port = await mount(state, taskPath);
+  const dialog = () => document.querySelector("dialog[open]");
+  const hold = () => document.querySelector(".chat-review-hold");
+  hold()!.querySelector<HTMLButtonElement>(".btn-primary")!.click(); await settle();
+  dialog()!.querySelector<HTMLInputElement>("input[type=checkbox]")!.click();
+  buttons(automatic ? "Allow Automatic to finish" : "Accept v1").find(b => dialog()!.contains(b))!.click();
+  await settle();
+  expect(port.commands.map(c => c.operation)).toEqual(["accept_result"]);
+  expect(hold()).not.toBeNull();
+  if (replacement) {
+    const next = structuredClone(state);
+    next.sprints[0].automaticQueue!.holdId = "h2";
+    port.emit(projection("2", next)); await settle();
+  }
+  port.receipt(); await settle();
+  expect(dialog()).toBeNull();
+  if (replacement) {
+    const primary = hold()?.querySelector<HTMLButtonElement>(".btn-primary");
+    expect(primary?.getAttribute("aria-disabled")).toBeNull();
+    expect(document.querySelector(".ws-hold-quiet")).toBeNull();
+    port.emit(projection("3", state)); await settle();
+  }
+  expect(hold()).toBeNull();
+  expect(document.querySelector(".ws-hold-quiet")?.textContent).toContain("Response recorded");
+});
+
 it.each([false, true])("confirms a folder-only finish despite a saved branch, previously accepted=%s", async accepted => {
   const state = awaitingFinish(accepted);
   state.projects[0].hasGit = false;

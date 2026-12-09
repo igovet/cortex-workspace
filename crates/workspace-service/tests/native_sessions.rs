@@ -1,8 +1,8 @@
 //! Custom harness: this executable is also the disposable ACP peer and relay.
-#[path = "support/command_acceptance.rs"]
-mod command_acceptance;
 #[path = "support/bundled_mcp_restart.rs"]
 mod bundled_mcp_restart;
+#[path = "support/command_acceptance.rs"]
+mod command_acceptance;
 #[path = "support/hermetic.rs"]
 mod hermetic;
 #[path = "support/orch_metrics.rs"]
@@ -10,11 +10,11 @@ mod orch_metrics;
 #[cfg(feature = "test-observations")]
 #[path = "support/outside_restart.rs"]
 mod outside_restart;
+#[path = "../../cortex-engine/src/bin/fake-engine.rs"]
+mod peer;
 #[allow(dead_code)]
 #[path = "support/scratch.rs"]
 mod scratch;
-#[path = "../../cortex-engine/src/bin/fake-engine.rs"]
-mod peer;
 /// The Release journeys' gate. Test hook: `CORTEX_TEST_RELEASE_JOURNEYS_UNAVAILABLE=1`
 /// makes only these journeys see the verification sandbox as unavailable, to observe
 /// how the explicit and the default (aggregate) invocation report it. Every other
@@ -142,6 +142,70 @@ fn call(name: &str, mut args: Value) -> String {
         fixture_choices::fill_plan_choices(&mut args["plan"]);
     }
     format!("call:{}", json!({"name":name,"arguments":args}))
+}
+/// Standalone host fixtures drive the scoped coordinator explicitly. A service
+/// Runtime normally dispatches this same consultation while the worker turn runs.
+async fn consult_worker_question<T>(
+    project: &Project,
+    host: &NativeHost,
+    owner: &cortex_core::ownership::OwnerEpoch,
+    task: &str,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    consult_worker_question_as(project, host, owner, task, work, None).await
+}
+
+async fn consult_worker_question_as<T>(
+    project: &Project,
+    host: &NativeHost,
+    owner: &cortex_core::ownership::OwnerEpoch,
+    task: &str,
+    work: impl std::future::Future<Output = T>,
+    answer: Option<&str>,
+) -> T {
+    let consult = async {
+        let proposal = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let store = project.store();
+                if let Some(trigger) = store
+                    .read(|db| {
+                        cortex_core::lifecycle::waits::question_consultation::pending(
+                            db, task, None,
+                        )
+                    })
+                    .unwrap()
+                {
+                    break trigger.obstacle;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("worker proposal was not retained");
+        let driver = host
+            .dispatch(
+                task.into(),
+                owner.clone(),
+                SessionRole::OwnerDecision {
+                    obstacle: proposal.clone(),
+                },
+                project.route(),
+            )
+            .await
+            .unwrap();
+        let args = json!({"worker_question_ref":proposal,"request_key":"forward-fixture-question"});
+        let prompt = if let Some(answer) = answer {
+            let mut args = args;
+            args["answer"] = json!(answer);
+            call("worker_question_resolve", args)
+        } else {
+            call("user_question_request", args)
+        };
+        let result = driver.prompt(&prompt).await.unwrap();
+        assert_eq!(result.stop_reason, "end_turn");
+        driver.shutdown().await.unwrap();
+    };
+    tokio::join!(work, consult).0
 }
 /// An inline fixture report completed with every required report section of every
 /// template and of a review, so the presence check passes whatever the role.
@@ -1243,13 +1307,23 @@ async fn document_tools_through_engine_and_relay() {
         Ok(())
     }).unwrap();
     // Crash window: the replacement reached disk, its acknowledgement did not.
-    let principal: String = s.read(|db| {
-        Ok(db.query_row("SELECT owner_thread_id FROM drafts WHERE id=?", [&draft], |r| r.get(0))?)
-    }).unwrap();
+    let principal: String = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT owner_thread_id FROM drafts WHERE id=?",
+                [&draft],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     let publisher = cortex_core::store::documents::Publisher::new(&s);
-    publisher.write_draft("t", &principal, &draft, &body).unwrap();
+    publisher
+        .write_draft("t", &principal, &draft, &body)
+        .unwrap();
     let later = format!("Cortex draft ID: `{draft}`\n\nA later independent edit.");
-    publisher.write_draft("t", &principal, &draft, &later).unwrap();
+    publisher
+        .write_draft("t", &principal, &draft, &later)
+        .unwrap();
     for key in ["new-refusal", "legacy-refusal", "legacy-refusal"] {
         checked(
             &d,
@@ -1265,7 +1339,13 @@ async fn document_tools_through_engine_and_relay() {
             json!({"/result/isError":true,"/result/structuredContent/code":"draft_not_found"}),"end_turn").await;
     }
     checked(&d,"draft_write",ambiguous,json!({"/result/isError":true,"/result/structuredContent/code":"native_draft_write_outcome_unknown"}),"end_turn").await;
-    assert_eq!(publisher.read_draft("t",&principal,&draft,None,4000).unwrap().markdown, later);
+    assert_eq!(
+        publisher
+            .read_draft("t", &principal, &draft, None, 4000)
+            .unwrap()
+            .markdown,
+        later
+    );
     s.read(|db| {
         let n:i64=db.query_row("SELECT count(*) FROM runtime_requests WHERE operation='draft_write' AND json_extract(result_json,'$.outcome')='not_started' AND json_extract(result_json,'$.settled')=1",[],|r|r.get(0))?;
         assert_eq!(n,3);
@@ -1510,7 +1590,9 @@ async fn project_git_diff_before_first_commit() {
             .current_dir(&p.0)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .status().unwrap().success());
+            .status()
+            .unwrap()
+            .success());
     };
     git(&["init", "-q"]);
     std::fs::write(p.0.join("staged.txt"), "staged contents\n").unwrap();
@@ -1518,21 +1600,38 @@ async fn project_git_diff_before_first_commit() {
     git(&["add", "staged.txt", "edited.txt"]);
     std::fs::write(p.0.join("edited.txt"), "worktree contents\n").unwrap();
     let h = p.host().await;
-    let owner = h.create("t".into(), "First commit fixture".into(), "owner".into()).await.unwrap();
-    let coordinator = h.dispatch("t".into(), owner, SessionRole::Coordinator, p.route()).await.unwrap();
-    coordinator.prompt(&call("project_git", json!({"kind":"diff","request_key":"unborn"}))).await.unwrap();
+    let owner = h
+        .create("t".into(), "First commit fixture".into(), "owner".into())
+        .await
+        .unwrap();
+    let coordinator = h
+        .dispatch("t".into(), owner, SessionRole::Coordinator, p.route())
+        .await
+        .unwrap();
+    coordinator
+        .prompt(&call(
+            "project_git",
+            json!({"kind":"diff","request_key":"unborn"}),
+        ))
+        .await
+        .unwrap();
     let store = p.store();
-    let receipt: Value = store.read(|db| {
-        let body: String = db.query_row(
-            "SELECT result_json FROM runtime_requests WHERE request_key='unborn'",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(serde_json::from_str(&body)?)
-    }).unwrap();
+    let receipt: Value = store
+        .read(|db| {
+            let body: String = db.query_row(
+                "SELECT result_json FROM runtime_requests WHERE request_key='unborn'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&body)?)
+        })
+        .unwrap();
     assert_eq!(receipt["exit_code"], 0, "{receipt}");
     let output = receipt["output"].as_str().unwrap();
-    assert!(output.contains("+staged contents") && output.contains("+worktree contents"), "{output}");
+    assert!(
+        output.contains("+staged contents") && output.contains("+worktree contents"),
+        "{output}"
+    );
     assert!(!output.contains("index contents"), "{output}");
     coordinator.shutdown().await.unwrap();
     drop(store);
@@ -1542,17 +1641,33 @@ async fn project_git_diff_before_first_commit() {
 async fn initialized_cortex_transport_loss_ends_the_turn() {
     let p = Project::new_temp("cw-mcp-transport-loss");
     let h = p.host().await;
-    let owner = h.create("t".into(), "Cortex transport fixture".into(), "owner".into()).await.unwrap();
+    let owner = h
+        .create(
+            "t".into(),
+            "Cortex transport fixture".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
     let mut route = p.route();
     route.deadline = Duration::from_secs(10);
-    let coordinator = h.dispatch("t".into(), owner, SessionRole::Coordinator, route).await.unwrap();
+    let coordinator = h
+        .dispatch("t".into(), owner, SessionRole::Coordinator, route)
+        .await
+        .unwrap();
     let error = coordinator
         .prompt(&call("__fixture_drop_cortex_relay", json!({})))
         .await
         .unwrap_err();
-    assert!(matches!(error, cortex_core::CoreError::PromptOutcomeUnknown(
-        cortex_core::error::PromptFailure::McpTransportClosed("peer_eof")
-    )), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            cortex_core::CoreError::PromptOutcomeUnknown(
+                cortex_core::error::PromptFailure::McpTransportClosed("peer_eof")
+            )
+        ),
+        "{error:?}"
+    );
     coordinator.shutdown().await.unwrap();
     close(h).await;
 }
@@ -1562,20 +1677,45 @@ async fn project_read_accepts_both_returned_continuation_columns() {
     std::fs::write(p.0.join("ordinary.txt"), "first\nsecond\n").unwrap();
     std::fs::write(p.0.join("split.txt"), format!("{}tail\n", "a".repeat(2000))).unwrap();
     let h = p.host().await;
-    let owner = h.create("t".into(), "Project pagination fixture".into(), "owner".into()).await.unwrap();
-    let coordinator = h.dispatch("t".into(), owner, SessionRole::Coordinator, p.route()).await.unwrap();
+    let owner = h
+        .create(
+            "t".into(),
+            "Project pagination fixture".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
+    let coordinator = h
+        .dispatch("t".into(), owner, SessionRole::Coordinator, p.route())
+        .await
+        .unwrap();
     for (arguments, expected) in [
-        (json!({"path":"ordinary.txt","limit":1}), json!({
-            "/result/structuredContent/next_offset":2,"/result/structuredContent/next_column":null})),
-        (json!({"path":"ordinary.txt","offset":2,"column":null,"line_numbers":false}), json!({
-            "/result/structuredContent/content":"second\n"})),
-        (json!({"path":"split.txt","line_numbers":false}), json!({
-            "/result/structuredContent/next_offset":1,"/result/structuredContent/next_column":2001})),
-        (json!({"path":"split.txt","offset":1,"column":2001,"line_numbers":false}), json!({
-            "/result/structuredContent/content":"tail\n"})),
+        (
+            json!({"path":"ordinary.txt","limit":1}),
+            json!({
+            "/result/structuredContent/next_offset":2,"/result/structuredContent/next_column":null}),
+        ),
+        (
+            json!({"path":"ordinary.txt","offset":2,"column":null,"line_numbers":false}),
+            json!({
+            "/result/structuredContent/content":"second\n"}),
+        ),
+        (
+            json!({"path":"split.txt","line_numbers":false}),
+            json!({
+            "/result/structuredContent/next_offset":1,"/result/structuredContent/next_column":2001}),
+        ),
+        (
+            json!({"path":"split.txt","offset":1,"column":2001,"line_numbers":false}),
+            json!({
+            "/result/structuredContent/content":"tail\n"}),
+        ),
     ] {
-        let prompt = format!("call:{}", json!({"name":"project_read","arguments":arguments,
-            "__fixture_expect":expected}));
+        let prompt = format!(
+            "call:{}",
+            json!({"name":"project_read","arguments":arguments,
+            "__fixture_expect":expected})
+        );
         coordinator.prompt(&prompt).await.unwrap();
     }
     coordinator.shutdown().await.unwrap();
@@ -3638,7 +3778,7 @@ async fn access_modes_and_outside_routes() {
             route
                 .parameters
                 .insert("mode".into(), "untrusted-mode".into());
-            let d=h.dispatch("t".into(),o,SessionRole::Worker{assignment:"a".into()},route).await.unwrap_or_else(|e| {
+            let d=h.dispatch("t".into(),o.clone(),SessionRole::Worker{assignment:"a".into()},route).await.unwrap_or_else(|e| {
                 let why=s.read(|db|Ok(db.query_row("SELECT payload_json FROM runtime_events WHERE type='NATIVE_SESSION_START_FAILED' ORDER BY id DESC LIMIT 1",[],|r|r.get::<_,String>(0))?)).unwrap();
                 panic!("fixture engine {engine:?} access {mode}: {e:?}; {why}");
             });
@@ -3838,10 +3978,10 @@ async fn access_modes_and_outside_routes() {
                 "end_turn",
             )
             .await;
-            d.prompt(&call(
+            consult_worker_question(&p, &h, &o, "t", d.prompt(&call(
                 "ask_question",
                 json!({"recommended":1,"question":"Wait?","options":["Yes","No"],"request_key":"wait"}),
-            ))
+            )))
             .await
             .unwrap();
             checked(
@@ -4953,36 +5093,66 @@ async fn host_access_requires_owner_only_when_mode_requires_it() {
         }
         if mode == "auto" && coordinator {
             let gh = outside.0.join("gh");
-            std::fs::write(&gh, r#"#!/bin/sh
+            std::fs::write(
+                &gh,
+                r#"#!/bin/sh
 case "$1/$2" in
 workflow/run) printf x >> dispatch-count; echo https://github.com/example/fixture/actions/runs/42 ;;
 run/watch) printf 'Run 42\nJOBS\n  ✓ Completed step\n  X Failed step\n'; exit 1 ;;
 *) exit 42 ;;
 esac
-"#).unwrap();
+"#,
+            )
+            .unwrap();
             std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let dispatch = |key| call("outside_command", json!({"argv":[gh,"workflow","run","deploy-production.yml","--ref","main"],
-                "cwd":outside_path,"request_key":key}));
+            let dispatch = |key| {
+                call(
+                    "outside_command",
+                    json!({"argv":[gh,"workflow","run","deploy-production.yml","--ref","main"],
+                "cwd":outside_path,"request_key":key}),
+                )
+            };
             driver.prompt(&dispatch("first-dispatch")).await.unwrap();
             let dispatched = outside.0.join("dispatch-count");
-            assert_eq!(std::fs::read(&dispatched).unwrap(),b"x");
-            let watch = call("outside_command", json!({"argv":[gh,"run","watch","42","--repo","example/fixture","--exit-status"],
-                "cwd":outside_path,"request_key":"watch-dispatch"}));
+            assert_eq!(std::fs::read(&dispatched).unwrap(), b"x");
+            let watch = call(
+                "outside_command",
+                json!({"argv":[gh,"run","watch","42","--repo","example/fixture","--exit-status"],
+                "cwd":outside_path,"request_key":"watch-dispatch"}),
+            );
             driver.prompt(&watch).await.unwrap();
             let retry = dispatch("second-dispatch");
             let answer = async {
-                let card = tokio::time::timeout(Duration::from_secs(8),cards.recv()).await.unwrap().unwrap();
+                let card = tokio::time::timeout(Duration::from_secs(8), cards.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 let prompt = card["toolCall"]["title"].as_str().unwrap();
-                assert!(prompt.contains("accepted (exit 0)") && prompt.contains("example/fixture/actions/runs/42"),"{prompt}");
-                assert!(prompt.contains("exit 1") && prompt.contains("1 succeeded, 1 failed"),"{prompt}");
-                assert_eq!(std::fs::read(&dispatched).unwrap(),b"x");
-                let allow = card["options"].as_array().unwrap().iter().find(|o|o["kind"]=="allow_once").unwrap();
-                sender.send(allow["optionId"].as_str().unwrap().to_string()).await.unwrap();
+                assert!(
+                    prompt.contains("accepted (exit 0)")
+                        && prompt.contains("example/fixture/actions/runs/42"),
+                    "{prompt}"
+                );
+                assert!(
+                    prompt.contains("exit 1") && prompt.contains("1 succeeded, 1 failed"),
+                    "{prompt}"
+                );
+                assert_eq!(std::fs::read(&dispatched).unwrap(), b"x");
+                let allow = card["options"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o["kind"] == "allow_once")
+                    .unwrap();
+                sender
+                    .send(allow["optionId"].as_str().unwrap().to_string())
+                    .await
+                    .unwrap();
             };
-            let (turn,()) = tokio::join!(driver.prompt(&retry),answer);
-            assert_eq!(turn.unwrap().stop_reason,"end_turn");
+            let (turn, ()) = tokio::join!(driver.prompt(&retry), answer);
+            assert_eq!(turn.unwrap().stop_reason, "end_turn");
             driver.prompt(&retry).await.unwrap();
-            assert_eq!(std::fs::read(&dispatched).unwrap(),b"xx");
+            assert_eq!(std::fs::read(&dispatched).unwrap(), b"xx");
             assert!(cards.try_recv().is_err());
         }
         println!(
@@ -5873,11 +6043,61 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
         Ok(())
     })
     .unwrap();
+    let coordinator_answer = format!(
+        "call:{}",
+        json!({
+            "name":"ask_question",
+            "arguments":{"recommended":1,"question":"Is the existing output usable?","options":["Use it","Replace it"],"request_key":"internal"},
+            "__fixture_expect":{"/result/isError":false,
+                "/result/structuredContent/status":"answered_by_coordinator",
+                "/result/structuredContent/answer_source":"coordinator",
+                "/result/structuredContent/answer":"Use the existing output."}
+        })
+    );
+    assert_eq!(
+        consult_worker_question_as(
+            &p,
+            &h,
+            &o,
+            "t",
+            d.prompt(&coordinator_answer),
+            Some("Use the existing output.")
+        )
+        .await
+        .unwrap()
+        .stop_reason,
+        "end_turn"
+    );
+    assert_eq!(
+        d.prompt(&coordinator_answer).await.unwrap().stop_reason,
+        "end_turn"
+    );
+    s.read(|db| {
+        let (proposal, assignment, resolved): (String, String, i64) = db.query_row(
+            "SELECT json_extract(e.payload_json,'$.proposal'),json_extract(e.payload_json,'$.assignment_ref'),s.id
+             FROM runtime_events e JOIN runtime_events s USING(task_id)
+             WHERE e.type='WORKER_QUESTION_CONSULTATION_REQUESTED' AND s.type='WORKER_QUESTION_CONSULTATION_SETTLED'
+               AND json_extract(s.payload_json,'$.proposal')=json_extract(e.payload_json,'$.proposal')
+               AND json_extract(s.payload_json,'$.disposition')='coordinator_answer'",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(assignment, "a");
+        assert!(cortex_core::lifecycle::waits::projection_tx(db, "t")?.is_empty());
+        assert_eq!(db.query_row("SELECT count(*) FROM pending_questions", [], |r| r.get::<_, i64>(0))?, 0);
+        println!("worker consultation coordinator_answer assignment={assignment} proposal={proposal} event={resolved}");
+        Ok(())
+    }).unwrap();
     let q = call(
         "ask_question",
         json!({"recommended":2,"question":"Which output?","options":["Detailed","Brief"],"request_key":"question"}),
     );
-    assert_eq!(d.prompt(&q).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        consult_worker_question(&p, &h, &o, "t", d.prompt(&q))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     assert_eq!(d.prompt(&q).await.unwrap().stop_reason, "end_turn");
     assert_eq!(d.prompt(&call("result_submit",json!({
         "report":"# Premature result","summary":"Still waiting","checks":[],"request_key":"waiting-result"
@@ -5967,7 +6187,23 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
         "ask_question",
         json!({"question":"Wait for which result?","recommended":1,"options":["First","Second"],"request_key":"question2"}),
     );
-    d.prompt(&q).await.unwrap();
+    let active_owner = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT owner_ref,epoch FROM task_owners WHERE task_id='t'",
+                [],
+                |r| {
+                    Ok(cortex_core::ownership::OwnerEpoch {
+                        owner: r.get(0)?,
+                        epoch: r.get(1)?,
+                    })
+                },
+            )?)
+        })
+        .unwrap();
+    consult_worker_question(&p, &h, &active_owner, "t", d.prompt(&q))
+        .await
+        .unwrap();
     assert_eq!(d.prompt(&call("result_submit",json!({
         "report":"# Premature result","summary":"Still waiting","checks":[],"request_key":"waiting-result"
     }))).await.unwrap().stop_reason,"refusal");
@@ -6023,6 +6259,150 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
     drop(s);
     close(h).await;
 }
+async fn russian_worker_question_falls_back_to_original_batch() {
+    let p = Project::new();
+    let h = p.host().await;
+    let owner = h
+        .create("t".into(), "Work".into(), "owner".into())
+        .await
+        .unwrap();
+    let store = p.store();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[]','execution','running','a',NULL)", [])?;
+        cortex_core::lifecycle::event_tx(
+            db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"ru"}}),
+        )?;
+        Ok(())
+    }).unwrap();
+    // The test host has no auxiliary routes. The main worker has its own fixture route.
+    let worker = h
+        .dispatch(
+            "t".into(),
+            owner.clone(),
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
+    for (count, reason) in [
+        (2, "worker_question_mediation_route_unavailable"),
+        (8, "worker_question_mediation_too_large"),
+    ] {
+        let questions = (0..count).map(|index| {
+            let description = format!(
+                "Compare [the draft](https://example.invalid/{index}) and `./original.txt`.\n\n{}",
+                if count > 2 { "Check the output before deciding. ".repeat(100) } else { String::new() },
+            );
+            json!({
+                "question": format!("Which output should be used for item {index}?"),
+                "description": description.trim(),
+                "topic": format!("Output {index}"),
+                "options": [
+                    {"label":"Detailed","detail":"Include the supporting notes."},
+                    {"label":"Brief","detail":"Include only the outcome."}
+                ],
+                "recommended": 2,
+            })
+        }).collect::<Vec<_>>();
+        let key = format!("question-{count}");
+        let prompt = call(
+            "ask_question",
+            json!({"request_key":key,"questions":questions}),
+        );
+        assert_eq!(
+            consult_worker_question(&p, &h, &owner, "t", worker.prompt(&prompt))
+                .await
+                .unwrap()
+                .stop_reason,
+            "end_turn"
+        );
+        assert_eq!(
+            worker.prompt(&prompt).await.unwrap().stop_reason,
+            "end_turn"
+        );
+        let ids = store
+            .write(|db| {
+                let wait = cortex_core::lifecycle::waits::current_tx(db, "t", "a")?.unwrap();
+                assert_eq!(wait["status"], "open");
+                assert_eq!(wait["engine_session_ref"], worker.session_id());
+                let shown = wait["questions"].as_array().unwrap();
+                assert_eq!(shown.len(), count);
+                let mut ids = Vec::new();
+                for (shown, source) in shown.iter().zip(&questions) {
+                    for field in ["question", "description", "topic", "recommended"] {
+                        assert_eq!(shown[field], source[field]);
+                    }
+                    assert_eq!(shown["options"], json!(["Detailed", "Brief"]));
+                    let id = shown["question_id"].as_str().unwrap();
+                    let raw: String = db.query_row(
+                        "SELECT payload_json FROM runtime_events
+                     WHERE task_id='t' AND type='WORKER_QUESTION_SOURCE_RECORDED'
+                       AND json_extract(payload_json,'$.question_id')=?",
+                        [id],
+                        |row| row.get(0),
+                    )?;
+                    let recorded: Value = serde_json::from_str(&raw)?;
+                    assert_eq!(recorded["question"], source["question"]);
+                    assert_eq!(recorded["description"], source["description"]);
+                    assert_eq!(recorded["topic"], source["topic"]);
+                    let options: String = db.query_row(
+                        "SELECT options_json FROM pending_questions WHERE id=? AND status='open'",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    let mut expected = source["options"].clone();
+                    expected[1]["recommended"] = json!(true);
+                    assert_eq!(serde_json::from_str::<Value>(&options)?, expected);
+                    ids.push(id.to_owned());
+                }
+                assert_eq!(
+                    db.query_row(
+                        "SELECT count(*) FROM runtime_events
+                 WHERE type='WORKER_QUESTION_TRANSLATION_FALLBACK'
+                   AND json_extract(payload_json,'$.failure_code')=?
+                   AND json_extract(payload_json,'$.wait_id')=?
+                   AND json_extract(payload_json,'$.question_id')=?",
+                        (reason, wait["wait_id"].as_str().unwrap(), &ids[0]),
+                        |r| r.get::<_, i64>(0),
+                    )?,
+                    1
+                );
+                assert!(
+                    cortex_core::lifecycle::waits::mediation::coordinator_pending(db, "t")?
+                        .is_empty()
+                );
+                Ok(ids)
+            })
+            .unwrap();
+        assert_eq!(h.state("t".into()).await.unwrap(), TaskState::Executing);
+        for (index, id) in ids.iter().enumerate() {
+            assert_eq!(
+                h.answer(
+                    "t".into(),
+                    owner.clone(),
+                    format!("{key}-answer-{index}"),
+                    id.clone(),
+                    "Brief".into(),
+                )
+                .await
+                .unwrap()["recorded"],
+                true
+            );
+            if index + 1 < ids.len() {
+                assert!(worker.deliver_wait().await.unwrap().is_none());
+            }
+        }
+        assert!(worker.deliver_wait().await.unwrap().is_some());
+        assert!(worker.deliver_wait().await.unwrap().is_none());
+    }
+    worker.shutdown().await.unwrap();
+    drop(store);
+    close(h).await;
+}
+
 /// The worker asks, the owner answers, and in the answer's own turn the worker requests
 /// a plan change: the replan cancels its assignment, revokes its channel and closes the
 /// resuming wait as `cancelled` before ACP replies. The engine acted on the answer, so
@@ -6055,7 +6435,13 @@ async fn answer_turn_replan_settles_the_answer_delivery() {
         "ask_question",
         json!({"question":"Which route?","recommended":1,"options":["Light","Stop"],"request_key":"route-question"}),
     );
-    assert_eq!(d.prompt(&q).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        consult_worker_question(&p, &h, &o, "t", d.prompt(&q))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     let question = s
         .read(|db| {
             Ok(db.query_row(
@@ -6994,7 +7380,14 @@ async fn review_read_budget_continues_on_the_same_channel() {
     let bytes = "Review line.\n".repeat(2002);
     std::fs::write(p.0.join("review-budget.txt"), &bytes).unwrap();
     let host = p.host().await;
-    let owner = host.create("review".into(), "Review retained source".into(), "owner".into()).await.unwrap();
+    let owner = host
+        .create(
+            "review".into(),
+            "Review retained source".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
     let store = p.store();
     store.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=1 WHERE task_id='review'", [])?;
@@ -7008,8 +7401,25 @@ async fn review_read_budget_continues_on_the_same_channel() {
     }).unwrap();
     let mut route = p.route();
     route.deadline = Duration::from_secs(75);
-    let driver = host.dispatch("review".into(), owner, SessionRole::Worker { assignment:"review-a".into() }, route).await.unwrap();
-    assert_eq!(driver.prompt("fixture-review-read-budget").await.unwrap().stop_reason, "end_turn");
+    let driver = host
+        .dispatch(
+            "review".into(),
+            owner,
+            SessionRole::Worker {
+                assignment: "review-a".into(),
+            },
+            route,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        driver
+            .prompt("fixture-review-read-budget")
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     store.read(|db| {
         assert!(completion::review_coverage_missing_tx(db, "review", "review-a", &json!({"verdict":"APPROVE"}))?.is_empty());
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='review' AND type='NATIVE_REVIEW_READ_BUDGET_YIELDED'", [], |r| r.get::<_, i64>(0))?, 1);
@@ -7028,8 +7438,18 @@ async fn reviewer_capsule_recovery(baseline: bool) {
 
     let p = Project::new();
     let host = p.host().await;
-    let owner = host.create("review".into(), "Review retained source".into(), "owner".into()).await.unwrap();
-    let other = host.create("other".into(), "Separate task".into(), "owner".into()).await.unwrap();
+    let owner = host
+        .create(
+            "review".into(),
+            "Review retained source".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
+    let other = host
+        .create("other".into(), "Separate task".into(), "owner".into())
+        .await
+        .unwrap();
     let store = p.store();
     store.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=1 WHERE task_id='review'", [])?;
@@ -7045,18 +7465,36 @@ async fn reviewer_capsule_recovery(baseline: bool) {
         event_tx(db, "review", "REVIEW_PACKET", json!({"assignment_ref":"prior-a","node":"_sprint_revision_review_1","packet":{"marker":"prior"}}))?;
         Ok(())
     }).unwrap();
-    let driver = host.dispatch("review".into(), owner, SessionRole::Worker { assignment:"review-a".into() }, p.route()).await.unwrap();
+    let driver = host
+        .dispatch(
+            "review".into(),
+            owner,
+            SessionRole::Worker {
+                assignment: "review-a".into(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
     let attempt: String = store.read(|db| Ok(db.query_row(
         "SELECT attempt_id FROM delegation_provisioning WHERE task_id='review' AND idempotency_key='review-a' AND engine_session_ref=? AND status='ready'", [driver.session_id()], |r| r.get(0),
     )?)).unwrap();
     if baseline {
-        let prompt = format!("fixture-review-capsule:{}", json!({"limit":120_000,"fields":{
+        let prompt = format!(
+            "fixture-review-capsule:{}",
+            json!({"limit":120_000,"fields":{
             "/task":"review","/revision":1,"/review_packet":null,"/current_nodes/0/node":"_sprint_revision_review_1",
-            "/recipient/attempt":attempt,"/recipient/assignment":"review-a"}}));
-        assert_eq!(driver.prompt(&prompt).await.unwrap().stop_reason, "end_turn");
+            "/recipient/attempt":attempt,"/recipient/assignment":"review-a"}})
+        );
+        assert_eq!(
+            driver.prompt(&prompt).await.unwrap().stop_reason,
+            "end_turn"
+        );
         driver.shutdown().await.unwrap();
         close(host).await;
-        println!("Sealed baseline still sent generic event history and no reviewer packet projection");
+        println!(
+            "Sealed baseline still sent generic event history and no reviewer packet projection"
+        );
         return;
     }
     let common = json!({"/task":"review","/revision":1,"/review_node":"_sprint_revision_review_1","/review_objective":"Review","/read_scope":["docs"],
@@ -7068,11 +7506,21 @@ async fn reviewer_capsule_recovery(baseline: bool) {
         let map = common.as_object_mut().unwrap();
         map.insert("/review_packet/status".into(), json!(status));
         map.extend(fields.as_object().unwrap().clone());
-        format!("fixture-review-capsule:{}", json!({"fields":common,"limit":20_000,"compact":compact,"contains":"Keep the current approval rule."}))
+        format!(
+            "fixture-review-capsule:{}",
+            json!({"fields":common,"limit":20_000,"compact":compact,"contains":"Keep the current approval rule."})
+        )
     };
     eprintln!("Reviewer capsule fixture: initial missing packet and compaction");
     // This first no-packet prompt is also the trigger that opens a new generation.
-    assert_eq!(driver.prompt(&probe("missing", Some("compact-initial"), json!({}))).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        driver
+            .prompt(&probe("missing", Some("compact-initial"), json!({})))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     eprintln!("Reviewer capsule fixture: seed the current packet edition");
     let packet = json!({"read_scope":["docs"],"read_scope_covers_change":true,
         "changed_files":{"complete":true,"total":1,"required":1},
@@ -7088,24 +7536,48 @@ async fn reviewer_capsule_recovery(baseline: bool) {
         "/review_packet/sha256":digest,"/review_packet/predecessor_reports/0/report_id":"r_123456789abc",
         "/review_packet/packet":null});
     eprintln!("Reviewer capsule fixture: current edition following compaction");
-    assert_eq!(driver.prompt(&probe("current", Some("compact-current"), fields)).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        driver
+            .prompt(&probe("current", Some("compact-current"), fields))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     eprintln!("Reviewer capsule fixture: full packet through the tool");
-    let full = format!("call:{}", json!({"name":"read_capsule","arguments":{},"__fixture_expect":{
+    let full = format!(
+        "call:{}",
+        json!({"name":"read_capsule","arguments":{},"__fixture_expect":{
         "/result/isError":false,"/result/structuredContent/review_packet/edition_event":edition,
         "/result/structuredContent/review_packet/packet":packet,
         "/result/structuredContent/review_packet/sha256":digest,
-        "/result/structuredContent/recipient/attempt":attempt}}));
+        "/result/structuredContent/recipient/attempt":attempt}})
+    );
     // The full read also confirms the delivery in this generation.
     assert_eq!(driver.prompt(&full).await.unwrap().stop_reason, "end_turn");
     // Open another generation on the same live attempt. A newer binding without
     // its refreshed packet must not recover the old edition.
     eprintln!("Reviewer capsule fixture: seed a rebind without its packet");
-    let rebound = store.write(|db| {
-        let rebound = event_tx(db, "review", "REVIEW_STARTED", json!({"assignment_ref":"review-a","rebind":1}))?;
-        Ok(rebound)
-    }).unwrap();
+    let rebound = store
+        .write(|db| {
+            let rebound = event_tx(
+                db,
+                "review",
+                "REVIEW_STARTED",
+                json!({"assignment_ref":"review-a","rebind":1}),
+            )?;
+            Ok(rebound)
+        })
+        .unwrap();
     eprintln!("Reviewer capsule fixture: observe compaction before stale packet");
-    assert_eq!(driver.prompt("fixture-review-compact:compact-rebound").await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        driver
+            .prompt("fixture-review-compact:compact-rebound")
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     assert_eq!(driver.prompt(&probe("stale", Some("compact-stale"),
         json!({"/review_packet/edition_event":null,"/review_packet/predecessor_reports":null}))).await.unwrap().stop_reason, "end_turn");
     eprintln!("Reviewer capsule fixture: seed the next edition");
@@ -7115,21 +7587,52 @@ async fn reviewer_capsule_recovery(baseline: bool) {
         Ok(event_tx(db, "review", "REVIEW_PACKET", json!({"assignment_ref":"review-a","node":"_sprint_revision_review_1",
             "packet":big,"refreshed_from":edition}))?)
     }).unwrap();
-    assert_eq!(driver.prompt(&probe("current", None, json!({"/review_packet/edition_event":refreshed,
-        "/review_packet/binding_event":rebound,"/review_packet/packet":null}))).await.unwrap().stop_reason, "end_turn");
+    assert_eq!(
+        driver
+            .prompt(&probe(
+                "current",
+                None,
+                json!({"/review_packet/edition_event":refreshed,
+        "/review_packet/binding_event":rebound,"/review_packet/packet":null})
+            ))
+            .await
+            .unwrap()
+            .stop_reason,
+        "end_turn"
+    );
     eprintln!("Reviewer capsule fixture: large packet readback");
-    let deferred = format!("call:{}", json!({"name":"read_capsule","arguments":{},"__fixture_expect":{
+    let deferred = format!(
+        "call:{}",
+        json!({"name":"read_capsule","arguments":{},"__fixture_expect":{
         "/result/isError":false,"/result/structuredContent/deferred":true,
-        "/result/structuredContent/complete":false}}));
-    assert_eq!(driver.prompt(&deferred).await.unwrap().stop_reason, "end_turn");
+        "/result/structuredContent/complete":false}})
+    );
+    assert_eq!(
+        driver.prompt(&deferred).await.unwrap().stop_reason,
+        "end_turn"
+    );
     driver.shutdown().await.unwrap();
 
     eprintln!("Reviewer capsule fixture: coordinator role isolation");
-    let coordinator = host.dispatch("other".into(), other.clone(), SessionRole::Coordinator, p.route()).await.unwrap();
+    let coordinator = host
+        .dispatch(
+            "other".into(),
+            other.clone(),
+            SessionRole::Coordinator,
+            p.route(),
+        )
+        .await
+        .unwrap();
     eprintln!("Reviewer capsule fixture: coordinator connected");
-    let ordinary = format!("fixture-review-capsule:{}", json!({"limit":120_000,"fields":{
-        "/task":"other","/review_packet":null,"/current_nodes":[],"/recipient/role":"coordinator"}}));
-    assert_eq!(coordinator.prompt(&ordinary).await.unwrap().stop_reason, "end_turn");
+    let ordinary = format!(
+        "fixture-review-capsule:{}",
+        json!({"limit":120_000,"fields":{
+        "/task":"other","/review_packet":null,"/current_nodes":[],"/recipient/role":"coordinator"}})
+    );
+    assert_eq!(
+        coordinator.prompt(&ordinary).await.unwrap().stop_reason,
+        "end_turn"
+    );
     coordinator.shutdown().await.unwrap();
 
     store.write(|db| {
@@ -7138,10 +7641,26 @@ async fn reviewer_capsule_recovery(baseline: bool) {
         Ok(())
     }).unwrap();
     eprintln!("Reviewer capsule fixture: execution role isolation");
-    let worker = host.dispatch("other".into(), other, SessionRole::Worker { assignment:"worker-a".into() }, p.route()).await.unwrap();
-    let ordinary = format!("fixture-review-capsule:{}", json!({"limit":120_000,"fields":{
-        "/task":"other","/review_packet":null,"/current_nodes/0/node":"work","/recipient/assignment":"worker-a"}}));
-    assert_eq!(worker.prompt(&ordinary).await.unwrap().stop_reason, "end_turn");
+    let worker = host
+        .dispatch(
+            "other".into(),
+            other,
+            SessionRole::Worker {
+                assignment: "worker-a".into(),
+            },
+            p.route(),
+        )
+        .await
+        .unwrap();
+    let ordinary = format!(
+        "fixture-review-capsule:{}",
+        json!({"limit":120_000,"fields":{
+        "/task":"other","/review_packet":null,"/current_nodes/0/node":"work","/recipient/assignment":"worker-a"}})
+    );
+    assert_eq!(
+        worker.prompt(&ordinary).await.unwrap().stop_reason,
+        "end_turn"
+    );
     worker.shutdown().await.unwrap();
     close(host).await;
     println!("Reviewer recovery after ACP compaction passed: exact task, attempt and packet editions, clipping, missing/stale controls, deferred full read and role isolation");
@@ -8956,13 +9475,17 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
     let (o, finished, first_review, review) =
         xbranch_to_first_review(&p, &h, "xbranch", json!([argv])).await;
     if local {
-        let report: String = p.store().read(|db| {
-            Ok(db.query_row(
-                "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes
+        let report: String = p
+            .store()
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes
                  WHERE task_id='xbranch' AND assignment_ref=?",
-                [&finished["a"]], |row| row.get(0),
-            )?)
-        }).unwrap();
+                    [&finished["a"]],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
         review.prompt(&format!("call:{}", json!({
             "name":"audit_predecessor_check","arguments":{"report_id":report},
             "__fixture_expect":{"/result/structuredContent/report_id":report,
@@ -9244,14 +9767,16 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
         "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
         (task, &finished["a"]), |row| row.get(0),
     )?)).unwrap();
-    let finding_result = |key: &str, report_ref: &str| json!({
-        "report":"# Review\n\nThe device check is missing its reply transcript.",
-        "summary":"Supply the observations.", "checks":[], "verdict":"REQUEST_CHANGES",
-        "request_key":key, "findings":[{
-            "type":"evidence", "node":"a", "report_ref":report_ref, "files":[], "cross_cutting":false,
-            "fix":"Run /usr/bin/cmp a.txt expected-a.txt and provide the full reply and the individual verdict."
-        }]
-    });
+    let finding_result = |key: &str, report_ref: &str| {
+        json!({
+            "report":"# Review\n\nThe device check is missing its reply transcript.",
+            "summary":"Supply the observations.", "checks":[], "verdict":"REQUEST_CHANGES",
+            "request_key":key, "findings":[{
+                "type":"evidence", "node":"a", "report_ref":report_ref, "files":[], "cross_cutting":false,
+                "fix":"Run /usr/bin/cmp a.txt expected-a.txt and provide the full reply and the individual verdict."
+            }]
+        })
+    };
     async fn reject_unavailable(
         p: &Project,
         session: &workspace_service::native_sessions::SessionDriver,
@@ -9300,7 +9825,15 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
         "name":"result_submit","arguments":with_sections(finding_result("wrong-producer", &sibling_report)),
         "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"review_findings_reference","/result/structuredContent/recorded":false}
     }))).await.unwrap();
-    submit_result(&h, &reviewer, task, &owner, &first, finding_result("missing-reply", &report)).await;
+    submit_result(
+        &h,
+        &reviewer,
+        task,
+        &owner,
+        &first,
+        finding_result("missing-reply", &report),
+    )
+    .await;
     reviewer.shutdown().await.unwrap();
     let next = h.advance(task.into(), owner.clone()).await.unwrap();
     assert_eq!(next["state"], "EXECUTING", "{next}");
@@ -9309,21 +9842,43 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
     let assignment = jobs[0]["assignment_ref"].as_str().unwrap();
     assert_eq!(jobs[0]["node"], "a");
     assert_ne!(assignment, &finished["a"]);
-    assert!(jobs[0]["objective"].as_str().unwrap().contains("full reply"), "{next}");
-    assert_eq!(jobs[0]["review_evidence_continuation"]["previous_report"], report);
-    assert_eq!(jobs[0]["review_evidence_continuation"]["previous_assignment"], finished["a"]);
-    p.store().read(|db| {
-        let nodes = db.prepare("SELECT node_id,assignment_ref FROM runtime_nodes
-            WHERE task_id=? AND stage='execution' ORDER BY node_id")?
-            .query_map([task], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(nodes, [
-            ("a".into(), assignment.into()),
-            ("b".into(), finished["b"].clone()),
-            ("c".into(), finished["c"].clone()),
-        ]);
-        Ok(())
-    }).unwrap();
+    assert!(
+        jobs[0]["objective"]
+            .as_str()
+            .unwrap()
+            .contains("full reply"),
+        "{next}"
+    );
+    assert_eq!(
+        jobs[0]["review_evidence_continuation"]["previous_report"],
+        report
+    );
+    assert_eq!(
+        jobs[0]["review_evidence_continuation"]["previous_assignment"],
+        finished["a"]
+    );
+    p.store()
+        .read(|db| {
+            let nodes = db
+                .prepare(
+                    "SELECT node_id,assignment_ref FROM runtime_nodes
+            WHERE task_id=? AND stage='execution' ORDER BY node_id",
+                )?
+                .query_map([task], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(
+                nodes,
+                [
+                    ("a".into(), assignment.into()),
+                    ("b".into(), finished["b"].clone()),
+                    ("c".into(), finished["c"].clone()),
+                ]
+            );
+            Ok(())
+        })
+        .unwrap();
     let collector = h
         .dispatch(
             task.into(),
@@ -9344,13 +9899,19 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
         "__fixture_expect":{"/result/structuredContent/exit_code":0,
             "/result/structuredContent/complete":true,"/result/structuredContent/profile":"read_only"}
     }))).await.unwrap();
-    let reference: String = p.store().read(|db| Ok(db.query_row(
-        "SELECT json_extract(r.result_json,'$.tool_call_ref') FROM runtime_requests r
+    let reference: String = p
+        .store()
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT json_extract(r.result_json,'$.tool_call_ref') FROM runtime_requests r
          JOIN trusted_channels c ON c.task_id=r.task_id AND c.channel_id=r.actor
          WHERE r.task_id=? AND c.assignment_id=? AND r.operation='command_run'
            AND r.request_key='missing-fixture-check'",
-        (task,assignment), |row| row.get(0),
-    )?)).unwrap();
+                (task, assignment),
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
     submit_result(&h, &collector, task, &owner, assignment, json!({
         "report":"# Fixture transcript\n\n## Evidence and work\n\nCompared a.txt with expected-a.txt. The command exited 0 with no output.",
         "summary":"Attached the fixture comparison.", "request_key":"reply-observations",
@@ -10587,12 +11148,18 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
         row.reply_turn.as_deref().expect("closed turn identity")
     });
     assert_eq!(
-        closed.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        closed
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
         3
     );
     assert_eq!(page.items[2].tool_status.as_deref(), Some("in_progress"));
     assert_eq!(page.items[3].tool_status.as_deref(), Some("completed"));
-    assert_eq!(page.items[4].text.as_deref().map(str::trim), Some("Native public response."));
+    assert_eq!(
+        page.items[4].text.as_deref().map(str::trim),
+        Some("Native public response.")
+    );
     assert_eq!(page.items[4].reply_turn.as_deref(), Some(closed[2]));
     assert_eq!(page.items[4].reply_closed, Some(true));
     let encoded = serde_json::to_string(&page).unwrap();
@@ -12385,7 +12952,10 @@ async fn shared_file_proposals_reach_the_active_writer_over_mcp() {
     use sha2::{Digest, Sha256};
     let p = Project::new();
     let host = p.host().await;
-    let owner = host.create("t".into(), "Shared file fixture".into(), "owner".into()).await.unwrap();
+    let owner = host
+        .create("t".into(), "Shared file fixture".into(), "owner".into())
+        .await
+        .unwrap();
     let store = p.store();
     std::fs::write(p.0.join("shared.txt"), "shared original\n").unwrap();
     store.write(|db| {
@@ -12409,74 +12979,148 @@ async fn shared_file_proposals_reach_the_active_writer_over_mcp() {
     std::fs::create_dir(&account).unwrap();
     route.launch.credential_directory = account;
     route.deadline = Duration::from_secs(8);
-    let holder = host.dispatch("t".into(), owner.clone(), SessionRole::Worker { assignment:"holder".into() }, route.clone()).await.unwrap();
-    let sender = host.dispatch("t".into(), owner.clone(), SessionRole::Worker { assignment:"sender".into() }, route.clone()).await.unwrap();
+    let holder = host
+        .dispatch(
+            "t".into(),
+            owner.clone(),
+            SessionRole::Worker {
+                assignment: "holder".into(),
+            },
+            route.clone(),
+        )
+        .await
+        .unwrap();
+    let sender = host
+        .dispatch(
+            "t".into(),
+            owner.clone(),
+            SessionRole::Worker {
+                assignment: "sender".into(),
+            },
+            route.clone(),
+        )
+        .await
+        .unwrap();
 
-    async fn check(driver: &workspace_service::native_sessions::SessionDriver, tool: &str, arguments: Value, expect: Value) {
-        let prompt = format!("call:{}", json!({"name":tool,"arguments":arguments,"__fixture_expect":expect}));
-        let turn = tokio::time::timeout(Duration::from_secs(12), driver.prompt(&prompt)).await
+    async fn check(
+        driver: &workspace_service::native_sessions::SessionDriver,
+        tool: &str,
+        arguments: Value,
+        expect: Value,
+    ) {
+        let prompt = format!(
+            "call:{}",
+            json!({"name":tool,"arguments":arguments,"__fixture_expect":expect})
+        );
+        let turn = tokio::time::timeout(Duration::from_secs(12), driver.prompt(&prompt))
+            .await
             .unwrap_or_else(|_| panic!("{tool} did not settle"))
             .unwrap_or_else(|e| panic!("{tool}: {e:?}"));
         assert_eq!(turn.stop_reason, "end_turn");
     }
 
     let edit = "Replace the first line with 'shared changed'.";
-    check(&sender, "shared_file_coordination",
+    check(
+        &sender,
+        "shared_file_coordination",
         json!({"action":"propose_edit","path":"shared.txt","edit":edit,"request_key":"propose"}),
-        json!({"/result/structuredContent/status":"proposed"})).await;
+        json!({"/result/structuredContent/status":"proposed"}),
+    )
+    .await;
     let proposal_id = store.read(|db| Ok(db.query_row(
         "SELECT json_extract(payload_json,'$.proposal_id') FROM runtime_events WHERE task_id='t' AND type='SHARED_FILE_EDIT_PROPOSED'",
         [], |row| row.get::<_, String>(0))?)).unwrap();
-    check(&holder, "project_read", json!({"path":"shared.txt","line_numbers":false}),
-        json!({"/result/structuredContent/shared_file_proposal_ids/0":proposal_id})).await;
+    check(
+        &holder,
+        "project_read",
+        json!({"path":"shared.txt","line_numbers":false}),
+        json!({"/result/structuredContent/shared_file_proposal_ids/0":proposal_id}),
+    )
+    .await;
     check(&holder, "shared_file_coordination", json!({"action":"proposals"}),
         json!({"/result/structuredContent/proposals/0/proposal_id":proposal_id,"/result/structuredContent/proposals/0/edit":edit})).await;
-    check(&holder, "shared_file_coordination", json!({"action":"take_responsibility","proposal_id":proposal_id,"request_key":"take"}),
-        json!({"/result/structuredContent/status":"responsibility_taken"})).await;
-    check(&sender, "shared_file_coordination", json!({"action":"proposals"}),
-        json!({"/result/structuredContent/proposals/0/status":"responsibility_taken"})).await;
+    check(
+        &holder,
+        "shared_file_coordination",
+        json!({"action":"take_responsibility","proposal_id":proposal_id,"request_key":"take"}),
+        json!({"/result/structuredContent/status":"responsibility_taken"}),
+    )
+    .await;
+    check(
+        &sender,
+        "shared_file_coordination",
+        json!({"action":"proposals"}),
+        json!({"/result/structuredContent/proposals/0/status":"responsibility_taken"}),
+    )
+    .await;
     check(&sender, "project_write",
         json!({"path":"shared.txt","content":"unauthorized","expected_sha256":format!("{:x}", Sha256::digest(b"shared original\n")),"request_key":"shared-write"}),
         json!({"/result/structuredContent/code":"shared_file_proposal_only"})).await;
     check(&sender, "project_write",
         json!({"path":"independent.txt","content":"independent edit\n","expected_sha256":"absent","request_key":"independent-write"}),
         json!({"/result/structuredContent/outcome":"written"})).await;
-    assert_eq!(std::fs::read_to_string(p.0.join("independent.txt")).unwrap(), "independent edit\n");
-    assert_eq!(std::fs::read_to_string(p.0.join("shared.txt")).unwrap(), "shared original\n");
+    assert_eq!(
+        std::fs::read_to_string(p.0.join("independent.txt")).unwrap(),
+        "independent edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.0.join("shared.txt")).unwrap(),
+        "shared original\n"
+    );
     check(&holder, "project_write",
         json!({"path":"shared.txt","content":"shared changed\n","expected_sha256":format!("{:x}", Sha256::digest(b"shared original\n")),"request_key":"holder-write"}),
         json!({"/result/structuredContent/outcome":"written"})).await;
-    assert_eq!(std::fs::read_to_string(p.0.join("shared.txt")).unwrap(), "shared changed\n");
+    assert_eq!(
+        std::fs::read_to_string(p.0.join("shared.txt")).unwrap(),
+        "shared changed\n"
+    );
     holder.shutdown().await.unwrap();
     check(&sender, "shared_file_coordination",
         json!({"action":"propose_edit","path":"shared.txt","edit":"Retain this pending change.","request_key":"after-holder"}),
         json!({"/result/structuredContent/status":"coordinator_pending"})).await;
     sender.shutdown().await.unwrap();
-    store.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='RECONCILING' WHERE task_id='t'", [])?;
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='RECONCILING' WHERE task_id='t'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     drop(store);
     println!("Both workers settled after observing exact proposal delivery and scoped writes.");
-    let coord = tokio::time::timeout(Duration::from_secs(12),
-        host.dispatch("t".into(), owner, SessionRole::Coordinator, route))
-        .await.expect("coordinator launch did not settle").unwrap();
-    let prompt = format!("call:{}", json!({"name":"shared_file_coordination",
-        "arguments":{"action":"proposals"},"__fixture_capture_reply":true}));
+    let coord = tokio::time::timeout(
+        Duration::from_secs(12),
+        host.dispatch("t".into(), owner, SessionRole::Coordinator, route),
+    )
+    .await
+    .expect("coordinator launch did not settle")
+    .unwrap();
+    let prompt = format!(
+        "call:{}",
+        json!({"name":"shared_file_coordination",
+        "arguments":{"action":"proposals"},"__fixture_capture_reply":true})
+    );
     let captured = p.0.join(".cortex-dev/fixture-tool-reply.json");
     let turn = tokio::time::timeout(Duration::from_secs(12), coord.prompt(&prompt)).await;
     let reply: Value = serde_json::from_slice(
-        &std::fs::read(captured).unwrap_or_else(|e| panic!("no coordinator relay reply ({e}); turn: {turn:?}")),
-    ).unwrap();
+        &std::fs::read(captured)
+            .unwrap_or_else(|e| panic!("no coordinator relay reply ({e}); turn: {turn:?}")),
+    )
+    .unwrap();
     assert_eq!(turn.unwrap().unwrap().stop_reason, "end_turn", "{reply}");
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     let pending = &reply["result"]["structuredContent"]["proposals"][0];
     assert_eq!(pending["edit"], "Retain this pending change.", "{reply}");
     assert_eq!(pending["holder_assignment_ref"], "holder", "{reply}");
     tokio::time::timeout(Duration::from_secs(12), coord.shutdown())
-        .await.expect("coordinator shutdown did not settle").unwrap();
+        .await
+        .expect("coordinator shutdown did not settle")
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(12), close(host))
-        .await.expect("host teardown did not settle");
+        .await
+        .expect("host teardown did not settle");
 }
 
 #[cfg(feature = "test-observations")]
@@ -12817,13 +13461,22 @@ async fn admission_caller_loss() {
     use std::os::unix::net::{SocketAddr, UnixDatagram};
     use workspace_service::native_sessions::SessionDriver;
     async fn checked(driver: &SessionDriver, name: &str, args: Value, expect: Value) {
-        let prompt = format!("call:{}", json!({"name":name,"arguments":args,
-            "__fixture_expect":expect}));
-        assert_eq!(driver.prompt(&prompt).await.unwrap().stop_reason, "end_turn");
+        let prompt = format!(
+            "call:{}",
+            json!({"name":name,"arguments":args,
+            "__fixture_expect":expect})
+        );
+        assert_eq!(
+            driver.prompt(&prompt).await.unwrap().stop_reason,
+            "end_turn"
+        );
     }
     let p = Project::new();
     let host = p.host().await;
-    let owner = host.create("t".into(), "Command caller loss".into(), "owner".into()).await.unwrap();
+    let owner = host
+        .create("t".into(), "Command caller loss".into(), "owner".into())
+        .await
+        .unwrap();
     let store = p.store();
     store.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
@@ -12832,40 +13485,64 @@ async fn admission_caller_loss() {
     }).unwrap();
     let mut route = p.legacy_route();
     route.deadline = Duration::from_secs(30);
-    let worker = host.dispatch("t".into(), owner,
-        SessionRole::Worker { assignment: "a".into() }, route).await.unwrap();
+    let worker = host
+        .dispatch(
+            "t".into(),
+            owner,
+            SessionRole::Worker {
+                assignment: "a".into(),
+            },
+            route,
+        )
+        .await
+        .unwrap();
     std::fs::write(p.0.join("fixture.sh"), "echo fixture\n").unwrap();
     let private = format!("admission.{}", std::process::id());
     assert_eq!(std::env::var("CORTEX_RESOURCE_NAMESPACE").unwrap(), private);
     let lock = SocketAddr::from_abstract_name(format!(
-        "cortex.resource.v1.{}.{private}.command.launch", unsafe { libc::geteuid() }
-    )).unwrap();
+        "cortex.resource.v1.{}.{private}.command.launch",
+        unsafe { libc::geteuid() }
+    ))
+    .unwrap();
     let hold = UnixDatagram::bind_addr(&lock).unwrap();
 
     // A genuine direct search of a shell file still starts with the startup cycle occupied.
-    checked(&worker, "command_run",
+    checked(
+        &worker,
+        "command_run",
         json!({"argv":["rg","-n","fixture","fixture.sh"],"request_key":"light-rg"}),
         json!({"/result/structuredContent/exit_code":0,
-            "/result/structuredContent/output":"1:echo fixture\n"})).await;
-    let processes = || store.read(|db| Ok(db.query_row(
+            "/result/structuredContent/output":"1:echo fixture\n"}),
+    )
+    .await;
+    let processes = || {
+        store
+            .read(|db| {
+                Ok(db.query_row(
         "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_COMMAND_PROCESS'",
         [], |row| row.get::<_, i64>(0),
-    )?)).unwrap();
+    )?)
+            })
+            .unwrap()
+    };
     let after_rg = processes();
     assert_eq!(after_rg, 1);
     println!("Direct rg completed while the isolated startup cycle was occupied");
 
-    let lost = call("__fixture_pipelined_calls", json!({
-        "disconnect_during_admission":true,
-        "calls":[
-            {"id":"admitted","tool":"command_run","arguments":{
-                "argv":["/usr/bin/touch","abandoned-effect"],"request_key":"abandoned"},
-                "expect":{}},
-            {"id":"read-during-admission","tool":"project_read","arguments":{
-                "path":"fixture.sh","line_numbers":false},
-                "expect":{"/result/structuredContent/content":"echo fixture\n"}}
-        ]
-    }));
+    let lost = call(
+        "__fixture_pipelined_calls",
+        json!({
+            "disconnect_during_admission":true,
+            "calls":[
+                {"id":"admitted","tool":"command_run","arguments":{
+                    "argv":["/usr/bin/touch","abandoned-effect"],"request_key":"abandoned"},
+                    "expect":{}},
+                {"id":"read-during-admission","tool":"project_read","arguments":{
+                    "path":"fixture.sh","line_numbers":false},
+                    "expect":{"/result/structuredContent/content":"echo fixture\n"}}
+            ]
+        }),
+    );
     let ready = async {
         loop {
             let waiting = store.read(|db| Ok(db.query_row(
@@ -12873,7 +13550,9 @@ async fn admission_caller_loss() {
                  AND type='NATIVE_RESOURCE_WAITING' AND json_extract(payload_json,'$.reason')='command_launch_cycle')",
                 [], |row| row.get::<_, bool>(0),
             )?)).unwrap();
-            if waiting { break; }
+            if waiting {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!p.0.join("abandoned-effect").exists());
@@ -12893,22 +13572,31 @@ async fn admission_caller_loss() {
     }
     drop(hold);
 
-    let receipt = |key: &str| store.read(|db| {
+    let receipt = |key: &str| {
+        store.read(|db| {
         let raw: String = db.query_row(
             "SELECT result_json FROM runtime_requests WHERE request_key=? AND operation='outside_command'",
             [format!("{key}.host")], |row| row.get(0),
         )?;
         let saved: Value = serde_json::from_str(&raw)?;
         Ok(saved["reply"].get("structuredContent").cloned().unwrap_or(saved))
-    }).unwrap();
+    }).unwrap()
+    };
     let abandoned = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let value = receipt("abandoned");
-            if value["settled"] == true { break value; }
+            if value["settled"] == true {
+                break value;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.unwrap();
-    assert!(!p.0.join("abandoned-effect").exists(), "caller disappeared but payload ran");
+    })
+    .await
+    .unwrap();
+    assert!(
+        !p.0.join("abandoned-effect").exists(),
+        "caller disappeared but payload ran"
+    );
     assert_eq!(processes(), after_rg);
     assert_eq!(abandoned["launched"], false);
     assert_eq!(abandoned["failure"], "command_not_started");
@@ -12924,7 +13612,10 @@ async fn admission_caller_loss() {
     let pending = receipt("live");
     let reference = pending["tool_call_ref"].as_str().unwrap();
     assert_eq!(pending["handle"]["reference"], reference);
-    assert_eq!(std::fs::read_to_string(p.0.join("running-count")).unwrap(), "x");
+    assert_eq!(
+        std::fs::read_to_string(p.0.join("running-count")).unwrap(),
+        "x"
+    );
     checked(&worker, "command_run", live, json!({
         "/result/structuredContent/state":"running","/result/structuredContent/tool_call_ref":reference
     })).await;
@@ -12933,24 +13624,44 @@ async fn admission_caller_loss() {
         while receipt("live")["settled"] != true {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.unwrap();
-    checked(&worker, "command_wait", json!({"tool_call_ref":reference,"request_key":"observe-live"}),
+    })
+    .await
+    .unwrap();
+    checked(
+        &worker,
+        "command_wait",
+        json!({"tool_call_ref":reference,"request_key":"observe-live"}),
         json!({"/result/structuredContent/tool_call_ref":reference,
-            "/result/structuredContent/state":"exited","/result/structuredContent/exit_code":0})).await;
-    checked(&worker, "command_status", json!({"tool_call_ref":reference}),
+            "/result/structuredContent/state":"exited","/result/structuredContent/exit_code":0}),
+    )
+    .await;
+    checked(
+        &worker,
+        "command_status",
+        json!({"tool_call_ref":reference}),
         json!({"/result/structuredContent/tool_call_ref":reference,
-            "/result/structuredContent/settled":true,"/result/structuredContent/exit_code":0})).await;
-    let wait_events: i64 = store.read(|db| {
-        Ok(db.query_row(
+            "/result/structuredContent/settled":true,"/result/structuredContent/exit_code":0}),
+    )
+    .await;
+    let wait_events: i64 = store
+        .read(|db| {
+            Ok(db.query_row(
             "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='WORKER_WAIT_CHANGED'
              AND json_extract(payload_json,'$.tool_call_ref')=?",
             [reference],
             |row| row.get(0),
         )?)
-    }).unwrap();
-    assert_eq!(wait_events, 0, "an already settled command does not create a wait");
+        })
+        .unwrap();
+    assert_eq!(
+        wait_events, 0,
+        "an already settled command does not create a wait"
+    );
     assert_eq!(processes(), after_rg + 1);
-    assert_eq!(std::fs::read_to_string(p.0.join("running-count")).unwrap(), "x");
+    assert_eq!(
+        std::fs::read_to_string(p.0.join("running-count")).unwrap(),
+        "x"
+    );
     assert!(!p.0.join("abandoned-effect").exists());
     worker.shutdown().await.unwrap();
     close(host).await;
@@ -13946,7 +14657,7 @@ async fn recovery_project_operations_and_structured_tool_errors() {
     )
     .await;
     // A batched worker question keeps each member's topic label with that question.
-    checked(
+    consult_worker_question(&p, &h, &o, "t", checked(
         &w,
         "ask_question",
         json!({"request_key":"topics","questions":[
@@ -13957,7 +14668,7 @@ async fn recovery_project_operations_and_structured_tool_errors() {
             "/result/structuredContent/questions/1/recommended":1,
             "/result/structuredContent/questions/1/question":"Which model?"}),
         "end_turn",
-    )
+    ))
     .await;
     let topic_kept = s.read(|db| Ok(db.query_row(
         "SELECT count(*) FROM runtime_events WHERE task_id='t' AND payload_json LIKE '%\"topic\":\"Paid checks\"%'", [], |r| r.get::<_, i64>(0))?)).unwrap();
@@ -14686,7 +15397,10 @@ fn main() {
         return;
     }
     if mode == "admission-caller-loss" {
-        std::env::set_var("CORTEX_RESOURCE_NAMESPACE", format!("admission.{}", std::process::id()));
+        std::env::set_var(
+            "CORTEX_RESOURCE_NAMESPACE",
+            format!("admission.{}", std::process::id()),
+        );
     }
     let _askpass_runtime = short_askpass_runtime();
     let containment = matches!(
@@ -14779,6 +15493,8 @@ fn main() {
         if mode == "worker-question" {
             tokio::time::timeout(Duration::from_secs(30), worker_question_answer_exact_delivery_and_native_denial())
                 .await.expect("worker question fixture exceeded deadline");
+            tokio::time::timeout(Duration::from_secs(30), russian_worker_question_falls_back_to_original_batch())
+                .await.expect("worker question translation fallback fixture exceeded deadline");
             println!("worker question recommendation, answer delivery and native denial passed");
             return;
         }
@@ -15203,6 +15919,7 @@ fn main() {
             run_case!(coordinator_tools_not_chat_and_lease());
             run_case!(engine_model_name_is_recorded_with_the_configured_session());
             run_case!(worker_question_answer_exact_delivery_and_native_denial());
+            run_case!(russian_worker_question_falls_back_to_original_batch());
             run_case!(answer_turn_replan_settles_the_answer_delivery());
             run_case!(pause_resume_does_not_revive_old_coordinator_and_cancel_is_not_completion());
             run_case!(startup_failure_settles_only_owned_reaped_process());

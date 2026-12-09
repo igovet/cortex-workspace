@@ -502,9 +502,21 @@ pub(super) fn settle(
     } else {
         Some("worktree_binding_invalid".to_owned())
     };
-    let safe_argv = h["argv"].as_array().map(|argv| Value::Array(argv.iter().map(|arg|
-        arg.as_str().map_or_else(|| arg.clone(), |text| json!(crate::machine::redact_display_text(text)))
-    ).collect())).unwrap_or_else(|| h["argv"].clone());
+    let safe_argv = h["argv"]
+        .as_array()
+        .map(|argv| {
+            Value::Array(
+                argv.iter()
+                    .map(|arg| {
+                        arg.as_str().map_or_else(
+                            || arg.clone(),
+                            |text| json!(crate::machine::redact_display_text(text)),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_else(|| h["argv"].clone());
     let safe_output = crate::machine::redact_display_text(&String::from_utf8_lossy(&prefix));
     let mut value = json!({"tool_call_ref":h["reference"],"argv":safe_argv,"cwd":h["cwd"],
         "profile":h["profile"],"access_mode":h["mode"],"revision_digest":revision,
@@ -732,7 +744,9 @@ pub(super) async fn execute(
         stop: dir.join(&stopping),
         reference: reference.clone(),
         timeout: args["timeout_seconds"].as_u64().unwrap_or(1800),
-        launch_deadline_ns: wire_cancel.as_ref().map(cortex_engine::broker::CommandRequest::deadline),
+        launch_deadline_ns: wire_cancel
+            .as_ref()
+            .map(cortex_engine::broker::CommandRequest::deadline),
         outside: None,
     };
     // Until the final `go` reaches the supervisor the payload cannot start. A call

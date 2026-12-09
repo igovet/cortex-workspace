@@ -143,7 +143,7 @@ export type Unseen = {
   member: (view: TaskView, sprint: Sprint) => boolean;
   /** The sprint row has a change the owner has not opened yet. */
   sprint: (sprint: Sprint) => boolean;
-  /** Finished tasks and sprints that stay in the sidebar until opened, and while open. */
+  /** Finished rows with an unseen sidebar update, and finished rows held open. */
   keep: SideKeep;
 };
 
@@ -280,13 +280,17 @@ function createLocalUnseen(opts: UnseenOptions): Unseen {
     return key !== null && taken.has(project) && !!mark && mark.key !== key;
   };
   const taskChanged = (view: TaskView) => !view.unknown && changed(`t:${view.id}`, taskChange(view, opts.index().state), view.project.id);
+  // An acknowledged sprint summary hides this exact outcome from the preview while leaving its task mark untouched.
+  const memberChanged = (view: TaskView, sprint: Sprint) => taskChanged(view)
+    && seen.get(`t:${view.id}`)?.summary !== stateCode([sprint.id, taskChange(view, opts.index().state)]);
   const sprintChanged = (sprint: Sprint) => changed(`s:${sprint.id}`, sprintChange(opts.index().state, sprint), sprint.projectId);
   return {
     task: view => taskChanged(view) && !(shown() && taskOpen(opts.route(), view.id)),
-    member: (view, sprint) => taskChanged(view) && seen.get(`t:${view.id}`)?.summary !== stateCode([sprint.id, taskChange(view, opts.index().state)]),
+    member: memberChanged,
     sprint: sprint => sprintChanged(sprint) && !(shown() && sprintOpen(opts.route(), sprint)),
     keep: {
-      task: view => FINISHED.has(view.column) && (taskChanged(view) || (version(), opened.has(`t:${view.id}`))),
+      task: view => FINISHED.has(view.column) && (taskOpen(opts.route(), view.id) && taskChanged(view)
+        || (view.sprint ? memberChanged(view, view.sprint) : taskChanged(view)) || (version(), opened.has(`t:${view.id}`))),
       sprint: sprint => sprint.queueState === "complete" && (sprintChanged(sprint) || (version(), opened.has(`s:${sprint.id}`))),
     },
   };
@@ -465,14 +469,16 @@ function createSharedUnseen(opts: UnseenOptions, port: SidebarPort): Unseen {
     return !!code && !!h?.initialized && !saved(h, { row, code });
   };
   const taskChanged = (v: TaskView) => !v.unknown && changed(v.project.id, `t:${v.id}`, taskChange(v, opts.index().state));
+  const memberChanged = (v: TaskView, s: Sprint) => taskChanged(v) && !saved(states.get(v.project.id)!,
+    { row: `m:${v.id}`, code: stateCode([s.id, taskChange(v, opts.index().state)]) });
   const sprintChanged = (s: Sprint) => changed(s.projectId, `s:${s.id}`, sprintChange(opts.index().state, s));
   return {
     task: v => taskChanged(v) && !(shown() && taskOpen(opts.route(), v.id)),
     sprint: s => sprintChanged(s) && !(shown() && sprintOpen(opts.route(), s)),
-    member: (v, s) => taskChanged(v) && !saved(states.get(v.project.id)!,
-      { row: `m:${v.id}`, code: stateCode([s.id, taskChange(v, opts.index().state)]) }),
+    member: memberChanged,
     keep: {
-      task: v => FINISHED.has(v.column) && (taskChanged(v) || (version(), opened.has(`t:${v.id}`))),
+      task: v => FINISHED.has(v.column) && (taskOpen(opts.route(), v.id) && taskChanged(v)
+        || (v.sprint ? memberChanged(v, v.sprint) : taskChanged(v)) || (version(), opened.has(`t:${v.id}`))),
       sprint: s => s.queueState === "complete" && (sprintChanged(s) || (version(), opened.has(`s:${s.id}`))),
     },
   };

@@ -398,7 +398,7 @@ pub fn merge_observed(
     (Value::Object(windows), accepted)
 }
 
-fn write_private(path: &Path, value: &Value) -> CoreResult<()> {
+pub(crate) fn write_private(path: &Path, value: &Value) -> CoreResult<()> {
     let temporary = path.with_extension("json.tmp");
     let mut file = open_private(&temporary, true, false)?;
     file.set_len(0)?;

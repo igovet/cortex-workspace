@@ -30,11 +30,11 @@ const question = (id: string, text: string, answered = false): Decision => ({ id
 const session = (taskId: string, ...decisions: Decision[]): TaskSession => ({ ...emptySession(taskId), decisions });
 
 const phone: PhoneFrame = { kind: "phone", machine: () => ({ name: "Desk", state: "connected", path: "direct", lastConnectedAt: 1 }), openMachines() {}, openSettings() {}, retry() {}, attach() {} };
-async function mount(state: WorkspaceState, path = HOME, shell?: PhoneFrame) {
+async function mount(state: WorkspaceState, path = HOME, shell?: PhoneFrame, sidebar?: SidebarPort) {
   const s = scriptedPort({ capabilities: { everything: true, operations: [] } });
   history.replaceState(null, "", path);
   const root = document.createElement("div"); document.body.append(root);
-  dispose = render(() => <Workspace port={s.port} shell={shell} />, root);
+  dispose = render(() => <Workspace port={sidebar ? { ...s.port, sidebar } : s.port} shell={shell} />, root);
   await settle(); s.emit(projection(String(version++), state)); await settle();
   return { emit: s.emit, push: async (next: WorkspaceState) => { s.emit(projection(String(version++), next)); await settle(); } };
 }
@@ -380,6 +380,37 @@ describe("sidebar unseen changes", () => {
     expect(fresh("Sprint: Launch")).toBe(false);
     unmount(); await mount(done);
     expect(fresh("Sprint: Launch")).toBe(false);
+  });
+
+  it.each(["local", "shared"])("keeps summarized outcomes out of the completed sprint's sidebar preview (%s marks)", async mode => {
+    const machine = mode === "shared" ? sharedPort() : undefined;
+    const board = (queueState: Sprint["queueState"], members: Task[]) =>
+      world(members, [sprint({ taskIds: ["w", "x"], queueState })]);
+    const wren = task("w", "Wren", { executionId: "first" });
+    const lark = task("x", "Lark", { executionId: "last" });
+    const app = await mount(board("running", [wren, lark]), HOME, undefined, machine?.client());
+    const old = { ...wren, status: "done" as const, doneAt: 1 };
+    await app.push(board("running", [old, lark]));
+    expect(fresh("Sprint: Launch")).toBe(true);
+    await open("Sprint: Launch");
+    await goHome();
+    expect(fresh("Sprint: Launch")).toBe(false);
+
+    const done = { ...lark, status: "done" as const, doneAt: 2 };
+    const completed = board("complete", [old, done]);
+    await app.push(completed);
+    expect(rows("Wren")).toHaveLength(0);
+    expect(fresh("Lark")).toBe(true);
+    expect(fresh("Sprint: Launch")).toBe(true);
+    // Reading the summary did not acknowledge the individual task outcome.
+    if (machine) expect(machine.snapshot().marks.some(mark => mark.row === "t:w")).toBe(false);
+    else expect(saved().seen?.find(([id]) => id === "t:w")?.[1]).toBe("");
+
+    unmount();
+    const again = await mount(completed, HOME, undefined, machine?.client());
+    expect(rows("Wren")).toHaveLength(0);
+    await again.push(board("complete", [{ ...old, executionId: "new", doneAt: 3 }, done]));
+    expect(fresh("Wren")).toBe(true);
   });
 
   it("a finished Hybrid sprint with a task still ready to merge lists that task once in Active work", async () => {

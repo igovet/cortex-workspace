@@ -279,7 +279,11 @@ mod tests {
             let mut encoder = png::Encoder::new(&mut bytes, width, height);
             encoder.set_color(png::ColorType::Rgb);
             encoder.set_depth(png::BitDepth::Eight);
-            encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
         }
         bytes
     }
@@ -305,9 +309,14 @@ mod tests {
         if let Err(error) = collect(&root, 1, &scope, &paths[..1]) {
             panic!("one image fits the budget: {}", error.code());
         }
-        assert_eq!(collect(&root, 1, &scope, &paths[..2]).unwrap().images.len(), 2);
+        assert_eq!(
+            collect(&root, 1, &scope, &paths[..2]).unwrap().images.len(),
+            2
+        );
         // Together they exceed it: a budget refusal, not "unavailable".
-        let error = collect(&root, 1, &scope, &paths).err().expect("over budget");
+        let error = collect(&root, 1, &scope, &paths)
+            .err()
+            .expect("over budget");
         assert_eq!(error.code(), BUDGET);
         let detail = budget_detail(&root, &paths).expect("diagnostic");
         assert_eq!(detail["allowed_bytes"], MAX_BYTES);
@@ -318,24 +327,36 @@ mod tests {
         assert_eq!(detail["offending_path"], paths[offending]);
         // The bounded batch that fits keeps every image's path and digest.
         let batch = collect(&root, 1, &scope, &paths[..offending]).unwrap();
-        assert_eq!(batch.binding()["images"].as_array().unwrap().len(), offending);
+        assert_eq!(
+            batch.binding()["images"].as_array().unwrap().len(),
+            offending
+        );
         // Other failures stay distinct: a missing image is unavailable and gets no
         // budget diagnostic; a path outside the scope is a scope refusal.
         let mut missing = paths.clone();
         missing.push("ev/absent.png".to_owned());
         assert_eq!(budget_detail(&root, &missing), None);
         assert_eq!(
-            collect(&root, 1, &scope, &["ev/absent.png".to_owned()]).err().unwrap().code(),
+            collect(&root, 1, &scope, &["ev/absent.png".to_owned()])
+                .err()
+                .unwrap()
+                .code(),
             UNAVAILABLE
         );
         assert_eq!(
-            collect(&root, 1, &["other".to_owned()], &paths[..1]).err().unwrap().code(),
+            collect(&root, 1, &["other".to_owned()], &paths[..1])
+                .err()
+                .unwrap()
+                .code(),
             "visual_evidence_scope_refused"
         );
         // An invalid image within the budget is unavailable, not a budget problem.
         std::fs::write(root.join("ev/bad.png"), b"no pixels").unwrap();
         assert_eq!(
-            collect(&root, 1, &scope, &["ev/bad.png".to_owned()]).err().unwrap().code(),
+            collect(&root, 1, &scope, &["ev/bad.png".to_owned()])
+                .err()
+                .unwrap()
+                .code(),
             UNAVAILABLE
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -348,9 +369,7 @@ mod tests {
         for (i, path) in paths.iter().enumerate() {
             std::fs::write(root.join(path), noisy_png(i as u32 + 1)).unwrap();
         }
-        let node = |id: &str, images: &[String]| {
-            json!({"id": id, "read_only": true, "visual_evidence": images})
-        };
+        let node = |id: &str, images: &[String]| json!({"id": id, "read_only": true, "visual_evidence": images});
         let fits = json!({"plan": {"tasks": [node("a", &paths[..2])]}});
         assert_eq!(plan_preflight_reply(&root, "plan_submit", &fits), None);
         let over = json!({"plan": {"tasks": [node("a", &paths[..2]), node("big", &paths)]}});
@@ -411,7 +430,10 @@ mod tests {
                 .iter()
                 .map(|e| e["path"].as_str().unwrap().to_owned())
                 .collect();
-            assert_eq!(collect(&root, 1, &scope, &names).unwrap().images.len(), names.len());
+            assert_eq!(
+                collect(&root, 1, &scope, &names).unwrap().images.len(),
+                names.len()
+            );
         }
         assert!(detail["oversized"].as_array().unwrap().is_empty());
         // Exactly the budget fits: the boundary is not a refusal.

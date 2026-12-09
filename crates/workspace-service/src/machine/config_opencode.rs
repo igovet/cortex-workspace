@@ -41,8 +41,15 @@ const CATALOG_PROBE_PROMPT: &str =
     "This OpenCode process only answers a Cortex catalog read; no task is running.";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const OWNER_FILES: [&str; 3] = ["config.json", "opencode.json", "opencode.jsonc"];
+/// Global files loaded by the native OpenCode 2 runtime (unlike the compatibility import).
+pub(in crate::machine) const NATIVE_OWNER_FILES: [&str; 2] = ["opencode.json", "opencode.jsonc"];
 const PROVIDER_TABLES: [&str; 2] = ["provider", "providers"];
-const OWNER_KEYS: [&str; 4] = ["provider", "providers", "enabled_providers", "disabled_providers"];
+const OWNER_KEYS: [&str; 4] = [
+    "provider",
+    "providers",
+    "enabled_providers",
+    "disabled_providers",
+];
 const OWNER_CONFIG_MAX: u64 = 1 << 20;
 const OWNER_FILE_REF_MAX: u64 = 64 << 10;
 const OWNER_PROVIDERS_MAX_CHARS: usize = 64 << 10;
@@ -414,11 +421,70 @@ fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
     (data.len() as u64 <= limit).then_some(data)
 }
 fn read_owner_configuration(directory: &Path) -> (Map<String, Value>, Vec<String>) {
+    read_configuration(directory, &OWNER_FILES, &OWNER_KEYS)
+}
+pub(in crate::machine) fn read_native_owner_configuration(
+    directory: &Path,
+) -> (Map<String, Value>, Vec<String>) {
+    let mut keys = OWNER_KEYS.to_vec();
+    keys.extend(["policies", "experimental", "plugin", "plugins"]);
     let (mut merged, mut problems) = (Map::new(), vec![]);
-    for name in OWNER_FILES {
+    for name in NATIVE_OWNER_FILES {
+        let (mut layer, errors) = read_configuration(directory, &[name], &keys);
+        problems.extend(errors);
+        // OpenCode layers policy and plugin entries, not just the provider object.
+        // An empty higher-priority list is not proof that lower rules/plugins disappeared.
+        let enables_plugin = |v: Value| {
+            !v.as_array().is_some_and(|a| {
+                a.iter()
+                    .all(|v| v.as_str().is_some_and(|s| s.starts_with('-')))
+            })
+        };
+        let has_provider_rules = |v: &Value| {
+            !v.as_array().is_some_and(|a| {
+                a.iter()
+                    .all(|rule| rule["action"].as_str().is_some_and(|s| s != "provider.use"))
+            })
+        };
+        if layer.remove("plugin").is_some_and(enables_plugin)
+            || layer.remove("plugins").is_some_and(enables_plugin)
+            || layer
+                .remove("policies")
+                .as_ref()
+                .is_some_and(has_provider_rules)
+            || layer
+                .remove("experimental")
+                .as_ref()
+                .and_then(|v| v.get("policies"))
+                .is_some_and(has_provider_rules)
+        {
+            problems.push(format!("{name}:dynamic_provider_configuration"));
+        }
+        for key in ["enabled_providers", "disabled_providers"] {
+            if layer.contains_key(key) && merged.contains_key(key) {
+                problems.push(format!("{name}:layered_provider_policy"));
+            }
+        }
+        layer.retain(|key, _| OWNER_KEYS.contains(&key.as_str()));
+        merge(&mut merged, layer);
+    }
+    (merged, problems)
+}
+fn read_configuration(
+    directory: &Path,
+    files: &[&str],
+    keys: &[&str],
+) -> (Map<String, Value>, Vec<String>) {
+    let (mut merged, mut problems) = (Map::new(), vec![]);
+    for name in files {
         let path = directory.join(name);
-        if !path.exists() {
-            continue;
+        match path.try_exists() {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(_) => {
+                problems.push(format!("{name}:unreadable"));
+                continue;
+            }
         }
         let parsed = read_bounded(&path, OWNER_CONFIG_MAX)
             .and_then(|data| String::from_utf8(data).ok())
@@ -430,7 +496,7 @@ fn read_owner_configuration(directory: &Path) -> (Map<String, Value>, Vec<String
         };
         let picked: Map<String, Value> = parsed
             .into_iter()
-            .filter(|(k, _)| OWNER_KEYS.contains(&k.as_str()))
+            .filter(|(k, _)| keys.contains(&k.as_str()))
             .collect();
         merge(&mut merged, picked);
     }
@@ -479,7 +545,7 @@ fn credential_key(name: &str) -> bool {
     .iter()
     .any(|k| lower.contains(k))
 }
-fn provider_id(id: &str) -> bool {
+pub(in crate::machine) fn provider_id(id: &str) -> bool {
     let b = id.as_bytes();
     !b.is_empty()
         && b.len() <= 64
@@ -499,9 +565,9 @@ fn allowed_npm(value: &str) -> bool {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
     })
 }
-struct Skip(&'static str);
+pub(in crate::machine) struct Skip(&'static str);
 const CREDENTIAL_MARK: &str = "\u{0}cortex-credential";
-fn substitute(
+pub(in crate::machine) fn substitute(
     text: &str,
     home: &Path,
     config_dir: &Path,
@@ -552,9 +618,9 @@ fn walk(
                 // OpenCode 2.x's own provider packages; anything else would be code loaded
                 // on the owner's behalf.
                 if name == "package"
-                    && !value
-                        .as_str()
-                        .is_some_and(|p| p.starts_with("@opencode/ai/providers/") && !p.contains(".."))
+                    && !value.as_str().is_some_and(|p| {
+                        p.starts_with("@opencode/ai/providers/") && !p.contains("..")
+                    })
                 {
                     return Err(Skip("package_not_allowed"));
                 }
@@ -653,9 +719,7 @@ pub(crate) fn owner_providers(
                 Err(Skip(reason)) => skipped.push((id, reason.into())),
                 Ok(sanitized) => {
                     let paths: Vec<String> = (0..credentials.len())
-                        .map(|i| {
-                            format!("{credential_dir}/{CREDENTIAL_PREFIX}{}", files.len() + i)
-                        })
+                        .map(|i| format!("{credential_dir}/{CREDENTIAL_PREFIX}{}", files.len() + i))
                         .collect();
                     providers.insert(id.clone(), refer(sanitized.unwrap_or(Value::Null), &paths));
                     files.extend(paths.into_iter().zip(credentials));

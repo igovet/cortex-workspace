@@ -359,7 +359,9 @@ pub fn sweep_stale() -> usize {
     else {
         return 0;
     };
-    sweep_in(&manager, |owner| Path::new(&format!("/proc/{owner}")).exists())
+    sweep_in(&manager, |owner| {
+        Path::new(&format!("/proc/{owner}")).exists()
+    })
 }
 
 /// The slices of `manager` whose service is gone (`alive` says whether a PID exists)
@@ -423,7 +425,11 @@ mod tests {
 
     #[test]
     fn the_start_request_carries_the_limits_and_the_service_binding() {
-        let args = start_args("cortexverify7x1.slice", 1_000_000, Some("cortex-workspace.service"));
+        let args = start_args(
+            "cortexverify7x1.slice",
+            1_000_000,
+            Some("cortex-workspace.service"),
+        );
         let text = args.join(" ");
         assert!(text.contains("StartTransientUnit ssa(sv)a(sa(sv)) cortexverify7x1.slice fail 7"));
         assert!(text.contains("MemoryMax t 1000000"));
@@ -471,23 +477,45 @@ mod tests {
         let killed = |name: &str| {
             std::fs::read_to_string(root.join(name).join("cgroup.kill")).unwrap() == "1"
         };
-        assert!(killed("cortexverify4000000001x0.slice"), "dead service: killed");
-        assert!(!killed("cortexverify4000000002x0.slice"), "live service: kept");
-        assert!(!killed("app.slice") && !killed(&own), "foreign and own slices: kept");
+        assert!(
+            killed("cortexverify4000000001x0.slice"),
+            "dead service: killed"
+        );
+        assert!(
+            !killed("cortexverify4000000002x0.slice"),
+            "live service: kept"
+        );
+        assert!(
+            !killed("app.slice") && !killed(&own),
+            "foreign and own slices: kept"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn an_oom_kill_is_read_from_the_event_counters() {
-        assert!(oom_kills("low 0\nhigh 0\nmax 4\noom 1\noom_kill 1\noom_group_kill 0\n"));
-        assert!(!oom_kills("low 0\nhigh 3\nmax 4\noom 0\noom_kill 0\noom_group_kill 0\n"));
+        assert!(oom_kills(
+            "low 0\nhigh 0\nmax 4\noom 1\noom_kill 1\noom_group_kill 0\n"
+        ));
+        assert!(!oom_kills(
+            "low 0\nhigh 3\nmax 4\noom 0\noom_kill 0\noom_group_kill 0\n"
+        ));
         assert!(!oom_kills(""));
     }
 
     #[test]
     fn the_notice_names_the_peak_and_the_budget() {
-        let notice = oom_notice(Outcome { oom_killed: true, peak: Some(14_000_000_000) }, 16_000_000_000);
-        assert!(notice.contains("14.0 GB of a 16.0 GB budget") && notice.contains("service kept running"));
+        let notice = oom_notice(
+            Outcome {
+                oom_killed: true,
+                peak: Some(14_000_000_000),
+            },
+            16_000_000_000,
+        );
+        assert!(
+            notice.contains("14.0 GB of a 16.0 GB budget")
+                && notice.contains("service kept running")
+        );
         assert!(oom_notice(Outcome::default(), 2_000_000_000).contains("2.0 GB of a 2.0 GB budget"));
     }
 
@@ -507,8 +535,15 @@ mod tests {
             reserved: 123,
             active: BTreeSet::from([dir.clone()]),
         });
-        assert_eq!(settle_ledger(&local), 1, "an active budget is killed at shutdown");
-        assert_eq!(std::fs::read_to_string(dir.join("cgroup.kill")).unwrap(), "1");
+        assert_eq!(
+            settle_ledger(&local),
+            1,
+            "an active budget is killed at shutdown"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("cgroup.kill")).unwrap(),
+            "1"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -553,14 +588,19 @@ mod tests {
     async fn a_command_in_a_budget_runs_in_its_slice_and_an_oom_is_settled_alone() {
         let _serial = LEDGER_TESTS.lock().await;
         // 70% of a 320 MB "machine", or its 32 MB floor when other tests hold the budget.
-        let Some(budget) = budgeted(320_000_000) else { return };
+        let Some(budget) = budgeted(320_000_000) else {
+            return;
+        };
         assert!((32_000_000..=224_000_000).contains(&budget.limit()));
         let mut command = tokio::process::Command::new("/bin/sh");
         command.args(["-c", "cat /proc/self/cgroup"]);
         budget.join_on_exec(&mut command);
         let output = command.output().await.unwrap();
         let cgroup = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert!(cgroup.contains(&budget.name), "the child ran in the slice: {cgroup}");
+        assert!(
+            cgroup.contains(&budget.name),
+            "the child ran in the slice: {cgroup}"
+        );
         assert!(!budget.outcome().oom_killed);
 
         // Test the hard limit in this disposable slice. MemoryHigh throttling
@@ -593,7 +633,9 @@ mod tests {
     #[tokio::test]
     async fn stopping_a_budget_kills_what_is_left_and_removes_the_slice() {
         let _serial = LEDGER_TESTS.lock().await;
-        let Some(budget) = budgeted(64_000_000_000) else { return };
+        let Some(budget) = budgeted(64_000_000_000) else {
+            return;
+        };
         let mut command = tokio::process::Command::new("/bin/sleep");
         command.arg("60");
         budget.join_on_exec(&mut command);

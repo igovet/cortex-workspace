@@ -131,7 +131,10 @@ pub(super) fn carried(store: &Store, i: &Identity, args: &Value) -> CoreResult<V
         .filter_map(|text| serde_json::from_str::<Vec<Value>>(text).ok())
         .flatten()
         .collect();
-    let submitted = args["findings"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let submitted = args["findings"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     Ok(dropped(&prior, submitted))
 }
 
@@ -164,7 +167,8 @@ mod tests {
     #[test]
     fn a_retry_that_keeps_or_widens_the_finding_carries_nothing() {
         let prior = vec![compact(&finding("old", "src/a.rs")).unwrap()];
-        let kept = [json!({"node":"old","files":["src/a.rs","src/c.rs"],"cross_cutting":true,"fix":"x"})];
+        let kept =
+            [json!({"node":"old","files":["src/a.rs","src/c.rs"],"cross_cutting":true,"fix":"x"})];
         assert!(dropped(&prior, &kept).is_empty());
         // A different node that names the same file still covers it.
         assert!(dropped(&prior, &[finding("other", "src/a.rs")]).is_empty());

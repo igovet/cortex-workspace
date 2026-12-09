@@ -4,6 +4,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 const root = process.cwd(), scratch = process.env.WEBDEV_SCRATCH;
 if (!scratch || !process.env.WEBDEV_SOCKET) throw new Error("private run required");
@@ -57,7 +58,11 @@ function rpc(method, params) {
 let origin;
 const plugin = {name:"private-webdev-bridge", configureServer(server) {
   server.middlewares.use((req, _res, next) => {
-    if (req.url === "/" && req.headers.accept?.includes("text/html")) req.url = "/web-dev.html";
+    const path = req.url?.split("?")[0];
+    if (req.method === "GET" && req.headers.accept?.includes("text/html")
+        && (path === "/" || path?.startsWith("/m/") || path?.startsWith("/settings/"))) {
+      req.url = "/web-dev.html";
+    }
     next();
   });
   // Existing no-engine UI fixture: no private bridge access or real worker delivery.
@@ -98,8 +103,19 @@ const plugin = {name:"private-webdev-bridge", configureServer(server) {
     } catch (e) { res.writeHead(400,{"content-type":"application/json"}); res.end(JSON.stringify({error:String(e.message || "request failed")})); }
   });
 }};
-const project = await rpc("projects.register", {root:resolve(scratch,"projects/example"), displayName:"Web development"});
-await rpc("projects.activate", {projectId:project.projectId});
+const project = process.env.WEBDEV_PROJECT_ID
+  ? {projectId: process.env.WEBDEV_PROJECT_ID}
+  : await rpc("projects.register", {root:resolve(process.env.WEBDEV_PROJECT_ROOT || resolve(scratch,"projects/example")), displayName:"Web development"});
+const projectRef = {projectId:project.projectId};
+if (!(await rpc("projects.status",projectRef)).ready) {
+  try { await rpc("projects.activate",projectRef); }
+  catch (error) { if (error.message !== "project_activation_running") throw error; }
+  const deadline=Date.now()+30000;
+  while (!(await rpc("projects.status",projectRef)).ready) {
+    if (Date.now() >= deadline) throw Error("Disposable project activation timed out");
+    await delay(100);
+  }
+}
 const server = await createServer({configFile:resolve(root,"packages/workspace-ui/vite.config.ts"), plugins:[plugin], server:{host:"127.0.0.1", port:0, strictPort:false}});
 await server.listen();
 const address = server.httpServer.address();

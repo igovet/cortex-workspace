@@ -585,8 +585,8 @@ export function MessageComposer(props: MessageComposerProps) {
   // While an input method composes, the field draws its own text (with the composition's underline) over the Markdown layer.
   const [composing, setComposing] = createSignal(false);
   createTabRetention(() => composing() || props.files.busy() || props.mic.on());
-  // The focused field paints its own text and caret, with non-text decorations behind it.
-  const [editing, setEditing] = createSignal(false);
+  // Focus never changes the presentation: focused or not, the Markdown layer draws the text and the field only the caret and
+  // selection over it, so nothing reflows when the field gains or loses focus.
   const [savingPaste, setSavingPaste] = createSignal(false);
   createTabRetention(savingPaste);
   let mounted = true;
@@ -701,7 +701,7 @@ export function MessageComposer(props: MessageComposerProps) {
     <AttachChips files={props.files.files()} onRemove={props.files.remove} open />
     <Show when={offWithDraft()}><div id={offId} class="mc-effect">{off()}</div></Show>
     {/* The field is the one source of the text; the layer under it only shows that text's Markdown (markdown-field.tsx). */}
-    <div class="mc-field" data-composing={composing() ? "" : undefined} data-editing={editing() ? "" : undefined} data-large={large() ? "" : undefined}>
+    <div class="mc-field" data-composing={composing() ? "" : undefined} data-large={large() ? "" : undefined}>
     <MarkdownMirror text={props.text} field={() => field} slash={props.suggest ? suggest.slashKind : undefined} />
     <textarea id={fieldId} aria-label={props.label} aria-describedby={offWithDraft() ? offId : undefined} placeholder={off() ?? props.placeholder} disabled={!!off()}
       on:beforeinput={e => {
@@ -713,7 +713,7 @@ export function MessageComposer(props: MessageComposerProps) {
         setTimeout(() => { insertFence(complete); }, 0);
       }}
       onInput={e => { props.onText(e.currentTarget.value); suggest.onInput(); }} onKeyDown={onKey}
-      onKeyUp={e => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) suggest.onCaret(); }} onClick={() => suggest.onCaret()} onFocus={() => setEditing(true)} onBlur={() => { setEditing(false); suggest.close(); }}
+      onKeyUp={e => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) suggest.onCaret(); }} onClick={() => suggest.onCaret()} onBlur={() => suggest.close()}
       onCompositionStart={() => { setComposing(true); suggest.onCompositionStart(); }} onCompositionEnd={() => { setComposing(false); suggest.onCompositionEnd(); }}
       aria-autocomplete={props.suggest ? "list" : undefined} aria-controls={suggest.activeId() ? suggest.listId : undefined} aria-activedescendant={suggest.activeId()}
       ref={el => {

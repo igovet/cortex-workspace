@@ -170,7 +170,7 @@ export const tookText = (ms: number) => {
   return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
 };
 
-type Step = { sequence: number; text: string; kind: string; at: number | null; error?: boolean; args?: string; output?: string; code?: string; diff?: unknown; toolCallRef?: string; command?: { state: string } | null };
+type Step = { sequence: number; text: string; kind: string; at: number | null; error?: boolean; args?: string; output?: string; code?: string; diff?: unknown; toolCallRef?: string; command?: { state: string; tail?: string } | null };
 /** One recorded activity as a step row. */
 export function viewOfActivity(rec: Step): StepView {
   // The recorded code can carry the role in front of the call's name as the title does.
@@ -227,6 +227,17 @@ export const isFoldedStep = (a: Pick<Step, "kind" | "text" | "code">) => ["tool"
 export const detailFailed = (d: DisplayStep | null) => d?.status === "failed" || !!d?.failure?.trim();
 export const stepFailed = (a: Pick<Step, "error" | "args" | "command">) => a.error === true || a.command?.state === "failed" || detailFailed(displayStep(a.args));
 
+/** A command receipt without any input, output, tail, or outcome is only a
+ * transport status update. It must not be presented as a completed `Ran`
+ * command, because that invents work the service did not record. Running and
+ * failed/stopped receipts remain visible so their state can be explained. */
+export const isEmptyCommandActivity = (a: Pick<Step, "text" | "code" | "args" | "output" | "command" | "diff" | "toolCallRef">) => {
+  const command = a.command;
+  if (!command || ["running", "stopping", "failed", "stopped"].includes(command.state)) return false;
+  return !a.text?.trim() && !a.code?.trim() && !a.args?.trim() && !a.output?.trim()
+    && !command.tail?.trim() && !a.diff && !a.toolCallRef;
+};
+
 export type FeedRun<A> = { items: A[]; views: StepView[]; text: string; loading: boolean };
 export type FeedItem<A> = { key: string; item: A } | { key: string; run: FeedRun<A> };
 // A call's row, made from its first and its latest update, is the same object while those two are, so a streamed update to
@@ -281,6 +292,7 @@ export function feedOf<A extends Step>(list: readonly A[], runIds?: Map<number, 
     run = [];
   };
   for (const a of list) {
+    if (isEmptyCommandActivity(a)) continue;
     if (isHiddenActivity(a, showPlumbing)) continue;
     if (isFoldedStep(a)) { run.push(a); continue; }
     flush();

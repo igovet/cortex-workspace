@@ -98,12 +98,17 @@ impl Server {
             Err(reason) => {
                 let server = Self::assemble(child, 0, password, logs, stderr, lines, deadline);
                 // The process never listened: report why, and still stop it.
-                server.close().await.map_err(|_| "machine_outcome_unknown".to_owned())?;
+                server
+                    .close()
+                    .await
+                    .map_err(|_| "machine_outcome_unknown".to_owned())?;
                 return Err(reason);
             }
         };
         logs.row("server_listening", json!({"loopback":true}));
-        Ok(Self::assemble(child, port, password, logs, stderr, lines, deadline))
+        Ok(Self::assemble(
+            child, port, password, logs, stderr, lines, deadline,
+        ))
     }
     fn assemble(
         child: Child,
@@ -154,7 +159,8 @@ impl Server {
             Ok(Ok(_)) => Err(protocol()),
             Ok(Err(reason)) => Err(reason),
             Err(_) => {
-                self.logs.row("timeout", json!({"target":target.split('?').next()}));
+                self.logs
+                    .row("timeout", json!({"target":target.split('?').next()}));
                 Err(timeout())
             }
         }
@@ -244,7 +250,10 @@ fn parse_response(raw: &[u8], closed: bool) -> std::result::Result<Option<(u16, 
     let mut lines = head.split("\r\n");
     let status = lines
         .next()
-        .and_then(|l| l.strip_prefix("HTTP/1.1 ").or_else(|| l.strip_prefix("HTTP/1.0 ")))
+        .and_then(|l| {
+            l.strip_prefix("HTTP/1.1 ")
+                .or_else(|| l.strip_prefix("HTTP/1.0 "))
+        })
         .and_then(|l| l.split(' ').next())
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(protocol)?;
@@ -301,9 +310,8 @@ fn decode_chunked(mut rest: &[u8]) -> std::result::Result<Option<Vec<u8>>, Strin
 /// Whether `/api/agent` lists Cortex's primary agent (configuration applied).
 fn offers_agent(agents: &Value) -> bool {
     agents["data"].as_array().is_some_and(|list| {
-        list.iter().any(|a| {
-            a["id"] == oc::AGENT && a["mode"] == "primary" && a["hidden"] != true
-        })
+        list.iter()
+            .any(|a| a["id"] == oc::AGENT && a["mode"] == "primary" && a["hidden"] != true)
     })
 }
 
@@ -331,11 +339,13 @@ pub(super) async fn read(
         }
         if waited.elapsed() >= AGENT_WAIT {
             // Models alone cannot establish that Cortex's required agent is usable.
-            return Err(if agents["data"].as_array().is_some_and(|a| !a.is_empty()) {
-                "opencode_cortex_mode_not_advertised".into()
-            } else {
-                timeout()
-            });
+            return Err(
+                if agents["data"].as_array().is_some_and(|a| !a.is_empty()) {
+                    "opencode_cortex_mode_not_advertised".into()
+                } else {
+                    timeout()
+                },
+            );
         }
         tokio::time::sleep(POLL).await;
     }
@@ -383,7 +393,10 @@ pub(super) fn from_api(
         }
         let value = format!("{provider}/{id}");
         let provider_name = names.get(provider).copied().unwrap_or(provider);
-        let name = model["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+        let name = model["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
         let mut efforts: Vec<String> = model["variants"]
             .as_array()
             .map(|v| {

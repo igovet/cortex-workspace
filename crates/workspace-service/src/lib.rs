@@ -31,7 +31,6 @@ pub async fn maintenance_worker(state: &Path, id: &str) -> io::Result<()> {
 }
 mod external_job_artifact;
 mod native_access;
-mod native_workflow_dispatch;
 #[cfg(test)]
 mod native_account_fixture;
 mod native_activity;
@@ -43,15 +42,15 @@ mod native_cargo;
 mod native_change_set;
 #[doc(hidden)]
 pub mod native_codex_runtime;
+#[doc(hidden)]
+pub mod native_command_budget;
+pub mod native_command_credential;
 mod native_command_handles;
 mod native_command_live;
 mod native_command_sandbox;
 mod native_command_scope;
 #[doc(hidden)]
-pub mod native_command_budget;
-#[doc(hidden)]
 pub mod native_command_supervisor;
-pub mod native_command_credential;
 mod native_commands;
 mod native_context_tools;
 mod native_controls;
@@ -63,6 +62,8 @@ mod native_git_setup;
 mod native_history_follow;
 mod native_instructions;
 pub mod native_mcp;
+mod native_npm_verification;
+mod native_opencode_permission;
 mod native_output_index;
 #[cfg(feature = "test-observations")]
 mod native_outside_test_gate;
@@ -70,6 +71,7 @@ mod native_owner_controls;
 mod native_owner_decisions;
 mod native_shared_verification;
 mod native_visual_evidence;
+mod native_workflow_dispatch;
 mod owner_command_output;
 mod owner_edit_diff;
 // Owner actions: access a task lacks (a login, a token, sudo), resolved by the owner.
@@ -85,11 +87,11 @@ mod native_publication_language;
 mod native_recovery;
 mod native_related;
 mod native_release_verification;
-mod native_route_request;
 mod native_resources;
 mod native_results;
 mod native_review_delivery;
 mod native_route_hold;
+mod native_route_request;
 pub mod native_routes;
 pub mod native_runtime;
 mod native_sandbox;
@@ -111,8 +113,8 @@ mod release_discovery;
 mod release_failure_log;
 mod release_verification;
 mod remote;
-pub mod service_tmp;
 pub mod remote_policy;
+pub mod service_tmp;
 mod session_bus;
 pub mod short_text_engine;
 pub mod side_chat_files;
@@ -1216,7 +1218,8 @@ impl Service {
         let mut connections = JoinSet::new();
         let supervisor = tokio::spawn(self.clone().supervise());
         // Native projects have no child queue loop; this plans and runs their sprints.
-        let native_sprints = (!self.seeded_native).then(|| tokio::spawn(self.clone().native_sprints()));
+        let native_sprints =
+            (!self.seeded_native).then(|| tokio::spawn(self.clone().native_sprints()));
         let (retention_stop, stop_retention) = watch::channel(());
         let retention = tokio::spawn(self.clone().storage_retention(stop_retention, wall_clock));
         let result = loop {

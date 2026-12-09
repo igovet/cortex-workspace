@@ -134,7 +134,9 @@ async fn empty_storage_does_not_connect_and_saved_pair_uses_the_loopback_tunnel(
                     }
                 }
                 Event::MachineReadsStarted { .. } => {}
-                Event::MachineReadsFinished { registry_read: true } => break,
+                Event::MachineReadsFinished {
+                    registry_read: true,
+                } => break,
                 _ => panic!("unexpected startup state, error or scoped read"),
             }
         }

@@ -576,7 +576,10 @@ mod tests {
         assert!(owner_root(&root.join("project/src/.tmp/config/cortex"), &root).is_err());
         fs::create_dir_all(root.join("project/.tmp/command-2/inner/.git")).unwrap();
         assert!(matches!(
-            owner_root(&root.join("project/.tmp/command-2/inner/config/cortex"), &root),
+            owner_root(
+                &root.join("project/.tmp/command-2/inner/config/cortex"),
+                &root
+            ),
             Err(CoreError::Refused("connection_storage_under_project"))
         ));
         fs::remove_dir_all(root).unwrap();

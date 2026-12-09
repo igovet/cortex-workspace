@@ -18,12 +18,15 @@ import { KitIconButton } from "../kit/controls/index.slint";
 import { KitWindow, KitPanelGrip, KitTabStrip, KitTab } from "../kit/overlays/index.slint";
 import { KitPane, KitPanePresentation, KitPanelRules, KitPanelHost, KitEdgeSheet, KitStackPage,
          KitPanelDock } from "../kit/panels/index.slint";
-import { ShellIcons } from "icons.slint";
+import { ShellIcons, ShellGlyph } from "icons.slint";
 import { ShellPage, ShellBand, ShellNavItem, ShellFact, ShellKv, ShellSidebar, ShellInspector,
          ShellDetail, ShellStrip, ShellPageArea } from "parts.slint";
-import { ShellTitleBand, ShellCompactBand } from "title-band.slint";
-import { ShellSideKind, ShellSideRow } from "sidebar.slint";
+import { ShellTitleBand } from "title-band.slint";
+import { ShellSideKind, ShellSideRow, ShellBareIcon } from "sidebar.slint";
+import { StatusKind, StatusStyles } from "../status.slint";
 import { ShellStartup, ShellStartupState } from "startup.slint";
+import { ConvView, ConvItem, BoardView, BoardColumn, BoardCard, HomeView, HomeNeed,
+         HomeProject, SettingsView } from "../screens/index.slint";
 
 export { ShellPage, ShellBand, ShellNavItem, ShellFact, ShellKv, ShellSideKind, ShellSideRow,
          ShellStartupState }
@@ -41,23 +44,55 @@ component ShellMain inherits Rectangle {
     in property <bool> touch-layout;
     in property <[KitTab]> tabs;
     in property <string> active-tab;
+    // The phone frame has no tab strip (phone.css: "No tabs, window buttons or drag region").
+    in property <bool> show-tabs: true;
     in property <bool> in-view: true;
     // Scroll requests from the window (a tab shown again goes back to where it was).
     in property <int> scroll-serial;
     in property <length> scroll-target;
+    // The Conversation page's facts and feed rows (screens/conversation).
+    in property <ConvView> conversation;
+    in property <[ConvItem]> conversation-items;
+    in property <int> question-focus-request;
+    // The Board page's facts, columns and cards (screens/board).
+    in property <BoardView> board;
+    in property <[BoardColumn]> board-columns;
+    in property <[BoardCard]> board-cards;
+    in property <string> board-focus-key;
+    in property <int> board-focus-serial;
+    // Home's lists (screens/home).
+    in property <HomeView> home;
+    in property <[HomeNeed]> home-needs;
+    in property <[HomeProject]> home-projects;
+    // The Settings page's values (screens/settings) and the machine they are for.
+    in property <SettingsView> settings;
+    in property <string> machine-name;
+    in property <bool> connected;
     out property <length> page-offset: page-area.offset;
+    out property <bool> question-focused: page-area.question-focused;
+    out property <bool> page-switching: page-area.switching;
     callback home-requested();
     callback band-action-requested();
     callback tab-selected(string);
     callback tab-close-requested(string);
     callback tab-move-requested(string, int);
     callback tab-new-requested();
+    callback conversation-item-exited(string);
+    callback question-option-selected(int);
+    callback board-card-opened(string);
+    callback board-card-moved(string, int, int);
+    callback board-card-measured(string, int);
+    callback board-archive-requested();
+    callback home-need-opened(string);
+    callback home-project-opened(string);
+    callback home-inbox-requested();
+    callback settings-retry-requested();
 
     changed scroll-serial => { page-area.scroll-to(root.scroll-target); }
 
     background: Theme.canvas;
     VerticalLayout {
-        KitTabStrip {
+        if root.show-tabs: KitTabStrip {
             tabs: root.tabs;
             active-id: root.active-tab;
             touch-layout: root.touch-layout;
@@ -79,84 +114,194 @@ component ShellMain inherits Rectangle {
             title: root.page-title;
             message: root.page-message;
             touch-layout: root.touch-layout;
+            in-view: root.in-view;
+            conversation: root.conversation;
+            conversation-items: root.conversation-items;
+            question-focus-request: root.question-focus-request;
+            board: root.board;
+            board-columns: root.board-columns;
+            board-cards: root.board-cards;
+            board-focus-key: root.board-focus-key;
+            board-focus-serial: root.board-focus-serial;
+            home: root.home;
+            home-needs: root.home-needs;
+            home-projects: root.home-projects;
+            settings: root.settings;
+            machine-name: root.machine-name;
+            connected: root.connected;
+            settings-retry-requested => { root.settings-retry-requested(); }
             home-requested => { root.home-requested(); }
+            home-need-opened(key) => { root.home-need-opened(key); }
+            home-project-opened(key) => { root.home-project-opened(key); }
+            home-inbox-requested => { root.home-inbox-requested(); }
+            conversation-item-exited(key) => { root.conversation-item-exited(key); }
+            question-option-selected(index) => { root.question-option-selected(index); }
+            board-card-opened(key) => { root.board-card-opened(key); }
+            board-card-moved(key, dx, dy) => { root.board-card-moved(key, dx, dy); }
+            board-card-measured(key, lines) => { root.board-card-measured(key, lines); }
+            board-archive-requested => { root.board-archive-requested(); }
         }
     }
 }
 
-// The phone frame's conversation page toolbar: Back and Forward through the address
-// history and the two panel toggles, at touch size.
-component ShellPhoneBar inherits Rectangle {
+// The phone frame's one title band (PhoneBar in frame.tsx, phone.css `.ws-phonebar`,
+// sidebar-e.css): 56 px on the canvas with its bottom line, 4 px in, no gaps. Menu (the
+// stack's way back to its first page, the sidebar: owner-approved deviation 9), Back
+// through the address history when there is somewhere to go and the page is not a top
+// page, the title (16 px, 600) over its status (12 px; the accent while it waits on the
+// owner), then Details (the Inspector, or the work panel on a task), and More, which
+// the native app has no menu for yet. 44 px controls with 16 px icons. No tabs, window
+// buttons or drag region.
+component ShellPhoneHeader inherits Rectangle {
+    in property <string> title;
+    in property <string> status;
+    in property <bool> status-warn;
     in property <bool> can-go-back;
-    in property <bool> can-go-forward;
+    // On a task the Details control opens the work panel.
+    in property <bool> task;
     // Focus requests from the window: a pane whose page closed gives focus back to
-    // the toggle that opened it.
+    // the control that opened it.
     in property <int> focus-serial;
     in property <KitPane> focus-pane;
+    callback menu-requested();
     callback back-requested();
-    callback forward-requested();
-    callback inspector-toggled();
-    callback detail-toggled();
+    callback details-requested();
 
     changed focus-serial => {
-        if (root.focus-pane == KitPane.inspector) { inspector.focus-control(); }
-        if (root.focus-pane == KitPane.detail) { detail.focus-control(); }
+        if (root.focus-pane == KitPane.inspector || root.focus-pane == KitPane.detail) {
+            details.focus-control();
+        }
     }
 
-    height: Metrics.touch-button + 8px;
+    height: Metrics.stack-bar-height;
     background: Theme.canvas;
     accessible-role: groupbox;
-    accessible-label: "Page actions";
+    accessible-label: "Title bar";
     HorizontalLayout {
         padding-left: 4px;
         padding-right: 4px;
-        spacing: 4px;
+        spacing: 0px;
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
-            KitIconButton {
-                width: self.height;
+            ShellBareIcon {
+                label: "Menu";
+                icon: ShellIcons.panel-left;
+                size: Metrics.touch-target;
+                activated => { root.menu-requested(); }
+            }
+        }
+        if root.can-go-back: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ShellBareIcon {
                 label: "Back";
-                icon-path: ShellIcons.back;
-                enabled: root.can-go-back;
-                touch-layout: true;
+                icon: ShellIcons.arrow-left;
+                box: 24;
+                line: 1.6;
+                size: Metrics.touch-target;
                 activated => { root.back-requested(); }
             }
         }
         VerticalLayout {
             alignment: center;
-            horizontal-stretch: 0;
-            KitIconButton {
-                width: self.height;
-                label: "Forward";
-                icon-path: ShellIcons.forward;
-                enabled: root.can-go-forward;
-                touch-layout: true;
-                activated => { root.forward-requested(); }
+            horizontal-stretch: 1;
+            padding-left: 4px;
+            Text {
+                text: root.title;
+                font-family: Typography.ui-family;
+                font-size: Typography.reading-size;
+                font-weight: Typography.group-weight;
+                color: Theme.text;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+                accessible-label: self.text;
+            }
+            if root.status != "": Text {
+                text: root.status;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: root.status-warn ? Theme.accent : Theme.secondary;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+                accessible-label: self.text;
             }
         }
-        Rectangle { horizontal-stretch: 1; }
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
-            detail := KitIconButton {
-                width: self.height;
-                label: "Work panel";
-                icon-path: ShellIcons.panel-bottom;
-                touch-layout: true;
-                activated => { root.detail-toggled(); }
+            details := ShellBareIcon {
+                label: root.task ? "Work panel" : "Details";
+                icon: ShellIcons.panel-right;
+                size: Metrics.touch-target;
+                activated => { root.details-requested(); }
             }
         }
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
-            inspector := KitIconButton {
-                width: self.height;
-                label: "Inspector";
-                icon-path: ShellIcons.panel-right;
-                touch-layout: true;
-                activated => { root.inspector-toggled(); }
+            ShellBareIcon {
+                label: root.task ? "Task actions" : "More actions";
+                icon: ShellIcons.more;
+                size: Metrics.touch-target;
+                enabled: false;
+                disabled-reason: root.task ? "Task actions are not in the native app yet."
+                    : "More actions are not in the native app yet.";
             }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.line;
+    }
+}
+
+// The sidebar page's head on the phone (PhoneDrawerHead in frame.tsx, sidebar-e.css
+// `.ws-drawer .ws-machine-m`): the faint monitor, the machine's name at 600 and its
+// connection word at the end, and the faint chooser mark; the native app has one
+// machine, so it opens no chooser. The approved stack bar's height (deviation 9).
+component ShellPhoneDrawerHead inherits Rectangle {
+    in property <string> machine-name;
+    in property <bool> connected;
+
+    height: Metrics.stack-bar-height;
+    background: Theme.sidebar;
+    accessible-role: AccessibleRole.text;
+    accessible-label: "Machines. " + root.machine-name + ", " + (root.connected ? "Connected" : "Offline");
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ShellGlyph { icon: ShellIcons.monitor; ink: Theme.muted; }
+        }
+        Text {
+            text: root.machine-name;
+            font-family: Typography.ui-family;
+            font-size: Typography.ui-size;
+            font-weight: Typography.group-weight;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        Text {
+            text: root.connected ? "Connected" : "Offline";
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            color: StatusStyles.for-kind(root.connected ? StatusKind.okay : StatusKind.idle).color;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+            accessible-role: none;
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ShellGlyph { icon: ShellIcons.chevrons-v; size: 14px; ink: Theme.muted; }
         }
     }
     Rectangle {
@@ -180,6 +325,16 @@ export component ShellWindow inherits KitWindow {
     in property <string> page-title: "Home";
     in property <string> page-message;
     in property <string> crumb: "Home";
+    // A task's or sprint's project before its title in the place, the task's checkout
+    // chip (a branch name in the mono face) and whether the task's menu shows.
+    in property <string> crumb-project;
+    in property <string> chip;
+    in property <bool> chip-mono;
+    in property <bool> task-menu;
+    // The Settings pages are on view: the sidebar foot's Settings is the current page.
+    in property <bool> settings-current;
+    // The phone title band's Back: there is history and the page is not a top page.
+    in property <bool> phone-back;
     in property <[ShellFact]> facts;
     in property <bool> can-go-back;
     in property <bool> can-go-forward;
@@ -196,6 +351,49 @@ export component ShellWindow inherits KitWindow {
     in property <string> active-tab;
     // How far the page of the tab on view is scrolled.
     out property <length> page-offset;
+
+    // The task Conversation page (ShellPage.conversation): its facts and its feed rows.
+    // The host sets the rows model once and updates it in place, so rows animate only
+    // when they are inserted, removed or moved.
+    in property <ConvView> conversation;
+    in property <[ConvItem]> conversation-items;
+    // Whether an option of the open question card has keyboard focus.
+    out property <bool> question-focused;
+    // A feed row finished its exit (MotionListModel::finish_exit); an option was chosen.
+    callback conversation-item-exited(string);
+    callback question-option-selected(int);
+
+    // The machine Board page (ShellPage.board): its facts, columns and cards. The host
+    // sets the cards model once and updates its rows in place, so a card keeps its
+    // identity and crosses between columns. `board-focus-key` names the card that takes
+    // keyboard focus each time `board-focus-serial` changes.
+    in property <BoardView> board;
+    in property <[BoardColumn]> board-columns;
+    in property <[BoardCard]> board-cards;
+    in property <string> board-focus-key;
+    in property <int> board-focus-serial;
+    // A card (by task id) was opened or asked to move focus by (columns, rows); the
+    // Archive strip was opened.
+    callback board-card-opened(string);
+    callback board-card-moved(string, int, int);
+    callback board-card-measured(string, int);
+    callback board-archive-requested();
+
+    // Home (ShellPage.home): the Needs you lines and the project lines. A line (by its
+    // key) was opened, or the Inbox link.
+    in property <HomeView> home;
+    in property <[HomeNeed]> home-needs;
+    in property <[HomeProject]> home-projects;
+    callback home-need-opened(string);
+    callback home-project-opened(string);
+    callback home-inbox-requested();
+    // The Orchestration settings' Defaults page (ShellPage.settings): its values, and
+    // Try again after a failed read.
+    in property <SettingsView> settings;
+    callback settings-retry-requested();
+    // The page on view is fading in after a page switch (for tests and the harness).
+    out property <bool> page-switching: host.phone ? phone-main-switching : main.page-switching;
+    private property <bool> phone-main-switching;
 
     // The startup screen covers everything until the frame is built (startup.tsx).
     in property <bool> framed: true;
@@ -248,6 +446,8 @@ export component ShellWindow inherits KitWindow {
     callback forward-requested();
     callback home-requested();
     callback nav-requested(string);
+    // The sidebar foot's Settings.
+    callback settings-requested();
     callback next-action-requested();
     callback band-action-requested();
     // The user resized the sidebar (grip release or keyboard); persist the width.
@@ -274,6 +474,9 @@ export component ShellWindow inherits KitWindow {
     public function dismiss-sheet() { host.dismiss-sheet(); }
     public function stack-back() { host.back(); }
     public function focus-grip() { grip.focus-control(); }
+    // Moves keyboard focus to the open question card's first option.
+    public function focus-question() { root.question-focus-request += 1; }
+    private property <int> question-focus-request;
 
     // Focus requests to the phone page toolbar (it lives inside a conditional page).
     private property <int> focus-serial;
@@ -353,7 +556,13 @@ export component ShellWindow inherits KitWindow {
                 sidebar-docked: host.sidebar-docked;
                 machine-name: root.machine-name;
                 connected: root.connected;
+                crumb-project: root.crumb-project;
                 crumb: root.crumb;
+                chip: root.chip;
+                chip-mono: root.chip-mono;
+                task-menu: root.task-menu;
+                inspector-open: host.inspector-open;
+                detail-open: host.detail-open;
                 facts: root.facts;
                 can-go-back: root.can-go-back;
                 can-go-forward: root.can-go-forward;
@@ -370,13 +579,6 @@ export component ShellWindow inherits KitWindow {
                 sidebar-toggled => { host.toggle(KitPane.sidebar); }
                 inspector-toggled => { host.toggle(KitPane.inspector); }
                 detail-toggled => { host.toggle(KitPane.detail); }
-            }
-            if host.phone && root.frameless: ShellCompactBand {
-                maximized: root.window-maximized;
-                minimize-requested => { root.minimize-requested(); }
-                maximize-requested => { root.maximize-requested(); }
-                close-requested => { root.close-requested(); }
-                drag-requested => { root.drag-requested(); }
             }
 
             body := Rectangle {
@@ -400,6 +602,8 @@ export component ShellWindow inherits KitWindow {
                                 view-id: root.sidebar-view;
                                 touch-layout: root.touch-device;
                                 in-view: host.sidebar-docked && !host.phone;
+                                settings-current: root.settings-current;
+                                settings-requested => { root.settings-requested(); }
                                 nav-requested(id) => { root.nav-requested(id); }
                                 row-activated(i) => { root.side-row-activated(i); }
                                 row-toggled(i) => { root.side-row-toggled(i); }
@@ -419,7 +623,32 @@ export component ShellWindow inherits KitWindow {
                             in-view: !host.phone;
                             scroll-serial: root.scroll-serial;
                             scroll-target: root.scroll-target;
+                            conversation: root.conversation;
+                            conversation-items: root.conversation-items;
+                            question-focus-request: root.question-focus-request;
+                            board: root.board;
+                            board-columns: root.board-columns;
+                            board-cards: root.board-cards;
+                            board-focus-key: root.board-focus-key;
+                            board-focus-serial: root.board-focus-serial;
+                            home: root.home;
+                            home-needs: root.home-needs;
+                            home-projects: root.home-projects;
+                            home-need-opened(key) => { root.home-need-opened(key); }
+                            home-project-opened(key) => { root.home-project-opened(key); }
+                            home-inbox-requested => { root.home-inbox-requested(); }
+                            settings: root.settings;
+                            machine-name: root.machine-name;
+                            connected: root.connected;
+                            settings-retry-requested => { root.settings-retry-requested(); }
                             changed page-offset => { if (!host.phone) { root.page-offset = self.page-offset; } }
+                            changed question-focused => { if (!host.phone) { root.question-focused = self.question-focused; } }
+                            conversation-item-exited(key) => { root.conversation-item-exited(key); }
+                            question-option-selected(index) => { root.question-option-selected(index); }
+                            board-card-opened(key) => { root.board-card-opened(key); }
+                            board-card-moved(key, dx, dy) => { root.board-card-moved(key, dx, dy); }
+                            board-card-measured(key, lines) => { root.board-card-measured(key, lines); }
+                            board-archive-requested => { root.board-archive-requested(); }
                             home-requested => { root.home-requested(); }
                             band-action-requested => { root.band-action-requested(); }
                             tab-selected(id) => { root.tab-selected(id); }
@@ -483,6 +712,11 @@ export component ShellWindow inherits KitWindow {
                         view-id: root.sidebar-view;
                         touch-layout: root.touch-device;
                         edge-line: false;
+                        settings-current: root.settings-current;
+                        settings-requested => {
+                            root.settings-requested();
+                            host.dismiss-sheet();
+                        }
                         nav-requested(id) => {
                             root.nav-requested(id);
                             host.dismiss-sheet();
@@ -509,44 +743,68 @@ export component ShellWindow inherits KitWindow {
                     KitStackPage {
                         title: "Workspace";
                         can-go-back: false;
+                        custom-bar: true;
                         shown: host.in-stack(KitPane.sidebar);
                         safe-top: root.frameless ? 0px : Metrics.phone-safe-top;
                         safe-bottom: root.frameless ? 0px : Metrics.phone-safe-bottom;
-                        ShellSidebar {
-                            items: root.nav-items;
-                            rows: root.side-rows;
-                            view-id: root.sidebar-view;
-                            touch-layout: true;
-                            edge-line: false;
-                            in-view: host.in-stack(KitPane.sidebar);
-                            nav-requested(id) => {
-                                root.nav-requested(id);
-                                host.open(KitPane.conversation);
+                        VerticalLayout {
+                            ShellPhoneDrawerHead {
+                                machine-name: root.machine-name;
+                                connected: root.connected;
                             }
-                            row-activated(i) => {
-                                root.side-row-activated(i);
-                                host.open(KitPane.conversation);
+                            ShellSidebar {
+                                items: root.nav-items;
+                                rows: root.side-rows;
+                                view-id: root.sidebar-view;
+                                touch-layout: true;
+                                edge-line: false;
+                                in-view: host.in-stack(KitPane.sidebar);
+                                settings-current: root.settings-current;
+                                settings-requested => {
+                                    root.settings-requested();
+                                    host.open(KitPane.conversation);
+                                }
+                                nav-requested(id) => {
+                                    root.nav-requested(id);
+                                    host.open(KitPane.conversation);
+                                }
+                                row-activated(i) => {
+                                    root.side-row-activated(i);
+                                    host.open(KitPane.conversation);
+                                }
+                                row-toggled(i) => { root.side-row-toggled(i); }
+                                view-selected(id) => { root.sidebar-view-selected(id); }
                             }
-                            row-toggled(i) => { root.side-row-toggled(i); }
-                            view-selected(id) => { root.sidebar-view-selected(id); }
                         }
                     }
                     KitStackPage {
                         title: root.page-title;
+                        custom-bar: true;
+                        bar-background: Theme.canvas;
                         shown: host.in-stack(KitPane.conversation);
                         safe-top: root.frameless ? 0px : Metrics.phone-safe-top;
                         safe-bottom: root.frameless ? 0px : Metrics.phone-safe-bottom;
                         back => { host.back(); }
                         VerticalLayout {
-                            ShellPhoneBar {
-                                can-go-back: root.can-go-back;
-                                can-go-forward: root.can-go-forward;
+                            ShellPhoneHeader {
+                                title: root.page-title;
+                                // The task's state: a waiting question (said in the composer's
+                                // head on the page), else the live status line.
+                                status: root.page != ShellPage.conversation ? ""
+                                    : root.conversation.team.waiting != "" ? root.conversation.team.waiting
+                                    : root.conversation.status.label;
+                                status-warn: root.page == ShellPage.conversation
+                                    && (root.conversation.team.waiting != ""
+                                        || root.conversation.status.status == StatusKind.warning);
+                                task: root.page == ShellPage.conversation;
+                                can-go-back: root.phone-back;
                                 focus-serial: root.focus-serial;
                                 focus-pane: root.focus-pane;
+                                menu-requested => { host.back(); }
                                 back-requested => { root.back-requested(); }
-                                forward-requested => { root.forward-requested(); }
-                                inspector-toggled => { host.open(KitPane.inspector); }
-                                detail-toggled => { host.open(KitPane.detail); }
+                                details-requested => {
+                                    host.open(root.page == ShellPage.conversation ? KitPane.detail : KitPane.inspector);
+                                }
                             }
                             ShellMain {
                                 page: root.page;
@@ -558,10 +816,37 @@ export component ShellWindow inherits KitWindow {
                                 touch-layout: true;
                                 tabs: root.tabs;
                                 active-tab: root.active-tab;
+                                show-tabs: false;
                                 in-view: host.in-stack(KitPane.conversation);
                                 scroll-serial: root.scroll-serial;
                                 scroll-target: root.scroll-target;
+                                conversation: root.conversation;
+                                conversation-items: root.conversation-items;
+                                question-focus-request: root.question-focus-request;
+                                board: root.board;
+                                board-columns: root.board-columns;
+                                board-cards: root.board-cards;
+                                board-focus-key: root.board-focus-key;
+                                board-focus-serial: root.board-focus-serial;
+                                home: root.home;
+                                home-needs: root.home-needs;
+                                home-projects: root.home-projects;
+                                home-need-opened(key) => { root.home-need-opened(key); }
+                                home-project-opened(key) => { root.home-project-opened(key); }
+                                home-inbox-requested => { root.home-inbox-requested(); }
+                                settings: root.settings;
+                                machine-name: root.machine-name;
+                                connected: root.connected;
+                                settings-retry-requested => { root.settings-retry-requested(); }
+                                changed page-switching => { root.phone-main-switching = self.page-switching; }
                                 changed page-offset => { root.page-offset = self.page-offset; }
+                                changed question-focused => { root.question-focused = self.question-focused; }
+                                conversation-item-exited(key) => { root.conversation-item-exited(key); }
+                                question-option-selected(index) => { root.question-option-selected(index); }
+                                board-card-opened(key) => { root.board-card-opened(key); }
+                                board-card-moved(key, dx, dy) => { root.board-card-moved(key, dx, dy); }
+                                board-card-measured(key, lines) => { root.board-card-measured(key, lines); }
+                                board-archive-requested => { root.board-archive-requested(); }
                                 home-requested => { root.home-requested(); }
                                 band-action-requested => { root.band-action-requested(); }
                                 tab-selected(id) => { root.tab-selected(id); }

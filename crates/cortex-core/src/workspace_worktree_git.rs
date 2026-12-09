@@ -19,6 +19,8 @@ use std::{
 
 #[path = "workspace_worktree_git/integration.rs"]
 pub(super) mod integration;
+#[path = "workspace_worktree_git/ordinary.rs"]
+pub(super) mod ordinary;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Worktree {
@@ -31,7 +33,26 @@ pub struct Worktree {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retained_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ordinary_baseline: Option<OrdinaryBaseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ordinary_target_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ordinary_target_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ordinary_batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ordinary_declared_scope: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     selected_common_identity: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum OrdinaryBaseline {
+    // The marker is deliberately invalid as an old path-to-fingerprint map.
+    // A downgraded binary therefore cannot mistake an omitted baseline for HEAD.
+    Journal { manifest_version: u32 },
+    Legacy(ordinary::Baseline),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,6 +514,11 @@ fn plan_checkout(
         path,
         branch,
         retained_head: selected_branch.map(|_| base_sha.clone()),
+        ordinary_baseline: None,
+        ordinary_target_ref: None,
+        ordinary_target_root: None,
+        ordinary_batch_id: None,
+        ordinary_declared_scope: None,
         base_sha,
         common,
         selected_common_identity,
@@ -643,7 +669,11 @@ impl Worktree {
 
     pub(crate) fn provision(&self, logical: &Path) -> CoreResult<Witness> {
         self.check_selected_branch(logical)?;
-        self.provision_prechecked(logical)
+        self.provision_prechecked(logical, true)
+    }
+
+    pub(super) fn provision_review(&self, logical: &Path) -> CoreResult<Witness> {
+        self.provision_prechecked(logical, false)
     }
 
     fn check_selected_branch(&self, logical: &Path) -> CoreResult<()> {
@@ -659,7 +689,7 @@ impl Worktree {
         Ok(())
     }
 
-    fn provision_prechecked(&self, logical: &Path) -> CoreResult<Witness> {
+    fn provision_prechecked(&self, logical: &Path, materialize: bool) -> CoreResult<Witness> {
         safe_parent(
             self.path
                 .parent()
@@ -720,19 +750,21 @@ impl Worktree {
             }
             return refuse("worktree_uncertain");
         }
-        let cmd = &mut git(&self.path);
-        neutralize_filters(&self.path, cmd)?;
-        checked(
-            git(&self.path)
-                .arg("--work-tree")
-                .arg(&self.path)
-                .args(["read-tree", self.initial_head()]),
-        )?;
-        checked(
-            cmd.arg("--work-tree")
-                .arg(&self.path)
-                .args(["checkout-index", "--all"]),
-        )?;
+        if materialize {
+            let cmd = &mut git(&self.path);
+            neutralize_filters(&self.path, cmd)?;
+            checked(
+                git(&self.path)
+                    .arg("--work-tree")
+                    .arg(&self.path)
+                    .args(["read-tree", self.initial_head()]),
+            )?;
+            checked(
+                cmd.arg("--work-tree")
+                    .arg(&self.path)
+                    .args(["checkout-index", "--all"]),
+            )?;
+        }
         if line(&self.path, &["rev-parse", "HEAD"])? != self.initial_head() {
             return refuse("worktree_uncertain");
         }
@@ -933,6 +965,58 @@ impl Worktree {
         self.remove_with_head(logical, witness, false).map(|_| ())
     }
 
+    /// The caller verified all entries against the retained review snapshot and
+    /// confirmed that the review engine can no longer reach this checkout.
+    pub(super) fn remove_review(&self, logical: &Path, witness: &Witness) -> CoreResult<()> {
+        self.verify_initial(logical, witness)?;
+        no_submounts(&self.path)?;
+        no_submounts(&witness.admin)?;
+        for entry in fs::read_dir(&witness.admin)? {
+            if !matches!(
+                entry?.file_name().to_str(),
+                Some("HEAD" | "commondir" | "gitdir" | "index" | "logs" | "refs")
+            ) {
+                return refuse("worktree_occupied");
+            }
+        }
+        let mut remove = git(logical);
+        neutralize_filters(logical, &mut remove)?;
+        checked(
+            remove
+                .args(["worktree", "remove", "--force", "--"])
+                .arg(&self.path),
+        )?;
+        if !absent(&self.path) || !absent(&witness.admin) {
+            return refuse("worktree_cleanup_unconfirmed");
+        }
+        check_branch_occupancy(logical, &self.branch, None)?;
+        checked(git(logical).args([
+            "update-ref",
+            "-d",
+            &format!("refs/heads/{}", self.branch),
+            &self.base_sha,
+        ]))?;
+        Ok(())
+    }
+
+    pub(super) fn review_cleanup_complete(
+        &self,
+        logical: &Path,
+        witness: &Witness,
+    ) -> CoreResult<bool> {
+        if git_path(logical, "--git-common-dir")? != self.common
+            || identity(&self.common, true)? != witness.common_identity
+            || !absent(&self.path)
+            || !absent(&witness.admin)
+            || worktree_registered_at(logical, &self.path)?
+        {
+            return Ok(false);
+        }
+        let reference = format!("refs/heads/{}", self.branch);
+        let status = run(git(logical).args(["show-ref", "--verify", "--quiet", &reference]))?;
+        Ok(status.status.code() == Some(1))
+    }
+
     pub(super) fn remove_with_head(
         &self,
         logical: &Path,
@@ -1065,7 +1149,7 @@ mod tests {
             &["update-ref", "refs/heads/dev", &advanced, &plan.base_sha],
         );
         assert_eq!(
-            plan.provision_prechecked(&root).unwrap_err().code(),
+            plan.provision_prechecked(&root, true).unwrap_err().code(),
             "worktree_branch_unavailable"
         );
         assert!(!plan.path.exists());
@@ -1085,7 +1169,7 @@ mod tests {
         );
         fs::write(occupied.join("file"), "owner change").unwrap();
         assert_eq!(
-            plan.provision_prechecked(&root).unwrap_err().code(),
+            plan.provision_prechecked(&root, true).unwrap_err().code(),
             "worktree_branch_occupied"
         );
         assert!(!plan.path.exists());

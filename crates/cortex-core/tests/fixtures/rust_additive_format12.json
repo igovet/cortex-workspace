@@ -96,6 +96,12 @@
     "sql": "CREATE TRIGGER runtime_open_commands_start\nAFTER INSERT ON runtime_events WHEN NEW.type='NATIVE_COMMAND_STARTED'\nBEGIN\n INSERT INTO runtime_open_commands(task_id,start_id,command_ref)\n SELECT NEW.task_id,NEW.id,json_extract(NEW.payload_json,'$.ref')\n WHERE NOT EXISTS(\n  SELECT 1 FROM runtime_events f WHERE f.task_id=NEW.task_id AND f.id>NEW.id\n   AND f.type IN ('NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED')\n   AND coalesce(json_extract(f.payload_json,'$.receipt.tool_call_ref'),json_extract(f.payload_json,'$.ref'))=json_extract(NEW.payload_json,'$.ref')\n );\nEND"
   },
   {
+    "name": "assignment_worktree_baseline_files",
+    "type": "table",
+    "tbl_name": "assignment_worktree_baseline_files",
+    "sql": "CREATE TABLE assignment_worktree_baseline_files (\n task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,\n checkout_id TEXT NOT NULL,\n path TEXT NOT NULL,\n fingerprint_json TEXT NOT NULL,\n retained_text TEXT,\n verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0,1)),\n PRIMARY KEY(task_id,checkout_id,path)\n) WITHOUT ROWID"
+  },
+  {
     "name": "assignment_worktrees",
     "type": "table",
     "tbl_name": "assignment_worktrees",
@@ -142,6 +148,18 @@
     "type": "index",
     "tbl_name": "fact_memory",
     "sql": "CREATE INDEX fact_memory_path ON fact_memory(path, sequence DESC)"
+  },
+  {
+    "name": "review_worktree_bound_immutable",
+    "type": "trigger",
+    "tbl_name": "review_worktrees",
+    "sql": "CREATE TRIGGER review_worktree_bound_immutable\n BEFORE UPDATE ON review_worktrees WHEN OLD.source_digest IS NOT NULL\n BEGIN SELECT RAISE(ABORT, 'immutable'); END"
+  },
+  {
+    "name": "review_worktrees",
+    "type": "table",
+    "tbl_name": "review_worktrees",
+    "sql": "CREATE TABLE review_worktrees (\n task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,\n revision INTEGER NOT NULL,\n node_id TEXT NOT NULL,\n assignment_ref TEXT NOT NULL,\n owner_epoch INTEGER NOT NULL,\n plan_json TEXT NOT NULL,\n witness_json TEXT,\n source_digest TEXT,\n CHECK(source_digest IS NULL OR witness_json IS NOT NULL),\n PRIMARY KEY(task_id,revision,assignment_ref)\n) WITHOUT ROWID"
   },
   {
     "name": "native_worktree_active_draft",

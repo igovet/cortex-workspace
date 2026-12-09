@@ -41,7 +41,7 @@ preference for wide desktop windows.
 
 Closing a sidebar removes its rendered contents. Reopening navigation refreshes the project list and read marks. Opening Work details refreshes the selected task. Side chat reads its history on opening and polls running replies while visible. A closed panel keeps its saved width.
 
-Workspace keeps the current chat and up to two recently visited panes ready for quick switching. After five minutes of inactivity, a periodic check releases eligible panes. Their tabs remain available. Returning to a released chat loads its history again. An editor or terminal with protected work can keep its pane mounted.
+Workspace keeps the current chat and up to two recently visited panes ready for quick switching. After five minutes of inactivity, a periodic check releases eligible panes. Their tabs remain available. Returning to a released chat uses any retained history window and reloads what is needed. An editor or terminal with protected work can keep its pane mounted.
 
 ## Sidebar status marks
 
@@ -49,10 +49,15 @@ Every task the sidebar labels **Working** has a green status mark, in each activ
 
 ## Sidebar read status
 
+The web sidebar shares the live board index with Inbox, Archive, search and
+navigation. Collapsed project groups keep their header and update marks but
+do not build or mount task rows. Reopening uses the latest confirmed index,
+without issuing a separate task-list request.
+
 Read marks follow the selected Workspace machine and channel. Opening a new
 task or sprint update clears its sidebar mark on the connected desktop and
 phone. Reading a sprint board's summary does not mark its member cards read.
-A later question, result or execution with its own identity still appears as new.
+The web sidebar keeps acknowledged member outcomes out of the sprint preview when the queue completes. An open task can stay listed. A later question, result or execution with its own identity still appears as new.
 The first confirmed board initializes a project's baseline; a newly paired
 client does not initialize it again.
 
@@ -112,13 +117,9 @@ for the defaults and machine settings.
 
 ## Conversation loading and order
 
-On desktop and phone, opening a started task shows a skeleton until a bounded
-window of the newest history and its decision set are ready. Worker and result
-facts load separately; their controls wait for that read without delaying the
-confirmed conversation. The conversation opens at the bottom. Scroll up to load older history without losing your place.
-If the first window cuts through the only reply, Workspace reads farther back
-within the opening budget. If the reply still doesn't fit, it points to earlier
-history rather than showing the reply with its beginning missing.
+In the webview, opening a started task can show the first available history messages while the backward search and decision read continue. Decision cards wait for matching confirmation. Worker and result facts load separately; their controls wait for that read without delaying the conversation. The conversation opens at the bottom. Scroll up to load older history without losing your place. If the first window cuts through the only reply, Workspace reads farther back. If the reply still doesn't fit, it points to earlier history rather than showing the reply with its beginning missing.
+
+Recently closed conversations keep a bounded cache of confirmed history. Large conversations keep nearby pages around the reading position when possible, or around the latest messages if the feed was following. Returning shows the retained view while it checks the cursor; older or newer pages remain available. The client accounts for page size as history arrives, not by serializing the conversation when switching away. Cache limits can evict a conversation, and an individual page too large for the budget falls back to a later reload.
 
 A cached board or a header that already knows about a question is not a
 conversation read. With Workspace wire 1.12 or later, replies, tool groups,
@@ -127,6 +128,20 @@ updates keep the last confirmed feed visible while newer reads settle.
 If a read cannot be confirmed, the feed offers a retry instead of displaying
 an unmatched decision card. See the [native ordering contract](../project/native-incoming-acp.md#workspace-conversation-order)
 for ordering limits on older records and peers.
+
+In the Workspace webview, collapsed worker and runtime verification rows show
+recorded summaries without reading the activity pages. Expand a row to load
+its details; the disclosure shows a loading indicator or a retry if the read
+fails. Closing the row removes the detail and its loaded pages. Reopening
+reads a fresh page. Use **Show earlier activity** to read older worker entries
+while the row is open.
+
+The webview's **Plan** button uses the recorded progress summary while closed.
+Opening the plan reads its steps; closing it drops the loaded list, and
+reopening reads the current revision. On older services that send the full
+plan with the summary, the list still mounts only while it is open. Result
+criteria and check disclosures likewise mount only when opened; their data
+comes from the result already displayed, without a separate request.
 
 Expanded command details in Conversation and worker activity stay open as the
 feed updates. Opening a command, pressing **Refresh output**, or the command
@@ -1053,7 +1068,8 @@ their recorded time and are ordered by it. The Conversation records a worker at
 its first prompt dispatch and a runtime verification run at its first command
 start. Worker checks link to command output only when the runtime verified the
 receipt for that exact attempt. After a retry, an attempt's original row uses
-its own recorded outcome. An owner pause or service restart can interrupt an
+its own recorded outcome, activity and report. A worker detail read looks up the
+exact assignment before applying the recent list limit. An owner pause or service restart can interrupt an
 attempt, and an unstable checkout can prevent a reviewer from recording its
 verdict. Missing or conflicting outcome records appear as unconfirmed.
 A worker read returns the newest 200
@@ -1366,6 +1382,8 @@ never repeated automatically and is never handed to an agent; its card offers on
 for a stopped run, **I checked it, continue**. A normally completed Automatic task reaches Done without
 any owner action.
 
+In the webview, after the service confirms **Allow Automatic to finish**, **Accept with recorded checks**, **Let the agent fix it** or **Close as is**, the original decision card becomes a short status line while the task view updates. Opening or dismissing the confirmation alone leaves the decision available. If a new decision arrives, it keeps its own actions. For **Let the agent fix it**, the line ("You allowed this. The queue acts on it in its next step.") retires only that offer: it records your consent, and the queue sends the repair on its next pass. It does not mean the repair has run or succeeded. While a response is pending the actions are disabled with the reason; a refusal stays on the card; a replacement offer under the same hold (for example **Close as is…** alone after a refused repair) shows its own actions; and the work is complete only when the task itself reaches its next state.
+
 In a folder without Git, **Allow Automatic to finish…** authorizes verification and closure of the displayed result in place. Open checks remain on the result. In a Git repository, the named branch must be checked out in the project folder and match any saved task or sprint target. If neither target was saved, Workspace names the branch checked out in the project folder, even when it is not the repository default. If there is no matching branch, **Choose a target branch** opens the sprint so you can pick a target and check it out before allowing finish.
 
 **Unknown effects on a held task.** Before any hold is saved, the service checks the task's dispatched
@@ -1403,7 +1421,7 @@ current result card lists available plan criteria, remaining checks and limitati
 owner, unfinished** requires the recorded finish decision for that result and an
 outcome explicitly left unfinished. Other criteria remain open or unassessed. If some
 historical criteria could not be included, it says so. Accepted-result and
-automated-check counts remain separate; the full result summary stays visible.
+automated-check counts remain separate. In the web result card, an exact runtime-generated not-verified section is omitted from the displayed summary when the same checks appear in the separate remaining-checks block. Copy still preserves the recorded Markdown.
 
 **Close as is** lets you end a blocked review in the task itself. The confirmation shows reported outstanding checks. Closing preserves the result and pending files in the shared folder, marks unaccepted work **Not verified**, and creates no commit. The scheduler rechecks the saved pause and can start the next ready member. A policy-restricted check cannot be launched from the result card. An unrequested paid qualification recorded only as a skipped report observation stays visible after current runtime verification. It does not add an obligation to the verification plan or count as a successful check.
 
@@ -2471,9 +2489,14 @@ adds a hidden content block, flag or instruction.
 
 ## Editing a description or message
 
-The composer shows code fences and horizontal rules while editing, including
-when pasted. Editing still uses a native text field for the caret, selection and
-undo, and sends the Markdown source rather than the formatted preview. Use
+Every message field (the task composer, a saved task's description, question
+answers, queued-message edits, comments and side chat) shows its Markdown
+formatted while it has focus and while you type, exactly as it looks without
+focus, including pasted text. Focusing or leaving the field changes nothing on
+screen. Editing still uses a native text field for the caret, selection and
+undo, and sends the Markdown source rather than the formatted preview. While an
+input method composes, the field shows its own plain text until the
+composition ends. Use
 Ctrl+Z to undo and Ctrl+Shift+Z or Ctrl+Y to redo on the desktop. Typing three
 backticks on a new line inserts the closing fence and places the caret on a
 blank line between them. Enter writes a newline inside the fence and on its

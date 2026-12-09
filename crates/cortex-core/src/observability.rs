@@ -428,7 +428,11 @@ fn handoff_intervals(db: &Connection, task: &str, intervals: &mut Vec<Timing>) -
     Ok(())
 }
 
-fn early_handoff_intervals(db: &Connection, task: &str, intervals: &mut Vec<Timing>) -> CoreResult<()> {
+fn early_handoff_intervals(
+    db: &Connection,
+    task: &str,
+    intervals: &mut Vec<Timing>,
+) -> CoreResult<()> {
     let mut query = db.prepare(
         "WITH waits AS MATERIALIZED (
            SELECT id, created_at, payload_json,
@@ -476,7 +480,12 @@ fn early_handoff_intervals(db: &Connection, task: &str, intervals: &mut Vec<Timi
     let mut rows = query.query([task])?;
     while let Some(row) = rows.next()? {
         let category: String = row.get(0)?;
-        if let Some(mut timing) = derived(&category, "recorded", boundary(row, 1, 2)?, boundary(row, 3, 4)?) {
+        if let Some(mut timing) = derived(
+            &category,
+            "recorded",
+            boundary(row, 1, 2)?,
+            boundary(row, 3, 4)?,
+        ) {
             timing.assignment_ref = row.get(5)?;
             timing.attempt_id = row.get(6)?;
             intervals.push(timing);

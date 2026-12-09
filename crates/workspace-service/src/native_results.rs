@@ -86,8 +86,11 @@ fn validate_result_with(
         return Err(CoreError::Refused("worker_required"));
     }
     let report = text(args, "report")?;
-    if report.trim().is_empty() || report.contains("Cortex draft ID:") {
+    if report.trim().is_empty() {
         return Err(CoreError::Refused("native_inline_report_required"));
+    }
+    if report.contains("Cortex draft ID:") {
+        return Err(CoreError::Refused("inline_report_contains_draft_marker"));
     }
     // Only a report template's own guidance comment is left-over guidance; any other
     // HTML comment (quoted markup under review, for example) is ordinary content.
@@ -276,10 +279,7 @@ fn validate_result_with(
         let exact = run.receipt["revision_digest"]
             .as_str()
             .is_some_and(|d| d.len() == 64 && Some(d) == checkout_digest);
-        if !(cited || inline_reruns.contains(reference))
-            || exact
-            || reference.is_empty()
-        {
+        if !(cited || inline_reruns.contains(reference)) || exact || reference.is_empty() {
             continue;
         }
         if let Some(assignment) = i.assignment.as_deref() {
@@ -297,8 +297,8 @@ fn validate_result_with(
             // Diagnostics only: a retained observation that no longer binds is stale,
             // not missing. It never verifies the check.
             if run.work_set.is_none() {
-                if let Some(observation) = store
-                    .read(|db| worker_checks::work_set_observation(db, &i.task, reference))?
+                if let Some(observation) =
+                    store.read(|db| worker_checks::work_set_observation(db, &i.task, reference))?
                 {
                     run.receipt["work_set_observation"] = observation;
                 }
@@ -369,7 +369,10 @@ fn validate_result_with(
             .as_str()
             .is_some_and(|detail| !detail.trim().is_empty());
     let mut checks = match worker_checks::evaluate_with_review(
-        &all, &runs, checkout_digest, i.stage.as_deref() == Some("review"),
+        &all,
+        &runs,
+        checkout_digest,
+        i.stage.as_deref() == Some("review"),
     ) {
         Ok(checks) => checks,
         Err(error)
@@ -430,7 +433,14 @@ fn validate_result_with(
             worker_checks::attribute_foreign(db, &i.task, assignment, &mut checks, &runs)
         })?;
     }
-    validate_replacement_proposals(&checks, submitted, &runs, checkout_digest, evidence, &c.channel_id)?;
+    validate_replacement_proposals(
+        &checks,
+        submitted,
+        &runs,
+        checkout_digest,
+        evidence,
+        &c.channel_id,
+    )?;
     // A reviewer that does not approve (REQUEST_CHANGES, BLOCK or INCOMPLETE) may cite
     // an open failed check as evidence for its verdict; only APPROVE cannot.
     let review_requests_changes = i.stage.as_deref() == Some("review")
@@ -526,15 +536,22 @@ fn validate_replacement_proposals(
             })
             .collect();
         let Some(target) = targets.first() else {
-            if let Some(index) = submitted.iter().position(|item| item["tool_call_ref"] == check["tool_call_ref"]
-                && item.get("replacement_proposal").is_some()) {
-                if checks.iter().any(|candidate| candidate["tool_call_ref"] == corrected_by
-                    && candidate["outcome"] == "passed"
-                    && candidate["evidence_strength"] == "verified"
-                    && candidate["revision_binding"]["kind"] == "work_set")
-                {
+            if let Some(index) = submitted.iter().position(|item| {
+                item["tool_call_ref"] == check["tool_call_ref"]
+                    && item.get("replacement_proposal").is_some()
+            }) {
+                if checks.iter().any(|candidate| {
+                    candidate["tool_call_ref"] == corrected_by
+                        && candidate["outcome"] == "passed"
+                        && candidate["evidence_strength"] == "verified"
+                        && candidate["revision_binding"]["kind"] == "work_set"
+                }) {
                     let code = "replacement_checkout_binding_required";
-                    refusal_details(channel, code, vec![format!("checks[{index}].replacement_proposal.corrected_by")]);
+                    refusal_details(
+                        channel,
+                        code,
+                        vec![format!("checks[{index}].replacement_proposal.corrected_by")],
+                    );
                     return Err(CoreError::Refused(code));
                 }
             }
@@ -655,7 +672,10 @@ pub(super) fn outstanding(
     if stage == "review" {
         let (unread, _) = predecessor_reading(store, c, i, args)?;
         if !unread.is_empty() {
-            let ids = unread.iter().filter_map(|item| item["report_id"].as_str().map(str::to_owned)).collect();
+            let ids = unread
+                .iter()
+                .filter_map(|item| item["report_id"].as_str().map(str::to_owned))
+                .collect();
             return Ok(Some(("review_predecessor_reports_required", ids)));
         }
     }
@@ -1188,12 +1208,21 @@ mod evidence_tests {
                 Ok(())
             })
             .unwrap();
-        let c = store.write(|db| {
-            let credential = channels::issue_tx(db, "t", &owner, channels::Principal::Worker { assignment: "rv" })?;
-            channels::bind_session_tx(db, &credential, "engine")?;
-            Ok(credential)
-        }).unwrap();
-        let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true)).unwrap();
+        let c = store
+            .write(|db| {
+                let credential = channels::issue_tx(
+                    db,
+                    "t",
+                    &owner,
+                    channels::Principal::Worker { assignment: "rv" },
+                )?;
+                channels::bind_session_tx(db, &credential, "engine")?;
+                Ok(credential)
+            })
+            .unwrap();
+        let i = store
+            .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))
+            .unwrap();
         let args = json!({"verdict":"APPROVE","findings":[],"summary":"ok"});
         assert_eq!(
             outstanding(&store, &c, &i, &args).unwrap(),
@@ -1467,12 +1496,24 @@ mod evidence_tests {
             }).unwrap();
             let error = validate_result(&store, &c, &i, &compound_args, &evidence).unwrap_err();
             assert_eq!(error.code(), "open_failed_check", "{script}");
-            let details = refusal_missing(&store, &c, &i, &compound_args, error.code()).unwrap().join(" ");
-            assert!(details.contains("inspect the original output"), "{script}: {details}");
+            let details = refusal_missing(&store, &c, &i, &compound_args, error.code())
+                .unwrap()
+                .join(" ");
+            assert!(
+                details.contains("inspect the original output"),
+                "{script}: {details}"
+            );
             if safe {
-                assert!(details.contains("[\"npx\",\"tsc\",\"--noEmit\"]") && details.contains("[\"npx\",\"vitest\",\"run\"]"), "{details}");
+                assert!(
+                    details.contains("[\"npx\",\"tsc\",\"--noEmit\"]")
+                        && details.contains("[\"npx\",\"vitest\",\"run\"]"),
+                    "{details}"
+                );
             } else {
-                assert!(details.contains("opaque") && !details.contains("[\""), "{script}: {details}");
+                assert!(
+                    details.contains("opaque") && !details.contains("[\""),
+                    "{script}: {details}"
+                );
             }
         }
         // Remove this isolated scenario before exercising the unrelated receipt
@@ -1957,7 +1998,7 @@ pub(super) fn correctable(code: &str) -> bool {
     matches!(
         code,
         "worker_dependency_result_pending"
-        | "command_not_settled"
+            | "command_not_settled"
             | "shared_conflict_submission_required"
             | "project_revision_unavailable"
             | "failed_check_repair_required"
@@ -1966,6 +2007,7 @@ pub(super) fn correctable(code: &str) -> bool {
             | "check_blocker_required"
             | "invalid_native_result"
             | "native_inline_report_required"
+            | "inline_report_contains_draft_marker"
             | "native_summary_required"
             | "invalid_publication"
             | "invalid_check_retraction"
@@ -2093,7 +2135,11 @@ pub(super) fn refusal_reply_with(code: &str, missing: Option<Vec<String>>) -> Va
     submission_refusal(code, missing, false)
 }
 
-pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, reviewer: bool) -> Value {
+pub(super) fn submission_refusal(
+    code: &str,
+    missing: Option<Vec<String>>,
+    reviewer: bool,
+) -> Value {
     let open_failed_hint;
     let hint = match code {
         "open_failed_check" => {
@@ -2130,6 +2176,7 @@ pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, revie
         "failed_check_repair_required" => "A project check failed. Repair the cause in your scope and rerun only when the receipt establishes that the exact command is safe and has no unknown external effect. Otherwise retain the current failed receipt and submit assignment_outcome failed with a concrete blocker. Never turn an opaque or externally-conflicted command into passed evidence.",
         "omitted_failed_check" => "A failed check run that an earlier submission cited is missing (each is named in missing by its tool_call_ref). Cite each again as a failed check; a verified exact passing rerun cited as passed under the same name closes it. At a genuine dead end, submit assignment_outcome \"failed\" with its blocker.",
         "check_blocker_required" => "Give each listed not_run or unverified check a concrete blocker. At a dead end, submit assignment_outcome failed with a blocker describing why this attempt cannot proceed safely.",
+        "inline_report_contains_draft_marker" => "Remove the Cortex draft ID header and submit the complete Markdown, or supply the exact report_id of a report published by this attempt.",
         "native_inline_report_required" => "The report must be the complete Markdown report, or the exact report_id of a report published by this attempt.",
         "native_summary_required" => "The summary must not be empty.",
         "invalid_publication" => "The report title must be 1 to 200 characters.",
@@ -2153,6 +2200,7 @@ pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, revie
         "draft_guidance_remaining"
         | "report_sections_missing"
         | "native_inline_report_required"
+        | "inline_report_contains_draft_marker"
         | "result_report_not_owned" => Some("report"),
         "review_project_revision_changed"
         | "review_project_revision_unstable"
@@ -2190,7 +2238,10 @@ pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, revie
     let field = if code == "replacement_checkout_binding_required" {
         value["actual_binding"] = json!("work_set");
         value["required_binding"] = json!("checkout");
-        missing.as_ref().and_then(|items| items.first()).map(String::as_str)
+        missing
+            .as_ref()
+            .and_then(|items| items.first())
+            .map(String::as_str)
     } else {
         field
     };
@@ -2385,6 +2436,7 @@ const FAILED_CHECK_CODES: [&str; 6] = [
 fn copy_evidence(e: &EvidenceSnapshot) -> EvidenceSnapshot {
     EvidenceSnapshot {
         checkout_evidence: e.checkout_evidence.clone(),
+        review_checkout_evidence: e.review_checkout_evidence.clone(),
         project_digest: e.project_digest.clone(),
         ignored_digest: e.ignored_digest.clone(),
         head: e.head.clone(),
@@ -2767,16 +2819,62 @@ fn submit_once(
         .as_deref()
         .ok_or(CoreError::Refused("worker_required"))?;
     let key = text(args, "request_key")?;
-    let unstable_review = i.stage.as_deref() == Some("review")
-        && store.read(|db| {
-            Ok(lifecycle::review::unstable_handoff_observation(
-                db, &i.task, assignment, key, args,
-            )?.is_some())
-        })?;
+    let unstable_review =
+        i.stage.as_deref() == Some("review")
+            && store.read(|db| {
+                Ok(lifecycle::review::unstable_handoff_observation(
+                    db, &i.task, assignment, key, args,
+                )?
+                .is_some())
+            })?;
     if args["assignment_outcome"] != "failed" {
         store.read(|db| cortex_core::lifecycle::shared_conflict::require_submission(db, &i))?;
     }
-    let mut checks = validate_result_with(store, credential, &i, args, &mut evidence, relief, unstable_review)?;
+    let mut checks = validate_result_with(
+        store,
+        credential,
+        &i,
+        args,
+        &mut evidence,
+        relief,
+        unstable_review,
+    )?;
+    if i.stage.as_deref() == Some("review") {
+        store.read(|db| {
+            if !cortex_core::workspace::worktrees::assignments::review_bound(
+                db, &i.task, assignment,
+            )? {
+                return Ok(());
+            }
+            let raw: String = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id=? AND actor='runtime'
+                  AND type='REVIEW_STARTED' AND json_extract(payload_json,'$.assignment_ref')=?
+                 ORDER BY id DESC LIMIT 1",
+                (&i.task, assignment),
+                |row| row.get(0),
+            )?;
+            let start: Value = serde_json::from_str(&raw)?;
+            let source = &start["review_checkout"];
+            let source_binding = json!({"checkout":source["checkout"],"cwd":source["cwd"]});
+            if evidence.checkout_evidence.as_ref() != Some(&source_binding)
+                || evidence.project_digest.as_deref().is_none()
+                || evidence.project_digest.as_deref() != source["source_digest"].as_str()
+                || evidence.ignored_digest.as_deref() != source["ignored_digest"].as_str()
+                || source["canonical_digest"].as_str().is_none()
+            {
+                return Err(CoreError::Refused("review_revision_unavailable"));
+            }
+            evidence.review_checkout_evidence = Some(source.clone());
+            evidence.checkout_evidence = start["checkout"]
+                .is_object()
+                .then(|| json!({"checkout":start["checkout"], "cwd":start["cwd"]}));
+            evidence.project_digest = source["canonical_digest"].as_str().map(str::to_owned);
+            evidence.ignored_digest = source["canonical_ignored_digest"]
+                .as_str()
+                .map(str::to_owned);
+            Ok(())
+        })?;
+    }
     if args["assignment_outcome"] != "failed" {
         // An uncited live command is superseded after the result commits. A
         // cited command must settle before its receipt can substantiate a check.
@@ -3008,7 +3106,11 @@ fn submit_once(
     // A repair finding that an earlier scope refusal of this attempt named and this
     // accepted submission no longer covers stays a finding (cross-cutting), so the
     // lifecycle layer retains it complete instead of leaving it in the summary only.
-    let carried = if unstable_review { Vec::new() } else { review_carry::carried(store, &i, args)? };
+    let carried = if unstable_review {
+        Vec::new()
+    } else {
+        review_carry::carried(store, &i, args)?
+    };
     if !carried.is_empty() {
         checks.push(json!({"name":"Review finding carried forward","outcome":"unverified",
             "blocker":format!("{} repair finding(s) named in a refused review submission were not repeated in the accepted one; the runtime kept them as cross-cutting findings.", carried.len()),
@@ -3259,6 +3361,41 @@ mod refusal_limit_tests {
         (root, store, c, i)
     }
 
+    #[test]
+    fn inline_review_reports_have_a_distinct_draft_marker_refusal() {
+        let (root, store, credential, reviewer) = fixture("review");
+        let body = "# Independent review\n\n## Coverage\n\nInspected the changed paths.\n\n## Findings\n\nNo findings.\n\n## Verdict\n\nAPPROVE";
+        assert!(cortex_core::assignment_brief::missing_sections(
+            body,
+            "worker-code-reviewer",
+            "review"
+        )
+        .is_empty());
+        for (report, code) in [
+            (" ".to_owned(), "native_inline_report_required"),
+            (
+                format!("Cortex draft ID: `d_fixture`\n\n{body}"),
+                "inline_report_contains_draft_marker",
+            ),
+        ] {
+            let args = json!({"summary":"Review complete", "report":report});
+            let error = validate_result(&store, &credential, &reviewer, &args, &Default::default())
+                .unwrap_err();
+            assert_eq!(error.code(), code);
+            assert!(correctable(code));
+            assert_eq!(
+                submission_refusal(code, None, true)["structuredContent"]["field"],
+                "report"
+            );
+        }
+        let refusal = submission_refusal("inline_report_contains_draft_marker", None, true);
+        let hint = refusal["structuredContent"]["hint"].as_str().unwrap();
+        assert!(hint.contains("Remove the Cortex draft ID header"));
+        assert!(hint.contains("report_id"));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn reviewer_submission_keeps_a_revised_fixture_expectation_unverified() {
         use std::io::Write;
@@ -3327,9 +3464,19 @@ mod refusal_limit_tests {
         let normalized = validate_result(&store, &c, &identity, &args, &evidence).unwrap();
         assert_eq!(normalized[0]["retracted_by"], "native-command:good");
         assert_eq!(normalized[1]["outcome"], "unverified");
-        let projected = || store.read(|db| Ok(crate::machine::withdrawn_checks(
-            db, "t", Some("a"), &json!({"project_digest":evidence.project_digest}), &normalized,
-        ))).unwrap();
+        let projected = || {
+            store
+                .read(|db| {
+                    Ok(crate::machine::withdrawn_checks(
+                        db,
+                        "t",
+                        Some("a"),
+                        &json!({"project_digest":evidence.project_digest}),
+                        &normalized,
+                    ))
+                })
+                .unwrap()
+        };
         assert_eq!(projected(), [true, false]);
         let good_path = out.join("good.bin");
         let body = std::fs::read(&good_path).unwrap();
@@ -3924,20 +4071,33 @@ mod refusal_limit_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
-    #[test]
-    fn replacement_candidate_work_set_refusal_names_the_submitted_field() {
-        let checks = vec![
-            json!({"tool_call_ref":"old","outcome":"failed","evidence_strength":"verified",
+#[test]
+fn replacement_candidate_work_set_refusal_names_the_submitted_field() {
+    let checks = vec![
+        json!({"tool_call_ref":"old","outcome":"failed","evidence_strength":"verified",
                 "replacement_proposal":{"criterion":"Same check","corrected_by":"candidate","reason":"Corrected invocation"}}),
-            json!({"tool_call_ref":"candidate","outcome":"passed","evidence_strength":"verified",
+        json!({"tool_call_ref":"candidate","outcome":"passed","evidence_strength":"verified",
                 "revision_binding":{"kind":"work_set"}}),
-        ];
-        let error = validate_replacement_proposals(
-            &checks, &checks, &[], None, &EvidenceSnapshot::default(), "replacement-fixture",
-        ).unwrap_err();
-        let missing = REFUSAL_DETAILS.lock().unwrap().remove("replacement-fixture").map(|(_, items)| items);
-        let reply = refusal_reply_with(error.code(), missing);
-        assert_eq!(reply["structuredContent"]["field"], "checks[0].replacement_proposal.corrected_by");
-        assert_eq!(reply["structuredContent"]["actual_binding"], "work_set");
-        assert_eq!(reply["structuredContent"]["required_binding"], "checkout");
-    }
+    ];
+    let error = validate_replacement_proposals(
+        &checks,
+        &checks,
+        &[],
+        None,
+        &EvidenceSnapshot::default(),
+        "replacement-fixture",
+    )
+    .unwrap_err();
+    let missing = REFUSAL_DETAILS
+        .lock()
+        .unwrap()
+        .remove("replacement-fixture")
+        .map(|(_, items)| items);
+    let reply = refusal_reply_with(error.code(), missing);
+    assert_eq!(
+        reply["structuredContent"]["field"],
+        "checks[0].replacement_proposal.corrected_by"
+    );
+    assert_eq!(reply["structuredContent"]["actual_binding"], "work_set");
+    assert_eq!(reply["structuredContent"]["required_binding"], "checkout");
+}

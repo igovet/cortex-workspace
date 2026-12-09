@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 use super::{domain, event_tx};
+use crate::lifecycle::{question_routing, waits::option_label};
 
 const CHECK_ID: &str = "private_handoff_transcript";
 const HANDOFF: &str = "private_handoff_review";
@@ -152,40 +153,27 @@ pub(super) fn decision(db: &Connection, task: &str, binding: &Value) -> CoreResu
 }
 
 pub(super) fn ask_tx(db: &Transaction<'_>, task: &str, binding: &Value) -> CoreResult<()> {
-    let id = format!("pq_{}", uuid::Uuid::new_v4().simple());
-    let audio = binding["audio"].as_str().unwrap_or_default();
-    let transcript = binding["transcript"].as_str().unwrap_or_default();
-    let ru = domain::task_language_tx(db, task)? == "ru";
-    let (question, options) = if ru {
-        (format!("Пословная сверка аудио `{audio}` с расшифровкой `{transcript}` пока недоступна. Как поступить с частной передачей этих материалов?"),
-         ["Оставить пословную сверку обязательной", "Продолжить частную передачу без пословной сверки"])
-    } else {
-        (format!("The word-for-word check of recording `{audio}` against transcript `{transcript}` is currently unavailable. How should the private handoff of these materials proceed?"),
-         ["Keep the word-for-word check required", "Continue the private handoff without the word-for-word check"])
-    };
-    let options = json!(options);
-    db.execute(
-        "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
-         VALUES (?,?,?,?,?,'open',?)",
-        (
-            &id,
-            task,
-            format!("private-handoff-review:{id}"),
-            &question,
-            options.to_string(),
-            crate::now(),
-        ),
-    )?;
-    event_tx(
-        db,
-        task,
-        "USER_QUESTION_REQUESTED",
-        json!({
-            "question_id":id,"question":question,"options":options,"resume_state":"REVIEWING",
-            "revision":binding["revision"],"private_handoff_review":binding,"asked_by":"runtime",
-        }),
-    )?;
-    domain::state_tx(db, task, TaskState::WaitingUser, None)
+    let paths = ["audio", "transcript"]
+        .into_iter()
+        .map(|field| {
+            binding[field]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(crate::CoreError::Refused("invalid_private_handoff_review"))
+        })
+        .collect::<CoreResult<Vec<_>>>()?;
+    question_routing::stage(db, task, question_routing::Request {
+        kind: HANDOFF,
+        facts: json!({"binding":binding,"check_unavailable":true,
+            "instruction":"Explain that the word-for-word recording and transcript comparison could not run. Name both paths. This decision covers these exact materials and this check only; independent review and any publication restrictions continue."}),
+        ordered_actions: &[
+            ("keep_word_for_word_check", "Keep the check required for this exact private handoff."),
+            ("exclude_word_for_word_check", "Omit only the word-for-word check for this exact private handoff and disclose it as not run."),
+        ],
+        required_literals: paths,
+        opening: json!({"private_handoff_review":binding}),
+        retry: false,
+    })
 }
 
 pub(in crate::lifecycle) fn record_answer_tx(
@@ -204,13 +192,21 @@ pub(in crate::lifecycle) fn record_answer_tx(
     if state != TaskState::WaitingUser || binding["revision"] != revision {
         return refuse("private_handoff_review_binding_changed");
     }
+    let excluded = if saved["technical_recovery_request"].is_string() {
+        selected.is_some_and(|index| {
+            saved["option_actions"][index] == "exclude_word_for_word_check"
+                && option_label(&saved["options"][index]) == Some(text)
+        })
+    } else {
+        selected == Some(1) && saved["options"][1].as_str() == Some(text)
+    };
     event_tx(
         db,
         task,
         DECISION,
         json!({
             "question_id":question,"binding":binding,
-            "excluded":selected == Some(1) && saved["options"][1].as_str() == Some(text),
+            "excluded":excluded,
         }),
     )?;
     Ok(())

@@ -1,5 +1,5 @@
 import { sessionInState, acceptedVersionSuffix, automaticQueueOf, readableCheckReason, ACCESS_MODES, effortLabel, emptySession, engineLabel, isOpen, LANGUAGES, machineDefaults } from "@cortex/workspace-domain";
-import type { Check, Decision, EngineKey, Machine, Message, SessionOptions, TaskSession, TaskSettings, Worker, WorkerRoute, WorkerStatus } from "@cortex/workspace-domain";
+import type { Check, Decision, EngineKey, Machine, Message, SessionOptions, TaskSession, TaskSettings, TimelineEntry, Worker, WorkerRoute, WorkerStatus } from "@cortex/workspace-domain";
 import { automaticAcceptanceHold, automaticStaleResultHold, staleResult, clock, interruptedTurn, ownerHold, currentModelId, plainChoice, readyLabel, readyStep, replanStopping, sameBranch, type TaskView, type WorkspaceIndex } from "./selectors";
 import { inTask, plainReason, resourceWaitLabel, STATUS_SETTINGS_PAGE } from "./status-text";
 import { workspaceCopy } from "./copy";
@@ -79,9 +79,23 @@ export function workersOutcome(workers: Worker[], active: number): string {
 }
 
 export type ComposerMode = "live" | "paused" | "stopping" | "draft" | "review" | "closed" | "ended" | "archived" | "offline" | "unconfirmed" | "automatic";
+export type WorkerDispatch = Extract<TimelineEntry, {kind: "worker_attempt"}>;
+
+export function dispatchFace(row: WorkerDispatch): Face {
+  return row.terminalStatus === "interrupted" ? { label: "Interrupted", tone: "st-idle", icon: "pause" }
+    : row.terminalStatus ? workerFace(row.terminalStatus) : { label: "Status unavailable", tone: "st-idle", icon: "help" };
+}
+
+export function dispatchReason(row: WorkerDispatch): string {
+  const reason = row.terminalReason;
+  if (!reason) return "";
+  if (row.terminalStatus === "interrupted" && reason === "native_task_interrupted") return "The owner paused the task";
+  return plainReason(reason, reason);
+}
+
 export type SessionModel = {
-  view: TaskView; session: TaskSession; workers: Worker[]; active: Worker[]; finished: Worker[]; running: Worker[];
-  messages: Message[]; queue: Message[]; open: Decision[]; mode: ComposerMode; planDone: number; planTotal: number;
+  view: TaskView; session: TaskSession; archivedDispatches: Map<string, WorkerDispatch>; workers: Worker[]; active: Worker[]; finished: Worker[]; running: Worker[];
+  messages: Message[]; queue: Message[]; open: Decision[]; mode: ComposerMode; planRevision?: number; planDone: number; planTotal: number;
 };
 function composerMode(v: TaskView): ComposerMode {
   if (v.task.archive || v.column === "archive") return "archived";
@@ -104,15 +118,33 @@ function composerMode(v: TaskView): ComposerMode {
 export function sessionModel(index: WorkspaceIndex, id: string): SessionModel | null {
   const view = index.byId.get(id);
   if (!view) return null;
-  const recorded = sessionInState(index.state, id) ?? emptySession(id);
-  const session = view.task.workerPlan ? { ...recorded, plan: view.task.workerPlan } : recorded;
+  const saved = sessionInState(index.state, id) ?? emptySession(id);
+  const recorded = view.task.warnings?.includes("owner_question_authoring_pending")
+    ? { ...saved, decisions: saved.decisions.filter(d => d.kind !== "question" || d.workerId || (!isOpen(d) && !d.held)) }
+    : saved;
+  const compact = view.task.workerPlanSummary;
+  const session = view.task.workerPlan || compact ? { ...recorded, plan: view.task.workerPlan ?? null } : recorded;
   const workers = view.workers, messages = index.state.messages.filter(m => m.taskId === id);
   const nodes = session.plan?.nodes ?? [], byId = new Map(workers.map(w => [w.id, w]));
+  const archivedDispatches = new Map<string, WorkerDispatch>();
+  const ambiguous = new Set<string>();
+  for (const row of session.timeline) {
+    if (row.kind !== "worker_attempt" || byId.has(row.workerId) || ambiguous.has(row.workerId)) continue;
+    const previous = archivedDispatches.get(row.workerId);
+    if (previous && previous.attemptId !== row.attemptId) {
+      archivedDispatches.delete(row.workerId);
+      ambiguous.add(row.workerId);
+    } else {
+      archivedDispatches.set(row.workerId, row);
+    }
+  }
   return {
-    view, session, workers, messages, mode: composerMode(view),
-    active: workers.filter(w => ACTIVE.includes(w.status) && !w.stale), finished: workers.filter(isFinished), running: workers.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel),
+    view, session, archivedDispatches, workers, messages, mode: composerMode(view),
+    active: workers.filter(w => ACTIVE.includes(w.status) && !w.stale), finished: workers.filter(isFinished), running: view.running ? workers.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel) : [],
     queue: messages.filter(m => m.mode === "queue" && m.delivery === "queued" && m.workerId === null), open: view.task.closedAs === "unconfirmed" ? [] : session.decisions.filter(isOpen),
-    planDone: nodes.filter(n => n.workerId && byId.get(n.workerId)?.status === "completed").length, planTotal: nodes.length,
+    planRevision: compact?.revision ?? session.plan?.revision,
+    planDone: compact?.done ?? nodes.filter(n => n.workerId && byId.get(n.workerId)?.status === "completed").length,
+    planTotal: compact?.total ?? nodes.length,
   };
 }
 const last = <T,>(list: T[], test: (item: T) => boolean) => { for (let i = list.length - 1; i >= 0; i--) if (test(list[i])) return list[i]; return null; };

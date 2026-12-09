@@ -309,8 +309,8 @@ export function Workspace(props: WorkspaceProps) {
   const unique = () => demo?.unique() ?? (globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`).slice(0, 8);
   const [closing, setClosing] = createSignal<string | null>(null);
   const [externalClose, setExternalClose] = createSignal<"external" | "already_in_target" | null>(null);
-  // Who opened the close dialog hears its refusals (a pinned decision keeps them in its card).
-  let closeRefused: ((message: string) => void) | undefined;
+  // The pinned decision that opened Close can record its outcome before the task updates.
+  const [closeReceipt, setCloseReceipt] = createSignal<Parameters<Ws["closeTask"]>[2]>();
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   const [helpOpen, setHelpOpen] = createSignal(false);
   const [menuSprint, setMenuSprint] = createSignal<{ id: string; projectId: string }>();
@@ -416,7 +416,7 @@ export function Workspace(props: WorkspaceProps) {
     stopTask(taskId) {
       void store.dispatch({ type: "stop_task", taskId, confirmed: demo?.stopConfirmed() ?? true, now: store.clock() });
     },
-    closeTask: (id, how, refused) => { closeRefused = refused; setExternalClose(how ?? null); setClosing(id); },
+    closeTask: (id, how, onReceipt) => { setCloseReceipt(() => onReceipt); setExternalClose(how ?? null); setClosing(id); },
     run: (command: WorkspaceCommand) => store.dispatch(command),
     dialog, open: d => { if (d.kind === "attachment") setAttachment(d); else setDialog(d); }, closeDialog: () => setDialog(null),
     accept(taskId) {
@@ -778,7 +778,7 @@ export function Workspace(props: WorkspaceProps) {
       <Show when={!phone}><Tooltip /></Show>
       <Palette open={paletteOpen()} onClose={() => setPaletteOpen(false)} />
       <Help open={helpOpen()} onClose={() => setHelpOpen(false)} />
-      <Show when={externalClose()} fallback={<CloseDialog taskId={closing()} onClose={() => setClosing(null)} onRefused={message => closeRefused?.(message)} />}>
+      <Show when={externalClose()} fallback={<CloseDialog taskId={closing()} onClose={() => setClosing(null)} onReceipt={closeReceipt()} />}>
         <ExternalDoneDialog taskId={closing()} how={externalClose()!} onClose={() => setClosing(null)} />
       </Show>
       <UnsavedOnClose open={closingWindow()} onClose={() => setClosingWindow(false)} />

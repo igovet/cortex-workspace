@@ -536,16 +536,28 @@ fn disclosed_with_reviewed_pass(
         None
     };
     let required = gaps_with_verification(db, task, verified.as_ref())?;
-    let missing: Vec<_> = required.iter().filter(|(key, _)| !listed.contains_key(*key))
-        .map(|(_, name)| name.clone()).collect();
+    let missing: Vec<_> = required
+        .iter()
+        .filter(|(key, _)| !listed.contains_key(*key))
+        .map(|(_, name)| name.clone())
+        .collect();
     let mut unknown = Vec::new();
     if !listed.is_empty() {
         let known = check_names(db, task, verified.as_ref(), required.into_keys().collect())?;
-        unknown.extend(listed.into_iter().filter(|(key, _)| !known.contains(key)).map(|(_, name)| name.to_owned()));
+        unknown.extend(
+            listed
+                .into_iter()
+                .filter(|(key, _)| !known.contains(key))
+                .map(|(_, name)| name.to_owned()),
+        );
     }
     if !missing.is_empty() || !unknown.is_empty() {
         return Err(CoreError::SynthesisCheckNames {
-            code: if missing.is_empty() { "not_verified_not_a_check" } else { "synthesis_gaps_undisclosed" },
+            code: if missing.is_empty() {
+                "not_verified_not_a_check"
+            } else {
+                "synthesis_gaps_undisclosed"
+            },
             missing,
             unknown,
         });
@@ -588,7 +600,7 @@ pub fn submit_synthesis_tx(db: &Transaction<'_>, task: &str, args: &Value) -> Co
     if !super::sprint_planning::completion_ready(db, task)? {
         return refuse("sprint_plan_completion_required");
     }
-    super::outcome_readiness::require_provider_confirmation(db,task)?;
+    super::outcome_readiness::require_provider_confirmation(db, task)?;
     let text = disclosed(
         db,
         task,
@@ -1065,7 +1077,9 @@ pub(super) fn outcome_changes(
         paths.insert(path?);
     }
     if paths.len() > REVIEW_PACKET_FILES
-        || paths.iter().any(|path| crate::store::owner_file_leases::RelativePath::new(path).is_err())
+        || paths
+            .iter()
+            .any(|path| crate::store::owner_file_leases::RelativePath::new(path).is_err())
     {
         return Ok(None);
     }
@@ -1382,6 +1396,14 @@ pub fn review_packet_tx(
     let mut packet = json!({"changed_files":changed,"change_boundary":boundary,"predecessor_reports":reports,"read_scope":scope,
         "read_scope_covers_change":outside.is_empty(),"outside_read_scope":outside,"review_binding":binding,
         "goal":review_goal(db, task)?});
+    if let Some(accepted) = super::plan::plan_in_force(db, task)? {
+        if let Some(retained) = accepted[super::plan::recovery_execution::KEY].as_object() {
+            packet["retained_execution"] = json!(retained.iter().map(|(node, source)| {
+                json!({"node":node,"plan_revision":source["revision"],"report_event":source["event"]})
+            }).collect::<Vec<_>>());
+            packet["retained_execution_guidance"] = json!("These execution reports were accepted on an earlier plan. Verify their material claims against the present project and goal before approval. Use an evidence finding for an unclear report, or a repair finding when the work needs to change. Current-plan verification still runs.");
+        }
+    }
     let previous: Option<(i64, String, String, Option<String>)> = db.query_row(
         "SELECT n.revision,n.node_id,n.result_json,n.assignment_ref FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
          WHERE n.task_id=? AND n.revision<=t.revision AND n.stage='review'
@@ -2454,10 +2476,19 @@ pub fn submit_verification_tx(
         // for a failed check: it would pass without checking anything.
         if !dropped.is_empty() {
             let known = plan["verification"].as_array().cloned().unwrap_or_default();
-            for argv in &commands {
-                if !known.contains(&json!(argv)) && super::completion::trivial_command(argv) {
-                    return refuse("verification_trivial_replacement");
-                }
+            let entries: Vec<_> = commands
+                .iter()
+                .enumerate()
+                .filter(|(_, argv)| {
+                    !known.contains(&json!(argv)) && super::completion::trivial_command(argv)
+                })
+                .map(|(index, _)| (index, "verification_trivial_replacement"))
+                .collect();
+            if !entries.is_empty() {
+                return Err(CoreError::VerificationEntries {
+                    code: "verification_trivial_replacement",
+                    entries,
+                });
             }
         }
         plan["verification"] = args["verification"].clone();
@@ -2540,24 +2571,25 @@ pub fn close_answer_tx(
         (task, revision),
         |r| r.get(0),
     )?;
-    let expected_checkout: Option<String> = db
+    let binding: Option<(i64, Option<String>)> = db
         .query_row(
-            "SELECT json_extract(payload_json,'$.owner_finish_checkout_digest') FROM runtime_events
+            "SELECT id,json_extract(payload_json,'$.owner_finish_checkout_digest') FROM runtime_events
          WHERE task_id=?1 AND type='ANSWER_SUBMITTED' ORDER BY id DESC LIMIT 1",
             [task],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .optional()?
-        .flatten();
+        .optional()?;
+    let expected = binding.as_ref().and_then(|(_, digest)| digest.as_deref());
     let outcome = if owner_finish
         && (evidence.metadata_only || evidence.incomplete || evidence.cap_reached)
     {
         refuse("project_revision_unavailable")
-    } else if owner_finish
-        && expected_checkout.is_some()
-        && expected_checkout != evidence.project_digest
-    {
-        refuse("completion_project_revision_changed")
+    } else if owner_finish && expected.is_some() && expected != evidence.project_digest.as_deref() {
+        Err(CoreError::CompletionRevisionDrift(json!({
+            "comparison":"answer_binding_vs_completion_snapshot","scope":"checkout",
+            "expected_digest":expected,"observed_digest":evidence.project_digest,
+            "binding_event":binding.as_ref().map(|(event, _)| event),"inputs":null
+        })))
     } else {
         super::completion::complete_tx(db, task, evidence)
     };
@@ -2576,22 +2608,21 @@ pub fn close_answer_tx(
             )?;
             domain::state_tx(db, task, TaskState::Planning, None)
         }
-        Err(CoreError::Refused(
-            gap @ ("completion_project_revision_changed" | "project_revision_unavailable"),
-        )) if owner_finish => {
-            event_tx(
-                db,
-                task,
-                "ANSWER_NOT_CERTIFIED",
-                json!({"revision":revision,"reason":gap}),
-            )?;
+        Err(error)
+            if owner_finish
+                && matches!(
+                    error.code(),
+                    "completion_project_revision_changed" | "project_revision_unavailable"
+                ) =>
+        {
+            record_answer_revision_refusal(db, task, revision, &error)?;
             db.execute(
                 "UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?",
                 [task],
             )?;
             domain::state_tx(db, task, TaskState::Planning, None)
         }
-        Err(CoreError::Refused(gap))
+        Err(error)
             if [
                 "completion_nodes_incomplete",
                 "completion_artifact_changed_or_missing",
@@ -2600,14 +2631,10 @@ pub fn close_answer_tx(
                 "completion_project_revision_changed",
                 "completion_dropped_failed_check",
             ]
-            .contains(&gap) =>
+            .contains(&error.code()) =>
         {
-            event_tx(
-                db,
-                task,
-                "ANSWER_NOT_CERTIFIED",
-                json!({"revision":revision,"reason":gap}),
-            )?;
+            let gap = error.code();
+            record_answer_revision_refusal(db, task, revision, &error)?;
             domain::state_tx(
                 db,
                 task,
@@ -2618,6 +2645,20 @@ pub fn close_answer_tx(
         Err(error) => Err(error),
     }
 }
+fn record_answer_revision_refusal(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    error: &CoreError,
+) -> CoreResult<()> {
+    let mut payload = json!({"revision":revision,"reason":error.code()});
+    if let CoreError::CompletionRevisionDrift(drift) = error {
+        payload["completion_drift"] = drift.clone();
+    }
+    event_tx(db, task, "ANSWER_NOT_CERTIFIED", payload)?;
+    Ok(())
+}
+
 /// Completion still validates the reports, process waits, review and latest
 /// runtime verification. Disclosing a gap never converts a failure to a pass.
 pub fn disclosed_gap(db: &Connection, task: &str, check: &Value) -> CoreResult<bool> {

@@ -153,7 +153,10 @@ fn environmental_verifier_outcomes_are_classified_and_real_failures_stay_failure
         verifier_environment(&output_denied, false),
         Some("verification_output_write_denied")
     );
-    assert_eq!(verifier_output_write_diagnostic(&output_denied), Some(emit_denied));
+    assert_eq!(
+        verifier_output_write_diagnostic(&output_denied),
+        Some(emit_denied)
+    );
     // Real outcomes: a pass, a nonzero exit with complete output, output past the
     // retained limit, the verifier's own deadline, a signal and an owner stop.
     for real in [
@@ -277,6 +280,158 @@ fn an_interrupted_verification_is_settled_unknown_and_rerun_by_the_runtime() {
 /// the runtime's own wait, rechecked after 1, 2, 5 and 10 minutes: no replan, no rung,
 /// no passed record. Past the 10-minute recheck the runtime asks the owner one
 /// question (no model call) naming the command and the reason in plain words.
+#[test]
+fn repeated_identical_verifier_write_denial_asks_without_a_third_run() {
+    let (_p, store, _owner, _evidence) = setup();
+    let argv = json!(["npm", "run", "build"]);
+    let reason = "verification_output_write_denied";
+    let wait = store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'",
+                [],
+            )?;
+            record_verification_wait_tx(
+                db,
+                "t",
+                &argv,
+                reason,
+                &json!(["first-denial", "rerun-denial"]),
+                100.0,
+                VerificationRetryEvidence {
+                    deterministic: Some(DeterministicVerificationFailure {
+                        identity: "unchanged-checkout-and-diagnostic",
+                        repeated_in_run: true,
+                    }),
+                    remaining_commands: &[vec!["npm".into(), "test".into()]],
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(wait["attempt"], 1);
+    assert_eq!(wait["remaining_commands"], json!([["npm", "test"]]));
+    assert!(wait["retry_not_before"].is_null());
+    assert_eq!(wait["technical_consultation"], true);
+    assert_eq!(state(&store), "RECOVERING");
+    assert!(events(&store, "USER_QUESTION_REQUESTED").is_empty());
+    assert!(events(&store, "VERIFICATION_PASSED").is_empty());
+    store
+        .write(|db| {
+            coordinator_asks_for_recovery(db, "t")?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(events(&store, "USER_QUESTION_REQUESTED").len(), 1);
+}
+
+#[test]
+fn changed_verifier_write_denial_preserves_backoff_until_the_same_failure_repeats() {
+    let (_p, store, _owner, _evidence) = setup();
+    let argv = json!(["npm", "run", "build"]);
+    let reason = "verification_output_write_denied";
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'",
+                [],
+            )?;
+            for (index, identity, delay) in [(0, "initial", 60), (1, "changed", 120)] {
+                let wait = record_verification_wait_tx(
+                    db,
+                    "t",
+                    &argv,
+                    reason,
+                    &json!([format!("receipt-{index}")]),
+                    0.0,
+                    VerificationRetryEvidence {
+                        deterministic: Some(DeterministicVerificationFailure {
+                            identity,
+                            repeated_in_run: false,
+                        }),
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(wait["retry_after_s"], delay);
+                assert!(wait["owner_question"].is_null());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(state(&store), "VERIFYING");
+    assert!(events(&store, "USER_QUESTION_REQUESTED").is_empty());
+    let replay = store
+        .write(|db| {
+            record_verification_wait_tx(
+                db,
+                "t",
+                &argv,
+                reason,
+                &json!(["receipt-1"]),
+                120.0,
+                VerificationRetryEvidence {
+                    deterministic: Some(DeterministicVerificationFailure {
+                        identity: "changed",
+                        repeated_in_run: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(replay["retry_after_s"], 300);
+    assert!(replay["owner_question"].is_null());
+    let wait = store
+        .write(|db| {
+            record_verification_wait_tx(
+                db,
+                "t",
+                &argv,
+                reason,
+                &json!(["recheck"]),
+                420.0,
+                VerificationRetryEvidence {
+                    deterministic: Some(DeterministicVerificationFailure {
+                        identity: "changed",
+                        repeated_in_run: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    assert!(wait["retry_not_before"].is_null());
+    assert_eq!(wait["technical_consultation"], true);
+    assert_eq!(state(&store), "RECOVERING");
+    assert!(events(&store, "USER_QUESTION_REQUESTED").is_empty());
+}
+
+#[test]
+fn missing_required_verification_snapshot_asks_after_one_observation() {
+    let (_p, store, _owner, _evidence) = setup();
+    let wait = store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'",
+                [],
+            )?;
+            record_verification_wait_tx(
+                db,
+                "t",
+                &json!(["npm", "run", "build"]),
+                "verification_snapshot_unavailable",
+                &json!(["snapshot-observation"]),
+                0.0,
+                VerificationRetryEvidence::default(),
+            )
+        })
+        .unwrap();
+    assert!(wait["retry_not_before"].is_null());
+    assert_eq!(wait["technical_consultation"], true);
+    assert_eq!(state(&store), "RECOVERING");
+    assert!(events(&store, "USER_QUESTION_REQUESTED").is_empty());
+    assert!(events(&store, "VERIFICATION_PASSED").is_empty());
+}
+
 fn exhaust_environment_waits(s: &Store) -> String {
     let argv = json!(["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"]);
     let ru = s
@@ -295,12 +450,20 @@ fn exhaust_environment_waits(s: &Store) -> String {
             "output_unavailable",
             &json!(["native-command:cbd2ab0f", "native-command:rerun"]),
             1000.0,
+            VerificationRetryEvidence::default(),
         )?;
         assert_eq!(first["attempt"], 1);
         assert_eq!(first["retry_not_before"], 1060.0);
         for (n, delay) in [(2, 120), (3, 300), (4, 600)] {
-            let w =
-                record_verification_wait_tx(db, "t", &argv, "output_unavailable", &json!([]), 0.0)?;
+            let w = record_verification_wait_tx(
+                db,
+                "t",
+                &argv,
+                "output_unavailable",
+                &json!([]),
+                0.0,
+                VerificationRetryEvidence::default(),
+            )?;
             assert_eq!(w["attempt"], n);
             assert_eq!(w["retry_after_s"], delay);
             assert!(w["owner_question"].is_null());
@@ -317,17 +480,40 @@ fn exhaust_environment_waits(s: &Store) -> String {
     // The 10-minute recheck failed the same way: one question, no more waiting.
     let asked = s
         .write(|db| {
-            record_verification_wait_tx(db, "t", &argv, "output_unavailable", &json!([]), 0.0)
+            record_verification_wait_tx(
+                db,
+                "t",
+                &argv,
+                "output_unavailable",
+                &json!([]),
+                0.0,
+                VerificationRetryEvidence::default(),
+            )
         })
         .unwrap();
     assert_eq!(asked["attempt"], 5);
     assert!(asked["retry_not_before"].is_null());
-    let question = asked["owner_question"].as_str().unwrap().to_owned();
+    assert_eq!(asked["technical_consultation"], true);
+    assert!(events(s, "USER_QUESTION_REQUESTED").is_empty());
+    let question: String = s
+        .write(|db| {
+            coordinator_asks_for_recovery(db, "t")?;
+            Ok(db.query_row(
+                "SELECT id FROM pending_questions WHERE task_id='t' AND status='open'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(state(s), "WAITING_USER");
     let (text, options): (String, String) = s
         .read(|db| {
             Ok(db.query_row(
-                "SELECT text,options_json FROM pending_questions WHERE id=? AND status='open'",
+                 "SELECT coalesce((SELECT json_extract(payload_json,'$.description') FROM runtime_events
+                         WHERE task_id=pending_questions.task_id AND type='USER_QUESTION_REQUESTED'
+                           AND json_extract(payload_json,'$.question_id')=pending_questions.id
+                         ORDER BY id DESC LIMIT 1),text),options_json
+                 FROM pending_questions WHERE id=? AND status='open'",
                 [&question],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?)
@@ -571,6 +757,7 @@ fn retry_now_reruns_the_same_verification_with_a_fresh_wait() {
             "output_unavailable",
             &json!([]),
             0.0,
+            VerificationRetryEvidence::default(),
         )?;
         assert_eq!(w["attempt"], 1);
         Ok(())
@@ -651,7 +838,11 @@ fn a_repeated_failing_scenario_owes_a_diagnosis_and_another_test_does_not() {
         Ok(())
     })
     .unwrap();
-    retain_output(&s, "g1", &out("native::restart_recovers", 3829438, "231.17"));
+    retain_output(
+        &s,
+        "g1",
+        &out("native::restart_recovers", 3829438, "231.17"),
+    );
     verify(&s, &o, &e, "g1", 1);
     assert!(events(&s, "VERIFICATION_DIAGNOSIS_REQUIRED").is_empty());
     reverify(&s, false);

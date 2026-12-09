@@ -87,9 +87,9 @@ pub trait Renewer: Send + Sync {
     /// Whether `id` is due for a read: not checked within the refresh cadence, which
     /// includes a failed or omitted read (the backoff).
     fn due(&self, id: &str) -> bool;
-    /// One read of connection `id`. It must go through
-    /// `usage_refresh::refresh_clocked` (cadence, per-connection lock, probe), return
-    /// within one read's bound and start nothing once `stop` is set.
+    /// One read of target `id`. It must serialize with peers and recheck cadence
+    /// under the target's lock, return within one read's bound, and start nothing
+    /// once `stop` is set.
     fn read(&self, id: &str, stop: &AtomicBool);
 }
 

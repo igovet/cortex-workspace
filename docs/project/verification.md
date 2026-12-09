@@ -115,6 +115,25 @@ waives the obligation. Automatic continuation follows stricter rules and never
 waives a failed, missing, truncated or unobservable check.
 
 
+## Docker verification in linked checkouts
+
+The Docker preflight records daemon reachability. Before launching a test,
+check the actual checkout's launcher and Compose files for fixed project,
+container, image, volume and network names, published host ports, bind paths
+and locks. A lock on a checkout-local file inode can differ between worktrees
+even when the Compose project on the daemon is the same.
+
+Linked worker commands, host commands bound to the worker checkout and live
+verification expose `CORTEX_COMPOSE_PROJECT_NAME`, derived from the physical
+checkout root. A compatible launcher can opt in using its project-name option,
+or the caller can pass it explicitly to `docker compose --project-name` for a
+new disposable stack. Use the same namespace for start, inspection and
+cleanup. Isolate other resources separately. When the project requires a fixed
+name, use an authorized isolated daemon or confirm exclusive access using a
+lease that covers every caller. If the stack has a live or unknown owner,
+leave it alone and continue independent verification. A Compose label is
+neither an ownership lease nor a live status source.
+
 ## Targeted tests for a task
 
 Workers run only the tests covering their change: the test files they added or
@@ -640,6 +659,17 @@ owner tool search path (some distributions expose GNU as `gnutimeout` while
 for complete receipts. A namespace, time, output, or prerequisite failure still
 blocks acceptance. The grouped budget requires a runtime built with that budget;
 editing a checkout does not change an already-running verifier.
+
+For a package with a conventional TypeScript `dist` output, the runtime can retry
+a witnessed emit denial of exactly `npm run build` or `npm --prefix DIR run build`
+with the same argv and a private copy. The executable regression uses real npm,
+TypeScript and a dependency installed in the linked worktree fixture’s `node_modules`.
+
+```bash
+umask 022
+timeout --kill-after=5 1140 scripts/with-build-storage.sh ~/.cargo/bin/cargo test --locked --offline -p workspace-service --lib \
+  native_effects::tests::verifier_npm_build_isolates_dist_after_live_emit_denial -- --ignored --exact
+```
 
 Outside the runtime, `scripts/cortex-xtask.sh test-fast` remains the standalone
 bounded owner command, with the same prerequisites. A standalone result does not

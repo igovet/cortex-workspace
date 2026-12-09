@@ -199,7 +199,13 @@ slint::slint! {
 fn main() {
     let window = TextWindow::new().expect("create the text window");
 
-    window.on_body_edited(|text| println!("EVENT edited field=body bytes={} text={:?}", text.len(), text));
+    window.on_body_edited(|text| {
+        println!(
+            "EVENT edited field=body bytes={} text={:?}",
+            text.len(),
+            text
+        )
+    });
     window.on_message_edited(|text| println!("EVENT edited field=message text={text:?}"));
     window.on_message_accepted(|text| println!("EVENT accepted field=message text={text:?}"));
 
@@ -219,7 +225,9 @@ fn main() {
                 println!("EVENT winit-ime Preedit text={text:?} cursor={cursor:?}")
             }
             WindowEvent::Ime(Ime::Commit(text)) => println!("EVENT winit-ime Commit text={text:?}"),
-            WindowEvent::HoveredFile(path) => println!("EVENT winit-drop HoveredFile {}", path.display()),
+            WindowEvent::HoveredFile(path) => {
+                println!("EVENT winit-drop HoveredFile {}", path.display())
+            }
             WindowEvent::HoveredFileCancelled => println!("EVENT winit-drop HoveredFileCancelled"),
             WindowEvent::DroppedFile(path) => {
                 println!("EVENT winit-drop DroppedFile {}", path.display());
@@ -232,7 +240,10 @@ fn main() {
         EventResult::Propagate
     });
 
-    if let Some(ms) = std::env::var("SPIKE_EXIT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(ms) = std::env::var("SPIKE_EXIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
         slint::Timer::single_shot(std::time::Duration::from_millis(ms), || {
             slint::quit_event_loop().ok();
         });
@@ -240,17 +251,21 @@ fn main() {
     // Print the observable state on request so scripts can assert on it.
     let weak = window.as_weak();
     let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(500), move || {
-        if let Some(window) = weak.upgrade() {
-            println!(
-                "STATE body={:?} message={:?} cursor={} anchor={} preedit={:?}",
-                window.get_body(),
-                window.get_message(),
-                window.get_body_cursor(),
-                window.get_body_anchor(),
-                window.get_message_preedit()
-            );
-        }
-    });
+    timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(500),
+        move || {
+            if let Some(window) = weak.upgrade() {
+                println!(
+                    "STATE body={:?} message={:?} cursor={} anchor={} preedit={:?}",
+                    window.get_body(),
+                    window.get_message(),
+                    window.get_body_cursor(),
+                    window.get_body_anchor(),
+                    window.get_message_preedit()
+                );
+            }
+        },
+    );
     slint::run_event_loop().expect("run the event loop");
 }

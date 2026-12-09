@@ -125,7 +125,7 @@ fn undelivered_goal_replans_use_the_ladder_without_waiving_delivery() {
                 assert_eq!(owed.evidence["reason"], "goal_not_met");
                 automatic::resume_tx(db, &task, owed.event)?.expect("resume goal recovery");
             } else {
-                assert_eq!(domain::task_tx(db, &task)?.0, TaskState::WaitingUser);
+                assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::WaitingUser);
                 assert!(automatic::owed(db, &task)?.is_none());
             }
             Ok(())
@@ -209,6 +209,10 @@ fn exhaust(s: &Store, task: &str) -> (String, String) {
         verification_failed(db, task, 5);
         assert_eq!(
             domain::stop_tx(db, task, "verification_failed")?,
+            TaskState::Recovering
+        );
+        assert_eq!(
+            support::coordinator_asks_for_recovery(db, task)?,
             TaskState::WaitingUser
         );
         // The task waits without any model call.
@@ -247,6 +251,8 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
     })
     .unwrap();
     let (question, text) = exhaust(&s, &task);
+    let opening = latest(&s, &task, "USER_QUESTION_REQUESTED");
+    let text = opening["description"].as_str().unwrap_or(&text);
     assert!(text.starts_with("Задача «Implement the change»"), "{text}");
     assert!(text.contains("проверка результата не прошла"), "{text}");
     assert!(text.contains("scripts/cortex-xtask.sh"), "{text}");
@@ -319,6 +325,10 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
             verification_failed(db, &task, 13);
             assert_eq!(
                 domain::stop_tx(db, &task, "verification_failed")?,
+                TaskState::Recovering
+            );
+            assert_eq!(
+                support::coordinator_asks_for_recovery(db, &task)?,
                 TaskState::WaitingUser
             );
             Ok(db.query_row(
@@ -329,6 +339,8 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
         })
         .unwrap();
     assert_ne!(second, question);
+    let opening = latest(&s, &task, "USER_QUESTION_REQUESTED");
+    let text = opening["description"].as_str().unwrap_or(&text);
     assert!(text.contains("Вопрос №2."), "{text}");
     assert_eq!(text.matches('?').count(), 1);
     assert_eq!(support::count(&s, "pending_questions"), 2);
@@ -694,7 +706,11 @@ fn the_owner_sees_the_coordinator_reason_and_can_delay_or_give_new_direction() {
                     assert_eq!(domain::stop_tx(db, &task, reason)?, TaskState::Recovering);
                     finish_interruption_wait(db, &task)?;
                 }
-                assert_eq!(domain::stop_tx(db, &task, reason)?, TaskState::WaitingUser);
+                assert_eq!(domain::stop_tx(db, &task, reason)?, TaskState::Recovering);
+                assert_eq!(
+                    support::coordinator_asks_for_recovery(db, &task)?,
+                    TaskState::WaitingUser
+                );
                 Ok(db.query_row(
                     "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
                     [&task],
@@ -896,6 +912,10 @@ fn a_review_dead_end_on_every_rung_asks_the_owner_and_only_their_close_as_is_rea
             // not disclosed by the runtime and verification does not run.
             assert_eq!(
                 domain::stop_tx(db, &task, "review_incomplete")?,
+                TaskState::Recovering
+            );
+            assert_eq!(
+                support::coordinator_asks_for_recovery(db, &task)?,
                 TaskState::WaitingUser
             );
             Ok(db.query_row(
@@ -1092,6 +1112,10 @@ fn repeated_unobservable_project_replans_require_owner_input() {
         )?;
         assert_eq!(
             domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
+            TaskState::Recovering
+        );
+        assert_eq!(
+            support::coordinator_asks_for_recovery(db, &task)?,
             TaskState::WaitingUser
         );
         let (question, text): (String, String) = db.query_row(
@@ -1154,6 +1178,10 @@ fn unobservable_project_git_setup_answer_resumes_like_a_retry_and_keeps_the_choi
         )?;
         assert_eq!(
             domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
+            TaskState::Recovering
+        );
+        assert_eq!(
+            support::coordinator_asks_for_recovery(db, &task)?,
             TaskState::WaitingUser
         );
         Ok(())
@@ -1208,6 +1236,10 @@ fn unobservable_project_other_approach_returns_to_planning_with_direction() {
         )?;
         assert_eq!(
             domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
+            TaskState::Recovering
+        );
+        assert_eq!(
+            support::coordinator_asks_for_recovery(db, &task)?,
             TaskState::WaitingUser
         );
         Ok(())
@@ -1257,6 +1289,10 @@ fn unobservable_project_accept_unverified_does_not_retry_observation() {
         )?;
         assert_eq!(
             domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
+            TaskState::Recovering
+        );
+        assert_eq!(
+            support::coordinator_asks_for_recovery(db, &task)?,
             TaskState::WaitingUser
         );
         Ok(())
@@ -1353,9 +1389,10 @@ fn repeated_replans_for_one_handoff_require_new_evidence_or_owner_input() {
             "replan_request",
             &json!({"reason":"The wording changed, but the handoff did not"}),
         )?;
-        assert_eq!(waiting["state"], "WAITING_USER");
-        assert_eq!(waiting["decision"], "owner_input_required");
-        assert!(waiting["question_id"].as_str().is_some());
+        assert_eq!(waiting["state"], "RECOVERING");
+        assert_eq!(waiting["decision"], "technical_consultation");
+        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::WaitingUser);
+        assert!(waiting["question_id"].is_null());
 
         // Answer the actual runtime-owned question through the supported wait path.
         // This closes the loop as an owner decision and resets the no-progress window.
@@ -1496,8 +1533,9 @@ fn replan_budget_counts_legacy_events_and_ignores_unrelated_progress() {
             "replan_request",
             &json!({"reason":"The same unresolved handoff remains"}),
         )?;
-        assert_eq!(waiting["state"], "WAITING_USER");
-        assert_eq!(waiting["decision"], "owner_input_required");
+        assert_eq!(waiting["state"], "RECOVERING");
+        assert_eq!(waiting["decision"], "technical_consultation");
+        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::WaitingUser);
         Ok(())
     })
     .unwrap();

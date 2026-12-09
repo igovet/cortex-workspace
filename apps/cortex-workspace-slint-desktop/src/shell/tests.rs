@@ -3,7 +3,9 @@
 //! sizes, the sidebar width and the connection band.
 
 use super::*;
-use i_slint_backend_testing::{init_no_event_loop, mock_elapsed_time, AccessibleRole, ElementHandle};
+use i_slint_backend_testing::{
+    init_no_event_loop, mock_elapsed_time, AccessibleRole, ElementHandle,
+};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{Color, LogicalPosition, Model, SharedString};
 use std::cell::Cell;
@@ -12,8 +14,8 @@ use workspace_client_core::{
     bootstrap::{Event, StartupState},
     model::{ConnectionInfo, ConnectionState},
 };
-use workspace_slint_ui::{ShellStartupState};
 use workspace_slint_ui::KitPanePresentation as P;
+use workspace_slint_ui::ShellStartupState;
 
 thread_local! {
     static PLATFORM: () = init_no_event_loop();
@@ -59,7 +61,10 @@ fn button_in(shell: &Shell, label: &str, top: f32, bottom: f32) -> ElementHandle
             size.width > 0. && size.height > 0. && at.y >= top && at.y + size.height <= bottom
         })
         .collect();
-    assert!(!found.is_empty(), "no {label:?} button between y {top} and {bottom}");
+    assert!(
+        !found.is_empty(),
+        "no {label:?} button between y {top} and {bottom}"
+    );
     found.into_iter().next().unwrap()
 }
 
@@ -108,18 +113,74 @@ fn the_frame_starts_in_place_with_the_webview_band_geometry() {
         let size = element.size();
         (position.x, position.y, size.width, size.height)
     };
-    // `.tb-toggle` at 8 px; `.tb-main` 12 px after the 272 px sidebar part; 28 px `.ib`.
-    assert_eq!(at(&band_button(&shell, "Sidebar")), (8., 8., 28., 28.));
-    assert_eq!(at(&band_button(&shell, "Back")), (284., 8., 28., 28.));
-    assert_eq!(at(&band_button(&shell, "Forward")), (320., 8., 28., 28.));
-    // `.win button`: 36 x 39 px, flush with the end edge.
-    assert_eq!(at(&band_button(&shell, "Close window")), (1280. - 36., 0., 36., 39.));
-    assert_eq!(at(&band_button(&shell, "Minimize")), (1280. - 3. * 36., 0., 36., 39.));
-    // `.win` sits 6 px (plus the 8 px gap) after the Inspector toggle.
-    assert_eq!(at(&band_button(&shell, "Inspector")), (1280. - 3. * 36. - 14. - 28., 8., 28., 28.));
-    // `.nav` rows: 30 px, inside the sidebar's 8 px padding.
-    assert_eq!(at(&button_in(&shell, "New task", 44., 800.)), (8., 52., 256., 30.));
-    assert_eq!(at(&button_in(&shell, "Home", 44., 800.)), (8., 112., 256., 30.));
+    // `.titlebar .tb-toggle`: 30 px, 6 px in; `.titlebar .tb-main` 6 px after the 272 px
+    // sidebar part, no gap; 28 px `.ib`.
+    assert_eq!(at(&band_button(&shell, "Sidebar")), (6., 7., 30., 30.));
+    assert_eq!(at(&band_button(&shell, "Back")), (278., 8., 28., 28.));
+    assert_eq!(at(&band_button(&shell, "Forward")), (306., 8., 28., 28.));
+    // `.titlebar .win button`: 28 x 28 px, 6 px from the end edge.
+    assert_eq!(
+        at(&band_button(&shell, "Close window")),
+        (1280. - 6. - 28., 8., 28., 28.)
+    );
+    assert_eq!(
+        at(&band_button(&shell, "Minimize")),
+        (1280. - 6. - 3. * 28., 8., 28., 28.)
+    );
+    // `.titlebar .win` sits 4 px after the Inspector toggle.
+    assert_eq!(
+        at(&band_button(&shell, "Inspector")),
+        (1280. - 6. - 3. * 28. - 4. - 28., 8., 28., 28.)
+    );
+    // `.nav` rows: 30 px, inside the sidebar's 8 px padding; Search is the third.
+    assert_eq!(
+        at(&button_in(&shell, "New task", 44., 800.)),
+        (8., 52., 256., 30.)
+    );
+    assert_eq!(
+        at(&button_in(&shell, "Search", 44., 800.)),
+        (8., 112., 256., 30.)
+    );
+    assert_eq!(
+        at(&button_in(&shell, "Home", 44., 800.)),
+        (8., 142., 256., 30.)
+    );
+}
+
+/// The sidebar's foot (`.sidebar-e .sb-foot`) is anchored at the column's bottom with
+/// Add project at its start and Settings and Help at its end; Add project, Search, Sort
+/// projects and Help are off with their reasons, and Settings opens the settings.
+#[test]
+fn the_sidebar_foot_is_anchored_and_offers_only_what_the_native_app_can_do() {
+    for height in [540., 800., 1080.] {
+        let shell = open(1280., height);
+        let foot = |label: &str| button_in(&shell, label, height - 42., height);
+        let add = foot("Add project");
+        let settings = foot("Settings");
+        let help = foot("Help and shortcuts");
+        assert!(add.absolute_position().x < settings.absolute_position().x);
+        assert!(settings.absolute_position().x < help.absolute_position().x);
+        assert!(
+            help.absolute_position().x + help.size().width <= 272. - 8. + 0.5,
+            "inside the column"
+        );
+        for off in [&add, &help] {
+            assert_eq!(off.accessible_enabled(), Some(false));
+            assert!(
+                off.accessible_description()
+                    .is_some_and(|d| d.contains("not")),
+                "says why"
+            );
+        }
+        let search = button_in(&shell, "Search", 44., height);
+        assert_eq!(search.accessible_enabled(), Some(false));
+        assert_eq!(
+            search.accessible_description().as_deref(),
+            Some(view::SEARCH_OFF)
+        );
+        click(&settings);
+        assert_eq!(shell.href(), "/settings/app/appearance");
+    }
 }
 
 #[derive(Default)]
@@ -157,7 +218,10 @@ fn window_controls_minimize_maximize_restore_and_close() {
     assert_eq!(ops.minimized.get(), 1);
     click(&band_button(&shell, "Maximize"));
     assert!(ops.maximized.get() && shell.window().get_window_maximized());
-    assert!(buttons(&shell, "Maximize").is_empty(), "the control now says Restore");
+    assert!(
+        buttons(&shell, "Maximize").is_empty(),
+        "the control now says Restore"
+    );
     click(&band_button(&shell, "Restore"));
     assert!(!ops.maximized.get() && !shell.window().get_window_maximized());
     click(&band_button(&shell, "Close window"));
@@ -173,23 +237,65 @@ fn the_free_band_moves_after_3_px_and_maximizes_on_a_double_click() {
     // A free part of the band: after the place, before the next action.
     let at = LogicalPosition::new(700., 22.);
     pointer(&shell, WindowEvent::PointerMoved { position: at });
-    pointer(&shell, WindowEvent::PointerPressed { position: at, button });
-    pointer(&shell, WindowEvent::PointerMoved { position: LogicalPosition::new(702., 22.) });
+    pointer(
+        &shell,
+        WindowEvent::PointerPressed {
+            position: at,
+            button,
+        },
+    );
+    pointer(
+        &shell,
+        WindowEvent::PointerMoved {
+            position: LogicalPosition::new(702., 22.),
+        },
+    );
     assert_eq!(ops.drags.get(), 0, "2 px is not yet a drag");
-    pointer(&shell, WindowEvent::PointerMoved { position: LogicalPosition::new(703., 22.) });
+    pointer(
+        &shell,
+        WindowEvent::PointerMoved {
+            position: LogicalPosition::new(703., 22.),
+        },
+    );
     assert_eq!(ops.drags.get(), 1);
-    pointer(&shell, WindowEvent::PointerMoved { position: LogicalPosition::new(720., 22.) });
+    pointer(
+        &shell,
+        WindowEvent::PointerMoved {
+            position: LogicalPosition::new(720., 22.),
+        },
+    );
     assert_eq!(ops.drags.get(), 1, "one move request per press");
-    pointer(&shell, WindowEvent::PointerReleased { position: LogicalPosition::new(720., 22.), button });
+    pointer(
+        &shell,
+        WindowEvent::PointerReleased {
+            position: LogicalPosition::new(720., 22.),
+            button,
+        },
+    );
     advance(500);
 
     for _ in 0..2 {
-        pointer(&shell, WindowEvent::PointerPressed { position: at, button });
+        pointer(
+            &shell,
+            WindowEvent::PointerPressed {
+                position: at,
+                button,
+            },
+        );
         advance(20);
-        pointer(&shell, WindowEvent::PointerReleased { position: at, button });
+        pointer(
+            &shell,
+            WindowEvent::PointerReleased {
+                position: at,
+                button,
+            },
+        );
         advance(20);
     }
-    assert!(ops.maximized.get(), "a double click on the free band maximizes");
+    assert!(
+        ops.maximized.get(),
+        "a double click on the free band maximizes"
+    );
     assert!(shell.window().get_window_maximized());
     assert_eq!(ops.drags.get(), 1);
 
@@ -198,9 +304,26 @@ fn the_free_band_moves_after_3_px_and_maximizes_on_a_double_click() {
     let centre = toggle.absolute_position();
     let size = toggle.size();
     let on = LogicalPosition::new(centre.x + size.width / 2., centre.y + size.height / 2.);
-    pointer(&shell, WindowEvent::PointerPressed { position: on, button });
-    pointer(&shell, WindowEvent::PointerMoved { position: LogicalPosition::new(on.x + 10., on.y) });
-    pointer(&shell, WindowEvent::PointerReleased { position: LogicalPosition::new(on.x + 10., on.y), button });
+    pointer(
+        &shell,
+        WindowEvent::PointerPressed {
+            position: on,
+            button,
+        },
+    );
+    pointer(
+        &shell,
+        WindowEvent::PointerMoved {
+            position: LogicalPosition::new(on.x + 10., on.y),
+        },
+    );
+    pointer(
+        &shell,
+        WindowEvent::PointerReleased {
+            position: LogicalPosition::new(on.x + 10., on.y),
+            button,
+        },
+    );
     assert_eq!(ops.drags.get(), 1);
 }
 
@@ -219,12 +342,32 @@ fn a_framed_window_leaves_moves_and_maximize_to_its_frame() {
     shell.window().show().unwrap();
     let ops = Rc::new(Recorder::default());
     shell.set_window_ops(ops.clone());
-    assert!(buttons(&shell, "Close window").is_empty(), "no window controls of its own");
+    assert!(
+        buttons(&shell, "Close window").is_empty(),
+        "no window controls of its own"
+    );
     let at = LogicalPosition::new(700., 22.);
     let button = PointerEventButton::Left;
-    pointer(&shell, WindowEvent::PointerPressed { position: at, button });
-    pointer(&shell, WindowEvent::PointerMoved { position: LogicalPosition::new(720., 22.) });
-    pointer(&shell, WindowEvent::PointerReleased { position: at, button });
+    pointer(
+        &shell,
+        WindowEvent::PointerPressed {
+            position: at,
+            button,
+        },
+    );
+    pointer(
+        &shell,
+        WindowEvent::PointerMoved {
+            position: LogicalPosition::new(720., 22.),
+        },
+    );
+    pointer(
+        &shell,
+        WindowEvent::PointerReleased {
+            position: at,
+            button,
+        },
+    );
     assert_eq!(ops.drags.get(), 0);
 }
 
@@ -257,7 +400,11 @@ fn back_forward_not_found_and_back_to_home() {
     assert_eq!(w.get_address(), "/m/local");
     assert_eq!(w.get_page(), ShellPage::Home);
     click(&band_button(&shell, "Back"));
-    assert_eq!(w.get_address(), "/no/such/place", "Back returns to the address that was not found");
+    assert_eq!(
+        w.get_address(),
+        "/no/such/place",
+        "Back returns to the address that was not found"
+    );
 }
 
 #[test]
@@ -268,16 +415,20 @@ fn the_next_action_opens_a_new_task_and_leaves_the_band_there() {
     click(&band_button(&shell, "New task"));
     assert_eq!(w.get_address(), "/m/local/new");
     assert_eq!(w.get_next_action_label(), "");
-    assert!(buttons(&shell, "New task")
-        .iter()
-        .all(|element| element.absolute_position().y >= 44.), "only the sidebar row is left");
+    assert!(
+        buttons(&shell, "New task")
+            .iter()
+            .all(|element| element.absolute_position().y >= 44.),
+        "only the sidebar row is left"
+    );
 }
 
 #[test]
 fn at_960_by_540_a_requested_inspector_is_a_sheet_beside_the_docked_sidebar() {
     let shell = open(960., 540.);
     let w = shell.window();
-    w.global::<workspace_slint_ui::Theme>().set_reduced_motion(true);
+    w.global::<workspace_slint_ui::Theme>()
+        .set_reduced_motion(true);
     click(&band_button(&shell, "Inspector"));
     settle();
     assert_eq!(w.get_sidebar_presentation(), P::Docked);
@@ -286,14 +437,19 @@ fn at_960_by_540_a_requested_inspector_is_a_sheet_beside_the_docked_sidebar() {
     assert_eq!(w.get_sheet_width(), 340.);
     assert_eq!(w.get_laid_out_conversation(), 960. - 272.);
     // The sheet names itself and its scrim.
-    assert!(ElementHandle::find_by_accessible_label(w, "Close inspector")
-        .any(|element| element.accessible_role() == Some(AccessibleRole::Button)));
+    assert!(
+        ElementHandle::find_by_accessible_label(w, "Close inspector")
+            .any(|element| element.accessible_role() == Some(AccessibleRole::Button))
+    );
 
     key(&shell, Key::Escape);
     assert_eq!(w.get_inspector_presentation(), P::Hidden);
     settle();
     assert!(!w.get_sheet_presented());
-    assert!(w.get_inspector_toggle_focused(), "focus returns to the opener");
+    assert!(
+        w.get_inspector_toggle_focused(),
+        "focus returns to the opener"
+    );
 }
 
 #[test]
@@ -346,26 +502,44 @@ fn at_390_by_844_panes_are_stack_pages_with_back() {
     assert!(w.get_phone() && w.get_touch_layout());
     assert_eq!(w.get_top_page(), KitPane::Conversation);
     assert_eq!(w.get_sidebar_presentation(), P::Page);
-    // The frameless window keeps its controls in a compact band; pages start below it.
-    let inspector = button_in(&shell, "Inspector", 44., 844.);
-    assert_eq!(inspector.size().height, 44., "touch layout: 44 px icon buttons");
-    click(&inspector);
+    // The frameless phone frame has one 56 px title band (PhoneBar): no window controls
+    // and no tab strip. Its Details opens the Inspector page.
+    for label in ["Minimize", "Close window", "New tab"] {
+        assert!(
+            buttons(&shell, label)
+                .iter()
+                .all(|b| b.size().width == 0. || b.size().height == 0.),
+            "no {label} on the phone"
+        );
+    }
+    let details = button_in(&shell, "Details", 0., 56.);
+    assert_eq!(
+        details.size().height,
+        44.,
+        "touch layout: 44 px icon buttons"
+    );
+    click(&details);
     settle();
     assert_eq!(w.get_top_page(), KitPane::Inspector);
     assert_eq!(w.get_inspector_presentation(), P::Page);
 
-    // The page bar's Back pops the top page (the stack bar starts under the 44 px band).
-    let back = button_in(&shell, "Back", 44., 44. + 56.);
+    // The Inspector page's bar Back pops it (approved stack, deviation 9).
+    let back = button_in(&shell, "Back", 0., 56.);
     click(&back);
     settle();
     assert_eq!(w.get_top_page(), KitPane::Conversation);
     assert_eq!(w.get_inspector_presentation(), P::Hidden);
-    click(&button_in(&shell, "Back", 44., 44. + 56.));
+    // Menu goes back to the stack's first page, the sidebar.
+    click(&button_in(&shell, "Menu", 0., 56.));
     settle();
-    assert_eq!(w.get_top_page(), KitPane::Sidebar, "the sidebar is the first page");
+    assert_eq!(
+        w.get_top_page(),
+        KitPane::Sidebar,
+        "the sidebar is the first page"
+    );
 
     // A destination on the sidebar page opens its page.
-    click(&button_in(&shell, "Board", 100., 844.));
+    click(&button_in(&shell, "Board", 56., 844.));
     settle();
     assert_eq!(w.get_address(), "/m/local/board");
     assert_eq!(w.get_top_page(), KitPane::Conversation);
@@ -396,7 +570,9 @@ fn the_sidebar_width_is_remembered_and_the_grip_persists_it() {
     key(&shell, Key::Home);
     assert_eq!(w.get_sidebar_width(), 220.);
     assert_eq!(shell.stored_sidebar_width(), 220.);
-    let grip = ElementHandle::find_by_accessible_label(w, "Sidebar width").next().unwrap();
+    let grip = ElementHandle::find_by_accessible_label(w, "Sidebar width")
+        .next()
+        .unwrap();
     assert_eq!(grip.accessible_role(), Some(AccessibleRole::Slider));
     assert_eq!(grip.accessible_value_minimum(), Some(220.));
     assert_eq!(grip.accessible_value_maximum(), Some(360.));
@@ -428,7 +604,8 @@ fn a_saved_360_px_sidebar_moves_the_inspector_threshold_to_1260_px() {
         },
     );
     let w = shell.window();
-    w.global::<workspace_slint_ui::Theme>().set_reduced_motion(true);
+    w.global::<workspace_slint_ui::Theme>()
+        .set_reduced_motion(true);
     click(&band_button(&shell, "Inspector"));
     settle();
     assert_eq!(w.get_inspector_presentation(), P::Sheet);
@@ -478,7 +655,11 @@ fn the_connection_band_follows_the_client_state_and_retries() {
         let retries = retries.clone();
         shell.on_retry(move || retries.set(retries.get() + 1));
     }
-    assert_eq!(w.get_band(), ShellBand::None, "nothing before the first state");
+    assert_eq!(
+        w.get_band(),
+        ShellBand::None,
+        "nothing before the first state"
+    );
     shell.set_machine(MachineView {
         state: connection(ConnectionState::Disconnected),
         ..MachineView::default()
@@ -498,7 +679,11 @@ fn the_connection_band_follows_the_client_state_and_retries() {
     advance(0);
     assert_eq!(w.get_band(), ShellBand::None);
     assert!(w.get_connected());
-    let facts: Vec<_> = w.get_facts().iter().map(|fact| fact.text.to_string()).collect();
+    let facts: Vec<_> = w
+        .get_facts()
+        .iter()
+        .map(|fact| fact.text.to_string())
+        .collect();
     assert_eq!(facts, ["2 projects"]);
     let kv: Vec<_> = w
         .get_machine_facts()
@@ -516,23 +701,33 @@ fn offline_retry_keeps_the_connection_band_until_reconnected() {
     let count = retries.clone();
     shell.on_retry(move || count.set(count.get() + 1));
     shell.accept(&Event::State(StartupState::Connection(ConnectionInfo {
-        state: ConnectionState::Disconnected, reason: None, path: None,
+        state: ConnectionState::Disconnected,
+        reason: None,
+        path: None,
     })));
     advance(0);
     assert_eq!(shell.window().get_band(), ShellBand::Lost);
     click(&button_in(&shell, "Retry", 44., 800.));
     assert_eq!(retries.get(), 1);
     // Bootstrap emits this when Refresh is submitted while disconnected.
-    shell.accept(&Event::RequestFailed(workspace_client_core::client::ClientError::Disconnected));
+    shell.accept(&Event::RequestFailed(
+        workspace_client_core::client::ClientError::Disconnected,
+    ));
     advance(0);
     assert_eq!(shell.window().get_band(), ShellBand::Lost);
     assert_eq!(shell.window().get_band_text(), view::DISCONNECTED);
     assert!(shell.window().get_framed());
     shell.accept(&Event::State(StartupState::Connection(ConnectionInfo {
-        state: ConnectionState::Connected, reason: None, path: None,
+        state: ConnectionState::Connected,
+        reason: None,
+        path: None,
     })));
-    shell.accept(&Event::MachineReadsStarted { new_connection: true });
-    shell.accept(&Event::MachineReadsFinished { registry_read: true });
+    shell.accept(&Event::MachineReadsStarted {
+        new_connection: true,
+    });
+    shell.accept(&Event::MachineReadsFinished {
+        registry_read: true,
+    });
     advance(0);
     assert_eq!(shell.window().get_band(), ShellBand::None);
 }
@@ -555,12 +750,20 @@ fn shell_controls_carry_accessible_roles_and_names() {
         "Board",
         "Archive",
     ] {
-        assert!(!buttons(&shell, label).is_empty(), "{label} is a named button");
+        assert!(
+            !buttons(&shell, label).is_empty(),
+            "{label} is a named button"
+        );
     }
     let home = button_in(&shell, "Home", 44., 800.);
-    assert_eq!(home.accessible_description().as_deref(), Some("Current page"));
-    assert!(ElementHandle::find_by_accessible_label(shell.window(), "Workspace")
-        .any(|element| element.accessible_role() == Some(AccessibleRole::Groupbox)));
+    assert_eq!(
+        home.accessible_description().as_deref(),
+        Some("Current page")
+    );
+    assert!(
+        ElementHandle::find_by_accessible_label(shell.window(), "Workspace")
+            .any(|element| element.accessible_role() == Some(AccessibleRole::Groupbox))
+    );
 }
 
 // ---- Startup, sidebar content, workspace tabs (seeded client state) ----
@@ -593,7 +796,12 @@ fn row(shell: &Shell, label: &str) -> ElementHandle {
 }
 
 fn tab_titles(shell: &Shell) -> Vec<String> {
-    shell.window().get_tabs().iter().map(|tab| tab.title.to_string()).collect()
+    shell
+        .window()
+        .get_tabs()
+        .iter()
+        .map(|tab| tab.title.to_string())
+        .collect()
 }
 
 #[test]
@@ -609,9 +817,17 @@ fn the_startup_screen_stands_until_the_machine_is_read() {
     shell.window().show().unwrap();
     advance(0);
     let w = shell.window();
-    assert!(!w.get_framed(), "nothing of the frame before the first read");
+    assert!(
+        !w.get_framed(),
+        "nothing of the frame before the first read"
+    );
     assert_eq!(w.get_startup_line(), "");
-    assert!(buttons(&shell, "Close window").iter().any(|b| b.size().width > 0.), "own window controls");
+    assert!(
+        buttons(&shell, "Close window")
+            .iter()
+            .any(|b| b.size().width > 0.),
+        "own window controls"
+    );
     advance(startup::SLOW_MS);
     assert_eq!(w.get_startup_line(), startup::LOADING);
     advance(startup::LONG_MS - startup::SLOW_MS);
@@ -651,7 +867,9 @@ fn a_failed_first_read_offers_try_again_and_an_unreachable_service_builds_the_of
             message: "The project store is busy.".into(),
         },
     ));
-    shell.accept(&Event::MachineReadsFinished { registry_read: false });
+    shell.accept(&Event::MachineReadsFinished {
+        registry_read: false,
+    });
     advance(0);
     let w = shell.window();
     assert!(!w.get_framed());
@@ -660,11 +878,19 @@ fn a_failed_first_read_offers_try_again_and_an_unreachable_service_builds_the_of
     click(&row(&shell, "Try again"));
     assert_eq!(retries.get(), 1);
 
-    shell.accept(&Event::MachineReadsStarted { new_connection: false });
-    shell.accept(&Event::MachineReadsFinished { registry_read: true });
+    shell.accept(&Event::MachineReadsStarted {
+        new_connection: false,
+    });
+    shell.accept(&Event::MachineReadsFinished {
+        registry_read: true,
+    });
     advance(0);
     assert!(w.get_framed());
-    assert_eq!(w.get_page(), ShellPage::NoProjects, "a successful empty registry is a first-run view");
+    assert_eq!(
+        w.get_page(),
+        ShellPage::NoProjects,
+        "a successful empty registry is a first-run view"
+    );
 
     let shell = Shell::new(ShellOptions::default(), ShellStorage::memory());
     let w = shell.window();
@@ -675,7 +901,10 @@ fn a_failed_first_read_offers_try_again_and_an_unreachable_service_builds_the_of
         path: None,
     })));
     advance(0);
-    assert!(w.get_framed(), "an unreachable service is the offline workspace");
+    assert!(
+        w.get_framed(),
+        "an unreachable service is the offline workspace"
+    );
     assert_eq!(w.get_band(), ShellBand::Lost);
 }
 
@@ -683,7 +912,11 @@ fn a_failed_first_read_offers_try_again_and_an_unreachable_service_builds_the_of
 fn seeded_data_fills_the_title_band_facts_and_destination_counts() {
     let shell = seeded(1280., 800.);
     let w = shell.window();
-    let facts: Vec<_> = w.get_facts().iter().map(|fact| fact.text.to_string()).collect();
+    let facts: Vec<_> = w
+        .get_facts()
+        .iter()
+        .map(|fact| fact.text.to_string())
+        .collect();
     assert_eq!(facts, ["2 projects", "2 working", "2 need you"]);
     assert!(w.get_facts().row_data(2).unwrap().warn);
     let counts: Vec<_> = w
@@ -692,7 +925,8 @@ fn seeded_data_fills_the_title_band_facts_and_destination_counts() {
         .map(|item| (item.id.to_string(), item.count.to_string()))
         .collect();
     assert_eq!(counts[1], ("inbox".to_string(), "2".to_string()));
-    assert_eq!(counts[4], ("archive".to_string(), String::new()));
+    assert_eq!(counts[2], ("search".to_string(), String::new()));
+    assert_eq!(counts[5], ("archive".to_string(), String::new()));
     assert_eq!(w.get_next_action_label(), "New task");
     assert_eq!(w.get_machine_facts().row_data(3).unwrap().value, "2");
 }
@@ -713,7 +947,10 @@ fn in_band(shell: &Shell, label: &str, role: AccessibleRole, band: f32) -> Optio
     ElementHandle::find_by_accessible_label(shell.window(), label).find(|element| {
         let at = element.absolute_position();
         let size = element.size();
-        element.accessible_role() == Some(role) && size.width > 0. && size.height > 0. && at.y < band
+        element.accessible_role() == Some(role)
+            && size.width > 0.
+            && size.height > 0.
+            && at.y < band
     })
 }
 
@@ -721,7 +958,10 @@ fn in_band(shell: &Shell, label: &str, role: AccessibleRole, band: f32) -> Optio
 fn inside(element: &ElementHandle, label: &str, width: f32) -> (f32, f32) {
     let start = element.absolute_position().x;
     let end = start + element.size().width;
-    assert!(start >= 0. && end <= width, "{label} at {start}..{end} is outside the {width} px window");
+    assert!(
+        start >= 0. && end <= width,
+        "{label} at {start}..{end} is outside the {width} px window"
+    );
     (start, end)
 }
 
@@ -731,32 +971,53 @@ fn the_window_controls_stay_inside_the_window_with_the_offline_facts() {
         let shell = offline_at(width, height);
         let w = shell.window();
         assert_eq!(w.get_crumb(), "Home");
+        // The phone frame has no window controls (phone.css).
+        if w.get_phone() {
+            for label in ["Minimize", "Maximize", "Close window"] {
+                assert!(
+                    in_band(&shell, label, AccessibleRole::Button, 844.).is_none(),
+                    "no {label} on the phone"
+                );
+            }
+            continue;
+        }
         let controls: Vec<_> = ["Minimize", "Maximize", "Close window"]
             .into_iter()
             .map(|label| {
                 let control = in_band(&shell, label, AccessibleRole::Button, 44.)
                     .unwrap_or_else(|| panic!("no {label} control at {width}x{height}"));
-                assert_eq!(control.size().width, 36., "{label} keeps its 36 px at {width}x{height}");
+                assert_eq!(
+                    control.size().width,
+                    28.,
+                    "{label} keeps its 28 px at {width}x{height}"
+                );
                 inside(&control, label, width)
             })
             .collect();
-        // Flush with the end edge, side by side.
-        assert_eq!(controls[2].1, width, "Close ends at the window's end edge at {width}x{height}");
+        // 6 px from the end edge (`.titlebar .tb-main`), side by side.
+        assert_eq!(
+            controls[2].1,
+            width - 6.,
+            "Close ends 6 px from the window's end edge at {width}x{height}"
+        );
         assert_eq!(controls[0].1, controls[1].0);
         assert_eq!(controls[1].1, controls[2].0);
-        if w.get_phone() {
-            continue;
-        }
         // The rest of the band keeps its order before the controls, none cut.
         let mut previous = 0.;
         for label in ["Back", "Forward", "New task", "Work panel", "Inspector"] {
             let control = in_band(&shell, label, AccessibleRole::Button, 44.)
                 .unwrap_or_else(|| panic!("no {label} control at {width}x{height}"));
             let (start, end) = inside(&control, label, width);
-            assert!(start >= previous, "{label} at {start} overlaps the control before it");
+            assert!(
+                start >= previous,
+                "{label} at {start} overlaps the control before it"
+            );
             previous = end;
         }
-        assert!(previous <= controls[0].0, "the panel toggles stay before Minimize");
+        assert!(
+            previous <= controls[0].0,
+            "the panel toggles stay before Minimize"
+        );
     }
 }
 
@@ -765,12 +1026,19 @@ fn the_title_band_facts_give_way_whole_with_the_count_of_what_needs_you_last() {
     let fact = |shell: &Shell, text: &str| in_band(shell, text, AccessibleRole::Text, 44.);
     // 1920 px: the place and every fact, whole.
     let shell = offline_at(1920., 1080.);
-    for text in ["2 projects", "2 working last known", "2 need you last known"] {
+    for text in [
+        "2 projects",
+        "2 working last known",
+        "2 need you last known",
+    ] {
         assert!(fact(&shell, text).is_some(), "{text} shows at 1920 px");
     }
     // 960 x 540: the leading facts give way first; what is shown is never cut.
     let shell = offline_at(960., 540.);
-    assert!(fact(&shell, "2 projects").is_none(), "the project count gives way first");
+    assert!(
+        fact(&shell, "2 projects").is_none(),
+        "the project count gives way first"
+    );
     let needs = fact(&shell, "2 need you last known").expect("the count of what needs you stays");
     let place = in_band(&shell, "Place: Home", AccessibleRole::Text, 44.).expect("the place");
     let new_task = in_band(&shell, "New task", AccessibleRole::Button, 44.).expect("New task");
@@ -785,7 +1053,8 @@ fn the_title_band_facts_give_way_whole_with_the_count_of_what_needs_you_last() {
 
 #[test]
 fn a_long_place_name_shortens_and_leaves_the_window_controls_whole() {
-    let name = "Rework the connection recovery so a long task name never pushes the window controls out";
+    let name =
+        "Rework the connection recovery so a long task name never pushes the window controls out";
     for (width, height) in [(960., 540.), (600., 540.)] {
         let shell = offline_at(width, height);
         let w = shell.window();
@@ -794,15 +1063,25 @@ fn a_long_place_name_shortens_and_leaves_the_window_controls_whole() {
         for label in ["Minimize", "Maximize", "Close window"] {
             let control = in_band(&shell, label, AccessibleRole::Button, 44.)
                 .unwrap_or_else(|| panic!("no {label} control at {width}x{height}"));
-            assert_eq!(control.size().width, 36., "{label} keeps its 36 px at {width}x{height}");
+            assert_eq!(
+                control.size().width,
+                28.,
+                "{label} keeps its 28 px at {width}x{height}"
+            );
             inside(&control, label, width);
         }
         let place = in_band(&shell, &format!("Place: {name}"), AccessibleRole::Text, 44.)
             .unwrap_or_else(|| panic!("the place at {width}x{height}"));
         let new_task = in_band(&shell, "New task", AccessibleRole::Button, 44.).expect("New task");
         let place_end = place.absolute_position().x + place.size().width;
-        assert!(place.size().width >= 64., "the place keeps at least 64 px at {width}x{height}");
-        assert!(place_end <= new_task.absolute_position().x, "the place shortens before the next action");
+        assert!(
+            place.size().width >= 64.,
+            "the place keeps at least 64 px at {width}x{height}"
+        );
+        assert!(
+            place_end <= new_task.absolute_position().x,
+            "the place shortens before the next action"
+        );
     }
 }
 
@@ -813,7 +1092,23 @@ fn the_sidebar_list_starts_right_under_the_destinations_at_every_height() {
         let shell = seeded(width, height);
         let archive = button_in(&shell, "Archive", 44., height);
         let below = archive.absolute_position().y + archive.size().height;
-        let switch = element(&shell, "Projects", AccessibleRole::RadioButton);
+        // `.sb-view-head .seg`: pressed-state buttons (aria-pressed), then Sort projects,
+        // off with its reason until the native app has the sort menu.
+        let switch = element(&shell, "Projects", AccessibleRole::Button);
+        assert_eq!(
+            switch.accessible_checked(),
+            Some(true),
+            "Projects is the chosen view"
+        );
+        let sort = element(&shell, "Sort projects", AccessibleRole::Button);
+        assert_eq!(sort.accessible_enabled(), Some(false));
+        assert!(
+            (sort.absolute_position().y + sort.size().height / 2.
+                - (switch.absolute_position().y + switch.size().height / 2.))
+                .abs()
+                <= 1.,
+            "on the switch's line"
+        );
         let top = switch.absolute_position().y;
         assert!(
             top >= below && top - below <= 24.,
@@ -824,7 +1119,10 @@ fn the_sidebar_list_starts_right_under_the_destinations_at_every_height() {
         assert!(alpha.absolute_position().y > top && alpha.absolute_position().y - top <= 60.);
         tops.push((top, alpha.absolute_position().y));
     }
-    assert!(tops.windows(2).all(|pair| pair[0] == pair[1]), "the window height moves nothing: {tops:?}");
+    assert!(
+        tops.windows(2).all(|pair| pair[0] == pair[1]),
+        "the window height moves nothing: {tops:?}"
+    );
 }
 
 #[test]
@@ -832,17 +1130,24 @@ fn the_page_content_starts_at_the_top_of_the_page_area_at_every_height() {
     let mut tops = Vec::new();
     for (width, height) in [(1280., 800.), (1280., 540.), (1280., 1080.)] {
         let shell = seeded(width, height);
-        let heading = ElementHandle::find_by_accessible_label(shell.window(), "Home")
+        // Home's first section heading (home.tsx: Needs you, with its count).
+        let heading = ElementHandle::find_by_accessible_label(shell.window(), "Needs you, 2")
             .find(|element| {
                 element.accessible_role() == Some(AccessibleRole::Text)
                     && element.absolute_position().x > 272.
                     && element.absolute_position().y > 44.
             })
-            .expect("the Home heading in the page area");
+            .expect("the Needs you heading in the page area");
         tops.push(heading.absolute_position().y);
     }
-    assert!(tops[0] < 200., "the heading sits at the page's top, not its middle: {tops:?}");
-    assert!(tops.windows(2).all(|pair| pair[0] == pair[1]), "the window height moves nothing: {tops:?}");
+    assert!(
+        tops[0] < 200.,
+        "the heading sits at the page's top, not its middle: {tops:?}"
+    );
+    assert!(
+        tops.windows(2).all(|pair| pair[0] == pair[1]),
+        "the window height moves nothing: {tops:?}"
+    );
 }
 
 #[test]
@@ -851,23 +1156,36 @@ fn the_sidebar_shows_the_project_tree_and_opens_projects_and_tasks() {
     let w = shell.window();
     // Rows below the destinations, in the docked 272 px column.
     let alpha = row(&shell, "Alpha");
-    assert_eq!(alpha.size().height, 30. - 2., "a 30 px row with 2 px above it");
+    assert_eq!(
+        alpha.size().height,
+        30. - 2.,
+        "a 30 px row with 2 px above it"
+    );
     assert!(alpha.absolute_position().x < 272.);
     let task = row(&shell, "Fix the login form — Working");
     assert_eq!(task.size().height, 30.);
     let nested = row(&shell, "Answer the schema question — Needs you");
-    assert!(nested.absolute_position().y < task.absolute_position().y, "the sprint's tasks first");
+    assert!(
+        nested.absolute_position().y < task.absolute_position().y,
+        "the sprint's tasks first"
+    );
 
     // Select a task.
     click(&task);
     assert_eq!(w.get_address(), "/m/local/t/t1");
     assert_eq!(w.get_crumb(), "Fix the login form");
     assert_eq!(
-        row(&shell, "Fix the login form — Working").accessible_description().as_deref(),
+        row(&shell, "Fix the login form — Working")
+            .accessible_description()
+            .as_deref(),
         Some("Current page")
     );
     // Select a folded project: its board opens and its tasks show.
-    assert!(ElementHandle::find_by_accessible_label(w, "Review the cache change — Review").next().is_none());
+    assert!(
+        ElementHandle::find_by_accessible_label(w, "Review the cache change — Review")
+            .next()
+            .is_none()
+    );
     click(&row(&shell, "Beta"));
     assert_eq!(w.get_address(), "/m/local/p/beta/board");
     assert_eq!(w.get_crumb(), "Beta");
@@ -875,7 +1193,11 @@ fn the_sidebar_shows_the_project_tree_and_opens_projects_and_tasks() {
     assert!(review.size().height > 0.);
     // The chevron hides them again and the choice is remembered.
     click(&row(&shell, "Hide tasks of Beta"));
-    assert!(ElementHandle::find_by_accessible_label(w, "Review the cache change — Review").next().is_none());
+    assert!(
+        ElementHandle::find_by_accessible_label(w, "Review the cache change — Review")
+            .next()
+            .is_none()
+    );
     assert!(!buttons(&shell, "Show tasks of Beta").is_empty());
     // "All 4" opens the project board.
     click(&row(&shell, "All 4 tasks of Alpha"));
@@ -888,17 +1210,20 @@ fn projects_and_active_work_switch_and_are_remembered() {
     let w = shell.window();
     assert_eq!(w.get_sidebar_view(), "projects");
     let active = ElementHandle::find_by_accessible_label(w, "Active work")
-        .find(|element| element.accessible_role() == Some(AccessibleRole::RadioButton))
+        .find(|element| element.accessible_role() == Some(AccessibleRole::Button))
         .expect("the Active work segment");
     click(&active);
     assert_eq!(w.get_sidebar_view(), "active");
     let side = shell.side_items();
     assert_eq!(side[0].title, "Active work");
     assert!(
-        side.iter().all(|item| item.title != "Write the release notes"),
+        side.iter()
+            .all(|item| item.title != "Write the release notes"),
         "finished work is not active"
     );
-    assert!(side.iter().any(|item| item.title == "Answer the schema question"));
+    assert!(side
+        .iter()
+        .any(|item| item.title == "Answer the schema question"));
     assert_eq!(
         shell.state.borrow().prefs.get(sidebar::VIEW_KEY),
         json!("active"),
@@ -915,7 +1240,10 @@ fn opening_a_changed_task_marks_it_seen_and_keeps_the_marks() {
             1280.,
             800.,
             &seed::demo(),
-            ShellStorage { state: Box::new(store.clone()), prefs: Box::new(MemoryStorage::default()) },
+            ShellStorage {
+                state: Box::new(store.clone()),
+                prefs: Box::new(MemoryStorage::default()),
+            },
         );
     }
     assert!(store.get(&client::unseen_key("local")).unwrap().is_some());
@@ -925,15 +1253,24 @@ fn opening_a_changed_task_marks_it_seen_and_keeps_the_marks() {
         1280.,
         800.,
         &later,
-        ShellStorage { state: Box::new(store.clone()), prefs: Box::new(MemoryStorage::default()) },
+        ShellStorage {
+            state: Box::new(store.clone()),
+            prefs: Box::new(MemoryStorage::default()),
+        },
     );
     let unseen = row(&shell, "Fix the login form — Needs you — new update");
     click(&unseen);
     assert_eq!(shell.window().get_address(), "/m/local/t/t1");
-    assert!(ElementHandle::find_by_accessible_label(shell.window(), "Fix the login form — Needs you — new update")
-        .next()
-        .is_none());
-    assert!(!buttons(&shell, "Fix the login form — Needs you").is_empty(), "seen now");
+    assert!(ElementHandle::find_by_accessible_label(
+        shell.window(),
+        "Fix the login form — Needs you — new update"
+    )
+    .next()
+    .is_none());
+    assert!(
+        !buttons(&shell, "Fix the login form — Needs you").is_empty(),
+        "seen now"
+    );
     let kept = store.get(&client::unseen_key("local")).unwrap().unwrap();
     assert_eq!(Some(kept), shell.state.borrow().client.legacy_marks());
 }
@@ -943,9 +1280,10 @@ struct WorkLog(RefCell<Vec<String>>);
 
 impl TabWork for WorkLog {
     fn resume(&self, tab: u64, route: &Route) {
-        self.0
-            .borrow_mut()
-            .push(format!("resume {tab} {}", workspace_client_core::nav::router::href_of(route)));
+        self.0.borrow_mut().push(format!(
+            "resume {tab} {}",
+            workspace_client_core::nav::router::href_of(route)
+        ));
     }
     fn pause(&self, tab: u64) {
         self.0.borrow_mut().push(format!("pause {tab}"));
@@ -968,7 +1306,11 @@ fn tabs_open_switch_and_close_and_only_the_tab_on_view_works() {
     assert_eq!(tab_titles(&shell), ["Home"]);
 
     click(&button_in(&shell, "Inbox", 44., 800.));
-    assert_eq!(work.take(), ["pause 1", "resume 1 /m/local/inbox"], "a new page restarts its work");
+    assert_eq!(
+        work.take(),
+        ["pause 1", "resume 1 /m/local/inbox"],
+        "a new page restarts its work"
+    );
     // New tab: Home in a second tab; the first pauses in the background.
     click(&element(&shell, "New tab", AccessibleRole::Button));
     assert_eq!(tab_titles(&shell), ["Inbox", "Home"]);
@@ -1018,13 +1360,20 @@ fn a_background_tab_keeps_its_page_layout() {
     let first = shell.tabs().0;
     let second = shell.add_tab();
     // The first tab, now in the background, left its page scrolled by 120 px.
-    shell.state.borrow_mut().nav.keep_layout(first, TabLayout { page_offset: 120. });
+    shell
+        .state
+        .borrow_mut()
+        .nav
+        .keep_layout(first, TabLayout { page_offset: 120. });
     // Showing it again keeps the second tab's layout as it is on screen and asks the
     // page to go back to 120 px. The placeholder page is too short to scroll, so the
     // window clamps the offset to the top; the kept layout is unchanged.
     shell.select_tab(first);
     assert_eq!(shell.state.borrow().nav.layout(first).page_offset, 120.);
-    assert_eq!(shell.state.borrow().nav.layout(second), TabLayout::default());
+    assert_eq!(
+        shell.state.borrow().nav.layout(second),
+        TabLayout::default()
+    );
     assert_eq!(shell.window().get_page_offset(), 0.);
     shell.select_tab(second);
     assert_eq!(shell.window().get_page_offset(), 0.);
@@ -1033,12 +1382,21 @@ fn a_background_tab_keeps_its_page_layout() {
 
 #[test]
 fn home_on_a_machine_without_projects_says_so() {
-    let shell = seeded_with(1280., 800., &seed::Seed::new("local"), ShellStorage::memory());
+    let shell = seeded_with(
+        1280.,
+        800.,
+        &seed::Seed::new("local"),
+        ShellStorage::memory(),
+    );
     let w = shell.window();
     assert_eq!(w.get_page(), ShellPage::NoProjects);
     assert_eq!(w.get_page_title(), startup::NO_PROJECTS);
     assert_eq!(w.get_page_message(), startup::NO_PROJECTS_NOTE);
-    assert!(ElementHandle::find_by_accessible_label(w, sidebar::NO_PROJECTS).next().is_some());
+    assert!(
+        ElementHandle::find_by_accessible_label(w, sidebar::NO_PROJECTS)
+            .next()
+            .is_some()
+    );
 }
 
 #[test]
@@ -1051,28 +1409,55 @@ fn the_sidebar_loads_as_one_skeleton_until_every_board_is_read() {
     let items = shell.side_items();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].kind, sidebar::SideKind::Loading);
-    assert!(ElementHandle::find_by_accessible_label(shell.window(), sidebar::LOADING).next().is_some());
+    assert!(
+        ElementHandle::find_by_accessible_label(shell.window(), sidebar::LOADING)
+            .next()
+            .is_some()
+    );
 }
 
 #[test]
 fn the_phone_frame_lists_projects_on_the_first_page_with_touch_rows() {
     let shell = seeded(390., 844.);
     let w = shell.window();
-    w.global::<workspace_slint_ui::Theme>().set_reduced_motion(true);
+    w.global::<workspace_slint_ui::Theme>()
+        .set_reduced_motion(true);
     assert!(w.get_phone() && w.get_touch_layout());
-    // The tab strip is on the conversation page, in the touch layout.
-    assert!(ElementHandle::find_by_accessible_label(w, "Home")
+    // The phone frame has no tab strip (phone.css: "No tabs, window buttons or drag
+    // region"); its title band names the page.
+    assert!(!ElementHandle::find_by_accessible_label(w, "Home")
         .any(|element| element.accessible_role() == Some(AccessibleRole::Tab)));
-    click(&button_in(&shell, "Back", 44., 44. + 56.));
+    assert!(
+        ElementHandle::find_by_accessible_label(w, "Home").any(|element| element.accessible_role()
+            == Some(AccessibleRole::Text)
+            && element.absolute_position().y < 56.
+            && element.size().height > 0.)
+    );
+    click(&button_in(&shell, "Menu", 0., 56.));
     settle();
     assert_eq!(w.get_top_page(), KitPane::Sidebar);
+    // The sidebar page starts with the machine (PhoneDrawerHead) and keeps the foot.
+    assert!(
+        ElementHandle::find_by_accessible_label(w, "Machines. This computer, Connected")
+            .any(|element| element.size().height > 0. && element.absolute_position().y < 56.)
+    );
+    assert_eq!(
+        button_in(&shell, "Settings", 844. - 60., 844.)
+            .size()
+            .height,
+        44.
+    );
     let task = row(&shell, "Fix the login form — Working");
     assert_eq!(task.size().height, 52., "the enlarged touch row");
     assert!(row(&shell, "Hide tasks of Alpha").size().width >= 44.);
     click(&task);
     settle();
     assert_eq!(w.get_address(), "/m/local/t/t1");
-    assert_eq!(w.get_top_page(), KitPane::Conversation, "a row opens its page");
+    assert_eq!(
+        w.get_top_page(),
+        KitPane::Conversation,
+        "a row opens its page"
+    );
 }
 
 #[test]
@@ -1086,11 +1471,15 @@ fn ctrl_b_toggles_the_sidebar_and_ctrl_alt_b_the_inspector() {
         }
         let modifiers: Vec<SharedString> = events;
         for modifier in &modifiers {
-            w.window().dispatch_event(WindowEvent::KeyPressed { text: modifier.clone() });
+            w.window().dispatch_event(WindowEvent::KeyPressed {
+                text: modifier.clone(),
+            });
         }
         key(&shell, text);
         for modifier in modifiers.iter().rev() {
-            w.window().dispatch_event(WindowEvent::KeyReleased { text: modifier.clone() });
+            w.window().dispatch_event(WindowEvent::KeyReleased {
+                text: modifier.clone(),
+            });
         }
         settle();
     };

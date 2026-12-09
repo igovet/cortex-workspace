@@ -60,6 +60,58 @@ it("shows who asks, what and why, folds long path lists and answers with the dec
   expect(sent.payload).toMatchObject({ type: "answer_decision", decisionId: "wd_np1", answer: "Allow once", optionId: "wo_allow" });
 });
 
+it("retires the recorded permission while its projection is pending and leaves another permission open", async () => {
+  const d = mapDecision(wire() as never);
+  const other = mapDecision(wire({ decisionId: "wd_other", questionId: "other" }) as never);
+  const p = await mount([d, other]);
+  const card = (id: string) => document.getElementById(`decision-${id}`);
+  const answer = (id: string, label: string) => [...card(id)!.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === label)!;
+  const allow = answer(d.id, "Allow once"), deny = answer(d.id, "Deny");
+  allow.click(); allow.click(); deny.click(); await settle();
+  p.receipt(); await settle();
+  expect(p.commands.map(c => c.payload)).toEqual([expect.objectContaining({ decisionId: d.id, answer: "Allow once" })]);
+  expect(card(d.id)).toBeNull();
+  expect(answer(other.id, "Allow once")).toBeTruthy();
+  p.emit(projection("2", world([d, other]))); await settle();
+  expect(card(d.id)).toBeNull();
+  expect(answer(other.id, "Allow once")).toBeTruthy();
+  const recorded = mapDecision(wire({ status: "answered", allowedOperations: [], answerText: "Allowed once" }) as never);
+  p.emit(projection("3", world([recorded, other]))); await settle();
+  expect(document.querySelector(".timeline")?.textContent).toContain("Allowed once");
+  expect(answer(other.id, "Deny")).toBeTruthy();
+  p.emit(projection("4", world([d, other]))); await settle();
+  expect(card(d.id)).toBeNull();
+  expect(answer(other.id, "Deny")).toBeTruthy();
+});
+
+it("allows a deliberate retry after a definite permission refusal", async () => {
+  const d = mapDecision(wire() as never);
+  const p = await mount([d]);
+  const card = () => document.getElementById(`decision-${d.id}`);
+  const allow = [...card()!.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === "Allow once")!;
+  allow.click(); await settle();
+  p.receipt(false, undefined, "refused", "The machine refused the answer."); await settle();
+  expect(card()?.querySelector('[role="alert"]')?.textContent).toContain("The machine refused the answer.");
+  expect(p.commands).toHaveLength(1);
+  allow.click(); await settle();
+  expect(p.commands).toHaveLength(2);
+  p.receipt(); await settle();
+  expect(card()).toBeNull();
+});
+
+it("keeps an uncertain permission visible without sending a second answer", async () => {
+  const d = mapDecision(wire() as never);
+  const p = await mount([d]);
+  const card = () => document.getElementById(`decision-${d.id}`);
+  const control = (label: string) => [...card()!.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === label)!;
+  control("Allow once").click(); await settle();
+  p.receipt(false, undefined, "unknown_outcome", "Could not confirm the answer."); await settle();
+  expect(card()?.querySelector('[role="alert"]')?.textContent).toContain("Could not confirm the answer.");
+  expect(card()?.textContent).not.toContain("Answer sent");
+  control("Allow once").click(); control("Deny").click(); await settle();
+  expect(p.commands).toHaveLength(1);
+});
+
 it("reads an answered permission as allowed once or denied, and a withdrawn one by its reason", async () => {
   const allowed = mapDecision(wire({ decisionId: "wd_a", questionId: "a", status: "answered", allowedOperations: [], answerText: "Allowed once", answeredAt: "2026-11-18T10:00:00Z" }) as never);
   const denied = mapDecision(wire({ decisionId: "wd_b", questionId: "b", status: "answered", allowedOperations: [], answerText: "Denied", answeredAt: "2026-11-18T10:01:00Z" }) as never);

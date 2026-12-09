@@ -401,7 +401,12 @@ struct Rect {
 impl Rect {
     fn of(element: &ElementHandle) -> Self {
         let (at, size) = (element.absolute_position(), element.size());
-        Rect { x: at.x, y: at.y, w: size.width, h: size.height }
+        Rect {
+            x: at.x,
+            y: at.y,
+            w: size.width,
+            h: size.height,
+        }
     }
     fn right(&self) -> f32 {
         self.x + self.w
@@ -457,8 +462,10 @@ fn painted_gap(ui: &TouchRowsFixture, first: &str, second: &str) -> f32 {
 fn press(ui: &TouchRowsFixture, x: f32, y: f32) {
     let position = LogicalPosition::new(x, y);
     let button = PointerEventButton::Left;
-    ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
-    ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    ui.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
     advance(0);
 }
 
@@ -469,7 +476,10 @@ fn touch_rows_reserve_full_non_overlapping_targets() {
     for row in DENSE_ROWS {
         for name in row {
             let (paint, hit) = paint_and_hit(&ui, name);
-            assert!(hit.w >= 44. && hit.h >= 44., "{name}: hit {hit:?} below 44 px");
+            assert!(
+                hit.w >= 44. && hit.h >= 44.,
+                "{name}: hit {hit:?} below 44 px"
+            );
             assert!(
                 close(hit.w, paint.w.max(44.)) && close(hit.h, paint.h.max(44.)),
                 "{name}: hit {hit:?} grows only to the target around {paint:?}"
@@ -533,11 +543,18 @@ fn touch_rows_reserve_full_non_overlapping_targets() {
     assert_eq!(ui.get_last(), "Bb", "top edge of the 44 px paint");
     ui.set_last("".into());
     press(&ui, bb.x + bb.w / 2., bb.y - 0.5);
-    assert_eq!(ui.get_last(), "", "above the paint, which is already the full target");
+    assert_eq!(
+        ui.get_last(),
+        "",
+        "above the paint, which is already the full target"
+    );
     // Touch segments now paint at least a 44 px square, so each target is its paint and
     // the webview's 2 px between them takes no press.
     let (s2, s2_hit) = paint_and_hit(&ui, "S2");
-    assert!(s2.w >= 44. && close(s2_hit.x, s2.x), "S2 {s2:?} / {s2_hit:?}");
+    assert!(
+        s2.w >= 44. && close(s2_hit.x, s2.x),
+        "S2 {s2:?} / {s2_hit:?}"
+    );
     press(&ui, s2.x + 0.5, s2.y + s2.h / 2.);
     assert_eq!(ui.get_last(), "s2");
     ui.set_last("".into());
@@ -562,13 +579,25 @@ fn mixed_touch_row_reserves_from_both_reaches() {
     let (m1, m1_hit) = paint_and_hit(&ui, "M1");
     let (m2, m2_hit) = paint_and_hit(&ui, "M2");
     let (m3, m3_hit) = paint_and_hit(&ui, "M3");
-    assert_eq!((m1.w, m1.h, m2.w, m2.h, m3.w, m3.h), (32., 44., 44., 44., 22., 22.));
+    assert_eq!(
+        (m1.w, m1.h, m2.w, m2.h, m3.w, m3.h),
+        (32., 44., 44., 44., 22., 22.)
+    );
     for (name, hit) in [("M1", m1_hit), ("M2", m2_hit), ("M3", m3_hit)] {
-        assert!(hit.w >= 44. && hit.h >= 44., "{name}: hit {hit:?} below 44 px");
+        assert!(
+            hit.w >= 44. && hit.h >= 44.,
+            "{name}: hit {hit:?} below 44 px"
+        );
     }
     assert!(!m1_hit.overlaps(&m2_hit) && !m2_hit.overlaps(&m3_hit));
-    assert!(close(m1_hit.right() + 2., m2_hit.x), "2 px between M1 and M2 targets");
-    assert!(close(m2_hit.right(), m3_hit.x), "M2 and M3 targets touch exactly");
+    assert!(
+        close(m1_hit.right() + 2., m2_hit.x),
+        "2 px between M1 and M2 targets"
+    );
+    assert!(
+        close(m2_hit.right(), m3_hit.x),
+        "M2 and M3 targets touch exactly"
+    );
 
     // Real dispatch at the edges of each target.
     let mid = m1.y + m1.h / 2.;
@@ -576,7 +605,11 @@ fn mixed_touch_row_reserves_from_both_reaches() {
     assert_eq!(ui.get_last(), "M1", "inside M1's reach past its paint");
     ui.set_last("".into());
     press(&ui, m1_hit.right() + 1., mid);
-    assert_eq!(ui.get_last(), "", "the 2 px left over belongs to neither target");
+    assert_eq!(
+        ui.get_last(),
+        "",
+        "the 2 px left over belongs to neither target"
+    );
     press(&ui, m2.x + 0.5, mid);
     assert_eq!(ui.get_last(), "M2");
     press(&ui, m2.right() - 0.5, m2.y + m2.h / 2.);
@@ -595,7 +628,10 @@ fn pointer_rows_keep_webview_gaps_and_targets() {
         for name in row {
             let (paint, hit) = paint_and_hit(&ui, name);
             assert!(
-                close(hit.x, paint.x) && close(hit.y, paint.y) && close(hit.w, paint.w) && close(hit.h, paint.h),
+                close(hit.x, paint.x)
+                    && close(hit.y, paint.y)
+                    && close(hit.w, paint.w)
+                    && close(hit.h, paint.h),
                 "{name}: pointer hit {hit:?} equals the paint {paint:?}"
             );
         }

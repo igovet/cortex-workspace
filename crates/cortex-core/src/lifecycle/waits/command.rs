@@ -241,13 +241,18 @@ pub fn command_wait_history(
     let candidates = rows
         .query_map((task, assignment), |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    candidates.into_iter().map(|raw| {
-        let wait: Value = serde_json::from_str(&raw)?;
-        let reference = field(&wait,"tool_call_ref")?;
-        let operation = field(&wait,"operation")?;
-        Ok(json!({"tool_call_ref":reference,"operation":operation,"wait_state":wait["status"],
-            "attempt":wait["attempt_id"],"outcome":retained_outcome(db, &wait)?}))
-    }).collect()
+    candidates
+        .into_iter()
+        .map(|raw| {
+            let wait: Value = serde_json::from_str(&raw)?;
+            let reference = field(&wait, "tool_call_ref")?;
+            let operation = field(&wait, "operation")?;
+            Ok(
+                json!({"tool_call_ref":reference,"operation":operation,"wait_state":wait["status"],
+            "attempt":wait["attempt_id"],"outcome":retained_outcome(db, &wait)?}),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

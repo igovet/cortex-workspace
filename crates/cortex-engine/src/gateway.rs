@@ -265,7 +265,8 @@ impl Gateway {
             return self.core.schema_refusal(&channel, name, &args, error).await;
         }
         if matches!(name, "command_run" | "outside_command") {
-            if let Some(code) = broker::command_cancellation().and_then(|request| request.refusal()) {
+            if let Some(code) = broker::command_cancellation().and_then(|request| request.refusal())
+            {
                 return Err(Error::Refused(code));
             }
         }

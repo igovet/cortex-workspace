@@ -91,15 +91,22 @@ impl Placement {
                 }
             }
         }
-        Self { scope: None, group: own_cgroup() }
+        Self {
+            scope: None,
+            group: own_cgroup(),
+        }
     }
 
     pub(super) fn configured_max(&self) -> Option<u64> {
-        self.scope.as_ref().map(|(total, _)| total / 100 * MAX_PERCENT)
+        self.scope
+            .as_ref()
+            .map(|(total, _)| total / 100 * MAX_PERCENT)
     }
 
     pub(super) fn launcher(&self, exe: &Path) -> Command {
-        let (memory, unit) = self.scope.as_ref()
+        let (memory, unit) = self
+            .scope
+            .as_ref()
             .map_or((None, None), |(total, unit)| (Some(*total), unit.clone()));
         launcher_with(exe, memory, unit)
     }
@@ -110,27 +117,39 @@ impl Placement {
 /// The user manager (not the service's cgroup path) chooses the default slice.
 fn scope_parent() -> Option<&'static Option<String>> {
     static AVAILABLE: OnceLock<Option<Option<String>>> = OnceLock::new();
-    AVAILABLE.get_or_init(|| {
-        if !Path::new(SYSTEMD_RUN).exists() || std::env::var_os("XDG_RUNTIME_DIR").is_none() {
-            return None;
-        }
-        let output = Command::new(SYSTEMD_RUN)
-            .args(scope_args(mem_total().unwrap_or(0), service_unit().as_deref()))
-            .args(["--", "/bin/sh", "-c", "cat /proc/self/cgroup 2>/dev/null || true"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        output.status.success().then(|| {
-            let group = parse_group(std::str::from_utf8(&output.stdout).ok()?)?;
-            let parent = Path::new(&group).parent()?;
-            parent.to_str().map(str::to_owned)
+    AVAILABLE
+        .get_or_init(|| {
+            if !Path::new(SYSTEMD_RUN).exists() || std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+                return None;
+            }
+            let output = Command::new(SYSTEMD_RUN)
+                .args(scope_args(
+                    mem_total().unwrap_or(0),
+                    service_unit().as_deref(),
+                ))
+                .args([
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "cat /proc/self/cgroup 2>/dev/null || true",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            output.status.success().then(|| {
+                let group = parse_group(std::str::from_utf8(&output.stdout).ok()?)?;
+                let parent = Path::new(&group).parent()?;
+                parent.to_str().map(str::to_owned)
+            })
         })
-    }).as_ref()
+        .as_ref()
 }
 
 fn parse_group(text: &str) -> Option<String> {
-    text.lines().find_map(|line| line.strip_prefix("0::")).map(str::to_owned)
+    text.lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::to_owned)
 }
 
 pub(super) fn observed_group(pid: u32) -> Option<String> {
@@ -179,17 +198,31 @@ const CHILD_OOM_SCORE_ADJ: i32 = 800;
 const MAX_OOM_SCORE_ADJ: i32 = 1000;
 
 fn child_oom_target(service: i32, child: i32) -> i32 {
-    CHILD_OOM_SCORE_ADJ.max(service.saturating_add(1).min(MAX_OOM_SCORE_ADJ)).max(child)
+    CHILD_OOM_SCORE_ADJ
+        .max(service.saturating_add(1).min(MAX_OOM_SCORE_ADJ))
+        .max(child)
 }
 
 /// Best effort: leave the service unchanged and never lower the child's score.
 /// A missing, malformed or unwritable proc entry must not block launch.
 pub(crate) fn prefer_as_oom_victim(pid: u32) -> bool {
-    let read = |path: &str| std::fs::read_to_string(path).ok()?.trim().parse::<i32>().ok();
+    let read = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .trim()
+            .parse::<i32>()
+            .ok()
+    };
     let path = format!("/proc/{pid}/oom_score_adj");
-    let Some(service) = read("/proc/self/oom_score_adj") else { return false };
-    let Some(child) = read(&path) else { return false };
-    apply_oom_target(service, child, |target| std::fs::write(path, target.to_string()).is_ok())
+    let Some(service) = read("/proc/self/oom_score_adj") else {
+        return false;
+    };
+    let Some(child) = read(&path) else {
+        return false;
+    };
+    apply_oom_target(service, child, |target| {
+        std::fs::write(path, target.to_string()).is_ok()
+    })
 }
 
 fn apply_oom_target(service: i32, child: i32, write: impl FnOnce(i32) -> bool) -> bool {
@@ -272,14 +305,21 @@ mod tests {
             assert_eq!(parent, 800);
         }
         assert!(prefer_as_oom_victim(child.id()));
-        let adjust = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", child.id())).unwrap();
-        assert_eq!(adjust.trim().parse::<i32>().unwrap(), child_oom_target(parent, parent));
+        let adjust =
+            std::fs::read_to_string(format!("/proc/{}/oom_score_adj", child.id())).unwrap();
+        assert_eq!(
+            adjust.trim().parse::<i32>().unwrap(),
+            child_oom_target(parent, parent)
+        );
         // The service's own value is untouched.
         let own = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
         assert_eq!(own, own_before);
         child.kill().unwrap();
         let _ = child.wait();
-        assert!(!prefer_as_oom_victim(child.id()), "a reaped process is not adjusted");
+        assert!(
+            !prefer_as_oom_victim(child.id()),
+            "a reaped process is not adjusted"
+        );
     }
 
     #[test]
@@ -290,10 +330,14 @@ mod tests {
             return;
         }
         let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "native_command_scope::tests::inherited_800_is_preferred_in_disposable_process"])
+            .args([
+                "--exact",
+                "native_command_scope::tests::inherited_800_is_preferred_in_disposable_process",
+            ])
             .env("CORTEX_OOM_FIXTURE", "1")
             .env("CORTEX_TEST_OOM_800", "1")
-            .status().unwrap();
+            .status()
+            .unwrap();
         assert!(status.success());
     }
 

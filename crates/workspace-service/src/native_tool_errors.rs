@@ -81,6 +81,7 @@ fn field(code: &str) -> Option<&'static str> {
         | "outside_path_inside_project"
         | "outside_parent_unavailable"
         | "write_outside_assignment_scope"
+        | "missing_parent_outside_assignment_scope"
         | "rule_file_protected"
         | "cortex_live_store"
         | "protected_path_not_confirmed" => "path",
@@ -127,7 +128,9 @@ fn field(code: &str) -> Option<&'static str> {
         "invalid_plan_size" | "invalid_plan_node" | "invalid_typed_outputs" => "plan.tasks",
         "model_reason_required" => "plan.tasks.model_reason",
         "duplicate_or_invalid_node" => "plan.tasks.id",
-        "invalid_node_objective" => "plan.tasks.objective",
+        "invalid_node_objective" | "worker_requires_coordinator_sprint_read" => {
+            "plan.tasks.objective"
+        }
         "invalid_assignment_scope"
         | "forbidden_assignment_scope"
         | "read_only_scope_not_writable" => "plan.tasks.scope",
@@ -334,6 +337,7 @@ fn hint(code: &str) -> &'static str {
         "model_reason_required" => "A non-auto model needs model_reason of 1 to 300 characters. Use model \"auto\" and omit model_reason unless the owner asked for that exact route.",
         "duplicate_or_invalid_node" => "Task ids are unique: a letter, then letters, digits, '_' or '-', at most 64 characters.",
         "invalid_node_objective" => "objective is 1 to 8000 Unicode code points. Shorten it without dropping requirements.",
+        "worker_requires_coordinator_sprint_read" => "Read the sprint result as coordinator. Give the worker verified facts and source references in its objective, or name project files it can read within its assignment.",
         "invalid_assignment_scope" => "scope is 1 to 64 nonblank project-relative paths or globs per task.",
         "forbidden_assignment_scope" => "Scope entries are project-relative: no leading '/', backslash or '..' segment.",
         "invalid_dependencies" => "dependencies is an array of unique task ids of this plan; send [] for none.",
@@ -359,6 +363,7 @@ fn hint(code: &str) -> &'static str {
         "native_command_sandbox_unavailable" => "The command did not start: its supervisor could not prepare or confirm the sandbox before release. Nothing ran. This refusal does not authorize running on the host. Report the preparation blocker; a fresh contained attempt is appropriate only if the problem has cleared and the original receipt confirms it never launched.",
         "command_admission_timeout" => "No command payload ran. Launch admission did not clear within the 30-second wait. Once memory pressure or launch contention has cleared, retry the same command with a fresh request_key.",
         "project_mount_alias_refused" => "Use a path directly in the bound checkout; this path crosses a mount boundary.",
+        "missing_parent_outside_assignment_scope" => "The target is within your scope, but a missing parent directory is outside it. The parent_depth counts path components from the checkout root, starting at 1. Ask the coordinator to authorize creation of the missing parents or arrange for them to exist before retrying.",
         "write_outside_assignment_scope" => "Use a target inside the current assignment scope or request access to an additional project path before retrying. Outside paths cannot be added to the assignment.",
         "cortex_live_store" => "Cortex refused access to a protected store file. Changes outside the runtime can corrupt the database or its sidecars. Leave the file unchanged.",
         "protected_path_not_confirmed" => "This path is Cortex private state, a Git control file or a credential file: the owner did not allow this access, or no one could answer the card. Nothing changed. Do not repeat it; report it as not done with this blocker.",
@@ -543,9 +548,36 @@ pub(crate) fn item_error(failed: &Value) -> Value {
         }
     }
 }
+pub(crate) fn verification_detail(error: &CoreError, field: &str) -> Option<Value> {
+    let CoreError::VerificationEntries { code, entries } = error else {
+        return None;
+    };
+    let failures: Vec<Value> = entries
+        .iter()
+        .map(|(index, reason)| json!({"index":index, "reason":reason}))
+        .collect();
+    let value = json!({
+        "code":code,
+        "field":format!("{field}[{}]", entries[0].0),
+        "failures":failures,
+        "hint":"Correct the listed verification entries; each reason is a stable refusal code."
+    });
+    Some(
+        json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true}),
+    )
+}
+
 pub(crate) fn core_detail(error: &CoreError) -> Option<Value> {
+    if let Some(reply) = verification_detail(error, "verification") {
+        return Some(reply);
+    }
     let code = error.code();
     let value = match error {
+        CoreError::MissingParentOutsideAssignmentScope { depth } => {
+            let mut value = structured(code, field(code));
+            value["parent_depth"] = json!(depth);
+            value
+        }
         CoreError::QuestionState { current } => json!({
             "code":code,"current_state":current.as_str(),
             "eligible_states":["PLANNING","RECONCILING"],
@@ -614,6 +646,31 @@ pub(crate) fn enrich(value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn indexed_verification_refusal_is_structured_and_redacted() {
+        let error = CoreError::VerificationEntries {
+            code: "verification_shell_syntax",
+            entries: vec![
+                (2, "verification_compound_command"),
+                (3, "verification_trivial_command"),
+                (4, "verification_shell_syntax"),
+            ],
+        };
+        let reply = verification_detail(&error, "plan.verification").unwrap();
+        assert_eq!(reply["structuredContent"]["field"], "plan.verification[2]");
+        assert_eq!(
+            reply["structuredContent"]["failures"],
+            json!([
+                {"index":2,"reason":"verification_compound_command"},
+                {"index":3,"reason":"verification_trivial_command"},
+                {"index":4,"reason":"verification_shell_syntax"}
+            ])
+        );
+        assert_eq!(
+            core_detail(&error).unwrap()["structuredContent"]["field"],
+            "verification[2]"
+        );
+    }
     #[test]
     fn outcome_refusals_say_how_to_continue() {
         for code in ["plan_outcome_dropped", "plan_outcome_statement_required"] {

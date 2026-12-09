@@ -1,9 +1,9 @@
 import { isSheetScrim } from "./sheet-gesture";
-import { createContext, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, For, Show, useContext, type JSX } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, Show, useContext, type JSX } from "solid-js";
 import { Dynamic, Portal } from "solid-js/web";
 import type { WorkspaceCommand } from "@cortex/workspace-domain";
 import { WsContext, type Ws } from "./ctx";
-import { keepInside, place, placeFocus, Pop } from "./kit";
+import { Keyed, keepInside, place, placeFocus, Pop } from "./kit";
 import { selectManualField, writeClipboard } from "./message-copy";
 import { suppressSelectionClick } from "./link-selection";
 import { checkoutFiles, repoOf, taskCheckout } from "./review-model";
@@ -163,7 +163,7 @@ function PathPopover(props: { contextMenu: boolean; id: string; trigger: HTMLEle
           });
           return <button ref={el => { button = el; }} class="btn btn-line btn-sm" type="button" onClick={() => retry()()}>Retry</button>;
         }}</Show>
-        <For each={props.contextMenu && opening() ? [] : props.actions}>{action => <button class="btn btn-line btn-sm" type="button" aria-disabled={!!opening() || undefined} aria-describedby={opening() ? openingReasonId : undefined} data-why={openingReason()} onClick={() => void run(action)}>{action.label}</button>}</For>
+        <Keyed each={props.contextMenu && opening() ? [] : props.actions} by={action => action.label}>{action => <button class="btn btn-line btn-sm" type="button" aria-disabled={!!opening() || undefined} aria-describedby={opening() ? openingReasonId : undefined} data-why={openingReason()} onClick={() => void run(action())}>{action().label}</button>}</Keyed>
       </div>
       <Show when={openingReason()}>{reason => <div id={openingReasonId} role="status">{reason()}</div>}</Show>
       <Show when={status()}><div role="status">{status()}</div></Show>

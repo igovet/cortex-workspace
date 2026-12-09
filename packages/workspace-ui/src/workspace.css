@@ -1477,25 +1477,24 @@ button.step-t { text-align: left; font: inherit; }
 .mc > .mc-field > textarea { min-height: 46px; padding: var(--fenced-field-padding, 12px 12px 0); }
 /* The textarea owns wrapping, selection and the caret. Its mirror copies these insets. */
 .mc-field:has(> .mc-mirror .md-code) { --fenced-field-padding: 10px 12px; }
-/* The mirror never supplies caret geometry. While editing, the textarea paints every glyph and the caret;
-   the mirror supplies only decorations that do not alter the layout. */
+/* The mirror draws the formatted text and the textarea, whose glyphs stay transparent, draws the caret and selection over it.
+   Focus never switches this: a focused field looks exactly like an unfocused one, so nothing reflows on focus or blur. The
+   mirror therefore never changes a glyph's advance or a line's height: no size, weight, face, style or spacing changes. */
 .mc-field { position: relative; min-width: 0; }
 .mc-field > textarea { position: relative; color: transparent; -webkit-text-fill-color: transparent; caret-color: var(--fg); }
 .mc-field > textarea::placeholder { color: var(--fg-3); -webkit-text-fill-color: var(--fg-3); }
 .mc-field > textarea::selection { background: color-mix(in srgb, var(--run) 30%, transparent); }
 .mc-field > textarea, .mc-mirror { font-kerning: none; font-variant-ligatures: none; font-feature-settings: "kern" 0, "liga" 0, "calt" 0; }
 .mc-mirror { position: absolute; inset: 0; margin: 0; overflow: hidden; border: 0 solid transparent; white-space: pre-wrap; overflow-wrap: break-word; color: var(--fg); pointer-events: none; user-select: none; -webkit-user-select: none; }
-.mc-field[data-editing] > textarea, .mc-field[data-composing] > textarea { color: var(--fg); -webkit-text-fill-color: var(--fg); }
-.mc-field[data-editing] > .mc-mirror, .mc-field[data-composing] > .mc-mirror { visibility: hidden; }
+/* While an input method composes, the field draws its own text, so the composition underline and candidates show. */
+.mc-field[data-composing] > textarea { color: var(--fg); -webkit-text-fill-color: var(--fg); }
+.mc-field[data-composing] > .mc-mirror { visibility: hidden; }
 /* A very long draft is plain text: the field draws it and the Markdown layer is left out (markdown-field.tsx, MIRROR_MAX_CHARS). */
 .mc-field[data-large] > textarea { color: var(--fg); -webkit-text-fill-color: var(--fg); }
 .mc-field[data-large] > .mc-mirror { display: none; }
 .ws-att-size { color: var(--fg-3); font-size: .85em; white-space: nowrap; flex: none; margin-inline-start: 6px; }
 .ws-attachment-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-family: var(--mono, monospace); font-size: var(--t-sec, 13px); }
 .ws-attachment-note { margin: 0; color: inherit; font-size: var(--t-sec, 13px); }
-/* Keep syntax visible as editable text. Draw just the rule, code box or slash decoration behind it, not a second copy of the glyphs. */
-.mc-field[data-editing]:not([data-composing]) > .mc-mirror :is(.md-code, .md-hr, .md-slash) { visibility: visible; color: transparent; }
-.mc-field[data-editing]:not([data-composing]) > .mc-mirror :is(.md-code, .md-hr) > span { visibility: hidden; }
 .mc-mirror .md-slash { border-radius: 4px; }
 .mc-mirror .md-slash-skill { background: color-mix(in srgb, var(--primary) 22%, transparent); color: var(--primary); }
 .mc-mirror .md-slash-command { background: var(--md-chip); }
@@ -1503,7 +1502,9 @@ button.step-t { text-align: left; font: inherit; }
 .mc-mirror .md-mark { color: var(--fg-3); }
 .mc-mirror :is(.md-bullet, .md-lang) { color: var(--fg-2); }
 .mc-mirror :is(.md-strong, .md-h, .md-th) { -webkit-text-stroke: .035em currentColor; }
-.mc-mirror .md-em { font-style: italic; }
+/* An italic face has other advances than the upright one, so emphasis is marked without changing the glyphs. */
+.mc-mirror .md-em { text-decoration: underline dotted var(--fg-3); text-underline-offset: 3px; }
+.mc-mirror .md-em.md-mark { text-decoration: none; }
 .mc-mirror .md-del { text-decoration: line-through; text-decoration-color: var(--fg-3); }
 .mc-mirror .md-del.md-mark { text-decoration: none; }
 .mc-mirror .md-code-span { border-radius: 4px; background: var(--md-chip); }

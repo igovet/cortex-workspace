@@ -229,17 +229,24 @@ mod tests {
         let mut initial = FileStorage::new(&root).unwrap();
         initial.set("version", "base").unwrap();
         let barrier = Arc::new(Barrier::new(3));
-        let workers: Vec<_> = ["one", "two"].into_iter().map(|value| {
-            let path = root.clone();
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                let mut storage = FileStorage::new(path).unwrap();
-                barrier.wait();
-                storage.compare_set("version", Some("base"), value).unwrap()
+        let workers: Vec<_> = ["one", "two"]
+            .into_iter()
+            .map(|value| {
+                let path = root.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut storage = FileStorage::new(path).unwrap();
+                    barrier.wait();
+                    storage.compare_set("version", Some("base"), value).unwrap()
+                })
             })
-        }).collect();
+            .collect();
         barrier.wait();
-        let wins = workers.into_iter().map(|worker| worker.join().unwrap()).filter(|won| *won).count();
+        let wins = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .filter(|won| *won)
+            .count();
         assert_eq!(wins, 1);
     }
     #[test]

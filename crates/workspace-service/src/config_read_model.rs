@@ -221,7 +221,7 @@ fn adapter_version_base(version: &str) -> bool {
 }
 /// Filter an already captured cache, without refreshing it or estimating use.
 pub fn usage_windows(engine: &str, windows: &Value, now: f64) -> Value {
-    if !["codex-acp", "claude-agent-acp"].contains(&engine) {
+    if !["codex-acp", "claude-agent-acp", "openkodo"].contains(&engine) {
         return json!([]);
     }
     let mut result = Vec::new();

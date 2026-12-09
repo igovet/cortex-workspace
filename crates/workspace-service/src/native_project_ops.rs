@@ -773,7 +773,9 @@ pub(super) async fn execute(
             let retained = if consent {
                 Some(json!({"complete":true,"refused":code}))
             } else if explicit.is_some() && !crate::native_tool_errors::authority(code) {
-                Some(json!({"complete":true,"reply":crate::native_tool_errors::reply(code)}))
+                let reply = crate::native_tool_errors::core_detail(&error)
+                    .unwrap_or_else(|| crate::native_tool_errors::reply(code));
+                Some(json!({"complete":true,"reply":reply}))
             } else {
                 None
             };
@@ -809,6 +811,48 @@ mod tests {
                 "skill_link_name_invalid"
             );
         }
+    }
+    #[test]
+    fn mkdir_distinguishes_an_in_scope_target_from_unauthorized_missing_parents() {
+        let root = std::env::temp_dir().join(format!(
+            "project-ops-scope-{}",
+            crate::native_effects::identity().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = "outer/inner/leaf";
+        let mk = || {
+            let missing = missing_parents(&root, path, |parent| {
+                if crate::native_project::scope_covers(path, parent) {
+                    Ok(())
+                } else {
+                    Err(CoreError::Refused("write_outside_assignment_scope"))
+                }
+            })?;
+            apply(
+                &root,
+                "/.cortex/",
+                &json!({"path":path}),
+                &Plan::Mkdir,
+                &missing,
+                &mut false,
+            )
+        };
+        let error = mk().unwrap_err();
+        assert_eq!(error.code(), "missing_parent_outside_assignment_scope");
+        let reply = crate::native_tool_errors::core_detail(&error).unwrap();
+        assert_eq!(reply["structuredContent"]["field"], "path");
+        assert_eq!(reply["structuredContent"]["parent_depth"], 1);
+        assert!(!root.join("outer").exists());
+
+        std::fs::create_dir(root.join("outer")).unwrap();
+        let reply = crate::native_tool_errors::core_detail(&mk().unwrap_err()).unwrap();
+        assert_eq!(reply["structuredContent"]["parent_depth"], 2);
+        assert!(!root.join("outer/inner").exists());
+
+        std::fs::create_dir(root.join("outer/inner")).unwrap();
+        assert_eq!(mk().unwrap()["created"], true);
+        assert!(root.join(path).is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
     }
     #[test]
     fn effects_never_follow_links_or_replace_foreign_entries() {

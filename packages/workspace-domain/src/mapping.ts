@@ -154,17 +154,24 @@ function phaseOf(task: WireTask): string {
 }
 const lastConfirmed = (at: string | null) => { const ms = at === null ? NaN : Date.parse(at); return Number.isNaN(ms) ? null : ms; };
 
+export const isCheckoutWait = (warning: string) => warning === "waiting_for_files" || warning === "waiting_for_sprint_turn";
+const WORK_CONTINUES = "checkout_wait_work_continues";
+const NO_ACTIVE_WORK = "checkout_wait_no_active_work";
+
 export function mapTask(task: WireTask, context: { projectId: string }, result?: WireResult): Task {
   // A cancelled turn, or a recovery whose reason the runtime recorded, waits in RECOVERING for the next
   // owner message, Stop or Close. This is not generic recovery or proof that every engine process has stopped;
   // a recovery without a stated reason stays unconfirmed.
   const continuation = isAutomaticContinuation(task.automaticContinuation) ? task.automaticContinuation : undefined;
   const consistent = !task.warnings.includes("contradictory_evidence");
+  const sharedCheckoutWait = task.warnings.some(isCheckoutWait);
+  const continuing = task.warnings.includes(WORK_CONTINUES), idle = task.warnings.includes(NO_ACTIVE_WORK);
+  const warnings = continuing || idle ? task.warnings.filter(w => w !== WORK_CONTINUES && w !== NO_ACTIVE_WORK) : task.warnings;
   // A replan waiting for a worker it cancelled to stop names that worker in `waitReason`; it is still the unconfirmed
   // `process_exit_pending` hold the runtime settles by itself, never a recorded recovery that waits for the owner.
   const replanStop = task.warnings.includes("cancelled_worker_stopping");
   const pending = consistent && !!continuation && task.phase === "recovery" && task.runtimeState === "RECOVERING"
-    && task.executionState === "recovering" && (task.waitReason === "automatic_continuation_pending" || task.warnings.includes("waiting_for_files"));
+    && task.executionState === "recovering" && (task.waitReason === "automatic_continuation_pending" || sharedCheckoutWait);
   const paused = consistent && !!continuation?.pause && task.phase === "paused" && task.executionState === "paused"
     && task.runtimeState === "RECOVERING";
   const interrupted = !pending && !replanStop && task.executionId !== null && task.phase === "recovery" && task.runtimeState === "RECOVERING"
@@ -174,7 +181,8 @@ export function mapTask(task: WireTask, context: { projectId: string }, result?:
   const known = interrupted || pending || paused || (phase !== "unknown" && task.phase !== "recovery");
   const ownerResolved = phase === "stopped" && task.runtimeState === "CANCELLED" && task.warnings.includes("owner_resolved_without_certification") && !task.warnings.includes("contradictory_evidence");
   const closedUnconfirmed = !consistent && task.executionId !== null && task.warnings.includes("owner_closed_unconfirmed");
-  const status = closedUnconfirmed ? "closed_unverified" : ownerResolved ? "done" : interrupted ? "needs_you" : STATUS_OF_PHASE[phase] ?? (task.executionId ? "working" : "draft");
+  const authoring = phase === "waiting" && task.warnings.includes("owner_question_authoring_pending");
+  const status = closedUnconfirmed ? "closed_unverified" : ownerResolved ? "done" : interrupted ? "needs_you" : authoring ? "working" : STATUS_OF_PHASE[phase] ?? (task.executionId ? "working" : "draft");
   const binding = task.draftBinding as Task["draftBinding"] | undefined;
   return {
     id: task.taskId, projectId: context.projectId, sprintId: null, description: task.description, sourceVersion: task.version,
@@ -185,10 +193,12 @@ export function mapTask(task: WireTask, context: { projectId: string }, result?:
     title: task.title ?? descriptionLabel(task.description || (typeof task.descriptionPreview === "string" ? task.descriptionPreview : "")), titleState: task.title === null ? "pending" : "generated",
     checkout: { kind: "main", branch: "" }, targetBranch: null, dependencies: [], status, resumeStatus: "working",
     ...(continuation ? { automaticContinuation: continuation } : {}),
-    ...(task.warnings.includes("waiting_for_files") ? { filesWait: { message: task.waitReason, ...(task.filesWait ? { holder: task.filesWait } : {}) } } : {}),
+    ...(sharedCheckoutWait ? { filesWait: { message: task.waitReason,
+      ...(continuing !== idle && { workContinues: continuing }),
+      ...(task.filesWait ? { holder: task.filesWait } : {}) } } : {}),
     ...(task.orchestrationWaits?.length
       ? { orchestrationWaits: task.orchestrationWaits.map(wait => ({ ...wait, revision: Number(wait.revision) })) } : {}),
-    observedPhase:phase, coordinatorRoute: task.coordinatorRoute ?? null, coordinatorResolution: mapCoordinatorResolution(task.coordinatorResolution), warnings:task.warnings, issue: task.waitReason, executionId: task.executionId, result: mapped, workspaceDigest: mapped?.digest ?? null, acceptance: null,
+    observedPhase:phase, coordinatorRoute: task.coordinatorRoute ?? null, coordinatorResolution: mapCoordinatorResolution(task.coordinatorResolution), warnings, issue: task.waitReason, executionId: task.executionId, result: mapped, workspaceDigest: mapped?.digest ?? null, acceptance: null,
     conflict: "none", merge: null, resolvedBy: null, integration: null, closedAs: closedUnconfirmed ? "unconfirmed" : ownerResolved ? (task.warnings.includes("owner_completed_externally") ? "external" : "as_is") : null, notVerifiedByCortex: ownerResolved || closedUnconfirmed, doneAt: ownerResolved || closedUnconfirmed ? lastConfirmed(task.lastConfirmedAt) : null,
     archive: null, work: "unmerged",
     process: closedUnconfirmed || !known ? "unknown" : status === "working" || status === "needs_you" ? "live" : "stopped",
@@ -201,7 +211,9 @@ export function mapProjectSlice(project: Project, tasks: WireTask[], decisions: 
     const value = mapTask(task, { projectId: project.id }, results.find(r => r.taskId === task.taskId));
     // A worker can ask while other workers keep running. This is an owner-facing
     // wait, not a claim that the whole runtime entered WAITING_USER.
-    const pending = decisions.find(d => task.executionId !== null && d.executionId === task.executionId && d.status === "pending" && d.allowedOperations.includes("decisions.answer"));
+    const authoring = value.warnings?.includes("owner_question_authoring_pending");
+    const pending = decisions.find(d => task.executionId !== null && d.executionId === task.executionId && d.status === "pending" && d.allowedOperations.includes("decisions.answer")
+      && !(authoring && d.scope === "task" && (d.kind === "question" || d.kind === "question_batch")));
     return pending && value.process === "live" ? { ...value, status:"needs_you" as const, issue:pending.prompt } : value;
   });
   const sessions = tasks.flatMap(task => {

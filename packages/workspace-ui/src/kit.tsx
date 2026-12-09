@@ -163,8 +163,18 @@ export function placeFocus(el: HTMLElement | null | undefined, options?: FocusOp
  * Native popover: light dismiss and Escape come from the platform. A popover role carries its label: a menu when it holds menu
  * items, otherwise a non-modal dialog, unless `role` says otherwise.
  */
-export function Pop(props: { id: string; manual?: boolean; class?: string; align?: Align; label?: string; role?: "menu" | "dialog"; style?: JSX.CSSProperties; children: JSX.Element; ref?: (el: HTMLDivElement) => void; onKeyDown?: JSX.EventHandler<HTMLDivElement, KeyboardEvent> }) {
+/** A native disclosure whose body exists only while it is open. */
+export function LazyDetails(props: { class?: string; open?: boolean; summary: JSX.Element; children: JSX.Element }) {
+  const [opened, setOpened] = createSignal(props.open ?? false);
+  createEffect(on(() => props.open, open => { if (open !== undefined) setOpened(open); }, { defer: true }));
+  return <details class={props.class} open={opened()} on:toggle={event => setOpened(event.currentTarget.open)}>
+    {props.summary}<Show when={opened()}>{props.children}</Show>
+  </details>;
+}
+
+export function Pop(props: { id: string; manual?: boolean; lazy?: boolean; class?: string; align?: Align; label?: string; role?: "menu" | "dialog"; style?: JSX.CSSProperties; children: JSX.Element; ref?: (el: HTMLDivElement) => void; onKeyDown?: JSX.EventHandler<HTMLDivElement, KeyboardEvent> }) {
   let el!: HTMLDivElement;
+  const [opened, setOpened] = createSignal(false);
   const name = () => { if (!props.role) el.setAttribute("role", el.querySelector("[role='menuitem']") ? "menu" : "dialog"); };
   let trigger: HTMLElement | null = null;
   let align: Align | undefined;
@@ -198,7 +208,9 @@ export function Pop(props: { id: string; manual?: boolean; class?: string; align
   onCleanup(stop);
   const onBefore = (e: Event) => {
     stop();
-    if ((e as ToggleEvent).newState !== "open") return;
+    const open = (e as ToggleEvent).newState === "open";
+    if (props.lazy) setOpened(open);
+    if (!open) return;
     name();
     const requested = requestedAnchor.get(el);
     align = requested?.align ?? props.align;
@@ -220,8 +232,18 @@ export function Pop(props: { id: string; manual?: boolean; class?: string; align
       window.addEventListener("resize", follow);
     }
   };
-  onMount(() => { onCleanup(bindSheetGesture(el, () => el.hidePopover?.())); name(); el.addEventListener("beforetoggle", onBefore); el.addEventListener("toggle", onToggle); });
-  return <div ref={r => { el = r; props.ref?.(r); }} popover={props.manual ? "manual" : "auto"} id={props.id} class={props.class} style={props.style} role={props.role} aria-label={props.label} on:keydown={props.onKeyDown}>{props.children}</div>;
+  onMount(() => {
+    onCleanup(bindSheetGesture(el, () => el.hidePopover?.()));
+    name();
+    el.addEventListener("beforetoggle", onBefore);
+    el.addEventListener("toggle", onToggle);
+    if (props.lazy && typeof ResizeObserver !== "undefined") {
+      const resize = new ResizeObserver(() => { if (opened()) position(); });
+      resize.observe(el);
+      onCleanup(() => resize.disconnect());
+    }
+  });
+  return <div ref={r => { el = r; props.ref?.(r); }} popover={props.manual ? "manual" : "auto"} id={props.id} class={props.class} style={props.style} role={props.role} aria-label={props.label} on:keydown={props.onKeyDown}><Show when={!props.lazy || opened()}>{props.children}</Show></div>;
 }
 /** Moves keyboard focus among an open menu's items, in their current DOM order. */
 export function navigateMenu(e: KeyboardEvent & { currentTarget: HTMLElement }) {

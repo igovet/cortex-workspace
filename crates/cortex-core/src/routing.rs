@@ -35,6 +35,11 @@ fn instruction(root: &Path, name: &str) -> Option<(Value, String)> {
         text,
     ))
 }
+/// Read the bound checkout's ordinary agent instructions as project content.
+pub fn agents_instruction(root: &Path) -> Option<String> {
+    instruction(root, "AGENTS.md").map(|(_, text)| text)
+}
+
 /// Snapshot identities, not instruction bodies, in the task creation transaction.
 pub fn snapshot_tx(db: &Connection, task: &str, root: &Path) -> CoreResult<()> {
     let mut files = json!({});

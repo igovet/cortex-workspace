@@ -47,11 +47,28 @@ pub enum Event {
     Machines(ChangeSet<MachineId, Machine>),
     Projects(ChangeSet<ProjectKey, Project>),
     Store(Box<StoreChanges>),
-    MachineReadsStarted { new_connection: bool },
+    MachineReadsStarted {
+        new_connection: bool,
+    },
     /// The batch drained; only an accepted project registry confirms whether it is empty.
-    MachineReadsFinished { registry_read: bool },
-    HistoryReady(SubscriptionId),
+    MachineReadsFinished {
+        registry_read: bool,
+    },
+    /// The stream of the latest [`Bootstrap::follow_execution`] is ready, for that
+    /// execution. A follow replaced before its stream was ready is not reported; the
+    /// transport keeps one stream and ends a replaced one with `HistoryEnded`.
+    HistoryReady(SubscriptionId, ExecutionKey),
     HistoryEnded(SubscriptionId, Option<ClientError>),
+    /// The transport did not admit the follow of this execution (its request queue was
+    /// full or closed): no stream opens for it, and the shell may ask again.
+    FollowNotAdmitted(ExecutionKey, SubmitError),
+    /// The transport did not admit the next frame of this stream; it stays open and
+    /// the shell may pull again.
+    FrameNotAdmitted(SubscriptionId, SubmitError),
+    /// The answer to [`Bootstrap::read_settings`]: the machine's settings read model
+    /// (`config.read`), or why it was not read. A failure here is the settings page's
+    /// own and is not also reported as `RequestFailed`.
+    Settings(Result<serde_json::Value, ClientError>),
     RequestFailed(ClientError),
     SubmitFailed(SubmitError),
     StoreRejected,
@@ -61,6 +78,7 @@ pub enum Event {
 
 enum Command {
     Refresh,
+    ReadSettings,
     Read(ClientRequest),
     Unsubscribe(SubscriptionId),
     Visit(Route),
@@ -179,6 +197,20 @@ impl Bootstrap {
 
     pub fn open_project(&self, project: ProjectKey) -> Result<(), SubmitError> {
         self.send(Command::Read(ClientRequest::Board { project }))
+    }
+
+    /// Hydrates settled product facts for one execution, including its current result.
+    pub fn read_execution_facts(&self, execution: ExecutionKey) -> Result<(), SubmitError> {
+        self.send(Command::Read(ClientRequest::SettledProjectFacts {
+            scope: ReadScope::Execution(execution),
+        }))
+    }
+
+    /// Reads the connected machine's settings once; the answer arrives as
+    /// [`Event::Settings`], also when the transport cannot take the read now. A read
+    /// already out is not asked again.
+    pub fn read_settings(&self) -> Result<(), SubmitError> {
+        self.send(Command::ReadSettings)
     }
 
     /// The transport reports when the explicit stream is ready. The desktop
@@ -326,6 +358,15 @@ async fn run(
     let mut connected = false;
     let mut pending = HashSet::new();
     let mut registry_read = false;
+    // The settings read out now, so its answer goes to `Event::Settings`.
+    let mut settings_read: Option<RequestId> = None;
+    // The latest history follow submitted on this connection, its execution and the
+    // stream it opened. Readiness of an earlier follow and frame pulls for any other
+    // stream are stale: the transport keeps one stream and ends the one it replaces.
+    let mut follow: Option<(RequestId, ExecutionKey, Option<SubscriptionId>)> = None;
+    // History frames out now: a frame cancelled because its stream was replaced or
+    // stopped is not a read failure (`HistoryEnded` reports the stream's end).
+    let mut frames: HashSet<RequestId> = HashSet::new();
     // Keep at most one board outside the bounded command queue while the
     // transport is full. Continue draining replies and honour shutdown.
     let mut pending_board = None;
@@ -358,12 +399,27 @@ async fn run(
                     if !connected || !was_connected {
                         pending.clear();
                         registry_read = false;
+                        settings_read = None;
+                        follow = None;
+                        frames.clear();
                     }
                     if connected && !was_connected {
                         pending = read_machine(&session, true, &mut dispatch);
                     }
                 }
+                Some(ClientEvent::Reply { request, read, result }) if settings_read == Some(request) => {
+                    settings_read = None;
+                    if generation == Some(read.connection_generation) {
+                        dispatch(Event::Settings(match result {
+                            Ok(ClientReply::MachineSettings(value)) => Ok(value),
+                            Ok(_) => Err(ClientError::InvalidMessage),
+                            Err(error) => Err(error),
+                        }));
+                    }
+                }
                 Some(ClientEvent::Reply { request, read, result }) if generation == Some(read.connection_generation) => {
+                    let frame = frames.remove(&request);
+                    let latest_follow = follow.as_ref().is_some_and(|(id, _, _)| *id == request);
                     match result {
                         Ok(ClientReply::Projects(rows)) => match store.apply_registry(&read, rows) {
                             Ok(changes) => {
@@ -383,8 +439,14 @@ async fn run(
                             Err(_) => dispatch(Event::StoreRejected),
                         },
                         Ok(ClientReply::Store(input)) => apply_input(&mut store, *input, &mut dispatch),
-                        Ok(ClientReply::Subscribed(id)) => dispatch(Event::HistoryReady(id)),
+                        Ok(ClientReply::Subscribed(id)) => {
+                            if let Some((_, execution, stream)) = follow.as_mut().filter(|_| latest_follow) {
+                                *stream = Some(id);
+                                dispatch(Event::HistoryReady(id, execution.clone()));
+                            }
+                        }
                         Ok(_) => {}
+                        Err(ClientError::Cancelled) if frame => {}
                         Err(error) => dispatch(Event::RequestFailed(error)),
                     }
                     if pending.remove(&request) && pending.is_empty() {
@@ -392,7 +454,12 @@ async fn run(
                     }
                 }
                 Some(ClientEvent::Subscription { input, .. }) => apply_input(&mut store, *input, &mut dispatch),
-                Some(ClientEvent::SubscriptionEnded { subscription, error }) => dispatch(Event::HistoryEnded(subscription, error)),
+                Some(ClientEvent::SubscriptionEnded { subscription, error }) => {
+                    if let Some((_, _, stream)) = follow.as_mut().filter(|(_, _, s)| *s == Some(subscription)) {
+                        *stream = None;
+                    }
+                    dispatch(Event::HistoryEnded(subscription, error));
+                }
                 Some(_) => {}
                 None => {
                     if connected {
@@ -415,8 +482,39 @@ async fn run(
                 Some(Command::Refresh) if connected && pending.is_empty() => pending = read_machine(&session, false, &mut dispatch),
                 Some(Command::Refresh) if !connected => dispatch(Event::RequestFailed(ClientError::Disconnected)),
                 Some(Command::Refresh) => {} // A refresh is already pending.
+                Some(Command::ReadSettings) if !connected => {
+                    dispatch(Event::Settings(Err(ClientError::Disconnected)));
+                }
+                Some(Command::ReadSettings) if settings_read.is_some() => {}
+                Some(Command::ReadSettings) => {
+                    let request = ClientRequest::MachineSettings { machine: session.machine.clone() };
+                    match session.client.try_submit(request) {
+                        Ok(id) => settings_read = Some(id),
+                        // The page waits for this answer: say why it was not read.
+                        Err(error) => dispatch(Event::Settings(Err(not_admitted(error)))),
+                    }
+                }
                 Some(Command::Read(ClientRequest::Board { project })) => {
                     pending_board = Some(project);
+                }
+                Some(Command::Read(ClientRequest::FollowHistory { execution, request })) => {
+                    let submitted = ClientRequest::FollowHistory { execution: execution.clone(), request };
+                    match session.client.try_submit(submitted) {
+                        Ok(id) => follow = Some((id, execution, None)),
+                        Err(error) => dispatch(Event::FollowNotAdmitted(execution, error)),
+                    }
+                }
+                Some(Command::Read(ClientRequest::NextHistoryFrame { subscription })) => {
+                    // A pull for a stream that is no longer the latest follow's would only
+                    // be refused as closed; its end (or the new stream) is on its way.
+                    if follow.as_ref().is_some_and(|(_, _, stream)| *stream == Some(subscription)) {
+                        match session.client.try_submit(ClientRequest::NextHistoryFrame { subscription }) {
+                            Ok(id) => {
+                                frames.insert(id);
+                            }
+                            Err(error) => dispatch(Event::FrameNotAdmitted(subscription, error)),
+                        }
+                    }
                 }
                 Some(Command::Read(request)) => {
                     if let Err(error) = session.client.try_submit(request) {
@@ -436,6 +534,18 @@ async fn run(
     drop(session.inbox);
     if session.client.shutdown_and_join().is_err() {
         dispatch(Event::State(StartupState::Unavailable));
+    }
+}
+
+/// Why the transport did not take a request, in the shell's words.
+fn not_admitted(error: SubmitError) -> ClientError {
+    ClientError::Unavailable {
+        reason: match error {
+            SubmitError::Full => "The machine is busy and did not answer in time. Try again.",
+            SubmitError::Closed => "Workspace client is no longer accepting requests",
+            SubmitError::Unsupported => "This client cannot make that request.",
+        }
+        .into(),
     }
 }
 
@@ -466,7 +576,9 @@ fn read_machine(
         }
     }
     if pending.is_empty() {
-        dispatch(Event::MachineReadsFinished { registry_read: false });
+        dispatch(Event::MachineReadsFinished {
+            registry_read: false,
+        });
     }
     pending
 }
@@ -481,8 +593,13 @@ fn apply_input(store: &mut WorkspaceStore, input: StoreInput, dispatch: &mut imp
     match store.apply(input) {
         Ok(mut changes) => {
             machine_rows(std::mem::take(&mut changes.machines), dispatch);
-            // An accepted board is also a read completion, even with no row changes.
-            if changes.board.is_some() || changes.rows_changed() || !changes.effects.is_empty() {
+            // An accepted board or history page is also a read completion, even with no
+            // row changes (a conversation with nothing said yet has been read).
+            if changes.board.is_some()
+                || changes.history.is_some()
+                || changes.rows_changed()
+                || !changes.effects.is_empty()
+            {
                 dispatch(Event::Store(Box::new(changes)));
             }
         }

@@ -1240,7 +1240,10 @@ fn one_call_writes_the_title_and_caches_the_classification_for_start() {
     assert!(prompt.contains("\"title\"") && prompt.contains("trace.log (120 bytes)"));
     assert!(!prompt.to_lowercase().contains("haiku"));
     let saved = super::super::native::product(&state, "project").unwrap();
-    assert_eq!(saved["tasks"]["task_c"]["title"], "Fix flaky upload retries");
+    assert_eq!(
+        saved["tasks"]["task_c"]["title"],
+        "Fix flaky upload retries"
+    );
     assert_eq!(saved["tasks"]["task_c"]["titleState"], "generated");
     // Start finds the classification under its own key: no second model call.
     let hit = crate::native_routes::classify::get(&key).unwrap();

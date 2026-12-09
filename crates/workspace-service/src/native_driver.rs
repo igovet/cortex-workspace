@@ -34,6 +34,10 @@ impl scheduler::SchedulingPolicy for WorkspaceScheduling {
         self.0
     }
 
+    fn supports_review_worktrees(&self) -> bool {
+        self.0
+    }
+
     fn supports_shared_file_proposals(&self) -> bool {
         true
     }
@@ -72,7 +76,11 @@ pub(crate) fn assignment_brief(
     scope_json: &str,
     stage: &str,
 ) -> CoreResult<Value> {
-    let stage = if stage == lifecycle::outcome_review::STAGE { "review" } else { stage };
+    let stage = if stage == lifecycle::outcome_review::STAGE {
+        "review"
+    } else {
+        stage
+    };
     let mut item = json!({"assignment_ref":assignment, "node":node, "role":role,
         "objective":objective, "scope":serde_json::from_str::<Value>(scope_json)?, "stage":stage});
     if let Value::Object(extra) =
@@ -81,10 +89,12 @@ pub(crate) fn assignment_brief(
         item.as_object_mut().unwrap().extend(extra);
     }
     if stage == "execution" {
-        if let Some(conflict) = lifecycle::shared_conflict::resolver_conflict(db, task, assignment)? {
+        if let Some(conflict) = lifecycle::shared_conflict::resolver_conflict(db, task, assignment)?
+        {
             item["shared_conflict"] = conflict;
         }
-        let paths = cortex_core::workspace::worktrees::assignments::shared_paths(db, task, assignment)?;
+        let paths =
+            cortex_core::workspace::worktrees::assignments::shared_paths(db, task, assignment)?;
         if !paths.is_empty() {
             item["shared_files"] = json!({
                 "paths": paths,
@@ -96,7 +106,12 @@ pub(crate) fn assignment_brief(
         use cortex_core::scheduler::policy;
         let outgoing = policy::proposal_scope(db, task, assignment)?;
         if !outgoing.is_empty() {
-            item["scope"] = json!(policy::effective_scope_tx(db, task, Some(assignment), scope_json)?);
+            item["scope"] = json!(policy::effective_scope_tx(
+                db,
+                task,
+                Some(assignment),
+                scope_json
+            )?);
             item["shared_file_proposals"] = json!({
                 "files":outgoing,
                 "guidance":"Continue your independent edits through project_edit or project_write. For the listed paths, use shared_file_coordination with propose_edit for each precise suggested edit. The current writer owns application.",
@@ -140,7 +155,9 @@ pub(crate) fn assignment_brief(
         }
         item["sprint_deliverables"] = contract;
     }
-    if let Some(checkpoint) = lifecycle::waits::dependency::continuation(db, task, revision, node, assignment)? {
+    if let Some(checkpoint) =
+        lifecycle::waits::dependency::continuation(db, task, revision, node, assignment)?
+    {
         item["dependency_continuation"] = checkpoint;
     }
     let retained_dependencies =
@@ -312,8 +329,15 @@ impl NativeHost {
         let preparation = {
             let (task, owner) = (t.clone(), o.clone());
             recv(self.executor.publication(move |store| {
-                prepare_execution(store, machine_state.as_deref(), &task, &owner, Some(expected_revision))
-            })?).await?
+                prepare_execution(
+                    store,
+                    machine_state.as_deref(),
+                    &task,
+                    &owner,
+                    Some(expected_revision),
+                )
+            })?)
+            .await?
         };
         if preparation == ExecutionPreparation::Inactive {
             return Ok(Vec::new());
@@ -345,7 +369,12 @@ impl NativeHost {
                 if localized {
                     lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
                 }
-                if lifecycle::obstacles::unparked_failure(db, &t)?
+                use cortex_core::workspace::worktrees::assignments;
+                let settlement_pending = preparation == ExecutionPreparation::CheckoutWait
+                    || assignments::pending_disposition(db, &t)?
+                    || assignments::required_disposition(db, &t)?;
+                if !settlement_pending
+                    && lifecycle::obstacles::unparked_failure(db, &t)?
                     && !lifecycle::obstacles::unparked_failures_are_worker_refusals(db, &t)?
                     && !localized
                     && !lifecycle::obstacles::parked(db, &t)?.iter()
@@ -375,9 +404,16 @@ impl NativeHost {
             if item["stage"] != "review" {
                 continue;
             }
-            let node = item["node"].as_str().ok_or(CoreError::Refused("review_assignment_unavailable"))?;
-            let assignment = item["assignment_ref"].as_str().ok_or(CoreError::Refused("review_assignment_unavailable"))?;
-            if let Some(packet) = self.prepare_review_packet(&task, &owner, expected_revision, node, assignment).await? {
+            let node = item["node"]
+                .as_str()
+                .ok_or(CoreError::Refused("review_assignment_unavailable"))?;
+            let assignment = item["assignment_ref"]
+                .as_str()
+                .ok_or(CoreError::Refused("review_assignment_unavailable"))?;
+            if let Some(packet) = self
+                .prepare_review_packet(&task, &owner, expected_revision, node, assignment)
+                .await?
+            {
                 item["review_packet"] = packet;
             }
         }
@@ -406,6 +442,7 @@ impl NativeHost {
     ) -> CoreResult<Value> {
         let mut driver = self.driver.lock().await;
         let mut observe_execution = false;
+        let review_worktrees = self.workspace_state.is_some();
         for _ in 0..8 {
             let t = task.clone();
             let o = owner.clone();
@@ -434,12 +471,19 @@ impl NativeHost {
                         cortex_core::deliverables::continue_tx(store, db, &t)?;
                     }
                     let waiting = matches!(state, TaskState::Reviewing | TaskState::Verifying)
-                        && scheduler::policy::review_writer_tx(db, &t)?.is_some();
+                        && scheduler::policy::review_writer_tx(db, &t)?.is_some()
+                        && (state == TaskState::Verifying || !review_worktrees
+                            || !scheduler::policy::review_snapshot_candidate(db, &t)?);
+                    let waiting = waiting
+                        || (matches!(state, TaskState::Reconciling | TaskState::AnswerReady)
+                            && scheduler::policy::snapshot_verification_only(db, &t)?
+                            && scheduler::policy::review_writer_tx(db, &t)?.is_some());
                     Ok((
                         state,
                         revision,
                         state == TaskState::PlanReady
-                            && lifecycle::reconciliation::investigation_only(db, &t)?,
+                            && lifecycle::reconciliation::investigation_only(db, &t)?
+                            && !cortex_core::workspace::worktrees::assignments::needs_execution_recovery(db, &t, revision)?,
                         state == TaskState::Executing
                             && completion::needs_write_baseline(db, &t, revision)?,
                         lifecycle::automatic::held(db, &t)?,
@@ -474,11 +518,59 @@ impl NativeHost {
             if automatic_hold {
                 return Ok(json!({"state":state,"assignments":[],"automaticHold":true}));
             }
+            if matches!(state, TaskState::Planning | TaskState::Reconciling) {
+                let t = task.clone();
+                let o = owner.clone();
+                let machine_state = self.workspace_state.clone();
+                let settlement = recv(self.executor.publication(move |store| {
+                    use cortex_core::workspace::worktrees::assignments;
+                    if !store.read(|db| {
+                        Ok(assignments::required_disposition(db, &t)?
+                            || assignments::has_interrupted_integration(db, &t)?)
+                    })? {
+                        return Ok(None);
+                    }
+                    let result = crate::machine::settle_assignment_checkouts(
+                        store,
+                        machine_state.as_deref(),
+                        &t,
+                        &o,
+                    );
+                    match result {
+                        Ok(()) => store.read(|db| {
+                            let (current, _) = domain::task_tx(db, &t)?;
+                            Ok(Some((
+                                current,
+                                assignments::required_disposition(db, &t)?
+                                    || assignments::has_interrupted_integration(db, &t)?,
+                            )))
+                        }),
+                        Err(error)
+                            if matches!(
+                                error.code(),
+                                "assignment_worktree_target_busy"
+                                    | "assignment_worktree_not_settled"
+                            ) =>
+                        {
+                            Ok(Some((state, true)))
+                        }
+                        Err(error) => Err(error),
+                    }
+                })?)
+                .await?;
+                if let Some((current, waiting)) = settlement {
+                    if current != state || waiting {
+                        return Ok(json!({"state":current,"revision":revision,"assignments":[],
+                            "checkoutWait":waiting && current == state}));
+                    }
+                }
+            }
             if state == TaskState::Reconciling {
                 self.drive_ready_outcomes(&task, &owner).await?;
             }
             match state {
                 TaskState::PlanReady | TaskState::Executing | TaskState::Reviewing => {
+                    let mut checkout_wait = false;
                     if state == TaskState::Executing {
                         let t = task.clone();
                         let o = owner.clone();
@@ -487,15 +579,26 @@ impl NativeHost {
                             prepare_execution(store, machine_state.as_deref(), &t, &o, None)
                         })?)
                         .await?;
-                        if settled != ExecutionPreparation::Ready {
-                            return Ok(json!({"state":state,"assignments":[],"obstacleWait":true}));
+                        if settled == ExecutionPreparation::Inactive {
+                            continue;
                         }
+                        // A resolver unblocks the checkout barrier itself. Publish its
+                        // coordinator turn even when ordinary checkout work is still waiting.
                         let t = task.clone();
-                        let pending = recv(self.executor.read(move |db| lifecycle::shared_conflict::pending(db, &t))?).await?;
+                        let pending = recv(
+                            self.executor
+                                .read(move |db| lifecycle::shared_conflict::pending(db, &t))?,
+                        )
+                        .await?;
                         if let Some(conflict) = pending {
-                            return Ok(json!({"state":state,"revision":revision,"assignments":[],"sharedConflict":conflict}));
+                            return Ok(
+                                json!({"state":state,"revision":revision,"assignments":[],"sharedConflict":conflict}),
+                            );
                         }
-                        self.drive_ready_outcomes(&task, &owner).await?;
+                        checkout_wait = settled == ExecutionPreparation::CheckoutWait;
+                        if !checkout_wait {
+                            self.drive_ready_outcomes(&task, &owner).await?;
+                        }
                     }
                     let checkout = self.execution_checkout(&task, &owner).await?;
                     let (mut e, baseline_manifest) = if (state == TaskState::PlanReady
@@ -525,19 +628,28 @@ impl NativeHost {
                         cortex_core::deliverables::continue_tx(store, db, &t)?;
                         let preserved_wait = retry_stopped_workers(db, &t)?;
                         let active:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM capacity_reservations WHERE task_id=? AND kind=\'worker\' AND state!=\'released\')",[&t],|r|r.get(0))?;
+                        use cortex_core::workspace::worktrees::assignments as checkouts;
+                        let checkout_decision = state == TaskState::Executing
+                            && (checkouts::pending_disposition(db, &t)?
+                                || checkouts::required_disposition(db, &t)?);
                         match state{
                             TaskState::PlanReady=>{
                                 // An owner message that arrived during the planning turn applies
                                 // before the plan starts: back to the coordinator with it.
                                 if lifecycle::steering::apply_pending_tx(db,&t)? {return Ok(json!({"continue":true}));}
-                                if defer_read_only {
+                                let recovering = completion::begin_checkout_recovery_tx(db,&t,&e)?;
+                                if !recovering && defer_read_only {
                                     completion::defer_read_only_baseline_tx(db,&t,&e)?;
-                                } else {
+                                } else if !recovering {
                                     completion::execution_baseline_tx(db,&t,&e)?;
                                 }
                                 if let (Some(digest),Some(manifest))=(e.project_digest.as_deref(),baseline_manifest.as_ref()){lifecycle::reconciliation::record_baseline_manifest_tx(db,&t,digest,manifest)?;}
+                                if recovering {return Ok(json!({"continue":true}));}
                             },
                             TaskState::Executing=>{
+                                // The scheduler checks exact scopes and dependencies when claiming
+                                // independent work. Failure routing and review still need settlement.
+                                let settlement_pending = checkout_wait || checkout_decision;
                                 if let Some(conflict) = cortex_core::workspace::worktrees::assignments::active_conflict(db, &t)? {
                                     let id = conflict["conflict_id"].as_str().ok_or(CoreError::Refused("invalid_shared_conflict"))?;
                                     let node = lifecycle::shared_conflict::designated_node(db, &t, id)?
@@ -580,7 +692,7 @@ impl NativeHost {
                                     }
                                 } else if failed && lifecycle::obstacles::has_local_handoff_failure(db,&t)? {
                                     lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
-                                } else if !active && (failed || owner_stopped) {
+                                } else if !active && (failed || owner_stopped) && !settlement_pending {
                                     let parked = lifecycle::obstacles::parked(db, &t)?;
                                     let refusal = failed && lifecycle::obstacles::unparked_failures_are_worker_refusals(db, &t)?;
                                     // A refusal never releases its dependents. Drain
@@ -604,21 +716,29 @@ impl NativeHost {
                                     }
                                 }
                                 else if !unfinished&&!active{
-                                    if review::outside_plan_decision(db, &t)?.is_some_and(|d| d != review::OutsidePlanDecision::Settled) {
-                                        return Ok(json!({"state":state,"assignments":[],"obstacleWait":true}));
+                                    if !settlement_pending {
+                                        if review::outside_plan_decision(db, &t)?.is_some_and(|d| d != review::OutsidePlanDecision::Settled) {
+                                            return Ok(json!({"state":state,"assignments":[],"obstacleWait":true}));
+                                        }
+                                        if scheduler::policy::review_writer_tx(db,&t)?.is_some()
+                                            && (!review_worktrees || !scheduler::policy::review_snapshot_candidate(db, &t)?)
+                                        {
+                                            return Ok(json!({"state":state,"assignments":[],"writeConflict":true}));
+                                        }
+                                        if !observe_execution {
+                                            return Ok(json!({"observeExecution":true}));
+                                        }
+                                        if !require_producer_outputs_tx(store, db, &t, false)? {
+                                            return Ok(json!({"continue":true}));
+                                        }
+                                        completion::add_review_tx(db,&t,&e)?;
                                     }
-                                    if scheduler::policy::review_writer_tx(db,&t)?.is_some(){return Ok(json!({"state":state,"assignments":[],"writeConflict":true}));}
-                                    if !observe_execution {
-                                        return Ok(json!({"observeExecution":true}));
-                                    }
-                                    if !require_producer_outputs_tx(store, db, &t, false)? {
-                                        return Ok(json!({"continue":true}));
-                                    }
-                                    completion::add_review_tx(db,&t,&e)?;
                                 }
                             },
                             TaskState::Reviewing=>{
-                                if scheduler::policy::review_writer_tx(db,&t)?.is_some() {
+                                if scheduler::policy::review_writer_tx(db,&t)?.is_some()
+                                    && (!review_worktrees || !scheduler::policy::review_snapshot_candidate(db, &t)?)
+                                {
                                     return Ok(json!({"state":state,"assignments":[],"writeConflict":true}));
                                 }
                                 let review_status:String=db.query_row("SELECT coalesce((SELECT n.status FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
@@ -685,6 +805,11 @@ impl NativeHost {
                         }
                         if assignments.is_empty() && preserved_wait {
                             return Ok(json!({"state":current,"assignments":[],"preservedWait":true}));
+                        }
+                        if assignments.is_empty() && (checkout_wait || checkout_decision) {
+                            return Ok(json!({"state":current,"revision":revision,"assignments":[],
+                                "checkoutWait":true,"checkoutDecisionWait":!checkout_wait,
+                                "retryNotBefore":retry_at}));
                         }
                         let conflict = assignments.is_empty() && scheduler::policy::write_conflict_tx(db,&t)?.is_some();
                         Ok(json!({"state":current,"revision":revision,"assignments":assignments,"writeConflict":conflict,"retryNotBefore":retry_at}))
@@ -767,7 +892,13 @@ impl NativeHost {
                     let verified = self.verify_plan(&task, &owner, revision).await;
                     drop(lease);
                     driver = self.driver.lock().await;
-                    if let Verified::Waiting(left) = verified? {
+                    let verified = verified?;
+                    if matches!(verified, Verified::CheckoutBlocked) {
+                        return Ok(
+                            json!({"state":"VERIFYING","assignments":[],"writeConflict":true}),
+                        );
+                    }
+                    if let Verified::Waiting(left) = verified {
                         // The runtime's own wait for the verifier's environment: no
                         // model call. The progress loop comes back after a short pause
                         // (and takes owner messages meanwhile); other callers decide.
@@ -788,7 +919,11 @@ impl NativeHost {
                 TaskState::AnswerReady | TaskState::Reconciling => {
                     if state == TaskState::Reconciling {
                         let t = task.clone();
-                        if recv(self.executor.read(move |db| lifecycle::outcome_readiness::provider_in_flight(db,&t,None))?).await? {
+                        if recv(self.executor.read(move |db| {
+                            lifecycle::outcome_readiness::provider_in_flight(db, &t, None)
+                        })?)
+                        .await?
+                        {
                             return Ok(json!({"state":state,"assignments":[],"obstacleWait":true}));
                         }
                     }
@@ -881,6 +1016,7 @@ impl NativeHost {
                             // workers, review and verification: the coordinator replans with them
                             // instead of the result completing past them.
                             if lifecycle::steering::apply_pending_tx(db,&t)? {return Ok((false,false));}
+                            if completion::refresh_sealed_verification_tx(db,&t,&e)? {return Ok((false,false));}
                             if lifecycle::sprint_impact::pending(db, &t)?.is_none()
                                 && !require_producer_outputs_tx(store, db, &t, true)? {
                                 return Ok((true,false));

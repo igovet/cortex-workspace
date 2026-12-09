@@ -141,7 +141,9 @@ mod tests {
         std::fs::write(&private, "private").unwrap();
         let alias = root.path().join("alias.srt");
         symlink(&private, &alias).unwrap();
-        assert!(result_file(alias.to_str().unwrap()).unwrap_err().contains("private"));
+        assert!(result_file(alias.to_str().unwrap())
+            .unwrap_err()
+            .contains("private"));
         let file = root.path().join("clip.mp4");
         std::fs::write(&file, "fixture").unwrap();
         assert!(default_file(file.to_str().unwrap()).is_ok());

@@ -308,10 +308,7 @@ fn usage_eligibility_follows_credits_while_a_refusal_is_a_separate_hold() {
     );
     assert!(selects(&resolver, &Holds::default()));
     // ...so is a full plan with a positive purchased balance...
-    f.rollout(
-        &f.native(),
-        &line(Some(AFTER), Some(100.0), Some(finite())),
-    );
+    f.rollout(&f.native(), &line(Some(AFTER), Some(100.0), Some(finite())));
     assert!(selects(&resolver, &Holds::default()));
     // ...a full plan without credits is not...
     for credits in [Some(nothing()), None] {

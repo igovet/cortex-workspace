@@ -1,0 +1,1418 @@
+// The task Conversation (session.tsx `Conversation`): the feed of retained rows in a
+// centred reading column, then the open question, the current result and the live
+// status line (`.conversation-actions`), and below it the dock with the composer.
+// Sizes, faces and colours follow the webview's task conversation (conversation.css
+// `.task-conversation` over mockup-styles.css: `.tl-in`, `.mine`, `.conversation-reply`,
+// `.fold`, `.attempt-head`, `.attempt-evidence`, `[data-question-form]`, `.opt`,
+// `.dc-answer`, `.rcard`, `.rv-checks`, `.dock`, `.ws-team`, `.composer.mc.mc-chat`,
+// `.c-bar`; review-surfaces.css `.rv-result-meta`, `.rcard-title`, `.rcard-b`). A pointer
+// layout keeps the webview sizes; a touch layout uses the phone shell's sizes and the
+// kit's enlarged controls (deviation 10).
+//
+// Motion (DESIGN.md "Native app motion"): feed rows reveal through KitListItemMotion
+// when the host's MotionListModel reports them as inserted; the status line cross-fades
+// its word and icon when the status changes; a working status shows the slow working
+// loader. Reduced motion follows the kit tokens.
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { InputModality, FocusLine } from "../../focus.slint";
+import { KitButton, ControlSize, ButtonVariant, KitEmpty, KitSkeleton, SkeletonKind, KitSizing,
+         StatusKind, StatusStyle, StatusStyles, WorkingLoader } from "../../kit/controls/index.slint";
+import { KitScroller } from "../../kit/overlays/index.slint";
+import { KitListItemMotion, KitContentTransition, MotionKind } from "../../kit/motion/index.slint";
+import { ShellIcons, ShellGlyph } from "../../shell/icons.slint";
+import { ShellBareIcon } from "../../shell/sidebar.slint";
+
+// What the feed area shows: the first read is out, nothing was said yet, or the feed.
+export enum ConvState { loading, empty, ready }
+
+export enum ConvItemKind { owner, coordinator, steps, worker }
+
+// One feed row. `text` is the message, the fold's line or the worker's name; `detail`
+// the fold's latest step or the worker's goal; `meta` the worker's current step.
+// `entering`, `leaving` and `moved-from` come from the host's MotionListModel.
+export struct ConvItem {
+    key: string,
+    kind: ConvItemKind,
+    text: string,
+    detail: string,
+    meta: string,
+    status: StatusKind,
+    status-label: string,
+    working: bool,
+    entering: bool,
+    leaving: bool,
+    moved-from: float,
+}
+
+export struct ConvOption {
+    label: string,
+    sub: string,
+    recommended: bool,
+}
+
+// The open question (`[data-question-form]`): who asks, how many are open, the question
+// and its options. `send-reason` says why the answer cannot be sent from here.
+export struct ConvQuestion {
+    present: bool,
+    key: string,
+    from: string,
+    count: string,
+    text: string,
+    description: string,
+    options: [ConvOption],
+    send-reason: string,
+}
+
+// A check row of the result (`Row` in `.rv-checks`): its mark (a webview icon name)
+// in the outcome's tone, its name and detail, and the outcome word at the end.
+export struct ConvCheck {
+    name: string,
+    status: StatusKind,
+    outcome: string,
+    icon: string,
+    detail: string,
+}
+
+// The current result. `previous` is a result held while a decision is pending (the
+// result invariant): it shows only as the folded `Previous result vN, read-only.` line
+// (`fold`). Otherwise the card (`.rcard`): the eyebrow (`meta`), `Result vN`, its
+// summary, the checks that did not pass and the folded passed checks.
+export struct ConvResult {
+    present: bool,
+    previous: bool,
+    fold: string,
+    meta: string,
+    heading: string,
+    summary: string,
+    open-checks: [ConvCheck],
+    passed-checks: [ConvCheck],
+}
+
+// The live status line at the end of the feed (`ConversationStatus`). An empty label
+// hides it.
+export struct ConvStatus {
+    label: string,
+    status: StatusKind,
+    working: bool,
+}
+
+// The head of the composer (`.ws-team`): while a question waits, its words; otherwise
+// the lead worker (`name`, its `state` in `tone`, what it does now) and the team count.
+export struct ConvTeam {
+    present: bool,
+    waiting: string,
+    name: string,
+    state: string,
+    tone: StatusKind,
+    icon: string,
+    working: bool,
+    line: string,
+    count: string,
+    count-reason: string,
+}
+
+// Everything the Conversation page shows besides its feed rows. The rows are a separate
+// model so a refresh of these facts never recreates them. `open-serial` changes when
+// another conversation is shown. `route-label` is the model and effort the composer's
+// route control shows; the `*-reason` words say why a control is off.
+export struct ConvView {
+    state: ConvState,
+    question: ConvQuestion,
+    result: ConvResult,
+    status: ConvStatus,
+    team: ConvTeam,
+    empty-message: string,
+    placeholder: string,
+    composer-note: string,
+    route-label: string,
+    send-reason: string,
+    attach-reason: string,
+    voice-reason: string,
+    route-reason: string,
+    open-serial: int,
+}
+
+// The 600 11.5 px capitals with .07em tracking the webview uses for small headings.
+component Eyebrow inherits Text {
+    min-height: round(11.5 * 1.3 * Typography.text-scale) * 1px;
+    font-family: Typography.ui-family;
+    font-size: 11.5px * Typography.text-scale;
+    font-weight: 600;
+    letter-spacing: 0.8px * Typography.text-scale;
+    overflow: elide;
+    vertical-alignment: center;
+}
+
+// A webview icon by name, whichever of the shell's sets has it.
+component NamedGlyph inherits ShellGlyph {
+    in property <string> name;
+    icon: ShellIcons.for-mark(root.name) != "" ? ShellIcons.for-mark(root.name) : ShellIcons.for-name(root.name);
+    box: ShellIcons.box-of(root.name);
+    line: ShellIcons.line-of(root.name);
+}
+
+// `.mine`: the owner's message at the end of the line: at most min(80%, 34rem) wide
+// (88% in the phone's narrow column), an 18 px radius, 10 px 16 px padding and 15 px
+// words at 1.5 (16 px on the phone).
+component OwnerMessage inherits HorizontalLayout {
+    in property <string> text;
+    in property <bool> touch-layout;
+    private property <length> size: root.touch-layout ? Typography.reading-size : Typography.content-size;
+    alignment: end;
+    Rectangle {
+        max-width: root.touch-layout ? parent.width * 0.88 : min(parent.width * 0.8, 544px);
+        border-radius: 18px;
+        background: Theme.input-surface;
+        accessible-role: AccessibleRole.text;
+        accessible-label: "You: " + root.text;
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            padding-top: 10px;
+            padding-bottom: 10px;
+            Text {
+                text: root.text;
+                font-family: Typography.ui-family;
+                font-size: root.size;
+                line-height-factor: KitSizing.line-factor(root.size * 1.5, self.font-metrics.ascent, self.font-metrics.descent);
+                color: Theme.text;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+// A coordinator message (`ConversationReply`): the `Coordinator` author line (550 12 px,
+// faint) over the authored prose in the reading face (`.ai`: Charter 16 px at 1.55).
+component CoordinatorMessage inherits VerticalLayout {
+    in property <string> text;
+    in property <bool> touch-layout;
+    padding-top: 4px;
+    padding-bottom: 4px;
+    spacing: 6px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: "Coordinator: " + root.text;
+    Text {
+        text: "Coordinator";
+        font-family: Typography.ui-family;
+        font-size: Typography.cap-size;
+        font-weight: 550;
+        letter-spacing: 0.24px;
+        color: Theme.muted;
+        accessible-role: none;
+    }
+    Text {
+        text: root.text;
+        font-family: Typography.prose-family;
+        font-size: Typography.reading-size;
+        line-height-factor: KitSizing.line-factor(Typography.reading-size * 1.55, self.font-metrics.ascent, self.font-metrics.descent);
+        color: Theme.text;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+}
+
+// `.fold-h .fold`: the folded run of the runtime's own steps, transparent, its chevron,
+// count and latest line in the faint ink.
+component StepsFold inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> detail;
+    in property <bool> touch-layout;
+    min-height: root.touch-layout ? Metrics.touch-target : Typography.fit(24px);
+    spacing: 6px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.detail == "" ? root.text : root.text + ": " + root.detail;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        ShellGlyph { icon: ShellIcons.chevron-right; size: Metrics.icon-size; ink: Theme.muted; }
+    }
+    Text {
+        text: root.text;
+        font-family: Typography.ui-family;
+        font-size: Typography.section-size;
+        color: Theme.muted;
+        vertical-alignment: center;
+        horizontal-stretch: 0;
+        accessible-role: none;
+    }
+    Text {
+        text: root.detail;
+        font-family: Typography.ui-family;
+        font-size: Typography.section-size;
+        color: Theme.muted;
+        vertical-alignment: center;
+        overflow: elide;
+        horizontal-stretch: 1;
+        accessible-role: none;
+    }
+}
+
+// The status word with its icon or the working loader; the word always shows.
+component StatusWord inherits HorizontalLayout {
+    in property <StatusKind> status;
+    in property <string> label;
+    in property <bool> working;
+    in property <bool> in-view: true;
+    in property <length> text-size: Typography.cap-size;
+    private property <StatusStyle> style: StatusStyles.for-kind(root.status);
+    spacing: Metrics.status-gap;
+    alignment: start;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        if root.working: WorkingLoader { pending: true; in-view: root.in-view; ink: root.style.color; }
+        if !root.working: Text {
+            text: root.style.icon;
+            color: root.style.color;
+            width: Metrics.status-icon-size;
+            font-size: Typography.cap-size;
+            horizontal-alignment: center;
+            accessible-role: none;
+        }
+    }
+    Text {
+        text: root.label;
+        color: root.style.color;
+        font-family: Typography.ui-family;
+        font-size: root.text-size;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// `.conversation-attempt` (ActivityDisclosure): one compact 34 px head, the chevron
+// toggle 5 px in and the caption 28 px in: the worker's name (550 13 px), its state in
+// its tone (12 px). The goal and current step (`.attempt-evidence`) show only while the
+// row is open.
+component WorkerStep inherits VerticalLayout {
+    in property <ConvItem> item;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    in-out property <bool> open;
+    private property <bool> has-evidence: root.item.detail != "" || root.item.meta != "";
+    Rectangle {
+        min-height: root.touch-layout ? Metrics.touch-target : Typography.fit(34px);
+        border-radius: 5px;
+        background: toggle.has-hover && !root.touch-layout ? Theme.hover-surface : transparent;
+        accessible-role: button;
+        accessible-label: (root.open ? "Hide" : "Show") + " activity for " + root.item.text;
+        accessible-description: root.item.text + " — " + root.item.status-label;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        accessible-action-default => { root.open = !root.open; }
+        HorizontalLayout {
+            padding-left: 5px;
+            padding-right: 5px;
+            spacing: 9px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                ShellGlyph {
+                    icon: root.open ? ShellIcons.chevron-down : ShellIcons.chevron-right;
+                    size: Metrics.icon-size;
+                    ink: Theme.secondary;
+                }
+            }
+            Text {
+                text: root.item.text;
+                font-family: Typography.ui-family;
+                font-size: Typography.section-size;
+                font-weight: 550;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 0;
+                accessible-role: none;
+            }
+            Text {
+                text: root.item.status-label;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: StatusStyles.for-kind(root.item.status).color;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+        }
+        key := FocusScope {
+            focus-on-click: false;
+            key-pressed(event) => {
+                InputModality.observe-key(event.text);
+                if (event.text == Key.Return || event.text == " ") {
+                    root.open = !root.open;
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        FocusLine { focused: key.has-focus; border-radius: 5px; }
+        toggle := TouchArea {
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+            }
+            clicked => { root.open = !root.open; }
+        }
+    }
+    // `.attempt-evidence`: 3 px 0 8 px 11 px out, 14 px in from its 1 px line.
+    if root.open && root.has-evidence: HorizontalLayout {
+        padding-left: 11px;
+        padding-top: 3px;
+        padding-bottom: 8px;
+        Rectangle { width: 1px; background: Theme.line; }
+        VerticalLayout {
+            padding-left: 14px;
+            padding-top: 2px;
+            padding-bottom: 2px;
+            spacing: 2px;
+            if root.item.detail != "": Text {
+                text: root.item.detail;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: Theme.secondary;
+                wrap: word-wrap;
+            }
+            if root.item.meta != "": Text {
+                text: root.item.meta;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: Theme.muted;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+// One feed row by kind.
+component FeedRow inherits VerticalLayout {
+    in property <ConvItem> item;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    if root.item.kind == ConvItemKind.owner: OwnerMessage {
+        text: root.item.text;
+        touch-layout: root.touch-layout;
+    }
+    if root.item.kind == ConvItemKind.coordinator: CoordinatorMessage {
+        text: root.item.text;
+        touch-layout: root.touch-layout;
+    }
+    if root.item.kind == ConvItemKind.steps: StepsFold {
+        text: root.item.text;
+        detail: root.item.detail;
+        touch-layout: root.touch-layout;
+    }
+    if root.item.kind == ConvItemKind.worker: WorkerStep {
+        item: root.item;
+        touch-layout: root.touch-layout;
+        in-view: root.in-view;
+    }
+}
+
+// `[data-question-form] .opt`: one answer choice, a transparent borderless radio row at
+// least 44 px tall with a 10 px radius; the 16 px ring 12 px in and 13 px down (filled
+// with an 8 px accent dot when chosen), then 44 px in the choice (550 15 px at 1.5; 16 px
+// on the phone) with `Recommended` after it and its note below (13 px). No number shows.
+component QuestionOption inherits Rectangle {
+    in property <ConvOption> option;
+    in property <bool> selected;
+    in property <bool> touch-layout;
+    // Each change takes keyboard focus (the card's focus request for its first option).
+    in property <int> focus-serial;
+    out property <bool> has-focus: key.has-focus;
+    callback chosen();
+    public function focus-control() { key.focus(); }
+    changed focus-serial => { key.focus(); }
+
+    private property <length> size: root.touch-layout ? Typography.reading-size : Typography.content-size;
+    min-height: root.touch-layout ? Metrics.touch-target : Typography.fit(44px);
+    border-radius: 10px;
+    background: hit.has-hover && !root.touch-layout ? Theme.hover-surface : transparent;
+    accessible-role: radio-button;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-label: root.option.label;
+    accessible-description: root.option.recommended ? "Recommended" : root.option.sub;
+    accessible-action-default => { root.chosen(); }
+
+    // `.opt .n`: the ring.
+    Rectangle {
+        x: 12px;
+        y: 13px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        border-width: 1.5px;
+        border-color: root.selected ? Theme.accent : Theme.muted;
+        if root.selected: Rectangle {
+            width: 8px;
+            height: 8px;
+            border-radius: 4px;
+            background: Theme.accent;
+        }
+    }
+    VerticalLayout {
+        padding-left: 44px;
+        padding-right: 12px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 1px;
+        HorizontalLayout {
+            alignment: start;
+            spacing: 6px;
+            Text {
+                text: root.option.label;
+                font-family: Typography.ui-family;
+                font-size: root.size;
+                font-weight: 550;
+                line-height-factor: KitSizing.line-factor(root.size * 1.5, self.font-metrics.ascent, self.font-metrics.descent);
+                color: root.selected ? Theme.accent : Theme.text;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+            if root.option.recommended: Text {
+                text: "Recommended";
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: Theme.muted;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        if root.option.sub != "": Text {
+            text: root.option.sub;
+            font-family: Typography.ui-family;
+            font-size: Typography.section-size;
+            line-height-factor: KitSizing.line-factor(Typography.section-size * 1.5, self.font-metrics.ascent, self.font-metrics.descent);
+            color: Theme.secondary;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+    }
+    key := FocusScope {
+        focus-on-click: true;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Return || event.text == " ") {
+                root.chosen();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    FocusLine { focused: key.has-focus; border-radius: 10px; }
+    hit := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+        clicked => {
+            key.focus();
+            root.chosen();
+        }
+    }
+}
+
+// A text action of a composer bar that the native app cannot run (`.mc-send.mc-send-text`
+// off: the faint ink on the input surface, 32 px, an 8 px radius, 550 14 px).
+component OffTextAction inherits Rectangle {
+    in property <string> label;
+    in property <string> reason;
+    in property <bool> touch-layout;
+    height: root.touch-layout ? Metrics.touch-target : Typography.fit(32px);
+    min-width: words.preferred-width + 32px;
+    border-radius: 8px;
+    background: Theme.input-surface;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: false;
+    accessible-description: root.reason;
+    words := Text {
+        text: root.label;
+        font-family: Typography.ui-family;
+        font-size: Typography.ui-size;
+        font-weight: 550;
+        color: Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// `[data-question-form]`: the open question, inline in the feed: 32 px above and 16 px
+// below, no box, a 2 px accent edge and 24 px in (16 px on the phone). The source in
+// accent capitals with the count beside it, the question in the subheading face
+// (Charter 500 19 px at 1.3), its context, the choices in a column 2 px apart, then
+// the answer field and its bar (`.dc-answer`): attach and voice, the reason and Send
+// answer, off while answering is not in the native app.
+component QuestionCard inherits VerticalLayout {
+    in property <ConvQuestion> question;
+    in property <int> selected: -1;
+    in property <bool> touch-layout;
+    in property <string> attach-reason;
+    in property <string> voice-reason;
+    // Each change moves keyboard focus to the first option.
+    in property <int> focus-request;
+    callback option-selected(int);
+    // An option gained or the card lost keyboard focus.
+    callback focus-changed(bool);
+
+    private property <int> focused-index: -1;
+    private property <length> inset: root.touch-layout ? 16px : 24px;
+    changed focused-index => { root.focus-changed(root.focused-index >= 0); }
+    padding-top: 20px;
+    padding-bottom: 4px;
+    accessible-role: groupbox;
+    accessible-label: "Question";
+    accessible-description: root.question.text;
+
+    HorizontalLayout {
+        Rectangle { width: 2px; background: Theme.accent; }
+        VerticalLayout {
+            padding-left: root.inset - 12px;
+            // `.dc-h`: the source and how many questions are open.
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                Eyebrow {
+                    text: root.question.from.to-uppercase();
+                    color: Theme.accent;
+                    horizontal-stretch: 1;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: root.question.from;
+                }
+                if root.question.count != "": Text {
+                    text: root.question.count;
+                    font-family: Typography.ui-family;
+                    font-size: 11.5px * Typography.text-scale;
+                    color: Theme.muted;
+                    horizontal-stretch: 0;
+                }
+            }
+            // `.dc-q` and `.dc-context`.
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 6px;
+                spacing: 8px;
+                Text {
+                    text: root.question.text;
+                    font-family: Typography.prose-family;
+                    font-size: Typography.subheading-size;
+                    font-weight: Typography.control-weight;
+                    line-height-factor: KitSizing.line-factor(Typography.subheading-size * 1.3, self.font-metrics.ascent, self.font-metrics.descent);
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
+                if root.question.description != "": Text {
+                    text: root.question.description;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.ui-size;
+                    line-height-factor: KitSizing.line-factor(Typography.ui-size * 1.5, self.font-metrics.ascent, self.font-metrics.descent);
+                    color: Theme.secondary;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 4px; }
+            }
+            // `.dc-opts`: a column, 2 px apart, 12 px wider than the text on each side.
+            VerticalLayout {
+                padding-bottom: 8px;
+                spacing: 2px;
+                for option[index] in root.question.options: QuestionOption {
+                    option: option;
+                    selected: index == root.selected;
+                    touch-layout: root.touch-layout;
+                    focus-serial: index == 0 ? root.focus-request : 0;
+                    changed has-focus => {
+                        if (self.has-focus) { root.focused-index = index; }
+                        else if (root.focused-index == index) { root.focused-index = -1; }
+                    }
+                    chosen => { root.option-selected(index); }
+                }
+            }
+            // `.dc-answer`: the field (raised, a 1 px line, a 12 px radius, 10 px 12 px,
+            // 15 px at 1.5, 72 px tall) and its bar 12 px below.
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Rectangle {
+                    min-height: 72px;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    border-radius: 12px;
+                    background: Theme.raised;
+                    accessible-role: text-input;
+                    accessible-label: "Your answer";
+                    accessible-placeholder-text: "Add your own words (optional) — or answer in text only";
+                    accessible-enabled: false;
+                    accessible-description: root.question.send-reason;
+                    Text {
+                        x: 12px;
+                        y: 10px;
+                        width: max(0px, parent.width - 24px);
+                        text: "Add your own words (optional) — or answer in text only";
+                        font-family: Typography.ui-family;
+                        font-size: root.touch-layout ? Typography.reading-size : Typography.content-size;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                        accessible-role: none;
+                    }
+                }
+                HorizontalLayout {
+                    padding-top: 12px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 2px;
+                        VerticalLayout {
+                            alignment: center;
+                            ShellBareIcon {
+                                label: "Attach files";
+                                icon: ShellIcons.plus;
+                                size: root.touch-layout ? Metrics.touch-target : Typography.fit(32px);
+                                enabled: false;
+                                disabled-reason: root.attach-reason;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            ShellBareIcon {
+                                label: "Voice input";
+                                icon: ShellIcons.mic;
+                                size: root.touch-layout ? Metrics.touch-target : Typography.fit(32px);
+                                enabled: false;
+                                disabled-reason: root.voice-reason;
+                            }
+                        }
+                    }
+                    if !root.touch-layout: Text {
+                        text: root.question.send-reason;
+                        font-family: Typography.ui-family;
+                        font-size: Typography.cap-size;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if root.touch-layout: Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        OffTextAction {
+                            label: "Send answer";
+                            reason: root.question.send-reason;
+                            touch-layout: root.touch-layout;
+                        }
+                    }
+                }
+                // A narrow bar wraps (`.c-bar { flex-wrap: wrap }`): the reason takes its
+                // own line under the controls.
+                if root.touch-layout: Text {
+                    text: root.question.send-reason;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.cap-size;
+                    color: Theme.muted;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}
+
+// `.l-sect` of `.rv-checks`: the section name in faint capitals and its count at the end;
+// a folded section (`.rv-advisory`) leads with its chevron and opens on a press.
+component CheckSection inherits Rectangle {
+    in property <string> title;
+    in property <int> count;
+    in property <bool> foldable;
+    in property <bool> touch-layout;
+    in-out property <bool> open: true;
+    min-height: root.touch-layout ? Metrics.touch-target : Typography.fit(32px);
+    if !root.foldable: Rectangle {
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.title + ", " + root.count;
+    }
+    if root.foldable: Rectangle {
+        accessible-role: button;
+        accessible-label: root.title + ", " + root.count;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        accessible-action-default => { root.open = !root.open; }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        if root.foldable: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ShellGlyph {
+                icon: root.open ? ShellIcons.chevron-down : ShellIcons.chevron-right;
+                size: Metrics.small-icon-size;
+                ink: Theme.muted;
+            }
+        }
+        Eyebrow {
+            text: root.title.to-uppercase();
+            color: Theme.muted;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        Text {
+            text: root.count;
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            color: Theme.muted;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+            accessible-role: none;
+        }
+    }
+    if root.foldable: key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Return || event.text == " ") {
+                root.open = !root.open;
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if root.foldable: TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+        clicked => { root.open = !root.open; }
+    }
+}
+
+// `.l-row` in `.rv-checks`: the 16 px lead with the outcome's mark, the name (550 14 px)
+// over its detail (12 px, faint), and the outcome word at the end (12 px).
+component CheckRow inherits HorizontalLayout {
+    in property <ConvCheck> check;
+    in property <bool> touch-layout;
+    min-height: root.touch-layout ? Metrics.touch-target : Typography.fit(28px);
+    spacing: 8px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.check.name + ": " + root.check.outcome;
+    VerticalLayout {
+        alignment: start;
+        horizontal-stretch: 0;
+        padding-top: 3px;
+        NamedGlyph {
+            name: root.check.icon;
+            size: Metrics.icon-size;
+            ink: root.check.status == StatusKind.idle ? Theme.muted : StatusStyles.for-kind(root.check.status).color;
+        }
+    }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        Text {
+            text: root.check.name;
+            font-family: Typography.ui-family;
+            font-size: Typography.ui-size;
+            font-weight: 550;
+            color: Theme.text;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+        if root.check.detail != "": Text {
+            text: root.check.detail;
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            color: Theme.muted;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+    }
+    Text {
+        text: root.check.outcome;
+        font-family: Typography.ui-family;
+        font-size: Typography.cap-size;
+        color: Theme.secondary;
+        horizontal-stretch: 0;
+        vertical-alignment: top;
+        accessible-role: none;
+    }
+}
+
+// `.task-conversation .rcard`: no box (transparent, borderless), 32 px above and 16 px
+// below: the eyebrow (`.rv-result-meta`), `Result vN` in the subheading face, the
+// summary in the reading face, then the checks that did not pass and the passed ones
+// folded. The card offers no state or rework action: none is available here.
+component ResultCard inherits VerticalLayout {
+    in property <ConvResult> result;
+    in property <bool> touch-layout;
+    padding-top: 20px;
+    padding-bottom: 4px;
+    accessible-role: groupbox;
+    accessible-label: root.result.heading;
+    if root.result.meta != "": Eyebrow {
+        text: root.result.meta.to-uppercase();
+        color: Theme.secondary;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.result.meta;
+    }
+    VerticalLayout {
+        padding-top: 6px;
+        padding-bottom: 8px;
+        // `.rcard-title`: 500 19 px Charter at 1.3.
+        Text {
+            height: round(Typography.subheading-size * 1.3 / 1px) * 1px;
+            text: root.result.heading;
+            font-family: Typography.prose-family;
+            font-size: Typography.subheading-size;
+            font-weight: Typography.control-weight;
+            color: Theme.text;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    VerticalLayout {
+        padding-bottom: 16px;
+        Text {
+            text: root.result.summary;
+            font-family: Typography.prose-family;
+            font-size: Typography.reading-size;
+            line-height-factor: KitSizing.line-factor(Typography.reading-size * 1.55, self.font-metrics.ascent, self.font-metrics.descent);
+            color: Theme.text;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+    }
+    if root.result.open-checks.length > 0: CheckSection {
+        title: "Not passed";
+        count: root.result.open-checks.length;
+        touch-layout: root.touch-layout;
+    }
+    for check in root.result.open-checks: CheckRow { check: check; touch-layout: root.touch-layout; }
+    if root.result.passed-checks.length > 0: CheckSection {
+        title: "Passed checks";
+        count: root.result.passed-checks.length;
+        foldable: true;
+        open <=> root.passed-open;
+        touch-layout: root.touch-layout;
+    }
+    if root.passed-open: VerticalLayout {
+        for check in root.result.passed-checks: CheckRow { check: check; touch-layout: root.touch-layout; }
+    }
+    in-out property <bool> passed-open: false;
+}
+
+// `PreviousResult`: a result held while a decision waits, folded to one line (`.fold`)
+// that opens on its summary in the reading face.
+component PreviousResult inherits VerticalLayout {
+    in property <ConvResult> result;
+    in property <bool> touch-layout;
+    in-out property <bool> open;
+    accessible-role: groupbox;
+    accessible-label: root.result.fold;
+    Rectangle {
+        min-height: root.touch-layout ? Metrics.touch-target : Typography.fit(24px);
+        accessible-role: button;
+        accessible-label: root.result.fold;
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        accessible-action-default => { root.open = !root.open; }
+        HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                ShellGlyph {
+                    icon: root.open ? ShellIcons.chevron-down : ShellIcons.chevron-right;
+                    size: Metrics.icon-size;
+                    ink: Theme.muted;
+                }
+            }
+            Text {
+                text: root.result.fold;
+                font-family: Typography.ui-family;
+                font-size: Typography.section-size;
+                color: fold-hit.has-hover ? Theme.text : Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+        fold-key := FocusScope {
+            focus-on-click: false;
+            key-pressed(event) => {
+                InputModality.observe-key(event.text);
+                if (event.text == Key.Return || event.text == " ") {
+                    root.open = !root.open;
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        FocusLine { focused: fold-key.has-focus; border-radius: 5px; }
+        fold-hit := TouchArea {
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+            }
+            clicked => { root.open = !root.open; }
+        }
+    }
+    if root.open: VerticalLayout {
+        padding-left: 20px;
+        padding-top: 4px;
+        Text {
+            text: root.result.summary;
+            font-family: Typography.prose-family;
+            font-size: Typography.reading-size;
+            line-height-factor: KitSizing.line-factor(Typography.reading-size * 1.55, self.font-metrics.ascent, self.font-metrics.descent);
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// The live status line (`ConversationStatus`): its word and icon cross-fade when the
+// status changes (MotionKind.status), and a working status shows the working loader.
+component StatusLine inherits Rectangle {
+    in property <ConvStatus> status;
+    in property <bool> in-view: true;
+    out property <bool> fading: fade.running;
+    private property <ConvStatus> shown;
+    private property <ConvStatus> previous;
+    private property <int> revision;
+    init => { root.shown = root.status; }
+    changed status => {
+        if (root.status.label != root.shown.label || root.status.status != root.shown.status
+            || root.status.working != root.shown.working) {
+            root.previous = root.shown;
+            root.shown = root.status;
+            root.revision += 1;
+        }
+    }
+    min-height: Typography.fit(20px);
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.shown.label;
+    accessible-live-region: polite;
+
+    fade := KitContentTransition {
+        kind: MotionKind.status;
+        target: 1;
+        revision: root.revision;
+        in-view: root.in-view;
+    }
+    if fade.running: Rectangle {
+        opacity: fade.outgoing-opacity;
+        StatusWord {
+            status: root.previous.status;
+            label: root.previous.label;
+            working: root.previous.working;
+            in-view: root.in-view;
+            text-size: Typography.section-size;
+        }
+    }
+    Rectangle {
+        opacity: fade.incoming-opacity;
+        StatusWord {
+            status: root.shown.status;
+            label: root.shown.label;
+            working: root.shown.working;
+            in-view: root.in-view;
+            text-size: Typography.section-size;
+        }
+    }
+}
+
+// `.ws-team`: the head of the composer surface, one line of at least 32 px (40 px on
+// the phone) over a 1 px line. While a question waits it reads `Waiting for your answer`
+// in the accent; otherwise the lead worker (its mark, name and state at 550 13 px and
+// what it does now) and, at the end, the team count (`.ws-team-all`).
+component TeamHead inherits Rectangle {
+    in property <ConvTeam> team;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    private property <StatusStyle> style: StatusStyles.for-kind(root.team.tone);
+    min-height: root.touch-layout ? Typography.fit(44px) : Typography.fit(32px);
+    accessible-role: groupbox;
+    accessible-label: "Workers now";
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    HorizontalLayout {
+        padding-bottom: 4px;
+        spacing: 8px;
+        if root.team.waiting != "": Text {
+            text: root.team.waiting;
+            font-family: Typography.ui-family;
+            font-size: Typography.section-size;
+            font-weight: 550;
+            color: Theme.accent;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: AccessibleRole.text;
+            accessible-label: self.text;
+        }
+        if root.team.waiting == "": HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 10px;
+            horizontal-stretch: 1;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.team.name + ", " + root.team.state;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                if root.team.working: Rectangle {
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 3.5px;
+                    background: root.style.color;
+                }
+                if !root.team.working: NamedGlyph {
+                    name: root.team.icon;
+                    size: Metrics.icon-size;
+                    ink: root.team.tone == StatusKind.idle ? Theme.muted : root.style.color;
+                }
+            }
+            Text {
+                text: root.team.name;
+                font-family: Typography.ui-family;
+                font-size: Typography.section-size;
+                font-weight: 550;
+                color: Theme.text;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+                accessible-role: none;
+            }
+            Text {
+                text: root.team.state;
+                font-family: Typography.ui-family;
+                font-size: Typography.section-size;
+                font-weight: 550;
+                color: root.style.color;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+                accessible-role: none;
+            }
+            Text {
+                text: root.team.line;
+                font-family: Typography.ui-family;
+                font-size: Typography.section-size;
+                color: Theme.secondary;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+        }
+        if root.team.count != "": Rectangle {
+            horizontal-stretch: 0;
+            min-width: count-row.preferred-width;
+            accessible-role: button;
+            accessible-label: "All workers";
+            accessible-enabled: false;
+            accessible-description: root.team.count-reason;
+            count-row := HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    ShellGlyph { icon: ShellIcons.users; size: Metrics.icon-size; ink: Theme.text; }
+                }
+                Text {
+                    text: root.team.count;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.section-size;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+}
+
+// `.composer.mc.mc-chat` in `.dock`: the raised surface with a 1 px line and a 16 px
+// radius, 8 px 8 px 6 px 14 px in: the team head, the writing area (15 px at 1.5, 53 px;
+// 16 px on the phone) and the 32 px bar (44 px on the phone): Attach and Voice, the
+// route (model and effort), and the round send control with the paper plane. Sending,
+// attaching, dictation and choosing the route are not in the native app yet: those
+// controls stay visible and off, each with why.
+component Composer inherits Rectangle {
+    in property <ConvView> view;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    private property <length> field-size: root.touch-layout ? Typography.reading-size : Typography.content-size;
+    private property <length> bar: root.touch-layout ? Metrics.touch-target : Typography.fit(32px);
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.strong-line : Theme.line;
+    border-radius: Metrics.composer-radius;
+    background: Theme.raised;
+    accessible-role: groupbox;
+    accessible-label: "Composer";
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 8px;
+        padding-top: 8px;
+        padding-bottom: 6px;
+        if root.view.team.present: HorizontalLayout {
+            padding-left: -6px;
+            padding-bottom: 4px;
+            TeamHead { team: root.view.team; touch-layout: root.touch-layout; in-view: root.in-view; }
+        }
+        Rectangle {
+            min-height: root.touch-layout ? 56px : 53px;
+            input := TextInput {
+                y: 4px;
+                width: parent.width;
+                height: max(0px, parent.height - 8px);
+                font-family: Typography.ui-family;
+                font-size: root.field-size;
+                color: Theme.text;
+                selection-background-color: Theme.hover-surface;
+                wrap: word-wrap;
+                single-line: false;
+                accessible-label: "Message";
+                accessible-placeholder-text: root.view.placeholder;
+            }
+            if input.text == "": Text {
+                y: 4px;
+                width: parent.width;
+                text: root.view.placeholder;
+                font-family: Typography.ui-family;
+                font-size: root.field-size;
+                color: Theme.muted;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+        }
+        // `.c-bar`: 6 px back to the left, 2 px apart.
+        HorizontalLayout {
+            height: root.bar;
+            padding-left: -6px;
+            spacing: 2px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                ShellBareIcon {
+                    label: "Attach files";
+                    icon: ShellIcons.plus;
+                    size: root.bar;
+                    enabled: false;
+                    disabled-reason: root.view.attach-reason;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                ShellBareIcon {
+                    label: "Voice input";
+                    icon: ShellIcons.mic;
+                    size: root.bar;
+                    enabled: false;
+                    disabled-reason: root.view.voice-reason;
+                }
+            }
+            // `.c-route-combined .sel`: the route's words and its chevron, 5 px in.
+            Rectangle {
+                horizontal-stretch: 1;
+                accessible-role: button;
+                accessible-label: "Model and effort: " + root.view.route-label;
+                accessible-enabled: false;
+                accessible-description: root.view.route-reason;
+                HorizontalLayout {
+                    alignment: start;
+                    padding-left: 5px;
+                    padding-right: 5px;
+                    spacing: 4px;
+                    Text {
+                        text: root.view.route-label;
+                        font-family: Typography.ui-family;
+                        font-size: Typography.section-size;
+                        color: Theme.secondary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ShellGlyph { icon: ShellIcons.chevron-down; size: Metrics.small-icon-size; ink: Theme.secondary; }
+                    }
+                }
+            }
+            // `.mc-send`: a 32 px round control with the plane; off, the input surface.
+            // Touch layout paints the circle at the full 44 px of its hit area.
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    width: root.bar;
+                    height: root.bar;
+                    accessible-role: button;
+                    accessible-label: "Send message";
+                    accessible-enabled: false;
+                    accessible-description: root.view.send-reason;
+                    send-circle := Rectangle {
+                        x: parent.width - self.width;
+                        y: (parent.height - self.height) / 2;
+                        width: root.bar;
+                        height: root.bar;
+                        border-radius: self.height / 2;
+                        background: Theme.input-surface;
+                        ShellGlyph {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            icon: ShellIcons.send;
+                            box: 24;
+                            line: 1.6;
+                            size: 16px;
+                            ink: Theme.muted;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The task Conversation page.
+export component ConversationScreen inherits Rectangle {
+    in property <ConvView> view;
+    in property <[ConvItem]> items;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    // Changes to move keyboard focus to the question card's first option.
+    in property <int> question-focus-request;
+    // The option chosen on the card, kept per question while the page lives (a card
+    // shown again keeps it; another question starts unchosen).
+    out property <int> selected-option: root.chosen-key == root.view.question.key ? root.chosen-index : -1;
+    private property <string> chosen-key;
+    private property <int> chosen-index: -1;
+    out property <length> offset: scroller.offset;
+    out property <bool> question-focused;
+    // `.tl-in`: at most 44rem with 24 px sides (16 px in the phone's narrow column).
+    out property <length> gutter: root.touch-layout ? 16px : 24px;
+    out property <length> column-width: min(704px - 2 * root.gutter, scroller.content-width);
+    // `.dock`: at most 44rem + 8 px + both sides, 24 px in (12 px on the phone).
+    out property <length> dock-width: max(0px, min(760px, root.width) - (root.touch-layout ? 24px : 48px));
+    out property <bool> following: true;
+    callback item-exited(string);
+    callback option-selected(int);
+
+    // A tab shown again goes back to where it was; the top of a newly opened page is
+    // its latest entry instead (see open-serial).
+    public function scroll-to(offset: length) {
+        if (offset > 0px) { scroller.scroll-to(offset); }
+    }
+    public function scroll-to-end() {
+        scroller.scroll-to(max(0px, scroller.natural-height - scroller.height));
+    }
+
+    private property <length> content-height: scroller.natural-height;
+    private property <length> seen-offset: scroller.offset;
+    // Another conversation is shown: its page starts at the latest entry.
+    private property <int> open-serial: root.view.open-serial;
+    changed open-serial => {
+        root.following = true;
+        root.scroll-to-end();
+    }
+    // Keep the latest entry in view while the reader is at the end.
+    changed content-height => { if (root.following) { root.scroll-to-end(); } }
+    changed seen-offset => {
+        root.following = scroller.offset >= scroller.natural-height - scroller.height - 2px;
+    }
+
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: "Conversation";
+
+    // Placed, not sized from: the page area's size decides the column and dock widths.
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        // `.timeline` / `.tl-in`: a centred column with 8 px above, 24 px below and
+        // 12 px between entries.
+        scroller := KitScroller {
+            vertical-stretch: 1;
+            label: "Conversation history";
+            inline-gap: root.gutter;
+            block-gap: 0px;
+            touch-layout: root.touch-layout;
+            HorizontalLayout {
+                alignment: center;
+                VerticalLayout {
+                    width: root.column-width;
+                    padding-top: 8px;
+                    padding-bottom: 24px;
+                    spacing: 12px;
+                    if root.view.state == ConvState.loading: KitSkeleton {
+                        kind: SkeletonKind.conversation;
+                        label: "Loading the conversation…";
+                        in-view: root.in-view;
+                    }
+                    if root.view.state == ConvState.empty: KitEmpty {
+                        message: root.view.empty-message;
+                        touch-layout: root.touch-layout;
+                    }
+                    for item in root.items: KitListItemMotion {
+                        row-height: body.preferred-height;
+                        entering: item.entering;
+                        leaving: item.leaving;
+                        moved-from: item.moved-from;
+                        in-view: root.in-view;
+                        accessible-role: list-item;
+                        accessible-label: item.key;
+                        exited => { root.item-exited(item.key); }
+                        body := FeedRow {
+                            width: parent.width;
+                            item: item;
+                            touch-layout: root.touch-layout;
+                            in-view: root.in-view;
+                        }
+                    }
+                    // `.conversation-actions`: a held result folded, the open question,
+                    // or the current result.
+                    if root.view.result.present && root.view.result.previous: PreviousResult {
+                        result: root.view.result;
+                        touch-layout: root.touch-layout;
+                    }
+                    if root.view.question.present: QuestionCard {
+                        question: root.view.question;
+                        selected: root.selected-option;
+                        touch-layout: root.touch-layout;
+                        attach-reason: root.view.attach-reason;
+                        voice-reason: root.view.voice-reason;
+                        focus-request: root.question-focus-request;
+                        option-selected(index) => {
+                            root.chosen-key = root.view.question.key;
+                            root.chosen-index = index;
+                            root.option-selected(index);
+                        }
+                        focus-changed(focused) => { root.question-focused = focused; }
+                    }
+                    if root.view.result.present && !root.view.result.previous: ResultCard {
+                        result: root.view.result;
+                        touch-layout: root.touch-layout;
+                    }
+                    if root.view.status.label != "": StatusLine {
+                        status: root.view.status;
+                        in-view: root.in-view;
+                    }
+                }
+            }
+        }
+        // `.dock`: the composer, 12 px above the window's foot.
+        HorizontalLayout {
+            alignment: center;
+            padding-bottom: 12px;
+            vertical-stretch: 0;
+            Composer {
+                width: root.dock-width;
+                view: root.view;
+                touch-layout: root.touch-layout;
+                in-view: root.in-view;
+            }
+        }
+    }
+}

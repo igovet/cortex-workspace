@@ -127,14 +127,21 @@ mod tests {
         assert!(!frame_ready(&client), "connecting is not yet a view");
         assert_eq!(
             startup_view(&client, false, Waited::Slow),
-            StartupView::Starting { line: Some(LOADING) }
+            StartupView::Starting {
+                line: Some(LOADING)
+            }
         );
         assert_eq!(
             startup_view(&client, false, Waited::Long),
-            StartupView::Starting { line: Some(STILL_WAITING) }
+            StartupView::Starting {
+                line: Some(STILL_WAITING)
+            }
         );
         client.accept(&state(ConnectionState::Connected));
-        assert!(!frame_ready(&client), "connected, but the machine was not read yet");
+        assert!(
+            !frame_ready(&client),
+            "connected, but the machine was not read yet"
+        );
     }
 
     #[test]
@@ -145,7 +152,10 @@ mod tests {
             client.accept(&event);
         }
         assert!(frame_ready(&client));
-        assert_eq!(startup_view(&client, true, Waited::Briefly), StartupView::Framed);
+        assert_eq!(
+            startup_view(&client, true, Waited::Briefly),
+            StartupView::Framed
+        );
 
         for lost in [ConnectionState::Disconnected, ConnectionState::Unavailable] {
             let mut client = ClientIndex::new("local", None);

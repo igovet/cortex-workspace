@@ -13,6 +13,8 @@ if (!/^wd\.[A-Za-z0-9]{8}$/.test(basename(scratch)) || /^\/(var\/)?tmp(\/|$)/.te
     || !root.startsWith(scratch + "/"))
   throw Error("A private web-dev run is required");
 const seedFile = resolve(scratch, "seed.json");
+const profile = process.env.WEBDEV_SEED_PROFILE || "default";
+if (!["default", "slice"].includes(profile)) throw Error("Unknown web-dev seed profile");
 const quote = s => "'" + s.replaceAll("'", "''") + "'";
 function rpc(method, params) {
   return new Promise((ok, fail) => {
@@ -87,7 +89,7 @@ if (process.argv[2] === "register") {
     throw Error("Fixture store project mismatch");
   const at="2026-01-01T00:00:00Z";
   const sql=["PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;"];
-  for(let n=0;n<3;n++) {
+  for(let n=0;n<(profile === "slice" ? 4 : 3);n++) {
     const task="webdev-runtime-"+n, draft="webdev-draft-"+n, session="webdev-session-"+n, execution="webdev-execution-"+n;
     sql.push(`INSERT INTO tasks VALUES (${quote(task)},${quote(root)},${quote(at)});
 INSERT INTO runtime_tasks(task_id,state,revision,goal,created_at,updated_at) VALUES (${quote(task)},'COMPLETED',1,'Synthetic history fixture',${quote(at)},${quote(at)});
@@ -130,9 +132,22 @@ INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_j
  ('webdev-runtime-2',1,'webdev-long-future-b','worker-general',${quote(longFuture+'Second')},'["webdev-long-future-a"]','["src/future-b.rs"]','execution','pending');
 INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
 VALUES ('webdev-runtime-2','NATIVE_WRITE_CONFLICT_WAITING','webdev',${quote(JSON.stringify({node:"webdev-private-wait-node",holder_task:"webdev-runtime-1",paths:["src/synthetic-settings.rs"]}))},${quote(at)});`);
+  if (profile === "slice") {
+    const question = {question_id:"webdev-question",question:"Which option should the worker use?",options:["Continue", "Revise"]};
+    sql.push(`UPDATE runtime_tasks SET state='WAITING_USER' WHERE task_id='webdev-runtime-1';
+UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='webdev-runtime-3';
+INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
+VALUES ('webdev-runtime-1',1,'slice-worker','worker-general','Inspect the specimen and prepare options','[]','[]','execution','completed','slice-worker');
+INSERT INTO delegation_provisioning(idempotency_key,task_id,role_id,step,status,attempt_id,owner_epoch,created_at,updated_at)
+VALUES ('slice-worker','webdev-runtime-1','worker-general','ready','completed','slice-attempt',1,${quote(at)},${quote(at)});
+INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
+VALUES ('webdev-question','webdev-runtime-1','slice-question',${quote(question.question)},${quote(JSON.stringify(question.options))},'open',${quote(at)});
+INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+VALUES ('webdev-runtime-1','USER_QUESTION_REQUESTED','webdev',${quote(JSON.stringify({question_id:question.question_id,questions:[question],resume_state:'EXECUTING'}))},${quote(at)});`);
+  }
   sql.push("COMMIT;");
   sqlite(sql.join("\n"));
-  if(sqlite("SELECT count(*) FROM host_transcript WHERE session_id LIKE 'webdev-session-%';")!=="3600")
+  if(sqlite("SELECT count(*) FROM host_transcript WHERE session_id LIKE 'webdev-session-%';")!==String(profile === "slice" ? 4800 : 3600))
     throw Error("Fixture history count mismatch");
   database.close();
   // Product state represents the already accepted decision; the runtime store above
@@ -148,5 +163,16 @@ VALUES ('webdev-runtime-2','NATIVE_WRITE_CONFLICT_WAITING','webdev',${quote(JSON
   product.tasks["webdev-draft-2"]={archiveHold:"stopped"};
   product.tasks["webdev-draft-0"]={title:"Synthetic history 0",titleState:"user",status:"done",acceptance:{version:"1",digest:"synthetic-accepted",automatic:true,open:{failed:0,not_run:0,unverified:0}},integration:{method:"squash",targetBranch:"main",digest:"synthetic-accepted",automatic:true},work:"merged"};
   await writeFile(productFile,JSON.stringify(product),{mode:0o600});
-  console.log("Seeded three synthetic tasks, 3600 transcript rows, and one worker node.");
+  if (profile === "slice") {
+    // Use the shipped portable preference in the disposable config, without probing an engine.
+    const preset=JSON.parse(await readFile(new URL("../policy/model-settings-default.json",import.meta.url),"utf8"));
+    const configDir=resolve(scratch,"config/cortex-workspace-dev/cortex");
+    await mkdir(configDir,{recursive:true,mode:0o700});
+    await writeFile(join(configDir,"defaults.json"),JSON.stringify({defaults:{coordinator:preset.coordinator,language:preset.language}}),{mode:0o600});
+    await writeFile(join(configDir,"routing.json"),JSON.stringify(preset.routing),{mode:0o600});
+    const identity = {profile, projectId, question:{taskId:"webdev-draft-1",runtimeTaskId:"webdev-runtime-1",title:"Synthetic history 1",questionId:"webdev-question"}, working:{taskId:"webdev-draft-2",title:"Synthetic history 2"}, review:{taskId:"webdev-draft-3",title:"Synthetic history 3"}, done:{taskId:"webdev-draft-0",title:"Synthetic history 0"}};
+    const identityFile=resolve(scratch,"slice-specimen.json");
+    await writeFile(identityFile,JSON.stringify(identity,null,2),{mode:0o600});
+    console.log("Slice specimen:",identityFile);
+  } else console.log("Seeded three synthetic tasks, 3600 transcript rows, and one worker node.");
 } else throw Error("Expected register or store");

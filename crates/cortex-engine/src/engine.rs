@@ -106,7 +106,9 @@ impl PromptActivity {
         }
         let exact = params.as_object().is_some_and(|fields| fields.len() == 2)
             && update.as_object().is_some_and(|fields| fields.len() == 2)
-            && update["content"].as_object().is_some_and(|fields| fields.len() == 2)
+            && update["content"]
+                .as_object()
+                .is_some_and(|fields| fields.len() == 2)
             && matches!(
                 update["content"]["text"].as_str(),
                 Some(
@@ -617,11 +619,14 @@ impl Engine {
         policy.authority().await?;
         let mut env = spec.launch_environment()?;
         if instructions.is_some_and(|path| {
-            spec.engine != crate::environment::EngineKind::Codex || !path.is_absolute()
+            !matches!(
+                spec.engine,
+                crate::environment::EngineKind::Codex | crate::environment::EngineKind::OpenCode
+            ) || !path.is_absolute()
         }) {
             return Err(crate::environment::invalid(
                 "model_instructions_file",
-                "requires_codex_and_absolute_path",
+                "requires_file_aware_engine_and_absolute_path",
             ));
         }
         // The view is prepared after the launch environment, so it can show the
@@ -648,12 +653,20 @@ impl Engine {
             let path = confinement
                 .as_ref()
                 .map_or_else(|| path.to_path_buf(), |c| c.view_path(path));
-            let mut config: Value =
-                serde_json::from_str(&crate::environment::codex_thread_config()).map_err(|_| {
-                    crate::environment::invalid("codex_config", "invalid_runtime_config")
+            if spec.engine == crate::environment::EngineKind::OpenCode {
+                let base = env.get("OPENCODE_CONFIG_CONTENT").ok_or_else(|| {
+                    crate::environment::invalid("opencode_config", "missing_runtime_config")
                 })?;
-            config["model_instructions_file"] = json!(path);
-            env.insert(crate::environment::CODEX_CONFIG.into(), config.to_string());
+                let content = crate::environment::opencode_config_with_instructions(base, &path)?;
+                env.insert("OPENCODE_CONFIG_CONTENT".into(), content);
+            } else {
+                let mut config: Value =
+                    serde_json::from_str(&crate::environment::codex_thread_config()).map_err(
+                        |_| crate::environment::invalid("codex_config", "invalid_runtime_config"),
+                    )?;
+                config["model_instructions_file"] = json!(path);
+                env.insert(crate::environment::CODEX_CONFIG.into(), config.to_string());
+            }
         }
         let mut command = match &confinement {
             Some(view) => {
@@ -967,7 +980,8 @@ impl Engine {
                             Err(error)
                         } else {
                             reader_inner.register_created(id, &v["result"]);
-                            let notice = call.prompt.is_some_and(|p| p.anonymous_text == Some(true));
+                            let notice =
+                                call.prompt.is_some_and(|p| p.anonymous_text == Some(true));
                             Ok((v["result"].clone(), notice))
                         };
                         let _ = call.reply.send(result);
@@ -999,9 +1013,8 @@ impl Engine {
                 // EPIPE in the adapter was recorded as a crash). Bounded by the
                 // supervised termination (SIGTERM, then SIGKILL after 2 s).
                 let mut sink = [0u8; 8192];
-                let drain = async {
-                    while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {}
-                };
+                let drain =
+                    async { while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {} };
                 let _ = tokio::time::timeout(TERMINATION_DRAIN, drain).await;
             }
         });

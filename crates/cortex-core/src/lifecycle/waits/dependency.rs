@@ -116,9 +116,23 @@ fn settled_receipts(db: &Connection, task: &str, channel: &str) -> CoreResult<Op
             return Ok(None);
         }
         if matches!(operation.as_str(), "command_run" | "outside_command") {
-            commands.push(json!({"request_key":row.get::<_,String>(0)?,
+            let mut receipt = json!({"request_key":row.get::<_,String>(0)?,
                 "tool_call_ref":result["tool_call_ref"],"status":result["status"],"outcome":result["outcome"],
-                "exit_code":result["exit_code"]}));
+                "exit_code":result["exit_code"]});
+            if operation == "command_run" && result["complete"] == true {
+                if let Some(output) = result["large_output_id"].as_str() {
+                    let exact: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM large_outputs WHERE task_id=? AND owner_scope=?
+                         AND id=? AND source_kind='terminal')",
+                        (task, channel, output),
+                        |r| r.get(0),
+                    )?;
+                    if exact {
+                        receipt["large_output_id"] = json!(output);
+                    }
+                }
+            }
+            commands.push(receipt);
         }
     }
     Ok(Some(commands))
@@ -224,22 +238,60 @@ pub fn pending(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
     }
     let waits = waits(db, task, revision)?;
     let mut digest = None;
-    for wait in waits {
+    for mut wait in waits {
         if wait["decision"].is_null() && decision_open(db, &wait)? {
             let digest = match &mut digest {
                 Some(digest) => digest,
                 None => digest.insert(decision_snapshot(db, task, revision)?),
             };
-            let (attempts, clean_startup_failures) =
+            let (attempts, clean_startup_failures, settled) =
                 decision_launches(db, task, field(&wait, "wait_id")?, digest)?;
             if (attempts == 0 || attempts == 1 && clean_startup_failures == 1)
                 && wait["unresolved_plan"].as_str() != Some(digest.as_str())
             {
                 return Ok(Some(wait));
             }
+            if wait["status"] == "parked"
+                && (wait["unresolved_plan"].as_str() == Some(digest.as_str())
+                    || (attempts > 0
+                        && settled == attempts
+                        && !(attempts == 1 && clean_startup_failures == 1)))
+            {
+                let (started, live) = repair_launch(db, task, field(&wait, "wait_id")?, digest)?;
+                if !live
+                    && (!started
+                        || attempts == settled
+                            && repair_retry_due(db, task, field(&wait, "wait_id")?, digest)?)
+                {
+                    wait["repair"] = json!(true);
+                    return Ok(Some(wait));
+                }
+            }
         }
     }
     Ok(None)
+}
+
+/// Read the exact snapshot's repair admission and any coordinator with a live
+/// channel. Admission is recorded with channel issuance and is never replayed.
+fn repair_launch(
+    db: &Connection,
+    task: &str,
+    wait: &str,
+    snapshot: &str,
+) -> CoreResult<(bool, bool)> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(json_extract(e.payload_json,'$.repair')=1),0),
+                coalesce(max(c.channel_id IS NOT NULL AND c.revoked_at IS NULL),0)
+         FROM runtime_events e LEFT JOIN trusted_channels c ON c.task_id=e.task_id
+           AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
+         WHERE e.task_id=? AND e.type='DEPENDENCY_COORDINATOR_STARTED'
+           AND json_extract(e.payload_json,'$.wait_id')=?
+           AND json_extract(e.payload_json,'$.decision_snapshot')=?
+           AND json_extract(e.payload_json,'$.revision')=(SELECT revision FROM runtime_tasks WHERE task_id=e.task_id)",
+        (task, wait, snapshot),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
 }
 
 /// One restart is allowed if the exact prior channel and process settled
@@ -249,21 +301,28 @@ fn decision_launches(
     task: &str,
     wait: &str,
     snapshot: &str,
-) -> CoreResult<(i64, i64)> {
+) -> CoreResult<(i64, i64, i64)> {
     Ok(db.query_row(
-        "SELECT count(*), coalesce(sum(CASE WHEN p.status='terminated' AND c.revoked_at IS NOT NULL
+        "WITH launches AS (
+           SELECT p.attempt_id, p.status='terminated' AND c.revoked_at IS NOT NULL
               AND EXISTS(SELECT 1 FROM capacity_reservations r WHERE r.task_id=p.task_id AND r.attempt_id=p.attempt_id
-               AND r.state='released' AND r.release_observation IN ('never_launched','no_engine_process','process_exited'))
-              AND NOT EXISTS(SELECT 1 FROM runtime_events sent WHERE sent.task_id=e.task_id
-               AND sent.type='NATIVE_ATTEMPT_DELIVERY' AND json_extract(sent.payload_json,'$.attempt')=p.attempt_id)
-            THEN 1 ELSE 0 END),0)
-         FROM runtime_events e LEFT JOIN trusted_channels c ON c.task_id=e.task_id
+               AND r.state='released' AND r.release_observation IN ('never_launched','no_engine_process','process_exited')) AS settled
+           FROM runtime_events e LEFT JOIN trusted_channels c ON c.task_id=e.task_id
              AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
-         LEFT JOIN delegation_provisioning p ON p.task_id=c.task_id AND p.channel_id=c.channel_id AND p.attempt_id=c.attempt_id
-         WHERE e.task_id=? AND e.type='DEPENDENCY_COORDINATOR_STARTED'
-           AND json_extract(e.payload_json,'$.wait_id')=?
-           AND json_extract(e.payload_json,'$.decision_snapshot')=?",
-        (task,wait,snapshot), |r| Ok((r.get(0)?,r.get(1)?)),
+           LEFT JOIN delegation_provisioning p ON p.task_id=c.task_id AND p.channel_id=c.channel_id AND p.attempt_id=c.attempt_id
+           WHERE e.task_id=?1 AND e.type='DEPENDENCY_COORDINATOR_STARTED'
+             AND json_extract(e.payload_json,'$.wait_id')=?2
+             AND json_extract(e.payload_json,'$.decision_snapshot')=?3
+             AND json_extract(e.payload_json,'$.revision')=(SELECT revision FROM runtime_tasks WHERE task_id=?1)
+             AND coalesce(json_extract(e.payload_json,'$.repair'),0)=0
+         )
+         SELECT count(*),
+           coalesce(sum(settled AND NOT EXISTS(SELECT 1 FROM runtime_events sent
+             WHERE sent.task_id=?1 AND sent.type='NATIVE_ATTEMPT_DELIVERY'
+               AND json_extract(sent.payload_json,'$.attempt')=launches.attempt_id)),0),
+           coalesce(sum(settled),0)
+         FROM launches",
+        (task, wait, snapshot), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?)
 }
 
@@ -339,6 +398,7 @@ pub fn prompt(db: &Connection, task: &str, wait: Value) -> CoreResult<Value> {
     Ok(
         json!({"wait_id":wait["wait_id"],"node":wait["node_id"],"revision":revision,
         "checkpoint":wait["checkpoint"],"nodes":choices,"expected_plan":plan_digest(db,task)?,
+        "repair":wait["repair"] == true,
         "decision_snapshot":decision_snapshot(db,task,revision)?}),
     )
 }
@@ -346,21 +406,70 @@ pub fn prompt(db: &Connection, task: &str, wait: Value) -> CoreResult<Value> {
 /// Record the decision attempt without releasing a consumer. The runtime can
 /// ask again when a new plan is accepted or amended.
 pub fn unresolved(db: &Transaction<'_>, task: &str, id: &str, snapshot: &str) -> CoreResult<()> {
+    unresolved_turn(db, task, id, snapshot, false).map(|_| ())
+}
+
+pub fn unresolved_turn(
+    db: &Transaction<'_>,
+    task: &str,
+    id: &str,
+    snapshot: &str,
+    repair: bool,
+) -> CoreResult<bool> {
     let (state, revision) = domain::task_tx(db, task)?;
     if state != TaskState::Executing {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(mut wait) = waits(db, task, revision)?
         .into_iter()
         .find(|w| w["wait_id"] == id && w["decision"].is_null())
     {
-        if decision_launches(db, task, id, snapshot)? == (1, 1) {
-            return Ok(());
+        if decision_snapshot(db, task, revision)? != snapshot {
+            return Ok(false);
         }
-        wait["unresolved_plan"] = json!(snapshot);
+        let admitted = if repair {
+            repair_launch(db, task, id, snapshot)?.0
+        } else {
+            let (attempts, clean, _) = decision_launches(db, task, id, snapshot)?;
+            attempts > 0 && !(attempts == 1 && clean == 1)
+        };
+        if !admitted {
+            return Ok(false);
+        }
+        let key = if repair {
+            "repair_failed_snapshot"
+        } else {
+            "unresolved_plan"
+        };
+        if wait[key].as_str() == Some(snapshot) {
+            return Ok(false);
+        }
+        wait[key] = json!(snapshot);
         change_tx(db, &mut wait)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
+}
+
+/// A settled technical failure leaves the checkpoint with the same task's coordinator.
+/// The last launch time and attempt count survive restarting the service.
+fn repair_retry_due(db: &Connection, task: &str, wait: &str, snapshot: &str) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT count(*) = count(CASE WHEN p.status='terminated' AND c.revoked_at IS NOT NULL
+                    AND EXISTS(SELECT 1 FROM capacity_reservations r
+                     WHERE r.task_id=p.task_id AND r.attempt_id=p.attempt_id
+                       AND r.state='released' AND r.release_observation IN ('never_launched','no_engine_process','process_exited'))
+                  THEN 1 END) AND coalesce(unixepoch() - unixepoch(max(e.created_at)) >=
+                 min(1800, 60 * (1 << min(5, max(0, count(*) - 1)))), 0)
+         FROM runtime_events e LEFT JOIN trusted_channels c ON c.task_id=e.task_id
+           AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
+         LEFT JOIN delegation_provisioning p ON p.task_id=e.task_id AND p.channel_id=c.channel_id AND p.attempt_id=c.attempt_id
+         WHERE e.task_id=? AND e.type='DEPENDENCY_COORDINATOR_STARTED'
+           AND json_extract(e.payload_json,'$.wait_id')=?
+           AND json_extract(e.payload_json,'$.decision_snapshot')=?
+           AND json_extract(e.payload_json,'$.repair')=1",
+        (task, wait, snapshot), |row| row.get(0),
+    )?)
 }
 
 pub fn apply_edges(
@@ -610,9 +719,14 @@ fn producer_result(
          WHERE n.task_id=? AND n.revision=? AND n.node_id=? AND n.stage='execution' AND n.status='completed'
          ORDER BY e.id DESC LIMIT 1", (task,revision,producer), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).optional()?;
-    Ok(row.map(|(assignment, report, event)| json!({
-        "node":producer,"assignment_ref":assignment,"report_ref":report,"event_id":event,"status":"completed",
-    })))
+    match row {
+        Some((assignment, report, event)) => Ok(Some(json!({
+            "node":producer,"assignment_ref":assignment,"report_ref":report,"event_id":event,"status":"completed",
+        }))),
+        None => super::super::plan::recovery_execution::retained_dependency(
+            db, task, revision, producer,
+        ),
+    }
 }
 
 fn ready_result(

@@ -108,6 +108,7 @@ fn safe_id(id: &str) -> CoreResult<()> {
 }
 pub(crate) fn quiet(db: &Connection, task: &str) -> CoreResult<()> {
     crate::workspace::worktrees::assignments::require_integrated(db, task)?;
+    crate::workspace::worktrees::assignments::disposition::require_purge_safe(db, task)?;
     let row: Option<String> = db
         .query_row(
             "SELECT state FROM runtime_tasks WHERE task_id=?",

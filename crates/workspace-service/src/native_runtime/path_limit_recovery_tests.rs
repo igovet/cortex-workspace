@@ -1,6 +1,38 @@
+async fn fixture_coordinator_asks_at_path_limit(runtime: &Runtime) {
+    use cortex_core::{channels::{self, Principal}, lifecycle::automatic::{self, ConsultationAdmission, ConsultationDecision}};
+    let Ok(_active) = runtime.technical_consultations.try_lock() else {
+        return;
+    };
+    runtime.host.executor.write(|db| {
+        let task: String = db.query_row("SELECT task_id FROM runtime_tasks", [], |row| row.get(0))?;
+        let Some(owed) = automatic::owed(db, &task)?.filter(|o| o.evidence["path_observation"].is_object()
+            && o.evidence["strategy"] == automatic::TECHNICAL_CONSULTATION) else {
+            return Ok(());
+        };
+        db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.not_before',0)
+                    WHERE task_id=?1 AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'
+                      AND json_extract(payload_json,'$.continuation_event')=?2", (&task, owed.event))?;
+        let ConsultationAdmission::Run(admission) = automatic::admit_consultation_tx(db, &task, owed.event)? else {
+            return Ok(());
+        };
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task],
+            |r| Ok(OwnerEpoch { owner:r.get(0)?, epoch:r.get(1)? }))?;
+        let request = format!("stop:{}:{admission}", owed.event);
+        let credential = channels::issue_tx(db, &task, &owner, Principal::TechnicalRecovery { request:&request, action:"retry" })?;
+        channels::bind_session_tx(db, &credential, "fixture-path-coordinator")?;
+        let identity = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+        channels::record_technical_recovery_tx(db, &identity, &credential.channel_id,
+            &json!({"decision":"ask_owner","reason":"The retained path limit still prevents a complete observation."}))?;
+        channels::revoke_tx(db, &credential.channel_id)?;
+        db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?", [&credential.channel_id])?;
+        automatic::finish_consultation_tx(db, &task, owed.event, ConsultationDecision::AskOwner)
+    }).unwrap().await.unwrap().unwrap();
+}
+
 async fn wait_for_path_limit_question(runtime: &Runtime, phase: &str, ordinal: i64) -> Value {
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
+            fixture_coordinator_asks_at_path_limit(runtime).await;
             let question =
                 runtime
                     .host

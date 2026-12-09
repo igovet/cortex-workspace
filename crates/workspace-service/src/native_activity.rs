@@ -648,7 +648,10 @@ fn observed_command_wait(update: &Value, title: Option<&str>) -> bool {
 fn codebase_index_abort(update: &Value, title: Option<&str>) -> Option<Value> {
     if !matches!(
         title,
-        Some("mcp.codebase-memory-mcp.index_repository" | "mcp__codebase-memory-mcp__index_repository")
+        Some(
+            "mcp.codebase-memory-mcp.index_repository"
+                | "mcp__codebase-memory-mcp__index_repository"
+        )
     ) {
         return None;
     }
@@ -705,9 +708,16 @@ fn selected(update: &Value, safe: &mut Value, prior: &Value, role: &str) {
         safe["_meta"]["cortexToolFailure"] = failure;
     } else if safe["status"] == "failed" {
         safe["_meta"]["cortexToolFailure"] = failure_detail(update, prior, cortex);
-        if matches!(tool, Some("mcp.cortex.command_wait" | "mcp__cortex__command_wait"))
-            && safe["failure"].as_str().and_then(|message| message.lines().last())
-                .is_some_and(|line| line.trim().eq_ignore_ascii_case("user cancelled MCP tool call"))
+        if matches!(
+            tool,
+            Some("mcp.cortex.command_wait" | "mcp__cortex__command_wait")
+        ) && safe["failure"]
+            .as_str()
+            .and_then(|message| message.lines().last())
+            .is_some_and(|line| {
+                line.trim()
+                    .eq_ignore_ascii_case("user cancelled MCP tool call")
+            })
         {
             safe["failure"] = json!("The engine reported that the wait was interrupted. Retry the identical wait or look up the retained command status.");
             safe["_meta"]["cortexToolFailure"] = json!({
@@ -715,10 +725,16 @@ fn selected(update: &Value, safe: &mut Value, prior: &Value, role: &str) {
             });
         }
     }
-    if let Some(raw) = update.get("rawInput").and_then(input) {
+    if let Some(raw) = update
+        .get("rawInput")
+        .and_then(input)
+        .or_else(|| prior.get("rawInput").cloned())
+    {
         safe["rawInput"] = raw;
     }
-    if let Some(text) = result_text(update) {
+    if let Some(text) =
+        result_text(update).or_else(|| prior["rawOutput"].as_str().map(str::to_owned))
+    {
         safe["rawOutput"] = json!(text);
     }
     if let Some(a) = update["locations"].as_array() {
@@ -842,15 +858,11 @@ fn prior_call(
     attempt: &str,
     update: &Value,
 ) -> CoreResult<Value> {
-    let selectable = ["rawInput", "content", "rawOutput"]
-        .iter()
-        .any(|k| !update[*k].is_null());
-    let failed = update["status"] == "failed";
     let call = update["toolCallId"]
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 512);
     let (true, Some(call), None) = (
-        update["sessionUpdate"] == "tool_call_update" && (selectable || failed),
+        update["sessionUpdate"] == "tool_call_update",
         call,
         update.get("title"),
     ) else {
@@ -878,6 +890,9 @@ fn prior_call(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(json!({}));
     let mut prior = json!({"title":v["title"],"kind":v["kind"]});
+    if let Some(raw) = v.get("rawInput").and_then(input) {
+        prior["rawInput"] = raw;
+    }
     if let Some(tool) = v["_meta"]["cortexMcpTool"].as_str() {
         prior["cortexMcpTool"] = json!(tool);
     }
@@ -1604,13 +1619,24 @@ mod tests {
             "status":"failed","rawOutput":{"error":{"message":"user cancelled MCP tool call"}}});
         let prior = json!({"title":"worker: mcp.cortex.command_wait"});
         let Some(Display::Update(row)) = display(
-            &json!({"sessionId":"wire","update":update}), "wire", "attempt", "worker", &prior
-        ).unwrap() else {
+            &json!({"sessionId":"wire","update":update}),
+            "wire",
+            "attempt",
+            "worker",
+            &prior,
+        )
+        .unwrap() else {
             panic!("missing command wait display update");
         };
         assert_eq!(row["status"], "failed");
-        assert_eq!(row["_meta"]["cortexToolFailure"]["code"], "command_wait_interrupted");
-        assert!(row["failure"].as_str().unwrap().contains("Retry the identical wait"));
+        assert_eq!(
+            row["_meta"]["cortexToolFailure"]["code"],
+            "command_wait_interrupted"
+        );
+        assert!(row["failure"]
+            .as_str()
+            .unwrap()
+            .contains("Retry the identical wait"));
     }
 
     #[tokio::test]
@@ -1889,7 +1915,8 @@ mod tests {
             {"type":"text","text":body.to_string()}
         ]}}});
         assert_eq!(
-            codebase_index_abort(&update, Some("mcp.codebase-memory-mcp.index_repository")).unwrap(),
+            codebase_index_abort(&update, Some("mcp.codebase-memory-mcp.index_repository"))
+                .unwrap(),
             json!({"code":"index_bootstrap_aborted","reason":"indexer_reported_abort",
                 "stage":"before_publication","tool":"index_repository",
                 "previous_index_available":false}),
@@ -2003,20 +2030,31 @@ mod tests {
         let f = Streaming::new();
         let refusal = json!({"code":"review_file_coverage_required"}).to_string();
         let big_read = json!({"path":"a.rs","content":"x".repeat(3 * TEXT_LIMIT),
-            "code":"not_a_refusal_in_read_text"}).to_string();
+            "code":"not_a_refusal_in_read_text"})
+        .to_string();
         let edit = json!({"code":"gateway_edit_not_found"}).to_string();
         let block = |t: &str| json!({"type":"content","content":{"type":"text","text":t}});
         for (id, blocks) in [
             ("coverage", vec![block(&refusal), block(&big_read)]),
-            ("fenced", vec![block(&format!("```\n{refusal}\n```")), block(&big_read)]),
+            (
+                "fenced",
+                vec![block(&format!("```\n{refusal}\n```")), block(&big_read)],
+            ),
             ("edit", vec![block(&edit), block("{\"path\":\"b.rs\"}")]),
         ] {
             for update in [
                 json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"mcp__cortex__project_read","status":"pending"}),
                 json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"failed","content":blocks}),
             ] {
-                record(f.executor(), &f.credential, "wire", EngineKind::Claude,
-                    json!({"sessionId":"wire","update":update})).await.unwrap();
+                record(
+                    f.executor(),
+                    &f.credential,
+                    "wire",
+                    EngineKind::Claude,
+                    json!({"sessionId":"wire","update":update}),
+                )
+                .await
+                .unwrap();
             }
         }
         f.executor().read(|db| {
@@ -2280,7 +2318,7 @@ mod tests {
             (
                 "s",
                 2,
-                json!({"toolCallId":"xa_1:c","sessionUpdate":"tool_call","title":"worker-x: mcp__cortex__project_write","kind":"other"}),
+                json!({"toolCallId":"xa_1:c","sessionUpdate":"tool_call","title":"worker-x: mcp__cortex__project_write","kind":"other","rawInput":{"path":"a","content":"secret"}}),
             ),
             (
                 "s",
@@ -2298,9 +2336,9 @@ mod tests {
             json!({"sessionUpdate":"tool_call_update","toolCallId":"c","rawInput":{"path":"a"}});
         assert_eq!(
             prior_call(&db, "task", "xa_1", &untitled).unwrap(),
-            json!({"title":"worker-x: mcp__cortex__project_write","kind":"other"})
+            json!({"title":"worker-x: mcp__cortex__project_write","kind":"other","rawInput":{"path":"a","content":"secret"}})
         );
-        // Nothing to select, a titled update or another attempt: no lookup.
+        // A terminal update without its own payload still reuses the call's announcement.
         assert_eq!(
             prior_call(
                 &db,
@@ -2309,7 +2347,7 @@ mod tests {
                 &json!({"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed"})
             )
             .unwrap(),
-            json!({})
+            json!({"title":"worker-x: mcp__cortex__project_write","kind":"other","rawInput":{"path":"a","content":"secret"}})
         );
         assert_eq!(prior_call(&db, "task", "xa_1", &json!({"sessionUpdate":"tool_call_update","toolCallId":"c","title":"t","rawInput":{}})).unwrap(), json!({}));
         assert_eq!(

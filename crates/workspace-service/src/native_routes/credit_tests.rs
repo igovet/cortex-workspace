@@ -39,6 +39,83 @@ use std::{
     path::PathBuf,
 };
 
+#[test]
+fn openkodo_routing_observes_only_the_current_account_and_applicable_windows() {
+    let mut rig = Rig::new();
+    let env = &rig.resolver.environment;
+    let config_dir = env.home.join(".config/opencode");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let definition = |origin: &str, key: &str| {
+        json!({
+            "package":"@opencode/ai/providers/openai-compatible",
+            "settings":{"baseURL":origin,"apiKey":key},
+            "models":{"code":{},"other":{}}
+        })
+    };
+    let config = json!({"providers":{
+        "first":definition("https://api.openkodo.ai/v1","ok_live_fixture_hot"),
+        "second":definition("https://api.openkodo.ai/v1","ok_live_fixture_available"),
+        "outside":definition("https://other.invalid/v1","ok_live_fixture_hot"),
+    }});
+    let config_path = config_dir.join("opencode.json");
+    std::fs::write(&config_path, config.to_string()).unwrap();
+    let at = clock();
+    let report = |five: f64| {
+        json!({
+            "api_version":1,
+            "plan_used_pct":20.0,"period_end":rfc3339(at + 86400.0),
+            "window_5h_used_pct":five,"resets_5h_at":rfc3339(at + 600.0)
+        })
+    };
+    use crate::machine::openkodo_usage::tests::seed_test_cache;
+    seed_test_cache(env, "first", at, report(100.0));
+    seed_test_cache(env, "second", at, report(10.0));
+    let candidate = |model: &str| super::Candidate {
+        connection: json!({"id":"cn_shared_opencode"}),
+        entry: json!({"route":{"engine":"opencode","model":model}}),
+    };
+    let assert_states = |expected| {
+        let routes = [
+            candidate("first/code"),
+            candidate("first/other"),
+            candidate("second/code"),
+            candidate("outside/code"),
+            candidate("unknown/code"),
+        ];
+        let states = rig
+            .resolver
+            .deciding(|| {
+                routes
+                    .iter()
+                    .map(|c| rig.resolver.usage_state(c))
+                    .collect::<cortex_core::CoreResult<Vec<_>>>()
+            })
+            .unwrap();
+        assert_eq!(states, expected);
+    };
+    assert_states(vec![
+        (Some(100.0), true),
+        (Some(100.0), true),
+        (Some(20.0), false),
+        (None, false),
+        (None, false),
+    ]);
+    // An owner association can narrow a reported window to these exact model IDs.
+    rig.resolver.rules["quota_windows"] =
+        json!({"opencode":[{"window":"five_hour","models":["first/code"]}]});
+    assert_eq!(
+        rig.resolver.usage_state(&candidate("first/other")).unwrap(),
+        (Some(20.0), false)
+    );
+    let mut changed = config;
+    changed["disabled_providers"] = json!(["first"]);
+    std::fs::write(config_path, changed.to_string()).unwrap();
+    assert_eq!(
+        rig.resolver.usage_state(&candidate("first/code")).unwrap(),
+        (None, false)
+    );
+}
+
 fn clock() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

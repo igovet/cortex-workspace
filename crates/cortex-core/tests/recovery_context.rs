@@ -686,17 +686,26 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
 }
 /// The tool definitions the coordinator is offered (the same catalogue the gateway serves).
 fn catalogue_tool(name: &str) -> serde_json::Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../cortex-engine/schema/tools.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../cortex-engine/schema/tools.json"
+    );
     let all: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let defs = all.get("tools").unwrap_or(&all).as_object().unwrap().clone();
+    let defs = all
+        .get("tools")
+        .unwrap_or(&all)
+        .as_object()
+        .unwrap()
+        .clone();
     defs.values()
         .find(|d| d["name"] == name)
         .unwrap_or_else(|| panic!("tool {name} is not in the catalogue"))
         .clone()
 }
 #[test]
-fn handoff_and_verification_events_carry_typed_readable_references_and_a_bare_id_is_marked_unreadable() {
+fn handoff_and_verification_events_carry_typed_readable_references_and_a_bare_id_is_marked_unreadable(
+) {
     let p = Project::new();
     let s = p.open();
     TaskMachine::new(&s).create("t", "Goal", "owner").unwrap();
@@ -720,10 +729,19 @@ fn handoff_and_verification_events_carry_typed_readable_references_and_a_bare_id
     .unwrap();
     let v = s.read(|db| snapshot(db, "t")).unwrap();
     let decisions = v["retained_decisions"].as_array().unwrap();
-    let handoff = decisions.iter().find(|d| d["type"] == "HANDOFF_COORDINATOR_FALLBACK").unwrap();
-    let failed = decisions.iter().find(|d| d["type"] == "VERIFICATION_FAILED").unwrap();
+    let handoff = decisions
+        .iter()
+        .find(|d| d["type"] == "HANDOFF_COORDINATOR_FALLBACK")
+        .unwrap();
+    let failed = decisions
+        .iter()
+        .find(|d| d["type"] == "VERIFICATION_FAILED")
+        .unwrap();
     for d in [handoff, failed] {
-        assert_eq!(d["id_readable"], false, "a bare event id is marked non-readable");
+        assert_eq!(
+            d["id_readable"], false,
+            "a bare event id is marked non-readable"
+        );
     }
     // The handoff exposes its report as a typed reference whose tool and argument exist.
     let refs = handoff["evidence"].as_array().unwrap();
@@ -732,12 +750,18 @@ fn handoff_and_verification_events_carry_typed_readable_references_and_a_bare_id
     let tool = catalogue_tool("read_report");
     assert!(tool["inputSchema"]["properties"].get("report_id").is_some());
     // The failed verification carries a bounded diagnostic: the inline section and the summary.
-    assert!(failed["evidence"].as_array().unwrap().iter().any(|r| r["inline"] == "verification_failure"));
+    assert!(failed["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["inline"] == "verification_failure"));
     assert_eq!(failed["checks_summary"][0]["exit_code"], 1);
     assert!(v["verification_failure"].is_object());
     // read_source resolves only source refs, never an event id; the guide says so.
     let source = catalogue_tool("read_source");
-    assert!(source["inputSchema"]["properties"].get("source_ref").is_some());
+    assert!(source["inputSchema"]["properties"]
+        .get("source_ref")
+        .is_some());
     let guide = v["event_reference_guide"].as_str().unwrap();
     assert!(guide.contains("correlation id") && guide.contains("never pass it to read_source"));
 }

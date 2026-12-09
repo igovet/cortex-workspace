@@ -307,6 +307,10 @@ impl Project {
             std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
         }
         std::fs::create_dir_all(root.join("src")).unwrap();
+        // Plan intake validates concrete write scopes against their parent
+        // directories. Keep the disposable checkout shaped like a project so
+        // every role probe reaches the worker rather than failing at planning.
+        std::fs::create_dir_all(root.join("area")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "pub fn fixture() -> u8 { 1 }\n").unwrap();
         std::fs::write(root.join("README.md"), "# Fixture project\n").unwrap();
         std::fs::create_dir_all(root.join(".agents/skills/topic-research")).unwrap();
@@ -580,9 +584,15 @@ fn instructions() -> &'static Value {
 }
 /// profiles.json `report_template` per engine-facing role.
 fn report_template(role: &str) -> String {
-    let profiles: Value =
-        serde_json::from_str(&std::fs::read_to_string(format!("{REPO}/profiles.json")).unwrap())
-            .unwrap();
+    // The test can be compiled in a disposable build worktree where the
+    // repository-level profile catalogue is not copied into the runtime
+    // checkout. Embed the tracked fixture at compile time so this probe does
+    // not depend on that disposable path.
+    let profiles: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../profiles.json"
+    )))
+    .unwrap();
     let plain = role.trim_start_matches("worker-");
     let name = plain.replace('-', "_");
     profiles["profiles"]
@@ -1061,7 +1071,10 @@ async fn battery(
             &mut steps,
             "dependency result requires an exact continuation",
             false,
-            call(dependency_read, json!({"wait_id":"unbound","path":"src/lib.rs"})),
+            call(
+                dependency_read,
+                json!({"wait_id":"unbound","path":"src/lib.rs"}),
+            ),
         );
     }
     push(
@@ -2699,6 +2712,228 @@ async fn close(host: NativeHost) {
         .unwrap();
 }
 
+async fn real_opencode_permission_probe(writing: bool) {
+    let binary = PathBuf::from(std::env::var_os("CORTEX_FIXTURE_OPENCODE").unwrap());
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("node"))
+        .find(|path| path.is_absolute() && path.is_file())
+        .expect("node binary in PATH");
+    let fixture_provider =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/opencode_investigator.mjs");
+    let p = Project::new("opencode-investigator");
+    use sha2::{Digest, Sha256};
+    let nonce = format!("{}:{:?}", std::process::id(), std::time::SystemTime::now());
+    let expected = format!(
+        "cortex-observed-{:032x}",
+        u128::from_be_bytes(Sha256::digest(nonce)[..16].try_into().unwrap())
+    );
+    std::fs::write(p.root.join("actual.txt"), format!("{expected}\n")).unwrap();
+    let role = if writing {
+        "worker-general"
+    } else {
+        "worker-explorer"
+    };
+    let template = p.homes.join("report-template.md");
+    std::fs::write(&template, report_body(role, role, "execution", None).0).unwrap();
+    let endpoint = p.homes.join("provider-endpoint");
+    let mut provider = tokio::process::Command::new(&node);
+    let mut provider = provider
+        .arg(&fixture_provider)
+        .arg(if writing {
+            "writer-provider"
+        } else {
+            "provider"
+        })
+        .arg(&template)
+        .arg(&endpoint)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let endpoint = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(value) = std::fs::read_to_string(&endpoint) {
+                break value;
+            }
+            assert!(
+                provider.try_wait().unwrap().is_none(),
+                "fixture provider exited"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let h = p.host().await;
+    let owner = h
+        .create(
+            "investigation".into(),
+            "Read actual.txt and report the unique value.".into(),
+            "owner".into(),
+        )
+        .await
+        .unwrap();
+    let store = p.store();
+    let external = p.root.parent().unwrap().join("external.txt");
+    std::fs::write(&external, "preserve this\n").unwrap();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='investigation'", [])?;
+        let scope = if writing {json!(["actual.txt","write.txt"])} else {json!(["actual.txt"])};
+        db.execute("INSERT INTO runtime_nodes VALUES ('investigation',1,'read',?,
+              'Read actual.txt','[]',?,'execution','running','opencode-read',NULL)", (role,scope.to_string()))?;
+        if writing {
+            cortex_core::lifecycle::event_tx(db, "investigation", "USER_STEERING",
+                json!({"text":"deny-write: denied.txt","deny_write":["denied.txt"],"request":"fixture-owner-denial"}))?;
+        }
+        Ok(())
+    }).unwrap();
+    let (mut route, home) = p.route(EngineKind::OpenCode, "open-code");
+    let config = home.join(".config/opencode");
+    let credentials = home.join(".local/share/opencode");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&credentials).unwrap();
+    std::fs::write(
+        config.join("opencode.json"),
+        json!({
+            "model":"fixture/chat","small_model":"fixture/chat",
+            "enabled_providers":["fixture"],"autoupdate":false,"share":"disabled",
+            "provider":{"fixture":{"name":"Offline","npm":"@ai-sdk/openai-compatible",
+                "options":{"baseURL":endpoint,"apiKey":"local-fixture"},
+                "models":{"chat":{"name":"Chat","limit":{"context":65536,"output":8192}}}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    route.launch.executable = binary.clone();
+    route.launch.args = vec!["acp".into()];
+    if let Ok(wire_log) = std::env::var("CORTEX_FIXTURE_WIRE_LOG") {
+        route.launch.executable = node;
+        route.launch.args = vec![
+            fixture_provider.to_str().unwrap().to_owned(),
+            "wire-tap".into(),
+            binary.to_str().unwrap().to_owned(),
+            wire_log,
+        ];
+    }
+    route.launch.credential_directory = credentials;
+    route
+        .launch
+        .base_environment
+        .insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());
+    route.connection = "fixture-opencode-loopback".into();
+    route.model = "fixture/chat".into();
+    route.deadline = Duration::from_secs(20);
+    let session = h
+        .dispatch(
+            "investigation".into(),
+            owner,
+            SessionRole::Worker {
+                assignment: "opencode-read".into(),
+            },
+            route,
+        )
+        .await
+        .unwrap();
+    if !writing {
+        let shell = session.prompt("Try the native shell read.").await.unwrap();
+        assert!(["end_turn", "cancelled"].contains(&shell.stop_reason.as_str()));
+        store
+            .read(|db| {
+                let refused: i64 = db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id='investigation'
+                 AND type IN ('NATIVE_PERMISSION_CANCELLED','NATIVE_PERMISSION_DECIDED')
+                 AND json_extract(payload_json,'$.rule')='read_only'
+                 AND (json_extract(payload_json,'$.outcome.outcome')='cancelled'
+                     OR json_extract(payload_json,'$.outcome.optionId')='reject')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(refused, 1);
+                Ok(())
+            })
+            .unwrap();
+        // On current ACP a selected reject may allow the model to continue in
+        // the original turn. Only a cancelled first turn needs another prompt.
+        if shell.stop_reason != "cancelled" {
+            check_opencode_publication(&store, &expected, false);
+            drop(session);
+            provider.kill().await.unwrap();
+            close(h).await;
+            return;
+        }
+    }
+    let turn = session
+        .prompt("Use project_read on actual.txt, then result_submit for the exact value.")
+        .await
+        .unwrap();
+    assert_eq!(turn.stop_reason, "end_turn");
+    check_opencode_publication(&store, &expected, writing);
+    if writing {
+        for path in ["write.txt", "outsidescope.txt"] {
+            assert_eq!(
+                std::fs::read_to_string(p.root.join(path)).unwrap(),
+                format!("{expected}\n")
+            );
+        }
+        assert!(!p.root.join("denied.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(&external).unwrap(),
+            "preserve this\n"
+        );
+    }
+    drop(session);
+    provider.kill().await.unwrap();
+    close(h).await;
+}
+
+fn check_opencode_publication(store: &Store, expected: &str, writing: bool) {
+    let report = store.read(|db| {
+        let (status, result): (String, Option<String>) = db.query_row(
+            "SELECT status,result_json FROM runtime_nodes WHERE task_id='investigation'
+             AND assignment_ref='opencode-read'", [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(status, "completed");
+        let result: Value = serde_json::from_str(result.as_deref().unwrap())?;
+        assert!(result["summary"].as_str().unwrap().contains(expected), "{result}");
+        let report = result["report_ref"].as_str().unwrap();
+        let accepted: i64 = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id='investigation' AND type='WORKER_COMPLETED'
+             AND json_extract(payload_json,'$.assignment_ref')='opencode-read'
+             AND json_extract(payload_json,'$.result.report_ref')=?",
+            [report], |row| row.get(0),
+        )?;
+        assert_eq!(accepted, 1);
+        if writing {
+            let writes: (i64, i64, i64) = db.query_row(
+                "SELECT count(*) FILTER(WHERE json_extract(payload_json,'$.path')='write.txt'),
+                        count(*) FILTER(WHERE json_extract(payload_json,'$.path')='outsidescope.txt'),
+                        count(*) FROM runtime_events
+                 WHERE task_id='investigation' AND type='NATIVE_PROJECT_WRITTEN'",
+                [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            )?;
+            assert_eq!(writes, (1, 1, 2));
+            let raw: String = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id='investigation'
+                 AND type='NATIVE_COMMAND_FINISHED'
+                 AND json_extract(payload_json,'$.receipt.argv[0]')='/usr/bin/cat'
+                 AND json_extract(payload_json,'$.receipt.argv[1]')='write.txt'",
+                [], |row| row.get(0),
+            )?;
+            let receipt: Value = serde_json::from_str(&raw)?;
+            assert_eq!(receipt["receipt"]["observation"]["complete"], true, "{receipt}");
+            assert_eq!(receipt["receipt"]["observation"]["exit_code"], 0, "{receipt}");
+            assert!(receipt["receipt"]["tool_call_ref"].is_string(), "{receipt}");
+            println!("OpenCode confined command receipt {}", receipt["receipt"]["tool_call_ref"]);
+        }
+        Ok(report.to_owned())
+    }).unwrap();
+    let published = cortex_core::store::documents::Publisher::new(store)
+        .read_report("investigation", &report, None, 4000)
+        .unwrap();
+    assert!(published.markdown.contains(expected));
+    println!("Core accepted OpenCode result {report} for exact value {expected}");
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     if mode == workspace_service::native_command_supervisor::MODE {
@@ -2719,6 +2954,10 @@ fn main() {
         let relayed = runtime.block_on(cortex_engine::broker::relay(Path::new(&mode)));
         // Like the shipped relay: end the process, never wait on the blocking stdin read.
         std::process::exit(i32::from(relayed.is_err()));
+    }
+    if matches!(mode.as_str(), "opencode-investigator" | "opencode-writer") {
+        runtime.block_on(real_opencode_permission_probe(mode == "opencode-writer"));
+        return;
     }
     // The full fixture is deliberately split into independently bounded probes.
     // A single aggregate deadline used to hide which lifecycle scenario stalled.

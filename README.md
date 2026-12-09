@@ -2,6 +2,10 @@
   <img src="./assets/logo.png" alt="Cortex logo" width="120" />
 </p>
 
+When automatic recovery reaches a technical stop, the task's coordinator reviews its retained evidence and chooses an available recovery action. Workspace opens a decision for the owner when the coordinator explicitly requests one. [Technical recovery](docs/features/task-lifecycle/index.md#technical-recovery-decisions)
+
+Workspace can leave locally installed dependencies and build caches in a worker checkout when it transfers source changes back to the project. This also works when the destination has no copy of that cache. [Retained checkout decisions](docs/features/workspaces-and-integration/index.md#retained-checkout-decisions)
+
 Coordinator and worker instructions, side-chat answers and short-text requests include an [editorial self-check](docs/features/unified-system-prompt/index.md#delivery-per-engine) for human-facing prose. It asks models to preserve evidence and uncertainty; delivery does not guarantee compliance and is not an acceptance gate.
 
 On Linux, runtime-run verification commands receive a best-effort OOM preference: normally 800, or above the service's adjustment when possible, without lowering an inherited value. This does not guarantee the kernel's victim choice. Cortex measures memory and pressure before starting brokered commands, without holding a launch reservation for a command's lifetime. One background Git fetch can run alongside them when the host has capacity. Workspace shows [resource waits](docs/features/task-lifecycle/index.md#host-memory-and-heavy-commands) and resumes queued work when there is capacity. It also shows [file and worker waits](docs/cortex-workspace/local-task-execution.md#waiting-for-files-and-other-work).
@@ -9,14 +13,23 @@ On Linux, runtime-run verification commands receive a best-effort OOM preference
 Worker attempt records can retain a redacted [initiating prompt-failure category](docs/features/failures-and-cancellation/index.md#why-a-worker-attempt-ended) separately from shutdown observations; it does not establish whether the turn had effects. Workspace shows a [worker refusal notice](docs/features/failures-and-cancellation/index.md#when-an-engine-declines-a-worker-turn) when Cortex stops automatic attempts for a blocked step.
 
 Worker briefs carry recent owner decisions across replans. Read-only verification uses a writable Cargo target, and final answers can display a translated label for a retained check.
+When a worker failure requires a new plan, the runtime can retain report-backed results for unchanged steps and send them to a fresh independent review. An unresolved assignment worktree holds the recovery plan or sprint revision review until its disposition is settled.
+The coordinator can retain a cancelled optional checkout separately and let the current work continue. The isolated changes remain available, and any saved requirement to transfer them still applies. [Retained checkout decisions](docs/features/workspaces-and-integration/index.md#retained-checkout-decisions)
+
+The task coordinator can resolve a witnessed conflict between two ignored auxiliary files while an earlier transfer remains required. Workspace can preserve both versions in their checkouts and continue with the required changes and verification. [Retained checkout decisions](docs/features/workspaces-and-integration/index.md#retained-checkout-decisions)
+
+During execution, an earlier worker’s required transfer can use the current plan’s merge worker for overlapping text edits. The worker reads the retained base, project and incoming versions before submitting a resolution.
+
+When a worker needs another step to produce a result, its task coordinator can assign that step while independent work continues. If the coordinator session ends before it records a decision, Cortex checks that the process has exited and schedules another turn with backoff. [Early execution dependencies](docs/features/orchestration/index.md#early-execution-dependencies)
 
 An execution worker can request another step's result as soon as it discovers
 the dependency and continue with its remaining work. When that work runs out,
 Cortex records a checkpoint. The scheduler can reuse the slot after the process
 stops and its commands settle. The original node resumes in the same plan revision
-with its checkpoint and the producing step's result. [Task orchestration](docs/features/orchestration/index.md)
+with its checkpoint, the producing step's result and references to its own retained
+command output. [Task orchestration](docs/features/orchestration/index.md)
 
-Independent tasks can opt into [shared offline Cargo verification](docs/project/shared-verification.md) with an owner-enabled pinned local Docker image. Sharing requires identical immutable source inputs and execution settings. Ordinary host commands record the observed exit alongside the review and checkout observations. Those observations cannot identify every input the command read.
+Independent tasks can opt into [shared offline Cargo verification](docs/project/shared-verification.md) with an owner-enabled pinned local Docker image. Sharing requires identical immutable source inputs and execution settings. Ordinary host commands record the observed exit alongside the review and checkout observations. Those observations cannot identify every input the command read. If the bound revision changes before completion, [recovery retains the failed comparison](docs/features/orchestration/index.md) without accepting stale evidence.
 
 <h1 align="center">Cortex</h1>
 <p align="center"><strong>Multi-agent coordination for software work, as an ACP agent.</strong></p>
@@ -44,7 +57,7 @@ In Workspace, open [Board](docs/cortex-workspace/SCREENS.md#conversation-adoptio
 
 In the native Slint desktop shell, a failed first project-list read offers **Try again** rather than showing an empty workspace. See [native desktop startup](docs/cortex-workspace/native-design-system.md#desktop-shell-frame).
 
-Workspace loads task cards and sprint membership from one project snapshot. Opening a conversation reads its history and decisions together in pages; worker and result facts load separately. The conversation keeps a window of messages on screen while you scroll.
+Workspace loads task cards and sprint membership from one project snapshot. On the webview, opening a conversation can show its first history messages while the remaining history and decisions load; decision cards wait for matching confirmation. Worker and result facts load separately. In the webview, the **Plan** button shows progress without loading its steps on supported services. Open it to read the current plan; close it to release the list. The conversation keeps a window of messages on screen while you scroll. The service also offers an opt-in [compact verification projection and per-run read](docs/cortex-workspace/protocol.md#native-desktop-read-api) for clients that load command details on demand.
 
 Open panels refresh when shown. Closing them releases their view subscriptions and keeps the current conversation live. The right panel remembers your open or closed choice across Workspace projects, tasks, tabs and reloads. A link to a specific worker, diff or file opens the panel at that destination.
 
@@ -81,7 +94,7 @@ Use **⋯** beside a sprint in either sidebar view to close or delete it. The co
 On Android and narrow Workspace windows, [swipe right to open navigation or left to open the right panel](docs/cortex-workspace/local-task-execution.md#opening-the-sidebar-on-narrow-screens). The corresponding top bar buttons also open each panel. Scrollable tables and panning surfaces such as the sprint graph take priority.
 
 The Workspace sidebar shows completed sprint members out of the saved total.
-[Sidebar read status](docs/cortex-workspace/local-task-execution.md#sidebar-read-status) follows the Workspace machine: opening an update on desktop clears it on a connected phone, and vice versa.
+[Sidebar read status](docs/cortex-workspace/local-task-execution.md#sidebar-read-status) follows the Workspace machine: opening an update on desktop clears it on a connected phone, and vice versa. In the web sidebar, sprint completion leaves member updates you have already seen on the sprint board out of the preview.
 The row's tooltip and accessible name give the breakdown by status.
 
 Workspace applies confirmed streaming conversation updates to the matching
@@ -114,7 +127,10 @@ can put away any retained task on a reachable machine without deleting its work.
 Unfinished tasks ask first. A note shows if stopping could not be confirmed, even for a Done task.
 Restore does not start or resume work.
 
-A Workspace task waiting for another task’s files links to the holder in its conversation. Work details opens beside the conversation on desktop and below it on narrow screens. Tool rows show a single status-aware icon beside the action and its command or file path. It shows the current phase, owner decisions and active workers. Open the plan, worker directory, checks, checkout or run details for the supporting records. Questions and results remain in the conversation. Long chats automatically read earlier pages when the initial page contains only fragments of a coordinator reply or filtered worker activity.
+If you choose **Keep integration required** for a previous worker's checkout,
+Workspace resumes the transfer and keeps independent plan steps eligible to run.
+
+A Workspace task waiting for another task’s files links to the holder in its conversation. Work details opens beside the conversation on desktop and below it on narrow screens. Tool rows show a single status-aware icon beside the action and its command or file path. It shows the current phase, owner decisions and active workers. Open the plan, worker directory, checks, checkout or run details for the supporting records. A failed worker attempt remains available in the conversation and worker directory after a replacement finishes the same step. Opening the earlier attempt shows its own recorded outcome and report. Questions and results remain in the conversation. Long chats automatically read earlier pages when the initial page contains only fragments of a coordinator reply or filtered worker activity.
 
 Workspace desktop shows [selective tooltips](docs/cortex-workspace/SCREENS.md#desktop-tooltip-inventory) after hover or keyboard focus. Press Esc to dismiss them.
 
@@ -129,7 +145,7 @@ plan and keeps earlier results in history. Old verification and owner close
 decisions do not carry over. Restore archived tasks first. See
 [Return for rework](docs/cortex-workspace/local-task-execution.md#return-for-rework).
 
-In Workspace, Settings → Routing shows enabled models. Use Engines and models to enable a model before configuring it in Routing. Settings → Orchestration → **Auxiliary models** lets you choose the engine, model and effort for titles, Git drafts and worker-question translation. [Automatic](docs/configuration.md#auxiliary-models) prefers an eligible light Codex Luna route at its lowest supported effort.
+In Workspace, Settings → Routing shows enabled models. Use Engines and models to enable a model before configuring it in Routing. Settings → Orchestration → **Auxiliary models** lets you choose the engine, model and effort for titles, Git drafts and worker-question translation. [Automatic](docs/configuration.md#auxiliary-models) prefers an eligible light Codex Luna route at its lowest supported effort. If Cortex cannot translate a worker’s question, it shows the original wording and choices.
 
 In a task's coordinator control you can choose **Auto** instead of a fixed model. Cortex classifies the task with a light auxiliary model, then picks the cheapest model and effort that is sufficient for its difficulty. A flagship pair competes only under a guard: when the task needs one (nothing else is sufficient), when you ask for one, when observed costs show a clear saving on a hard task in a calm limit window (Balanced), or under Quality on a hard task. Otherwise a cheaper sufficient pair wins. The Fast, Balanced (default) and Quality strategy changes how much capability is required, and adaptive escalation can raise the route at a safe turn boundary when a task proves harder than assessed. Cost comes from observed provider limit consumption, falling back to your tier placement until enough has been observed. A provider at 100% plan usage whose credits are observed to be sufficient (the provider's own `unlimited` signal, or `has_credits` with a remaining positive purchased balance; a spent balance or a bare flag is not) stays eligible and is not ranked on its plan percentage; with no, spent, unknown or contradictory credits it is excluded as before. Credits decide usage-based eligibility only: a typed provider refusal hold (quota or rate) is never lifted by them and ends by expiry and its single probe. The task description and the names and sizes of its attachments (never their contents) go to the classifier. See [Auto routing](docs/features/routing-and-fallback/index.md#coordinator-auto-routing) and [provider credits](docs/features/token-and-plan-usage/index.md#provider-credits-and-plan-usage).
 
@@ -141,7 +157,9 @@ Required report pages show how much remains and provide the cursor for the next 
 
 The bundled preset uses Russian for the coordinator chat feed. You can choose English or Automatic instead. The next turn uses that selection for messages, questions, clarifications and final answers. Automatic follows the original owner request, including the sprint description for tasks created from a sprint plan or revision. Everything the coordinator writes outside the feed is in English, including reports and sprint deliverables; English publication needs no approval. Workers write in English. Exact commands, paths, identifiers and quotations are preserved. When streamed coordinator prose is clearly in the wrong language, Cortex asks the same coordinator once to restate it. You see the restatement, or the original text if the correction fails, without an internal notice. Structured questions and answers are instead checked before publication.
 
-Coordinator and worker questions include the context for each decision in the form and mark one suggested answer without selecting it for you. Workspace shows “Recommended” (the Workspace interface is English whatever the reply language); questions the runtime itself asks with fixed answers mark the safe default the same way, and plain ACP clients see “ (Recommended)” or “ (рекомендую)” after that option’s label; you can still choose another option or write your own answer for normal questions. See [questions and answers](docs/features/steering-and-questions/index.md). If a worker question cannot be localized, the coordinator receives the original decision and options so it can prepare the question for you.
+A technical obstacle goes to the task coordinator first. The coordinator can use the available recovery actions or ask for a decision in the task’s language. The password prompt for sudo uses the separate credential dialog.
+
+Coordinator and worker questions include the context for each decision and mark one suggested answer. You can choose a different option or write your own answer. A worker first consults the task's coordinator. The coordinator can answer within its existing authority or explicitly forward the question to you. Cortex shows the original wording and choices when translation of a forwarded question fails. [Questions and answers](docs/features/steering-and-questions/index.md)
 
 Workspace result checks list recorded skips with their reasons, including checks that required authorization and did not run. For Git projects, the read-only source check used by **Accept** uses private scratch below the project's own `.tmp`, so it never needs write access to the system `/tmp`.
 
@@ -164,7 +182,9 @@ dependency context and can page through the authenticated sprint graph with
 `sprint_graph`. It can read a predecessor's durable outcome and immutable
 published reports with `sprint_task_result`. The runtime limits both reads to
 that sprint and keeps report content bounded. Result bindings distinguish
-current, historical and unbound publications. A producer must deliver each
+current, historical and unbound publications. The coordinator passes verified
+predecessor evidence to workers in their objectives or through accessible
+project files. A producer must deliver each
 declared output in the current revision before the runtime certifies it. File availability covers
 recorded paths whose bytes can be compared with write evidence. Queue readiness
 continues to follow the recorded task disposition.
@@ -373,8 +393,11 @@ system `/tmp` or `/var/tmp`),
 and no reads of recognised owner keys and credential stores, the project's `.env`
 files or the live Cortex stores outside a writer's checkout; ordinary files
 readable by the owner remain readable to verification, including when the
-project root is the owner's `HOME`; no namespace, mount
-or snapshot copy, and no bubblewrap. Writing roles receive project-wide command
+project root is the owner's `HOME`.
+After a TypeScript emit denial confined to an npm package’s `dist` directory,
+the verifier can retry the same npm build in a private source copy with a writable
+`dist` and read-only access to the project’s installed dependencies. No namespace,
+mount or bubblewrap is used for this host route. Writing roles receive project-wide command
 grants independently of reservations; Development permits outside cwd.
 
 When two workers need the same file, a file wait can identify the holding
@@ -426,7 +449,8 @@ Worker results derive evidence strength and check retained output, project-diges
 or work-set bindings (an ordinary or confirmed outside command whose own scope and written files were
 unchanged across the run and at submission verifies even when another task changed
 other files of the shared checkout), duplicate references and trivial commands,
-including confirmed outside-command receipts. A corrected GitHub Actions status query can
+including confirmed outside-command receipts. Checks run inside an isolated assignment checkout
+retain that checkout's identity on either command route. A corrected GitHub Actions status query can
 supersede an optional metadata field error when retained output identifies the pushed
 commit and successful dispatched run. If the checkout observation
 is incomplete, every claimed pass needs independent work-set evidence. A plan can declare an observation or
@@ -541,7 +565,8 @@ rate/quota refusal before any work holds only that route
 (`waiting_for_provider_capacity`) and retries it after the reset. Neither fails
 the worker or substitutes a model; top-level Start still refuses beyond 32 jobs.
 Workers can publish inline reports and record attempt-bound native results;
-publication retries reuse the same immutable report. The runtime chooses each
+publication retries reuse the same immutable report. Inline results use complete Markdown
+without the draft ID header or the exact published report ID. The runtime chooses each
 report's template by role and stage, hands the worker its skeleton with the
 acceptance commands, owner constraints and predecessor report ids, and checks only
 that the required sections are present (see
@@ -747,6 +772,8 @@ next to your project.
 Cortex answers bounded informational requests directly and adapts the depth of
 planned work and independent review to the scope, complexity and observed change
 risk. New work normally goes through independent review and runtime verification.
+A later environment blocker cannot delay repair of a check that has already
+failed in the same verification run.
 If you explicitly choose to close after both passed, Cortex reuses unchanged
 evidence. After an edit, it names the known changed files and the prior check
 results that require a rerun. It reuses individual results only when it can
@@ -905,6 +932,8 @@ Standalone worker history now reads attempt identities, status, selected tool/ed
 guidance delivery and confirmed route chains in Rust, including bounded two-position continuation.
 The Conversation places each retained worker dispatch and runtime verification run in recorded order. A worker row opens that attempt’s activity and report. If a pause or service stop interrupted it, or checkout changes prevented its review from recording a verdict, the row shows the recorded reason.
 
+After a retry, Workers keeps the earlier attempt and its own report. You can open that attempt from its conversation row even when it falls outside the recent Workers list.
+
 If the checkout keeps changing during independent review, the reviewer can return an incomplete report to the coordinator. Verification still requires a fresh review of stable inputs.
 Coordinator detail history also reads retained messages, plans and
 selected tool activity natively, with session-bound high-watermark cursors, original byte budgets and confirmed route labels. Current source-bound verification now also reads natively in plain folders and Git checkouts using the exact legacy manifest/digest format, including drift and unavailable-source refusals. Git file selection uses a fixed read-only Landlock command in ordinary checkouts and linked worktrees. It includes tracked files and non-ignored untracked files, so ignored build output does not consume the bounded fallback scan's entry budget. See [local source verification](docs/cortex-workspace/local-task-execution.md). Receipt-derived failed/passed rerun targets, potentially authorized pass receipts, claimed failed-check withdrawals, alternate timestamp forms, unsupported coordinator display shapes, large or malformed evidence and unmaterialized legacy worktree options still use the retained Python provider. This remains a partial migration; native reads do not accept unverified work.
@@ -913,7 +942,7 @@ Workspace checks native updates separately for each open project. Local commits 
 
 Workspace Git keeps the last known checkout visible while refreshing repository details; a pending read never means the folder has no repository. Opening or returning to a Git tab and focusing the window request fresh facts automatically, with visible-window polling for external changes. Untracked dependency/cache files are shown when Git does not ignore them; only private helper state is excluded. Above 2,000 untracked files, wholly untracked directories collapse to one entry each, so an un-ignored dependency tree cannot make the Git tab unreadable. Commit sends one request, including when nothing is staged. Push resolves the confirmed display URL to a configured Git remote name before sending, and refuses stale or ambiguous destinations. Workspace Git status, diff and log inspect raw content without requiring installed clean/smudge filters. Write commands retain normal filter and hook requirements; repository configuration is not changed.
 
-In Hybrid and Automatic sprints every queue hold has one next actor. Anything the assigned agents can fix (a stale result, an unfinished check, a run that failed with every effect known) goes back to the coordinator by itself, bounded and deduplicated, and continues with fresh review and verification. Only a real owner decision pins a card above the task's message box: what you are asked to allow, a primary action after which the queue finishes by itself, and a separate **Close as is…** with confirmation. A held task whose command is still observable waits for the runtime to settle it. Proof of an earlier local boot can clear the process wait while leaving the command's outcome unknown. When no such proof is available and Cortex can no longer observe the command, the task offers **Close as is…**. That closure records the unknown outcome and leaves the task unverified. A refused card action stays on the card in plain words and is not offered again for the same hold.
+In Hybrid and Automatic sprints every queue hold has one next actor. Anything the assigned agents can fix (a stale result, an unfinished check, a run that failed with every effect known) goes back to the coordinator by itself, bounded and deduplicated, and continues with fresh review and verification. Only a real owner decision pins a card above the task's message box: what you are asked to allow, a primary action after which the queue finishes by itself, and a separate **Close as is…** with confirmation. A held task whose command is still observable waits for the runtime to settle it. Proof of an earlier local boot can clear the process wait while leaving the command's outcome unknown. When no such proof is available and Cortex can no longer observe the command, the task offers **Close as is…**. That closure records the unknown outcome and leaves the task unverified. A refused card action stays on the card in plain words and is not offered again for the same hold. In the webview, once the service confirms a response, that card stops offering its actions even if the task view has not updated yet.
 
 Ready desktop results that are not yet accepted retain an explicit Accept control in Conversation and the diff review, separate from committing or merging; an Automatic-sprint result that the queue accepted shows its automatic acceptance instead. While the runtime is still finishing a result, early check observations show a waiting state and leave Accept off. Same-branch tasks use Finish and Commit wording in review, the sidebar and inspector as well as their action controls; completed inspector outcomes appear once. Finished worker summaries unescape prose consistently, and worker notes use the full activity column rather than the icon column.
 
@@ -1113,8 +1142,29 @@ result card and conversation. Automatic also finishes it on the current branch b
 dependents. Independent tasks can start together in the project folder or a shared sprint
 worktree. Eligible writers use temporary assignment worktrees based on the same recorded
 commit. An independent Workspace writer can start in an isolated checkout while another task
-reviews or verifies the project. Its checkout includes supported dirty project inputs, and Cortex
-preserves the canonical index when applying its scoped changes. A commit
+reviews or verifies the project. Its checkout includes supported dirty project inputs. In the
+opposite order, an eligible independent reviewer can inspect a read-only Git snapshot while a
+writer continues. If the source changes while Cortex makes the copy, it can
+try one fresh snapshot while the canonical writer still holds the checkout.
+Cortex checks the review evidence against the intended checkout before
+acceptance. Eligible independent tasks can edit the same file in separate worktrees.
+Cortex combines compatible text edits against their recorded base.
+Ordinary integration can transfer scoped regular-file additions, edits,
+deletions and renames while preserving the canonical index. If a file changed in
+the destination after the worker's snapshot, Cortex preserves it and retains
+the isolated deletion proposal for inspection. For eligible earlier worktrees,
+Workspace offers a [retained checkout decision](docs/features/workspaces-and-integration/index.md#retained-checkout-decisions).
+If a transfer stops before Cortex records its result, Cortex checks the checkout
+again before retrying. It can record a completely applied transfer without writing
+the files again. A mixed result stays available for inspection and rechecking.
+A same-plan retry after a service restart or a cleared obstacle can continue in
+the original assignment worktree once Cortex confirms that the earlier worker
+and its commands have stopped.
+The first sprint member can use the same isolation while an independent review holds a dirty
+checkout. Later members can start before earlier members release the shared
+destination. On the ordinary dirty-checkout route, disjoint changes can also
+reach that destination while an earlier member works. Declared dependencies,
+active reservations and checkout-wide checks still govern transfer. A commit
 that includes edits from multiple members waits for their verified results to be accepted. An isolated
 step that parks on a dependency can resume in the same checkout after Cortex confirms
 the previous process exited and verifies the retained changes. Where temporary
@@ -1147,6 +1197,10 @@ See [service-owned work](docs/cortex-workspace/local-task-execution.md#archive-a
 Routing marks stored references to disabled models as inactive without deleting them; its enabled-model picker excludes denied models. Routing settings use each exact model's observed effort levels, including ordered effort ladders. Unknown levels are marked; saved unsupported values remain visible and unchanged. See [configuration](docs/configuration.md#manage-settings-in-paseo).
 
 Automatic workers, including reviewers, can switch to another configured engine when their preferred connection loses authentication. The replacement reviewer uses the same review packet and independence rules. If a coordinator’s first request is refused before any work, it can retry on a different eligible account. Workspace shows the affected engine and offers native sign-in on the computer.
+
+When independent sprint members share a project with uncommitted changes, an eligible worker can start in a private worktree while an earlier member holds the shared checkout. Its changes enter the shared checkout in the sprint’s recorded order. Workspace identifies which member is ahead when an operation must wait for that turn. The sidebar updates when a task starts or stops waiting, even while another chat is open. It continues to show work in progress when another worker on the waiting task is still running.
+
+A failed test remains visible when another command in the same verification run also fails because the compiler cannot write its output. Cortex retains both results and the remaining required checks for repair.
 
 Timed worker retries leave ready siblings eligible to run. The idle driver wakes for the earliest eligible retry, owner input, a scheduling change or cancellation. [Worker recovery](docs/features/recovery-and-replacement/index.md).
 
@@ -1223,6 +1277,12 @@ outgoing ACP sessions against other coding agents —
 [Claude Code](docs/features/claude-engine/index.md), and the optional
 [OpenCode v2](docs/features/opencode-engine/index.md) — and drives them
 itself, inside the exact project your client has open.
+
+OpenCode investigators can discover their Cortex tools, read reports in
+parallel, read a project file and submit their own report in the same session.
+Cortex sends coordinator and worker
+instructions to OpenCode as a system prompt. The owner message and the bound
+checkout’s `AGENTS.md` remain part of the task context.
 
 Exact adapter support includes Codex ACP **2.6.0** (Codex 0.166.0) and Claude ACP
 **0.107.0**, with **2.3.0**/**2.1.1** and **0.97.0**/**0.88.0** retained for rollback.
@@ -1331,7 +1391,8 @@ flowchart LR
   serializes conflicting writes; read-only roles (including the coordinator)
   cannot write the project at all; Development/Guarded/Auto access modes
   control where a writing worker may write and which engine-tool reads, writes
-  and deletions ask you first. Eligible Development/Auto writer commands can
+  and deletions ask you first under one policy for Claude, Codex and OpenCode.
+  Eligible Development/Auto writer commands can
   see the host and write the live checkout. Ordinary command reads are not
   limited to the project, and native engine processes do not run in a general
   filesystem jail. That engines read what you can read and use the host network is
@@ -1823,6 +1884,11 @@ privately as described in SECURITY.md.
 In every access mode, an eligible channel can request `outside_command` for a
 specific host operation. Ordinary Auto requests run on the owner's host as the
 current user.
+
+Linked checkout commands and live verification provide an opt-in Compose
+project name for a new disposable stack when the project's launcher supports
+it. See [Docker verification in linked checkouts](docs/project/verification.md#docker-verification-in-linked-checkouts).
+
 In Development and Guarded, the exact argv and working directory are shown in an
 owner card and run on the host only after approval. This also applies to
 workspace-linked channels, coordinators and read-only roles. The approved command
@@ -1833,7 +1899,7 @@ can be retried once through that route only if the supervisor proves the payload
 never started. Started or uncertain commands are not replayed. Auto answers an
 eligible host decision automatically; Guarded and Development ask you. If an approved host command needs
 a sudo password, the desktop or a paired phone shows a "Password for sudo"
-card. The password goes to sudo once and is never stored or shown to a model;
+card. A failed passwordless sudo check still allows this prompt for an authorized host operation. The password goes to sudo once and is never stored or shown to a model;
 Settings, Remote access can turn off phone answers. See [outside commands and
 the sudo password prompt](docs/features/permissions-and-containment/index.md#outside-commands-and-the-sudo-password-prompt).
 

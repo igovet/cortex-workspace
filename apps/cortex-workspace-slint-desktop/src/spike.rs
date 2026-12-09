@@ -190,6 +190,10 @@ pub struct Options {
     pub light: bool,
     /// The shell's logical window size (`--size 1280x800`); its preferred size otherwise.
     pub size: Option<(f32, f32)>,
+    /// An address the shell opens at start (`--open /m/local/t/TASK`), as a link does.
+    pub open: Option<String>,
+    /// Capture one rendered service-backed shell page, then exit (Linux dev loop).
+    pub service_capture: Option<(crate::CaptureState, PathBuf)>,
 }
 
 impl Options {
@@ -209,6 +213,8 @@ impl Options {
             data_dir: None,
             light: false,
             size: None,
+            open: None,
+            service_capture: None,
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -245,7 +251,13 @@ impl Options {
                     options.service_socket = Some(PathBuf::from(value("--service-socket")?));
                 }
                 "--data-dir" => options.data_dir = Some(PathBuf::from(value("--data-dir")?)),
+                "--service-capture" => {
+                    let state = value("--service-capture STATE PNG")?.parse()?;
+                    let path = PathBuf::from(value("--service-capture STATE PNG")?);
+                    options.service_capture = Some((state, path));
+                }
                 "--light" => options.light = true,
+                "--open" => options.open = Some(value("--open")?),
                 "--size" => {
                     let size = value("--size")?;
                     let parsed = size
@@ -260,6 +272,19 @@ impl Options {
                 }
                 other => return Err(format!("unknown argument {other}")),
             }
+        }
+        if options.service_capture.is_some()
+            && (!cfg!(target_os = "linux")
+                || options.scene != Scene::Shell
+                || options.open.is_none()
+                || options.size.is_none()
+                || options.service_socket.is_none()
+                || options.data_dir.is_none()
+                || options.snapshot.is_some()
+                || options.measure_seconds.is_some()
+                || options.window_ops)
+        {
+            return Err("--service-capture requires a Linux shell with explicit route, size, socket and data directory, without spike options".into());
         }
         Ok(options)
     }
@@ -898,16 +923,27 @@ mod tests {
     #[test]
     fn options_parse_the_shell_endpoint_and_theme() {
         let options = Options::parse(
-            ["--service-socket", "/run/x/service.sock", "--data-dir", "/d", "--light"].map(String::from),
+            [
+                "--service-socket",
+                "/run/x/service.sock",
+                "--data-dir",
+                "/d",
+                "--light",
+            ]
+            .map(String::from),
         )
         .expect("valid options");
         assert_eq!(options.scene, Scene::Shell);
-        assert_eq!(options.service_socket, Some(PathBuf::from("/run/x/service.sock")));
+        assert_eq!(
+            options.service_socket,
+            Some(PathBuf::from("/run/x/service.sock"))
+        );
         assert_eq!(options.data_dir, Some(PathBuf::from("/d")));
         assert!(options.light);
         assert!(Options::parse(["--service-socket".to_string()]).is_err());
-        let options = Options::parse(["--size", "390x844", "--snapshot-at-ms", "2000"].map(String::from))
-            .expect("valid options");
+        let options =
+            Options::parse(["--size", "390x844", "--snapshot-at-ms", "2000"].map(String::from))
+                .expect("valid options");
         assert_eq!(options.size, Some((390.0, 844.0)));
         assert_eq!(options.snapshot_at_ms, 2000);
         assert!(Options::parse(["--size", "wide"].map(String::from)).is_err());

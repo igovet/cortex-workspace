@@ -909,6 +909,9 @@ pub fn open_decisions(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
     let rows = db
         .prepare(
             "SELECT s.payload_json FROM runtime_events s WHERE s.task_id=?1 AND s.type='OWNER_DECISION_REQUIRED'
+             AND NOT EXISTS(SELECT 1 FROM runtime_events u WHERE u.task_id=s.task_id
+                 AND u.type='OWNER_DECISION_CONSULTATION_UNRESOLVED'
+                 AND json_extract(u.payload_json,'$.obstacle')=json_extract(s.payload_json,'$.id'))
              AND (EXISTS(SELECT 1 FROM pending_questions q JOIN runtime_nodes n
                      ON n.task_id=q.task_id AND n.assignment_ref=q.assignment_ref
                      JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
@@ -1417,7 +1420,8 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='WORKER_FAILED'
              AND actor='runtime' AND json_extract(payload_json,'$.assignment_ref')=?
              AND json_extract(payload_json,'$.reason')='worker_refusal')",
-            (task, &assignment), |row| row.get(0),
+            (task, &assignment),
+            |row| row.get(0),
         )?;
         let mediation = if worker_refusal {
             None
@@ -1425,10 +1429,15 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             super::waits::mediation::for_failed_assignment(db, task, &assignment, revision)?
         };
         let mut found = if worker_refusal {
-            Classification::new(TECHNICAL, "worker_refusal", "The worker turn was held; do not retry the blocked step.".into())
+            Classification::new(
+                TECHNICAL,
+                "worker_refusal",
+                "The worker turn was held; do not retry the blocked step.".into(),
+            )
         } else if mediation.is_some() {
             Classification::new(
-                OWNER_DECISION, "worker_question_mediation_failed",
+                OWNER_DECISION,
+                "worker_question_mediation_failed",
                 "The worker's question could not be localized.".into(),
             )
         } else {
@@ -1442,7 +1451,10 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             )
         } else {
             let own = signals.blocker_detail.as_deref().unwrap_or("");
-            (clip(own, DECISION_DETAIL_CHARS), decision_subject_digest(own))
+            (
+                clip(own, DECISION_DETAIL_CHARS),
+                decision_subject_digest(own),
+            )
         };
         if found.class == OWNER_DECISION {
             if decision_already_retried(db, task, &node, revision, &subject, &found.detail)? {
@@ -1509,18 +1521,22 @@ pub struct DecisionTrigger {
     pub objective: String,
     pub detail: String,
     pub mediation: Option<Value>,
+    pub worker_proposal: Option<Value>,
     pub started: bool,
 }
 
 pub const DECISION_STAGE: &str = "owner_decision";
 
-/// Only current, unanswered triggers. Once a channel was issued, recovery must
-/// publish the fallback rather than replay a possibly delivered turn.
+/// Only current, unanswered triggers. Recovery records an unresolved
+/// consultation rather than replaying a possibly delivered turn.
 pub fn decision_trigger(
     db: &Connection,
     task: &str,
     obstacle: Option<&str>,
 ) -> CoreResult<Option<DecisionTrigger>> {
+    if let Some(trigger) = super::waits::question_consultation::pending(db, task, obstacle)? {
+        return Ok(Some(trigger));
+    }
     if let Some(trigger) = review_outcome_trigger(db, task, obstacle)? {
         return Ok(Some(trigger));
     }
@@ -1546,18 +1562,23 @@ pub fn decision_trigger(
          AND NOT EXISTS(SELECT 1 FROM capacity_reservations r WHERE r.task_id=n.task_id
              AND r.assignment_ref=n.assignment_ref AND r.state!='released')
          AND NOT EXISTS(SELECT 1 FROM task_stopped WHERE task_id=d.task_id)
+         AND NOT EXISTS(SELECT 1 FROM runtime_events u WHERE u.task_id=d.task_id
+             AND u.type='OWNER_DECISION_CONSULTATION_UNRESOLVED'
+             AND json_extract(u.payload_json,'$.obstacle')=json_extract(d.payload_json,'$.obstacle'))
          AND NOT EXISTS(SELECT 1 FROM pending_questions q WHERE q.task_id=d.task_id
              AND q.dedup_key='obstacle:'||json_extract(d.payload_json,'$.obstacle'))
          ORDER BY d.id LIMIT 1",
         (task, obstacle),
         |r| Ok((DecisionTrigger {
             review_outcomes: false, obstacle: r.get(0)?, assignment: r.get(1)?, node: r.get(2)?,
-            objective: r.get(3)?, detail: r.get(4)?, started: r.get(6)?, mediation: None,
+            objective: r.get(3)?, detail: r.get(4)?, started: r.get(6)?, mediation: None, worker_proposal: None,
         }, r.get::<_, Option<String>>(5)?)),
     ).optional()?;
     found
         .map(|(mut trigger, mediation)| {
-            trigger.mediation = mediation.map(|raw| serde_json::from_str(&raw)).transpose()?;
+            trigger.mediation = mediation
+                .map(|raw| serde_json::from_str(&raw))
+                .transpose()?;
             Ok(trigger)
         })
         .transpose()
@@ -1594,6 +1615,7 @@ fn review_outcome_trigger(
         |row| Ok(DecisionTrigger {
             review_outcomes: true,
             mediation: None,
+            worker_proposal: None,
             detail: row.get(0)?,
             assignment: row.get(1)?,
             node: row.get(2)?,
@@ -1656,6 +1678,18 @@ fn decision_for_channel(db: &Connection, task: &str, channel: &str) -> CoreResul
         .ok_or(crate::CoreError::Refused("owner_decision_not_current"))
 }
 
+pub fn has_retained_worker_question(
+    db: &Connection,
+    task: &str,
+    channel: &str,
+) -> CoreResult<bool> {
+    match decision_for_channel(db, task, channel) {
+        Ok(trigger) => Ok(trigger.mediation.is_some()),
+        Err(crate::CoreError::Refused("owner_decision_not_current")) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn publish_decision_question_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -1680,6 +1714,15 @@ fn publish_decision_question_tx(
     if let Some(description) = form.description {
         result["description"] = json!(description);
     }
+    if let Some(mediation) = trigger.mediation.as_ref() {
+        result["mediation_ref"] = mediation["mediation_ref"].clone();
+        let mut source = mediation["original_questions"][0].clone();
+        if let Some(topic) = source["topic"].as_str() {
+            result["topic"] = json!(topic);
+        }
+        source["question_id"] = json!(id);
+        event_tx(db, task, "WORKER_QUESTION_SOURCE_RECORDED", source)?;
+    }
     event_tx(db, task, "USER_QUESTION_REQUESTED", result.clone())?;
     Ok(result)
 }
@@ -1691,6 +1734,17 @@ pub fn ask_decision_tx(
     key: &str,
     arguments: &Value,
 ) -> CoreResult<Value> {
+    ask_decision_with_language_tx(db, task, channel, key, arguments, true)
+}
+
+pub fn ask_decision_with_language_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    key: &str,
+    arguments: &Value,
+    display_in_task_language: bool,
+) -> CoreResult<Value> {
     super::request_tx(
         db,
         task,
@@ -1700,6 +1754,9 @@ pub fn ask_decision_tx(
         arguments,
         || {
             let trigger = decision_for_channel(db, task, channel)?;
+            if trigger.worker_proposal.is_some() {
+                return refuse("worker_question_reference_required");
+            }
             let question = arguments["question"].as_str().unwrap_or_default().trim();
             let options = arguments["options"]
                 .as_array()
@@ -1719,30 +1776,47 @@ pub fn ask_decision_tx(
                 &arguments["recommended"],
                 false,
             )?;
+            let mut form = super::waits::QuestionForm {
+                question: question.to_owned(),
+                description: super::waits::question_description(arguments, question)?,
+                options,
+            };
+            let mut asked_by = "coordinator";
+            let mut fallback_reason = None;
             if let Some(mediation) = &trigger.mediation {
                 let source = &mediation["original_questions"][0];
-                if source["options"].as_array().is_none_or(|original| {
-                    original.len() != options.len()
-                        || original.iter().zip(&options).any(|(before, after)| {
-                            before["recommended"] != after["recommended"]
-                                || before["detail"].is_string() != after["detail"].is_string()
-                        })
-                }) || source["description"].is_string() != arguments["description"].is_string() {
+                let original = source["options"]
+                    .as_array()
+                    .ok_or(crate::CoreError::Refused("invalid_question_form"))?;
+                if original.len() != form.options.len()
+                    || original.iter().zip(&form.options).any(|(before, after)| {
+                        before["recommended"] != after["recommended"]
+                            || before["detail"].is_string() != after["detail"].is_string()
+                    })
+                    || source["description"].is_string() != form.description.is_some()
+                {
                     return refuse("worker_question_mediation_invalid");
                 }
+                if !display_in_task_language {
+                    form = super::waits::QuestionForm {
+                        question: source["question"]
+                            .as_str()
+                            .ok_or(crate::CoreError::Refused("invalid_question_form"))?
+                            .to_owned(),
+                        description: source["description"].as_str().map(str::to_owned),
+                        options: original.clone(),
+                    };
+                    asked_by = mediation["worker_role"]
+                        .as_str()
+                        .and_then(|role| role.strip_prefix("worker-"))
+                        .filter(|role| !role.is_empty())
+                        .unwrap_or("worker");
+                    fallback_reason = Some("worker_question_mediation_invalid_translation");
+                }
+            } else if !display_in_task_language {
+                return refuse("worker_question_mediation_invalid_translation");
             }
-            publish_decision_question_tx(
-                db,
-                task,
-                &trigger,
-                super::waits::QuestionForm {
-                    question: question.to_owned(),
-                    description: super::waits::question_description(arguments, question)?,
-                    options,
-                },
-                "coordinator",
-                None,
-            )
+            publish_decision_question_tx(db, task, &trigger, form, asked_by, fallback_reason)
         },
     )
 }
@@ -1756,6 +1830,9 @@ pub fn fallback_decision_tx(
     let Some(trigger) = decision_trigger(db, task, Some(obstacle))? else {
         return Ok(false);
     };
+    if trigger.worker_proposal.is_some() {
+        return super::waits::question_consultation::unresolved(db, task, obstacle, reason);
+    }
     if trigger.review_outcomes {
         event_tx(
             db,
@@ -1767,47 +1844,12 @@ pub fn fallback_decision_tx(
         )?;
         return Ok(true);
     }
-    let (question, options) = if domain::task_language_tx(db, task)? == "ru" {
-        let detail = if trigger.mediation.is_some() {
-            "Не удалось перевести исходный вопрос исполнителя".to_owned()
-        } else {
-            trigger.detail.clone()
-        };
-        (
-            format!(
-                "Как продолжить эту работу? Причина остановки (по словам исполнителя): «{}».",
-                detail
-            ),
-            json!([
-                "Продолжить только уже разрешённую работу",
-                "Не выполнять заблокированное действие и сообщить, что осталось"
-            ]),
-        )
-    } else {
-        (
-            format!(
-                "How should this work continue? The worker reported this blocker: “{}”.",
-                trigger.detail
-            ),
-            json!([
-                "Continue only with work already authorized",
-                "Skip the blocked action and report what remains"
-            ]),
-        )
-    };
-    let options =
-        super::waits::recommended_options(options.as_array().unwrap().clone(), &json!(2), false)?;
-    publish_decision_question_tx(
+    event_tx(
         db,
         task,
-        &trigger,
-        super::waits::QuestionForm {
-            question,
-            description: None,
-            options,
-        },
-        "runtime",
-        Some(reason),
+        "OWNER_DECISION_CONSULTATION_UNRESOLVED",
+        json!({"obstacle":trigger.obstacle,"assignment_ref":trigger.assignment,
+            "node":trigger.node,"reason":reason}),
     )?;
     Ok(true)
 }
@@ -2118,7 +2160,8 @@ pub fn unparked_failures_are_worker_refusals(db: &Connection, task: &str) -> Cor
         if parked.contains(&failed.node) {
             continue;
         }
-        if !classified(db, task, &failed.assignment)?.is_some_and(|c| c["rule"] == "worker_refusal") {
+        if !classified(db, task, &failed.assignment)?.is_some_and(|c| c["rule"] == "worker_refusal")
+        {
             return Ok(false);
         }
         found = true;

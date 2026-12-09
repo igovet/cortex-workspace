@@ -1,6 +1,7 @@
 import { For, Show } from "solid-js";
 import { engineLabel, SURFACE_LABELS, type AvailabilityProvider, type AvailabilityWindow, type ModelAvailability, type PaceRow } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
+import { LazyDetails } from "./kit";
 import { availabilityProblems, crossesMidnight, ruleOf, windowProblem, withRule, type RulePatch, type RuleScope } from "./availability-rules";
 import { Bar, Shell, useReadOnly } from "./orch-shared";
 import { Err, SetH, Srow, Sw } from "./settings-kit";
@@ -81,15 +82,14 @@ export function Availability() {
           <section class="set-grp" aria-label={providerName(provider)}>
             <SetH title={providerName(provider)} count={provider.models.length} />
             <div class="surface"><Rule scope="provider" target={provider.provider} label={providerName(provider)} /></div>
-            <details class="set-adv">
-              <summary>Models of {providerName(provider)}</summary>
+            <LazyDetails class="set-adv" summary={<summary>Models of {providerName(provider)}</summary>}>
               <For each={provider.models}>{model =>
                 <div class="surface" role="group" aria-label={model.model}>
                   <Srow t={<span class="mono">{model.model}</span>} d={model.open ? undefined : "Closed now: outside its hours."} />
                   <Rule scope="model" target={`${provider.engine}/${model.model}`} label={model.model} unlimitedNote="Only this model has no usage limit." />
                 </div>
               }</For>
-            </details>
+            </LazyDetails>
           </section>
         }</For>
         <Show when={!view()!.providers.length}><p role="status">No enabled provider or model has been observed on this machine yet.</p></Show>

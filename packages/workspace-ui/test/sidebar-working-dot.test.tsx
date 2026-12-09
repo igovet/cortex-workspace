@@ -44,6 +44,19 @@ describe("selector", () => {
   });
 });
 
+it("uses the board's checkout wait even when a late worker read still shows activity", () => {
+  const wait = task({ warnings: ["waiting_for_files"], filesWait: { message: "Waiting for files", workContinues: false } });
+  const state = world(wait);
+  state.workers = [{ id: "w", taskId: "t", executionId: "e", status: "working" } as WorkspaceState["workers"][number]];
+  const current = () => buildIndex(state, Date.now()).views[0];
+  expect(current().running).toBe(1);
+  expect(current().fact.text).toBe("Waiting for files");
+  expect(sideWord(current())).toBe("Waiting");
+  // Hosts without the optional board field still use their last observed worker state.
+  delete wait.filesWait!.workContinues;
+  expect(sideWord(current())).toBe("Working");
+});
+
 async function show(state: WorkspaceState) {
   const s = scriptedPort({ capabilities: { everything: true, operations: [] } });
   history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/p/p`);

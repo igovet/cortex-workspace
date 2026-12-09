@@ -5387,11 +5387,22 @@ fn window_around(epoch: f64, from: i64, to: i64) -> Value {
     json!({"start":clock_text(now + from),"end":clock_text(now + to)})
 }
 fn write_availability(f: &Fixture, rules: Value) {
-    f.write("config/cortex/model-availability.json", &json!({"rules":rules}));
+    f.write(
+        "config/cortex/model-availability.json",
+        &json!({"rules":rules}),
+    );
 }
 fn worker_engine(f: &Fixture, epoch: f64) -> Result<String, CoreError> {
-    f.load().unwrap().with_clock(epoch)
-        .choose("worker-planner", &json!({}), &Default::default(), false, None)
+    f.load()
+        .unwrap()
+        .with_clock(epoch)
+        .choose(
+            "worker-planner",
+            &json!({}),
+            &Default::default(),
+            false,
+            None,
+        )
         .map(|r| r.engine().to_owned())
 }
 
@@ -5403,35 +5414,57 @@ fn a_route_outside_its_working_window_is_not_chosen_and_one_inside_is() {
     let baseline = worker_engine(&f, epoch).unwrap();
     // The window of the engine that would win is closed for the next hour: the
     // other engine takes the work, and the menu stops offering the closed one.
-    write_availability(&f, json!([{"scope":"provider","target":baseline,
-        "window":window_around(epoch, 60, 120)}]));
+    write_availability(
+        &f,
+        json!([{"scope":"provider","target":baseline,
+        "window":window_around(epoch, 60, 120)}]),
+    );
     let moved = worker_engine(&f, epoch).unwrap();
     assert_ne!(moved, baseline);
     // Inside its window the same provider is chosen as before.
-    write_availability(&f, json!([{"scope":"provider","target":baseline,
-        "window":window_around(epoch, -60, 60)}]));
+    write_availability(
+        &f,
+        json!([{"scope":"provider","target":baseline,
+        "window":window_around(epoch, -60, 60)}]),
+    );
     assert_eq!(worker_engine(&f, epoch).unwrap(), baseline);
     // A window crossing midnight is judged on the local clock.
-    write_availability(&f, json!([{"scope":"provider","target":baseline,
-        "window":window_around(epoch, 1, 1439)}]));
+    write_availability(
+        &f,
+        json!([{"scope":"provider","target":baseline,
+        "window":window_around(epoch, 1, 1439)}]),
+    );
     assert_ne!(worker_engine(&f, epoch).unwrap(), baseline);
     // A model's own window applies when its provider sets none.
-    let model = if baseline == "codex-acp" { "codex-acp/sol" } else { "claude-agent-acp/sonnet" };
-    write_availability(&f, json!([{"scope":"model","target":model,
-        "window":window_around(epoch, 60, 120)}]));
+    let model = if baseline == "codex-acp" {
+        "codex-acp/sol"
+    } else {
+        "claude-agent-acp/sonnet"
+    };
+    write_availability(
+        &f,
+        json!([{"scope":"model","target":model,
+        "window":window_around(epoch, 60, 120)}]),
+    );
     let model_moved = worker_engine(&f, epoch).unwrap();
     assert_ne!(model_moved, baseline);
     // A provider window outranks the model's.
-    write_availability(&f, json!([
-        {"scope":"model","target":model,"window":window_around(epoch, 60, 120)},
-        {"scope":"provider","target":baseline,"window":window_around(epoch, -60, 60)},
-    ]));
+    write_availability(
+        &f,
+        json!([
+            {"scope":"model","target":model,"window":window_around(epoch, 60, 120)},
+            {"scope":"provider","target":baseline,"window":window_around(epoch, -60, 60)},
+        ]),
+    );
     assert_eq!(worker_engine(&f, epoch).unwrap(), baseline);
     // Every route closed: nothing is selected (no substitute outside any window).
-    write_availability(&f, json!([
-        {"scope":"provider","target":"codex-acp","window":window_around(epoch, 60, 120)},
-        {"scope":"provider","target":"claude-agent-acp","window":window_around(epoch, 60, 120)},
-    ]));
+    write_availability(
+        &f,
+        json!([
+            {"scope":"provider","target":"codex-acp","window":window_around(epoch, 60, 120)},
+            {"scope":"provider","target":"claude-agent-acp","window":window_around(epoch, 60, 120)},
+        ]),
+    );
     assert!(worker_engine(&f, epoch).is_err());
 }
 
@@ -5443,8 +5476,11 @@ fn a_pinned_route_outside_its_window_is_refused_not_replaced() {
     f.write("config/cortex/routing.json", &rules);
     let epoch = epoch_now();
     assert_eq!(worker_engine(&f, epoch).unwrap(), "claude-agent-acp");
-    write_availability(&f, json!([{"scope":"provider","target":"claude-agent-acp",
-        "window":window_around(epoch, 60, 120)}]));
+    write_availability(
+        &f,
+        json!([{"scope":"provider","target":"claude-agent-acp",
+        "window":window_around(epoch, 60, 120)}]),
+    );
     assert_eq!(code(worker_engine(&f, epoch)), "pinned_route_unavailable");
 }
 
@@ -5470,7 +5506,10 @@ fn unlimited_routes_take_the_work_only_when_the_plan_cannot_carry_it() {
     // Without any rule the plan-limited Claude route wins this work.
     claude_week(&f, 5.0);
     assert_eq!(worker_engine(&f, epoch).unwrap(), "claude-agent-acp");
-    write_availability(&f, json!([{"scope":"provider","target":"codex-acp","unlimited":true}]));
+    write_availability(
+        &f,
+        json!([{"scope":"provider","target":"codex-acp","unlimited":true}]),
+    );
     // 5% used with two days left: the plan covers the work, so it goes first.
     assert_eq!(worker_engine(&f, epoch).unwrap(), "claude-agent-acp");
     // 90% used with two days left: 10% cannot carry a day at the default share
@@ -5478,15 +5517,27 @@ fn unlimited_routes_take_the_work_only_when_the_plan_cannot_carry_it() {
     claude_week(&f, 90.0);
     assert_eq!(worker_engine(&f, epoch).unwrap(), "codex-acp");
     // The decision says why.
-    let route = f.load().unwrap().with_clock(epoch)
-        .choose("worker-planner", &json!({}), &Default::default(), false, None)
+    let route = f
+        .load()
+        .unwrap()
+        .with_clock(epoch)
+        .choose(
+            "worker-planner",
+            &json!({}),
+            &Default::default(),
+            false,
+            None,
+        )
         .unwrap();
     assert_eq!(route.decision["decided_by"], "plan_pace");
     // Marking the tight plan's own provider unlimited too leaves nothing to ration.
-    write_availability(&f, json!([
-        {"scope":"provider","target":"codex-acp","unlimited":true},
-        {"scope":"provider","target":"claude-agent-acp","unlimited":true},
-    ]));
+    write_availability(
+        &f,
+        json!([
+            {"scope":"provider","target":"codex-acp","unlimited":true},
+            {"scope":"provider","target":"claude-agent-acp","unlimited":true},
+        ]),
+    );
     assert_eq!(worker_engine(&f, epoch).unwrap(), "claude-agent-acp");
 }
 
@@ -5495,7 +5546,10 @@ fn an_observed_heavy_pace_makes_a_comfortable_looking_plan_tight() {
     let f = Fixture::new();
     f.parity();
     let epoch = epoch_now();
-    write_availability(&f, json!([{"scope":"provider","target":"codex-acp","unlimited":true}]));
+    write_availability(
+        &f,
+        json!([{"scope":"provider","target":"codex-acp","unlimited":true}]),
+    );
     // 40% used, two days left: 60% remains, which the default 14% a day covers.
     claude_week(&f, 40.0);
     assert_eq!(worker_engine(&f, epoch).unwrap(), "claude-agent-acp");
@@ -5506,9 +5560,18 @@ fn an_observed_heavy_pace_makes_a_comfortable_looking_plan_tight() {
         let at = epoch - days_ago * 86_400.0;
         json!({"k":"s","t":at,"s":at - 1.0,"c":"cn_claude","w":"seven_day","u":used,"r":reset})
     };
-    let journal = [sample(3.0, 0.0), sample(2.0, 35.0), sample(1.0, 70.0), sample(0.0, 100.0)];
+    let journal = [
+        sample(3.0, 0.0),
+        sample(2.0, 35.0),
+        sample(1.0, 70.0),
+        sample(0.0, 100.0),
+    ];
     let text: Vec<String> = journal.iter().map(Value::to_string).collect();
-    std::fs::write(f.base.join("state/cortex/routing-cost.jsonl"), text.join("\n")).unwrap();
+    std::fs::write(
+        f.base.join("state/cortex/routing-cost.jsonl"),
+        text.join("\n"),
+    )
+    .unwrap();
     assert_eq!(worker_engine(&f, epoch).unwrap(), "codex-acp");
 }
 

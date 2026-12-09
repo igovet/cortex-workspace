@@ -1,5 +1,5 @@
 //! Completed connection/MCP metadata and advisory usage/context producers.
-//! No revalidation write, engine credential read, quota lock, CLI run or authorization.
+//! No revalidation write, quota lock, CLI run or authorization. An OpenKodo cache lookup binds to the currently configured key without exposing it.
 use super::{parse_connections, settings_view, usage_windows, ConfigurationReader, ENGINES};
 use crate::native_routes::{codex_quota_at, read_bytes};
 use cortex_core::{CoreError, CoreResult};
@@ -180,7 +180,21 @@ impl ConfigurationReader {
             };
             usage.push(json!({"id":id,"engine":engine,"windows":windows}));
         }
+        usage.extend(
+            crate::machine::openkodo_usage::targets(&self.environment, registry)
+                .into_iter()
+                .map(|p| p.usage_record(&self.environment.state, now)),
+        );
         json!(usage)
+    }
+    pub(crate) fn openkodo_targets(
+        &self,
+    ) -> CoreResult<Vec<crate::machine::openkodo_usage::Provider>> {
+        let (registry, _) = self.registry_snapshot()?;
+        Ok(crate::machine::openkodo_usage::targets(
+            &self.environment,
+            &registry,
+        ))
     }
     /// Configured Codex or Claude connections of `engine` whose native account
     /// directory verifies (owned `codex-home`/`claude-config`, or the referenced

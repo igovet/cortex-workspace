@@ -17,7 +17,7 @@ import { CHECK_ICON } from "./worker";
 
 export type WsDialog =
   | { kind: "edit-task"; taskId: string }
-  | { kind: "accept"; taskId: string; automaticFinish?: NonNullable<ReturnType<typeof automaticFinishOffer>> }
+  | { kind: "accept"; taskId: string; automaticFinish?: NonNullable<ReturnType<typeof automaticFinishOffer>>; onRecorded?: () => void }
   | { kind: "cortex"; taskId: string }
   | { kind: "clear-legacy-merge"; taskId: string }
   | { kind: "merge"; taskId: string; how: "squash" | "pr" }
@@ -84,7 +84,10 @@ function Accept(props: { d: Of<"accept">; onClose: () => void }) {
     try {
       const result = await ws.run({ type: "accept_result", taskId: props.d.taskId, digest: r().digest, sourceVersion: r().sourceVersion, openChecks: true,
         ...(consent ? { sourceVersion: consent.sourceVersion, automaticFinish: { sprintId: consent.sprintId, targetBranch: consent.targetBranch } } : {}), now: ws.store.clock() });
-      if (result.ok && ws.dialog() === props.d) props.onClose();
+      if (result.ok) {
+        props.d.onRecorded?.();
+        if (ws.dialog() === props.d) props.onClose();
+      }
     } finally { setSending(false); }
   };
   return <>

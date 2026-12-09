@@ -19,9 +19,14 @@ export component KitStackPage inherits Rectangle {
     in property <length> safe-top: Metrics.phone-safe-top;
     in property <length> safe-bottom: Metrics.phone-safe-bottom;
     in property <bool> in-view: true;
+    // A page whose owner draws its own bar as the first child (the shell's phone title
+    // band): no Back and title here, and the content starts under the top safe area.
+    in property <bool> custom-bar: false;
+    // The bar's and the safe areas' colour.
+    in property <brush> bar-background: Theme.sidebar;
     out property <bool> mounted: root.shown || motion.running;
     out property <bool> animating: motion.running;
-    out property <length> bar-height: Metrics.stack-bar-height;
+    out property <length> bar-height: root.custom-bar ? 0px : Metrics.stack-bar-height;
     // The content area between the bar and the bottom safe area.
     out property <length> content-y: root.safe-top + root.bar-height;
     out property <length> content-height: max(0px, root.height - root.content-y - root.safe-bottom);
@@ -63,15 +68,15 @@ export component KitStackPage inherits Rectangle {
             y: 0px;
             width: root.width;
             height: root.safe-top;
-            background: Theme.sidebar;
+            background: root.bar-background;
             accessible-role: none;
         }
-        Rectangle {
+        if !root.custom-bar: Rectangle {
             x: 0px;
             y: root.safe-top;
             width: root.width;
             height: root.bar-height;
-            background: Theme.sidebar;
+            background: root.bar-background;
             accessible-role: none;
             Rectangle {
                 y: parent.height - 1px;
@@ -120,7 +125,7 @@ export component KitStackPage inherits Rectangle {
             y: root.height - root.safe-bottom;
             width: root.width;
             height: root.safe-bottom;
-            background: Theme.sidebar;
+            background: root.bar-background;
             accessible-role: none;
         }
     }

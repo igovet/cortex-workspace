@@ -8,6 +8,7 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+pub(crate) mod recovery_execution;
 const CONSULTATION: &str = "_consultation";
 const RESERVED_ROLES: [&str; 3] = ["code-reviewer", "build-verification", "senior-consultant"];
 pub const PLANNABLE_ROLES: [&str; 2] = ["explorer", "general"];
@@ -205,9 +206,10 @@ pub fn verification(v: &Value) -> CoreResult<Vec<Vec<String>>> {
         .as_array()
         .filter(|a| (1..=16).contains(&a.len()))
         .ok_or(CoreError::Refused("verification_required"))?;
-    commands
-        .iter()
-        .map(|v| {
+    let mut entries = Vec::new();
+    let mut parsed = Vec::with_capacity(commands.len());
+    for (index, v) in commands.iter().enumerate() {
+        let result: CoreResult<Vec<String>> = (|| {
             let a = v
                 .as_array()
                 .filter(|a| (1..=64).contains(&a.len()))
@@ -227,9 +229,21 @@ pub fn verification(v: &Value) -> CoreResult<Vec<Vec<String>>> {
                     Ok(s.to_owned())
                 })
                 .collect()
-        })
-        .collect()
+        })();
+        match result {
+            Ok(argv) => parsed.push(argv),
+            Err(error) => entries.push((index, error.code())),
+        }
+    }
+    if let Some((_, code)) = entries.first() {
+        return Err(CoreError::VerificationEntries {
+            code: *code,
+            entries,
+        });
+    }
+    Ok(parsed)
 }
+
 /// Routing fields a node carries into model/route selection.
 pub const ROUTING_FIELDS: [&str; 5] = [
     "complexity",
@@ -968,7 +982,10 @@ pub fn carry_outcomes(previous: Option<&Value>, plan: &Value) -> CoreResult<Valu
             }
         }
         if let Some(action) = prior.and_then(|outcome| outcome.get("ready_action")) {
-            if fields.get("ready_action").is_some_and(|present| present != action) {
+            if fields
+                .get("ready_action")
+                .is_some_and(|present| present != action)
+            {
                 return refuse("outcome_ready_action_target_changed");
             }
             fields.insert("ready_action".into(), action.clone());
@@ -1235,10 +1252,35 @@ pub fn carried_plan(db: &rusqlite::Connection, task: &str, plan: &Value) -> Core
     carry_outcomes(plan_in_force(db, task)?.as_ref(), plan)
 }
 pub fn validate(plan: &Value) -> CoreResult<Value> {
-    validate_inner(plan, false)
+    validate_inner(plan, false, None)
 }
 
-fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<Value> {
+// Recognize direct instructions to call coordinator-only sprint reads. A
+// worker can still investigate or implement a feature that mentions the tool.
+fn directs_worker_to_sprint_read(objective: &str) -> bool {
+    let tokens: Vec<_> = objective
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|token| !token.is_empty() && !token.eq_ignore_ascii_case("the"))
+        .collect();
+    tokens.windows(2).enumerate().any(|(index, pair)| {
+        let tool = pair[1].rsplit("__").next().unwrap_or(pair[1]);
+        matches!(tool, "sprint_graph" | "sprint_task_result")
+            && ["use", "call", "invoke", "using", "via", "through"]
+                .iter()
+                .any(|verb| pair[0].eq_ignore_ascii_case(verb))
+            && !index.checked_sub(1).is_some_and(|before| {
+                ["not", "never"]
+                    .iter()
+                    .any(|negation| tokens[before].eq_ignore_ascii_case(negation))
+            })
+    })
+}
+
+fn validate_inner(
+    plan: &Value,
+    allow_legacy_verification: bool,
+    prior_plan: Option<&Value>,
+) -> CoreResult<Value> {
     let obj = plan
         .as_object()
         .ok_or(CoreError::Refused("invalid_plan_fields"))?;
@@ -1260,22 +1302,43 @@ fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<V
         return refuse("invalid_plan_fields");
     }
     super::review::private_handoff::validate_plan(plan)?;
-    // Several checks chained in one inline shell script (`cargo check && cargo test`)
-    // are not one verification command: each needs its own argv. Refused with its own
-    // code so the correction names the split, before the generic rule below.
-    if verification(&plan["verification"])?
-        .iter()
-        .any(|argv| super::completion::compound_checks(argv).is_some())
-    {
-        return refuse("verification_compound_command");
+    // Preserve the existing refusal precedence (syntax, compound, trivial), while
+    // reporting independent failures without exposing any command arguments.
+    let parsed = verification(&plan["verification"]);
+    let parse_code = parsed.as_ref().err().map(CoreError::code);
+    if parse_code == Some("verification_required") {
+        return Err(parsed.unwrap_err());
     }
-    // A command that checks nothing (`true`, `echo ...`, `sh -c "exit 0"`) can never
-    // be the verification that lets work complete.
-    if verification(&plan["verification"])?
-        .iter()
-        .any(|argv| super::completion::trivial_command(argv))
-    {
-        return refuse("verification_trivial_command");
+    let commands = plan["verification"].as_array().expect("validated array");
+    let mut entries = Vec::new();
+    for (index, command) in commands.iter().enumerate() {
+        let single = verification(&json!([command]));
+        let reason = match single {
+            Err(error) => Some(error.code()),
+            Ok(argv) if super::completion::compound_checks(&argv[0]).is_some() => {
+                Some("verification_compound_command")
+            }
+            Ok(argv) if super::completion::trivial_command(&argv[0]) => {
+                Some("verification_trivial_command")
+            }
+            Ok(_) => None,
+        };
+        if let Some(reason) = reason {
+            entries.push((index, reason));
+        }
+    }
+    if !entries.is_empty() {
+        let code = parse_code.unwrap_or_else(|| {
+            if entries
+                .iter()
+                .any(|(_, reason)| *reason == "verification_compound_command")
+            {
+                "verification_compound_command"
+            } else {
+                "verification_trivial_command"
+            }
+        });
+        return Err(CoreError::VerificationEntries { code, entries });
     }
     let tasks = plan["tasks"]
         .as_array()
@@ -1358,11 +1421,20 @@ fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<V
                 .as_str()
                 .ok_or(CoreError::Refused("invalid_plan_node"))?,
         )?;
-        if n["objective"]
+        let objective = n["objective"]
             .as_str()
-            .is_none_or(|s| s.is_empty() || s.chars().count() > 8000)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 8000)
+            .ok_or(CoreError::Refused("invalid_node_objective"))?;
+        if directs_worker_to_sprint_read(objective)
+            && !prior_plan.is_some_and(|prior| {
+                prior["tasks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|node| node["id"] == id && node["objective"] == objective)
+            })
         {
-            return refuse("invalid_node_objective");
+            return refuse("worker_requires_coordinator_sprint_read");
         }
         let scopes = n["scope"]
             .as_array()
@@ -1743,7 +1815,7 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
         && old["outcomes"] == carried["outcomes"]
         && old["verification"] == carried["verification"];
     let mut next = super::sprint_planning::validate_plan(db, task, &carried, |plan| {
-        validate_inner(plan, legacy_unchanged)
+        validate_inner(plan, legacy_unchanged, Some(&old))
     })?;
     if next.get("typed_output_bindings").is_none() {
         if let Some(previous) = old.get("typed_output_bindings") {
@@ -1957,7 +2029,10 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
         }
     }
     super::outcome_readiness::invalidate_tx(
-        db, task, &original_plan, args["source_request"].as_str().unwrap_or_default(),
+        db,
+        task,
+        &original_plan,
+        args["source_request"].as_str().unwrap_or_default(),
         &args["invalidate_outcomes"],
     )?;
     let warnings = policy::plan_scope_warnings(db, task, &old)?;
@@ -2160,6 +2235,10 @@ pub fn accept_routed_tx(
         }
         // An open owner decision is asked before the blocked work is planned again.
         super::obstacles::require_owner_question_tx(db, task)?;
+        if let Some(hold) = crate::workspace::worktrees::assignments::hold_submission_tx(db, task)?
+        {
+            return Ok(hold);
+        }
         // Required verification commands (failed checks, an approved stage that missed the
         // goal) are runtime-owned: a plan that leaves one out gets it appended, never refused.
         let mut canonical = canonical.clone();
@@ -2178,11 +2257,11 @@ pub fn accept_routed_tx(
         super::scope_reduction::retain_bindings(db, task, &mut canonical)?;
         // The goal outcomes of the plan in force survive the replan, and a plan whose
         // approved work missed the goal keeps that plan's verification commands.
-        if let Some(previous) = previous {
+        if let Some(previous) = &previous {
             super::scope_reduction::keep_exclusions(db, task, &previous, &canonical)?;
             let previous = match &scope {
                 Some(scope) => super::scope_reduction::without_excluded(&previous, scope),
-                None => previous,
+                None => previous.clone(),
             };
             require_kept_outcomes(&previous, &canonical)?;
             require_verification_order(db, task, &previous, &canonical)?;
@@ -2271,6 +2350,18 @@ pub fn accept_routed_tx(
         // were inserted, including a runtime-added `_consultation` node.
         let mut stored = canonical.clone();
         stored["tasks"] = json!(proposed);
+        let retained = match previous {
+            Some(previous) => {
+                recovery_execution::select(db, task, revision - 1, &previous, &stored)?
+            }
+            None => Default::default(),
+        };
+        if !retained.is_empty() {
+            stored[recovery_execution::KEY] = json!(retained
+                .iter()
+                .map(|(node, result)| (node, &result.source))
+                .collect::<std::collections::BTreeMap<_, _>>());
+        }
         // `review_cycle` restarts with the revision: it numbers this revision's review
         // and fix nodes and bounds its reviews, and every new revision needs its own
         // mandatory review. It is not the review budget: that belongs to the task
@@ -2285,8 +2376,9 @@ pub fn accept_routed_tx(
         db.execute("UPDATE runtime_tasks SET revision=?,plan_json=?,synthesis=NULL,review_cycle=0 WHERE task_id=?",
             (revision,stored.to_string(),task))?;
         for n in &proposed {
+            let retained = n["id"].as_str().and_then(|id| retained.get(id));
             db.execute(
-                "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution','pending',NULL,NULL)",
+                "INSERT INTO runtime_nodes VALUES (?,?,?,?,?,?,?,'execution',?,NULL,?)",
                 (
                     task,
                     revision,
@@ -2295,6 +2387,12 @@ pub fn accept_routed_tx(
                     n["objective"].as_str(),
                     n["dependencies"].to_string(),
                     n["scope"].to_string(),
+                    if retained.is_some() {
+                        "completed"
+                    } else {
+                        "pending"
+                    },
+                    retained.map(|result| result.result.as_str()),
                 ),
             )?;
         }
@@ -2339,6 +2437,9 @@ pub fn accept_routed_tx(
         domain::state_tx(db, task, TaskState::PlanReady, None)?;
         let mut reply = json!({"revision":revision,"state":"PLAN_READY","model_hints":model_hints,
             "question_guidance":"Ask unresolved owner decisions before submitting the plan, while PLANNING, or when the runtime returns the task to RECONCILING."});
+        if !retained.is_empty() {
+            reply["retained_execution"] = json!(retained.keys().collect::<Vec<_>>());
+        }
         if !warnings.is_empty() {
             reply["scope_warnings"] = json!(warnings);
         }

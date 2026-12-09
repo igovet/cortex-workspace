@@ -46,7 +46,8 @@ const LARGE_FOLDER: usize = 1000;
 pub(crate) const HEAVY_FOLDER: usize = 20_000;
 const VISIT_LIMIT: usize = 20_000_000;
 const DEPTH_LIMIT: usize = 12;
-const MARKER: &str = "# Cortex: generated folders ignored by the owner-authorized path-limit recovery";
+const MARKER: &str =
+    "# Cortex: generated folders ignored by the owner-authorized path-limit recovery";
 
 /// What one setup did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -113,7 +114,8 @@ pub(crate) fn generated_folders(root: &Path) -> Vec<String> {
             };
             let path = format!("{rel}/{name}");
             let generated = GENERATED.contains(&name)
-                || (OUTPUT_FOLDERS.contains(&name) && entries_at_least(&entry.path(), LARGE_FOLDER));
+                || (OUTPUT_FOLDERS.contains(&name)
+                    && entries_at_least(&entry.path(), LARGE_FOLDER));
             if generated {
                 found.push(format!("{path}/"));
             } else if depth < DEPTH_LIMIT {
@@ -171,7 +173,15 @@ fn measure(
             continue;
         }
         let mark = found.len();
-        let sub = measure(&entry.path(), &path, depth + 1, skip, threshold, visited, found);
+        let sub = measure(
+            &entry.path(),
+            &path,
+            depth + 1,
+            skip,
+            threshold,
+            visited,
+            found,
+        );
         if found.len() == mark {
             total += sub;
         }
@@ -235,7 +245,14 @@ fn append_rules(file: &Path, rules: &[String]) -> std::io::Result<()> {
 async fn ignored_directories(root: &Path) -> Vec<String> {
     let Ok(out) = native_effects::git_with_limit(
         root,
-        &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
         1024 * 1024,
     )
     .await
@@ -338,10 +355,8 @@ mod tests {
     use super::*;
 
     fn fixture(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "cortex-git-setup-{name}-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("cortex-git-setup-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.txt"), "source").unwrap();
@@ -352,7 +367,11 @@ mod tests {
         std::fs::create_dir_all(root.join("web/node_modules")).unwrap();
         std::fs::write(root.join("web/node_modules/a.js"), "x").unwrap();
         std::fs::create_dir_all(root.join("build")).unwrap();
-        std::fs::write(root.join("build/small.txt"), "kept: a small build folder is source").unwrap();
+        std::fs::write(
+            root.join("build/small.txt"),
+            "kept: a small build folder is source",
+        )
+        .unwrap();
         root
     }
 
@@ -393,19 +412,28 @@ mod tests {
         );
         assert!(root.join(".git").is_dir());
         let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
-        assert!(exclude.contains(MARKER) && exclude.contains("/node_modules/"), "{exclude}");
+        assert!(
+            exclude.contains(MARKER) && exclude.contains("/node_modules/"),
+            "{exclude}"
+        );
         // The tracked tree is untouched: no .gitignore was written.
         assert!(!root.join(".gitignore").exists());
         let digest = native_effects::observe_digest(root.clone()).await.unwrap();
 
         // A repeated request changes nothing.
         let second = run(&root).await.unwrap();
-        assert!(!second.initialized && second.ignored.is_empty(), "{second:?}");
+        assert!(
+            !second.initialized && second.ignored.is_empty(),
+            "{second:?}"
+        );
         assert_eq!(
             std::fs::read_to_string(root.join(".git/info/exclude")).unwrap(),
             exclude
         );
-        assert_eq!(native_effects::observe_digest(root.clone()).await.unwrap(), digest);
+        assert_eq!(
+            native_effects::observe_digest(root.clone()).await.unwrap(),
+            digest
+        );
         drop(limit);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -434,7 +462,11 @@ mod tests {
         let none = heavy_folders_over(&root, &[], 40);
         assert_eq!(
             none,
-            vec!["/data/raw/big/".to_owned(), "/ignored_by_gitignore/".to_owned(), "/spread/".to_owned()],
+            vec![
+                "/data/raw/big/".to_owned(),
+                "/ignored_by_gitignore/".to_owned(),
+                "/spread/".to_owned()
+            ],
             "{none:?}"
         );
         let skipped = heavy_folders_over(&root, &["/ignored_by_gitignore/".to_owned()], 40);
@@ -459,12 +491,20 @@ mod tests {
         files(&root.join("already"), 40);
         std::fs::write(root.join(".gitignore"), "/already/\n").unwrap();
         git_line(&root, &["init", "--quiet"]).await.unwrap();
-        git_line(&root, &["add", "-f", "tracked_heavy/f0"]).await.unwrap();
+        git_line(&root, &["add", "-f", "tracked_heavy/f0"])
+            .await
+            .unwrap();
         // Probe the rule on a lowered threshold through the same building blocks `run` uses.
         let gitignored = ignored_directories(&root).await;
-        assert!(gitignored.contains(&"/already/".to_owned()), "{gitignored:?}");
+        assert!(
+            gitignored.contains(&"/already/".to_owned()),
+            "{gitignored:?}"
+        );
         let found = heavy_folders_over(&root, &gitignored, 30);
-        assert_eq!(found, vec!["/corpus/".to_owned(), "/tracked_heavy/".to_owned()]);
+        assert_eq!(
+            found,
+            vec!["/corpus/".to_owned(), "/tracked_heavy/".to_owned()]
+        );
         assert!(untracked(&root, "/corpus/").await);
         assert!(!untracked(&root, "/tracked_heavy/").await);
         let _ = std::fs::remove_dir_all(&root);
@@ -478,7 +518,9 @@ mod tests {
         files(&root.join("pkg[1]"), 40);
         files(&root.join("loose[1]"), 40);
         git_line(&root, &["init", "--quiet"]).await.unwrap();
-        git_line(&root, &["add", "-f", ":(literal)pkg[1]/f0"]).await.unwrap();
+        git_line(&root, &["add", "-f", ":(literal)pkg[1]/f0"])
+            .await
+            .unwrap();
         assert!(!untracked(&root, "/pkg[1]/").await);
         assert!(untracked(&root, "/loose[1]/").await);
         let _ = std::fs::remove_dir_all(&root);

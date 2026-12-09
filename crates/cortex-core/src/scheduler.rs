@@ -248,6 +248,10 @@ pub trait SchedulingPolicy {
         false
     }
 
+    fn supports_review_worktrees(&self) -> bool {
+        false
+    }
+
     fn supports_shared_file_proposals(&self) -> bool {
         false
     }
@@ -341,7 +345,11 @@ pub fn claim_ready_batch_tx(
     let mut claimed = Vec::new();
     let mut ready = dependency_ready_with_durations(&nodes, stage, &estimates)?;
     if stage == "execution" {
-        let mut reviews = dependency_ready_with_durations(&nodes, crate::lifecycle::outcome_review::STAGE, &estimates)?;
+        let mut reviews = dependency_ready_with_durations(
+            &nodes,
+            crate::lifecycle::outcome_review::STAGE,
+            &estimates,
+        )?;
         reviews.append(&mut ready);
         ready = reviews;
     }
@@ -370,8 +378,13 @@ pub fn claim_ready_batch_tx(
             continue;
         }
         let native = self::policy::NativePolicy::default();
+        let review_checkout = stage == "review"
+            && policy.supports_review_worktrees()
+            && self::policy::review_snapshot_candidate(db, task)?;
         let checkout_supported = stage == "execution"
-            && !nodes.iter().any(|entry| &entry.id == node && entry.stage == crate::lifecycle::outcome_review::STAGE)
+            && !nodes.iter().any(|entry| {
+                &entry.id == node && entry.stage == crate::lifecycle::outcome_review::STAGE
+            })
             && conflict_node.as_ref() != Some(node)
             && policy.supports_assignment_worktrees();
         let retained_checkout = stage == "execution"
@@ -389,7 +402,7 @@ pub fn claim_ready_batch_tx(
         };
         let shared_peer = if checkout_supported
             && !retained_checkout
-            && !matches!(sprint, Admission::Canonical | Admission::Wait(_))
+            && matches!(sprint, Admission::Ordinary | Admission::Isolate)
         {
             crate::workspace::worktrees::assignments::shared_peer(
                 db, task, revision, node, &ready, slots,
@@ -404,10 +417,10 @@ pub fn claim_ready_batch_tx(
                 "SELECT status='running' FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
                 (task, revision, &peer), |row| row.get(0),
             )?;
-            if native.may_claim_with_checkout(db, task, node, true, Some(&peer))?
+            if native.may_claim_with_checkout(db, task, node, Some(&peer))?
                 && (peer_running
                     || policy.may_claim(db, task, &peer)?
-                        && native.may_claim_with_checkout(db, task, &peer, true, Some(node))?
+                        && native.may_claim_with_checkout(db, task, &peer, Some(node))?
                         && !crate::workspace::worktrees::assignments::pending_dependencies(
                             db, task, revision, &peer,
                         )?)
@@ -420,19 +433,71 @@ pub fn claim_ready_batch_tx(
             None
         };
         let mut proposals = Vec::new();
-        let isolated = if retained_checkout {
-            if !native.may_claim_with_checkout(db, task, node, true, None)?
-                || !crate::workspace::worktrees::assignments::checkpoint_claim_ready(
-                    db, task, revision, node,
-                )?
-            {
+        let mut ordinary_isolation = false;
+        let mut dirty_batch = None;
+        let mut retry_checkpoint = None;
+        let isolated = if review_checkout {
+            false
+        } else if retained_checkout {
+            dirty_batch = crate::workspace::worktrees::assignments::retained_dirty_batch(
+                db, task, revision, node,
+            )?;
+            ordinary_isolation = dirty_batch.is_some();
+            let allowed = if ordinary_isolation {
+                native.may_claim_ordinary_isolation(db, task, node)?
+            } else {
+                native.may_claim_with_checkout(db, task, node, None)?
+            };
+            if !allowed {
                 continue;
+            }
+            use crate::workspace::worktrees::assignments::{
+                retry_checkout_checkpoint, RetryCheckout,
+            };
+            match retry_checkout_checkpoint(db, task, revision, node)? {
+                RetryCheckout::Absent => {
+                    if !crate::workspace::worktrees::assignments::checkpoint_claim_ready(
+                        db, task, revision, node,
+                    )? {
+                        continue;
+                    }
+                }
+                RetryCheckout::Blocked => continue,
+                RetryCheckout::Ready(assignment, epoch, checkpoint) => {
+                    retry_checkpoint = Some((assignment, epoch, checkpoint));
+                }
             }
             true
         } else if matches!(sprint, Admission::Wait(_)) {
             continue;
+        } else if matches!(sprint, Admission::Dirty(_)) {
+            if sprint.blocker().is_none() && native.may_claim(db, task, node)? {
+                false
+            } else if checkout_supported
+                && native.may_claim_ordinary_isolation(db, task, node)?
+                && crate::workspace::worktrees::assignments::ordinary_batch_isolation_candidate(
+                    db, task, revision, node,
+                )?
+            {
+                dirty_batch = Some(
+                    sprint::dirty_batch_id(db, task)?
+                        .ok_or(CoreError::Refused("assignment_worktree_revision_changed"))?,
+                );
+                ordinary_isolation = true;
+                true
+            } else if sprint.blocker().is_none() && policy.supports_shared_file_proposals() {
+                proposals = self::policy::proposal_blockers(db, task, revision, node)?;
+                if proposals.is_empty()
+                    || !native.may_claim_with_proposals(db, task, node, &proposals)?
+                {
+                    continue;
+                }
+                false
+            } else {
+                continue;
+            }
         } else if matches!(sprint, Admission::Isolate) && checkout_supported {
-            if !native.may_claim_with_checkout(db, task, node, true, shared_peer.as_deref())? {
+            if !native.may_claim_with_checkout(db, task, node, shared_peer.as_deref())? {
                 continue;
             }
             true
@@ -442,11 +507,21 @@ pub fn claim_ready_batch_tx(
             false
         } else if checkout_supported
             && matches!(sprint, Admission::Ordinary)
-            && native.may_claim_with_checkout(db, task, node, true, None)?
+            && native.may_claim_ordinary_isolation(db, task, node)?
+            && crate::workspace::worktrees::assignments::ordinary_isolation_candidate(
+                db, task, revision, node,
+            )?
+        {
+            ordinary_isolation = true;
+            true
+        } else if checkout_supported
+            && matches!(sprint, Admission::Ordinary)
+            && native.may_claim_with_checkout(db, task, node, None)?
             && crate::workspace::worktrees::assignments::beneficial(db, task, revision, node)?
         {
             true
-        } else if stage == "execution" && conflict_node.as_ref() != Some(node)
+        } else if stage == "execution"
+            && conflict_node.as_ref() != Some(node)
             && policy.supports_shared_file_proposals()
             && matches!(sprint, Admission::Ordinary | Admission::Canonical)
         {
@@ -461,7 +536,7 @@ pub fn claim_ready_batch_tx(
             continue;
         };
         let retry:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=?
-                AND type IN ('ASSIGNMENT_RETRIED','REVIEW_EVIDENCE_RETURNED')
+                AND type IN ('ASSIGNMENT_RETRIED','REVIEW_EVIDENCE_RETURNED','REVIEW_WORKTREE_DEFERRED')
                 AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=?",(task,&node,revision),|r|r.get(0))?;
         let key = format!("runtime:{revision}:{node}:{retry}");
         let assignment = crate::digest(format!("{task}|{channel}|{key}").as_bytes());
@@ -473,19 +548,39 @@ pub fn claim_ready_batch_tx(
             "ASSIGNMENT_CREATED",
             json!({"node":node,"assignment_ref":assignment,"revision":revision}),
         )?;
-        if isolated {
+        if review_checkout {
+            event_tx(
+                db,
+                task,
+                "REVIEW_WORKTREE_SELECTED",
+                json!({"node":node,"assignment_ref":assignment,"revision":revision}),
+            )?;
+        } else if isolated {
             event_tx(
                 db,
                 task,
                 "ASSIGNMENT_WORKTREE_SELECTED",
                 json!({"node":node,"assignment_ref":assignment,"revision":revision,
-                    "shared_peer_node":shared_peer}),
+                    "shared_peer_node":shared_peer,"ordinary_isolation":ordinary_isolation,
+                    "sprint_dirty_batch":dirty_batch}),
             )?;
         }
         if !proposals.is_empty() {
             self::policy::retain_proposal_scope(db, task, revision, node, &assignment, &proposals)?;
         }
         self::policy::peer_yield::claimed_tx(db, task, &node, &assignment)?;
+        if let Some((predecessor, epoch, checkpoint)) = retry_checkpoint {
+            crate::workspace::worktrees::assignments::rebind_checkpoint(
+                db,
+                task,
+                revision,
+                node,
+                &predecessor,
+                &assignment,
+                epoch,
+                &checkpoint,
+            )?;
+        }
         crate::lifecycle::waits::dependency::consume(db, task, revision, &node, &assignment)?;
         claimed.push(assignment);
         slots -= 1;

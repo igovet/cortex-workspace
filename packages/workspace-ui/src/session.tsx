@@ -1,7 +1,7 @@
 import { ProjectCiEvidence } from "./project-release";
 import { ReleaseChecks } from "./release-qualification";
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
-import { capabilityOf, FEATURES, isOpen, type Activity, type Decision, type OwnerHoldAction, type TimelineEntry, type Worker } from "@cortex/workspace-domain";
+import { capabilityOf, FEATURES, isOpen, type Activity, type CommandReceipt, type Decision, type OwnerHoldAction, type TimelineEntry, type Worker } from "@cortex/workspace-domain";
 import { CodeView } from "./code";
 import { archiveRow, daysLeft } from "./archive-model";
 import { ResultChat, type ResultChatTarget } from "./result-questions";
@@ -9,7 +9,7 @@ import { AttachChips, Composer, TaskAttachments } from "./composer";
 import { questionCopy } from "./copy";
 import { useWs } from "./ctx";
 import { Confirmed, createBodyMark, createTicker, ScreenActive } from "./freshness";
-import { A, closePop, Count, createFollow, I, Keyed, Modal, Pop, useWantOverview } from "./kit";
+import { A, closePop, Count, createFollow, I, Keyed, LazyDetails, Modal, Pop, useWantOverview } from "./kit";
 import { ConflictPanel, ReadyPanel } from "./merge";
 import { Answered, QuestionForm, type Ask, type AskAnswer } from "./questions";
 import { taskDraftScope } from "./local-drafts";
@@ -21,13 +21,13 @@ import { inConflict, mergeControls, repoOf, sentence, stale, taskCheckout } from
 import type { Route } from "./router";
 import { age, attemptsSpentOn, automaticFinishTarget, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
 import { inTask } from "./status-text";
-import { attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, type SessionModel } from "./session-model";
+import { dispatchFace, dispatchReason, attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, type SessionModel } from "./session-model";
 import { externalWaiters } from "./session-model";
 import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, type StreamMemory, WaitingIndicator, WorkingIndicator } from "./worker";
 import { TaskOwnerActions } from "./owner-actions";
 import { SpendLine } from "./task-spend";
 import { createOpenState, Fold, TextSteps } from "./feed";
-import { ConversationAttempt, ConversationVerification } from "./conversation-attempt";
+import { ActivityRead, ConversationAttempt, ConversationVerification, createActivityRead } from "./conversation-attempt";
 import "./conversation.css";
 
 import { ResultText, resultPreview } from "./result-text";
@@ -49,6 +49,23 @@ import { SideChat } from "./side-chat";
 import { taskAt, hasTaskPanelDestination, WorkDock, workDockId } from "./work-dock";
 import type { Ws } from "./ctx";
 
+export function coordinatorLinkVisible(atTail: boolean, newerQuestion: boolean, viewportHeight: number, rowOutside: boolean) {
+  return !atTail && !newerQuestion && viewportHeight > 0 && rowOutside;
+}
+
+export function newerRuntimeQuestion(items: string[], indexed: Map<string, TimelineEntry>, id: string, asks: Decision[]) {
+  const coordinatorIndex = items.indexOf(id), coordinator = indexed.get(id);
+  return asks.some(ask => {
+    if (ask.from.trim() !== "runtime") return false;
+    const questionIndex = items.findIndex(key => {
+      const entry = indexed.get(key);
+      return entry?.kind === "decision" && entry.decisionId === ask.id;
+    });
+    if (questionIndex >= 0 && coordinatorIndex >= 0) return questionIndex > coordinatorIndex;
+    return coordinator?.kind !== "cortex" || coordinator.at == null || ask.at == null || ask.at > coordinator.at;
+  });
+}
+
 type TaskRoute = Extract<Route, { name: "task" }>;
 const useTicker = () => {
   const ws = useWs();
@@ -61,7 +78,7 @@ const useTicker = () => {
 export function progressLine(m: SessionModel, includePlan = true) {
   if (m.view.unknown) return "Last recorded activity";
   const now = phases(m).find(p => p.state === "now")?.label.replace(/\s+\d+\/\d+$/, "");
-  const plan = includePlan && m.session.plan && m.planTotal ? `${m.planDone} of ${m.planTotal} steps done` : "";
+  const plan = includePlan && m.planRevision !== undefined && m.planTotal ? `${m.planDone} of ${m.planTotal} steps done` : "";
   return [now ?? m.view.fact.text, plan].filter(Boolean).join(", ");
 }
 
@@ -73,6 +90,7 @@ function resultHeld(m: SessionModel, pending: boolean): string | null {
   if (m.mode === "stopping") return "The stop is not confirmed yet";
   // Only work that runs says so. A task held for the owner's message (an interrupted turn, a stop) runs nothing.
   if (workingNow(m)) return "Work is running";
+  if (m.view.waitFact) return m.view.waitFact.text;
   if (m.mode === "live") return "Waiting for your message";
   return null;
 }
@@ -174,7 +192,41 @@ function PlanStepReader(props: { m: SessionModel; index: number | undefined; onC
   </Modal>;
 }
 
+type PlanDetail = NonNullable<SessionModel["session"]["plan"]>;
+const withPlan = (m: SessionModel, plan: PlanDetail): SessionModel => ({ ...m, session: { ...m.session, plan } });
+
+function PlanRead(props: { m: SessionModel; children: (plan: Accessor<PlanDetail>) => JSX.Element }) {
+  const ws = useWs();
+  return <Show when={props.m.view.task.workerPlanSummary} fallback={
+    <Show when={props.m.session.plan}>{props.children}</Show>
+  }>
+    <Show when={props.m.planRevision?.toString()} keyed>{revision =>
+      <RemotePlanRead taskId={props.m.view.id} revision={Number(revision)} done={props.m.planDone} workers={props.m.workers} read={ws.store.readTaskPlan}>
+        {props.children}
+      </RemotePlanRead>}
+    </Show>
+  </Show>;
+}
+
+function RemotePlanRead(props: {
+  taskId: string; revision: number; done: number; workers: Worker[];
+  read: ((taskId: string) => Promise<PlanDetail | null>) | undefined;
+  children: (plan: Accessor<PlanDetail>) => JSX.Element;
+}) {
+  const assignments = createMemo(() => props.workers.filter(w => w.node && !w.stale).map(w => w.id).join("\0"));
+  const read = createActivityRead(async () => {
+    const plan = await props.read?.(props.taskId);
+    if (!plan || plan.revision !== props.revision) throw new Error("Plan revision changed.");
+    return plan;
+  }, () => false, () => `${props.done}:${assignments()}`);
+  return <ActivityRead read={read} label="Loading plan…" failure="Plan could not be loaded.">{props.children}</ActivityRead>;
+}
+
 function Plan(props: { m: SessionModel }) {
+  return <PlanRead m={props.m}>{plan => <PlanBody m={withPlan(props.m, plan())} />}</PlanRead>;
+}
+
+function PlanBody(props: { m: SessionModel }) {
   const worker = (id: string | null) => props.m.workers.find(w => w.id === id);
   const plan = () => props.m.session.plan!;
   const [detail, setDetail] = createSignal<number>();
@@ -202,29 +254,35 @@ function Plan(props: { m: SessionModel }) {
  */
 function PlanMenu(props: { m: SessionModel }) {
   const menu = () => `m-plan-${props.m.view.id}`;
-  const plan = () => props.m.session.plan!;
-  const [detail, setDetail] = createSignal<number>();
+  const [detail, setDetail] = createSignal<{ index: number; plan: PlanDetail }>();
   let trigger: HTMLButtonElement | undefined;
-  const summary = () => `Plan r${plan().revision}, ${props.m.planDone} of ${props.m.planTotal} done`;
+  const summary = () => `Plan r${props.m.planRevision}, ${props.m.planDone} of ${props.m.planTotal} done`;
   // Focus returns to the plan button, which stays in place, when the step dialog closes.
-  const open = (index: number, el: Element) => { trigger?.focus({ preventScroll: true }); closePop(el); setDetail(index); };
+  const open = (index: number, plan: PlanDetail, el: Element) => {
+    setDetail({ index, plan });
+    trigger?.focus({ preventScroll: true });
+    closePop(el);
+  };
+  createEffect(on(() => props.m.planRevision, () => setDetail(undefined), { defer: true }));
   return <>
     <button type="button" ref={trigger} class="btn btn-sm ws-plan-fab" popovertarget={menu()} aria-haspopup="dialog" aria-label={summary()} data-tooltip={summary()}>
       <I n="list" s={14} /><span class="ws-plan-fab-label">Plan</span><span class="tnum ws-plan-fab-count">{props.m.planDone}/{props.m.planTotal}</span>
     </button>
-    <Pop id={menu()} class="pop-up ws-plan-pop" align="up" label="Task plan">
-      <div class="wt-h"><I n="list" s={14} class="faint" />Plan r{plan().revision}<span class="r tnum">{props.m.planDone} of {props.m.planTotal} done</span></div>
+    <Pop lazy id={menu()} class="pop-up ws-plan-pop" align="up" label="Task plan">
+      <div class="wt-h"><I n="list" s={14} class="faint" />Plan r{props.m.planRevision}<span class="r tnum">{props.m.planDone} of {props.m.planTotal} done</span></div>
+      <PlanRead m={props.m}>{plan => <>
       <Show when={plan().note}><p class="ws-plan-pop-note">{plan().note}</p></Show>
       <ol class="ws-plan-pop-list"><For each={plan().nodes}>{(n, i) => {
         const f = () => planStepFace(planWorker(props.m, n));
-        return <li><button type="button" class="ws-plan-pop-step" aria-haspopup="dialog" onClick={e => open(i(), e.currentTarget)}>
+        return <li><button type="button" class="ws-plan-pop-step" aria-haspopup="dialog" onClick={e => open(i(), plan(), e.currentTarget)}>
           <span class="ws-plan-pop-number tnum" aria-hidden="true">{i() + 1}</span>
           <span class="ws-plan-pop-title">{briefLine(n.title, 140)}</span>
           <span class={`st ${f().tone}`}><I n={f().icon} s={12} class={f().spin ? "spin" : undefined} />{f().text}</span>
         </button></li>;
       }}</For></ol>
+      </>}</PlanRead>
     </Pop>
-    <PlanStepReader m={props.m} index={detail()} onClose={() => setDetail(undefined)} />
+    <Show when={detail()}>{step => <PlanStepReader m={withPlan(props.m, step().plan)} index={step().index} onClose={() => setDetail(undefined)} />}</Show>
   </>;
 }
 
@@ -254,7 +312,7 @@ function WorkerPicker(props: { m: SessionModel; now: number; pick: string; onPic
   const ws = useWs();
   const menu = () => `m-worker-pick-${props.m.view.id}`;
   const verification = () => verificationFace(props.m);
-  const current = () => props.pick === CORTEX ? "Coordinator" : props.pick === VERIFICATION ? "Runtime verification" : (() => { const w = props.m.workers.find(x => x.id === props.pick); return w ? workerLabel(w) : "Worker"; })();
+  const current = () => props.pick === CORTEX ? "Coordinator" : props.pick === VERIFICATION ? "Runtime verification" : (() => { const w = props.m.workers.find(x => x.id === props.pick); return w ? workerLabel(w) : props.m.archivedDispatches.get(props.pick)?.roleLabel ?? "Worker"; })();
   const choose = (key: string, el: Element) => { closePop(el); props.onPick(key); };
   const Row = (p: { key: string; icon: string; spin?: boolean; tone: string; title: string; state: string; line?: string; route?: string | null; elapsed?: string; brief?: string }) => <li class="wp-item">
     <button type="button" class="wp-open" data-worker={p.key} aria-current={props.pick === p.key ? "true" : undefined} aria-label={`${p.title}, ${p.state}. Open its activity`} onClick={e => choose(p.key, e.currentTarget)}>
@@ -264,13 +322,13 @@ function WorkerPicker(props: { m: SessionModel; now: number; pick: string; onPic
         <span class="wp-meta"><Show when={p.route}><span class="route">{p.route}</span></Show><Show when={p.elapsed}><span class="el">{p.elapsed}</span></Show></span></span>
       <Show when={props.pick === p.key}><I n="check" s={14} class="wp-on" /></Show>
     </button>
-    <Show when={p.brief && p.brief.trim().length > (p.line?.length ?? 0)}><details class="wp-brief"><summary>Full brief</summary><div class="wp-brief-text">{p.brief}</div></details></Show>
+    <Show when={p.brief && p.brief.trim().length > (p.line?.length ?? 0)}><LazyDetails class="wp-brief" summary={<summary>Full brief</summary>}><div class="wp-brief-text">{p.brief}</div></LazyDetails></Show>
   </li>;
   return <div class="ws-worker-picker">
     <button type="button" class="btn ws-worker-picker-btn" popovertarget={menu()} aria-haspopup="dialog" aria-label={`Worker: ${current()}. Change`}>
       <I n="users" s={14} /><span class="wp-cur trunc">{current()}</span><I n="chevron-down" s={12} />
     </button>
-    <Pop id={menu()} class="ws-worker-pop" label="Choose a worker" ref={el => el.addEventListener("toggle", e => { if ((e as ToggleEvent).newState === "open") el.querySelector("[aria-current]")?.scrollIntoView?.({ block: "nearest" }); })}>
+    <Pop lazy id={menu()} class="ws-worker-pop" label="Choose a worker" ref={el => el.addEventListener("toggle", e => { if ((e as ToggleEvent).newState === "open") el.querySelector("[aria-current]")?.scrollIntoView?.({ block: "nearest" }); })}>
       <div class="wp-h"><span>Workers</span><button type="button" class="ib" popovertarget={menu()} popovertargetaction="hide" aria-label="Close workers"><I n="x" s={14} /></button></div>
       <ul class="wp-list" aria-label="Workers">
         <For each={props.m.workers.map(w => w.id)}>{id => <Show when={props.m.workers.find(w => w.id === id)}>{w => {
@@ -279,6 +337,11 @@ function WorkerPicker(props: { m: SessionModel; now: number; pick: string; onPic
             line={briefLine(w().waitsFor ? `Waits for ${w().waitsFor}` : isFinished(w()) ? (w().result?.summary ?? w().goal) : (w().now ?? w().goal))}
             route={ws.route(w().route)} elapsed={duration(elapsedOf(w(), props.now))} brief={w().goal} />;
         }}</Show>}</For>
+        <For each={[...props.m.archivedDispatches.values()].reverse()}>{row =>
+          <Row key={row.workerId} icon={dispatchFace(row).icon} tone={dispatchFace(row).tone}
+            title={row.roleLabel ?? "Worker"} state={dispatchFace(row).label} line={dispatchReason(row)}
+            route={ws.route(row.route ?? null)} elapsed={row.at == null ? undefined : clock(row.at)} />}
+        </For>
         <Row key={VERIFICATION} icon={verification().icon} spin={verification().spin} tone={verification().tone} title="Runtime verification" state={verification().label} line="Automatic, not a worker" />
       </ul>
     </Pop>
@@ -309,7 +372,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
   const teamCount = () => inProgress() ? `${working()} of ${props.m.workers.length}` : workersOutcome(props.m.workers, 0).replace(/^0 active, /, "");
   const teamSummary = () => `Workers: ${teamCount()}${inProgress() ? " working" : ""}`;
   const hasWorkers = () => ids().length > 0;
-  const hasPlan = () => !!props.m.session.plan && props.m.planTotal > 0;
+  const hasPlan = () => props.m.planRevision !== undefined && props.m.planTotal > 0;
   const menuLabel = () => hasWorkers() ? "All workers" : "Task plan";
   const menuIcon = () => hasWorkers() ? "users" : "list";
   const [stopping, setStopping] = createSignal<{ worker: Worker; item: Activity } | null>(null);
@@ -340,10 +403,10 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
         <I n={menuIcon()} s={14} /><Show when={hasWorkers()} fallback={<span>Plan</span>}><span class="tnum"><span class="ws-sr">Workers: </span>{teamCount()}<Show when={inProgress()}><span class="ws-sr"> working</span></Show></span></Show><Show when={planning()}><I n="chevron-down" s={12} /></Show>
       </button></Show>
     </div>
-    <Show when={planning()}><Pop id={menu()} class="pop-up ws-team-pop" align="right" label={menuLabel()}>
+    <Show when={planning()}><Pop lazy id={menu()} class="pop-up ws-team-pop" align="right" label={menuLabel()}>
       <div class="wt-h"><I n={menuIcon()} s={14} class="faint" />{hasWorkers() ? "Workers" : "Task plan"}<span class="r">{where()}<Show when={props.m.view.task.checkout.branch}>, <span class="mono">{props.m.view.task.checkout.branch}</span></Show></span></div>
       <Show when={hasPlan()}>
-        <details class="ws-team-plan" open><summary><I n="list" s={14} class="faint" />Plan r{props.m.session.plan!.revision}<span class="r">{props.m.planDone} of {props.m.planTotal} done</span></summary><Plan m={props.m} /></details>
+        <LazyDetails class="ws-team-plan" open summary={<summary><I n="list" s={14} class="faint" />Plan r{props.m.planRevision}<span class="r">{props.m.planDone} of {props.m.planTotal} done</span></summary>}><Plan m={props.m} /></LazyDetails>
       </Show>
       <Show when={hasWorkers()}>
         <div class="ws-team-list" role="tablist" aria-orientation="vertical" aria-label="Workers">
@@ -360,18 +423,58 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
   </Show>;
 }
 
+type DecisionResponse<A> =
+  | { phase: "sending" | "recorded"; action: A }
+  | { phase: "refused" | "uncertain"; action: A; message: string };
+
+function decisionResponses<A>() {
+  const [responses, setResponses] = createSignal(new Map<string, DecisionResponse<A>>());
+  const remember = (key: string, response: DecisionResponse<A>) => setResponses(prior => new Map(prior).set(key, response));
+  const send = (key: string, action: A, dispatch: () => Promise<CommandReceipt>) => {
+    remember(key, { phase: "sending", action });
+    void dispatch().then(receipt => {
+      // A projection may have confirmed this response before its own reply arrived.
+      if (responses().get(key)?.phase === "recorded") return;
+      if (receipt.ok) remember(key, { phase: "recorded", action });
+      else remember(key, { phase: receipt.outcome === "unknown_outcome" ? "uncertain" : "refused", action, message: receipt.message });
+    }, () => {
+      if (responses().get(key)?.phase !== "recorded") remember(key, { phase: "uncertain", action, message: "Could not confirm the response. It was not sent again." });
+    });
+  };
+  return { get: (key: string) => responses().get(key), remember, send };
+}
+
 const decisionBlocked = (m: SessionModel, d: Decision) => d.unavailable ?? (d.suspended ? "Resume the task first" : undefined) ?? (m.mode === "paused" ? "Resume the task first" : m.mode === "live" ? undefined : "This task cannot take an answer now");
 
 /** A permission asks one thing at a time. A settled decision reads as what was asked and what was said. */
-function DecisionCard(props: { m: SessionModel; d: Decision; now: number }) {
+function DecisionCard(props: { m: SessionModel; d: Decision; now: number; responses: ReturnType<typeof decisionResponses<string>> }) {
   const ws = useWs();
-  const blocked = () => decisionBlocked(props.m, props.d);
-  // A runtime permission decision answers with one of its own two options; the label is the answer text.
+  const responses = props.responses;
+  const key = () => {
+    const { id, draftBinding: b, text, options } = props.d;
+    return JSON.stringify([props.m.view.id, id, b?.executionId, b?.sessionId, b?.ownerEpoch, b?.requirementRevision, text, options]);
+  };
+  const response = () => responses.get(key());
+  const blocked = () => {
+    const r = response();
+    return decisionBlocked(props.m, props.d) ?? ws.gate("answer_decision") ??
+      (r?.phase === "sending" ? "Sending the answer…" : r?.phase === "uncertain" ? r.message : r?.phase === "recorded" ? "Answer recorded" : undefined);
+  };
+  const responseNote = () => {
+    const r = response();
+    return r?.phase === "refused" || r?.phase === "uncertain" ? <div class="cap st-bad ws-dc-note" role="alert">{r.message}</div>
+      : r?.phase === "sending" ? <div class="cap muted ws-dc-note" role="status">Sending the answer…</div> : null;
+  };
+  // A runtime permission decision answers with one of its own two options; the label is the wire answer text.
   const option = (label: string) => props.d.options.find(o => o.label === label)?.optionId ?? null;
-  const answer = (text: string, optionId: string | null) => { if (!blocked()) ws.run({ type: "answer_decision", taskId: props.m.view.id, decisionId: props.d.id, answer: text, optionId, now: ws.store.clock() }); };
+  const answer = (text: string, optionId: string | null, recorded: string = text) => {
+    if (blocked()) return;
+    const taskId = props.m.view.id, decisionId = props.d.id;
+    responses.send(key(), recorded, () => ws.run({ type: "answer_decision", taskId, decisionId, answer: text, optionId, now: ws.store.clock() }));
+  };
   const waited = () => props.d.at === null ? "" : `waiting ${age(props.d.at, props.now)}`;
   const p = () => props.d.permission;
-  const closeWhy = () => closeBlocked(props.m);
+  const closeWhy = () => response()?.phase === "sending" ? "Sending the answer…" : closeBlocked(props.m);
   // The task planning a sprint closes with its sprint's planning, never on its own.
   const planning = usePlanningSprint();
   return <Switch>
@@ -381,6 +484,7 @@ function DecisionCard(props: { m: SessionModel; d: Decision; now: number }) {
     <Match when={props.m.view.task.closedAs === "unconfirmed"}>
       <div class="answered"><I n="eye" s={14} /><span class="grow">{p() ? permissionLine(props.d) : props.d.text}</span><span class="faint">Kept on record; no answer needed</span></div>
     </Match>
+    <Match when={response()?.phase === "recorded" && response()}>{r => <Answered question={p() ? permissionLine(props.d) : props.d.text} answer={r().action} pending={false} />}</Match>
     <Match when={p()}>{perm => <div class="dc" id={`decision-${props.d.id}`} role="group" aria-label={`Permission asked by ${props.d.from ? roleDisplay(props.d.from) : "a worker"}`}>
       <div class="dc-h"><I n="shield" s={14} />Permission<Show when={props.d.from}><span class="muted">Asked by {roleDisplay(props.d.from)}</span></Show><span class="r">{waited()}</span></div>
       <div class="dc-q">{permissionLine(props.d)}</div>
@@ -400,9 +504,10 @@ function DecisionCard(props: { m: SessionModel; d: Decision; now: number }) {
         <pre class="mono ws-task-proposal" aria-label="Exact task proposal" tabIndex={0}>{perm().why}</pre>
         <div class="cap muted ws-dc-note">Allow once approves these changes only. If the draft or sprint changes before saving, nothing is applied.</div>
       </Show>
+      {responseNote()}
       <div class="ws-dc-acts">
-        <button type="button" class="btn btn-line btn-sm" aria-disabled={blocked() ? "true" : undefined} data-why={blocked()} {...ws.needs("answer_decision")} onClick={() => answer("Deny", option("Deny"))}>Deny</button>
-        <button type="button" class="btn btn-primary btn-sm" aria-disabled={blocked() ? "true" : undefined} data-why={blocked()} {...ws.needs("answer_decision")} onClick={() => answer("Allow once", option("Allow once"))}>Allow once</button>
+        <button type="button" class="btn btn-line btn-sm" aria-disabled={blocked() ? "true" : undefined} data-why={blocked()} onClick={() => answer("Deny", option("Deny"), "Denied")}>Deny</button>
+        <button type="button" class="btn btn-primary btn-sm" aria-disabled={blocked() ? "true" : undefined} data-why={blocked()} onClick={() => answer("Allow once", option("Allow once"), "Allowed once")}>Allow once</button>
         <Show when={props.m.view.task.status !== "done" && !props.m.view.unknown && !planning()}>
           <button type="button" class="btn btn-line btn-sm" aria-disabled={closeWhy() ? "true" : undefined} data-why={closeWhy() ?? undefined} {...ws.needs("close_task")} onClick={() => { if (!closeWhy()) ws.closeTask(props.m.view.id); }}>Close task…</button>
         </Show>
@@ -414,9 +519,10 @@ function DecisionCard(props: { m: SessionModel; d: Decision; now: number }) {
       <Show when={props.d.unavailable}><div class="cap st-warn ws-dc-note">{props.d.unavailable}</div></Show>
       <Show when={blocked() && props.m.mode === "paused"}><div class="cap muted ws-dc-note">Preserved while paused. Resume the task to answer.</div></Show>
       <dl class="kv ws-dc-kv"><dt>Effect</dt><dd>{props.d.effect}</dd><dt>Scope</dt><dd>{props.d.scope}</dd><dt>If you deny</dt><dd>{props.d.ifDenied}</dd></dl>
+      {responseNote()}
       <div class="ws-dc-acts">
-        <button class="btn btn-line btn-sm" aria-disabled={blocked() ? "true" : undefined} data-why={blocked()} {...ws.needs("answer_decision")} onClick={() => answer("You denied this", null)}>Deny</button>
-        <button class="btn btn-primary btn-sm" aria-disabled={blocked() ? "true" : undefined} data-why={blocked()} {...ws.needs("answer_decision")} onClick={() => answer("You allowed once", null)}>Allow once</button>
+        <button class="btn btn-line btn-sm" aria-disabled={blocked() ? "true" : undefined} data-why={blocked()} onClick={() => answer("You denied this", null)}>Deny</button>
+        <button class="btn btn-primary btn-sm" aria-disabled={blocked() ? "true" : undefined} data-why={blocked()} onClick={() => answer("You allowed once", null)}>Allow once</button>
       </div>
     </div></Match>
   </Switch>;
@@ -556,17 +662,21 @@ const ASK_AGENT_TEXT = "Try again from the recorded state. Finish every unfinish
 export function OwnerHoldCard(props: { m: SessionModel; route: TaskRoute }) {
   const ws = useWs();
   const view = () => props.m.view;
-  const hold = () => props.m.open.length ? null : ownerHold(view());
-  // A sent action waits only for the hold it answered: a new hold (another code, reason or consent) offers its actions again.
-  const holdKey = (h: OwnerHold | null) => h ? `${h.holdId ?? ""}|${h.code}|${h.reason}|${h.allowed}|${h.actions.join(",")}` : "";
-  const [sentFor, setSentFor] = createSignal<{ action: string; key: string } | null>(null);
-  const sent = () => { const s = sentFor(); return s && s.key === holdKey(hold()) ? s.action : null; };
-  // A refusal is the answer to this hold: it stays in the card in plain words, and the refused action is not offered
-  // again until the hold changes (a new hold offers its actions again).
-  const [refusedFor, setRefusedFor] = createSignal<{ action: string; key: string; message: string } | null>(null);
-  const refused = () => { const r = refusedFor(); return r && r.key === holdKey(hold()) ? r : null; };
-  const refuse = (action: string, key: string, message: string) => setRefusedFor({ action, key, message });
-  const error = () => refused()?.message ?? null;
+  const hold = () => props.m.open.length || workingNow(props.m) ? null : ownerHold(view());
+  // allowedAt acknowledges the offer; it does not identify a different offer. The queue can
+  // replace the actions under the same holdId (for example with Close only after a refused repair).
+  const holdKey = (h: OwnerHold) => JSON.stringify([view().id, h.source, h.sprintId, h.holdId ?? view().task.executionId, h.code, h.reason, h.actions]);
+  const responses = decisionResponses<OwnerHoldAction>();
+  const response = (h: OwnerHold) => responses.get(holdKey(h));
+  const recorded = (h: OwnerHold) => h.allowed || response(h)?.phase === "recorded";
+  const error = (h: OwnerHold) => {
+    const r = response(h);
+    return r?.phase === "refused" || r?.phase === "uncertain" ? r.message : null;
+  };
+  createEffect(() => {
+    const h = hold();
+    if (h?.allowed && response(h)?.phase !== "recorded") responses.remember(holdKey(h), { phase: "recorded", action: "allow_repair" });
+  });
   const title = (h: OwnerHold) => h.mode === "automatic" ? "Automatic needs your decision" : h.source === "queue" ? "The queue needs your decision" : "This task needs your decision";
   const offer = () => {
     const v = view(), r = v.task.result, branch = automaticFinishTarget(v);
@@ -575,25 +685,31 @@ export function OwnerHoldCard(props: { m: SessionModel; route: TaskRoute }) {
   const needsBranch = () => view().project.hasGit !== false && view().sprint && automaticFinishTarget(view()) === undefined;
   const loading = (a: OwnerHoldAction) => a === "allow_finish" ? (offer() ? null : view().project.hasGit === false ? "Waiting for the project folder result…" : "Waiting for the result and target branch…")
     : a === "accept_result" && !view().task.result ? "Loading the result…" : null;
-  const why = (a: OwnerHoldAction) => (a === "close_as_is" ? closeBlocked(props.m) : loading(a) ?? (sent() === a ? "Sent. Waiting for the queue to act on it…" : null))
-    ?? (refused()?.action === a ? refused()!.message : null);
+  const why = (a: OwnerHoldAction, h: OwnerHold) => {
+    const r = response(h);
+    return recorded(h) ? "Response recorded" : r?.phase === "sending" ? "Sending your decision…"
+      : r?.phase === "uncertain" || (r?.phase === "refused" && r.action === a) ? r.message
+      : a === "close_as_is" ? closeBlocked(props.m) : loading(a);
+  };
   const run = (a: OwnerHoldAction, h: OwnerHold, control: HTMLElement) => {
-    if (why(a)) return;
+    const current = hold();
+    if (!current || holdKey(current) !== holdKey(h) || why(a, current)) return;
     const id = view().id, now = ws.store.clock();
     const key = holdKey(h);
-    const send = (command: Parameters<typeof ws.run>[0]) => {
-      void ws.busy(ws.run(command), control).then(receipt => receipt.ok ? setSentFor({ action: a, key }) : refuse(a, key, receipt.message))
-        .catch(e => refuse(a, key, e instanceof Error ? e.message : "The request could not be sent."));
-    };
+    const send = (command: Parameters<typeof ws.run>[0]) => responses.send(key, a, () => ws.busy(ws.run(command), control));
+    const onRecorded = () => responses.remember(key, { phase: "recorded", action: a });
     switch (a) {
-      case "allow_finish": { const o = offer(); if (o) ws.open({ kind: "accept", taskId: id, automaticFinish: o }); return; }
-      case "accept_result": ws.open({ kind: "accept", taskId: id }); return;
+      case "allow_finish": { const o = offer(); if (o) ws.open({ kind: "accept", taskId: id, automaticFinish: o, onRecorded }); return; }
+      case "accept_result": ws.open({ kind: "accept", taskId: id, onRecorded }); return;
       case "allow_repair": if (h.sprintId) send({ type: "allow_queue_repair", sprintId: h.sprintId, taskId: id, code: h.code, ...(h.holdId ? { holdId: h.holdId } : {}), now }); return;
       case "allow_retries": case "resume_task": send({ type: "continue_task", taskId: id, now }); return;
       case "confirm_and_continue": send({ type: "retry_task", taskId: id, now }); return;
       case "retry": if (h.sprintId) send({ type: "run_sprint", sprintId: h.sprintId, now }); return;
       case "ask_agent": send({ type: "request_changes", taskId: id, text: ASK_AGENT_TEXT, now }); return;
-      case "close_as_is": ws.closeTask(id, undefined, message => refuse(a, key, message)); return;
+      case "close_as_is": ws.closeTask(id, undefined, receipt => {
+        if (receipt.ok) onRecorded();
+        else if (responses.get(key)?.phase !== "recorded") responses.remember(key, { phase: "refused", action: a, message: receipt.message });
+      }); return;
       default: return;
     }
   };
@@ -614,12 +730,14 @@ export function OwnerHoldCard(props: { m: SessionModel; route: TaskRoute }) {
     const needs = NEEDS[p.a];
     return to ? <A class={cls} to={to}>{HOLD_ACTION_LABEL[p.a]}</A>
       : <Show when={p.a === "allow_finish" && needsBranch() && view().sprint} fallback={
-          <button class={cls} {...(needs ? ws.needs(needs) : {})} aria-disabled={why(p.a) ? "true" : undefined} data-why={why(p.a) ?? undefined}
+          <button class={cls} {...(needs ? ws.needs(needs) : {})} aria-disabled={why(p.a, p.h) ? "true" : undefined} data-why={why(p.a, p.h) ?? undefined}
             onClick={e => run(p.a, p.h, e.currentTarget)}>{HOLD_ACTION_LABEL[p.a]}</button>
         }>{sprint => <A class={cls} to={sprintRoute(props.route.machine, sprint())}>Choose a target branch</A>}</Show>;
   };
-  return <Show when={hold()}>{h => <Show when={h().nextActor === "owner"} fallback={
-    <div class="answered ws-hold-quiet" role="status"><I n="loader" s={14} /><span>{h().nextActor === "agent" ? "The agent is fixing this: " : "This continues by itself: "}{sentence(inTask(humanStatus(h().reason)))}</span></div>}>
+  return <Show when={hold()}>{h => <Show when={h().nextActor === "owner" && !recorded(h())} fallback={
+    <div class="answered ws-hold-quiet" role="status"><I n="loader" s={14} /><span>{h().nextActor === "owner"
+      ? h().allowed || response(h())?.action === "allow_repair" ? "You allowed this. The queue acts on it in its next step." : "Response recorded. Waiting for the task to update."
+      : (h().nextActor === "agent" ? "The agent is fixing this: " : "This continues by itself: ") + sentence(inTask(humanStatus(h().reason)))}</span></div>}>
     <section class="chat-review-hold" aria-label="Your decision is needed"><div class="chat-review-box">
       <div class="chat-review-decision" role="status">
         <h3>{title(h())}</h3>
@@ -631,9 +749,9 @@ export function OwnerHoldCard(props: { m: SessionModel; route: TaskRoute }) {
         <Show when={h().actions.includes("allow_finish") && needsBranch()}>
           <p>To allow Automatic to finish, choose the sprint’s target branch and make sure it is checked out in the project folder.</p>
         </Show>
-        <Show when={h().allowed}><p class="cap muted">You allowed this. The queue acts on it in its next step.</p></Show>
+        <Show when={response(h())?.phase === "sending"}><p class="cap muted">Sending your decision…</p></Show>
       </div>
-      <Show when={error()}>{e => <div class="cap st-bad" role="alert">{e()}</div>}</Show>
+      <Show when={error(h())}>{e => <div class="cap st-bad" role="alert">{e()}</div>}</Show>
       <ActionBar place="card">
         <For each={h().actions.filter(a => a !== "close_as_is")}>{(a, i) => <Action a={a} h={h()} primary={i() === 0} />}</For>
         <Show when={h().actions.includes("close_as_is")}><Action a="close_as_is" h={h()} primary={h().actions.length === 1} /></Show>
@@ -649,7 +767,8 @@ export function OwnerHoldCard(props: { m: SessionModel; route: TaskRoute }) {
  */
 export function DeadEndCard(props: { m: SessionModel }) {
   const ws = useWs();
-  const text = () => props.m.open.length || ownerHold(props.m.view)?.nextActor === "owner" || props.m.mode === "unconfirmed" ? null : reviewDeadEnd(props.m.view.task);
+  const text = () => props.m.open.length || workingNow(props.m) || ownerHold(props.m.view)?.nextActor === "owner" || props.m.mode === "unconfirmed"
+    || props.m.view.task.warnings?.includes("owner_question_authoring_pending") ? null : reviewDeadEnd(props.m.view.task);
   const blocked = () => closeBlocked(props.m);
   return <Show when={text()}>{t => <section class="chat-review-hold" aria-label="Your decision is needed">
     <div class="chat-review-decision" role="status">
@@ -759,7 +878,7 @@ export function createPrepended(ids: Accessor<string[]>) {
 /** The workers, results and messages of a started task on screen: not in yet until a facts read for it has arrived. */
 const factsRead = (ws: Ws, m: SessionModel): FirstRead => ({ section: "workers and results",
   state: m.view.task.executionId !== null && ws.store.factsShown(m.view.project.id, m.view.id) === false ? "pending" : "settled" });
-/** The transcript and its decision set must be confirmed together before display. */
+/** A preliminary transcript can display while decision cards await their matching read. */
 export function conversationReads(ws: Ws, m: SessionModel): FirstRead[] {
   const read = conversationReadOf(m.session);
   const unconfirmed = m.view.task.executionId !== null && ws.store.expectsConversationRead && !read;
@@ -845,15 +964,20 @@ function WaitPath(props: { path: string; m: SessionModel }) {
 function FileWaitStatus(props: { m: SessionModel }) {
   const wait = () => props.m.view.filesWait!;
   const paths = () => wait().paths ?? [];
+  const checkoutStage = () => props.m.view.task.warnings?.includes("review_checkout_wait") ? "Independent review"
+    : props.m.view.task.warnings?.includes("verification_checkout_wait") ? "Verification" : undefined;
+  const reason = () => <Show when={wait().link} fallback={wait().text}>{link => <>
+    {link().before}<A class="lnk" to={{ name: "task", machine: props.m.view.machine.id, task: link().taskId }}>{link().title}</A>{link().after}
+  </>}</Show>;
   const [expanded, setExpanded] = createSignal(false);
   return <div class="ws-working ws-waiting ws-file-wait" role="status"><I n="hourglass" s={14} class="st-warn" /><div>
-    <Show when={paths().length > 0} fallback={<Show when={wait().link} fallback={wait().text}>{link => <>
-      {link().before}<A class="lnk" to={{ name: "task", machine: props.m.view.machine.id, task: link().taskId }}>{link().title}</A>{link().after}
-    </>}</Show>}>
-      <strong class="ws-file-wait-heading">Waiting for file access</strong>
-      <div><Show when={wait().holderTitle} fallback="Another task">{title => <Show when={wait().link} fallback={<>The task “{title()}”</>}>
+    <Show when={paths().length > 0} fallback={reason()}>
+      <strong class="ws-file-wait-heading">{checkoutStage() ? checkoutStage() + " is waiting for checkout access" : "Waiting for file access"}</strong>
+      <Show when={checkoutStage()} fallback={<div><Show when={wait().holderTitle} fallback="Another task">{title => <Show when={wait().link} fallback={<>The task “{title()}”</>}>
         {link => <>The task “<A class="lnk" to={{ name: "task", machine: props.m.view.machine.id, task: link().taskId }}>{title()}</A>”</>}
-      </Show>}</Show>{" is using these paths. Work resumes automatically when they’re free."}</div>
+      </Show>}</Show>{" is using these paths. Work resumes automatically when they’re free."}</div>}>
+        <div>{reason()}</div>
+      </Show>
       <div class="ws-file-wait-path"><WaitPath path={paths()[0]} m={props.m} /></div>
       <Show when={paths().length > 1}>
         <details class="ws-file-wait-path" onToggle={event => setExpanded(event.currentTarget.open)}>
@@ -1113,6 +1237,8 @@ export function Conversation(props: {
     return [...grouped.entries()].map(([key, decisions]) => ({ key, decisions }));
   });
   const activeDecisionIds = createMemo(() => new Set(actions().flatMap(group => group.decisions.map(d => d.id))));
+  // A permission moves between current controls and retained history as projections arrive.
+  const permissionResponses = decisionResponses<string>();
   // While a decision waits or work runs, no completed result and no Accept stand beside it: the last one stays as history.
   const held = () => m().view.task.result ? resultHeld(m(), asks().length > 0) : null;
   const hasResultHistory = createMemo(() => props.model()?.session.timeline.some(row => row.kind === "result") === true);
@@ -1158,11 +1284,16 @@ export function Conversation(props: {
   const measureCoordinator = () => {
     const id = latestCoordinator();
     if (!scroller || !id || !asks().length) { setCoordinatorOutside(false); return; }
+    // Do not lead away from the visible tail or from a newer runtime question.
     const row = windowed.row(id);
     const viewport = scroller.getBoundingClientRect(), bounds = row?.getBoundingClientRect();
-    setCoordinatorOutside(viewport.height > 0 && (!bounds || bounds.bottom <= viewport.top || bounds.top >= viewport.bottom));
+    setCoordinatorOutside(coordinatorLinkVisible(
+      scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 1,
+      newerRuntimeQuestion(ids(), entries(), id, asks()), viewport.height,
+      !bounds || bounds.bottom <= viewport.top || bounds.top >= viewport.bottom,
+    ));
   };
-  createEffect(on([latestCoordinator, asks], () => queueMicrotask(measureCoordinator)));
+  createEffect(on([latestCoordinator, asks, ids], () => queueMicrotask(measureCoordinator)));
   const showLatestCoordinator = () => { const id = latestCoordinator(); if (id) windowed.show(id, row => {
     follow.scrollTo(row, "start");
     // Only the sole new tail row is known to have been shown; other unseen rows keep their counter.
@@ -1269,20 +1400,21 @@ export function Conversation(props: {
         <Show when={runtimeVisible()}>
         <Show when={follow.reserving()}><ReserveSkeleton ref={el => (reserve = el)} /></Show>
         <Earlier m={m()} />
-        <Show when={factsReady() && m().view.task.workerPlan && !m().session.timeline.some(entry => entry.kind === "plan")}>
-          <Fold text={`Plan r${m().session.plan!.revision}: ${m().planDone} of ${m().planTotal} done`} open={opened.is("accepted-plan")} onToggle={() => opened.toggle("accepted-plan")}>
+        <Show when={factsReady() && (m().view.task.workerPlan || m().view.task.workerPlanSummary) && !m().session.timeline.some(entry => entry.kind === "plan")}>
+          <Fold text={`Plan r${m().planRevision}: ${m().planDone} of ${m().planTotal} done`} open={opened.is("accepted-plan")} onToggle={() => opened.toggle("accepted-plan")}>
             {() => <Plan m={m()} />}
           </Fold>
         </Show>
         <windowed.Feed onMeasure={syncHistory}>{id => <>{saved?.before(id)}<Switch>
           <Match when={entry(id).kind === "runtime_verification"}>{(() => {
             const row = () => entry(id) as Extract<TimelineEntry, {kind: "runtime_verification"}>;
-            return <ConversationVerification row={row()} commands={m().session.verificationCommands ?? []} taskId={m().view.id}
+            return <ConversationVerification row={row()} commands={m().session.verificationCommands ?? []}
+              summary={m().session.verificationCommands ? undefined : m().session.verificationRuns?.find(run => run.runId === row().runId)} taskId={m().view.id}
               state={opened} />;
           })()}</Match>
           <Match when={entry(id).kind === "worker_attempt"}>{(() => {
             const row = () => entry(id) as Extract<TimelineEntry, {kind: "worker_attempt"}>;
-            return <ConversationAttempt row={row()} worker={attemptWorker(row())}
+            return <ConversationAttempt row={row()} worker={attemptWorker(row())} archived={m().archivedDispatches.get(row().workerId)?.attemptId === row().attemptId}
               taskId={m().view.id} machine={m().view.machine.id} now={props.now} state={opened} />;
           })()}</Match>
           <Match when={entry(id).kind === "result" && !planning()}>{(() => {
@@ -1317,8 +1449,8 @@ export function Conversation(props: {
               </Fold>
             </Show>;
           })()}</Match>
-          <Match when={entry(id).kind === "plan" && factsReady() && m().session.plan}>
-            <Fold text={`Plan r${m().session.plan!.revision}: ${m().planDone} of ${m().planTotal} done`} open={opened.is(id)} onToggle={() => opened.toggle(id)}>{() => <Plan m={m()} />}</Fold>
+          <Match when={entry(id).kind === "plan" && factsReady() && m().planRevision !== undefined}>
+            <Fold text={`Plan r${m().planRevision}: ${m().planDone} of ${m().planTotal} done`} open={opened.is(id)} onToggle={() => opened.toggle(id)}>{() => <Plan m={m()} />}</Fold>
           </Match>
           <Match when={entry(id).kind === "message"}>{(() => {
             const x = () => message((entry(id) as Extract<TimelineEntry, { kind: "message" }>).messageId);
@@ -1329,7 +1461,7 @@ export function Conversation(props: {
           })()}</Match>
           <Match when={entry(id).kind === "decision"}>{(() => {
             const d = () => decision((entry(id) as Extract<TimelineEntry, { kind: "decision" }>).decisionId);
-            return <Show when={d() && !activeDecisionIds().has(d().id)}><DecisionCard m={m()} d={d()} now={props.now} /></Show>;
+            return <Show when={d() && !activeDecisionIds().has(d().id)}><DecisionCard m={m()} d={d()} now={props.now} responses={permissionResponses} /></Show>;
           })()}</Match>
           <Match when={entry(id).kind === "line"}>{(() => {
             const l = () => entry(id) as Extract<TimelineEntry, { kind: "line" }>;
@@ -1370,7 +1502,7 @@ export function Conversation(props: {
           <Show when={keepOwnerActions()}>
           <div class="conversation-actions" hidden={actions().length === 0 && !waiting() && !tailResult()}>
             <Keyed each={actions()} by={group => group.key}>{group =>
-              <Show when={group().decisions[0].kind === "question"} fallback={<DecisionCard m={m()} d={group().decisions[0]} now={props.now} />}>
+              <Show when={group().decisions[0].kind === "question"} fallback={<DecisionCard m={m()} d={group().decisions[0]} now={props.now} responses={permissionResponses} />}>
                 <Questions m={m()} onSubmitting={onSubmitting} asks={group().decisions} now={props.now} />
               </Show>
             }</Keyed>
@@ -1403,7 +1535,7 @@ export function Conversation(props: {
 function WorkerCard(props: { w: Worker; now: number; to: Route; selected: boolean }) {
   const ws = useWs();
   const f = () => workerState(props.w);
-  const line = () => props.w.stopReason ?? (props.w.waitsFor ? `Waits for ${props.w.waitsFor}` : reviewLine(props.w) ?? (isFinished(props.w) ? resultPreview(props.w.result?.summary ?? props.w.goal) : props.w.now ?? props.w.goal));
+  const line = () => props.w.stopReason ?? props.w.result?.blockerDetail ?? (props.w.waitsFor ? `Waits for ${props.w.waitsFor}` : reviewLine(props.w) ?? (isFinished(props.w) ? resultPreview(props.w.result?.summary ?? props.w.goal) : props.w.now ?? props.w.goal));
   const elapsed = () => duration(elapsedOf(props.w, props.now));
   return <A class="wcard" data-worker={props.w.id} role="tab" to={props.to} aria-selected={props.selected ? "true" : "false"}>
     <span class="l1"><span class="ic"><I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} /></span>{workerLabel(props.w)}<span class={`st ${f().tone}`}>{f().label}</span></span>
@@ -1468,6 +1600,16 @@ export function WorkersList(props: { m: SessionModel; now: number; pick: string;
           </Show>
         </>;
       }}</For>
+    </Show>
+    <Show when={props.m.archivedDispatches.size > 0}>
+      <div class="wg">Recorded attempts<Count n={props.m.archivedDispatches.size} /></div>
+      <For each={[...props.m.archivedDispatches.values()].reverse()}>{row =>
+        <A class="wcard" role="tab" to={at(row.workerId)} data-worker={row.workerId} aria-selected={props.pick === row.workerId}>
+          <span class="l1">{row.roleLabel ?? "Worker"}<span class={`st ${dispatchFace(row).tone}`}>{dispatchFace(row).label}</span></span>
+          <Show when={dispatchReason(row)}>{reason => <span class="l2 trunc">{reason()}</span>}</Show>
+          <span class="l3">{row.at == null ? "" : clock(row.at)}</span>
+        </A>}
+      </For>
     </Show>
     <Show when={!props.assignmentsOnly}><WriteDenials m={props.m} /></Show>
   </div>;
@@ -1727,10 +1869,10 @@ export function TaskPage(props: { id: string }) {
               <Match when={tab() === "changes"}><ChangesTab requestChanges={() => { if (ws.compactControls?.()) closeDock(); changeDraft?.(); }} m={m()} route={route()} viewState={changesView} /></Match>
               <Match when={tab() === "code"}><CodeTab m={m()} route={route()} /></Match>
             </Switch></Show>
-            <Show when={shown() && tab() === "chat" && selectedResult()}>{target =>
+            <Show when={shown() && open() && tab() === "chat" && selectedResult()}>{target =>
               <ResultChat target={target} model={model} close={closeDock} stageChange={text => { if (!changeDraft?.(text)) return false; closeDock(); return true; }} generalChat={ws.store.sideChat ? openChat : undefined} />
             }</Show>
-            <SideChat taskId={props.id} defaults={() => taskSettings(m())} dock={{ open: () => tab() === "chat" && !selectedResult(), show: openChat, close: closeDock }} />
+            <SideChat taskId={props.id} defaults={() => taskSettings(m())} dock={{ open: () => open() && tab() === "chat" && !selectedResult(), show: openChat, close: closeDock }} />
           </WorkDock>
         </div>
       </div>
@@ -1747,7 +1889,7 @@ function WorkOverview(props: { model: Accessor<SessionModel>; now: number; route
       <TaskWorkDetails m={props.model()} now={props.now} progress={progressLine(props.model(), false)} roster={
         <button type="button" class="work-fold-link work-dock-roster-open" aria-label="Open worker directory" onClick={props.onRoster}>
           <I n="users" s={14} /><span class="work-fold-label">Workers</span>
-          <span class="work-fold-value">{props.model().workers.length}</span><I n="chevron-right" s={12} />
+          <span class="work-fold-value">{props.model().workers.length + props.model().archivedDispatches.size}</span><I n="chevron-right" s={12} />
         </button>
       } extra={<WriteDenials m={props.model()} />} />
     </Show>
@@ -1798,10 +1940,10 @@ function DockWorkers(props: { model: Accessor<SessionModel>; now: number; route:
       <Show when={directory()} fallback={<WorkOverview model={props.model} now={props.now} route={props.route} onRoster={showDirectory} />}>
         <section class="dock-worker-directory" aria-label="Worker directory">
           <button type="button" class="btn dock-directory-back" aria-label="Back to Work details" onClick={showOverview}><I n="arrow-left" s={14} />Work details</button>
-          <div class="dock-directory-heading"><h2>Workers <span class="tnum">{props.model().workers.length}</span></h2>
+          <div class="dock-directory-heading"><h2>Workers <span class="tnum">{props.model().workers.length + props.model().archivedDispatches.size}</span></h2>
             <p>{workersOutcome(props.model().workers, props.model().active.length)}</p></div>
           <Show when={!first.loading()} fallback={<Skeleton kind="list" label="Loading the workers…" />}>
-            <Show when={!props.model().workers.length}><p class="dock-empty">No workers recorded.</p></Show>
+            <Show when={!(props.model().workers.length + props.model().archivedDispatches.size)}><p class="dock-empty">No workers recorded.</p></Show>
             <WorkersList m={props.model()} now={props.now} pick={lastWorker()} assignmentsOnly />
           </Show>
           <FirstViewNotice view={first} />
@@ -1809,11 +1951,11 @@ function DockWorkers(props: { model: Accessor<SessionModel>; now: number; route:
       </Show>
     }>{id => {
       const label = () => id === CORTEX ? "Coordinator" : id === VERIFICATION ? "Runtime verification"
-        : workerLabel(props.model().workers.find(w => w.id === id) ?? { role: "Worker" });
+        : workerLabel(props.model().workers.find(w => w.id === id) ?? { role: props.model().archivedDispatches.get(id)?.roleLabel ?? "Worker" });
       const loading = () => first.loading() && id !== CORTEX && id !== VERIFICATION;
       return <section class="livepane dock-worker-detail" data-worker-id={id} aria-label={`${label()} activity`} aria-busy={loading() || undefined}>
         <button type="button" class="btn dock-worker-back" onClick={id === VERIFICATION ? showOverview : showDirectory} aria-label={id === VERIFICATION ? "Back to Work details" : "Back to all workers"}>
-          <I n="arrow-left" s={14} />{id === VERIFICATION ? "Work details" : `All ${props.model().workers.length} workers`}
+          <I n="arrow-left" s={14} />{id === VERIFICATION ? "Work details" : `All ${props.model().workers.length + props.model().archivedDispatches.size} workers`}
         </button>
         <Show when={!loading()} fallback={<Skeleton kind="activity" label="Loading activity…" />}>
           <WorkerPane model={props.model} pick={id} now={props.now} positions={positions} />

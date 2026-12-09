@@ -20,11 +20,11 @@ import { capabilitiesWire, flush, scriptedTransport, wireDecision, wireTask } fr
  * (`np1.<limit>.<row>`, `nt1.<limit>.<row>`, `nh.<limit>.<top>.<consumed>`), and a read that names a cursor with another
  * page size is refused with `invalid_cursor`.
  */
-function service(options: { backward?: boolean; earlierDelay?: number; decisions?: WireDecision[]; decisionRevision?: string; resultText?: (params: unknown) => unknown } = {}) {
+function service(options: { backward?: boolean; earlierDelay?: number; decisions?: WireDecision[]; decisionRevision?: string; secondTask?: boolean; resultText?: (params: unknown) => unknown } = {}) {
   const revisions = { history: options.decisionRevision, decisions: options.decisionRevision };
   const cards = options.decisions ?? [];
   const stamped = (revision: string | undefined) => revision === undefined ? {} : { decisionRevision: revision };
-  let version = 1, high = 3, failNext = false, resetNext = false, repeatNext = false, heldReply: Promise<void> | undefined, heldForward: Promise<void> | undefined;
+  let version = 1, high = 3, failNext = false, resetNext = false, repeatNext = false, heldReply: Promise<void> | undefined, heldForward: Promise<void> | undefined, heldDecisions: Promise<void> | undefined;
   const heldEarlier = new Map<string, Promise<void>>();
   const task = () => wireTask({ version: String(version), description: "Index the repository", executionId: "execution", phase: "execution", executionState: "running", runtimeState: "EXECUTING" });
   const rows: Record<string, unknown>[] = [];
@@ -65,10 +65,14 @@ function service(options: { backward?: boolean; earlierDelay?: number; decisions
     "service.capabilities": () => ({ methods: ["native.query", "native.board"], machine: true }),
     "projects.list": () => [{ projectId: "p", displayName: "Project", canonicalRoot: "/p", activation: {} }],
     "capabilities.get": () => capabilitiesWire(["capabilities.get", "project.snapshot", "tasks.create", "tasks.start", "decisions.list", "decisions.answer", "history.page"], options.decisionRevision ? 12 : 11),
-    "native.board": () => envelope({ type: "board", value: { items: [task()], nextCursor: null, highWatermark: String(high) } }),
+    "native.board": () => envelope({ type: "board", value: { items: [task(), ...(options.secondTask ? [{...task(), taskId:"task-2", executionId:"execution-2"}] : [])], nextCursor: null, highWatermark: String(high) } }),
     "native.query": async raw => {
-      const { operation, payload } = raw as { operation: string; payload: { cursor: string | null; limit: number } };
+      const { operation, payload } = raw as { operation: string; payload: { target?: string; cursor: string | null; limit: number } };
       reads.push({ operation, cursor: payload.cursor });
+      if (payload.target === "task-2" && options.secondTask) return envelope({type:"history", value:{
+        items:[{historyId:"b1", sequence:"1", revision:"1", kind:"user", text:"Chat B message", toolStatus:null, recordedAt:at(0), availability:"available"}],
+        nextCursor:null, highWatermark:"1", tailCursor:`nt1.${payload.limit}.0`, ...stamped(revisions.history)
+      }});
       if (operation === "history.earlier") limits.push(payload.limit);
       if (operation === "history.page") {
         forwardLimits.push(payload.limit);
@@ -83,7 +87,7 @@ function service(options: { backward?: boolean; earlierDelay?: number; decisions
       if (payload.cursor && failNext) { failNext = false; throw new Error("Refused: storage_unavailable"); }
       return envelope({ type: "history", value: { ...earlier(payload), ...stamped(revisions.history) } });
     },
-    "decisions.list": () => ({ items: cards, nextCursor: null, highWatermark: "1", ...stamped(revisions.decisions) }),
+    "decisions.list": async () => { if (heldDecisions) await heldDecisions; return { items: cards, nextCursor: null, highWatermark: "1", ...stamped(revisions.decisions) }; },
     "machine.call": raw => {
       const { op, params } = raw as { op: string; params?: unknown };
       if (op === "product.task" && options.resultText) return { ok: true, result: options.resultText(params) };
@@ -111,12 +115,17 @@ function service(options: { backward?: boolean; earlierDelay?: number; decisions
     heldForward = new Promise<void>(resolve => { release = resolve; });
     return release;
   };
+  const holdDecisions = () => {
+    let release!: () => void;
+    heldDecisions = new Promise<void>(resolve => { release = resolve; });
+    return () => { heldDecisions = undefined; release(); };
+  };
   const holdEarlier = (cursor: string) => {
     let release!: () => void;
     heldEarlier.set(cursor, new Promise<void>(resolve => { release = resolve; }));
     return release;
   };
-  return { s, rows, add, at, changed, reads, limits, forwardLimits, refused, holdNext, holdForward, holdEarlier, revisions, cards, fail: () => { failNext = true; }, reset: () => { resetNext = true; },
+  return { s, rows, add, at, changed, reads, limits, forwardLimits, refused, holdNext, holdForward, holdEarlier, holdDecisions, revisions, cards, fail: () => { failNext = true; }, reset: () => { resetNext = true; },
     /** The next earlier read with a cursor names that same cursor as the one before it. */
     repeat: () => { repeatNext = true; } };
 }
@@ -161,6 +170,44 @@ it("opens a 22,000-row conversation on its latest part in a bounded number of re
   await vi.waitFor(() => expect(texts().at(-1)).toBe("Latest words."));
   expect(svc.reads.slice(before).every(r => r.operation === "history.page" && r.cursor?.startsWith("nt1."))).toBe(true);
   expect(session()!.historyEarlier?.state).toBe("available");
+});
+
+it("keeps a newly opened scoped question when an older chat window is published again", async () => {
+  const opening = {executionId:"execution", scope:"retained-assignment", optionsOnly:true, prompt:"Как продолжить после блокировки обязательного переноса?", conversationSequence:"1"};
+  const previous = wireDecision({...opening, decisionId:"previous", conversationTieBreaker:"01", status:"answered", answerText:"Предыдущий ответ", allowedOperations:[]});
+  const current = wireDecision({...opening, decisionId:"current", conversationTieBreaker:"02", options:[
+    {optionId:"keep", label:"Сохранить дерево и продолжить"}, {optionId:"retry", label:"Повторить перенос после исправления"},
+  ]});
+  const svc = service({decisionRevision:"a".repeat(64), decisions:[previous]});
+  let high = "3";
+  svc.s.answers["service.capabilities"] = () => ({methods:["native.query","native.board","native.board.snapshot"], machine:true, nativeTaskDeltas:true});
+  svc.s.answers["native.board.snapshot"] = async () => ({projection:await svc.s.answers["native.board"]!({}), boardProduct:{tasks:{},sprints:[]}});
+  svc.s.answers["decisions.list"] = () => ({items:[...svc.cards], nextCursor:null, highWatermark:high, decisionRevision:svc.revisions.decisions});
+  for (let i = 0; i < 150; i++) {
+    svc.add("assistant", `Reply ${i}.`); svc.add("user", `Message ${i}`);
+  }
+  const port = createRealPort({transport:svc.s.transport, actorId:"owner", registry:true, firstWindow:() => 12});
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/task-1`);
+  const root = document.createElement("div"); document.body.append(root);
+  dispose = render(() => <Workspace port={port} />, root);
+  await vi.waitFor(() => expect(root.textContent).toContain("Message 149"));
+  const frozen = svc.holdNext();
+  try {
+    high = "4";
+    svc.cards.push(current);
+    svc.revisions.decisions = "b".repeat(64);
+    const task = wireTask({version:"2", description:"Index the repository", executionId:"execution", phase:"execution", executionState:"running", runtimeState:"EXECUTING"});
+    svc.s.send({type:"native_delta", projectId:"p", taskChanges:[{taskId:"task-1",history:false,card:true,decisions:true,result:false}],
+      batch:{generation:"g", streamKey:{scope:"project",project_id:"p"}, fromSequence:high, throughSequence:high,
+        changes:[{kind:"task", id:"task-1", baseVersion:"1", newVersion:"2", operation:{type:"upsert",data:{kind:"task_projection",data:task}}}]}});
+    await vi.waitFor(() => expect(root.querySelector("#decision-current")?.textContent).toContain(current.options[0].label));
+    if (!port.loadEarlierHistory) throw new Error("loadEarlierHistory is unavailable");
+    port.loadEarlierHistory("task-1");
+    await vi.waitFor(() => expect(svc.reads.at(-1)?.cursor).toMatch(/^np1/));
+    expect(root.querySelector("#decision-current")?.textContent).toContain(current.options[1].label);
+    expect(root.querySelector("#decision-issue")).toBeNull();
+    expect(root.querySelector("#decision-previous [role=radio]")).toBeNull();
+  } finally { frozen(); }
 });
 
 it("opens a dense conversation on about one screen of its newest entries, then reads the rest in order as it is scrolled up", async () => {
@@ -468,7 +515,7 @@ it("reads a short conversation in one read and shows it exactly as a read from t
   expect(whole.reads.map(r => r.operation)).toEqual(["history.earlier", "history.page"]);
 });
 
-it("keeps the first view loading and recovers the coordinator reply behind worker activity without scrolling", async () => {
+it("shows the owner tail while recovering the coordinator reply behind worker activity without scrolling", async () => {
   const svc = service({ decisionRevision: "a".repeat(64) });
   for (let i = 0; i < 3000; i++) svc.add("user", `Old message ${i}`);
   svc.add("user", "Turn before workers");
@@ -483,15 +530,16 @@ it("keeps the first view loading and recovers the coordinator reply behind worke
   })} />, root);
   try {
     await vi.waitFor(() => expect(svc.reads).toHaveLength(2));
-    expect(root.querySelector(".timeline[aria-busy=true]")).not.toBeNull();
-    expect(root.querySelector(".timeline")?.textContent).not.toContain("Most recent owner message");
+    expect(root.querySelector(".timeline")?.textContent).toContain("Most recent owner message");
+    expect(root.querySelector(".timeline")?.textContent).not.toContain("Reply fragment 349.");
   } finally { release(); }
 
   await vi.waitFor(() => expect(root.querySelector(".timeline .ai")?.textContent).toContain("Reply fragment 349."));
   expect(root.querySelector(".timeline .ai")?.textContent).toContain("Reply fragment 0.");
   expect(root.querySelector(".timeline")?.textContent).toContain("Most recent owner message");
   expect(root.querySelector(".timeline")?.textContent).not.toContain("Old message 0");
-  expect(svc.limits).toEqual([...Array(13).fill(12), ...Array(14).fill(100)]);
+  // Doubling checkpoints may read past the reply but remain within the bounded search.
+  expect(svc.limits).toEqual([...Array(13).fill(12), ...Array(16).fill(100)]);
   expect(svc.reads.every(r => r.operation === "history.earlier")).toBe(true);
 
   const before = svc.reads.length;
@@ -516,8 +564,8 @@ it("keeps the confirmed tail visible while the complete reply loads past the dee
   })} />, root);
   try {
     await vi.waitFor(() => expect(svc.reads).toHaveLength(2));
-    expect(root.querySelector(".timeline[aria-busy=true]")).not.toBeNull();
-    expect(root.querySelector(".timeline")?.textContent).not.toContain("Recent owner message");
+    expect(root.querySelector(".timeline")?.textContent).toContain("Recent owner message 10");
+    expect(root.querySelector(".timeline")?.textContent).not.toContain("Reply fragment 2049.");
   } finally { release(); }
 
   await vi.waitFor(() => expect(root.querySelector(".timeline")?.textContent).toContain("A reply starts in earlier history."));
@@ -573,7 +621,7 @@ it("stops a sparse-history search when its tab closes and resumes the retained c
   } finally { release(); close(); }
 });
 
-it.each([12, 24])("reads past a dense owner tail on a %i-row screen before revealing current history", async screen => {
+it.each([12, 24])("reveals a dense owner tail on a %i-row screen while reading the earlier reply", async screen => {
   const svc = service({ decisionRevision: "a".repeat(64) });
   for (let i = 0; i < 300; i++) svc.add("user", `Old message ${i}`);
   svc.add("assistant", "Retained coordinator reply.");
@@ -586,8 +634,8 @@ it.each([12, 24])("reads past a dense owner tail on a %i-row screen before revea
   })} />, root);
   try {
     await vi.waitFor(() => expect(svc.reads).toHaveLength(2));
-    expect(root.querySelector(".timeline[aria-busy=true]")).not.toBeNull();
-    expect(root.querySelector(".timeline")?.textContent).not.toContain("Latest owner message");
+    expect(root.querySelector(".timeline")?.textContent).toContain(`Latest owner message ${screen - 1}`);
+    expect(root.querySelector(".timeline")?.textContent).not.toContain("Retained coordinator reply.");
   } finally { release(); }
   await vi.waitFor(() => expect(root.querySelector(".timeline .ai")?.textContent).toBe("Retained coordinator reply."));
   expect(root.querySelector(".timeline")?.textContent).toContain(`Latest owner message ${screen - 1}`);
@@ -1097,19 +1145,18 @@ it.each([false, true])("reopens a historical bookmark in a 10,000-row chat with 
   await vi.waitFor(() => expect(texts().at(-1)).toBe("After 9498"), { timeout: 8000 });
   store.rememberConversation("p", "task-1", "execution", following ? undefined : anchor.id);
   close();
-  await vi.waitFor(() => expect(texts()).toEqual([]));
-  expect(session()?.historyRead?.state).toBe("loading");
+  await vi.waitFor(() => expect(texts().length).toBeLessThanOrEqual(300));
+  expect(texts()).toContain(following ? "After 9498" : "Before 450");
+  expect(session()?.historyRead?.state).not.toBe("loading");
 
   const calls = svc.reads.length;
   let reopen = store.interest("p", "facts", "task-1", true);
   try {
     await vi.waitFor(() => expect(texts()).toContain(following ? "After 9498" : "Before 450"), { timeout: 4000 });
     const restoreCalls = svc.reads.slice(calls);
-    // At the latest position, a dense owner-only tail permits one bounded
-    // background probe in addition to the two viewport pages.
-    expect(restoreCalls.length).toBeLessThanOrEqual(following ? 22 : 3);
-    expect(restoreCalls.every(r => r.operation === "history.earlier")).toBe(true);
-    expect(restoreCalls[0].cursor?.startsWith("nt1.") ?? false).toBe(!following);
+    // The retained page is immediately usable; a bounded cursor-based catch-up may run afterward.
+    expect(restoreCalls.length).toBeLessThanOrEqual(1);
+    expect(restoreCalls.every(r => r.operation === (following ? "history.page" : "history.earlier"))).toBe(true);
     expect(session()?.historyEarlier?.state).toBe("available");
     const oldest = texts()[0];
     store.loadEarlierHistory("task-1");
@@ -1120,9 +1167,13 @@ it.each([false, true])("reopens a historical bookmark in a 10,000-row chat with 
       expect(session()?.historyLater?.state).toBe("available");
       const newest = texts().at(-1);
       const unblock = svc.holdForward();
+      const beforeForward = svc.reads.length;
+      let forwardCursor: string | null = null;
       store.loadLaterHistory("task-1");
       try {
-        await vi.waitFor(() => expect(svc.reads.at(-1)).toMatchObject({operation:"history.page"}));
+        await vi.waitFor(() => expect(svc.reads).toHaveLength(beforeForward + 1));
+        expect(svc.reads.at(-1)).toMatchObject({operation:"history.page", cursor:expect.stringMatching(/^nt1\.\d+\.\d+$/)});
+        forwardCursor = svc.reads[beforeForward].cursor;
         reopen();
         reopen = store.interest("p", "facts", "task-1", true);
         await vi.waitFor(() => expect(session()?.historyLater?.state).toBe("available"));
@@ -1132,7 +1183,7 @@ it.each([false, true])("reopens a historical bookmark in a 10,000-row chat with 
       const forwardCalls = svc.reads.length;
       store.loadLaterHistory("task-1");
       await vi.waitFor(() => expect(texts().at(-1)).not.toBe(newest));
-      expect(svc.reads.slice(forwardCalls)).toEqual([{operation:"history.page", cursor:restoreCalls[0].cursor}]);
+      expect(svc.reads.slice(forwardCalls)).toEqual([{operation:"history.page", cursor:forwardCursor}]);
       expect(texts()).toContain("Before 450");
       store.loadLaterHistory("task-1", true);
       await vi.waitFor(() => expect(texts().at(-1)).toBe("After 9498"));
@@ -1256,3 +1307,130 @@ it("joins fourteen fragments at position 64 and places the reply before eight ca
   await vi.waitFor(() => expect(stream.timeline().flatMap(e => e.kind === "decision" ? [e.decisionId] : e.kind === "cortex" ? [e.text] : []))
     .toEqual([parts.join(""), ...ids, "Subsequent reply."]));
 });
+
+it("shows the first page before the backward search finishes", async () => {
+  const svc = service();
+  for (let i = 0; i < 100; i++) svc.add("system", `Display update: ${i}`);
+  svc.add("user", "Visible before scan");
+  const release = svc.holdNext();
+  const { texts } = open(svc.s, () => 20);
+  await vi.waitFor(() => expect(texts()).toContain("Visible before scan"));
+  expect(svc.reads.length).toBeLessThanOrEqual(2);
+  release();
+});
+
+it("renders the initial messages while the decision snapshot is pending", async () => {
+  const card = wireDecision({decisionId:"q", questionId:"q", executionId:"execution", conversationSequence:"1", conversationTieBreaker:"q"});
+  const svc = service({decisionRevision:"a".repeat(64), decisions:[card]});
+  svc.add("user", "Initial message");
+  const release = svc.holdDecisions();
+  const { texts, session } = open(svc.s, () => 20);
+  try {
+    await vi.waitFor(() => expect(texts()).toContain("Initial message"));
+    expect(session()?.decisions).toEqual([]);
+  } finally { release(); }
+  await vi.waitFor(() => expect(session()?.decisions).toHaveLength(1));
+});
+
+it("keeps a cached conversation visible while catching up without serializing its rows on close", async () => {
+  const svc = service({decisionRevision:"a".repeat(64)});
+  for (let i = 0; i < 80; i++) svc.add("user", `Cached message ${i}`);
+  const port = createRealPort({ transport:svc.s.transport, actorId:"owner", registry:true, firstWindow:() => 100 });
+  port.declareConversationViews();
+  const store = createRoot(d => { dispose = d; return createWorkspaceStore(port); });
+  const texts = () => store.state().sessions.find(s => s.taskId === "task-1")?.timeline.flatMap(e => e.kind === "said" ? [e.text] : []) ?? [];
+  const close = store.interest("p", "facts", "task-1", true);
+  await vi.waitFor(() => expect(texts()).toContain("Cached message 79"));
+  const stringify = vi.spyOn(JSON, "stringify");
+  close(); await new Promise<void>(resolve => queueMicrotask(resolve));
+  expect(stringify.mock.calls.some(([value]) => !!value && typeof value === "object" && "historyId" in value)).toBe(false);
+  stringify.mockRestore();
+  const release = svc.holdForward();
+  svc.add("user", "New after return"); svc.changed();
+  const reopen = store.interest("p", "facts", "task-1", true);
+  try {
+    await vi.waitFor(() => expect(svc.reads.some(r => r.operation === "history.page")).toBe(true));
+    expect(texts()).toContain("Cached message 79");
+    expect(texts()).not.toContain("New after return");
+  } finally { release(); }
+  await vi.waitFor(() => expect(texts()).toContain("New after return"));
+  reopen();
+});
+
+it("evicts an oversized full window after appended rows increase its accounted size", async () => {
+  const svc = service({decisionRevision:"a".repeat(64)});
+  svc.add("user", "Initial text");
+  const {store, texts, session} = open(svc.s, PAGE_SCREEN, true);
+  const close = store.interest("p", "facts", "task-1", true);
+  await vi.waitFor(() => expect(texts()).toContain("Initial text"));
+  for (let i = 0; i < 3600; i++) svc.add("user", `large ${i} ` + "x".repeat(400));
+  svc.changed();
+  try {
+    await vi.waitFor(() => expect(texts().some(t => t.startsWith("large 3599 "))).toBe(true), {timeout:10000});
+  } catch (error) {
+    console.info("history-eviction-diagnostic", JSON.stringify({read:session()?.historyRead, rows:texts().length, calls:svc.reads.length, last:svc.reads.at(-1)}));
+    throw error;
+  }
+  close();
+  await vi.waitFor(() => expect(texts().length).toBeLessThanOrEqual(300));
+  expect(texts().some(t => t.startsWith("large 3599 "))).toBe(true);
+  expect(session()?.historyEarlier?.state).toBe("available");
+}, 15000);
+
+it("measures a fragmented cold conversation and a return after switching", async () => {
+  const svc = service({decisionRevision:"a".repeat(64), secondTask:true});
+  for (let i = 0; i < 30; i++) svc.add("assistant", `Answer fragment ${i} `);
+  for (let i = 0; i < 500; i++) svc.add("system", `Display update: service event ${i}: ${"x".repeat(400)}`);
+  svc.add("user", "Last owner message");
+  const port = createRealPort({ transport: svc.s.transport, actorId: "owner", registry: true, firstWindow: () => 20 });
+  port.declareConversationViews();
+  const store = createRoot(d => { dispose = d; return createWorkspaceStore(port); });
+  const root = document.createElement("div"); document.body.append(root);
+  const mountFeed = (id: string, marker: string) => {
+    let firstMs = -1, firstPages = -1;
+    const start = performance.now();
+    const release = store.interest("p", "facts", id, true);
+    const stop = render(() => <div>{(() => {
+      const timeline = store.state().sessions.find(s => s.taskId === id)?.timeline ?? [];
+      if (firstMs < 0 && timeline.some(e => e.kind === "said" && e.text === marker)) {
+        // After the synchronous Solid update has applied to the DOM, before
+        // a timer-based assertion can skew the request count and timing.
+        queueMicrotask(() => {
+          if (firstMs < 0 && root.textContent?.includes(marker)) {
+            firstMs = performance.now() - start; firstPages = svc.reads.length;
+          }
+        });
+      }
+      return timeline.map(e => e.kind === "said" || e.kind === "cortex" ? e.text : "");
+    })()}</div>, root);
+    return {measure: () => ({firstMs, firstPages}), close: () => { release(); stop(); }};
+  };
+  const wait = (text: string) => vi.waitFor(() => expect(root.textContent).toContain(text), {timeout: 10000, interval: 1});
+  const a = mountFeed("task-1", "Last owner message");
+  await wait("Last owner message");
+  await wait("Answer fragment 29");
+  // Exercise an oversized *confirmed* window, rather than switching while a
+  // provisional page is the only thing held by the port.
+  for (let i = 0; i < 2300; i++) svc.add("user", `Large message ${i} ${"x".repeat(400)}`);
+  svc.add("user", "Latest in A");
+  svc.changed();
+  await wait("Latest in A");
+  const beforeSwitch = svc.reads.length;
+  const switchStart = performance.now();
+  a.close();
+  const b = mountFeed("task-2", "Chat B message");
+  await new Promise<void>(resolve => queueMicrotask(resolve));
+  const switchMicrotaskMs = performance.now() - switchStart;
+  await wait("Chat B message");
+  b.close();
+  const returned = mountFeed("task-1", "Latest in A");
+  try {
+    await wait("Latest in A");
+    const reopen = returned.measure();
+    expect(reopen.firstMs).toBeGreaterThanOrEqual(0);
+    console.info("history-perf", JSON.stringify({cold:a.measure(), switchMicrotaskMs,
+      b:{...b.measure(), firstPages:b.measure().firstPages - beforeSwitch},
+      reopen:{...reopen, firstPages:reopen.firstPages - b.measure().firstPages},
+      switchPagesToReturn:reopen.firstPages - beforeSwitch}));
+  } finally { returned.close(); root.remove(); }
+}, 20000);

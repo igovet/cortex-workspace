@@ -1,7 +1,7 @@
 import { taskBranch } from "./task-branch";
-import { externalWaiters } from "./session-model";
+import { externalWaiters, recordedCoordinatorRoute } from "./session-model";
 import { createEffect, createMemo, createSignal, on, Show, type JSX } from "solid-js";
-import { capabilityOf, taskRenamable, type Activity, type Task, type Worker } from "@cortex/workspace-domain";
+import { capabilityOf, taskRenamable, type Activity, type CommandReceipt, type Task, type Worker } from "@cortex/workspace-domain";
 import { asOf, automaticAcceptanceHold, clock, dayClock, engineLimits, humanStatus, nothingToCommit, ownerHold, sameBranch, windowTitle, sprintModeLabel, sprintTitle, type TaskView } from "./selectors";
 import { useWs } from "./ctx";
 import { taskActionsFor } from "./task-actions-model";
@@ -258,7 +258,7 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
     </Show>
     <div class="work-folds">
       {props.roster}
-      <WorkFold defer label={t().result ? `Checks · v${t().result!.version}` : checks().length ? "Worker checks" : "Verification"} icon="check-circle" value={checks().length ? checkSummary() : undefined}
+      <WorkFold label={t().result ? `Checks · v${t().result!.version}` : checks().length ? "Worker checks" : "Verification"} icon="check-circle" value={checks().length ? checkSummary() : undefined}
         tone={reportedChecks().some(c => c.kind !== "manual" && c.outcome === "failed") ? "st-bad" : undefined}>
         <Show when={checks().length}><div class="work-check-source">{t().result ? `Result v${t().result!.version}` : "Worker reports"}</div>
           <CheckRows checks={checks()} all foldPassed />
@@ -271,13 +271,13 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
           <button class="btn btn-line btn-sm ws-mt8" type="button" onClick={() => { if (!ws.panels.terminalOpen()) ws.toggleTerminal(); }}>Open terminal here</button>
         </Show>
       </WorkFold></Show>
-      <WorkFold label="Run details" icon="settings">
+      <WorkFold label="Run details" icon="settings" defer>
         <Show when={m().view.sprint}>{s => <div class="ins-sec"><div class="ins-h"><span>Sprint</span></div>
           <Kv rows={[["Sprint", sprintTitle(s())], ["Run mode", sprintModeLabel[s().runMode]], ["Blocks", `${blocks()} task${blocks() === 1 ? "" : "s"}`]]} /></div>}</Show>
         <div class="ins-sec"><div class="ins-h"><span>Route and access</span></div>
           {/* Until the task's saved route is read, a placeholder: never the machine's defaults standing in for the task's own. */}
           <Show when={ws.store.taskRouteKnown?.(m().view.id) ?? true} fallback={<LoadingStrip label="Reading this task's route" class="ws-route-pending" />}>
-            <Kv rows={[["Coordinator model", autoOf(settings()) ? autoText(autoOf(settings())!) : ws.route(settings()) ?? ""], ...(ws.store.state().options.modes.length ? [["Access", modeLabel(settings().mode)] as [string, string]] : []), ...(ws.store.state().options.languages.length ? [["Language", languageLabel(settings().language)] as [string, string]] : [])]} />
+            <Kv rows={[["Coordinator model", recordedCoordinatorRoute(m(), ws.store.mode === "demo") ? ws.route(recordedCoordinatorRoute(m(), ws.store.mode === "demo")) ?? "" : autoOf(settings()) ? autoText(autoOf(settings())!) : ws.route(settings()) ?? ""], ...(ws.store.state().options.modes.length ? [["Access", modeLabel(settings().mode)] as [string, string]] : []), ...(ws.store.state().options.languages.length ? [["Language", languageLabel(settings().language)] as [string, string]] : [])]} />
             <Show when={usesMachineRoute(m()) && ws.route(settings())}><div class="cap faint">What this machine sets for every task.</div></Show>
           </Show></div>
         {/* Cortex Adaptive Auto: what the runtime resolved for the coordinator, and why. */}
@@ -377,7 +377,7 @@ export function ExternalDoneDialog(props: { taskId: string | null; how: "externa
 }
 
 /** Closing cannot be undone, so it says what will happen, in numbers. Cancel is the only red button, and only once chosen. */
-export function CloseDialog(props: { taskId: string | null; onClose: () => void; onRefused?: (message: string) => void }) {
+export function CloseDialog(props: { taskId: string | null; onClose: () => void; onReceipt?: (receipt: CommandReceipt) => void }) {
   const ws = useWs();
   const [choice, setChoice] = createSignal<"as_is" | "cancel">("as_is");
   const m = createMemo(() => props.taskId ? sessionModel(ws.store.index(), props.taskId) : null);
@@ -417,7 +417,7 @@ export function CloseDialog(props: { taskId: string | null; onClose: () => void;
     if (closing() || blocked()) return;
     setClosing(true);
     setRefused(null);
-    const chosen = choice(), model = m()!;
+    const chosen = choice(), model = m()!, onReceipt = props.onReceipt;
     // Quiet: the refusal is shown here and by whoever opened the dialog, not as a passing notice.
     const base = { type: "close_task" as const, taskId: id, confirmed: true, now: ws.store.clock() };
     const task = model.view.task;
@@ -425,9 +425,10 @@ export function CloseDialog(props: { taskId: string | null; onClose: () => void;
       ? { ...base, choice: "unconfirmed", executionId: task.executionId!, expectedVersion: task.sourceVersion! }
       : { ...base, choice: chosen }, { quiet: true })
       .then(receipt => {
-        if (receipt.ok) { if (props.taskId === id) props.onClose(); return; }
+        onReceipt?.(receipt);
+        if (props.taskId !== id || props.onReceipt !== onReceipt) return;
+        if (receipt.ok) { props.onClose(); return; }
         setRefused({ taskId: id, choice: chosen, signature: signature(model), message: receipt.message });
-        props.onRefused?.(receipt.message);
       })
       .finally(() => setClosing(false));
   };

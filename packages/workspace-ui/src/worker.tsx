@@ -1,17 +1,18 @@
-import { createComputed, createEffect, createMemo, createSignal, For, Index, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor, type Setter } from "solid-js";
+import { createComputed, createEffect, createMemo, createResource, createSignal, For, Index, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor, type Setter } from "solid-js";
+import { ConversationVerification } from "./conversation-attempt";
 import { createOpenState, DiffBox, Fold, maskSecrets, OutputBox, RecordedEditStep, StepRow, ToolWords, VerificationStep, type OpenState } from "./feed";
 import { FEATURES, type Activity, type ExternalJobWait, type Check, type Message, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { AttachChips, createAttachments, createDictation, MessageComposer, pasteTargetForTask, stageTaskText } from "./composer";
 import { exceedsTextLimit, MAX_TEXT_CHARACTERS, PASTE_ATTACH_CHARS } from "./attachments";
 import { useWs } from "./ctx";
 import { createTicker, createUnsent } from "./freshness";
-import { A, Count, createFollow, I, MenuItem, Modal, Pop } from "./kit";
+import { A, Count, createFollow, I, Keyed, MenuItem, Modal, Pop } from "./kit";
 import { ActionBar } from "./layout";
 import { createLocalInput, taskDraftScope } from "./local-drafts";
 import type { Route } from "./router";
 import { clock, refusalReason } from "./selectors";
-import { displayStep, feedOf, hasRecordedDetail, isHiddenActivity, oneRowPerCall, stepFailed, viewOfActivity, type FeedItem, type FeedRun } from "./tool-names";
-import { contextLine, duration, editedFiles, elapsedOf, isFinished, recordedCoordinatorRoute, reviewLine, tokens, verificationFace, workerModel, workerLabel, workerState, type SessionModel } from "./session-model";
+import { displayStep, feedOf, hasRecordedDetail, isEmptyCommandActivity, isHiddenActivity, oneRowPerCall, stepFailed, viewOfActivity, type FeedItem, type FeedRun } from "./tool-names";
+import { contextLine, dispatchFace, dispatchReason, duration, editedFiles, elapsedOf, isFinished, recordedCoordinatorRoute, reviewLine, tokens, verificationFace, workerModel, workerLabel, workerState, type SessionModel, type WorkerDispatch } from "./session-model";
 
 import { ReportLink, ReportText } from "./report-links";
 import { ResultText } from "./result-text";
@@ -75,7 +76,7 @@ const fallbacks = (w: Worker, label: (r: Worker["route"]) => string | null) => (
 function Grid(props: { w: Worker; now: number }) {
   const ws = useWs();
   const edits = () => editedFiles(props.w);
-  const commands = () => props.w.activity.filter(item => item.command).length;
+  const commands = () => props.w.activity.filter(item => item.command && !isEmptyCommandActivity(item)).length;
   return <div class="d-grid">
   <Figure label="Model" value={workerModel(props.w, ws.route)} />
   <Figure label="Why this model" value={props.w.route?.why ?? null} />
@@ -374,7 +375,7 @@ function Stream(props: { model: Accessor<SessionModel>; w: Worker; readOnly?: bo
   const ws = useWs();
   const [command, setCommand] = createSignal<{ worker: Worker; item: Activity } | null>(null);
   let scroller: HTMLDivElement | undefined;
-  const identity = createMemo(() => props.w.id + "/" + (props.w.attempt?.n ?? ""));
+  const identity = createMemo(() => JSON.stringify([props.w.id, props.w.runtimeAttemptId ?? props.w.attempt?.n]));
   const memory = props.position, kept = memory?.identity === untrack(identity) ? memory : undefined;
   const [older, setOlder] = createSignal<Activity[]>(kept?.older ?? []);
   const [olderMessages, setOlderMessages] = createSignal<Message[]>(kept?.olderMessages ?? []);
@@ -400,7 +401,7 @@ function Stream(props: { model: Accessor<SessionModel>; w: Worker; readOnly?: bo
       .sort((a,b) => (a.at ?? 0)-(b.at ?? 0) || a.sequence-b.sequence));
     const showPlumbing = ws.panels.showAllTools();
     return props.w.id.startsWith("coordinator:") ? joinStreamedText(rows, showPlumbing)
-      : rows.filter(a => a.kind === "message" || a.kind === "divider" || !isHiddenActivity(a, showPlumbing));
+      : rows.filter(a => a.kind === "message" || a.kind === "divider" || (!isEmptyCommandActivity(a) && !isHiddenActivity(a, showPlumbing)));
   });
   const observed = createMemo(() => {
     const current = identity();
@@ -408,7 +409,7 @@ function Stream(props: { model: Accessor<SessionModel>; w: Worker; readOnly?: bo
     // A snapshot can briefly remove rows while Solid reconciles its store.
     // Retain observed identities: neither that reconciliation nor the rolling
     // 200-event tail makes an already seen event a new arrival.
-    for (const item of props.w.activity.filter(a => !isHiddenActivity(a, ws.panels.showAllTools()))) {
+    for (const item of props.w.activity.filter(a => !isEmptyCommandActivity(a) && !isHiddenActivity(a, ws.panels.showAllTools()))) {
       if (!seenItems.has(item.sequence)) { seenItems.add(item.sequence); arrivals++; }
     }
     return arrivals;
@@ -442,7 +443,7 @@ function Stream(props: { model: Accessor<SessionModel>; w: Worker; readOnly?: bo
     const own = generation;
     setLoadingOlder(true); setHistoryError("");
     try {
-      const page = await ws.store.readWorkerActivity(props.w.taskId, props.w.id, next);
+      const page = await ws.store.readWorkerActivity(props.w.taskId, props.w.id, next, props.w.runtimeAttemptId);
       if (own !== generation) return;
       setOlder([...page.activity, ...older()]);
       setOlderMessages([...page.messages ?? [], ...olderMessages()]);
@@ -671,7 +672,7 @@ function WorkerOutcome(props: { w: Worker; model: Accessor<SessionModel>; onAsk?
       <div class="rcard-b">
         <Show when={r()?.remaining?.length}><section class="worker-outcome-fact"><h3>Remaining work</h3><ul><For each={r()?.remaining}>{item => <li><ReportText text={item} /></li>}</For></ul></section></Show>
         <Show when={r()?.blockerDetail}>{detail => <section class="worker-outcome-fact"><h3>Blocker</h3><ReportText text={detail()} /></section>}</Show>
-        <Show when={props.w.status === "cancelled" && props.w.stopReason}>{reason => <section class="worker-outcome-fact"><h3>Reason for stopping</h3><ReportText text={reason()} /></section>}</Show>
+        <Show when={(props.w.status === "cancelled" || props.w.status === "failed") && props.w.stopReason}>{reason => <section class="worker-outcome-fact"><h3>{props.w.status === "failed" ? "Reason for failure" : "Reason for stopping"}</h3><ReportText text={reason()} /></section>}</Show>
         <Show when={r()?.summary && (r()?.remaining?.length || r()?.blockerDetail)} fallback={
           <ResultText text={r()?.summary || (r() ? "No summary recorded." : isFinished(props.w) ? noResult(props.w.endedReason) : "This attempt has no recorded result summary yet.")} />
         }><details class="worker-summary-fold"><summary>Worker summary</summary><ResultText text={r()!.summary} /></details></Show>
@@ -763,7 +764,41 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
   const m = () => props.model();
   const [stopping, setStopping] = createSignal<Worker | null>(null);
   const positions = props.positions ?? new Map<string, StreamMemory>();
-  const worker = () => m().workers.find(w => w.id === props.pick) ?? null;
+  const rosterWorker = () => m().workers.find(w => w.id === props.pick);
+  const archived = () => m().archivedDispatches.get(props.pick);
+  const lookup = createMemo(() => {
+    const { task } = m().view;
+    if (props.pick === CORTEX || props.pick === VERIFICATION || (rosterWorker() && !rosterWorker()?.activityDeferred) || !task.executionId || !ws.store.readWorkerAttempt) return false;
+    return JSON.stringify([task.id, task.executionId, props.pick, rosterWorker()?.runtimeAttemptId ?? archived()?.attemptId ?? null]);
+  });
+  const [detail, { refetch }] = createResource(lookup, async key => {
+    const [taskId, executionId, workerId, attemptId] = JSON.parse(key) as [string, string, string, string | null];
+    try {
+      const row = await ws.store.readWorkerAttempt!(taskId, workerId, attemptId ?? undefined);
+      return { key, worker: row?.executionId === executionId ? row : null, failed: false };
+    } catch { return { key, worker: null, failed: true }; }
+  });
+  const worker = () => {
+    const roster = rosterWorker();
+    if (roster && !roster.activityDeferred) return roster;
+    const loaded = detail.latest?.key === lookup() ? detail.latest?.worker : null;
+    return loaded && roster ? { ...loaded, status: roster.status, elapsedMs: roster.elapsedMs, runningSince: roster.runningSince } : loaded;
+  };
+  createEffect(on(() => rosterWorker()?.status, () => {
+    if (lookup()) void refetch();
+  }, { defer: true }));
+  onMount(() => {
+    const timer = setInterval(() => {
+      if (lookup() && !detail.loading && rosterWorker()?.status === "working") void refetch();
+    }, 4000);
+    onCleanup(() => clearInterval(timer));
+  });
+  const dispatch = () => {
+    const current = worker();
+    if (!current) return archived();
+    return m().session.timeline.find(row => row.kind === "worker_attempt" && row.workerId === current.id
+      && row.attemptId === current.runtimeAttemptId) as WorkerDispatch | undefined;
+  };
   // The coordinator is messaged from its conversation: the task's page, or the sprint's for the task planning a sprint.
   const routes = useTaskRoutes(() => ({ machine: m().view.machine.id, id: m().view.id }));
   const planning = usePlanningSprint();
@@ -844,15 +879,35 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
           </Show></div>}>
           <div class="res-sec"><div class="res-h">Checks</div><For each={check().checks}>{c => <div class="chk"><I n={CHECK_ICON[c.outcome].icon} s={14} class={CHECK_ICON[c.outcome].tone} /><code>{c.name}</code><span class="src">{checkSource(c, ws.t("unsourcedCheck"))}</span></div>}</For></div>
         </Show>
+        <Show when={!session().verificationCommands && session().verificationRuns?.length}>
+          <div class="res-sec"><div class="res-h">Verification commands</div>
+            <Keyed each={session().verificationRuns ?? []} by={run => JSON.stringify(run.runId)}>{run =>
+              <ConversationVerification row={{id: JSON.stringify([m().view.id, run().runId]), runId: run().runId, at: run().at ?? undefined}}
+                commands={[]} summary={run()} taskId={m().view.id} state={verificationRows} />
+            }</Keyed>
+          </div>
+        </Show>
         <Show when={(session().verificationCommands ?? []).length > 0}><div class="res-sec"><div class="res-h">Verification commands</div>
           <For each={verificationGroups()}>{(group, i) => <Show when={i() === 0 && group.id !== null} fallback={<details><summary>{group.id === null ? "Earlier runs (unidentified)" : `Earlier run ${group.ordinal}`}</summary><For each={commandSlots(group.commands)}>{commandSlot}</For></details>}>
             <div class="res-h">Latest run</div><For each={commandSlots(group.commands)}>{commandSlot}</For>
           </Show>}</For></div></Show>
       </div>
     </>;
-    // Until the task's first facts read is in, a worker missing from them is not yet known, not absent.
-    if (!worker()) return <div class="note-panel"><span>{m().view.task.executionId !== null && ws.store.factsShown(m().view.project.id, m().view.id) === false
-      ? "This worker's record has not arrived yet." : "This worker is not part of the task."}</span></div>;
+    if (!worker()) return <>
+      <Show when={archived()}>{row => <div class="d-h">
+        <div class="d-title">{row().roleLabel ?? "Worker"}<span class={`st ${dispatchFace(row()).tone}`}>{dispatchFace(row()).label}</span></div>
+        <div class="d-grid"><Figure label="Model" value={ws.route(row().route ?? null)} />
+          <Figure label="Started" value={row().at == null ? null : clock(row().at!)} /></div>
+        <Show when={dispatchReason(row())}>{reason => <p>{reason()}</p>}</Show>
+      </div>}</Show>
+      <div class="note-panel" role="status"><Show when={!detail.loading} fallback="Loading recorded worker activity…">
+        <Show when={detail()?.failed} fallback={archived() ? "No additional activity returned for this attempt."
+          : m().view.task.executionId !== null && ws.store.factsShown(m().view.project.id, m().view.id) === false
+            ? "This worker's record has not arrived yet." : "This worker is not part of the task."}>
+          Worker activity could not be loaded. <button class="lnk" onClick={() => void refetch()}>Retry</button>
+        </Show>
+      </Show></div>
+    </>;
 
     if (w().status === "pending" || w().status === "not_started") return <>
       <Head w={w()} now={props.now} />
@@ -864,6 +919,7 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
     if (!position) positions.set(id, position = {});
     return <>
       <Head w={w()} now={props.now} />
+      <Show when={dispatch() && dispatchReason(dispatch()!)}>{reason => <p class="res-sec">{reason()}</p>}</Show>
       <Show when={w().status === "waiting_you"}><div class="res-sec">Answer the open question in Conversation.</div></Show>
       <Stream model={props.model} w={w()} onAsk={() => ask(w())} onStop={() => setStopping(w())} position={position} />
     </>;

@@ -4,7 +4,10 @@ use serde_json::{json, Value};
 use std::process::{Command, Output};
 
 fn helper(args: &[&str]) -> Output {
-    let script = format!("{}/../../scripts/expect-failure.sh", env!("CARGO_MANIFEST_DIR"));
+    let script = format!(
+        "{}/../../scripts/expect-failure.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
     let scratch = format!("{}/target/baseline-helper", env!("CARGO_MANIFEST_DIR"));
     Command::new("/bin/sh")
         .arg(script)
@@ -24,8 +27,18 @@ fn text(out: &Output) -> String {
 
 #[test]
 fn the_helper_succeeds_only_when_the_planned_baseline_failure_holds() {
-    let failing = ["sh", "-c", "echo 'test parser::regression ... FAILED'; exit 101"];
-    let ok = helper(&[&["--exit", "101", "--match", "parser::regression", "--"], &failing[..]].concat());
+    let failing = [
+        "sh",
+        "-c",
+        "echo 'test parser::regression ... FAILED'; exit 101",
+    ];
+    let ok = helper(
+        &[
+            &["--exit", "101", "--match", "parser::regression", "--"],
+            &failing[..],
+        ]
+        .concat(),
+    );
     assert_eq!(ok.status.code(), Some(0), "{}", text(&ok));
     // The inner output is retained in the helper's own output.
     assert!(text(&ok).contains("parser::regression ... FAILED"));
@@ -40,15 +53,43 @@ fn the_helper_rejects_a_passing_a_different_or_an_unnamed_failure() {
     // A prematurely passing regression is not a baseline.
     let passed = helper(&["--match", "x", "--", "sh", "-c", "echo x"]);
     assert_eq!(passed.status.code(), Some(1));
-    assert!(text(&passed).contains("the command passed"), "{}", text(&passed));
+    assert!(
+        text(&passed).contains("the command passed"),
+        "{}",
+        text(&passed)
+    );
     // A different exit status.
-    let status = helper(&["--exit", "101", "--match", "boom", "--", "sh", "-c", "echo boom; exit 2"]);
+    let status = helper(&[
+        "--exit",
+        "101",
+        "--match",
+        "boom",
+        "--",
+        "sh",
+        "-c",
+        "echo boom; exit 2",
+    ]);
     assert_eq!(status.status.code(), Some(1));
-    assert!(text(&status).contains("exited 2, expected 101"), "{}", text(&status));
+    assert!(
+        text(&status).contains("exited 2, expected 101"),
+        "{}",
+        text(&status)
+    );
     // A different failure text.
-    let other = helper(&["--match", "expected message", "--", "sh", "-c", "echo other; exit 1"]);
+    let other = helper(&[
+        "--match",
+        "expected message",
+        "--",
+        "sh",
+        "-c",
+        "echo other; exit 1",
+    ]);
     assert_eq!(other.status.code(), Some(1));
-    assert!(text(&other).contains("expected message"), "{}", text(&other));
+    assert!(
+        text(&other).contains("expected message"),
+        "{}",
+        text(&other)
+    );
     // A missing assertion (no --match) and a missing command are usage errors.
     let unnamed = helper(&["--", "sh", "-c", "exit 1"]);
     assert_eq!(unnamed.status.code(), Some(2), "{}", text(&unnamed));
@@ -63,7 +104,10 @@ fn the_helper_rejects_a_passing_a_different_or_an_unnamed_failure() {
 #[test]
 fn the_helper_runs_alone_without_tmpdir_and_keeps_scratch_in_the_project() {
     use std::os::unix::fs::PermissionsExt;
-    let source = format!("{}/../../scripts/expect-failure.sh", env!("CARGO_MANIFEST_DIR"));
+    let source = format!(
+        "{}/../../scripts/expect-failure.sh",
+        env!("CARGO_MANIFEST_DIR")
+    );
     let dir = format!(
         "{}/target/baseline-helper-alone-{}",
         env!("CARGO_MANIFEST_DIR"),
@@ -83,7 +127,11 @@ fn the_helper_runs_alone_without_tmpdir_and_keeps_scratch_in_the_project() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    assert!(text(&out).contains("baseline established"), "{}", text(&out));
+    assert!(
+        text(&out).contains("baseline established"),
+        "{}",
+        text(&out)
+    );
     let scratch = std::fs::metadata(format!("{dir}/.tmp")).expect("scratch folder in the project");
     assert!(scratch.is_dir());
     assert_eq!(scratch.permissions().mode() & 0o777, 0o700);
@@ -121,8 +169,14 @@ fn the_baseline_marker_is_optional_boolean_and_additive() {
 fn the_baseline_guidance_names_the_helper_and_the_dependent_nodes() {
     let guidance = assignment_brief::baseline_guidance();
     let helper = guidance["helper"].as_str().unwrap();
-    assert!(helper.ends_with(assignment_brief::BASELINE_HELPER), "{helper}");
+    assert!(
+        helper.ends_with(assignment_brief::BASELINE_HELPER),
+        "{helper}"
+    );
     assert!(guidance["usage"].as_str().unwrap().contains("--match"));
     let text = guidance["guidance"].as_str().unwrap();
-    assert!(text.contains("not a passed check") && text.contains("dependent nodes"), "{text}");
+    assert!(
+        text.contains("not a passed check") && text.contains("dependent nodes"),
+        "{text}"
+    );
 }

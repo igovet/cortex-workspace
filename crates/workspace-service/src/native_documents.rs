@@ -341,13 +341,18 @@ pub(super) fn published_report_value(
     sequence: i64,
 ) -> CoreResult<Value> {
     let total = content.total_characters as u64;
-    let end = content.next_cursor.as_deref()
+    let end = content
+        .next_cursor
+        .as_deref()
         .map(cortex_core::store::documents::report_cursor_offset)
         .transpose()?
         .unwrap_or(total);
-    let start = end.checked_sub(content.markdown.chars().count() as u64)
+    let start = end
+        .checked_sub(content.markdown.chars().count() as u64)
         .ok_or(CoreError::Refused("invalid_cursor"))?;
-    let remaining = total.checked_sub(end).ok_or(CoreError::Refused("invalid_cursor"))?;
+    let remaining = total
+        .checked_sub(end)
+        .ok_or(CoreError::Refused("invalid_cursor"))?;
     let mut value = page("report_id", id, content);
     value["start_character"] = json!(start);
     value["end_character"] = json!(end);
@@ -623,19 +628,24 @@ pub(super) fn read_tool(
         && i.assignment
             .as_deref()
             .map(|assignment| {
-                store
-                    .read(|db| {
-                        if i.stage.as_deref() == Some("review") {
-                            let reports = cortex_core::assignment_brief::review_reports_for_assignment(
-                                db, &i.task, assignment,
-                            )?;
-                            Ok(reports["required"].as_array().into_iter().flatten()
-                                .any(|report| report["report_id"] == report_id))
-                        } else {
-                            Ok(cortex_core::required_reports::for_assignment(db, &i.task, assignment)?
-                                .iter().any(|report| report["report_id"] == report_id))
-                        }
-                    })
+                store.read(|db| {
+                    if i.stage.as_deref() == Some("review") {
+                        let reports = cortex_core::assignment_brief::review_reports_for_assignment(
+                            db, &i.task, assignment,
+                        )?;
+                        Ok(reports["required"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|report| report["report_id"] == report_id))
+                    } else {
+                        Ok(
+                            cortex_core::required_reports::for_assignment(db, &i.task, assignment)?
+                                .iter()
+                                .any(|report| report["report_id"] == report_id),
+                        )
+                    }
+                })
             })
             .transpose()?
             .unwrap_or(false);
@@ -1354,8 +1364,8 @@ mod required_read_tests {
             crate::native_results::outstanding(store, channel, i, &json!({"checks":[]})).unwrap()
         };
         let preflight = |channel: &Credential, i: &Identity| {
-            crate::native_context_tools::capsule(&store, channel, i, &json!({}), true)
-                .unwrap()["result_preflight"]["required_reports"]
+            crate::native_context_tools::capsule(&store, channel, i, &json!({}), true).unwrap()
+                ["result_preflight"]["required_reports"]
                 .as_array()
                 .unwrap()
                 .clone()
@@ -1405,12 +1415,22 @@ mod required_read_tests {
         assert_eq!(tail["end_character"], total);
         assert!(tail["next_cursor"].is_null());
         let (_, mixed) = unread(&store, &whole, &whole_identity).unwrap();
-        assert!(mixed.iter().any(|item| item.contains("whole report: cursor continuation")));
-        assert!(mixed.iter().any(|item| item.contains("unread characters 0..10")));
+        assert!(mixed
+            .iter()
+            .any(|item| item.contains("whole report: cursor continuation")));
+        assert!(mixed
+            .iter()
+            .any(|item| item.contains("unread characters 0..10")));
         let missing = preflight(&whole, &whole_identity);
         assert_eq!(missing[0]["next_cursor"], first["next_cursor"]);
-        assert_eq!(missing[0]["missing_characters"], json!([{"start":2000,"end":total}]));
-        assert_eq!(missing[1]["missing_characters"], json!([{"start":0,"end":10}]));
+        assert_eq!(
+            missing[0]["missing_characters"],
+            json!([{"start":2000,"end":total}])
+        );
+        assert_eq!(
+            missing[1]["missing_characters"],
+            json!([{"start":0,"end":10}])
+        );
         read(
             &store,
             &whole,
@@ -1428,7 +1448,10 @@ mod required_read_tests {
                 &[],
             )
         };
-        assert_eq!(submit_whole().unwrap_err().code(), "required_reports_unread");
+        assert_eq!(
+            submit_whole().unwrap_err().code(),
+            "required_reports_unread"
+        );
         let (code, missing) = unread(&store, &whole, &whole_identity).unwrap();
         assert_eq!(code, "required_reports_unread");
         assert_eq!(
@@ -1501,7 +1524,12 @@ mod required_read_tests {
                 let attempt = whole_identity.attempt.as_str();
                 assert!(!covered("section", channel, attempt, &selected)?);
                 assert!(!covered("whole", &section.channel_id, attempt, &selected)?);
-                assert!(!covered("whole", channel, &section_identity.attempt, &selected)?);
+                assert!(!covered(
+                    "whole",
+                    channel,
+                    &section_identity.attempt,
+                    &selected
+                )?);
                 let mut rebound = selected.clone();
                 rebound["binding_event"] = json!(db.query_row(
                     "SELECT max(id) FROM runtime_events WHERE task_id='t'",

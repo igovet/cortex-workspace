@@ -7,12 +7,12 @@ mod scenarios;
 
 use i_slint_backend_testing::{init_no_event_loop, mock_elapsed_time};
 use scenarios::Case;
-use slint::ComponentHandle;
 use slint::winit_030::winit::{
     event::WindowEvent,
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
 };
 use slint::winit_030::{EventResult, WinitWindowAccessor};
+use slint::ComponentHandle;
 use std::cell::Cell;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ fn check_geometry(cases: &[Case]) {
     }
 }
 
-fn capture(case: Case, path: PathBuf) {
+fn select_private_x11() {
     // Fail before creating any window if invoked outside the private launcher.
     assert_eq!(
         env::var("DISPLAY").ok(),
@@ -50,7 +50,10 @@ fn capture(case: Case, path: PathBuf) {
         .renderer_name("software".into())
         .select()
         .unwrap();
+}
 
+fn capture(case: Case, path: PathBuf) {
+    select_private_x11();
     let shell = Rc::new(case.shell());
     shell.window().show().unwrap();
     let seen = Rc::new(Cell::new(false));
@@ -155,7 +158,14 @@ fn main() {
             cases[index.to_str().unwrap().parse::<usize>().unwrap()],
             png.into(),
         ),
+        [mode, clip] if mode == "--record" => {
+            select_private_x11();
+            scenarios::record(clip.to_str().unwrap());
+        }
         [mode, key, out] if mode == "--verify" => {
+            if key == "s05" {
+                evidence::verify_s05_inventory(Path::new(out));
+            }
             evidence::verify(Path::new(out), key.to_str().unwrap(), &cases);
         }
         [mode, key, out] if mode == "--run" => run(Path::new(out), key.to_str().unwrap(), &cases),

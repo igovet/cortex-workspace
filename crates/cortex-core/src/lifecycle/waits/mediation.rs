@@ -152,7 +152,9 @@ pub fn coordinator_pending(db: &Connection, task: &str) -> CoreResult<Vec<Value>
              AND (EXISTS(SELECT 1 FROM pending_questions q JOIN runtime_events a ON a.task_id=q.task_id
                     AND a.type='USER_QUESTION_REQUESTED' AND json_extract(a.payload_json,'$.question_id')=q.id
                     WHERE q.task_id=d.task_id AND q.dedup_key='obstacle:'||json_extract(d.payload_json,'$.id')
-                    AND json_extract(a.payload_json,'$.asked_by')='coordinator' AND q.status IN ('open','answered'))
+                    AND (json_extract(a.payload_json,'$.asked_by')='coordinator'
+                        OR json_extract(a.payload_json,'$.mediation_ref')=json_extract(d.payload_json,'$.mediation_ref'))
+                    AND q.status IN ('open','answered'))
                 OR EXISTS(SELECT 1 FROM runtime_events a WHERE a.task_id=d.task_id
                     AND a.type='ASSIGNMENT_RETRIED'
                     AND json_extract(a.payload_json,'$.obstacle')=json_extract(d.payload_json,'$.id')

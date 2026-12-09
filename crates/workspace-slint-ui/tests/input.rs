@@ -56,25 +56,39 @@ fn type_text(window: &slint::Window, text: &str) {
 }
 
 fn hold(window: &slint::Window, modifier: Key, keys: &[Key]) {
-    window.dispatch_event(WindowEvent::KeyPressed { text: modifier.into() });
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: modifier.into(),
+    });
     for key in keys {
         press(window, *key);
     }
-    window.dispatch_event(WindowEvent::KeyReleased { text: modifier.into() });
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: modifier.into(),
+    });
 }
 
 /// A pointer click at the centre of an element, the way a mouse or touch tap arrives.
 fn click(window: &slint::Window, element: &ElementHandle) {
     let position = element.absolute_position();
     let size = element.size();
-    let position = LogicalPosition::new(position.x + size.width / 2.0, position.y + size.height / 2.0);
+    let position = LogicalPosition::new(
+        position.x + size.width / 2.0,
+        position.y + size.height / 2.0,
+    );
     window.dispatch_event(WindowEvent::PointerMoved { position });
-    window.dispatch_event(WindowEvent::PointerPressed { position, button: slint::platform::PointerEventButton::Left });
-    window.dispatch_event(WindowEvent::PointerReleased { position, button: slint::platform::PointerEventButton::Left });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: slint::platform::PointerEventButton::Left,
+    });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: slint::platform::PointerEventButton::Left,
+    });
 }
 
 fn only(window: &ConceptEWindow, label: &str) -> ElementHandle {
-    let mut found: Vec<ElementHandle> = ElementHandle::find_by_accessible_label(window, label).collect();
+    let mut found: Vec<ElementHandle> =
+        ElementHandle::find_by_accessible_label(window, label).collect();
     assert_eq!(found.len(), 1, "exactly one element is labelled {label:?}");
     found.remove(0)
 }
@@ -93,7 +107,10 @@ fn typing_into_the_composer_reaches_the_draft_and_enter_sends() {
     click(window.window(), &text_input);
     type_text(window.window(), "héllo Ж");
     assert_eq!(window.get_draft(), "héllo Ж");
-    assert_eq!(only(&window, "Message").accessible_value().as_deref(), Some("héllo Ж"));
+    assert_eq!(
+        only(&window, "Message").accessible_value().as_deref(),
+        Some("héllo Ж")
+    );
 
     press(window.window(), Key::Return);
     assert_eq!(window.get_draft(), "");
@@ -115,7 +132,11 @@ fn clicking_a_title_band_button_emits_its_request() {
     window.on_close_requested(move || counter.set(counter.get() + 1));
 
     click(window.window(), &only(&window, "Close"));
-    assert_eq!(closed.get(), 1, "a pointer click on Close emits close-requested once");
+    assert_eq!(
+        closed.get(),
+        1,
+        "a pointer click on Close emits close-requested once"
+    );
 }
 
 #[test]
@@ -129,9 +150,15 @@ fn accessible_roles_and_labels_are_queryable() {
         .match_accessible_role(AccessibleRole::Button)
         .find_all();
     // A query can reach one element through several ancestor paths: compare the distinct labels.
-    let labels: std::collections::BTreeSet<String> =
-        buttons.iter().filter_map(|b| b.accessible_label()).map(|l| l.to_string()).collect();
-    assert_eq!(labels.into_iter().collect::<Vec<_>>(), ["Close", "Maximize", "Minimize", "Send"]);
+    let labels: std::collections::BTreeSet<String> = buttons
+        .iter()
+        .filter_map(|b| b.accessible_label())
+        .map(|l| l.to_string())
+        .collect();
+    assert_eq!(
+        labels.into_iter().collect::<Vec<_>>(),
+        ["Close", "Maximize", "Minimize", "Send"]
+    );
     // The sidebar's visible "Tasks" Text is a second element with the same label: the list is
     // the one with the list role.
     assert!(
@@ -139,8 +166,14 @@ fn accessible_roles_and_labels_are_queryable() {
             .any(|e| e.accessible_role() == Some(AccessibleRole::List)),
         "the sidebar is exposed as a list named Tasks"
     );
-    assert_eq!(only(&window, "Task title").accessible_role(), Some(AccessibleRole::Text));
-    assert_eq!(only(&window, "Message").accessible_role(), Some(AccessibleRole::TextInput));
+    assert_eq!(
+        only(&window, "Task title").accessible_role(),
+        Some(AccessibleRole::Text)
+    );
+    assert_eq!(
+        only(&window, "Message").accessible_role(),
+        Some(AccessibleRole::TextInput)
+    );
 }
 
 #[test]
@@ -151,23 +184,51 @@ fn multi_line_selection_through_the_keyboard_and_accessibility_offsets() {
 
     // alpha=0..5, '\n'=5, beta=6..10, '\n'=10, gamma=11..16 (byte offsets).
     window.invoke_place_cursor(0);
-    assert_eq!((window.get_anchor(), window.get_cursor(), window.get_selecting()), (0, 0, false));
-    hold(window.window(), Key::Shift, &[Key::DownArrow, Key::DownArrow]);
-    assert_eq!((window.get_anchor(), window.get_cursor()), (0, 11), "shift+Down twice selects two lines");
+    assert_eq!(
+        (
+            window.get_anchor(),
+            window.get_cursor(),
+            window.get_selecting()
+        ),
+        (0, 0, false)
+    );
+    hold(
+        window.window(),
+        Key::Shift,
+        &[Key::DownArrow, Key::DownArrow],
+    );
+    assert_eq!(
+        (window.get_anchor(), window.get_cursor()),
+        (0, 11),
+        "shift+Down twice selects two lines"
+    );
     assert!(window.get_selecting());
     hold(window.window(), Key::Shift, &[Key::End]);
-    assert_eq!((window.get_anchor(), window.get_cursor()), (0, 16), "shift+End extends to the end of line three");
+    assert_eq!(
+        (window.get_anchor(), window.get_cursor()),
+        (0, 16),
+        "shift+End extends to the end of line three"
+    );
 
     // A screen reader or the real-input gate sets the selection through the accessible offsets.
-    let body = ElementHandle::find_by_accessible_label(&window, "Body").next().unwrap();
+    let body = ElementHandle::find_by_accessible_label(&window, "Body")
+        .next()
+        .unwrap();
     assert_eq!(body.accessible_role(), Some(AccessibleRole::TextInput));
     body.set_accessible_selection_offsets(2, 8);
     assert_eq!((window.get_anchor(), window.get_cursor()), (2, 8));
-    assert_eq!(body.accessible_value().as_deref(), Some("alpha\nbeta\ngamma"));
+    assert_eq!(
+        body.accessible_value().as_deref(),
+        Some("alpha\nbeta\ngamma")
+    );
 
     // Typing over a multi-line selection replaces all of it.
     type_text(window.window(), "X");
-    assert_eq!(window.get_body(), "alXta\ngamma", "bytes 2..8 (\"pha\\nbe\") are replaced");
+    assert_eq!(
+        window.get_body(),
+        "alXta\ngamma",
+        "bytes 2..8 (\"pha\\nbe\") are replaced"
+    );
 }
 
 #[test]
@@ -182,14 +243,21 @@ fn slint_honours_the_reduced_motion_preference_for_animations() {
     window.set_on(true);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(500));
     let halfway = window.get_level();
-    assert!((10.0..90.0).contains(&halfway), "animating, halfway value {halfway}");
+    assert!(
+        (10.0..90.0).contains(&halfway),
+        "animating, halfway value {halfway}"
+    );
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(600));
     assert_eq!(window.get_level(), 100.0);
 
     // Reduced: the same change goes straight to its target, no host code involved.
     i_slint_backend_testing::set_motion_preference(MotionPreference::Reduced);
     window.set_on(false);
-    assert_eq!(window.get_level(), 0.0, "reduced motion skips the animation");
+    assert_eq!(
+        window.get_level(),
+        0.0,
+        "reduced motion skips the animation"
+    );
     window.set_on(true);
     assert_eq!(window.get_level(), 100.0);
 }

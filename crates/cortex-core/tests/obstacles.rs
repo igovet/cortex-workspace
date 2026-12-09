@@ -466,41 +466,43 @@ fn owner_question_reopen_retries_one_node_and_preserves_independent_work() {
 }
 
 #[test]
-fn fallback_decision_persists_all_question_and_option_text_in_the_task_language() {
-    for (language, question, options) in [
-        (
-            "ru",
-            "Как продолжить эту работу? Причина остановки (по словам исполнителя): «Retain the old API?».",
-            json!([
-                "Продолжить только уже разрешённую работу",
-                {"label":"Не выполнять заблокированное действие и сообщить, что осталось","recommended":true},
-            ]),
-        ),
-        (
-            "en",
-            "How should this work continue? The worker reported this blocker: “Retain the old API?”.",
-            json!([
-                "Continue only with work already authorized",
-                {"label":"Skip the blocked action and report what remains","recommended":true},
-            ]),
-        ),
-    ] {
+fn failed_consultation_records_no_owner_question_in_either_language() {
+    for language in ["ru", "en"] {
         let (_project, s, task) = started();
-        plan(&s, &task, json!({"kind":"owner_decision","detail":"Retain the old API?"}));
+        plan(
+            &s,
+            &task,
+            json!({"kind":"owner_decision","detail":"Retain the old API?"}),
+        );
         s.write(|db| {
-            lifecycle::event_tx(db, &task, "NATIVE_TASK_SETTINGS", json!({"settings":{"language":language}}))?;
+            lifecycle::event_tx(
+                db,
+                &task,
+                "NATIVE_TASK_SETTINGS",
+                json!({"settings":{"language":language}}),
+            )?;
             obstacles::classify_failed_tx(db, &task)?;
             let trigger = obstacles::decision_trigger(db, &task, None)?.unwrap();
-            assert!(obstacles::fallback_decision_tx(db, &task, &trigger.obstacle, "turn_failed")?);
-            assert!(!obstacles::fallback_decision_tx(db, &task, &trigger.obstacle, "turn_failed")?);
+            assert!(obstacles::fallback_decision_tx(
+                db,
+                &task,
+                &trigger.obstacle,
+                "turn_failed"
+            )?);
+            assert!(!obstacles::fallback_decision_tx(
+                db,
+                &task,
+                &trigger.obstacle,
+                "turn_failed"
+            )?);
+            assert!(obstacles::open_decisions(db, &task)?.is_empty());
+            assert!(obstacles::decision_trigger(db, &task, None)?.is_none());
             Ok(())
-        }).unwrap();
-        let event = latest(&s, &task, "USER_QUESTION_REQUESTED");
-        assert_eq!(event["language"], language);
-        assert_eq!(event["fallback_reason"], "turn_failed");
-        assert_eq!(event["question"], question);
-        assert_eq!(event["options"], options);
-        assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 1);
+        })
+        .unwrap();
+        let event = latest(&s, &task, "OWNER_DECISION_CONSULTATION_UNRESOLVED");
+        assert_eq!(event["reason"], "turn_failed");
+        assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 0);
     }
 }
 
@@ -1031,7 +1033,10 @@ fn typed_output_ownership_conflict_returns_coordinator_recovery_without_retry() 
     assert_eq!(count(&s, &task, "ASSIGNMENT_RETRIED"), 0);
     let conflict = latest(&s, &task, "DELIVERABLE_OUTPUT_OWNERSHIP_CONFLICT");
     assert_eq!(conflict["assignment_ref"], "asg-a");
-    assert_eq!(conflict["outputs"], json!([{"name":"foreign","version":"1.0","kind":"json"}]));
+    assert_eq!(
+        conflict["outputs"],
+        json!([{"name":"foreign","version":"1.0","kind":"json"}])
+    );
     s.read(|db| {
         let binding: String = db.query_row(
             "SELECT json_extract(plan_json,'$.typed_output_bindings[1].node') FROM runtime_tasks WHERE task_id=?",

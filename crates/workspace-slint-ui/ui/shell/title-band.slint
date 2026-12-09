@@ -10,9 +10,10 @@ import { StatusStyles, StatusKind, StatusLabel } from "../status.slint";
 import { KitButton, KitIconButton, ControlSize, ButtonVariant } from "../kit/controls/index.slint";
 import { ShellIcons, ShellGlyph } from "icons.slint";
 import { ShellFact } from "parts.slint";
+import { ShellBareIcon } from "sidebar.slint";
 
-// `.win button`: 36 x 39 px, the secondary ink, the full ink on hover and the danger
-// colour on the Close button's hover; no background.
+// `.titlebar .win button` (workspace.css): 28 x 28 px, the faint ink, the full ink on
+// hover and the danger colour on the Close button's hover; no background.
 export component ShellWindowButton inherits Rectangle {
     in property <string> label;
     in property <string> icon;
@@ -20,8 +21,8 @@ export component ShellWindowButton inherits Rectangle {
     out property <bool> has-focus: key.has-focus;
     callback activated();
 
-    width: 36px;
-    height: 39px;
+    width: 28px;
+    height: 28px;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.activated(); }
@@ -31,7 +32,7 @@ export component ShellWindowButton inherits Rectangle {
         y: (parent.height - self.height) / 2;
         icon: root.icon;
         size: Metrics.icon-size;
-        ink: !hit.has-hover ? Theme.secondary
+        ink: !hit.has-hover ? Theme.muted
             : root.danger ? StatusStyles.for-kind(StatusKind.danger).color : Theme.text;
     }
     key := FocusScope {
@@ -61,6 +62,7 @@ export component ShellWindowButtons inherits HorizontalLayout {
     callback maximize-requested();
     callback close-requested();
 
+    alignment: center;
     ShellWindowButton {
         label: "Minimize";
         icon: ShellIcons.minus;
@@ -126,7 +128,18 @@ export component ShellTitleBand inherits Rectangle {
     in property <bool> sidebar-docked;
     in property <string> machine-name;
     in property <bool> connected;
+    // The place (`.crumbs`): a task's or sprint's project link and separator before its
+    // own title (`crumb-project`), the title, and the task's checkout chip (`chip`, with
+    // `chip-mono` for a branch name).
+    in property <string> crumb-project;
     in property <string> crumb;
+    in property <string> chip;
+    in property <bool> chip-mono;
+    // A task's menu (`Task actions`); the native app has no task menu yet.
+    in property <bool> task-menu;
+    // Whether the Inspector and the work panel are open (the toggles' `aria-pressed`).
+    in property <bool> inspector-open;
+    in property <bool> detail-open;
     in property <[ShellFact]> facts;
     in property <bool> can-go-back;
     in property <bool> can-go-forward;
@@ -169,7 +182,8 @@ export component ShellTitleBand inherits Rectangle {
     }
 
     HorizontalLayout {
-        // `.tb-side`: the sidebar column's width while it is docked, 44 px otherwise.
+        // `.titlebar .tb-side`: the sidebar column's width while it is docked, 44 px
+        // otherwise; 38 px before the machine and 8 px after it.
         Rectangle {
             width: max(44px, root.sidebar-occupied);
             background: root.sidebar-docked ? Theme.sidebar : transparent;
@@ -178,47 +192,80 @@ export component ShellTitleBand inherits Rectangle {
                 width: 1px;
                 background: Theme.line;
             }
-            if root.sidebar-docked: Rectangle {
-                accessible-role: AccessibleRole.text;
-                accessible-label: root.machine-name + ", " + (root.connected ? "Connected" : "Offline");
-                HorizontalLayout {
-                    padding-left: 44px;
-                    padding-right: 6px;
-                    spacing: 7px;
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 0;
-                        ShellGlyph { icon: ShellIcons.monitor; }
-                    }
-                    Text {
-                        text: root.machine-name;
-                        font-family: Typography.ui-family;
-                        font-size: Typography.section-size;
-                        font-weight: Typography.control-weight;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                        overflow: elide;
-                        horizontal-stretch: 1;
-                        accessible-role: none;
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 0;
-                        StatusLabel {
-                            kind: root.connected ? StatusKind.okay : StatusKind.idle;
-                            label: root.connected ? "Connected" : "Offline";
+            // `.titlebar .machine`: 30 px, 8 px in and apart; the faint monitor, the name
+            // at 600, the connection at the end (`.machine-connection`: a 6 px dot and the
+            // 12 px word in its status colour) and the faint chooser mark. The native app
+            // has one machine, so the line opens no chooser.
+            if root.sidebar-docked: HorizontalLayout {
+                padding-left: 38px;
+                padding-right: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 30px;
+                        border-radius: 7px;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: root.machine-name + ", " + (root.connected ? "Connected" : "Offline");
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                ShellGlyph { icon: ShellIcons.monitor; ink: Theme.muted; }
+                            }
+                            Text {
+                                text: root.machine-name;
+                                font-family: Typography.ui-family;
+                                font-size: Typography.ui-size;
+                                font-weight: Typography.group-weight;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                accessible-role: none;
+                            }
+                            HorizontalLayout {
+                                horizontal-stretch: 0;
+                                spacing: 6px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: StatusStyles.for-kind(root.connected ? StatusKind.okay : StatusKind.idle).color;
+                                    }
+                                }
+                                Text {
+                                    text: root.connected ? "Connected" : "Offline";
+                                    font-family: Typography.ui-family;
+                                    font-size: Typography.cap-size;
+                                    color: StatusStyles.for-kind(root.connected ? StatusKind.okay : StatusKind.idle).color;
+                                    vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                ShellGlyph { icon: ShellIcons.chevrons-v; size: 14px; ink: Theme.muted; }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // `.tb-main`
+        // `.titlebar .tb-main`: 6 px in at both ends, no gap; the crumbs 8 px from Forward.
         HorizontalLayout {
-            padding-left: 12px;
-            padding-right: root.frameless ? 0px : 8px;
-            spacing: 8px;
+            padding-left: 6px;
+            padding-right: 6px;
+            spacing: 0px;
             horizontal-stretch: 1;
+            // Back and Forward keep their places; with nowhere to go they are dimmed
+            // (`.tb-nav-off`: opacity .35).
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
@@ -227,6 +274,7 @@ export component ShellTitleBand inherits Rectangle {
                     label: "Back";
                     icon-path: ShellIcons.back;
                     enabled: root.can-go-back;
+                    opacity: root.can-go-back ? 1 : 0.35;
                     touch-layout: root.touch-layout;
                     activated => { root.back-requested(); }
                 }
@@ -239,19 +287,47 @@ export component ShellTitleBand inherits Rectangle {
                     label: "Forward";
                     icon-path: ShellIcons.forward;
                     enabled: root.can-go-forward;
+                    opacity: root.can-go-forward ? 1 : 0.35;
                     touch-layout: root.touch-layout;
                     activated => { root.forward-requested(); }
                 }
             }
+            Rectangle { width: 8px; horizontal-stretch: 0; }
+            // `.crumbs > a`: a task's project in the faint ink, then the separator in the
+            // strong line colour 6 px either side; it gives up its room first (min 40 px).
+            if root.crumb-project != "": Text {
+                text: root.crumb-project;
+                font-family: Typography.ui-family;
+                font-size: Typography.ui-size;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 0;
+                min-width: min(40px, self.preferred-width);
+                accessible-role: AccessibleRole.text;
+                accessible-label: "Project: " + root.crumb-project;
+            }
+            if root.crumb-project != "": Text {
+                text: "/";
+                font-family: Typography.ui-family;
+                font-size: Typography.ui-size;
+                color: Theme.strong-line;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+                width: self.preferred-width + 12px;
+                horizontal-alignment: center;
+                accessible-role: none;
+            }
             // `.crumbs > .cur` (flex 0 1 auto, min-width 64 px): the place keeps its whole
             // name while there is room and shortens with an ellipsis, down to 64 px, only
             // once the facts have given all theirs. The controls after it never shrink, so
-            // the band holds them at every window and sidebar width.
+            // the band holds them at every window and sidebar width. A task's own title is
+            // `.ws-title` (600); any other place 500.
             Text {
                 text: root.crumb;
                 font-family: Typography.ui-family;
                 font-size: Typography.ui-size;
-                font-weight: Typography.control-weight;
+                font-weight: root.crumb-project != "" ? Typography.group-weight : Typography.control-weight;
                 color: Theme.text;
                 vertical-alignment: center;
                 overflow: elide;
@@ -259,6 +335,41 @@ export component ShellTitleBand inherits Rectangle {
                 min-width: min(64px, self.preferred-width);
                 accessible-role: AccessibleRole.text;
                 accessible-label: "Place: " + root.crumb;
+            }
+            Rectangle { width: 8px; horizontal-stretch: 0; }
+            // `.titlebar .tb-main > .branch-chip`: the 24 px chip with the strong line, 6 px
+            // in and apart, the faint 12 px words and the branch icon. The checkout popover
+            // is not in the native app yet, so the chip only shows the checkout.
+            if root.chip != "": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    height: 24px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Theme.strong-line;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: "Checkout: " + root.chip;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            ShellGlyph { icon: ShellIcons.branch; size: 12px; ink: Theme.muted; }
+                        }
+                        Text {
+                            text: root.chip;
+                            font-family: root.chip-mono ? Typography.mono-family : Typography.ui-family;
+                            font-size: Typography.cap-size;
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            max-width: 170px;
+                            accessible-role: none;
+                        }
+                    }
+                }
             }
             // `.tb-facts` (flex 1 1 0, min-width 0): 14 px apart, 10 px after the place,
             // in the room the place and the actions leave; this room is also the free
@@ -291,68 +402,120 @@ export component ShellTitleBand inherits Rectangle {
                     }
                 }
             }
-            // `.tb-actions`: the page's next action.
+            // `.tb-actions` (6 px apart): the page's next action as the `.split` primary
+            // button (New task, then the New task or sprint chevron, which the native app
+            // cannot offer yet), and a task's menu.
             if root.next-action-label != "": VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
-                KitButton {
-                    width: self.preferred-width;
-                    label: root.next-action-label;
-                    icon-path: ShellIcons.plus;
-                    variant: ButtonVariant.primary;
-                    enabled: root.next-action-enabled;
-                    disabled-reason: root.next-action-reason;
-                    touch-layout: root.touch-layout;
-                    activated => { root.next-action-requested(); }
+                Rectangle {
+                    border-radius: Metrics.control-radius;
+                    background: root.next-action-enabled ? Theme.primary : transparent;
+                    HorizontalLayout {
+                        spacing: 0px;
+                        KitButton {
+                            width: self.preferred-width;
+                            label: root.next-action-label;
+                            icon-path: ShellIcons.plus;
+                            variant: ButtonVariant.primary;
+                            enabled: root.next-action-enabled;
+                            disabled-reason: root.next-action-reason;
+                            touch-layout: root.touch-layout;
+                            activated => { root.next-action-requested(); }
+                        }
+                        // `.split > .btn:last-child`: 6 px in, a 1 px start rule of the
+                        // primary words at 22 %, the chevron. Off: the native app has no
+                        // sprint form, so it is dimmed and says why.
+                        Rectangle {
+                            width: 12px + 14px;
+                            accessible-role: button;
+                            accessible-label: "New task or sprint";
+                            accessible-enabled: false;
+                            accessible-description: "New sprint is not in the native app yet.";
+                            Rectangle {
+                                x: 0px;
+                                width: 1px;
+                                background: root.next-action-enabled ? Theme.primary-text.with-alpha(0.22) : Theme.control-line;
+                            }
+                            ShellGlyph {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                icon: ShellIcons.chevron-down;
+                                size: 14px;
+                                ink: root.next-action-enabled ? Theme.primary-text : Theme.muted;
+                                opacity: 0.55;
+                            }
+                            split-key := FocusScope { focus-on-click: false; }
+                            FocusLine { focused: split-key.has-focus; border-radius: Metrics.control-radius; }
+                        }
+                    }
                 }
             }
-            // `.tb-fixed`: the panel toggles, 2 px apart.
-            HorizontalLayout {
-                spacing: 2px;
+            if root.task-menu: VerticalLayout {
+                alignment: center;
                 horizontal-stretch: 0;
+                ShellBareIcon {
+                    label: "Task actions";
+                    icon: ShellIcons.more;
+                    size: root.touch-layout ? Metrics.touch-target : 28px;
+                    enabled: false;
+                    disabled-reason: "Task actions are not in the native app yet.";
+                }
+            }
+            // `.titlebar .tb-fixed`: the panel toggles (`.panel-t`), no gap between them.
+            HorizontalLayout {
+                spacing: 0px;
+                horizontal-stretch: 0;
+                padding-left: 6px;
                 VerticalLayout {
                     alignment: center;
-                    detail-toggle := KitIconButton {
-                        width: self.height;
+                    detail-toggle := ShellBareIcon {
                         label: "Work panel";
-                        icon-path: ShellIcons.panel-bottom;
-                        touch-layout: root.touch-layout;
+                        icon: ShellIcons.panel-bottom;
+                        size: root.touch-layout ? Metrics.touch-target : 28px;
+                        quiet: true;
+                        pressed: root.detail-open;
                         activated => { root.detail-toggled(); }
                     }
                 }
                 VerticalLayout {
                     alignment: center;
-                    inspector-toggle := KitIconButton {
-                        width: self.height;
+                    inspector-toggle := ShellBareIcon {
                         label: "Inspector";
-                        icon-path: ShellIcons.panel-right;
-                        touch-layout: root.touch-layout;
+                        icon: ShellIcons.panel-right;
+                        size: root.touch-layout ? Metrics.touch-target : 28px;
+                        quiet: true;
+                        pressed: root.inspector-open;
                         activated => { root.inspector-toggled(); }
                     }
                 }
             }
-            // `.win`: 6 px after the toggles, flush with the window's end edge.
+            // `.titlebar .win`: 4 px after the toggles.
             if root.frameless: HorizontalLayout {
-                padding-left: 6px;
+                padding-left: 4px;
                 horizontal-stretch: 0;
-                ShellWindowButtons {
-                    maximized: root.maximized;
-                    minimize-requested => { root.minimize-requested(); }
-                    maximize-requested => { root.maximize-requested(); }
-                    close-requested => { root.close-requested(); }
+                VerticalLayout {
+                    alignment: center;
+                    ShellWindowButtons {
+                        maximized: root.maximized;
+                        minimize-requested => { root.minimize-requested(); }
+                        maximize-requested => { root.maximize-requested(); }
+                        close-requested => { root.close-requested(); }
+                    }
                 }
             }
         }
     }
 
-    // `.tb-toggle`: fixed at the band's start, over the sidebar column.
-    sidebar-toggle := KitIconButton {
-        x: 8px;
+    // `.titlebar .tb-toggle`: 30 x 30 px, 6 px from the band's start, over the sidebar.
+    sidebar-toggle := ShellBareIcon {
+        x: 6px;
         y: (parent.height - self.height) / 2;
-        width: self.height;
         label: "Sidebar";
-        icon-path: ShellIcons.panel-left;
-        touch-layout: root.touch-layout;
+        icon: ShellIcons.panel-left;
+        size: root.touch-layout ? Metrics.touch-target : 30px;
+        quiet: true;
+        pressed: root.sidebar-docked;
         activated => { root.sidebar-toggled(); }
     }
 }

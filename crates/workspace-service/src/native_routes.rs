@@ -26,7 +26,7 @@ pub(crate) use policy::{
 };
 mod presentation;
 pub(crate) use presentation::russian_note;
-mod quota;
+pub(crate) mod quota;
 pub mod short_text;
 use cortex_core::{CoreError, CoreResult};
 use cortex_engine::environment::{CodexLauncher, EngineKind, LaunchSpec};
@@ -527,8 +527,10 @@ impl SelectedRoute {
             // runs stay out of the system /tmp.
             base_environment: std::env::vars()
                 .filter(|(k, _)| {
-                    ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME"]
-                        .contains(&k.as_str())
+                    [
+                        "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME",
+                    ]
+                    .contains(&k.as_str())
                 })
                 .chain(
                     cortex_core::project_tmp::variables(
@@ -1790,7 +1792,8 @@ mod project_scratch_launch_tests {
     fn a_session_launch_names_the_project_scratch_in_every_temp_variable() {
         let base = std::env::temp_dir().join(format!("route-scratch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let (root, home, credentials) = (base.join("project"), base.join("home"), base.join("cred"));
+        let (root, home, credentials) =
+            (base.join("project"), base.join("home"), base.join("cred"));
         for dir in [&root, &home, &credentials] {
             std::fs::create_dir_all(dir).unwrap();
         }
@@ -1810,7 +1813,10 @@ mod project_scratch_launch_tests {
             routing_override: None,
         };
         let selected = |record: &Value| SelectedRoute {
-            candidate: Candidate { connection: record.clone(), entry: json!({"route":{"engine":record["engine"]}}) },
+            candidate: Candidate {
+                connection: record.clone(),
+                entry: json!({"route":{"engine":record["engine"]}}),
+            },
             parameters: BTreeMap::new(),
             basis: "offline_fixture",
             decision: Value::Null,
@@ -1827,7 +1833,11 @@ mod project_scratch_launch_tests {
         // Starting the engine creates the private directory and ignores it locally.
         let launched = selected(&record).session_launch(&root).unwrap();
         assert_eq!(launched.cwd, root);
-        let mode = std::fs::metadata(root.join(".tmp")).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(root.join(".tmp"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o700);
         let exclude = std::fs::read_to_string(root.join(".git/info/exclude")).unwrap();
         assert!(exclude.contains("/.tmp/"), "{exclude}");
@@ -1835,7 +1845,10 @@ mod project_scratch_launch_tests {
         std::fs::remove_dir_all(root.join(".tmp")).unwrap();
         std::fs::write(root.join(".tmp"), "").unwrap();
         assert_eq!(
-            selected(&record).session_launch(&root).err().map(|e| e.code()),
+            selected(&record)
+                .session_launch(&root)
+                .err()
+                .map(|e| e.code()),
             Some("project_scratch_unavailable")
         );
         let _ = std::fs::remove_dir_all(&base);

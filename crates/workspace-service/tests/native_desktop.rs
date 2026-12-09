@@ -1,10 +1,16 @@
 //! Actual service command entry with real no-paid ACP processes and disposable storage.
-#[path = "support/hermetic.rs"]
-mod hermetic;
+#[path = "support/android_recovery_native.rs"]
+mod android_recovery_native;
 #[path = "support/dependency_pump.rs"]
 mod dependency_pump;
+#[path = "support/hermetic.rs"]
+mod hermetic;
+#[path = "support/main_review_lease.rs"]
+mod main_review_lease;
 #[path = "support/outcome_provider.rs"]
 mod outcome_provider;
+#[path = "support/repeat_chain.rs"]
+mod repeat_chain;
 // harness = false keeps cfg(test) but strips #[test], so the reused sandbox's unit-test helpers look unused.
 #[path = "support/external_job_wait.rs"]
 mod external_job_wait;
@@ -23,10 +29,10 @@ mod native_fastpath;
 #[path = "support/orch_metrics.rs"]
 mod orch_metrics;
 // The failure census of a stalled restart journey (also its own test target).
-#[path = "restart_census.rs"]
-mod restart_census;
 #[path = "../../cortex-engine/src/bin/fake-engine.rs"]
 mod peer;
+#[path = "restart_census.rs"]
+mod restart_census;
 #[path = "support/scratch.rs"]
 mod scratch;
 #[path = "support/service_regressions.rs"]
@@ -39,7 +45,7 @@ mod typed_deliverables;
 mod waits_restart;
 
 use cortex_core::{lifecycle::TaskMachine, CoreResult, OpenMode, Store};
-use cortex_engine::environment::{EngineKind, LaunchSpec as EngineLaunch};
+use cortex_engine::environment::{CodexLauncher, EngineKind, LaunchSpec as EngineLaunch};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -66,7 +72,9 @@ impl NativeRoutes for Routes {
 
     fn automatic_coordinator_health(&self, root: &Path, _: &SessionRoute) -> CoreResult<()> {
         if root.join(".git/retry-limit-hold-route").exists() {
-            return Err(cortex_core::CoreError::Refused("native_task_route_unavailable"));
+            return Err(cortex_core::CoreError::Refused(
+                "native_task_route_unavailable",
+            ));
         }
         Ok(())
     }
@@ -89,6 +97,105 @@ impl NativeRoutes for Routes {
         // The installed gate launches the packaged peer as `desktop-auto`, which infers the role
         // from each prompt; the batch journey exercises that same peer mode.
         let scenario = std::fs::read_to_string(root.join("scenario.txt")).unwrap_or_default();
+        // Real OpenCode service-level probe: keep the coordinator on the deterministic
+        // fixture peer, but route every worker turn through the installed OpenCode ACP
+        // process.  The test creates a real Service socket/card/execution before this
+        // route is selected; this is deliberately not the Runtime::open-only fixture.
+        if scenario.trim() == "opencode-web" && role != "orchestrator" {
+            let binary = PathBuf::from(std::env::var_os("CORTEX_FIXTURE_OPENCODE").expect(
+                "CORTEX_FIXTURE_OPENCODE is required for opencode-web probe",
+            ));
+            let relay = PathBuf::from(std::env::var_os("CORTEX_FIXTURE_SERVICE_RELAY").expect(
+                "CORTEX_FIXTURE_SERVICE_RELAY is required for opencode-web probe",
+            ));
+            return Ok(SessionRoute {
+                launch: EngineLaunch {
+                    engine: EngineKind::OpenCode,
+                    executable: binary,
+                    args: vec!["acp".into()],
+                    cwd: root.into(),
+                    native_home: if std::env::var_os("CORTEX_OPENCODE_ONLINE").is_some() { PathBuf::from("/home/igovet") } else { root.join(".opencode-home") },
+                    credential_directory: if std::env::var_os("CORTEX_OPENCODE_ONLINE").is_some() { PathBuf::from("/home/igovet/.local/share/opencode") } else { root.join(".opencode-home/.local/share/opencode") },
+                    base_environment: BTreeMap::from([(
+                        "PATH".into(),
+                        "/usr/local/bin:/usr/bin:/bin".into(),
+                    )]),
+                    codex_launcher: None,
+                    confinement: None,
+                },
+                relay,
+                broker_parent: root.join(".cortex-dev"),
+                connection: "fixture-opencode-web".into(),
+                connection_limit: 1,
+                model: if std::env::var_os("CORTEX_OPENCODE_ONLINE").is_some() { "literouter/deepseek-v4.1-flash-1017:premium".into() } else { "fixture/chat".into() },
+                parameters: BTreeMap::new(),
+                instructions: "Read actual.txt and submit its exact value.".into(),
+                deadline: Duration::from_secs(30),
+            });
+        }
+        // Real installed native ACP web probes.  Unlike the OpenCode probe these
+        // deliberately use the owner's selected native routes (the credential
+        // directory is referenced, never copied) and the installed engine bundle.
+        if matches!(scenario.trim(), "claude-web" | "codex-web") && role != "orchestrator" {
+            let (engine, model, bundle_var, credential_name) = if scenario.trim() == "claude-web" {
+                (EngineKind::Claude, "haiku", "CORTEX_REAL_CLAUDE_BUNDLE", ".claude")
+            } else {
+                (EngineKind::Codex, "gpt-6-luna", "CORTEX_REAL_CODEX_BUNDLE", ".codex")
+            };
+            let bundle = PathBuf::from(std::env::var_os(bundle_var).expect("real ACP bundle is required"));
+            let binary = bundle.join("node/bin/node");
+            let script = bundle.join(if engine == EngineKind::Claude {
+                "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
+            } else {
+                "node_modules/@agentclientprotocol/codex-acp/dist/index.js"
+            });
+            let relay = PathBuf::from(std::env::var_os("CORTEX_FIXTURE_SERVICE_RELAY")
+                .expect("CORTEX_FIXTURE_SERVICE_RELAY is required for native ACP web probe"));
+            let home = root.join(format!("{credential_name}-home"));
+            let credential_directory = PathBuf::from(std::env::var_os("HOME")
+                .expect("HOME is required for native ACP web probe"))
+                .join(credential_name);
+            let codex_launcher = if engine == EngineKind::Codex {
+                let codex = bundle.join(
+                    "node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+                );
+                let service_binary = PathBuf::from(env!("CARGO_BIN_EXE_workspace-service"));
+                let artifact = root.join(".codex-acp-runtime");
+                Some(CodexLauncher::new(move || {
+                    let body = workspace_service::native_codex_runtime::artifact(&service_binary, &codex)
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    std::fs::write(&artifact, body)?;
+                    std::fs::set_permissions(&artifact, std::fs::Permissions::from_mode(0o700))?;
+                    Ok(artifact.clone())
+                }))
+            } else {
+                None
+            };
+            return Ok(SessionRoute {
+                launch: EngineLaunch {
+                    engine,
+                    executable: binary,
+                    args: vec![script.to_string_lossy().into_owned()],
+                    cwd: root.into(),
+                    native_home: home,
+                    credential_directory,
+                    base_environment: BTreeMap::from([(
+                        "PATH".into(),
+                        "/usr/local/bin:/usr/bin:/bin".into(),
+                    )]),
+                    codex_launcher,
+                    confinement: None,
+                },
+                relay,
+                broker_parent: root.join(".cortex-dev"),
+                connection: format!("fixture-{credential_name}-web"),
+                connection_limit: 1,
+                model: model.into(),
+                parameters: BTreeMap::new(),
+                instructions: "Read actual.txt and submit its exact value.".into(),
+                deadline: Duration::from_secs(90),
+            });
+        }
         let mode = match role {
             "orchestrator" if scenario.starts_with("service-regression-") => {
                 "service-regression-peer"
@@ -147,6 +254,10 @@ impl NativeRoutes for Routes {
                 "active-steering-hold" => 12,
                 "active-steering-regression-hold" => 8,
                 scenario if scenario.starts_with("dependency-fixture-") => 30,
+                "android-checkout-recovery-timer" => 6,
+                scenario if scenario.starts_with("android-checkout-recovery") => 20,
+                "main-review-lease-hold" | "review-writer-overlap-hold" => 40,
+                "sprint-dirty-parallel-hold" => 60,
                 _ => 3,
             }),
         })
@@ -247,7 +358,9 @@ fn checkpoint_state(store: &Store) -> String {
                                 rusqlite::types::ValueRef::Text(v) => {
                                     String::from_utf8_lossy(v).replace('\n', " ")
                                 }
-                                rusqlite::types::ValueRef::Blob(v) => format!("<{} bytes>", v.len()),
+                                rusqlite::types::ValueRef::Blob(v) => {
+                                    format!("<{} bytes>", v.len())
+                                }
                             });
                         }
                         Ok(line.join(" | "))
@@ -2134,6 +2247,168 @@ async fn active_steering_journey() {
     runner.await.unwrap().unwrap();
 }
 
+/// Service-level real OpenCode probe. Unlike the native_runtime fixture this creates a
+/// disposable Workspace card and execution through the actual native service socket.
+async fn opencode_web_service_probe() {
+    let f = Fixture::new();
+    let root = f.0.join("project");
+    std::fs::write(&root.join("scenario.txt"), "opencode-web\n").unwrap();
+    std::fs::write(&root.join("actual.txt"), "cortex-observed-0123456789abcdef0123456789abcdef\n").unwrap();
+    let online = std::env::var_os("CORTEX_OPENCODE_ONLINE").is_some();
+    let home = root.join(".opencode-home");
+    let config = home.join(".config/opencode");
+    let credentials = home.join(".local/share/opencode");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(&credentials).unwrap();
+    let helper = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/opencode_investigator.mjs");
+    let template = f.0.join("report-template.md");
+    std::fs::write(&template, "# Service OpenCode probe\n\n## Evidence and work\n\nReadback fixture.\n\n## Verification\n\nPending.\n\n## Risks and remaining work\n\nNone.\n").unwrap();
+    let endpoint_file = f.0.join("provider-endpoint");
+    let mut provider = tokio::process::Command::new("node")
+        .arg(&helper).arg("provider").arg(&template).arg(&endpoint_file)
+        .arg(root.join("actual.txt"))
+        .kill_on_drop(true).spawn().unwrap();
+    let endpoint = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(value) = std::fs::read_to_string(&endpoint_file) { break value; }
+            assert!(provider.try_wait().unwrap().is_none(), "fixture provider exited");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    std::fs::write(config.join("opencode.json"), json!({
+        "model":"fixture/chat", "small_model":"fixture/chat", "enabled_providers":["fixture"],
+        "autoupdate":false, "share":"disabled",
+        "provider":{"fixture":{"name":"Offline","npm":"@ai-sdk/openai-compatible",
+            "options":{"baseURL":endpoint.trim(),"apiKey":"local-fixture"},
+            "models":{"chat":{"name":"Chat","limit":{"context":65536,"output":8192}}}}}
+    }).to_string()).unwrap();
+    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
+    let project = service.register(&root, "Real OpenCode web probe").await.unwrap()["projectId"].as_str().unwrap().to_owned();
+    service.activate(&project).await.unwrap();
+    let runner = tokio::spawn(service.clone().serve());
+    let card = main_review_lease::start(&service, &project, "Read actual.txt through installed OpenCode", "opencode-web").await.unwrap();
+    let store = f.store();
+    let task = main_review_lease::runtime_task(&store, &card).await;
+    let execution: String = store.read(|db| Ok::<_, cortex_core::CoreError>(db.query_row(
+        "SELECT execution_id FROM workspace_executions WHERE runtime_task_id=?", [&task], |r| r.get(0)).unwrap())).unwrap();
+    // Let the real OpenCode worker settle before the browser observer captures its
+    // task route; otherwise the screenshot would only prove that the card was created.
+    let _ = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let finished: i64 = store.read(|db| Ok(db.query_row(
+                "SELECT count(*) FROM runtime_nodes WHERE task_id=? AND status='completed' AND role<>'orchestrator'",
+                [&task], |r| r.get(0)).unwrap())).unwrap();
+            if finished > 0 { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }).await;
+    let observer = std::env::var_os("CORTEX_TRANSFER_WEB_DRIVER");
+    let observer_result = if let Some(driver) = observer {
+        let status = tokio::process::Command::new("node").arg(driver).arg(service.socket_path())
+            .args(["initial", &project, &card, &execution, "cortex-observed-0123456789abcdef0123456789abcdef"])
+            .env("TMPDIR", &f.0)
+            .env("CORTEX_OPENCODE_WEB_SOURCE_PROBE", "1")
+            .env("CORTEX_TRANSFER_WEB_EVIDENCE", std::env::var_os("CORTEX_TRANSFER_WEB_EVIDENCE").unwrap_or_else(|| f.0.join("browser").into_os_string()))
+            .current_dir(std::env::current_dir().unwrap()).status().await.unwrap();
+        Some(status.success())
+    } else { None };
+    println!("opencode_web_service_probe socket={} project={} card={} execution={} observer={observer_result:?}", service.socket_path().display(), project, card, execution);
+    service.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
+    provider.kill().await.unwrap();
+}
+
+/// Service-level real native ACP probes for the owner's selected light routes.
+/// The service/card/execution and optional browser observer are identical to the
+/// OpenCode probe, but the worker is launched through the installed Claude or
+/// Codex ACP bundle with its native account directory referenced in place.
+async fn native_acp_web_service_probe(engine: &str) {
+    assert!(matches!(engine, "claude" | "codex"));
+    let f = Fixture::new();
+    let root = f.0.join("project");
+    let scenario = format!("{engine}-web\n");
+    std::fs::write(root.join("scenario.txt"), scenario).unwrap();
+    std::fs::write(
+        root.join("actual.txt"),
+        "cortex-observed-0123456789abcdef0123456789abcdef\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join(".claude-home")).unwrap();
+    std::fs::create_dir_all(root.join(".codex-home")).unwrap();
+    let service = Service::bind_native(f.config(), Arc::new(Routes)).await.unwrap();
+    let project = service
+        .register(&root, &format!("Real {engine} web probe"))
+        .await
+        .unwrap()["projectId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    service.activate(&project).await.unwrap();
+    let runner = tokio::spawn(service.clone().serve());
+    let card = main_review_lease::start(
+        &service,
+        &project,
+        &format!("Read actual.txt through installed {engine} ACP"),
+        &format!("{engine}-web"),
+    )
+    .await
+    .unwrap();
+    let store = f.store();
+    let task = main_review_lease::runtime_task(&store, &card).await;
+    let execution: String = store
+        .read(|db| {
+            Ok::<_, cortex_core::CoreError>(db.query_row(
+                "SELECT execution_id FROM workspace_executions WHERE runtime_task_id=?",
+                [&task],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let observer_result = if let Some(driver) = std::env::var_os("CORTEX_TRANSFER_WEB_DRIVER") {
+        let status = tokio::process::Command::new(driver)
+            .arg(service.socket_path())
+            .args([
+                "initial",
+                &project,
+                &card,
+                &execution,
+                "cortex-observed-0123456789abcdef0123456789abcdef",
+            ])
+            .env("CORTEX_WEB_EXPECT_ENGINE", engine)
+            .current_dir(std::env::current_dir().unwrap())
+            .status()
+            .await
+            .unwrap();
+        Some(status.success())
+    } else {
+        None
+    };
+    let task_state: String = store
+        .read(|db| Ok(db.query_row("SELECT state FROM runtime_tasks WHERE task_id=?", [&task], |r| r.get(0))))
+        .unwrap()
+        .unwrap();
+    let event_types: Vec<String> = store
+        .read(|db| {
+            let mut statement = db.prepare(
+                "SELECT type FROM runtime_events WHERE task_id=? ORDER BY id DESC LIMIT 12",
+            )?;
+            Ok(statement
+                .query_map([&task], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    println!(
+        "{engine}_web_service_probe socket={} project={} card={} execution={} state={} events={event_types:?} observer={observer_result:?}",
+        service.socket_path().display(),
+        project,
+        card,
+        execution,
+        task_state
+    );
+    service.stop().await.unwrap();
+    runner.await.unwrap().unwrap();
+}
+
 /// Exercise the Workspace entry and actual coordinator prompt on both sides
 /// of a cancelled planning turn, without starting an external model.
 async fn planning_steering_regressions() {
@@ -2290,7 +2565,10 @@ async fn planning_steering_journey(restart: bool) {
             ("STEERING_HANDED".to_owned(), "planning-first".to_owned()),
             ("STEERING_HANDED".to_owned(), "planning-second".to_owned()),
             ("STEERING_DELIVERED".to_owned(), "planning-first".to_owned()),
-            ("STEERING_DELIVERED".to_owned(), "planning-second".to_owned()),
+            (
+                "STEERING_DELIVERED".to_owned(),
+                "planning-second".to_owned()
+            ),
         ]
     );
     assert_eq!(
@@ -2716,7 +2994,11 @@ async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) 
     } else {
         "command_run"
     };
-    let request_key = if auto { "wait-launch.host" } else { "wait-launch" };
+    let request_key = if auto {
+        "wait-launch.host"
+    } else {
+        "wait-launch"
+    };
     let (reference, actor): (String, String) =
         tokio::time::timeout(Duration::from_secs(25), async {
             loop {
@@ -2762,9 +3044,12 @@ async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) 
                     Ok(rows)
                 })
                 .unwrap();
-            let phase = std::fs::read_to_string(f.0.join("project/.git/command-wait-fixture-phase"))
-                .unwrap_or_else(|_| "before the first worker prompt".into());
-            panic!("{scenario}: the fake worker did not hand off its live command ({phase}): {events:?}");
+            let phase =
+                std::fs::read_to_string(f.0.join("project/.git/command-wait-fixture-phase"))
+                    .unwrap_or_else(|_| "before the first worker prompt".into());
+            panic!(
+            "{scenario}: the fake worker did not hand off its live command ({phase}): {events:?}"
+        );
         });
     let event_count = |kind: &str| -> i64 {
         store
@@ -2872,40 +3157,86 @@ async fn retry_limit_command(
     let root = fixture.0.join("project");
     let known_exit = scenario.ends_with("-exit");
     let count = |kind: &str| -> i64 {
-        store.read(|db| {
-            Ok(db.query_row("SELECT count(*) FROM runtime_events WHERE type=?", [kind], |r| r.get(0))?)
-        }).unwrap()
+        store
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE type=?",
+                    [kind],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
     };
-    restart_signal(store, "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE
+    restart_signal(
+        store,
+        "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE
         operation='command_wait' AND request_key='retry-limit-wait'
-        AND json_extract(result_json,'$.state')='waiting')").await;
-    restart_signal(store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_PROCESS')").await;
+        AND json_extract(result_json,'$.state')='waiting')",
+    )
+    .await;
+    restart_signal(
+        store,
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_PROCESS')",
+    )
+    .await;
     assert_eq!(count("NATIVE_COMMAND_STARTED"), 1);
     assert_eq!(count("NATIVE_COMMAND_FINISHED"), 0);
     assert_eq!(count("AUTOMATIC_RESUMED"), 0);
     assert_eq!(count("ASSIGNMENT_RETRIED"), 2);
     if known_exit {
         std::fs::write(root.join(".git/retry-limit-release"), "").unwrap();
-        restart_signal(store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_FINISHED')").await;
+        restart_signal(
+            store,
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_FINISHED')",
+        )
+        .await;
     }
     std::fs::write(root.join(".git/retry-limit-fail-turn"), "").unwrap();
-    restart_signal(store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_DRIVER_STOPPED'
-        AND json_extract(payload_json,'$.reason')='worker_retry_limit')").await;
+    restart_signal(
+        store,
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_DRIVER_STOPPED'
+        AND json_extract(payload_json,'$.reason')='worker_retry_limit')",
+    )
+    .await;
 
-    let (task, state): (String, String) = store.read(|db| {
-        Ok(db.query_row("SELECT task_id,state FROM runtime_tasks", [], |r| Ok((r.get(0)?,r.get(1)?)))?)
-    }).unwrap();
-    assert_eq!(state, "RECOVERING", "{scenario}: retry limit left the driverless task in {state}");
+    let (task, state): (String, String) = store
+        .read(|db| {
+            Ok(
+                db.query_row("SELECT task_id,state FROM runtime_tasks", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        state, "RECOVERING",
+        "{scenario}: retry limit left the driverless task in {state}"
+    );
     assert_eq!(count("ASSIGNMENT_RETRIED"), 2);
-    let read = || store.read(|db| {
-        Ok(cortex_core::lifecycle::waits::command_wait_history(db, &task, None)?.pop().unwrap())
-    }).unwrap();
+    let read = || {
+        store
+            .read(|db| {
+                Ok(
+                    cortex_core::lifecycle::waits::command_wait_history(db, &task, None)?
+                        .pop()
+                        .unwrap(),
+                )
+            })
+            .unwrap()
+    };
     assert_eq!(read()["wait_state"], "orphaned");
     assert_eq!(count("WORKER_CONTINUATION_STARTED"), 0);
 
-    service.control_execution(json!({"projectId":project,"executionId":execution,
-        "requestId":"pause-before-recovery","action":"pause"})).await.unwrap();
-    restart_signal(store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_FINISHED')").await;
+    service
+        .control_execution(json!({"projectId":project,"executionId":execution,
+        "requestId":"pause-before-recovery","action":"pause"}))
+        .await
+        .unwrap();
+    restart_signal(
+        store,
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_FINISHED')",
+    )
+    .await;
     let retained = read();
     assert_eq!(retained["outcome"]["settled"], true);
     if known_exit {
@@ -2916,16 +3247,31 @@ async fn retry_limit_command(
         assert!(retained["outcome"]["exit_code"].is_null());
     }
     assert_eq!(count("AUTOMATIC_RESUMED"), 0);
-    let version: String = store.read(|db| Ok(db.query_row(
-        "SELECT CAST(version AS TEXT) FROM workspace_tasks", [], |r| r.get(0))?)).unwrap();
+    let version: String = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT CAST(version AS TEXT) FROM workspace_tasks",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     std::fs::remove_file(root.join(".git/retry-limit-hold-route")).unwrap();
-    service.control_execution(json!({"projectId":project,"executionId":execution,
-        "requestId":"resume-recovery","action":"resume","expectedVersion":version})).await.unwrap();
+    service
+        .control_execution(json!({"projectId":project,"executionId":execution,
+        "requestId":"resume-recovery","action":"resume","expectedVersion":version}))
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(8), async {
-        while !root.join(".git/retry-limit-coordinator-recovered").is_file() {
+        while !root
+            .join(".git/retry-limit-coordinator-recovered")
+            .is_file()
+        {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    }).await.expect("same-service owner resume did not reach a coordinator turn");
+    })
+    .await
+    .expect("same-service owner resume did not reach a coordinator turn");
     assert_eq!(read(), retained);
     assert_eq!(count("NATIVE_COMMAND_STARTED"), 1);
     assert_eq!(count("NATIVE_COMMAND_FINISHED"), 1);
@@ -2933,8 +3279,15 @@ async fn retry_limit_command(
     assert_eq!(count("ASSIGNMENT_RETRIED"), 2);
     assert_eq!(count("AUTOMATIC_RESUMED"), 1);
     assert_eq!(count("PLAN_ACCEPTED"), 1);
-    assert_eq!(count("TURN_INTERRUPTED"), 0, "Resume must not take the legacy replan path");
-    assert_eq!(std::fs::read_to_string(root.join(".git/retry-command-starts")).unwrap(), "started\n");
+    assert_eq!(
+        count("TURN_INTERRUPTED"),
+        0,
+        "Resume must not take the legacy replan path"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".git/retry-command-starts")).unwrap(),
+        "started\n"
+    );
     println!("{scenario}: one command, two retries, retained {kind} receipt and one same-service owner resume",
         kind=retained["outcome"]["state"]);
 }
@@ -3160,10 +3513,16 @@ async fn controls(scenario: &str, action: &str) {
         } else {
             // Keep the path held for two more polling periods.
             tokio::time::sleep(Duration::from_secs(8)).await;
-            let changes: i64 = store.read(|db| Ok(db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
+            let changes: i64 = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE type='WORKER_WAIT_CHANGED'
                  AND json_extract(payload_json,'$.wait_id')=?",
-                [&wait_id], |r| r.get(0))?)).unwrap();
+                        [&wait_id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
             assert_eq!(changes, 1);
             assert_eq!(
                 count("SELECT count(*) FROM runtime_events WHERE type='ACCESS_DECIDED'"),
@@ -3189,7 +3548,10 @@ async fn controls(scenario: &str, action: &str) {
         let wait: Value = serde_json::from_str(&decision).unwrap();
         assert_eq!(wait["wait_id"], wait_id);
         assert_eq!(wait["access_decision"]["status"], "granted");
-        assert_eq!(count("SELECT count(*) FROM runtime_events WHERE type='ACCESS_GRANTED'"), 1);
+        assert_eq!(
+            count("SELECT count(*) FROM runtime_events WHERE type='ACCESS_GRANTED'"),
+            1
+        );
         assert_eq!(
             count("SELECT count(*) FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'"),
             1
@@ -3200,7 +3562,11 @@ async fn controls(scenario: &str, action: &str) {
             ),
             0
         );
-        restart_signal(&store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_COMPLETED')").await;
+        restart_signal(
+            &store,
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_COMPLETED')",
+        )
+        .await;
         let recorded: bool = store.read(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='WORKER_COMPLETED' AND json_extract(payload_json,'$.attempt_id')=?)",
             [wait["attempt_id"].as_str().unwrap()], |r| r.get(0))?)).unwrap();
         assert!(recorded);
@@ -3867,9 +4233,12 @@ async fn host_slots_held_command_stop() {
         })
         .collect();
     println!("host-wide heavy slots held by this test: {}", held.len());
-    tokio::time::timeout(Duration::from_secs(30), positive_owner_control("command_stop"))
-        .await
-        .expect("command_stop control timed out while the host-wide heavy slots were held");
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        positive_owner_control("command_stop"),
+    )
+    .await
+    .expect("command_stop control timed out while the host-wide heavy slots were held");
     drop(held);
 }
 async fn positive_owner_control(action: &str) {
@@ -4947,20 +5316,24 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
             .unwrap();
     }
     if stage == 6 {
-        store.read(|db| {
-            let waits = cortex_core::lifecycle::waits::projection_tx(db, "checkpoint")?;
-            assert_eq!(waits.len(), 1);
-            let wait = &waits[0];
-            assert_eq!(wait["status"], "orphaned");
-            assert_eq!(wait["reason"], "native_session_lost");
-            assert_eq!(wait["continuation_required"], true);
-            assert_eq!(wait["owner_epoch"], owner.epoch + i64::from(legacy));
-            assert!(cortex_core::lifecycle::waits::restart_question_current(db, wait)?);
-            if legacy {
-                assert!(cortex_core::lifecycle::waits::preserved_tx(db, wait)?);
-            }
-            Ok(())
-        }).unwrap();
+        store
+            .read(|db| {
+                let waits = cortex_core::lifecycle::waits::projection_tx(db, "checkpoint")?;
+                assert_eq!(waits.len(), 1);
+                let wait = &waits[0];
+                assert_eq!(wait["status"], "orphaned");
+                assert_eq!(wait["reason"], "native_session_lost");
+                assert_eq!(wait["continuation_required"], true);
+                assert_eq!(wait["owner_epoch"], owner.epoch + i64::from(legacy));
+                assert!(cortex_core::lifecycle::waits::restart_question_current(
+                    db, wait
+                )?);
+                if legacy {
+                    assert!(cortex_core::lifecycle::waits::preserved_tx(db, wait)?);
+                }
+                Ok(())
+            })
+            .unwrap();
     }
     if stage == 5 || stage == 6 {
         let page = service
@@ -4973,11 +5346,7 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
         let d = &page["items"][0];
         assert_eq!(d["status"], "pending");
         assert_eq!(d["ownerEpoch"], (owner.epoch + 1).to_string());
-        let text = if stage == 6 {
-            RESTART_ANSWER
-        } else {
-            ""
-        };
+        let text = if stage == 6 { RESTART_ANSWER } else { "" };
         let mut answer = command(
             id,
             "decisions.answer",
@@ -5056,7 +5425,9 @@ const JOURNEY_MARGIN: Duration = Duration::from_secs(8);
 /// `limit`, shortened so the wait ends before its journey's own deadline.
 fn journey_remaining(limit: Duration) -> Duration {
     match *JOURNEY_DEADLINE.lock().unwrap() {
-        Some(deadline) => limit.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+        Some(deadline) => {
+            limit.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+        }
         None => limit,
     }
 }
@@ -5088,11 +5459,19 @@ async fn within_journey<T>(what: &str, wait: impl std::future::Future<Output = T
 fn is_restart_journey(scenario: &str) -> bool {
     matches!(
         scenario,
-        "question" | "question-term" | "question-delayed-exit" | "question-fence" | "question-fence-held"
+        "question"
+            | "question-term"
+            | "question-delayed-exit"
+            | "question-fence"
+            | "question-fence-held"
     )
 }
 fn restart_journey_limit(scenario: &str) -> Duration {
-    Duration::from_secs(if scenario.starts_with("question-fence") { 120 } else { 60 })
+    Duration::from_secs(if scenario.starts_with("question-fence") {
+        120
+    } else {
+        60
+    })
 }
 /// The one bounded runner of a restart journey, shared by the focused selector and the
 /// default run that `test-fast` executes. Every wait inside the journey ends
@@ -5292,18 +5671,27 @@ fn peer_looks(peers: &[(u32, String)], look: Look<'_>) -> Vec<PeerLook> {
         .iter()
         .map(|(pid, start)| {
             let (presence, why) = look(*pid, start);
-            PeerLook { pid: *pid, start: start.clone(), presence, why }
+            PeerLook {
+                pid: *pid,
+                start: start.clone(),
+                presence,
+                why,
+            }
         })
         .collect()
 }
 /// Pre-release: at least one peer is positively alive (an `Unknown` look proves nothing).
 fn any_confirmed_alive(peers: &[(u32, String)], look: Look<'_>) -> bool {
-    peer_looks(peers, look).iter().any(|l| l.presence == restart_census::Presence::Alive)
+    peer_looks(peers, look)
+        .iter()
+        .any(|l| l.presence == restart_census::Presence::Alive)
 }
 /// Post-release: every peer has positive departure evidence (no process, a zombie or a
 /// start mismatch). An `Alive` or `Unknown` look, a lost read included, never counts.
 fn all_confirmed_departed(peers: &[(u32, String)], look: Look<'_>) -> bool {
-    peer_looks(peers, look).iter().all(|l| l.presence == restart_census::Presence::Departed)
+    peer_looks(peers, look)
+        .iter()
+        .all(|l| l.presence == restart_census::Presence::Departed)
 }
 /// Waits until `deadline` for every peer to be confirmed departed, polling every `poll`.
 /// On the deadline it returns what each peer showed at that last look (never a later
@@ -5316,7 +5704,10 @@ async fn wait_confirmed_departed(
 ) -> Result<(), Vec<PeerLook>> {
     loop {
         let looks = peer_looks(peers, look);
-        if looks.iter().all(|l| l.presence == restart_census::Presence::Departed) {
+        if looks
+            .iter()
+            .all(|l| l.presence == restart_census::Presence::Departed)
+        {
             return Ok(());
         }
         let now = tokio::time::Instant::now();
@@ -5332,7 +5723,13 @@ fn peer_looks_line(looks: &[PeerLook]) -> String {
     let peers: Vec<String> = looks
         .iter()
         .map(|l| {
-            format!("[pid={} start={} now={} why={}]", l.pid, l.start, l.presence.label(), l.why)
+            format!(
+                "[pid={} start={} now={} why={}]",
+                l.pid,
+                l.start,
+                l.presence.label(),
+                l.why
+            )
         })
         .collect();
     format!("held peers at the deadline: {}", peers.join(" "))
@@ -5399,7 +5796,10 @@ fn logged_decisions(fixture: &Path) -> Vec<restart_census::Decision> {
 fn holder_state(holder: &restart_census::Holder) -> restart_census::Standing {
     use restart_census::Standing;
     let (Ok(pid), start) = (holder.pid.parse::<u32>(), holder.start.as_str()) else {
-        return Standing { now: "unknown", who: "unknown" };
+        return Standing {
+            now: "unknown",
+            who: "unknown",
+        };
     };
     let presence = holder_presence(pid, start);
     let alive = presence == restart_census::Presence::Alive;
@@ -5407,16 +5807,21 @@ fn holder_state(holder: &restart_census::Holder) -> restart_census::Standing {
     let registry = DIAGNOSTIC_REGISTRY.lock().ok().and_then(|r| r.clone());
     let who = if owned.as_ref().is_some_and(|(p, s)| *p == pid && s == start) {
         "owned_blocker"
-    } else if registry
-        .is_some_and(|r| registered_peers(&r).iter().any(|(p, s)| *p == pid && s == start))
-    {
+    } else if registry.is_some_and(|r| {
+        registered_peers(&r)
+            .iter()
+            .any(|(p, s)| *p == pid && s == start)
+    }) {
         "registered_peer"
     } else if alive {
         "unregistered"
     } else {
         "unknown"
     };
-    Standing { now: presence.label(), who }
+    Standing {
+        now: presence.label(),
+        who,
+    }
 }
 /// One look at `/proc/<pid>/stat` classified by the real classifier, bound to the queried
 /// pid (a record that states another pid is never evidence about this one): `departed` only
@@ -5504,7 +5909,10 @@ fn restart_census(store: Option<&Store>, what: &str, state: &str) -> String {
 /// many decisions were logged.
 fn assert_registry_boundary(fixture: &Path) -> usize {
     let registered = registered_peers(&fixture.join("restart-peers"));
-    assert!(!registered.is_empty(), "no peer ever registered in the journey's registry");
+    assert!(
+        !registered.is_empty(),
+        "no peer ever registered in the journey's registry"
+    );
     let decisions = logged_decisions(fixture);
     for decision in &decisions {
         assert_eq!(
@@ -5566,7 +5974,11 @@ fn stall_diagnostics(store: &Store) -> String {
         let needle = fixture.display().to_string();
         if let Ok(entries) = std::fs::read_dir("/proc") {
             for entry in entries.flatten() {
-                let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.parse::<u32>().ok())
+                else {
                     continue;
                 };
                 let path = entry.path();
@@ -5586,7 +5998,9 @@ fn stall_diagnostics(store: &Store) -> String {
                     .chars()
                     .take(32)
                     .collect();
-                let open_fds = std::fs::read_dir(path.join("fd")).map(|d| d.flatten().count()).unwrap_or(0);
+                let open_fds = std::fs::read_dir(path.join("fd"))
+                    .map(|d| d.flatten().count())
+                    .unwrap_or(0);
                 let fds = [format!("{open_fds} open")];
                 let waits: Vec<String> = std::fs::read_dir(path.join("task"))
                     .into_iter()
@@ -5945,7 +6359,11 @@ impl HeldPeer {
             .unwrap();
         let pid = child.id();
         // Owned from the first instant: any panic below ends and reaps the child.
-        let mut held = HeldPeer { child: Some(child), gate, identity: (pid, String::new()) };
+        let mut held = HeldPeer {
+            child: Some(child),
+            gate,
+            identity: (pid, String::new()),
+        };
         let begun = std::time::Instant::now();
         // Ready once the live child has its engine-like command line and works in the
         // project: the two readable facts the production fence rules look at.
@@ -5957,7 +6375,9 @@ impl HeldPeer {
                 .is_ok_and(|c| c.windows(9).any(|w| w == b"codex-acp"));
             let in_project = std::fs::read_link(format!("/proc/{pid}/cwd"))
                 .is_ok_and(|cwd| cwd.starts_with(&project));
-            if let (true, true, Some((state, start))) = (engine_like, in_project, process_start(pid)) {
+            if let (true, true, Some((state, start))) =
+                (engine_like, in_project, process_start(pid))
+            {
                 assert_ne!(state, "Z", "the held peer is a zombie");
                 break start;
             }
@@ -5998,7 +6418,10 @@ impl HeldPeer {
         let reaped = self.end_child();
         let look = peer_look(self.identity.0, &self.identity.1);
         if release_failure(&reaped, look.0).is_some() {
-            panic!("{}", unconfirmed_release_census(&self.identity, &reaped, look));
+            panic!(
+                "{}",
+                unconfirmed_release_census(&self.identity, &reaped, look)
+            );
         }
         *OWNED_BLOCKER.lock().unwrap() = None;
     }
@@ -6115,7 +6538,9 @@ async fn peer_release_regression() {
     use restart_census::Presence::{self, Alive, Departed, Unknown};
     type Verdict = (Presence, &'static str);
     let identities = |n: u32| -> Vec<(u32, String)> {
-        (0..n).map(|i| (SCRIPT_BASE + i, "100".to_owned())).collect()
+        (0..n)
+            .map(|i| (SCRIPT_BASE + i, "100".to_owned()))
+            .collect()
     };
     let scripted = |verdicts: Vec<Verdict>| {
         move |pid: u32, _: &str| -> Verdict { verdicts[(pid - SCRIPT_BASE) as usize] }
@@ -6127,17 +6552,41 @@ async fn peer_release_regression() {
         (vec![(Unknown, "pid_mismatch")], false, false),
         (vec![(Unknown, "registered_unparseable")], false, false),
         (vec![(Departed, "no_process")], false, true),
-        (vec![(Departed, "zombie"), (Departed, "start_mismatch")], false, true),
+        (
+            vec![(Departed, "zombie"), (Departed, "start_mismatch")],
+            false,
+            true,
+        ),
         // Mixed peers: one confirmed departure never covers a peer that is unknown or alive.
-        (vec![(Departed, "no_process"), (Unknown, "stat_unparseable")], false, false),
-        (vec![(Unknown, "stat_unreadable"), (Departed, "zombie")], false, false),
-        (vec![(Alive, "match"), (Departed, "no_process")], true, false),
-        (vec![(Alive, "match"), (Unknown, "stat_unreadable")], true, false),
+        (
+            vec![(Departed, "no_process"), (Unknown, "stat_unparseable")],
+            false,
+            false,
+        ),
+        (
+            vec![(Unknown, "stat_unreadable"), (Departed, "zombie")],
+            false,
+            false,
+        ),
+        (
+            vec![(Alive, "match"), (Departed, "no_process")],
+            true,
+            false,
+        ),
+        (
+            vec![(Alive, "match"), (Unknown, "stat_unreadable")],
+            true,
+            false,
+        ),
     ];
     for (verdicts, any_alive, all_departed) in table {
         let peers = identities(verdicts.len() as u32);
         let look = scripted(verdicts.clone());
-        assert_eq!(any_confirmed_alive(&peers, &look), any_alive, "alive over {verdicts:?}");
+        assert_eq!(
+            any_confirmed_alive(&peers, &look),
+            any_alive,
+            "alive over {verdicts:?}"
+        );
         assert_eq!(
             all_confirmed_departed(&peers, &look),
             all_departed,
@@ -6156,8 +6605,14 @@ async fn peer_release_regression() {
     // peer, and the deadline look keeps each peer's own verdict and reason.
     for (verdicts, blocker_why) in [
         (vec![(Unknown, "stat_unreadable")], "stat_unreadable"),
-        (vec![(Departed, "no_process"), (Unknown, "stat_unparseable")], "stat_unparseable"),
-        (vec![(Unknown, "pid_mismatch"), (Departed, "zombie")], "pid_mismatch"),
+        (
+            vec![(Departed, "no_process"), (Unknown, "stat_unparseable")],
+            "stat_unparseable",
+        ),
+        (
+            vec![(Unknown, "pid_mismatch"), (Departed, "zombie")],
+            "pid_mismatch",
+        ),
     ] {
         let peers = identities(verdicts.len() as u32);
         let look = scripted(verdicts.clone());
@@ -6166,8 +6621,14 @@ async fn peer_release_regression() {
         let looks = wait_confirmed_departed(&peers, &look, deadline, Duration::from_millis(10))
             .await
             .expect_err("an unknown peer satisfied the exit wait");
-        assert!(begun.elapsed() >= Duration::from_millis(150), "the wait ended before its deadline");
-        assert!(begun.elapsed() < Duration::from_secs(3), "the wait was not bounded");
+        assert!(
+            begun.elapsed() >= Duration::from_millis(150),
+            "the wait ended before its deadline"
+        );
+        assert!(
+            begun.elapsed() < Duration::from_secs(3),
+            "the wait was not bounded"
+        );
         assert_eq!(looks.len(), verdicts.len());
         for (seen, (presence, why)) in looks.iter().zip(&verdicts) {
             assert_eq!((seen.presence, seen.why), (*presence, *why));
@@ -6213,14 +6674,15 @@ async fn peer_release_regression() {
         )
         .await
         .expect("confirmed departures did not satisfy the exit wait");
-        assert!(begun.elapsed() < Duration::from_secs(5), "the satisfied wait was not prompt");
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "the satisfied wait was not prompt"
+        );
     }
     // 3. Real children. Three held peers, each in a fixture of its own (a peer ends when its
     // gate does).
     let fixtures: Vec<Fixture> = (0..3).map(|_| Fixture::new()).collect();
-    let spawn = |fixture: &Fixture| {
-        HeldPeer::spawn(&fixture.0, &fixture.0.join("restart-peers"))
-    };
+    let spawn = |fixture: &Fixture| HeldPeer::spawn(&fixture.0, &fixture.0.join("restart-peers"));
     let mut held = spawn(&fixtures[0]);
     let kept = held.identity.clone();
     held.assert_alive();
@@ -6249,9 +6711,15 @@ async fn peer_release_regression() {
             }
         }
     };
-    assert_eq!(why, "zombie", "an unreaped killed child must read as a zombie");
+    assert_eq!(
+        why, "zombie",
+        "an unreaped killed child must read as a zombie"
+    );
     let reaped = killed.end();
-    assert!(matches!(reaped, Reap::Reaped(_)), "the killed child was not reaped: {reaped:?}");
+    assert!(
+        matches!(reaped, Reap::Reaped(_)),
+        "the killed child was not reaped: {reaped:?}"
+    );
     assert_eq!(peer_look(zombie.0, &zombie.1).0, Departed);
     // Mixed real peers: the departed ones never cover the one still alive.
     let all = vec![kept.clone(), gone.clone(), zombie.clone()];
@@ -6287,16 +6755,29 @@ async fn peer_release_regression() {
         }
     };
     assert!(!all_confirmed_departed(&all, &with_lost_read));
-    assert!(legacy_exit(&all, &with_lost_read), "the legacy test must accept the lost read");
+    assert!(
+        legacy_exit(&all, &with_lost_read),
+        "the legacy test must accept the lost read"
+    );
     let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
     let looks = wait_confirmed_departed(&all, &with_lost_read, deadline, Duration::from_millis(10))
         .await
         .expect_err("a lost read satisfied the exit wait");
     assert_eq!(
-        looks.iter().map(|l| (l.presence, l.why)).collect::<Vec<_>>(),
-        vec![(Unknown, "stat_unreadable"), (Departed, "no_process"), (Departed, "no_process")]
+        looks
+            .iter()
+            .map(|l| (l.presence, l.why))
+            .collect::<Vec<_>>(),
+        vec![
+            (Unknown, "stat_unreadable"),
+            (Departed, "no_process"),
+            (Departed, "no_process")
+        ]
     );
-    assert!(OWNED_BLOCKER.lock().unwrap().is_none(), "a released peer is still the owned blocker");
+    assert!(
+        OWNED_BLOCKER.lock().unwrap().is_none(),
+        "a released peer is still the owned blocker"
+    );
     // 4. The poll of the frozen set saves what it saw, through the real classifier and real
     // peers; a later poll replaces it only when the wait polls again.
     {
@@ -6307,8 +6788,14 @@ async fn peer_release_regression() {
         poll_owned_peers();
         let saved = saved_looks();
         assert_eq!(
-            saved.iter().map(|l| (l.pid, l.presence, l.why)).collect::<Vec<_>>(),
-            vec![(set[0].0, Alive, "match"), (set[1].0, Departed, "no_process")]
+            saved
+                .iter()
+                .map(|l| (l.pid, l.presence, l.why))
+                .collect::<Vec<_>>(),
+            vec![
+                (set[0].0, Alive, "match"),
+                (set[1].0, Departed, "no_process")
+            ]
         );
         live.release();
         // Nothing resampled: the saved looks are what the last poll saw, even though the peer
@@ -6355,14 +6842,38 @@ async fn unconfirmed_release_and_oversized_start() {
     let other = std::io::ErrorKind::Other;
     for (reap, after, expected) in [
         (Reap::Reaped(exited), Departed, None),
-        (Reap::Reaped(exited), Alive, Some("owned_blocker_release_not_departed")),
-        (Reap::Reaped(exited), Unknown, Some("owned_blocker_release_not_departed")),
-        (Reap::Pending, Departed, Some("owned_blocker_release_unreaped")),
+        (
+            Reap::Reaped(exited),
+            Alive,
+            Some("owned_blocker_release_not_departed"),
+        ),
+        (
+            Reap::Reaped(exited),
+            Unknown,
+            Some("owned_blocker_release_not_departed"),
+        ),
+        (
+            Reap::Pending,
+            Departed,
+            Some("owned_blocker_release_unreaped"),
+        ),
         (Reap::Pending, Alive, Some("owned_blocker_release_unreaped")),
-        (Reap::Failed(other), Departed, Some("owned_blocker_release_reap_failed")),
-        (Reap::NoChild, Departed, Some("owned_blocker_release_no_child")),
+        (
+            Reap::Failed(other),
+            Departed,
+            Some("owned_blocker_release_reap_failed"),
+        ),
+        (
+            Reap::NoChild,
+            Departed,
+            Some("owned_blocker_release_no_child"),
+        ),
     ] {
-        assert_eq!(release_failure(&reap, after), expected, "{reap:?} then {after:?}");
+        assert_eq!(
+            release_failure(&reap, after),
+            expected,
+            "{reap:?} then {after:?}"
+        );
     }
     // 2. A real held blocker whose child cannot be collected by its owner: the release fails
     // before ownership is lost, and the failure is the typed census of that exact process.
@@ -6373,7 +6884,9 @@ async fn unconfirmed_release_and_oversized_start() {
     // kills and reaps it. Its real gate stays in place (a release with no child does not
     // remove it), so the peer is alive through the checked observation, in every order.
     let mut child = DetachedChild(Some(
-        held.child.take().expect("a spawned held peer owns its child"),
+        held.child
+            .take()
+            .expect("a spawned held peer owns its child"),
     ));
     clear_looks();
     // The expected failure is caught and checked here; its panic message (restart records)
@@ -6395,11 +6908,20 @@ async fn unconfirmed_release_and_oversized_start() {
         "restart-failure: deadline what=owned_blocker_release_no_child state=owned_blocker_alive",
         released_look.as_str(),
     ] {
-        assert!(message.lines().any(|l| l == expected), "{expected:?} missing from:\n{message}");
-        assert!(excerpt_of(&message).lines().any(|l| l == expected), "{message}");
+        assert!(
+            message.lines().any(|l| l == expected),
+            "{expected:?} missing from:\n{message}"
+        );
+        assert!(
+            excerpt_of(&message).lines().any(|l| l == expected),
+            "{message}"
+        );
     }
     for l in message.lines() {
-        assert!(cortex_core::lifecycle::completion::restart_failure_record(l), "{l}");
+        assert!(
+            cortex_core::lifecycle::completion::restart_failure_record(l),
+            "{l}"
+        );
     }
     // The failed release did not discard the identity before it reported it, and the blocker
     // it never collected is still really there: end it by hand.
@@ -6427,7 +6949,9 @@ async fn unconfirmed_release_and_oversized_start() {
         );
         assert!(census.lines().any(|l| l == line), "{census}");
         assert!(
-            census.contains(&format!("restart-failure: deadline what={what} state=owned_blocker_alive")),
+            census.contains(&format!(
+                "restart-failure: deadline what={what} state=owned_blocker_alive"
+            )),
             "{census}"
         );
         assert!(excerpt_of(&census).lines().any(|l| l == line));
@@ -6444,21 +6968,31 @@ async fn unconfirmed_release_and_oversized_start() {
     let fixture = Fixture::new();
     let registry = fixture.0.join("restart-peers");
     let (a, b, c) = (SCRIPT_BASE, SCRIPT_BASE + 1, SCRIPT_BASE + 2);
-    std::fs::write(&registry, format!("{a} 100\n{b} {BIG}\n{c} 18446744073709551615\n")).unwrap();
-    let stat_of = |pid: u32, start: &str| {
-        format!("{pid} (peer) S {} {start} 0 0", vec!["0"; 18].join(" "))
-    };
+    std::fs::write(
+        &registry,
+        format!("{a} 100\n{b} {BIG}\n{c} 18446744073709551615\n"),
+    )
+    .unwrap();
+    let stat_of =
+        |pid: u32, start: &str| format!("{pid} (peer) S {} {start} 0 0", vec!["0"; 18].join(" "));
     let look = |pid: u32, start: &str| -> (Presence, &'static str) {
         // Every scripted peer's stat reads started=100 except the largest start, which its
         // own stat states.
-        let started = if pid == c { "18446744073709551615" } else { "100" };
+        let started = if pid == c {
+            "18446744073709551615"
+        } else {
+            "100"
+        };
         restart_census::classify_stat_why(pid, Ok(&stat_of(pid, started)), start)
     };
     assert_eq!(look(a, "100"), (Alive, "match"));
     assert_eq!(look(b, BIG), (Unknown, "registered_unparseable"));
     assert_eq!(look(c, "18446744073709551615"), (Alive, "match"));
     let frozen = freeze_owned_peers(&registry, &look);
-    assert_eq!(frozen.iter().map(|p| p.0).collect::<Vec<_>>(), vec![a, b, c]);
+    assert_eq!(
+        frozen.iter().map(|p| p.0).collect::<Vec<_>>(),
+        vec![a, b, c]
+    );
     assert!(any_confirmed_alive(&frozen, &look));
     assert!(!all_confirmed_departed(&frozen, &look));
     let looks = wait_confirmed_departed(
@@ -6471,19 +7005,29 @@ async fn unconfirmed_release_and_oversized_start() {
     .expect_err("an unknown oversized peer satisfied the exit wait");
     save_looks(&looks);
     let census = restart_census(None, "held_peer_exit_after_gate_removed", "unknown");
-    let unknown =
-        format!("restart-failure: look pid={b} registered=unknown now=unknown why=registered_unparseable");
+    let unknown = format!(
+        "restart-failure: look pid={b} registered=unknown now=unknown why=registered_unparseable"
+    );
     let known = format!("restart-failure: look pid={a} registered=100 now=alive why=match");
     let largest = format!(
         "restart-failure: look pid={c} registered=18446744073709551615 now=alive why=match"
     );
     for l in census.lines() {
-        assert!(cortex_core::lifecycle::completion::restart_failure_record(l), "{l}");
+        assert!(
+            cortex_core::lifecycle::completion::restart_failure_record(l),
+            "{l}"
+        );
     }
     let excerpt = excerpt_of(&census);
     for expected in [&unknown, &known, &largest] {
-        assert!(census.lines().any(|l| l == expected), "{expected} missing from:\n{census}");
-        assert!(excerpt.lines().any(|l| l == expected), "{expected} missing from:\n{excerpt}");
+        assert!(
+            census.lines().any(|l| l == expected),
+            "{expected} missing from:\n{census}"
+        );
+        assert!(
+            excerpt.lines().any(|l| l == expected),
+            "{expected} missing from:\n{excerpt}"
+        );
     }
     assert!(!census.contains(BIG), "{census}");
     OWNED_PEERS.lock().unwrap().clear();
@@ -6524,11 +7068,17 @@ async fn owned_set_and_saved_looks() {
     assert_eq!(pids(&frozen), vec![a, b]);
     assert_eq!(*OWNED_PEERS.lock().unwrap(), frozen);
     assert!(any_confirmed_alive(&frozen, &look));
-    assert!(!any_confirmed_alive(&frozen[1..], &look), "an unknown peer qualified the fixture");
+    assert!(
+        !any_confirmed_alive(&frozen[1..], &look),
+        "an unknown peer qualified the fixture"
+    );
     // A departs. The old set is then satisfied; the frozen one is not, and the deadline look
     // of the wait names B with its reason.
     a_gone.set(true);
-    assert!(all_confirmed_departed(&legacy, &look), "the old set no longer accepts A alone");
+    assert!(
+        all_confirmed_departed(&legacy, &look),
+        "the old set no longer accepts A alone"
+    );
     assert!(!all_confirmed_departed(&frozen, &look));
     let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
     let looks = wait_confirmed_departed(&frozen, &look, deadline, Duration::from_millis(10))
@@ -6556,11 +7106,16 @@ async fn owned_set_and_saved_looks() {
     let saved = saved_looks();
     let text = render(&saved);
     for l in text.lines() {
-        assert!(cortex_core::lifecycle::completion::restart_failure_record(l), "{l}");
+        assert!(
+            cortex_core::lifecycle::completion::restart_failure_record(l),
+            "{l}"
+        );
     }
     assert!(text.lines().count() <= cortex_core::lifecycle::completion::MAX_RESTART_RECORDS);
-    let look_b = format!("restart-failure: look pid={b} registered=200 now=unknown why=stat_unreadable");
-    let look_a = format!("restart-failure: look pid={a} registered=100 now=departed why=no_process");
+    let look_b =
+        format!("restart-failure: look pid={b} registered=200 now=unknown why=stat_unreadable");
+    let look_a =
+        format!("restart-failure: look pid={a} registered=100 now=departed why=no_process");
     assert!(text.contains(&look_b) && text.contains(&look_a), "{text}");
     // C was already departed and is not owed; B is in no decision's list and is no holder.
     assert!(!text.contains(&format!("pid={c}")), "{text}");
@@ -6569,17 +7124,27 @@ async fn owned_set_and_saved_looks() {
         text.contains("restart-failure: fence state=fenced last=startup:fenced@1700000000 named=1 more=0 after=0"),
         "{text}"
     );
-    assert!(text.contains(&format!("holder pid={a} start=100 registered=100")), "{text}");
+    assert!(
+        text.contains(&format!("holder pid={a} start=100 registered=100")),
+        "{text}"
+    );
     // The real excerpt keeps the saved verdict and reason; the resample would differ.
-    let verifier = format!("{text}\nStep 1: exit=101, 1.0s\ntest-fast: step=1 stage=cargo exit=101\n");
+    let verifier =
+        format!("{text}\nStep 1: exit=101, 1.0s\ntest-fast: step=1 stage=cargo exit=101\n");
     let excerpt = cortex_core::lifecycle::completion::failure_excerpt(&verifier);
-    assert!(excerpt.contains(&look_b) && excerpt.contains(&look_a), "{excerpt}");
+    assert!(
+        excerpt.contains(&look_b) && excerpt.contains(&look_a),
+        "{excerpt}"
+    );
     let resampled_text = render(&resampled);
     assert!(resampled_text.contains(&format!("look pid={b} registered=200 now=alive why=match")));
     assert!(!resampled_text.contains(&look_b));
     // The real entry point reports the saved looks too (here without a fixture log).
     let census = restart_census(None, "held_peer_exit_after_gate_removed", "unknown");
-    assert!(census.contains(&look_b) && census.contains(&look_a), "{census}");
+    assert!(
+        census.contains(&look_b) && census.contains(&look_a),
+        "{census}"
+    );
     OWNED_PEERS.lock().unwrap().clear();
     clear_looks();
     assert!(!restart_census(None, "restart_signal", "none").contains(" look "));
@@ -6608,7 +7173,11 @@ async fn binary_journey(scenario: &str) {
     *OWNED_BLOCKER.lock().unwrap() = None;
     OWNED_PEERS.lock().unwrap().clear();
     clear_looks();
-    let scenario = if delayed_exit || fence_case { "question" } else { scenario };
+    let scenario = if delayed_exit || fence_case {
+        "question"
+    } else {
+        scenario
+    };
     // The worker-question restart journeys decide their mandatory result from a peer
     // registry of their own: every real peer the journey launches or spawns records its
     // exact identity in it, and the service they restart takes its recovery-fence
@@ -6679,15 +7248,20 @@ async fn binary_journey(scenario: &str) {
     let peer = std::env::current_exe().unwrap();
     let restart_peer = if delayed_exit
         || scenario.starts_with("command-restart-")
-        || matches!(scenario, "question" | "question-term" | "hold" | "hold-ambiguous")
-    {
+        || matches!(
+            scenario,
+            "question" | "question-term" | "hold" | "hold-ambiguous"
+        ) {
         " codex-acp-fixture-restart"
     } else {
         ""
     };
     // A registry journey's peers record their own exact identity before they do anything.
     let register = if registry_journey {
-        format!("export CORTEX_FIXTURE_PEER_REGISTRY='{}'\n", registry.display())
+        format!(
+            "export CORTEX_FIXTURE_PEER_REGISTRY='{}'\n",
+            registry.display()
+        )
     } else {
         String::new()
     };
@@ -7776,8 +8350,7 @@ async fn binary_journey(scenario: &str) {
         // worker the restarted service starts, decide when the gate's release took effect.
         // The owned registry is frozen here: after the old service is gone, before the
         // restarted one (and any replacement worker) can register anything.
-        let owned_peers =
-            registry_journey.then(|| freeze_owned_peers(&registry, &peer_look));
+        let owned_peers = registry_journey.then(|| freeze_owned_peers(&registry, &peer_look));
         let held_peers = delayed_exit.then(|| {
             let peers = owned_peers.clone().unwrap_or_default();
             // A separate positive witness qualifies the fixture; an unreadable peer is
@@ -7882,7 +8455,11 @@ async fn binary_journey(scenario: &str) {
             .unwrap_or_else(|_| {
                 panic!(
                     "{}",
-                    restart_census(Some(&store), "service_unreachable_after_restart_10s", "none")
+                    restart_census(
+                        Some(&store),
+                        "service_unreachable_after_restart_10s",
+                        "none"
+                    )
                 )
             });
             {
@@ -7899,7 +8476,11 @@ async fn binary_journey(scenario: &str) {
                 .unwrap_or_else(|_| {
                     panic!(
                         "{}",
-                        restart_census(Some(&store), "project_activation_after_restart_10s", "none")
+                        restart_census(
+                            Some(&store),
+                            "project_activation_after_restart_10s",
+                            "none"
+                        )
                     )
                 });
             }
@@ -7938,8 +8519,16 @@ async fn binary_journey(scenario: &str) {
                 "" => {}
                 other => panic!("unknown restart journey fault {other:?}"),
             }
-            let list_socket = if fault == "unanswered_rpc" { &fault_socket } else { &socket };
-            let answer_socket = if fault == "stale_version" { &fault_socket } else { &socket };
+            let list_socket = if fault == "unanswered_rpc" {
+                &fault_socket
+            } else {
+                &socket
+            };
+            let answer_socket = if fault == "stale_version" {
+                &fault_socket
+            } else {
+                &socket
+            };
             let mut stale_replies = 0u32;
             let (first_answer, answer) = loop {
                 // The retry is bounded by the journey's deadline like every other wait,
@@ -8035,7 +8624,11 @@ async fn binary_journey(scenario: &str) {
                     assert!(
                         tokio::time::Instant::now() < named_until,
                         "{}",
-                        restart_census(Some(&store), "owned_blocker_not_named", "owned_blocker_alive")
+                        restart_census(
+                            Some(&store),
+                            "owned_blocker_not_named",
+                            "owned_blocker_alive"
+                        )
                     );
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
@@ -9223,6 +9816,23 @@ fn main() {
         );
     }
     let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode == "opencode-web-service-probe" {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(180), opencode_web_service_probe())
+                .await
+                .expect("OpenCode service web probe timed out");
+        });
+        return;
+    }
+    if matches!(mode.as_str(), "claude-web-service-probe" | "codex-web-service-probe") {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let engine = mode.strip_suffix("-web-service-probe").unwrap();
+            tokio::time::timeout(Duration::from_secs(300), native_acp_web_service_probe(engine))
+                .await
+                .expect("native ACP service web probe timed out");
+        });
+        return;
+    }
     if mode == "outcome-provider-probe" {
         outcome_provider::run();
         return;
@@ -9296,6 +9906,64 @@ fn main() {
         });
         return;
     }
+    if mode == "four-editors-probe" {
+        assert!(!namespace_host::assert_unavailable_view());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for overlap in [false, true] {
+                tokio::time::timeout(
+                    Duration::from_secs(125),
+                    main_review_lease::four_editors(overlap),
+                )
+                .await
+                .expect("four-editor test timed out")
+                .expect("four-editor test refused");
+            }
+        });
+        return;
+    }
+    if mode == "main-review-lease-probe" {
+        assert!(!namespace_host::assert_unavailable_view());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(110), main_review_lease::run())
+                .await
+                .expect("main review lease probe timed out")
+                .expect("main review lease probe refused");
+        });
+        return;
+    }
+    if mode == "android-checkout-recovery-probe" {
+        assert!(!namespace_host::assert_unavailable_view());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(125), android_recovery_native::run())
+                .await
+                .expect("Android recovery timed out")
+                .expect("Android recovery refused");
+        });
+        return;
+    }
+    if mode == "review-writer-overlap-probe" {
+        assert!(!namespace_host::assert_unavailable_view());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(110),
+                main_review_lease::review_during_writer(),
+            )
+            .await
+            .expect("review during writer timed out")
+            .expect("review during writer refused");
+        });
+        return;
+    }
+    if mode == "sprint-dirty-parallel-probe" {
+        assert!(!namespace_host::assert_unavailable_view());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(125), main_review_lease::hybrid_sprint())
+                .await
+                .expect("dirty sprint parallel probe timed out")
+                .expect("dirty sprint parallel probe refused");
+        });
+        return;
+    }
     if matches!(
         mode.as_str(),
         "dependency-pump-live-probe"
@@ -9310,10 +9978,13 @@ fn main() {
         let checkpoint = restart || mode.contains("checkpoint");
         std::env::set_var("CORTEX_WORKER_LIMIT", if checkpoint { "1" } else { "2" });
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            tokio::time::timeout(Duration::from_secs(110), dependency_pump::run(checkpoint, restart))
-                .await
-                .expect("dependency pump journey timed out")
-                .expect("dependency pump journey refused");
+            tokio::time::timeout(
+                Duration::from_secs(110),
+                dependency_pump::run(checkpoint, restart),
+            )
+            .await
+            .expect("dependency pump journey timed out")
+            .expect("dependency pump journey refused");
         });
         return;
     }
@@ -9418,12 +10089,24 @@ fn main() {
             "worker-question-restart-probe=nope",
         ] {
             let out = run(bad);
-            assert_eq!(out.status.code(), Some(2), "{bad:?} must exit 2 before anything starts");
-            assert!(String::from_utf8_lossy(&out.stdout).is_empty(), "{bad:?} ran something");
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{bad:?} must exit 2 before anything starts"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stdout).is_empty(),
+                "{bad:?} ran something"
+            );
         }
-        let out = run(&format!("worker-question-restart-probe={RESTART_NEGATIVE_CONTROL}"));
+        let out = run(&format!(
+            "worker-question-restart-probe={RESTART_NEGATIVE_CONTROL}"
+        ));
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "the held negative control passed: {stderr}");
+        assert!(
+            !out.status.success(),
+            "the held negative control passed: {stderr}"
+        );
         assert_eq!(out.status.code(), Some(101), "{stderr}");
         // Only the answered-delivery timeout after both fences and the answer is accepted,
         // tied to the exact identity (pid with start) of the one owned blocker.
@@ -9438,7 +10121,10 @@ fn main() {
             "now=alive",
             "restart-failure: snapshot at=deadline",
         ] {
-            assert!(stderr.contains(expected), "{expected:?} missing from: {stderr}");
+            assert!(
+                stderr.contains(expected),
+                "{expected:?} missing from: {stderr}"
+            );
         }
         // The real runtime consumer keeps the holder identity from this very output.
         let excerpt = cortex_core::lifecycle::completion::failure_excerpt(&stderr);
@@ -9515,14 +10201,16 @@ fn main() {
                 "restart-failure: summary view=registry".to_owned(),
                 "restart-failure: snapshot at=deadline".to_owned(),
             ] {
-                assert!(stderr.contains(&expected), "{fault}: {expected:?} missing from: {stderr}");
+                assert!(
+                    stderr.contains(&expected),
+                    "{fault}: {expected:?} missing from: {stderr}"
+                );
             }
         }
         println!("expected failures: empty and unknown selectors exit 2; the held negative control exits 101 only by its answered-delivery timeout after both fences, naming its live owned blocker (pid {pid}, start {start}), the lookalike precondition failure is refused, and the runtime excerpt keeps the holder; the default entry, given an unanswered RPC or a persistent stale_version reply, fails inside the journey limit with the restart census");
         return;
     }
-    if mode == "worker-question-restart-probe"
-        || mode.starts_with("worker-question-restart-probe=")
+    if mode == "worker-question-restart-probe" || mode.starts_with("worker-question-restart-probe=")
     {
         let selected: Vec<&str> = match mode.strip_prefix("worker-question-restart-probe=") {
             None => RESTART_JOURNEYS.to_vec(),
@@ -9724,9 +10412,16 @@ fn main() {
             "retry-limit recovery needs the real command namespace"
         );
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            for scenario in ["command-wait-retry-limit-exit", "command-wait-retry-limit-interrupted"] {
-                tokio::time::timeout(Duration::from_secs(45), controls(scenario, "retry-limit-command"))
-                    .await.unwrap_or_else(|_| panic!("{scenario}: retry-limit recovery timed out"));
+            for scenario in [
+                "command-wait-retry-limit-exit",
+                "command-wait-retry-limit-interrupted",
+            ] {
+                tokio::time::timeout(
+                    Duration::from_secs(45),
+                    controls(scenario, "retry-limit-command"),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{scenario}: retry-limit recovery timed out"));
             }
         });
         return;
@@ -9798,6 +10493,22 @@ fn main() {
         return;
     }
 
+    if matches!(
+        mode.as_str(),
+        "required-transfer-replay-failed-probe" | "required-transfer-replay-cancelled-probe"
+    ) {
+        assert!(!namespace_host::assert_unavailable_view());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(360),
+                repeat_chain::run(mode.contains("failed")),
+            )
+            .await
+            .expect("retained transfer replay timed out")
+            .expect("retained transfer replay refused");
+        });
+        return;
+    }
     if mode == "stage-steering-restart-probe" {
         assert!(
             !namespace_host::assert_unavailable_view(),
@@ -10008,7 +10719,9 @@ fn main() {
         return;
     }
     if mode == "host-slots-held-probe" {
-        tokio::runtime::Runtime::new().unwrap().block_on(host_slots_held_command_stop());
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(host_slots_held_command_stop());
         println!("Verification command started while every host-wide heavy slot was held");
         return;
     }

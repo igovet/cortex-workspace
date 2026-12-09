@@ -29,6 +29,8 @@ const WRITERS: &[(&str, &str, &str)] = &[
     // A settled (or unconfirmed) process changes what the task projection can say
     // about it; nothing else is written when a session's shutdown is observed.
     ("capacity_reservations", "runtime", "task_id"),
+    ("delegation_provisioning", "runtime", "task_id"),
+    ("trusted_channels", "runtime", "task_id"),
     ("acp_host_sessions", "session", "session_id"),
     ("acp_session_access_defaults", "session", "session_id"),
     ("host_transcript", "history", "session_id"),

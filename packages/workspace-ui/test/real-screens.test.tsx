@@ -827,6 +827,7 @@ describe("task session on real data", () => {
       await open(s, `${TASK}/workers`);
       const details = all<HTMLDetailsElement>(".work-fold").find(el => el.querySelector("summary")?.textContent?.includes("Run details"))!;
       details.open = true;
+      details.dispatchEvent(new Event("toggle"));
       const shown = (elapsed: string, spend: string) => {
         expect(details.textContent).toContain(`Coordinator elapsed${elapsed}`);
         expect(details.textContent).toContain(`Time working${spend}`);

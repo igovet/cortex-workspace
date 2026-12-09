@@ -154,7 +154,10 @@ fn model_availability_saves_normalized_rules_and_rejects_stale_or_invalid_docume
     let mut view = json!({"config":{"files":{"missing":[]}}});
     model_availability::project(&f.environment, &mut view);
     assert_eq!(view["tokens"]["model_availability"], "absent");
-    assert_eq!(view["config"]["surfaces"]["model_availability"], json!({"rules":[]}));
+    assert_eq!(
+        view["config"]["surfaces"]["model_availability"],
+        json!({"rules":[]})
+    );
     assert_eq!(
         view["config"]["files"]["missing"],
         json!(["model-availability.json"])

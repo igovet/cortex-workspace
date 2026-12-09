@@ -277,7 +277,12 @@ mod tests {
         fn keys(&self) -> io::Result<Vec<String>> {
             self.0.borrow().keys()
         }
-        fn compare_set(&mut self, key: &str, expected: Option<&str>, value: &str) -> io::Result<bool> {
+        fn compare_set(
+            &mut self,
+            key: &str,
+            expected: Option<&str>,
+            value: &str,
+        ) -> io::Result<bool> {
             self.0.borrow_mut().compare_set(key, expected, value)
         }
     }
@@ -286,7 +291,12 @@ mod tests {
     fn the_root_address_opens_home_without_a_back_entry() {
         let nav = Navigator::new("local", None);
         assert_eq!(nav.href(), "/m/local");
-        assert_eq!(nav.route(), Route::Home { machine: "local".into() });
+        assert_eq!(
+            nav.route(),
+            Route::Home {
+                machine: "local".into()
+            }
+        );
         assert!(!nav.can_back() && !nav.can_forward());
     }
 
@@ -308,7 +318,10 @@ mod tests {
         assert!(!nav.back(), "nothing behind");
         assert!(nav.visit_href("/m/local/archive"));
         assert!(!nav.can_forward(), "a new visit drops what was ahead");
-        assert!(!nav.visit_href("/m/local/archive"), "the same address is no new entry");
+        assert!(
+            !nav.visit_href("/m/local/archive"),
+            "the same address is no new entry"
+        );
     }
 
     #[test]
@@ -328,7 +341,11 @@ mod tests {
         nav.visit_href("/m/local/p/alpha");
         assert_eq!(nav.href(), "/m/local/p/alpha/board");
         nav.back();
-        assert_eq!(nav.href(), "/m/local", "no entry that bounces forward again");
+        assert_eq!(
+            nav.href(),
+            "/m/local",
+            "no entry that bounces forward again"
+        );
     }
 
     #[test]
@@ -340,7 +357,10 @@ mod tests {
         assert!(saved.contains(r#""href":"/m/local/inbox""#), "{saved}");
         let restored = Navigator::new("local", Some(Box::new(storage)));
         assert_eq!(restored.href(), "/m/local/inbox");
-        assert!(!restored.can_back(), "a restored tab starts a fresh history");
+        assert!(
+            !restored.can_back(),
+            "a restored tab starts a fresh history"
+        );
     }
 
     #[test]
@@ -358,7 +378,10 @@ mod tests {
         assert_eq!(nav.href(), "/m/local/inbox");
         assert!(nav.back(), "Back walks the first tab's own history");
         assert_eq!(nav.href(), "/m/local");
-        assert!(!nav.select_tab(first), "selecting the tab on view changes nothing");
+        assert!(
+            !nav.select_tab(first),
+            "selecting the tab on view changes nothing"
+        );
         assert!(nav.cycle_tab(1));
         assert_eq!((nav.active(), nav.href()), (second, "/m/local/board"));
         assert!(nav.cycle_tab(1), "cycling wraps around");
@@ -383,7 +406,11 @@ mod tests {
         let first = nav.active();
         nav.keep_layout(first, TabLayout { page_offset: 240. });
         let second = nav.add_tab();
-        assert_eq!(nav.layout(second), TabLayout::default(), "a fresh tab starts at the top");
+        assert_eq!(
+            nav.layout(second),
+            TabLayout::default(),
+            "a fresh tab starts at the top"
+        );
         nav.keep_layout(second, TabLayout { page_offset: 12. });
         nav.select_tab(first);
         assert_eq!(nav.layout(first).page_offset, 240.);
@@ -391,7 +418,11 @@ mod tests {
         nav.close_tab(second);
         assert_eq!(nav.layout(second), TabLayout::default());
         nav.keep_layout(99, TabLayout { page_offset: 5. });
-        assert_eq!(nav.layout(99), TabLayout::default(), "no layout for a tab that does not exist");
+        assert_eq!(
+            nav.layout(99),
+            TabLayout::default(),
+            "no layout for a tab that does not exist"
+        );
     }
 
     #[test]
@@ -401,14 +432,19 @@ mod tests {
         let second = nav.add_tab();
         let third = nav.add_tab();
         assert!(nav.move_tab(first, 2));
-        assert_eq!(nav.tabs().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [second, third, first]);
+        assert_eq!(
+            nav.tabs().iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [second, third, first]
+        );
         assert!(!nav.move_tab(first, 9), "already last");
     }
 
     #[test]
     fn an_invalid_stored_list_starts_at_home() {
         let mut storage = MemoryStorage::default();
-        storage.set(TABS_KEY, r#"{"tabs":[{"id":1,"href":"//x"}],"active":1}"#).unwrap();
+        storage
+            .set(TABS_KEY, r#"{"tabs":[{"id":1,"href":"//x"}],"active":1}"#)
+            .unwrap();
         let nav = Navigator::new("local", Some(Box::new(storage)));
         assert_eq!(nav.href(), "/m/local");
     }

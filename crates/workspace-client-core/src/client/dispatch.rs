@@ -77,6 +77,7 @@ pub(crate) fn request_scope(request: &ClientRequest) -> Option<ReadScope> {
         ClientRequest::Capabilities { machine }
         | ClientRequest::Projects { machine }
         | ClientRequest::MachineOverview { machine }
+        | ClientRequest::MachineSettings { machine }
         | ClientRequest::SearchDirectories { machine, .. } => ReadScope::Machine(machine.clone()),
         ClientRequest::Board { project }
         | ClientRequest::RepositoryFacts { project }
@@ -366,6 +367,13 @@ pub(crate) async fn ordinary(
         ClientRequest::MachineOverview { .. } => {
             let value = read_helper(bridge, profile, None, "overview", json!({})).await?;
             Ok(ClientReply::MachineOverview(decode(value)?))
+        }
+        ClientRequest::MachineSettings { .. } => {
+            let value = read_helper(bridge, profile, None, "config.read", json!({})).await?;
+            if !value["config"].is_object() {
+                return Err(ClientError::InvalidMessage);
+            }
+            Ok(ClientReply::MachineSettings(value))
         }
         ClientRequest::SearchDirectories {
             session,

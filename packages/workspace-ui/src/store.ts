@@ -764,7 +764,6 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
       return facts.get(projectId)?.overlays[taskId];
     },
     taskRouteKnown: (taskId: string): boolean => {
-      if (port.mode !== "real") return true;
       const task = state().tasks.find(t => t.id === taskId);
       if (!task) return false;
       // A project whose facts were never read (its machine reads no saved records) has nothing more to say: the machine's route.
@@ -881,9 +880,12 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     /** The time figures start from, plus the real time since the app opened, so stamps and elapsed figures move on. */
     clock: () => now + (Date.now() - opened),
     clearReceipt: () => setReceipt(null),
-    readWorkerActivity: (taskId: string, workerId: string, cursor?: string) => {
+    readTaskPlan: port.readTaskPlan?.bind(port),
+    readWorkerAttempt: port.readWorkerAttempt?.bind(port),
+    readVerificationRun: port.readVerificationRun?.bind(port),
+    readWorkerActivity: (taskId: string, workerId: string, cursor?: string, attemptId?: string) => {
       if (!port.readWorkerActivity) return Promise.reject(new Error("Older activity is not available on this machine."));
-      return track(port.readWorkerActivity(taskId, workerId, cursor));
+      return track(port.readWorkerActivity(taskId, workerId, cursor, attemptId));
     },
     readTaskFileDiff: port.readTaskFileDiff?.bind(port),
     readCheckoutFileDiff: port.readCheckoutFileDiff?.bind(port),

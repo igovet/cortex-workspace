@@ -2,11 +2,48 @@
 use super::*;
 use crate::native_cargo::Mode as CargoMode;
 use cortex_core::ports::CommandObservation;
+use sha2::{Digest, Sha256};
+
+fn deterministic_write_denial(
+    receipt: &Value,
+    environment: Option<&str>,
+    checkout_digest: Option<&str>,
+) -> Option<String> {
+    let digest = checkout_digest?;
+    let observation = &receipt["observation"];
+    if environment != Some("verification_output_write_denied")
+        || observation["complete"] != true
+        || observation["output_truncated"] != false
+    {
+        return None;
+    }
+    completion::verifier_output_write_diagnostic(observation)?;
+    let mut diagnostics: Vec<_> = ["stdout", "stderr"]
+        .into_iter()
+        .filter_map(|field| observation[field].as_str())
+        .flat_map(str::lines)
+        .filter(|line| line.contains("error TS5033:"))
+        .collect();
+    diagnostics.sort_unstable();
+    diagnostics.dedup();
+    let evidence = json!([
+        receipt["revision_digest"],
+        receipt["checkout"],
+        receipt["source_evidence"]["kind"],
+        digest,
+        diagnostics,
+    ]);
+    Some(format!(
+        "{:x}",
+        Sha256::digest(evidence.to_string().as_bytes())
+    ))
+}
 
 /// Immutable authority for one driver-owned verification run. The scheduling
 /// mutex is released, so every state-changing transaction must revalidate it.
 pub(crate) struct VerificationIntent {
     pub(crate) run: String,
+    pub(crate) checkout_digest: Option<String>,
     revision: i64,
     plan: String,
     authority: (Option<i64>, Option<i64>, String),
@@ -57,6 +94,18 @@ impl VerificationIntent {
         Ok(())
     }
 
+    pub(crate) fn check_observation(
+        &self,
+        db: &rusqlite::Connection,
+        task: &str,
+        snapshot: &completion::EvidenceSnapshot,
+    ) -> CoreResult<()> {
+        if !completion::verification_observation_matches(db, task, snapshot, &self.authority.2)? {
+            return Err(CoreError::Refused("verification_review_revision_changed"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_checkout(
         &self,
         checkout: &cortex_core::workspace::worktrees::ExecutionCheckout,
@@ -77,8 +126,8 @@ impl NativeHost {
     /// rerun once by the runtime itself (`VERIFICATION_RERUN`, no model call); if it
     /// fails the same way again, the verification becomes the runtime's own wait
     /// (`VERIFICATION_ENVIRONMENT_WAIT`, no replan and no ladder rung) and is run again
-    /// after the next backoff step (1, 2, 5, 10 minutes), after which the runtime asks the
-    /// owner one question. A real failure stays a failure; nothing
+    /// after bounded backoff, after which the runtime asks the owner one question.
+    /// A repeated write-denied diagnostic on unchanged inputs stops automatic retries. A real failure stays a failure; nothing
     /// unverified is recorded as passed.
     pub(super) async fn verify_plan(
         &self,
@@ -118,7 +167,7 @@ impl NativeHost {
             .run_verification(task, owner, revision, rechecking)
             .await;
         let outcome = match &result {
-            Ok(Verified::Waiting(_) | Verified::Replanned) => {
+            Ok(Verified::Waiting(_) | Verified::CheckoutBlocked | Verified::Replanned) => {
                 cortex_core::observability::Outcome::Waiting
             }
             _ => crate::native_timing::outcome(&result),
@@ -167,9 +216,11 @@ impl NativeHost {
             ownership::check_tx(db, &t, &o)?;
             if domain::task_tx(db, &t)? != (TaskState::Verifying, revision)
                 || lifecycle::automatic::held(db, &t)?
-                || scheduler::policy::review_writer_tx(db, &t)?.is_some()
             {
                 return Ok(None);
+            }
+            if scheduler::policy::review_writer_tx(db, &t)?.is_some() {
+                return Err(CoreError::Refused("verification_checkout_busy"));
             }
             // A run of this revision that started and never finished (a restart or crash
             // mid-run) has an unknown outcome: it is settled as unknown and verification
@@ -211,6 +262,7 @@ impl NativeHost {
             let intent = VerificationIntent {
                 run,
                 revision,
+                checkout_digest: intent_digest,
                 plan: p,
                 authority,
                 checkout: intent_checkout,
@@ -218,7 +270,13 @@ impl NativeHost {
             intent.check(db, &t, &o)?;
             Ok(Some((commands, bound, std::sync::Arc::new(intent))))
         })?)
-        .await?;
+        .await;
+        let intent = match intent {
+            Err(error) if error.code() == "verification_checkout_busy" => {
+                return Ok(Verified::CheckoutBlocked);
+            }
+            result => result?,
+        };
         let Some((commands, bound, intent)) = intent else {
             return Ok(Verified::Recorded);
         };
@@ -229,8 +287,9 @@ impl NativeHost {
         })?).await?;
         let mut final_snapshot = e.clone();
         let mut keys = Vec::new();
+        let mut observed_failure = false;
         let mut all_exits_observed = true;
-        for (index, argv) in commands.into_iter().enumerate() {
+        for (index, argv) in commands.iter().cloned().enumerate() {
             let before = final_snapshot.clone();
             // A separate, complete whole-checkout observation is needed for any
             // cross-task inference; the review binding may cover only task files.
@@ -256,10 +315,15 @@ impl NativeHost {
                 .await?;
             let mut key = key;
             let mut receipts = vec![receipt["tool_call_ref"].clone()];
+            let first_environment =
+                deterministic_write_denial(&receipt, environment, digest.as_deref());
             // The first environmental outcome of a fresh verification is rerun once,
             // exactly, by the runtime; a due recheck of a waiting verification is
             // itself that rerun.
-            if let (Some(reason), false) = (environment, rechecking || stale.is_some()) {
+            if let (Some(reason), false) = (
+                environment.filter(|reason| *reason != "verification_snapshot_unavailable"),
+                rechecking || stale.is_some() || observed_failure,
+            ) {
                 let (t, o, a, first) = (
                     task.to_owned(),
                     owner.clone(),
@@ -379,19 +443,80 @@ impl NativeHost {
                 })?).await?;
                 return Ok(Verified::Recorded);
             }
+            if receipt["observation"]["failure"] == "verification_review_revision_changed" {
+                // Admission already refused an exact mismatching observation.
+                // If the bytes were restored meanwhile, reobserve under a fresh
+                // intent instead of recording a check for an unstarted process.
+                let (t, o, run, output) = (task.to_owned(), owner.clone(), run.clone(), key);
+                let checking = intent.clone();
+                recv(self.executor.write(move |db| {
+                    checking.check(db, &t, &o)?;
+                    lifecycle::request_tx(db,&t,"native-verifier-finish",&run,"native_verification_finished",
+                        &json!({"last_output":output}),||Ok(json!({
+                            "settled":true,"reason":"verification_input_restored","last_output":output
+                        })))?;
+                    Ok(())
+                })?).await?;
+                return Ok(Verified::Replanned);
+            }
+            let checkout_unchanged = !fresh.incomplete
+                && !fresh.metadata_only
+                && !fresh.cap_reached
+                && fresh.project_digest.as_ref() == digest.as_ref();
+            let stable_identity = checkout_unchanged
+                .then(|| deterministic_write_denial(&receipt, environment, digest.as_deref()))
+                .flatten();
+            let repeated_in_run = stable_identity.is_some()
+                && stable_identity == first_environment
+                && receipts.len() == 2
+                && receipts[0].is_string()
+                && receipts[1].is_string()
+                && receipts[0] != receipts[1];
             if let Some(reason) = environment {
+                if observed_failure {
+                    let (t, o) = (task.to_owned(), owner.clone());
+                    let checking = intent.clone();
+                    let blocker = json!({"argv":argv,"reason":reason,"receipts":receipts});
+                    recv(self.executor.write(move |db| {
+                        checking.check(db, &t, &o)?;
+                        completion::record_verification_failure_before_environment_tx(
+                            db, &t, &keys, &fresh, &blocker,
+                        )?;
+                        let finish = json!({"settled":true,"reason":"verification_failed",
+                            "environment_blocker":blocker,"last_output":key});
+                        lifecycle::request_tx(
+                            db,
+                            &t,
+                            "native-verifier-finish",
+                            &run,
+                            "native_verification_finished",
+                            &finish,
+                            || Ok(finish.clone()),
+                        )?;
+                        Ok(())
+                    })?)
+                    .await?;
+                    return Ok(Verified::Recorded);
+                }
                 let (t, o, a) = (task.to_owned(), owner.clone(), json!(argv));
+                let remaining_commands = commands[index + 1..].to_vec();
                 let checking = intent.clone();
                 let wait = recv(self.executor.write(move |db| {
                     checking.check(db, &t, &o)?;
                     lifecycle::request_tx(db,&t,"native-verifier-finish",&run,"native_verification_finished",
                         &json!({"last_output":key}),||Ok(json!({"settled":true,"reason":"verifier_environment","environment":reason,"last_output":key})))?;
-                    completion::record_verification_wait_tx(db, &t, &a, reason, &json!(receipts), unix_now()?)
+                    let evidence = completion::VerificationRetryEvidence {
+                        deterministic: stable_identity.as_deref().map(|identity| completion::DeterministicVerificationFailure {
+                            identity, repeated_in_run,
+                        }),
+                        remaining_commands: &remaining_commands,
+                    };
+                    completion::record_verification_wait_tx(db, &t, &a, reason, &json!(receipts), unix_now()?, evidence)
                 })?)
                 .await?;
-                // After the 10-minute recheck the runtime asked the owner instead
-                // (WAITING_USER): nothing more to wait for here.
-                if wait["owner_question"].is_string() {
+                // A completed technical retry budget hands the exact check to
+                // the task's coordinator before a decision can reach the owner.
+                if wait["technical_consultation"] == true {
                     return Ok(Verified::Recorded);
                 }
                 let left = wait["retry_after_s"].as_u64().unwrap_or(60);
@@ -399,6 +524,14 @@ impl NativeHost {
             }
             let t = task.to_owned();
             let o = owner.clone();
+            let observation = &receipt["observation"];
+            observed_failure |= observation["complete"] == true
+                && observation["output_truncated"] == false
+                && observation["failure"].is_null()
+                && observation["signal"].is_null()
+                && observation["exit_code"]
+                    .as_i64()
+                    .is_some_and(|code| (1..126).contains(&code));
             keys.push(key.clone());
             let witness = matching_peer_witness(before_peer, after_peer, &receipt);
             let checking = intent.clone();
@@ -521,6 +654,7 @@ impl NativeHost {
                 .as_ref()
                 .is_none_or(|d| receipt["source_evidence"]["source_digest"] != *d)
                 || receipt["source_evidence"]["kind"] != "immutable_snapshot"
+                || receipt["rerun_checkout_digest"] != json!(digest)
                 || receipt["shared_verification"]["cleanup_confirmed"] != true
                 || receipt["observation"]["output_truncated"] != false)
         {
@@ -557,7 +691,9 @@ impl NativeHost {
         receipt["revision_digest"] = json!(bound);
         receipt["observed_checkout_digest"] = json!(digest);
         if !container {
-            receipt["source_evidence"]["kind"] = json!("live_checkout");
+            if !receipt["initial_live_verification"].is_object() {
+                receipt["source_evidence"]["kind"] = json!("live_checkout");
+            }
             receipt["source_evidence"]["preflight_checkout_digest"] = json!(digest);
         }
         receipt["owner_epoch"] = json!(owner.epoch);
@@ -605,7 +741,11 @@ impl NativeHost {
             let observation=&raw["observation"];
             let failed=observation["complete"]==true && observation["exit_code"].as_i64().is_some_and(|c|c!=0);
             let worker_passed=mode != CargoMode::Rebuild && failed && completion::worker_passed_tx(db,&t,&argv,&[digests[0].as_str(),digests[1].as_str()],&raw)?;
-            let environment = completion::verifier_environment(observation, worker_passed);
+            let environment = if observation["failure"] == "verification_review_revision_changed" {
+                None
+            } else {
+                completion::verifier_environment(observation, worker_passed)
+            };
             if environment == Some("verification_output_write_denied") {
                 let diagnostic = completion::verifier_output_write_diagnostic(observation)
                     .map(|line| crate::machine::redact_display_text(&line.chars().take(1000).collect::<String>()));
@@ -678,6 +818,7 @@ fn matching_peer_witness(
         || manifest != end_manifest
         || files != end_files
         || dirty != end_dirty
+        || receipt["source_evidence"]["kind"] == "npm_source_snapshot"
         || receipt["observed_checkout_digest"] != digest
         || receipt["observation"]["complete"] != true
         || receipt["observation"]["output_truncated"] != false
@@ -748,6 +889,114 @@ fn prior_cargo_build(
 #[cfg(test)]
 mod cargo_provenance_tests {
     use super::*;
+
+    #[test]
+    fn deterministic_write_denial_binds_complete_output_and_exact_inputs() {
+        let reason = Some("verification_output_write_denied");
+        let diagnostic = "error TS5033: Could not write file '/src/dist/index.js': EACCES.";
+        let mut receipt = json!({
+            "revision_digest":"reviewed-files",
+            "observation":{"complete":true,"output_truncated":false,"stderr":diagnostic},
+        });
+        let key = deterministic_write_denial(&receipt, reason, Some("source")).unwrap();
+        assert_eq!(
+            deterministic_write_denial(&receipt, reason, Some("source")),
+            Some(key.clone())
+        );
+        assert_ne!(
+            deterministic_write_denial(&receipt, reason, Some("edited")),
+            Some(key.clone())
+        );
+        assert!(deterministic_write_denial(&receipt, reason, None).is_none());
+        receipt["observation"]["stderr"] =
+            json!("error TS5033: Could not write file '/src/dist/other.js': EACCES.");
+        assert_ne!(
+            deterministic_write_denial(&receipt, reason, Some("source")),
+            Some(key)
+        );
+        receipt["observation"]["output_truncated"] = json!(true);
+        assert!(deterministic_write_denial(&receipt, reason, Some("source")).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_later_verifier_environment_block_keeps_the_observed_check_failure() {
+        let project = std::env::temp_dir().join(format!(
+            "cortex-verification-mixed-{}",
+            native_effects::identity().unwrap()
+        ));
+        std::fs::create_dir(&project).unwrap();
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _scratch = Scratch(project.clone());
+        std::fs::write(project.join("input"), "original\n").unwrap();
+        let key = cortex_core::ProjectKey::new(&project, cortex_core::StoreChannel::Dev).unwrap();
+        let host = tokio::task::spawn_blocking(move || NativeHost::open(key))
+            .await
+            .unwrap()
+            .unwrap();
+        let owner = host
+            .create(
+                "mixed".into(),
+                "Verify combined outcomes".into(),
+                "owner".into(),
+            )
+            .await
+            .unwrap();
+        let digest = native_effects::observe(project.clone())
+            .await
+            .unwrap()
+            .project_digest
+            .unwrap();
+        let failed = json!(["/bin/sh", "-c", "echo 'failing fixture assertion'; exit 1"]);
+        let blocked = json!(["/bin/sh", "-c",
+            "if echo unsafe >input; then exit 99; fi; printf '%s\\n' \"error TS5033: Could not write file 'input': EACCES: permission denied\"; exit 2"]);
+        let suffix = json!(["/bin/sh", "-c", "exit 0"]);
+        let commands = json!([failed, blocked, suffix]);
+        let revision = recv(host.executor.write(move |db| {
+            db.execute("UPDATE runtime_tasks SET state='VERIFYING',plan_json=? WHERE task_id='mixed'",
+                [json!({"tasks":[],"verification":commands}).to_string()])?;
+            let revision = domain::task_tx(db, "mixed")?.1;
+            lifecycle::event_tx(db, "mixed", "REVIEW_NOT_REQUIRED",
+                json!({"revision":revision,"revision_digest":digest}))?;
+            Ok(revision)
+        }).unwrap()).await.unwrap();
+        assert!(matches!(
+            host.verify_plan("mixed", &owner, revision).await.unwrap(),
+            Verified::Recorded
+        ));
+        assert_eq!(
+            std::fs::read_to_string(project.join("input")).unwrap(),
+            "original\n"
+        );
+        recv(host.executor.read(move |db| {
+            assert_eq!(domain::task_tx(db, "mixed")?.0, TaskState::Planning);
+            let raw: String = db.query_row("SELECT payload_json FROM runtime_events
+                WHERE task_id='mixed' AND type='VERIFICATION_FAILED'", [], |row| row.get(0))?;
+            let event: Value = serde_json::from_str(&raw)?;
+            assert_eq!(event["checks"].as_array().unwrap().len(), 1);
+            assert_eq!(event["checks"][0]["argv"], failed);
+            assert_eq!(event["checks"][0]["exit_code"], 1);
+            assert_eq!(event["unresolved_commands"], json!([failed, blocked, suffix]));
+            assert_eq!(event["environment_blocker"]["argv"], blocked);
+            assert_eq!(event["environment_blocker"]["reason"], "verification_output_write_denied");
+            assert_eq!(event["environment_blocker"]["receipts"].as_array().unwrap().len(), 1);
+            let context = cortex_core::recovery_context::snapshot(db, "mixed")?;
+            let recovery = &context["verification_failure"];
+            assert_eq!(recovery["failed_commands"][0]["argv"], failed);
+            assert_eq!(recovery["environment_blocker"]["reason"], "verification_output_write_denied");
+            let records: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='mixed'
+                AND type IN ('VERIFICATION_PASSED','VERIFICATION_ENVIRONMENT_WAIT','VERIFICATION_RERUN')", [], |row| row.get(0))?;
+            assert_eq!(records, 0);
+            Ok(())
+        }).unwrap()).await.unwrap();
+        tokio::task::spawn_blocking(move || drop(host))
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn host_verification_does_not_block_an_independent_assignment_or_start_twice() {
@@ -1029,6 +1278,7 @@ mod cargo_provenance_tests {
 pub(super) enum Verified {
     Recorded,
     Replanned,
+    CheckoutBlocked,
     Waiting(std::time::Duration),
 }
 

@@ -37,6 +37,51 @@ async function mount(state: WorkspaceState) {
   return s;
 }
 
+it.each(["receipt first", "projection first"])("retires the exact Automatic decision with %s", async order => {
+  const state = held();
+  const port = await mount(state);
+  const allow = control("Let the agent fix it")!;
+  const close = control("Close as is…")!;
+  allow.click(); allow.click(); close.click(); await settle();
+  expect(port.commands.map(c => c.payload)).toEqual([
+    expect.objectContaining({ type: "allow_queue_repair", taskId: "t", sprintId: "sp", holdId: "h1" }),
+  ]);
+  const allowed = structuredClone(state);
+  allowed.sprints[0].automaticQueue!.allowedAt = 123;
+  const receipt = async () => { port.receipt(); await settle(); };
+  const publish = async () => { port.emit(projection("2", allowed)); await settle(); };
+  const expectSettled = () => {
+    expect(document.querySelector(".ws-hold-quiet")?.textContent).toContain("The queue acts on it in its next step.");
+    expect(card()).toBeNull();
+    expect(control("Let the agent fix it")).toBeUndefined();
+    expect(control("Close as is…")).toBeUndefined();
+    expect(document.querySelector("dialog[open]")).toBeNull();
+  };
+  if (order === "receipt first") { await receipt(); expectSettled(); await publish(); }
+  else { await publish(); expectSettled(); await receipt(); }
+  expectSettled();
+
+  // A stale hold, even in a later workspace update, cannot make this response actionable.
+  port.emit(projection("3", state)); await settle(); expectSettled();
+  // A refused dispatch can replace the offer with Close only under the same service holdId.
+  const refused = structuredClone(state);
+  refused.sprints[0].automaticQueue!.ownerActions = ["close_as_is"];
+  port.emit(projection("4", refused)); await settle();
+  expect(card()?.querySelector("button")?.textContent).toBe("Close as is…");
+  const next = structuredClone(state);
+  next.sprints[0].automaticQueue!.holdId = "h2";
+  port.emit(projection("5", next)); await settle();
+  expect(control("Let the agent fix it")?.getAttribute("aria-disabled")).toBeNull();
+});
+
+it("on reconnect an already recorded repair is queued, not an owner decision", async () => {
+  const state = held();
+  state.sprints[0].automaticQueue!.allowedAt = 123;
+  await mount(state);
+  expect(document.querySelector(".ws-hold-quiet")?.textContent).toContain("The queue acts on it in its next step.");
+  expect(card()).toBeNull();
+});
+
 it("a refused Let the agent fix it says why in the card and is not offered again for the same hold", async () => {
   const port = await mount(held());
   control("Let the agent fix it")!.click(); await settle();
@@ -50,6 +95,24 @@ it("a refused Let the agent fix it says why in the card and is not offered again
   expect(again.getAttribute("aria-disabled")).toBe("true");
   again.click(); await settle();
   expect(port.commands).toHaveLength(1);
+});
+
+it("shows an unconfirmed repair response without offering another action on that hold", async () => {
+  const state = held();
+  const port = await mount(state);
+  control("Let the agent fix it")!.click(); await settle();
+  port.receipt(false, undefined, "unknown_outcome", "The repair response could not be confirmed."); await settle();
+  expect(card()?.querySelector('[role="alert"]')?.textContent).toContain("The repair response could not be confirmed.");
+  expect(document.querySelector(".ws-hold-quiet")).toBeNull();
+  control("Let the agent fix it")!.click(); control("Close as is…")!.click(); await settle();
+  expect(port.commands).toHaveLength(1);
+  expect(document.querySelector("dialog[open]")).toBeNull();
+
+  const allowed = structuredClone(state);
+  allowed.sprints[0].automaticQueue!.allowedAt = 123;
+  port.emit(projection("2", allowed)); await settle();
+  expect(document.querySelector(".ws-hold-quiet")?.textContent).toContain("The queue acts on it in its next step.");
+  expect(card()).toBeNull();
 });
 
 it("a refused Close as is says why in the dialog and in the card, and the card stops offering it for the same hold", async () => {
@@ -70,6 +133,35 @@ it("a refused Close as is says why in the dialog and in the card, and the card s
   close.click(); await settle();
   expect(document.querySelector("dialog[open]")).toBeNull();
   expect(port.commands).toHaveLength(1);
+});
+
+it.each([false, true])("records confirmed Close before the projection, replacement hold=%s", async replacement => {
+  const state = held();
+  const port = await mount(state);
+  control("Close as is…")!.click(); await settle();
+  control("Keep working")!.click(); await settle();
+  expect(card()).not.toBeNull();
+  expect(port.commands).toHaveLength(0);
+
+  control("Close as is…")!.click(); await settle();
+  control("Close as is and continue")!.click(); await settle();
+  expect(port.commands.map(c => c.operation)).toEqual(["close_task"]);
+  expect(card()).not.toBeNull();
+  if (replacement) {
+    const next = structuredClone(state);
+    next.sprints[0].automaticQueue!.holdId = "h2";
+    port.emit(projection("2", next)); await settle();
+  }
+  port.receipt(); await settle();
+  expect(document.querySelector("dialog[open]")).toBeNull();
+  if (replacement) {
+    expect(card()?.textContent).toContain("Let the agent fix it");
+    expect(control("Close as is…")?.getAttribute("aria-disabled")).toBeNull();
+  } else {
+    expect(card()).toBeNull();
+    expect(control("Close as is…")).toBeUndefined();
+    expect(document.querySelector(".ws-hold-quiet")?.textContent).toContain("Response recorded");
+  }
 });
 
 it("a new hold offers its actions again after a refusal", async () => {

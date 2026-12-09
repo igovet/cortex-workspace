@@ -87,12 +87,17 @@ pub struct CommandRequest {
 }
 
 fn boot_time_ns() -> Option<u64> {
-    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // CLOCK_BOOTTIME is monotonic across the service and its Linux supervisors.
     if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
         return None;
     }
-    u64::try_from(time.tv_sec).ok()?.checked_mul(1_000_000_000)?
+    u64::try_from(time.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
         .checked_add(u64::try_from(time.tv_nsec).ok()?)
 }
 
@@ -107,7 +112,11 @@ impl CommandRequest {
         let deadline_ns = boot_time_ns()
             .and_then(|now| now.checked_add(u64::try_from(budget.as_nanos()).ok()?))
             .unwrap_or(0);
-        Self { closed, deadline_ns, overloaded: Arc::new(false.into()) }
+        Self {
+            closed,
+            deadline_ns,
+            overloaded: Arc::new(false.into()),
+        }
     }
 
     pub fn deadline(&self) -> u64 {
@@ -116,11 +125,13 @@ impl CommandRequest {
 
     pub fn refusal(&self) -> Option<&'static str> {
         if *self.closed.borrow() {
-            Some(if self.overloaded.load(std::sync::atomic::Ordering::Relaxed) {
-                "command_ingress_overloaded_before_start"
-            } else {
-                "command_cancelled_before_start"
-            })
+            Some(
+                if self.overloaded.load(std::sync::atomic::Ordering::Relaxed) {
+                    "command_ingress_overloaded_before_start"
+                } else {
+                    "command_cancelled_before_start"
+                },
+            )
         } else if launch_deadline_expired(Some(self.deadline_ns)) {
             Some("command_request_expired_before_start")
         } else {
@@ -133,7 +144,9 @@ impl CommandRequest {
             if let Some(code) = self.refusal() {
                 return code;
             }
-            let remaining = self.deadline_ns.saturating_sub(boot_time_ns().unwrap_or(u64::MAX));
+            let remaining = self
+                .deadline_ns
+                .saturating_sub(boot_time_ns().unwrap_or(u64::MAX));
             // Periodic rechecks also cover a suspended host, which may advance
             // CLOCK_BOOTTIME further than the async timer's clock.
             let delay = Duration::from_nanos(remaining).min(Duration::from_millis(250));
@@ -198,7 +211,10 @@ struct ActiveCommand {
 
 impl ActiveCommand {
     fn explicitly_cancelled(&self) -> bool {
-        self.registered.lock().unwrap().get(&self.key)
+        self.registered
+            .lock()
+            .unwrap()
+            .get(&self.key)
             .is_some_and(|signal| signal.explicitly_cancelled)
     }
 
@@ -258,8 +274,10 @@ async fn ingest<R: tokio::io::AsyncRead + Unpin>(
             continue;
         }
         let command = if tool_call(&frame)
-            && matches!(frame["params"]["name"].as_str(), Some("command_run" | "outside_command"))
-        {
+            && matches!(
+                frame["params"]["name"].as_str(),
+                Some("command_run" | "outside_command")
+            ) {
             let id = frame["id"].clone();
             let key = id.to_string();
             let (cancel, closed) = watch::channel(false);
@@ -269,34 +287,42 @@ async fn ingest<R: tokio::io::AsyncRead + Unpin>(
                 if registered.contains_key(&key) || reads.lock().unwrap().contains_key(&key) {
                     return Err(Error::Protocol);
                 }
-                registered.insert(key.clone(), CommandSignal {
-                    close: cancel,
-                    explicitly_cancelled: false,
-                    overloaded: request.overloaded.clone(),
-                });
+                registered.insert(
+                    key.clone(),
+                    CommandSignal {
+                        close: cancel,
+                        explicitly_cancelled: false,
+                        overloaded: request.overloaded.clone(),
+                    },
+                );
             }
             Some(ActiveCommand {
-                id, key, registered: ids.clone(), request,
+                id,
+                key,
+                registered: ids.clone(),
+                request,
                 armed: true,
             })
         } else {
             None
         };
-        let cancellable_read = if command.is_none()
-            && tool_call(&frame)
-            && handler.cancellable_read(&frame)
-        {
-            let key = frame["id"].to_string();
-            let mut active = reads.lock().unwrap();
-            if active.contains_key(&key) || ids.lock().unwrap().contains_key(&key) {
-                return Err(Error::Protocol);
-            }
-            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            active.insert(key.clone(), cancelled.clone());
-            Some(ActiveRead { key, ids: reads.clone(), cancelled })
-        } else {
-            None
-        };
+        let cancellable_read =
+            if command.is_none() && tool_call(&frame) && handler.cancellable_read(&frame) {
+                let key = frame["id"].to_string();
+                let mut active = reads.lock().unwrap();
+                if active.contains_key(&key) || ids.lock().unwrap().contains_key(&key) {
+                    return Err(Error::Protocol);
+                }
+                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                active.insert(key.clone(), cancelled.clone());
+                Some(ActiveRead {
+                    key,
+                    ids: reads.clone(),
+                    cancelled,
+                })
+            } else {
+                None
+            };
         match frames.try_send((frame, command, cancellable_read)) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
@@ -305,7 +331,9 @@ async fn ingest<R: tokio::io::AsyncRead + Unpin>(
                     // Fence uncommitted payloads without losing the connection
                     // or suppressing their request-scoped refusal replies.
                     if !*signal.close.borrow() {
-                        signal.overloaded.store(true, std::sync::atomic::Ordering::Relaxed);
+                        signal
+                            .overloaded
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                         signal.close.send_replace(true);
                     }
                 }
@@ -322,9 +350,7 @@ fn tool_call(request: &Value) -> bool {
     let args = &request["params"];
     request["jsonrpc"] == "2.0"
         && request["method"] == "tools/call"
-        && request
-            .get("id")
-            .is_some_and(request_id)
+        && request.get("id").is_some_and(request_id)
         && args.as_object().is_some_and(|p| {
             p.keys()
                 .all(|key| matches!(key.as_str(), "name" | "arguments" | "_meta"))
@@ -335,7 +361,13 @@ fn tool_call(request: &Value) -> bool {
 
 type CommandResult = (Result<Option<Value>>, OwnedSemaphorePermit);
 
-type ReadResult = (String, Value, Result<Option<Value>>, OwnedSemaphorePermit, Option<ActiveRead>);
+type ReadResult = (
+    String,
+    Value,
+    Result<Option<Value>>,
+    OwnedSemaphorePermit,
+    Option<ActiveRead>,
+);
 
 async fn send<W: tokio::io::AsyncWrite + Unpin>(write: &mut W, reply: &Value) -> Result<()> {
     // A peer that stops draining its end must eventually release the shared
@@ -360,7 +392,16 @@ where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    serve_with_budget(read, write, handler, lane, check, observe_list, COMMAND_LAUNCH_BUDGET).await
+    serve_with_budget(
+        read,
+        write,
+        handler,
+        lane,
+        check,
+        observe_list,
+        COMMAND_LAUNCH_BUDGET,
+    )
+    .await
 }
 
 async fn serve_with_budget<R, W>(
@@ -473,7 +514,9 @@ async fn dispatch_requests<W: tokio::io::AsyncWrite + Unpin>(
                 }
             }
         };
-        let Some((request, command, read)) = next else { break };
+        let Some((request, command, read)) = next else {
+            break;
+        };
         check()?;
         let id = request.get("id").map(Value::to_string);
         if id.as_ref().is_some_and(|id| ids.contains(id))
@@ -515,7 +558,8 @@ async fn dispatch_requests<W: tokio::io::AsyncWrite + Unpin>(
             // tool, never retains a duplicate copy of model arguments.
             let identity = json!({"jsonrpc":"2.0","id":request["id"],"method":"tools/call",
                 "params":{"name":args["name"]}});
-            pending.spawn(async move { (key, identity, handler.handle(request).await, slot, read) });
+            pending
+                .spawn(async move { (key, identity, handler.handle(request).await, slot, read) });
         } else {
             // Keep at most one deferred barrier. Do not execute it, or any
             // following requests on this stream, before the active command.
@@ -557,7 +601,9 @@ async fn dispatch_requests<W: tokio::io::AsyncWrite + Unpin>(
                 drop(barrier);
                 let handler = handler.clone();
                 commands.spawn(async move {
-                    let result = COMMAND_REQUEST.scope(lifetime, handler.handle(request)).await;
+                    let result = COMMAND_REQUEST
+                        .scope(lifetime, handler.handle(request))
+                        .await;
                     (result, serial)
                 });
                 continue;
@@ -933,7 +979,7 @@ impl Broker {
             env: vec![],
         })
     }
-    /// Codex reads its base instructions from a session-private file for this broker's lifetime.
+    /// File-backed engines read role instructions from this private file for the broker's lifetime.
     pub fn write_model_instructions(&self, text: &str) -> Result<PathBuf> {
         let path = self.directory.join("model-instructions.md");
         let mut file = OpenOptions::new()
@@ -955,6 +1001,27 @@ impl Broker {
     }
     pub fn tools_receipt(&self) -> ToolsReceipt {
         self.receipt.lock().unwrap().clone()
+    }
+
+    /// Wait until the engine has completed MCP discovery on this broker.
+    ///
+    /// OpenCode snapshots its Code Mode catalogue at the first prompt.  A
+    /// session/new reply therefore is not sufficient evidence that the Cortex
+    /// tools are available.  Polling the receipt also deliberately tolerates a
+    /// broker reconnect: a closed/incomplete generation is not terminal while
+    /// the bounded startup window remains.
+    pub async fn wait_tools_ready(&self, timeout: Duration) -> Result<ToolsReceipt> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let receipt = self.tools_receipt();
+            if receipt.state == "complete" {
+                return Ok(receipt);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Refused("opencode_mcp_not_ready"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Only a channel that completed discovery can report session transport
@@ -1068,10 +1135,18 @@ mod scheduler_tests {
                                 _ = self.slow.notified() => wire_request.refusal(),
                             };
                             if let Some(code) = closed {
-                                let observation = if code == "command_cancelled_before_start" { "cancelled" } else { code };
-                                self.started.send(json!(observation)).map_err(|_| Error::Closed)?;
+                                let observation = if code == "command_cancelled_before_start" {
+                                    "cancelled"
+                                } else {
+                                    code
+                                };
+                                self.started
+                                    .send(json!(observation))
+                                    .map_err(|_| Error::Closed)?;
                                 if request["params"]["arguments"]["reply_to_refusal"] == true {
-                                    return Ok(Some(json!({"jsonrpc":"2.0","id":id,"result":{"refusal":code}})));
+                                    return Ok(Some(
+                                        json!({"jsonrpc":"2.0","id":id,"result":{"refusal":code}}),
+                                    ));
                                 }
                                 return Ok(None);
                             }
@@ -1080,7 +1155,10 @@ mod scheduler_tests {
                         }
                         if let Some(marker) = request["params"]["arguments"]["marker"].as_str() {
                             assert!(std::process::Command::new("/usr/bin/touch")
-                                .arg(marker).status().unwrap().success());
+                                .arg(marker)
+                                .status()
+                                .unwrap()
+                                .success());
                         }
                     }
                     Some("fast") => self.fast.notified().await,
@@ -1122,7 +1200,9 @@ mod scheduler_tests {
         connection_with_budget(COMMAND_LAUNCH_BUDGET)
     }
 
-    fn connection_with_budget(budget: Duration) -> (
+    fn connection_with_budget(
+        budget: Duration,
+    ) -> (
         Arc<Fixture>,
         mpsc::UnboundedReceiver<Value>,
         tokio::io::DuplexStream,
@@ -1187,7 +1267,8 @@ mod scheduler_tests {
         tokio::time::timeout(Duration::from_secs(3), async {
             let (handler, mut events, client, serve) = connection();
             let marker = std::env::temp_dir().join(format!(
-                "broker-disconnected-request-{}", std::process::id()
+                "broker-disconnected-request-{}",
+                std::process::id()
             ));
             assert!(!marker.exists());
             let (r, mut w) = tokio::io::split(client);
@@ -1196,7 +1277,9 @@ mod scheduler_tests {
             command["params"]["arguments"]["marker"] = json!(marker);
             wire::write_frame(&mut w, &command).await.unwrap();
             assert_eq!(events.recv().await.unwrap(), 10);
-            wire::write_frame(&mut w, &request(json!(11), "project_read")).await.unwrap();
+            wire::write_frame(&mut w, &request(json!(11), "project_read"))
+                .await
+                .unwrap();
             assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 11);
             assert_eq!(events.recv().await.unwrap(), 11);
             assert!(!marker.exists());
@@ -1208,9 +1291,14 @@ mod scheduler_tests {
             if launched {
                 std::fs::remove_file(&marker).unwrap();
             }
-            assert!(!launched, "disconnected request launched after admission cleared");
+            assert!(
+                !launched,
+                "disconnected request launched after admission cleared"
+            );
             assert_eq!(cancelled.unwrap().unwrap(), "cancelled");
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1220,13 +1308,14 @@ mod scheduler_tests {
                 connection_with_budget(Duration::from_millis(300));
             let (r, mut w) = tokio::io::split(client);
             let mut r = tokio::io::BufReader::new(r);
-            let marker = std::env::temp_dir().join(format!(
-                "broker-expired-request-{}", std::process::id()
-            ));
+            let marker =
+                std::env::temp_dir().join(format!("broker-expired-request-{}", std::process::id()));
             assert!(!marker.exists());
             let mut command = request(json!(21), "command_run");
             command["params"]["arguments"]["marker"] = json!(marker);
-            wire::write_frame(&mut w, &request(json!(20), "barrier")).await.unwrap();
+            wire::write_frame(&mut w, &request(json!(20), "barrier"))
+                .await
+                .unwrap();
             assert_eq!(events.recv().await.unwrap(), 20);
             wire::write_frame(&mut w, &command).await.unwrap();
             // The caller's transport stays open and sends no cancel notification.
@@ -1235,13 +1324,20 @@ mod scheduler_tests {
             assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 20);
             assert_eq!(events.recv().await.unwrap(), 21);
             handler.slow.notify_one();
-            assert_eq!(events.recv().await.unwrap(), "command_request_expired_before_start");
+            assert_eq!(
+                events.recv().await.unwrap(),
+                "command_request_expired_before_start"
+            );
             assert!(!marker.exists());
-            wire::write_frame(&mut w, &request(json!(22), "project_read")).await.unwrap();
+            wire::write_frame(&mut w, &request(json!(22), "project_read"))
+                .await
+                .unwrap();
             assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 22);
             w.shutdown().await.unwrap();
             serve.await.unwrap().unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1275,7 +1371,10 @@ mod scheduler_tests {
             wire::write_frame(&mut w, &request(json!(count), "project_read"))
                 .await
                 .unwrap();
-            assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], count);
+            assert_eq!(
+                wire::read_frame(&mut r).await.unwrap().unwrap()["id"],
+                count
+            );
             w.shutdown().await.unwrap();
             serve.await.unwrap().unwrap();
         })
@@ -1289,25 +1388,47 @@ mod scheduler_tests {
             let (handler, mut events, client, serve) = connection();
             let (r, mut w) = tokio::io::split(client);
             let mut r = tokio::io::BufReader::new(r);
-            wire::write_frame(&mut w, &request(json!(10), "barrier")).await.unwrap();
+            wire::write_frame(&mut w, &request(json!(10), "barrier"))
+                .await
+                .unwrap();
             assert_eq!(events.recv().await.unwrap(), 10);
-            wire::write_frame(&mut w, &request(json!("11"), "project_read")).await.unwrap();
-            wire::write_frame(&mut w, &request(json!(11), "project_read")).await.unwrap();
-            wire::write_frame(&mut w, &request(json!("batch"), "read_batch")).await.unwrap();
-            wire::write_frame(&mut w, &json!({"jsonrpc":"2.0","method":"notifications/cancelled",
-                "params":{"requestId":"11"}})).await.unwrap();
-            wire::write_frame(&mut w, &json!({"jsonrpc":"2.0","method":"notifications/cancelled",
-                "params":{"requestId":"batch"}})).await.unwrap();
+            wire::write_frame(&mut w, &request(json!("11"), "project_read"))
+                .await
+                .unwrap();
+            wire::write_frame(&mut w, &request(json!(11), "project_read"))
+                .await
+                .unwrap();
+            wire::write_frame(&mut w, &request(json!("batch"), "read_batch"))
+                .await
+                .unwrap();
+            wire::write_frame(
+                &mut w,
+                &json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                "params":{"requestId":"11"}}),
+            )
+            .await
+            .unwrap();
+            wire::write_frame(
+                &mut w,
+                &json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+                "params":{"requestId":"batch"}}),
+            )
+            .await
+            .unwrap();
             tokio::time::sleep(Duration::from_millis(50)).await;
             handler.slow.notify_one();
             assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 10);
             assert_eq!(events.recv().await.unwrap(), 11);
             assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 11);
-            wire::write_frame(&mut w, &request(json!(12), "result_submit")).await.unwrap();
+            wire::write_frame(&mut w, &request(json!(12), "result_submit"))
+                .await
+                .unwrap();
             assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 12);
             w.shutdown().await.unwrap();
             serve.await.unwrap().unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1316,7 +1437,9 @@ mod scheduler_tests {
             let (handler, mut events, client, serve) = connection();
             let (r, mut w) = tokio::io::split(client);
             let mut r = tokio::io::BufReader::new(r);
-            wire::write_frame(&mut w, &request(json!(10), "barrier")).await.unwrap();
+            wire::write_frame(&mut w, &request(json!(10), "barrier"))
+                .await
+                .unwrap();
             assert_eq!(events.recv().await.unwrap(), 10);
             let mut command = request(json!(11), "command_run");
             command["params"]["arguments"]["reply_to_refusal"] = json!(true);
@@ -1330,23 +1453,36 @@ mod scheduler_tests {
             assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 10);
             assert_eq!(events.recv().await.unwrap(), 11);
             handler.slow.notify_one();
-            assert_eq!(events.recv().await.unwrap(), "command_ingress_overloaded_before_start");
+            assert_eq!(
+                events.recv().await.unwrap(),
+                "command_ingress_overloaded_before_start"
+            );
             let mut replies = BTreeSet::new();
             for _ in 0..=INGRESS_SLOTS + 1 {
                 let reply = wire::read_frame(&mut r).await.unwrap().unwrap();
                 let id = reply["id"].as_u64().unwrap();
                 if id == 11 {
-                    assert_eq!(reply["result"]["refusal"], "command_ingress_overloaded_before_start");
+                    assert_eq!(
+                        reply["result"]["refusal"],
+                        "command_ingress_overloaded_before_start"
+                    );
                 }
                 replies.insert(id);
             }
-            assert_eq!(replies, std::iter::once(11).chain(20..=20 + INGRESS_SLOTS as u64).collect());
+            assert_eq!(
+                replies,
+                std::iter::once(11)
+                    .chain(20..=20 + INGRESS_SLOTS as u64)
+                    .collect()
+            );
             let submission = request(json!(40), "result_submit");
             wire::write_frame(&mut w, &submission).await.unwrap();
             assert_eq!(wire::read_frame(&mut r).await.unwrap().unwrap()["id"], 40);
             w.shutdown().await.unwrap();
             serve.await.unwrap().unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

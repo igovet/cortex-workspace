@@ -470,6 +470,10 @@ fn the_strategy_ladder_continues_without_a_cap_and_consults_on_its_rung() {
             .write(|db| {
                 assert_eq!(
                     domain::stop_tx(db, &task, "worker_failed")?,
+                    TaskState::Recovering
+                );
+                assert_eq!(
+                    support::coordinator_asks_for_recovery(db, &task)?,
                     TaskState::WaitingUser
                 );
                 assert!(automatic::owed(db, &task)?.is_none());
@@ -554,6 +558,10 @@ fn a_silent_coordinator_is_consulted_first_then_reassigned_and_only_then_the_own
     s.write(|db| {
         assert_eq!(
             domain::stop_tx(db, &task, "coordinator_no_progress_limit")?,
+            TaskState::Recovering
+        );
+        assert_eq!(
+            support::coordinator_asks_for_recovery(db, &task)?,
             TaskState::WaitingUser
         );
         assert!(automatic::owed(db, &task)?.is_none());
@@ -1343,8 +1351,78 @@ fn supplemental_review_can_start_its_first_repair_on_unchanged_files() {
 
 #[test]
 fn private_handoff_review_honors_only_the_selected_option_for_these_materials() {
+    use cortex_core::{
+        channels::{self, Principal},
+        lifecycle::question_routing,
+    };
+
+    fn author(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResult<String> {
+        let owner = db.query_row(
+            "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+            [task],
+            |r| {
+                Ok(OwnerEpoch {
+                    owner: r.get(0)?,
+                    epoch: r.get(1)?,
+                })
+            },
+        )?;
+        assert!(question_routing::pending(db, task)?);
+        let before: i64 = db.query_row(
+            "SELECT count(*) FROM pending_questions WHERE task_id=? AND status='open'",
+            [task],
+            |row| row.get(0),
+        )?;
+        assert_eq!(before, 0);
+        let attempt = question_routing::begin(db, task, &owner)?.unwrap();
+        assert_eq!(attempt.action, "ask_owner");
+        assert_eq!(attempt.packet["kind"], "private_handoff_review");
+        let channel = channels::issue_tx(
+            db,
+            task,
+            &owner,
+            Principal::TechnicalRecovery {
+                request: &attempt.key,
+                action: attempt.action,
+            },
+        )?;
+        channels::bind_session_tx(db, &channel, "model-review-author")?;
+        let identity = channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
+        channels::record_technical_recovery_tx(
+            db,
+            &identity,
+            &channel.channel_id,
+            &json!({
+                "decision":"ask_owner","reason":"Only the owner can waive the exact word-for-word check.",
+                "question":{
+                    "text":"How should the private handoff proceed?",
+                    "description":"The word-for-word comparison of `out/pilot.mp3` and `out/script.md` was unavailable.",
+                    "options":[
+                        {"action":"keep_word_for_word_check","label":"Keep the word-for-word check required"},
+                        {"action":"exclude_word_for_word_check","label":"Omit the unavailable comparison for these materials"}
+                    ]
+                }
+            }),
+        )?;
+        channels::revoke_tx(db, &channel.channel_id)?;
+        db.execute(
+            "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+            [&channel.channel_id],
+        )?;
+        // Simulate re-entry after the host lost the immediate receipt. Reuse
+        // the committed result before attempting another authoring turn.
+        assert!(question_routing::begin(db, task, &owner)?.is_none());
+        assert!(!question_routing::pending(db, task)?);
+        Ok(db.query_row(
+            "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
+            [task],
+            |row| row.get(0),
+        )?)
+    }
+
     for case in [
         "exclude",
+        "legacy_exclude",
         "keep",
         "free_text",
         "other_snapshot",
@@ -1391,10 +1469,31 @@ fn private_handoff_review_honors_only_the_selected_option_for_these_materials() 
                 "review_private_handoff_check_invalid");
             lifecycle::event_tx(db, &task, "REVIEW_STARTED",
                 json!({"assignment_ref":"rv1","revision_digest":digest,"binding":"checkout"}))?;
+            if case == "legacy_exclude" {
+                let question = "Which check should be required for this handoff?";
+                let options = json!(["Keep the check required", "Continue without the check"]);
+                let opening = json!({"question_id":"legacy-handoff","question":question,"options":options,
+                    "resume_state":"REVIEWING","revision":1,"asked_by":"runtime","private_handoff_review":{
+                        "revision":1,"checkout_digest":digest,"check_id":"private_handoff_transcript",
+                        "purpose":"private_handoff","audio":paths["audio"],"transcript":paths["transcript"]
+                    }});
+                db.execute(
+                    "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,created_at)
+                     VALUES ('legacy-handoff',?,'private-handoff-review:legacy-handoff',?,?,'2026-01-01T00:00:00+00:00')",
+                    (&task, question, options.to_string()),
+                )?;
+                db.execute(
+                    "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+                     VALUES (?,'USER_QUESTION_REQUESTED','runtime',?,'2026-01-01T00:00:00+00:00')",
+                    (&task, opening.to_string()),
+                )?;
+                db.execute("UPDATE runtime_tasks SET state='WAITING_USER' WHERE task_id=?", [&task])?;
+                assert!(!question_routing::pending(db, &task)?);
+                return Ok("legacy-handoff".into());
+            }
             review::advance_tx(db, &task)?;
             assert_eq!(domain::task_tx(db, &task)?.0, TaskState::WaitingUser);
-            db.query_row("SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
-                [&task], |row| row.get::<_, String>(0)).map_err(Into::into)
+            author(db, &task)
         }).unwrap();
         let execution: String = store
             .read(|db| {
@@ -1425,7 +1524,7 @@ fn private_handoff_review_honors_only_the_selected_option_for_these_materials() 
             "payload":{"executionId":execution,"acpSessionId":card["acpSessionId"],"batchId":null,"answers":[{
                 "decisionId":card["decisionId"],"questionId":question,"expectedVersion":card["version"],
                 "optionId":option_id,"text":if selected.is_none() {
-                    "Continue the private handoff without the word-for-word check"
+                    "Omit the unavailable comparison for these materials"
                 } else { "" },
             }]}
         })).unwrap();
@@ -1469,9 +1568,7 @@ fn private_handoff_review_honors_only_the_selected_option_for_these_materials() 
             review::advance_tx(db, &task)?;
             if case == "other_snapshot" {
                 assert_eq!(domain::task_tx(db, &task)?.0, TaskState::WaitingUser);
-                let renewed: String = db.query_row(
-                    "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
-                    [&task], |row| row.get(0))?;
+                let renewed = author(db, &task)?;
                 assert_ne!(renewed, question);
                 return Ok(());
             }
@@ -1479,7 +1576,7 @@ fn private_handoff_review_honors_only_the_selected_option_for_these_materials() 
             let final_result: String = db.query_row("SELECT result_json FROM runtime_nodes WHERE task_id=? AND node_id='_review_2'",
                 [&task], |row| row.get(0))?;
             let final_result: Value = serde_json::from_str(&final_result)?;
-            if case == "exclude" {
+            if matches!(case, "exclude" | "legacy_exclude") {
                 assert_eq!(final_result["checks"][0]["outcome"], "not_run");
                 assert_eq!(final_result["checks"][0]["source"], "runtime");
                 let gaps = || lifecycle::reconciliation::gaps(db, &task);

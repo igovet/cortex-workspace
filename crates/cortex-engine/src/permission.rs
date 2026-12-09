@@ -39,15 +39,11 @@ pub const NATIVE_QUESTION_TOOLS: [&str; 3] = [
 ];
 const DELETION_TITLE: &str = "Removal blocked pending confirmation: ";
 
-/// Authenticated channel facts. `runtime_answers_native` is true for engines
-/// whose requests the runtime answers itself: claude-agent-acp in `default` and
-/// codex-acp in `read-only`/`workspace-write`, which asks only to leave its
-/// sandbox. Other engines (OpenCode) keep the client route outside Auto.
+/// Authenticated channel facts used by all native adapters.
 pub struct Facts<'a> {
     pub access: &'a str,
     pub read_only: bool,
     pub consultant: bool,
-    pub runtime_answers_native: bool,
     pub root: &'a Path,
     /// The engine's `HOME`, for `~` paths; `None` leaves them unclassified.
     pub home: Option<&'a Path>,
@@ -81,16 +77,8 @@ pub enum Action {
     Allow,
     /// Select an offered reject option, else cancel.
     Refuse,
-    /// Legacy refusal shape kept for engines the runtime does not answer.
-    Cancel,
-    /// Ask the connected owner client. A deletion is retitled and accepts
-    /// only an offered allow option; without a client, `fallback` applies.
-    Ask { deletion: bool, fallback: Fallback },
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fallback {
-    Refuse,
-    Cancel,
+    /// Ask the owner. Deletion requires selecting an explicit allow option.
+    Ask { deletion: bool },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verdict {
@@ -153,19 +141,8 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
     if channel_mcp(name, facts.mcp_servers) {
         return verdict(Action::Allow, "channel_mcp");
     }
-    let refuse = if facts.runtime_answers_native {
-        Action::Refuse
-    } else {
-        Action::Cancel
-    };
-    let ask = Action::Ask {
-        deletion: false,
-        fallback: if facts.runtime_answers_native {
-            Fallback::Refuse
-        } else {
-            Fallback::Cancel
-        },
-    };
+    let refuse = Action::Refuse;
+    let ask = Action::Ask { deletion: false };
     let read = matches!(kind, Some("read" | "search"));
     let targets = targets(request, facts);
     let auto = facts.access == "auto";
@@ -199,19 +176,72 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
         .paths
         .iter()
         .any(|(_, c)| matches!(c, PathClass::Private | PathClass::LiveStore));
-    let outside = targets.unclassified || targets.paths.iter().any(|(inside, _)| !inside);
-    if kind == Some("search") && matches!(name, "Glob" | "Grep") {
+    if targets.unclassified {
+        return verdict(ask, "unclassified_path");
+    }
+    let project_search =
+        kind == Some("search") && matches!(name, "Glob" | "Grep" | "glob" | "grep");
+    let pattern_has_parent_escape = project_search
+        && match tool_name(request) {
+            Some("Glob" | "glob") => request["toolCall"]["rawInput"]["pattern"]
+                .as_str()
+                .is_some_and(|pattern| pattern.split('/').any(|part| part == "..")),
+            Some("Grep" | "grep") => request["toolCall"]["rawInput"]["glob"]
+                .as_str()
+                .is_some_and(|pattern| pattern.split('/').any(|part| part == "..")),
+            _ => false,
+        };
+    let outside = targets.paths.iter().any(|(inside, _)| !inside) || pattern_has_parent_escape;
+    let known_default_search = matches!(name, "Glob" | "Grep");
+    if project_search {
         let input = &request["toolCall"]["rawInput"];
-        if skill_discovery(name, input, &targets) {
+        if skill_discovery(
+            if name.eq_ignore_ascii_case("glob") {
+                "Glob"
+            } else {
+                "Grep"
+            },
+            input,
+            &targets,
+        ) {
             return verdict(refuse, "skill_catalogue_required");
         }
         // The native Claude launch asks for searches, including searches for
         // ordinary files. A checked checkout target can be allowed silently.
-        if !outside && !private && !credential && facts.runtime_answers_native {
+        // OpenCode's native glob/grep tools use a relative pattern without a
+        // separate `path`. That pattern is rooted at the authenticated
+        // checkout, so the absence of a literal prefix is not an uncontained
+        // request. Absolute, home-relative and parent-traversing patterns are
+        // classified above and still require the normal outside-path policy.
+        let relative_pattern = matches!(name, "glob" | "grep")
+            && input[if name == "glob" { "pattern" } else { "glob" }]
+                .as_str()
+                .is_some_and(|pattern| {
+                    !pattern.starts_with('/')
+                        && !pattern.starts_with('~')
+                        && !pattern.split('/').any(|part| part == "..")
+                });
+        if !outside
+            && !private
+            && !credential
+            && (known_default_search || !targets.paths.is_empty() || relative_pattern)
+        {
             return verdict(Action::Allow, "native_project_search");
         }
     }
-    // Auto allows the remaining native requests without an owner card.
+    let declared_operation = match kind {
+        Some("read" | "search" | "edit") => !targets.paths.is_empty(),
+        Some("execute") => !command_text(&request["toolCall"]).trim().is_empty(),
+        Some("fetch" | "delete" | "move" | "think" | "switch_mode") => true,
+        _ => false,
+    };
+    if kind == Some("edit") && !declared_operation {
+        return verdict(ask, "outside_write");
+    }
+    if !declared_operation {
+        return verdict(ask, "native_uncontained");
+    }
+    // Auto allows declared native requests without an owner card.
     if auto {
         let rule = if deletion {
             "auto_deletion"
@@ -241,20 +271,8 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
     if control {
         return verdict(ask, "control_target");
     }
-    if targets.unclassified {
-        return verdict(ask, "unclassified_path");
-    }
-    if !facts.runtime_answers_native {
-        return verdict(ask, "client");
-    }
     if deletion {
-        return verdict(
-            Action::Ask {
-                deletion: true,
-                fallback: Fallback::Refuse,
-            },
-            "deletion",
-        );
+        return verdict(Action::Ask { deletion: true }, "deletion");
     }
     let development = facts.access == "development";
     if read {
@@ -282,10 +300,6 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
             (false, true) => verdict(Action::Allow, "native_development"),
             (false, false) => verdict(Action::Allow, "native_project"),
         };
-    }
-    // An edit without a declared target cannot be shown to stay in the project.
-    if kind == Some("edit") {
-        return verdict(ask, "outside_write");
     }
     if development {
         verdict(Action::Allow, "native_development")
@@ -372,25 +386,27 @@ fn targets(request: &Value, facts: &Facts<'_>) -> Targets {
         }
     }
     let pattern = match tool_name(request) {
-        Some("Glob") => raw["pattern"].as_str(),
-        Some("Grep") => raw["glob"].as_str(),
+        Some("Glob" | "glob") => raw["pattern"].as_str(),
+        Some("Grep" | "grep") => raw["glob"].as_str(),
         _ => None,
     };
     if let Some(pattern) = pattern {
-        if pattern.starts_with('/')
+        let literal: Vec<&str> = pattern
+            .split('/')
+            .take_while(|part| !part.contains(['*', '?', '[', '{']))
+            .collect();
+        let prefix = literal.join("/");
+        let potentially_external = pattern.starts_with('/')
             || pattern.starts_with('~')
-            || pattern.split('/').any(|p| p == "..")
-        {
-            let literal: Vec<&str> = pattern
-                .split('/')
-                .take_while(|part| !part.contains(['*', '?', '[', '{']))
-                .collect();
-            let prefix = literal.join("/");
-            names.push(if prefix.is_empty() {
-                "/".to_owned()
-            } else {
-                prefix
-            });
+            || pattern.split('/').any(|p| p == "..");
+        // Resolve the literal directory before the first wildcard too. This
+        // catches a relative glob whose prefix is a symlink to outside the
+        // checkout. A bare wildcard has no literal prefix and is rooted at the
+        // authenticated checkout, so it remains a project search.
+        if !prefix.is_empty() {
+            names.push(prefix);
+        } else if potentially_external {
+            names.push("/".to_owned());
         }
     }
     for name in names {
@@ -654,7 +670,7 @@ fn command_text(call: &Value) -> String {
     let raw = &call["rawInput"];
     let mut parts = Vec::new();
     if let Some(object) = raw.as_object() {
-        for key in ["command", "cmd", "script", "input"] {
+        for key in ["argv", "command", "cmd", "script", "input"] {
             match object.get(key) {
                 Some(Value::String(s)) => parts.push(s.clone()),
                 Some(Value::Array(items)) => parts.push(
@@ -781,7 +797,6 @@ mod tests {
             access,
             read_only,
             consultant: false,
-            runtime_answers_native: true,
             root,
             home: None,
             mcp_servers: &[],
@@ -837,22 +852,8 @@ mod tests {
         );
         assert_eq!(
             classify(&bash, &facts("guarded", false, &root)).action,
-            Action::Ask {
-                deletion: false,
-                fallback: Fallback::Refuse
-            }
+            Action::Ask { deletion: false }
         );
-        let mut legacy = facts("development", false, &root);
-        legacy.runtime_answers_native = false;
-        assert_eq!(
-            classify(&bash, &legacy).action,
-            Action::Ask {
-                deletion: false,
-                fallback: Fallback::Cancel
-            }
-        );
-        legacy.read_only = true;
-        assert_eq!(classify(&bash, &legacy).action, Action::Cancel);
     }
     /// Read-only channels never write, delete or execute natively, in any mode,
     /// while reads follow the access-mode table.
@@ -861,45 +862,30 @@ mod tests {
         let root = std::env::temp_dir();
         let edit = json!({"toolCall":{"kind":"edit","locations":[{"path":root.join("a")}]}});
         for access in ["auto", "development", "guarded"] {
-            for answers in [true, false] {
-                let mut f = facts(access, true, &root);
-                f.runtime_answers_native = answers;
-                let v = classify(&edit, &f);
-                assert_eq!(v.rule, "read_only");
-                assert_eq!(
-                    v.action,
-                    if answers {
-                        Action::Refuse
-                    } else {
-                        Action::Cancel
-                    }
-                );
-                for kind in ["execute", "delete", "move"] {
-                    let blocked = classify(&json!({"toolCall":{"kind":kind}}), &f);
-                    assert_eq!((blocked.action, blocked.rule), (v.action, "read_only"));
-                }
-                // A web fetch only reads: it follows the fetch rule of the mode.
-                let fetch = json!({"toolCall":{"kind":"fetch","rawInput":{"url":"https://github.com/x/y"}}});
-                let v = classify(&fetch, &f);
-                assert_ne!(v.rule, "read_only", "{access}");
-                if answers {
-                    assert_eq!(
-                        v.action,
-                        match access {
-                            "guarded" => Action::Ask {
-                                deletion: false,
-                                fallback: Fallback::Refuse
-                            },
-                            _ => Action::Allow,
-                        },
-                        "{access}"
-                    );
-                }
-                assert_ne!(
-                    classify(&json!({"toolCall":{"kind":"read"}}), &f).rule,
-                    "read_only"
-                );
+            let f = facts(access, true, &root);
+            let v = classify(&edit, &f);
+            assert_eq!((v.action, v.rule), (Action::Refuse, "read_only"));
+            for kind in ["execute", "delete", "move"] {
+                let blocked = classify(&json!({"toolCall":{"kind":kind}}), &f);
+                assert_eq!((blocked.action, blocked.rule), (v.action, "read_only"));
             }
+            // A web fetch only reads: it follows the fetch rule of the mode.
+            let fetch =
+                json!({"toolCall":{"kind":"fetch","rawInput":{"url":"https://github.com/x/y"}}});
+            let v = classify(&fetch, &f);
+            assert_ne!(v.rule, "read_only", "{access}");
+            assert_eq!(
+                v.action,
+                match access {
+                    "guarded" => Action::Ask { deletion: false },
+                    _ => Action::Allow,
+                },
+                "{access}"
+            );
+            assert_ne!(
+                classify(&json!({"toolCall":{"kind":"read"}}), &f).rule,
+                "read_only"
+            );
         }
     }
     /// Every cell of the access-mode decision table.
@@ -910,6 +896,13 @@ mod tests {
         let home = base.join("home");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let external = base.join("external");
+            std::fs::create_dir_all(&external).unwrap();
+            symlink(&external, root.join("linked")).unwrap();
+        }
         let class = |p: &Path| {
             if p.file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with("cortex.sqlite3"))
@@ -931,10 +924,7 @@ mod tests {
             "_meta":{"claudeCode":{"toolName":"Read"}},"rawInput":{"file_path":p}}})
         };
         let edit = |p: &Path| json!({"toolCall":{"kind":"edit","locations":[{"path":p}]}});
-        let ask = Action::Ask {
-            deletion: false,
-            fallback: Fallback::Refuse,
-        };
+        let ask = Action::Ask { deletion: false };
         let allow = Action::Allow;
         let refuse = Action::Refuse;
         // (request, [guarded, development, auto] as (action, rule)).
@@ -982,6 +972,35 @@ mod tests {
             (
                 json!({"toolCall":{"name":"Grep","kind":"search","rawInput":{"path":"src","pattern":"next"}}}),
                 [(allow, "native_project_search"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"glob","kind":"search","rawInput":{"pattern":"crates/cortex-core/src/workspace_worktrees/assignments/disposition/*.rs"}}}),
+                [(allow, "native_project_search"); 3],
+            ),
+            (
+                json!({"toolCall":{"name":"glob","kind":"search","rawInput":{"pattern":"../outside/*.rs"}}}),
+                [
+                    (ask, "outside_read"),
+                    (allow, "outside_read"),
+                    (allow, "auto_outside_read"),
+                ],
+            ),
+            (
+                json!({"toolCall":{"name":"glob","kind":"search","rawInput":{"pattern":"src/*/../../outside/*.rs"}}}),
+                [
+                    (ask, "outside_read"),
+                    (allow, "outside_read"),
+                    (allow, "auto_outside_read"),
+                ],
+            ),
+            #[cfg(unix)]
+            (
+                json!({"toolCall":{"name":"glob","kind":"search","rawInput":{"pattern":"linked/*.rs"}}}),
+                [
+                    (ask, "outside_read"),
+                    (allow, "outside_read"),
+                    (allow, "auto_outside_read"),
+                ],
             ),
             (
                 json!({"toolCall":{"name":"Glob","kind":"search","rawInput":{"path":".agents/skills","pattern":"**/SKILL.md"}}}),
@@ -1041,11 +1060,7 @@ mod tests {
             ),
             (
                 json!({"toolCall":{"kind":"edit"}}),
-                [
-                    (ask, "outside_write"),
-                    (ask, "outside_write"),
-                    (allow, "auto"),
-                ],
+                [(ask, "outside_write"); 3],
             ),
             (
                 read(&home.join(".ssh/id_ed25519")),
@@ -1138,20 +1153,8 @@ mod tests {
             (
                 command("rm -rf build"),
                 [
-                    (
-                        Action::Ask {
-                            deletion: true,
-                            fallback: Fallback::Refuse,
-                        },
-                        "deletion",
-                    ),
-                    (
-                        Action::Ask {
-                            deletion: true,
-                            fallback: Fallback::Refuse,
-                        },
-                        "deletion",
-                    ),
+                    (Action::Ask { deletion: true }, "deletion"),
+                    (Action::Ask { deletion: true }, "deletion"),
                     (allow, "auto_deletion"),
                 ],
             ),
@@ -1165,11 +1168,7 @@ mod tests {
             ),
             (
                 json!({"toolCall":{"kind":"other","locations":[{"path":base.join("other")}]}}),
-                [
-                    (ask, "outside_write"),
-                    (ask, "outside_write"),
-                    (allow, "auto_outside_write"),
-                ],
+                [(ask, "native_uncontained"); 3],
             ),
         ];
         for (request, expected) in cases {
@@ -1187,13 +1186,7 @@ mod tests {
         let v = classify(&read(Path::new("~/x")), &facts("development", false, &root));
         assert_eq!(
             (v.action, v.rule),
-            (
-                Action::Ask {
-                    deletion: false,
-                    fallback: Fallback::Refuse
-                },
-                "unclassified_path"
-            )
+            (Action::Ask { deletion: false }, "unclassified_path")
         );
         // A read-only channel's reads follow the same table (private reads included);
         // its writes, private or not, stay refused, and no mode writes the live store.

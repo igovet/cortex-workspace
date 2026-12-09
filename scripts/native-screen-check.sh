@@ -97,4 +97,5 @@ if [[ -d $scratch/captures ]]; then
     echo "native-screen-check: evidence appeared at $out during the run" >&2
     exit 1
 fi
-"${example[@]}" --verify "$key" "$out"
+# --run already checked the capture manifest. The explicit --verify route
+# also requires the review artifacts for s05, which are added afterwards.

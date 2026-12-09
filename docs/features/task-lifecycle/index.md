@@ -36,7 +36,10 @@ connection menu's **Maximum sessions…** action to change a stored limit.
 Read-only assignments can share a checkout with writers. For overlapping edits,
 Workspace checks the exact paths, checkout and current writer. Eligible workers
 can edit tracked files in separate assignment worktrees; findings and required
-checks apply to the integrated result. [Workspace integration](../workspaces-and-integration/index.md)
+checks apply to the integrated result. A file wait is reconsidered on the next
+scheduling pass. In a dirty sprint checkout, the first writer can prepare in
+isolation while an independent review holds the common destination. Its changes
+apply only after the hold clears. [Workspace integration](../workspaces-and-integration/index.md)
 
 Scheduling leaves model and route authorization in the routing policy. Token
 cost is deferred until a comparable price source with a defined unit is available.
@@ -664,7 +667,7 @@ The rung is chosen per stop **fingerprint**: the stop reason, its classification
 
 Before the ladder, each failed node and each review dead end or failed reviewer is classified from recorded evidence (`FAILURE_CLASSIFIED`; rules in `classify`, `crates/cortex-core/src/lifecycle/obstacles.rs`):
 **access** (an explicit `missing_access` blocker, or a recognized access-related command reporting a missing login, credential or permission, such as HTTP 401/403 or a missing sudo password; ordinary test output is not access evidence; a `missing_access` claim from a worker that ran no failed command, met no refused request and quotes no login or permission error is technical instead, `blocker_missing_access_unattempted`, and the next attempt is told to try the action first) records one open `OWNER_ACTION_REQUIRED` `{id, kind: access, service, detail, node, revision}` per task and service and parks the node while unrelated nodes keep running; `OWNER_ACTION_RESOLVED {id}`, or a later environment preflight that shows the login present (recorded as `OWNER_ACTION_RESOLVED` with `by: environment_recheck`), retries the node at once. The owner can dismiss an action even when the service is a registry hostname with no built-in login or probe.
-**owner_decision** (an `owner_decision` dead end, or conflicting requirements) records `OWNER_DECISION_REQUIRED` and a durable `OWNER_DECISION_COORDINATOR_REQUIRED` trigger bound to the exact failed assignment, node and revision. It opens no owner question by itself: the node stays parked (dependents wait, unrelated nodes keep running) until the coordinator decides, either by retrying exactly that node with `owner_decision_retry` or by asking the owner with `user_question_request`; if that coordinator turn fails, times out or ends without a decision, the runtime writes one fallback question. See [owner decision blockers](../steering-and-questions/index.md#owner-decision-blockers). The owner's answer retries that node (a legacy idle plan can still fall back to an `AUTOMATIC_CONTINUATION` with strategy `ask_owner` that uses no rung); a plan is refused with `owner_question_required` until the coordinator asks only for legacy task-level decisions without an `assignment_ref`.
+**owner_decision** (an `owner_decision` dead end, or conflicting requirements) records `OWNER_DECISION_REQUIRED` and a durable `OWNER_DECISION_COORDINATOR_REQUIRED` trigger bound to the exact failed assignment, node and revision. It opens no owner question by itself: the node stays parked (dependents wait, unrelated nodes keep running) until the coordinator decides, either by retrying exactly that node with `owner_decision_retry` or by asking the owner with `user_question_request`; if that coordinator turn fails, times out or ends without a decision, the node stays parked and the runtime schedules another coordinator turn. See [owner decision blockers](../steering-and-questions/index.md#owner-decision-blockers). The owner's answer retries that node (a legacy idle plan can still fall back to an `AUTOMATIC_CONTINUATION` with strategy `ask_owner` that uses no rung); a plan is refused with `owner_question_required` until the coordinator asks only for legacy task-level decisions without an `assignment_ref`.
 **external_outage** (DNS failure, refused or timed-out connection, 5xx or 429 from a named remote host; local hosts stay technical; only the service's built-in endpoints `api.github.com`, `github.com`, `api.openai.com`, `chatgpt.com` and `api.anthropic.com` over HTTPS port 443 qualify, so a destination inferred from failure text or arguments that is not on that list stays technical with an unsupported-recheck diagnostic and is never probed) records `EXTERNAL_WAIT_STARTED` and is rechecked by the runtime without model calls (TCP connect or HEAD) after 1, 2, 5, 10 and then every 30 minutes (`EXTERNAL_WAIT_RECHECKED`, `EXTERNAL_WAIT_ENDED`). Every recheck revalidates the exact host, port and scheme before DNS, refuses the whole answer if any address is private, loopback, link-local, unspecified or otherwise special-use, and connects to the checked address. The HEAD check is a fixed `-q` curl with an empty environment, no proxy, no redirects and no netrc, so the owner's configuration and credentials are never used; a DNS, connect, status, 429 or 5xx failure never marks the wait ready. When only parked access or outage work remains, the task pauses with `pause_kind: obstacle` and resumes the same plan when every obstacle has closed.
 Everything else is **technical** and takes the ladder. Real progress is marked with `TASK_PROGRESS` `{kind: plan_accepted | node_completed | check_passed | review_passed | verification_passed, node}`; this is the signal a "no progress" notice is built on. The notifier records the start of the interval when a desktop notification is accepted. Further command starts, finishes and timer checks share that receipt. Review results of `REQUEST_CHANGES`, `INCOMPLETE` or `BLOCK` do not add progress markers, even if the review includes passing checks.
 
@@ -673,7 +676,7 @@ A degenerate model turn always takes at least `escalate_route` and moves the coo
 The **loop guard** (`crates/cortex-core/src/lifecycle/loop_guard.rs`) records every sighting as `LOOP_OBSERVED {key, kind, node, count, rungs_used}`. Its count window starts at the owner's newest input that can change the situation (`TASK_REOPENED`, `USER_STEERING`, an owner Resume of an earlier version's cap, or an answer given while that key was the current loop) and never at `AUTOMATIC_RESUMED`, `PLAN_ACCEPTED` or a new plan revision, which every cycle passes through. A resumed continuation does not reset the host's relaunch spacing (counted per fingerprint) or the replan count after which a replan becomes a senior consultation (counted since the owner's last input) either. Once every rung was used for one fingerprint the loop is broken (`LOOP_BROKEN {key, kind, action, limits}`) instead of cycling again:
 
 - a review whose remaining dead ends no strategy reached is put to the owner like any other broken loop (`ask_owner`, below); only the owner's `accept_unverified` answer (close those parts as is) lets a later INCOMPLETE review of the same dead end record them as disclosed `unverified` limits (`REVIEW_LIMIT_DISCLOSED`, `owner_authorized: true`) and continue to verification. A review whose dead ends are only items the owner already decided about is disclosed at once on that decision (`disclose`), without asking again. Before this, every runtime-exhausted review dead end was disclosed and verified without the owner;
-- anything that cannot be disclosed, such as a check that keeps failing the same way or the same findings again (`ask_owner`), is put to the owner as one question the runtime asks itself, without a model call: in the task's language, naming the task, the repeated failure and how many full rounds of the ladder were tried. While it is open the task waits in WAITING_USER without model calls. The runtime applies the answer itself; its options have fixed ids: `retry_now` (a new round of the ladder at once), `other_approach` (the owner's own words, or a free-text answer, reach the next plan as the owner's direction, and a new round starts), `accept_unverified` (the failure becomes a disclosed `unverified` limit, `LOOP_BROKEN` action `accept_unverified`, that the final result lists under Not verified and is never a pass; an Automatic repair plan may then leave the accepted failed command out) and `retry_later` (the runtime continues by itself after 30 minutes, without model calls in between). The same failure asks again only after the chosen answer was tried and every rung was used again; that question names its attempt number, so the owner never gets the identical question twice. The question is not a coordinator question, so the coordinator's repeated-question refusal does not apply to it.
+- repeated failures that still need a decision go back to the same coordinator. The coordinator can choose a grounded recovery or submit an owner question in the task's language. The runtime binds the coordinator's wording and option labels to the available actions for that failure. Those actions can include `retry_now` (start a new round), `other_approach` (use the owner's direction in the next plan), `accept_unverified` (record a disclosed limit under Not verified) and `retry_later` (continue after 30 minutes). Once the question opens, the task waits for the owner's answer before using its chosen action.
 
 
 Infrastructure, host and owner interruptions take no rung or model escalation.
@@ -682,9 +685,9 @@ records `AUTOMATIC_PAUSED {pause_kind: infrastructure}` and `LOOP_BROKEN` with
 action `infrastructure_wait`, then resumes on the same approach after 5, 15, 30
 and then 60 minutes per recurrence. For an already-running coordinator turn
 interrupted with an unknown outcome, the sixth series instead records
-`LOOP_BROKEN` with action `ask_owner` and waits in WAITING_USER with the recorded
-reason. The owner can retry immediately, retry after 30 minutes, or give new
-direction; neither the question nor an answer waives verification. The series
+a recovery consultation for the same coordinator with the recorded reason. If
+the coordinator asks the owner, the owner can retry immediately, retry after
+30 minutes, or give new direction. Verification is still required. The series
 survives restart and resets on real progress, not on a newly accepted plan.
 Worker retry and service restart policies are unchanged. See
 [transient engine failures](../failures-and-cancellation/index.md#transient-engine-failures).
@@ -755,27 +758,37 @@ the verifier's own 20-minute deadline), exit 126 or 127 (the program could not b
 executed or was not found), a full disk or exceeded quota, a TypeScript emit
 failure with a write-permission diagnostic, and a refused loopback connection
 when a worker passed the identical command on the same checkout. Direct generated
-output to the verifier's invocation scratch (`TMPDIR`) or use an isolated build
-with a writable output directory. The receipt retains a bounded diagnostic for
+output to the verifier's invocation scratch (`TMPDIR`) for arbitrary commands.
+A complete TypeScript emit denial confined to `dist` for exactly `npm run build`
+or `npm --prefix DIR run build` triggers one retry of the same argv with a private
+source copy and writable `dist`. The current checkout must match the complete
+preflight source witness. The independent Landlock rules keep the live checkout
+and copied source read-only. Installed `node_modules` contents are ambient
+inputs under the usual host profile. If the private copy or cleanup cannot be
+confirmed, the outcome stays unverified and the coordinator reviews the stop.
+The receipt retains the original live outcome and a bounded diagnostic for
 an observed emit denial. An unexplained nonzero exit goes to repair even when a worker previously passed. The runtime reruns the
 identical command once itself, with no model call (`VERIFICATION_RERUN {revision,
 argv, reason}`), and the rerun's outcome counts. If the rerun fails the same
 environmental way, the task stays VERIFYING as the runtime's own wait
 (`VERIFICATION_ENVIRONMENT_WAIT {revision, argv, reason, receipts, attempt,
 retry_after_s}`): no replan, no ladder rung, no model call, nothing recorded as
-passed. The runtime runs the verification again after 1, 2, 5 and 10 minutes
+passed. Transient environmental failures use timed rechecks. When two complete
+receipts show the same TypeScript output permission error for the same command,
+reviewed inputs and checkout, the runtime can ask for a different verification
+approach immediately. A supported npm build can retry in a private copy with a
+writable output directory. A genuine failed test already observed in that run
+returns to repair with the environmental diagnostic and all outstanding checks.
+For transient failures the runtime runs the verification again after 1, 2, 5 and 10 minutes
 (`LOOP_OBSERVED` with kind `verifier_environment` from the second wait); both
 receipts of each attempt stay in the retained output as diagnostics. If the
-10-minute recheck still fails the same environmental way, the runtime does not
-wait longer: it asks the owner one question itself, with no model call, in the
-task's language, naming the command and the reason in plain words, with the
-answers of the loop question (`retry_now`, `other_approach`, `accept_unverified`,
-`retry_later`; the task waits in WAITING_USER). When the recovery limit is a review or
-verification stop (`review_*`, `verification_failed`), the question text also carries
-the work-level description of the stop notice: the reviewer's words, the remaining
-findings and the exact review report ID, and the `USER_QUESTION_REQUESTED` event
-carries the same `explanation`, `headline` and report `targets` bound to the task
-revision, so the owner never chooses without seeing what is left.
+10-minute recheck still fails the same environmental way, the runtime asks the
+task's coordinator to decide how to recover. The exact incomplete verification
+commands are retained. The owner sees a question in the task's language if the
+coordinator explicitly requests one. For review and verification stops, the
+coordinator receives the retained failure, findings, and report references for
+the current revision. The published question uses the coordinator's wording
+and carries the actions that remain available for that stop.
 When an independent review reports a defect whose files no current repair node covers,
 the `review_findings_scope` refusal tells the reviewer to keep it as a finding with
 `cross_cutting: true`; the runtime then retains the complete finding and asks the
@@ -992,8 +1005,28 @@ read its inputs and publish a report. A newly added writing assignment waits for
 observed baseline before dispatch. Approved outside commands and explicitly uncontained MCP servers also require an
 observation before launch because they run with the owner's host permissions. The deferred receipt
 remains in history and cannot establish a no-change waiver. If the checkout remains
-unobservable because the bounded path limit is reached, the runtime asks the owner
-for a disposition before accepting any automatic replan.
+unobservable because the bounded path limit is reached, the coordinator can request
+a recheck. The runtime first observes the bound checkout again. Git setup still
+requires the owner's authorization.
+
+### Technical recovery decisions
+
+The same task's coordinator reviews the retained context at a technical recovery
+boundary. Its authenticated channel can record one decision for the exact
+admission. Cortex follows a supported recovery action through the ordinary
+planning or runtime verification path. The coordinator can assign the remaining
+work through the next plan. The runtime resolves uncertain effects before retrying,
+and preserves completed results and outstanding checks.
+
+The runtime opens an owner question after the coordinator submits its question
+text, optional description, and labels for the authorized actions through that
+channel. An unanswered question created by an earlier runtime is retired and
+its evidence goes back to the coordinator. If a route is unavailable, the turn
+is interrupted, or no valid decision arrives, the task stays in technical
+recovery. Cortex spaces the attempts from one minute to a maximum thirty-minute
+interval. Direct requests for
+permissions and authentication still go to the owner, and established host
+capacity and provider waits continue to use their runtime rechecks.
 
 A plain project folder, in no Git repository at all, runs the same lifecycle (execution
 baseline, worker change lists, review packet, verification, completion and acceptance) on

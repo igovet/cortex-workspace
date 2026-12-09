@@ -41,7 +41,7 @@ const HOLD_CARD = "document.querySelector('.chat-review-hold [data-bar=card] but
 const HOLD_HEADER = "[...document.querySelectorAll('.titlebar button')].some(b=>b.textContent.trim()==='See what is needed')";
 const HOLD_CHANGES = CHANGES + " && " + HOLD_HEADER + " && document.querySelector('.rv-bar [role=note]')?.textContent.includes('pinned in its conversation')";
 const STALE_CARD = HOLD_CARD + " && document.querySelector('.rcard .rv-stale')";
-const REPAIR_SENT = "[...document.querySelectorAll('.chat-review-hold button[aria-disabled=true]')].some(b=>b.textContent.trim()==='Let the agent fix it' && b.dataset.why?.startsWith('Sent.'))";
+const REPAIR_SENT = "document.querySelector('.ws-hold-quiet')?.textContent.includes('The queue acts on it in its next step.') && !document.querySelector('.chat-review-hold [data-bar=card] button')";
 const SCREENS = [
   ["result-conversation", review_at("rv"), RESULT, OWNER],
   ["changes-no-git", review_at("rv/changes"), CHANGES, OWNER],

@@ -25,6 +25,12 @@ const STATUS = /\s·\s(pending|in_progress|completed|failed|cancelled)$/;
 const isIdentifier = (text: string) => /^[A-Za-z_]+:\S+$/.test(text);
 const NOISE = "Display update:";
 const REPLY_CLOSED = "Display update: Reply closed";
+/** These records cannot affect a history-only probe. Keep them in the wire
+ * window: decisions can still use their sequences as ordering boundaries. */
+export function inertHistoryUpdate(row: FeedRow) {
+  return row.kind === "system" && row.text?.startsWith(NOISE) && row.text !== REPLY_CLOSED
+    && !row.workerDispatch && !row.resultSnapshot && !row.verificationStart && row.reason !== "worker_refusal";
+}
 const replyTurnOf = (row: FeedRow) => typeof row.replyTurn === "string" && /^[\da-f]{24}$/.test(row.replyTurn) ? row.replyTurn : undefined;
 /** The runtime's divider row for a completed context compaction (`COMPACTION_DIVIDER` in the core history projection). */
 const COMPACTED = "Context compacted";

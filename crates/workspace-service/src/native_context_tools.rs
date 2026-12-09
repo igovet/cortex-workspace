@@ -108,12 +108,16 @@ pub(super) fn capsule(
     if i.role == "worker" && i.assignment.is_none() {
         return Err(CoreError::Refused("capsule_unavailable"));
     }
-    let (mut value, review) = store.read(|db| {
-        match recovery_context::reviewer_snapshot(db, i, true)? {
-            Some(review) => Ok((review, true)),
-            None => Ok((recovery_context::snapshot_for(db, &i.task, i.assignment.as_deref())?, false)),
-        }
-    })?;
+    let (mut value, review) =
+        store.read(
+            |db| match recovery_context::reviewer_snapshot(db, i, true)? {
+                Some(review) => Ok((review, true)),
+                None => Ok((
+                    recovery_context::snapshot_for(db, &i.task, i.assignment.as_deref())?,
+                    false,
+                )),
+            },
+        )?;
     if i.role == "worker" && i.stage.as_deref() == Some("execution") {
         let reports = store.read(|db| {
             crate::native_results::required_report_preflight(store, db, &credential.channel_id, i)
@@ -190,9 +194,8 @@ pub(super) fn review_report_preflight(
     identity: &Identity,
     value: &mut Value,
 ) -> CoreResult<()> {
-    let (unread, unavailable) = crate::native_results::predecessor_reading(
-        store, credential, identity, &Value::Null,
-    )?;
+    let (unread, unavailable) =
+        crate::native_results::predecessor_reading(store, credential, identity, &Value::Null)?;
     // The coverage page is assembled outside the writer lane. Recheck the
     // recipient after the report probe before exposing its private references.
     let current = store.read(|db| {

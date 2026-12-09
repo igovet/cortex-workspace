@@ -2,8 +2,9 @@
 //! changes on the target. The caller owns its runtime integration reservation.
 use super::{checked, git, line, neutralize_filters, run};
 use crate::{digest, error::refuse, store::owner_file_leases::RelativePath, CoreError, CoreResult};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::CStr,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, Write},
@@ -15,13 +16,16 @@ use std::{
     process::Stdio,
 };
 
-type Files = BTreeMap<String, (u32, String)>;
+pub(in crate::workspace) type Fingerprint = (u32, String);
+type Files = BTreeMap<String, Fingerprint>;
 pub(in crate::workspace) const MAX_FILES: usize = 64;
 
 pub(in crate::workspace) struct Transfer {
     patch: Vec<u8>,
     files: Files,
     original: Files,
+    deleted: BTreeSet<String>,
+    streamed_patch: Option<(File, Sha256)>,
 }
 
 /// Digests of the three real inputs to the merge. Conflict markers are never
@@ -29,12 +33,153 @@ pub(in crate::workspace) struct Transfer {
 #[derive(serde::Serialize)]
 pub(in crate::workspace) struct ConflictFile {
     pub(in crate::workspace) path: String,
-    base_sha256: String,
-    target_sha256: String,
-    source_sha256: String,
+    pub(in crate::workspace) base_sha256: String,
+    pub(in crate::workspace) target_sha256: String,
+    pub(in crate::workspace) source_sha256: String,
 }
 
 impl Transfer {
+    pub(in crate::workspace) fn empty() -> Self {
+        Self {
+            patch: Vec::new(),
+            files: Files::new(),
+            original: Files::new(),
+            deleted: BTreeSet::new(),
+            streamed_patch: None,
+        }
+    }
+
+    pub(in crate::workspace) fn append_exact(
+        &mut self,
+        target: &Path,
+        path: &str,
+        before: Option<&Fingerprint>,
+        output: Fingerprint,
+        bytes: &[u8],
+    ) -> CoreResult<()> {
+        if before == Some(&output) {
+            return Ok(());
+        }
+        if let Some(before) = before {
+            self.original.insert(path.into(), before.clone());
+        }
+        if let Ok(text) = mergeable_text(bytes) {
+            if let Some(before) = before {
+                if git_file_mode(before.0) != git_file_mode(output.0) {
+                    let from = quoted_path("a", path);
+                    let to = quoted_path("b", path);
+                    writeln!(self.patch, "diff --git {from} {to}")?;
+                    append_mode_change(&mut self.patch, before.0, output.0)?;
+                }
+                if before.1 != output.1 {
+                    append_patch(&mut self.patch, target, path, text)?;
+                }
+            } else {
+                let from = quoted_path("a", path);
+                let to = quoted_path("b", path);
+                let mode = git_file_mode(output.0);
+                writeln!(self.patch, "diff --git {from} {to}\nnew file mode {mode}")?;
+                if !text.is_empty() {
+                    let lines = text.split_inclusive('\n').count();
+                    writeln!(self.patch, "--- /dev/null\n+++ {to}\n@@ -0,0 +1,{lines} @@")?;
+                    for line in text.split_inclusive('\n') {
+                        write!(self.patch, "+{line}")?;
+                        if !line.ends_with('\n') {
+                            self.patch
+                                .extend_from_slice(b"\n\\ No newline at end of file\n");
+                        }
+                    }
+                }
+            }
+        } else if let Some(before) = before.filter(|before| before.1 == output.1) {
+            if git_file_mode(before.0) != git_file_mode(output.0) {
+                let from = quoted_path("a", path);
+                let to = quoted_path("b", path);
+                writeln!(self.patch, "diff --git {from} {to}")?;
+                append_mode_change(&mut self.patch, before.0, output.0)?;
+            }
+        } else {
+            append_binary_patch(
+                &mut self.patch,
+                target,
+                path,
+                before.map(|version| version.0),
+                output.0,
+                bytes,
+            )?;
+        }
+        self.spool_patch()?;
+        self.files.insert(path.into(), output);
+        Ok(())
+    }
+
+    fn spool_patch(&mut self) -> CoreResult<()> {
+        if self.patch.is_empty() {
+            return Ok(());
+        }
+        if self.streamed_patch.is_none() {
+            self.streamed_patch = Some((
+                anonymous_input(c"cortex-assignment-patch", &[])?,
+                Sha256::new(),
+            ));
+        }
+        let (file, hash) = self.streamed_patch.as_mut().expect("patch spool opened");
+        file.write_all(&self.patch)?;
+        hash.update(&self.patch);
+        self.patch.clear();
+        Ok(())
+    }
+
+    pub(in crate::workspace) fn append_removal(
+        &mut self,
+        target: &Path,
+        path: &str,
+        before: &Fingerprint,
+    ) -> CoreResult<()> {
+        let mut cmd = git(target);
+        neutralize_filters(target, &mut cmd)?;
+        let diff = run(cmd.args([
+            "diff",
+            "--no-index",
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--",
+            &format!("./{path}"),
+            "/dev/null",
+        ]))?;
+        let end = diff
+            .stdout
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .ok_or(CoreError::Refused("assignment_worktree_unsupported_patch"))?;
+        let (header, body) = (&diff.stdout[..end], &diff.stdout[end + 1..]);
+        if diff.status.code() != Some(1) || !header.starts_with(b"diff --git ") {
+            return refuse("assignment_worktree_unsupported_patch");
+        }
+        let from = quoted_path("a", path);
+        let to = quoted_path("b", path);
+        writeln!(self.patch, "diff --git {from} {to}")?;
+        if let Some(start) = body.windows(5).position(|prefix| prefix == b"\n--- ") {
+            let hunks = body[start..]
+                .windows(4)
+                .position(|prefix| prefix == b"\n@@ ")
+                .ok_or(CoreError::Refused("assignment_worktree_unsupported_patch"))?;
+            self.patch.extend_from_slice(&body[..start + 1]);
+            write!(self.patch, "--- {from}\n+++ /dev/null")?;
+            self.patch.extend_from_slice(&body[start + hunks..]);
+        } else {
+            // Binary and empty files have no text file headers.
+            self.patch.extend_from_slice(body);
+        }
+        self.spool_patch()?;
+        self.original.insert(path.into(), before.clone());
+        self.deleted.insert(path.into());
+        Ok(())
+    }
+
     /// Only ordinary tracked files qualify in this transport. Scope and path
     /// safety are checked again before the runtime accepts the applied result.
     pub(in crate::workspace) fn observe(root: &Path, base: &str) -> CoreResult<Self> {
@@ -103,6 +248,8 @@ impl Transfer {
             patch,
             files,
             original,
+            deleted: BTreeSet::new(),
+            streamed_patch: None,
         })
     }
 
@@ -111,7 +258,10 @@ impl Transfer {
     }
 
     pub(in crate::workspace) fn digest(&self) -> String {
-        digest(&self.patch)
+        self.streamed_patch.as_ref().map_or_else(
+            || digest(&self.patch),
+            |(_, hash)| format!("{:x}", hash.clone().finalize()),
+        )
     }
 
     pub(in crate::workspace) fn path_hashes_after(
@@ -239,6 +389,8 @@ impl Transfer {
             patch,
             files,
             original,
+            deleted: BTreeSet::new(),
+            streamed_patch: None,
         }))
     }
 
@@ -274,17 +426,24 @@ impl Transfer {
     }
 
     fn apply(&self, target: &Path, check: bool) -> CoreResult<()> {
-        if self.patch.is_empty() {
+        if self.patch.is_empty() && self.streamed_patch.is_none() {
             return Ok(());
         }
-        for (path, before) in &self.original {
-            if regular_file(target, path).ok().as_ref() != Some(before) {
+        for path in self.files.keys().chain(self.deleted.iter()) {
+            if super::ordinary::version(target, path)?.as_ref() != self.original.get(path) {
                 return refuse("assignment_worktree_conflict");
             }
         }
         // Anonymous input keeps the patch out of the project tree and avoids
         // blocking IPC while Git's deadline is running.
-        let input = anonymous_input(c"cortex-assignment-patch", &self.patch)?;
+        let input = match &self.streamed_patch {
+            Some((patch, _)) => {
+                let mut input = patch.try_clone()?;
+                input.rewind()?;
+                input
+            }
+            None => anonymous_input(c"cortex-assignment-patch", &self.patch)?,
+        };
         let mut cmd = git(target);
         neutralize_filters(target, &mut cmd)?;
         cmd.args(["apply", "--whitespace=nowarn"]);
@@ -339,7 +498,7 @@ fn mergeable_text(bytes: &[u8]) -> CoreResult<&str> {
         .ok_or(CoreError::Refused("assignment_worktree_conflict"))
 }
 
-fn merge_text(
+pub(super) fn merge_text(
     root: &Path,
     current: &[u8],
     base: &[u8],
@@ -375,16 +534,17 @@ fn anonymous_input(name: &CStr, bytes: &[u8]) -> CoreResult<File> {
     Ok(input)
 }
 
-fn append_patch(out: &mut Vec<u8>, root: &Path, path: &str, merged: &str) -> CoreResult<()> {
+fn quoted_path(prefix: &str, path: &str) -> String {
     use std::fmt::Write as _;
-    let quoted = |prefix| {
-        let mut value = format!("\"{prefix}/");
-        for byte in path.bytes() {
-            write!(value, "\\{byte:03o}").expect("write to string");
-        }
-        value.push('"');
-        value
-    };
+    let mut value = format!("\"{prefix}/");
+    for byte in path.bytes() {
+        write!(value, "\\{byte:03o}").expect("write to string");
+    }
+    value.push('"');
+    value
+}
+
+fn append_patch(out: &mut Vec<u8>, root: &Path, path: &str, merged: &str) -> CoreResult<()> {
     let input = anonymous_input(c"cortex-assignment-merged-file", merged.as_bytes())?;
     // The target bytes were already verified. Ask Git for the actual changed
     // hunks so a sparse edit needs no full-file patch, even for large inputs.
@@ -412,7 +572,12 @@ fn append_patch(out: &mut Vec<u8>, root: &Path, path: &str, merged: &str) -> Cor
         .position(|prefix| prefix == b"\n@@ ")
         .ok_or(CoreError::Refused("assignment_worktree_unobserved"))?
         + 1;
-    writeln!(out, "--- {}\n+++ {}", quoted("a"), quoted("b"))?;
+    writeln!(
+        out,
+        "--- {}\n+++ {}",
+        quoted_path("a", path),
+        quoted_path("b", path)
+    )?;
     out.extend_from_slice(&raw.stdout[hunk_start..]);
     if out.len() > 4 * 1024 * 1024 {
         return refuse("assignment_worktree_unsupported_patch");
@@ -420,12 +585,135 @@ fn append_patch(out: &mut Vec<u8>, root: &Path, path: &str, merged: &str) -> Cor
     Ok(())
 }
 
-fn regular_file(root: &Path, relative: &str) -> CoreResult<(u32, String)> {
+fn git_file_mode(mode: u32) -> &'static str {
+    if mode & 0o100 == 0 {
+        "100644"
+    } else {
+        "100755"
+    }
+}
+
+fn append_mode_change(out: &mut Vec<u8>, before: u32, after: u32) -> CoreResult<()> {
+    writeln!(
+        out,
+        "old mode {}\nnew mode {}",
+        git_file_mode(before),
+        git_file_mode(after)
+    )?;
+    Ok(())
+}
+
+fn append_binary_patch(
+    out: &mut Vec<u8>,
+    root: &Path,
+    path: &str,
+    before_mode: Option<u32>,
+    mode: u32,
+    bytes: &[u8],
+) -> CoreResult<()> {
+    let exists = before_mode.is_some();
+    let from = if exists {
+        format!("./{path}")
+    } else {
+        "/dev/null".into()
+    };
+    let input = anonymous_input(c"cortex-assignment-binary-file", bytes)?;
+    let raw = run(git(root)
+        .args([
+            "diff",
+            "--no-index",
+            "--binary",
+            "--full-index",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--",
+            &from,
+            "-",
+        ])
+        .stdin(Stdio::from(input)))?;
+    if raw.status.code() != Some(1) {
+        return refuse("assignment_worktree_unobserved");
+    }
+    let old_name = quoted_path("a", path);
+    let new_name = quoted_path("b", path);
+    let old_mode = before_mode.map(git_file_mode);
+    let new_mode = git_file_mode(mode);
+    writeln!(out, "diff --git {old_name} {new_name}")?;
+    match before_mode {
+        None => writeln!(out, "new file mode {new_mode}")?,
+        Some(before) if old_mode != Some(new_mode) => append_mode_change(out, before, mode)?,
+        Some(_) => {}
+    }
+    if let Some(start) = raw
+        .stdout
+        .windows(17)
+        .position(|prefix| prefix == b"\nGIT binary patch")
+    {
+        // Git's stdin diff uses an all-zero object ID even for existing
+        // contents. Supply the actual object identity without storing an object.
+        let input = anonymous_input(c"cortex-assignment-binary-hash", bytes)?;
+        let new = checked(
+            git(root)
+                .args(["hash-object", "--stdin"])
+                .stdin(Stdio::from(input)),
+        )?;
+        let new = std::str::from_utf8(&new)
+            .map_err(|_| CoreError::Refused("assignment_worktree_unobserved"))?
+            .trim_end();
+        if !matches!(new.len(), 40 | 64) || !new.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return refuse("assignment_worktree_unobserved");
+        }
+        let old = if exists {
+            let line = raw.stdout[..start]
+                .split(|byte| *byte == b'\n')
+                .find_map(|line| line.strip_prefix(b"index "))
+                .ok_or(CoreError::Refused("assignment_worktree_unobserved"))?;
+            let old = line
+                .get(..new.len())
+                .filter(|old| old.iter().all(u8::is_ascii_hexdigit))
+                .ok_or(CoreError::Refused("assignment_worktree_unobserved"))?;
+            std::str::from_utf8(old)
+                .map_err(|_| CoreError::Refused("assignment_worktree_unobserved"))?
+                .to_owned()
+        } else {
+            "0".repeat(new.len())
+        };
+        write!(out, "index {old}..{new}")?;
+        if old_mode == Some(new_mode) {
+            write!(out, " {new_mode}")?;
+        }
+        writeln!(out)?;
+        out.extend_from_slice(&raw.stdout[start + 1..]);
+    } else {
+        // Git can classify non-UTF-8 bytes with no NUL as text. Use its
+        // unmodified byte hunks in that case.
+        let start = raw
+            .stdout
+            .windows(4)
+            .position(|prefix| prefix == b"\n@@ ")
+            .ok_or(CoreError::Refused("assignment_worktree_unobserved"))?
+            + 1;
+        writeln!(
+            out,
+            "--- {}\n+++ {new_name}",
+            if exists {
+                old_name.as_str()
+            } else {
+                "/dev/null"
+            }
+        )?;
+        out.extend_from_slice(&raw.stdout[start..]);
+    }
+    Ok(())
+}
+
+pub(super) fn regular_file(root: &Path, relative: &str) -> CoreResult<(u32, String)> {
     let (mode, bytes) = read_regular_file(root, relative)?;
     Ok((mode, digest(&bytes)))
 }
 
-fn read_regular_file(root: &Path, relative: &str) -> CoreResult<(u32, Vec<u8>)> {
+pub(super) fn read_regular_file(root: &Path, relative: &str) -> CoreResult<(u32, Vec<u8>)> {
     let path = root.join(relative);
     if path.canonicalize()? != path {
         return refuse("assignment_worktree_unobserved");

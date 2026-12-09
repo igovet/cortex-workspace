@@ -24,12 +24,13 @@ export type ProjectSlice = { project: Project; tasks: Task[]; sessions: TaskSess
  * no task yet is at version "0" too, so the version alone never tells the two apart. */
 export type ProjectionUpdate = { kind: "projection"; version: string; standIn?: true } & ({ scope: "workspace"; state: WorkspaceState } | { scope: "project"; slice: ProjectSlice; generation?: string; patchedTaskIds?: readonly string[] });
 /** What the owner decided about a task. The runtime knows nothing of these, so they come from the machine and sit over its facts. */
-export type TaskOverlay = Partial<Pick<Task, "title" | "titleState" | "projectReleaseQualification" | "releaseQualification" | "acceptance" | "reviewActions" | "integrationFacts" | "closedAs" | "doneAt" | "archive" | "archiveHold" | "targetBranch" | "sprintId" | "dependencies" | "integration" | "notVerifiedByCortex" | "purgeBlocker" | "work" | "checkout" | "checkoutBranch" | "checkoutBranchSelection" | "settings" | "result" | "conflict" | "merge" | "resolvedBy" | "writeDenials" | "spend" | "reworkAvailable" | "resultReworkAvailable" | "reworkUnavailableReason" | "reworkWarnings" | "reworkVersion" | "reworkOwnerEpoch" | "reworkExecutionId" | "sprintRoute" | "workerPlan">> & {
+export type TaskOverlay = Partial<Pick<Task, "title" | "titleState" | "projectReleaseQualification" | "releaseQualification" | "acceptance" | "reviewActions" | "integrationFacts" | "closedAs" | "doneAt" | "archive" | "archiveHold" | "targetBranch" | "sprintId" | "dependencies" | "integration" | "notVerifiedByCortex" | "purgeBlocker" | "work" | "checkout" | "checkoutBranch" | "checkoutBranchSelection" | "settings" | "result" | "conflict" | "merge" | "resolvedBy" | "writeDenials" | "spend" | "reworkAvailable" | "resultReworkAvailable" | "reworkUnavailableReason" | "reworkWarnings" | "reworkVersion" | "reworkOwnerEpoch" | "reworkExecutionId" | "sprintRoute" | "workerPlan" | "workerPlanSummary">> & {
   status?: "ready_to_merge" | "done"; automaticReady?: boolean; planning?: boolean; purged?: boolean; retiredPlanner?: boolean;
   /** Latest coordinator attempt clock and reported usage, read with task facts. */
   coordinatorMetrics?: Pick<TaskSession["coordinator"], "elapsedMs" | "runningSince" | "usage">;
   /** The runtime's own verification commands: no worker owns them. */
   verificationCommands?: Activity[];
+  verificationRuns?: TaskSession["verificationRuns"];
   /** Owner reopen generation. An older result's presentation facts cannot cross it. */
   reworkEvent?: string;
 };
@@ -140,7 +141,10 @@ export interface WorkspacePort {
   /** Folders on one machine for the text the owner typed. A newer search in the same session replaces the one before it. */
   searchDirectories?(request: { machineId: string; session: string; query: string; limit?: number }): Promise<DirectorySearch>;
   cancelDirectorySearch?(machineId: string, session: string): Promise<void>;
-  readWorkerActivity?(taskId: string, workerId: string, cursor?: string): Promise<Pick<Worker, "activity" | "activityCursor" | "messages">>;
+  readTaskPlan?(taskId: string): Promise<NonNullable<TaskSession["plan"]> | null>;
+  readWorkerAttempt?(taskId: string, workerId: string, attemptId?: string): Promise<Worker | null>;
+  readVerificationRun?(taskId: string, runId: string | null, cursor?: string): Promise<{commands: Activity[]; nextCursor: string | null}>;
+  readWorkerActivity?(taskId: string, workerId: string, cursor?: string, attemptId?: string): Promise<Pick<Worker, "activity" | "activityCursor" | "messages">>;
   readReport?(taskId: string, reportId: string, cursor?: string, limit?: number): Promise<import("@cortex/workspace-contract").ReportPage>;
   /** One bounded page from an exact publication in the task's retained Conversation. */
   readHistoricalResult?(scope: ResultTextRead, cursor?: string): Promise<ResultTextPage>;
@@ -374,7 +378,7 @@ export const projectionKey = (update: ProjectionUpdate) => update.scope === "wor
 export function overlayTask(task: Task, overlay: TaskOverlay | undefined, branch: string): Task {
   const checkout = task.checkout.kind === "main" ? { kind: "main" as const, branch } : task.checkout;
   if (!overlay) return { ...task, checkout };
-  const { status, automaticReady, planning: _planning, purged: _purged, coordinatorMetrics: _coordinatorMetrics, verificationCommands: _verificationCommands, ...facts } = overlay;
+  const { status, automaticReady, planning: _planning, purged: _purged, coordinatorMetrics: _coordinatorMetrics, verificationCommands: _verificationCommands, verificationRuns: _verificationRuns, ...facts } = overlay;
   // Runtime activity supersedes acceptance of an older result, even if a
   // machine-state write failed after durable steering capture.
   const ownerPaused = task.observedPhase === "paused" && !task.automaticContinuation?.pause;
@@ -467,7 +471,8 @@ function withFactEntries(session: TaskSession, facts: ProjectFacts, wireTimeline
   const metrics = facts.overlays[session.taskId]?.coordinatorMetrics;
   const coordinator = metrics ? { ...session.coordinator, ...metrics } : session.coordinator;
   const commands = facts.overlays[session.taskId]?.verificationCommands;
-  return { ...session, coordinator, ...(commands ? { verificationCommands: commands } : {}), decisions, timeline: entries.length ? [...kept, ...entries] : kept };
+  const runs = facts.overlays[session.taskId]?.verificationRuns;
+  return { ...session, coordinator, ...(runs ? { verificationRuns: runs, verificationCommands: commands } : commands ? { verificationCommands: commands } : {}), decisions, timeline: entries.length ? [...kept, ...entries] : kept };
 }
 
 const taskOffsets = new WeakMap<WorkspaceState["tasks"], Map<string, number>>();

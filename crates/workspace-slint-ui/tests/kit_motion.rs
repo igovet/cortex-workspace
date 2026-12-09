@@ -3,7 +3,7 @@
 //! 280 ms board card crossing. Time comes from the testing backend's mock clock.
 
 use i_slint_backend_testing::{
-    AccessibleRole, ElementHandle, init_no_event_loop, mock_elapsed_time,
+    init_no_event_loop, mock_elapsed_time, AccessibleRole, ElementHandle,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;

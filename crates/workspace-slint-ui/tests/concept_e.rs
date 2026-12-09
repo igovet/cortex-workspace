@@ -6,7 +6,8 @@ use slint::ComponentHandle;
 use workspace_slint_ui::{message_count, new_window, MotionKind, MotionMode, MotionTokens, Theme};
 
 fn only(window: &workspace_slint_ui::ConceptEWindow, label: &str) -> ElementHandle {
-    let mut found: Vec<ElementHandle> = ElementHandle::find_by_accessible_label(window, label).collect();
+    let mut found: Vec<ElementHandle> =
+        ElementHandle::find_by_accessible_label(window, label).collect();
     assert_eq!(found.len(), 1, "exactly one element is labelled {label:?}");
     found.remove(0)
 }
@@ -47,7 +48,11 @@ fn title_band_buttons_are_accessible_and_emit_their_requests() {
 
     for label in ["Minimize", "Maximize", "Close"] {
         let button = only(&window, label);
-        assert_eq!(button.accessible_role(), Some(AccessibleRole::Button), "{label}");
+        assert_eq!(
+            button.accessible_role(),
+            Some(AccessibleRole::Button),
+            "{label}"
+        );
     }
 
     let weak = window.as_weak();
@@ -60,7 +65,10 @@ fn title_band_buttons_are_accessible_and_emit_their_requests() {
     // The same button now offers Restore.
     only(&window, "Restore").invoke_accessible_default_action();
     assert!(!window.get_window_maximized());
-    assert_eq!(ElementHandle::find_by_accessible_label(&window, "Maximize").count(), 1);
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&window, "Maximize").count(),
+        1
+    );
 }
 
 #[test]
@@ -70,12 +78,27 @@ fn reduced_motion_zeroes_the_shared_motion_duration() {
     assert_eq!(window.global::<Theme>().get_motion(), 150);
     workspace_slint_ui::set_reduced_motion(&window, true);
     assert!(window.global::<Theme>().get_reduced_motion());
-    assert_eq!(window.global::<MotionTokens>().invoke_mode(MotionKind::BoardCrossing), MotionMode::None);
-    assert_eq!(window.global::<MotionTokens>().invoke_mode(MotionKind::Dialog), MotionMode::Fade);
+    assert_eq!(
+        window
+            .global::<MotionTokens>()
+            .invoke_mode(MotionKind::BoardCrossing),
+        MotionMode::None
+    );
+    assert_eq!(
+        window
+            .global::<MotionTokens>()
+            .invoke_mode(MotionKind::Dialog),
+        MotionMode::Fade
+    );
     assert_eq!(window.global::<Theme>().get_motion(), 0);
     workspace_slint_ui::set_reduced_motion(&window, false);
     assert!(!window.global::<Theme>().get_reduced_motion());
-    assert_eq!(window.global::<MotionTokens>().invoke_mode(MotionKind::BoardCrossing), MotionMode::Travel);
+    assert_eq!(
+        window
+            .global::<MotionTokens>()
+            .invoke_mode(MotionKind::BoardCrossing),
+        MotionMode::Travel
+    );
     assert_eq!(window.global::<Theme>().get_motion(), 150);
 }
 
@@ -96,7 +119,12 @@ fn gnome_text_scale_reads_initial_value_and_follows_changes() {
 
     fn set_scale(value: &str) {
         let status = Command::new("gsettings")
-            .args(["set", "org.gnome.desktop.interface", "text-scaling-factor", value])
+            .args([
+                "set",
+                "org.gnome.desktop.interface",
+                "text-scaling-factor",
+                value,
+            ])
             .status()
             .unwrap();
         assert!(status.success());

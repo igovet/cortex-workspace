@@ -12,6 +12,7 @@ afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""
 const settled = async () => { for (let i = 0; i < 12; i++) await flush(); };
 const all = <T extends Element = HTMLElement>(selector: string) => [...document.querySelectorAll<T>(selector)];
 const control = <T extends HTMLElement = HTMLElement>(label: string) => all<T>("input, button").find(b => b.getAttribute("aria-label") === label || b.textContent?.trim() === label);
+const models = () => document.querySelector<HTMLElement>('section[aria-label="OpenCode · nexum"] details > summary')!;
 const M = `/settings/machine/${LOCAL_MACHINE_ID}`;
 
 function world(patch?: (c: MachineConfig) => void): WorkspaceState {
@@ -85,12 +86,20 @@ describe("availability settings page", () => {
     expect(document.body.textContent).toContain("weekly limit 62.5% used");
     expect(document.body.textContent).toContain("Prefer unlimited models");
     expect(document.body.textContent).toContain("from the last 6 days observed");
+    expect(document.body.textContent).not.toContain("Closed now: outside its hours.");
+    models().click();
+    await settled();
     expect(document.body.textContent).toContain("Closed now: outside its hours.");
+    models().click();
+    await settled();
+    expect(document.body.textContent).not.toContain("Closed now: outside its hours.");
   });
 
   it("saves an unlimited provider and a daily window for one model", async () => {
     const s = await open(`${M}/orchestration/availability`);
     control<HTMLInputElement>("OpenCode · nexum: unlimited")!.click();
+    await settled();
+    models().click();
     await settled();
     control<HTMLInputElement>("nexum/qwen-4-max: working hours")!.click();
     await settled();

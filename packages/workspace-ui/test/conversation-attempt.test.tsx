@@ -1,5 +1,5 @@
 import { render } from "solid-js/web";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LOCAL_MACHINE_ID } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { createRealPort } from "../src/port/real";
@@ -12,14 +12,98 @@ beforeEach(() => { localStorage.clear(); sessionStorage.clear(); });
 afterEach(() => { dispose?.(); dispose = undefined; document.body.replaceChildren(); });
 const wait = async () => { for (let n = 0; n < 15; n++) await flush(); };
 
-async function mount(service: ReturnType<typeof attemptMachine>) {
-  history.replaceState(null, "", path);
+async function mount(service: ReturnType<typeof attemptMachine>, url = path) {
+  history.replaceState(null, "", url);
   const el = document.createElement("div");
   document.body.append(el);
   dispose = render(() => <Workspace port={createRealPort({ transport: service.transport, actorId: "owner", registry: true })} />, el);
   await wait();
 }
 const attempts = () => [...document.querySelectorAll<HTMLElement>(".conversation-attempt")];
+
+it("unmounts closed project rows without issuing a second board or detail read", async () => {
+  const service = attemptMachine(false, true);
+  await mount(service);
+  const nav = document.querySelector<HTMLElement>(".sidebar")!;
+  const toggle = nav.querySelector<HTMLButtonElement>(".proj-x")!;
+  const list = () => nav.querySelector(".tasks");
+  const openNodes = list()!.querySelectorAll("*").length;
+  expect(openNodes).toBeGreaterThan(0);
+  expect(list()!.textContent).toContain("Retry handling");
+  const before = service.calls.length;
+  const badges = [...nav.querySelectorAll(".sb-top .count")].map(node => node.textContent);
+  toggle.click(); await wait();
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(list()).toBeNull();
+  expect(nav.querySelector(".proj")?.textContent).toContain("Sync");
+  expect([...nav.querySelectorAll(".sb-top .count")].map(node => node.textContent)).toEqual(badges);
+  toggle.click(); await wait();
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(list()!.querySelectorAll("*")).toHaveLength(openNodes);
+  expect(service.calls).toHaveLength(before);
+  console.info("Sidebar fixture:", JSON.stringify({ openNodes, closedNodes: 0, requestsCausedByToggle: service.calls.length - before }));
+});
+
+it.each([false, true])("loads compact plan details only while open (compact: %s)", async compact => {
+  const service = attemptMachine(false, compact);
+  await mount(service);
+  const menu = document.querySelector<HTMLElement>(".ws-plan-pop")!;
+  const button = document.querySelector<HTMLButtonElement>(".ws-plan-fab")!;
+  const reads = () => service.calls.filter(c => {
+    const m = c.message as { op?: string; projectId?: string; params?: { planDetail?: boolean; taskId?: string } };
+    return m.op === "workers" && m.params?.planDetail === true;
+  });
+  const toggle = (newState: string) => menu.dispatchEvent(Object.assign(new Event("beforetoggle"), { newState }));
+  const detailSteps = () => menu.querySelectorAll(".ws-plan-pop-step").length;
+  expect(button.getAttribute("aria-label")).toBe("Plan r1, 1 of 2 done");
+  expect(detailSteps()).toBe(0);
+  expect(reads()).toHaveLength(0);
+  expect(service.calls.some(c => (c.message as {params?: {planSummaryOnly?: boolean}}).params?.planSummaryOnly)).toBe(true);
+  expect(service.planFacts.length).toBeGreaterThan(0);
+  expect(service.planFacts.every(nodes => nodes === (compact ? 0 : service.plan.nodes.length))).toBe(true);
+  console.info("Plan first view:", JSON.stringify({
+    compact, factsReads: service.planFacts.length, transferredPlanNodes: service.planFacts.reduce((sum, nodes) => sum + nodes, 0),
+    closedMenuDescendants: menu.querySelectorAll("*").length, detailReads: reads().length,
+  }));
+  if (!compact) {
+    toggle("open"); await wait();
+    expect(detailSteps()).toBe(2);
+    expect(reads()).toHaveLength(0);
+    toggle("closed");
+    expect(detailSteps()).toBe(0);
+    return;
+  }
+
+  let release!: () => void;
+  service.gate.plan = () => new Promise(resolve => { release = resolve; });
+  toggle("open"); await wait();
+  expect(menu.querySelector('[aria-busy="true"]')).not.toBeNull();
+  expect(reads().map(c => c.message)).toEqual([{ op: "workers", projectId: "p", params: { taskId: "task-1", planDetail: true } }]);
+  toggle("closed"); release(); await wait();
+  expect(menu.querySelectorAll("*")).toHaveLength(0);
+
+  service.gate.plan = async () => { throw new Error("Offline"); };
+  toggle("open"); await wait();
+  expect(menu.querySelector('[role="alert"]')?.textContent).toContain("Plan could not be loaded.");
+  service.gate.plan = undefined;
+  menu.querySelector("button")!.click(); await wait();
+  expect(detailSteps()).toBe(2);
+  expect(reads()).toHaveLength(3);
+  toggle("closed");
+  expect(detailSteps()).toBe(0);
+
+  service.planSummary.done = 2;
+  service.send({type: "refresh"});
+  await vi.waitFor(() => expect(button.getAttribute("aria-label")).toBe("Plan r1, 2 of 2 done"), { timeout: 5000 });
+  expect(reads()).toHaveLength(3);
+  toggle("open"); await wait();
+  expect(reads()).toHaveLength(4);
+  expect(detailSteps()).toBe(2);
+  console.info("Plan fixture:", JSON.stringify({
+    closedDetailNodes: 0, openDetailNodes: menu.querySelectorAll("*").length,
+    initialDetailRequests: 0, detailRequestsIncludingRetry: reads().length,
+  }));
+});
 
 it("keeps the dispatch order across history pages, links each retry to its own dock and reveals only its recorded evidence", async () => {
   const service = attemptMachine();
@@ -75,6 +159,70 @@ it("keeps the dispatch order across history pages, links each retry to its own d
   expect(service.calls).toHaveLength(readsAfterOpen);
 });
 
+it("requests worker and verification detail only while open, ignores a closed request, and retries", async () => {
+  const service = attemptMachine(false, true);
+  let resolve!: () => void, reject!: () => void;
+  service.gate.read = () => new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+  await mount(service);
+  const reads = () => service.calls.filter(call => call.operation === "machine.call" && (call.message as {op: string}).op === "workers");
+  const row = attempts()[1];
+  const toggle = row.querySelector<HTMLButtonElement>(".attempt-toggle")!;
+  const verification = document.querySelector<HTMLElement>(".conversation-verification")!;
+  expect(reads()).toHaveLength(0);
+  expect(row.querySelector(".attempt-evidence")).toBeNull();
+  expect(verification.textContent).toContain("2 commands recorded");
+  expect(verification.textContent).not.toContain("npm run verify");
+  toggle.click();
+  expect(row.querySelector('[aria-busy="true"]')).not.toBeNull();
+  toggle.click(); resolve(); await wait();
+  expect(row.querySelector(".attempt-evidence")).toBeNull();
+  toggle.click(); reject(); await wait();
+  expect(row.querySelector('[role="alert"]')?.textContent).toContain("could not be loaded");
+  row.querySelector<HTMLButtonElement>('[role="alert"] button')!.click();
+  resolve(); await wait();
+  expect(row.textContent).toContain("src/sync/retry.rs");
+  row.querySelector<HTMLButtonElement>(".attempt-earlier")!.click(); resolve(); await wait();
+  expect(row.textContent).toContain("tests/retry.rs");
+  toggle.click();
+  expect(row.querySelector(".attempt-evidence")).toBeNull();
+  toggle.click(); resolve(); await wait();
+  expect(row.textContent).toContain("src/sync/retry.rs");
+  expect(row.textContent).not.toContain("tests/retry.rs");
+  expect(reads()).toHaveLength(5);
+  const verify = verification.querySelector<HTMLButtonElement>(".attempt-toggle")!;
+  verify.click();
+  expect(verification.querySelector('[aria-busy="true"]')).not.toBeNull();
+  resolve(); await wait();
+  expect(verification.textContent).toContain("npm run verify");
+  verify.click();
+  expect(verification.querySelector(".attempt-evidence")).toBeNull();
+  verify.click(); resolve(); await wait();
+  expect(reads()).toHaveLength(7);
+  service.gate.read = undefined;
+  row.querySelector<HTMLAnchorElement>(".attempt-worker-link")!.click(); await wait();
+  expect(document.querySelector(".dock-worker-detail")?.textContent).toContain("Edited 1 file and ran 1 command");
+});
+
+it("refreshes only the expanded running worker and stops refreshing on collapse", async () => {
+  const service = attemptMachine(true, true);
+  await mount(service);
+  const row = attempts()[1];
+  const toggle = row.querySelector<HTMLButtonElement>(".attempt-toggle")!;
+  vi.useFakeTimers({toFake: ["setInterval", "clearInterval"]});
+  try {
+    toggle.click(); await wait();
+    expect(row.textContent).toContain("src/sync/retry.rs");
+    service.workers[0].activity.push({sequence: 200, at: 110, kind: "edit", text: "Edited", code: "src/live-update.rs"});
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(row.textContent).toContain("src/live-update.rs");
+    toggle.click();
+    const before = service.calls.length;
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(service.calls).toHaveLength(before);
+    expect(row.querySelector(".attempt-evidence")).toBeNull();
+  } finally { vi.useRealTimers(); }
+});
+
 it("never displays evidence from a different attempt even if its worker id matches", async () => {
   const service = attemptMachine();
   service.workers[0].runtimeAttemptId = "different-attempt";
@@ -102,12 +250,48 @@ it("keeps a historical route when the roster has moved on and shows the running 
   await mount(service);
   const [first, retry] = attempts();
   expect(attempts()).toHaveLength(2);
-  expect(first.querySelector(".attempt-name")?.textContent).toBe("Mobile + Data developer");
+  expect(first.querySelector(".attempt-worker-link")?.textContent).toBe("Mobile + Data developer");
   expect(first.querySelector(".attempt-state")?.textContent).toBe("Failed");
-  expect(first.querySelector(".attempt-name")?.nextElementSibling?.textContent).toBe("Claude · Archived Sonnet, Low");
-  expect(first.querySelector(".attempt-worker-link")).toBeNull();
+  expect(first.querySelector(".attempt-worker-link")?.nextElementSibling?.textContent).toBe("Claude · Archived Sonnet, Low");
+  expect(first.querySelector<HTMLAnchorElement>(".attempt-worker-link")?.pathname).toBe(path + "/workers/assignment-a");
   expect(retry.querySelector(".attempt-route")?.textContent).toBe("Codex · GPT-6.2 Astra, High");
   expect(retry.querySelector(".attempt-route")?.nextElementSibling?.textContent).toBe("Working");
+});
+
+it("opens the failed assignment from Conversation and the full directory after a same-role retry, including a direct refresh", async () => {
+  const service = attemptMachine(true);
+  const first = service.pages[0].find(row => row.workerDispatch)!.workerDispatch!;
+  first.roleLabel = "Frontend + QA developer";
+  first.terminalStatus = "failed";
+  first.terminalReason = "native_service_stopped";
+  service.workers[0].roleLabel = first.roleLabel;
+  const earlier = service.workers.pop()!;
+  const archived = { ...earlier, roleLabel: first.roleLabel, superseded: true as const, activity: [], result: {
+    summary: "Stopped while testing validation", checks: [], blockerDetail: "The validation fixture is missing." } };
+  service.archived.push(archived);
+  await mount(service);
+  const href = path + "/workers/assignment-a";
+  const dock = () => document.querySelector<HTMLElement>(".dock-worker-detail")!;
+  const check = () => {
+    expect(location.pathname).toBe(href);
+    expect(dock().dataset.workerId).toBe("assignment-a");
+    expect(dock().textContent).toContain(first.roleLabel);
+    expect(dock().textContent).toContain("The validation fixture is missing.");
+    expect(dock().textContent).toContain("The workspace service stopped");
+    expect(dock().textContent).not.toContain("Only visible inside the worker.");
+  };
+  attempts()[0].querySelector<HTMLAnchorElement>(".attempt-worker-link")!.click(); await wait(); check();
+  dock().querySelector<HTMLButtonElement>(".dock-worker-back")!.click(); await wait();
+  const tabs = [...document.querySelectorAll<HTMLAnchorElement>(".dock-worker-directory [role=tab]")];
+  expect(tabs.map(tab => tab.dataset.worker)).toEqual(["assignment-b", "assignment-a"]);
+  tabs[1].click(); await wait(); check();
+  dispose!(); dispose = undefined; document.body.replaceChildren(); await mount(service, href); check();
+  service.archived.length = 0;
+  dispose!(); dispose = undefined; document.body.replaceChildren(); await mount(service, href);
+  expect(dock().textContent).toContain("The workspace service stopped");
+  expect(dock().textContent).toContain("Claude · Sonnet");
+  expect(dock().textContent).toContain("No additional activity returned for this attempt.");
+  expect(dock().textContent).not.toContain("Stopped while testing validation");
 });
 
 it("omits an unconfirmed historical route even when the roster has one for the same worker", async () => {

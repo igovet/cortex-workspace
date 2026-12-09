@@ -289,7 +289,12 @@ pub(crate) fn local_minutes(epoch: f64) -> u16 {
 
 fn local_date(epoch: f64) -> String {
     local_tm(epoch).map_or_else(String::new, |t| {
-        format!("{:04}-{:02}-{:02}", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday)
+        format!(
+            "{:04}-{:02}-{:02}",
+            t.tm_year + 1900,
+            t.tm_mon + 1,
+            t.tm_mday
+        )
     })
 }
 
@@ -587,7 +592,6 @@ impl RouteResolver {
             .map(|(key, (engine, models))| json!({"provider":key,"engine":engine,"models":models}))
             .collect()
     }
-
 }
 
 #[cfg(test)]
@@ -641,7 +645,10 @@ mod tests {
     #[test]
     fn a_provider_is_its_engine_or_the_opencode_provider_of_the_model() {
         assert_eq!(provider_key("codex-acp", "gpt-6.2-sol"), "codex-acp");
-        assert_eq!(provider_key("opencode", "nexum/qwen-4-max"), "opencode/nexum");
+        assert_eq!(
+            provider_key("opencode", "nexum/qwen-4-max"),
+            "opencode/nexum"
+        );
         assert_eq!(provider_key("opencode", "plain"), "opencode");
     }
 
@@ -668,7 +675,10 @@ mod tests {
         assert!(!other.unlimited);
         assert_eq!(other.window, Some(window("10:00", "11:00")));
         assert!(a.effective("claude-agent-acp", "opus").unlimited);
-        assert_eq!(a.effective("claude-agent-acp", "sonnet"), Effective::default());
+        assert_eq!(
+            a.effective("claude-agent-acp", "sonnet"),
+            Effective::default()
+        );
         assert!(a.any_unlimited());
     }
 
@@ -687,8 +697,10 @@ mod tests {
             doc(json!([{"scope":"provider","target":"codex-acp",
                 "window":{"start":"9am","end":"5pm"}}])),
             // The same target twice.
-            doc(json!([{"scope":"provider","target":"codex-acp","unlimited":true},
-                {"scope":"provider","target":"codex-acp","unlimited":true}])),
+            doc(
+                json!([{"scope":"provider","target":"codex-acp","unlimited":true},
+                {"scope":"provider","target":"codex-acp","unlimited":true}]),
+            ),
             json!({"rules":[],"extra":1}),
             json!({}),
         ];

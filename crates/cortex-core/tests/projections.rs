@@ -65,6 +65,231 @@ fn reader(p: &Project) -> ProjectionReader {
     )
     .unwrap()
 }
+#[test]
+fn board_distinguishes_unconfirmed_execution_from_worker_and_verifier_activity() {
+    use cortex_core::{
+        channels::{self, Principal},
+        ownership::OwnerEpoch,
+    };
+
+    let (p, s) = setup();
+    let owner = OwnerEpoch {
+        owner: "owner".into(),
+        epoch: 1,
+    };
+    s.write(|db| {
+        db.execute_batch("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='runtime';
+            INSERT INTO runtime_nodes VALUES
+            ('runtime',1,'finished','worker-backend-dev','Done','[]','[]','execution','completed',NULL,'{}'),
+            ('runtime',1,'next','worker-backend-dev','Continue','[]','[]','execution','pending',NULL,NULL);")?;
+        Ok(())
+    }).unwrap();
+    let r = reader(&p);
+    let board_card = || {
+        let reply = r
+            .query(CoreQuery::TasksBoard(Target { id: "p".into() }))
+            .unwrap();
+        let QueryReply::Board(board) = reply.data else {
+            panic!("missing board");
+        };
+        board.items.into_iter().next().unwrap()
+    };
+    let unconfirmed = |card: &workspace_protocol::read::TaskProjection| {
+        card.warnings
+            .iter()
+            .any(|w| w == "execution_activity_unconfirmed")
+    };
+    let inactive = board_card();
+    assert_eq!(inactive.phase, "execution");
+    assert!(unconfirmed(&inactive));
+
+    let worker = s.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='running',assignment_ref='worker' WHERE node_id='next'", [])?;
+        channels::issue_tx(db, "runtime", &owner, Principal::Worker { assignment: "worker" })
+    }).unwrap();
+    let starting = board_card();
+    assert!(unconfirmed(&starting));
+    let initial = r
+        .query(CoreQuery::TasksBoard(Target { id: "p".into() }))
+        .unwrap();
+    let sub = r
+        .subscribe(&initial.generation, initial.high_watermark)
+        .unwrap();
+    s.write(|db| channels::bind_session_tx(db, &worker, "worker-session"))
+        .unwrap();
+    r.poll().unwrap();
+    let Some(StreamFrame::Delta(batch)) = sub.next() else {
+        panic!("missing board delta after worker launch");
+    };
+    let DeltaOperation::Upsert(PublicEntity::TaskProjection(active)) = &batch.changes[0].operation
+    else {
+        panic!("missing task in worker launch delta");
+    };
+    assert!(active.version > starting.version);
+    assert!(!unconfirmed(active));
+
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET revision=2 WHERE task_id='runtime'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        unconfirmed(&board_card()),
+        "an earlier revision's worker cannot confirm activity"
+    );
+
+    s.write(|db| {
+        channels::revoke_tx(db, &worker.channel_id)?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='runtime'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let verification = board_card();
+    assert_eq!(verification.phase, "verification");
+    assert!(!unconfirmed(&verification));
+}
+
+#[test]
+fn board_deltas_follow_worker_activity_during_an_owner_checkout_wait() {
+    use cortex_core::{
+        channels::{self, Principal},
+        lifecycle::event_tx,
+        ownership::OwnerEpoch,
+        store::owner_file_leases as leases,
+    };
+
+    let (p, s) = setup();
+    let checkout = leases::Checkout::identify(&p.0).unwrap();
+    let path = leases::RelativePath::new("file.txt").unwrap();
+    let epoch = leases::EditorEpoch::new();
+    let editor = leases::Editor {
+        epoch: &epoch,
+        session: "owner-editor",
+    };
+    let (lease, worker) = s.write(|db| {
+        leases::activate_editor_tx(db, &epoch)?;
+        let lease = leases::acquire_tx(db, editor, &checkout, &path)?;
+        db.execute_batch("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='runtime';
+            INSERT INTO runtime_nodes VALUES
+            ('runtime',1,'blocked','worker-backend-dev','Edit','[]','[\"file.txt\"]','execution','pending',NULL,NULL),
+            ('runtime',1,'parallel','worker-backend-dev','Implement elsewhere','[]','[\"other.txt\"]','execution','running','worker',NULL);")?;
+        let worker = channels::issue_tx(db, "runtime", &OwnerEpoch { owner: "owner".into(), epoch: 1 },
+            Principal::Worker { assignment: "worker" })?;
+        event_tx(db, "runtime", "NATIVE_WRITE_CONFLICT_WAITING",
+            json!({"node":"blocked","reason":"owner_file_lease_held","paths":["file.txt"]}))?;
+        Ok((lease, worker))
+    }).unwrap();
+    let r = reader(&p);
+    let initial = r
+        .query(CoreQuery::TasksBoard(Target { id: "p".into() }))
+        .unwrap();
+    let QueryReply::Board(board) = initial.data else {
+        panic!("no board");
+    };
+    let card = &board.items[0];
+    assert!(card.files_wait.is_none());
+    assert!(card.warnings.iter().any(|w| w == "waiting_for_files"));
+    assert_eq!(card.checkout_wait_work_continues(), Some(false));
+    let sub = r
+        .subscribe(&initial.generation, initial.high_watermark)
+        .unwrap();
+    let mut version = card.version;
+    let mut expect_delta = |expected| {
+        r.poll().unwrap();
+        let Some(StreamFrame::Delta(batch)) = sub.next() else {
+            panic!("missing board delta");
+        };
+        let wire = serde_json::to_value(batch).unwrap();
+        let batch: workspace_protocol::events::DeltaBatch = serde_json::from_value(wire).unwrap();
+        batch.validate().unwrap();
+        let change = &batch.changes[0];
+        assert_eq!(change.base_version, version);
+        assert!(change.new_version > version);
+        version = change.new_version;
+        let DeltaOperation::Upsert(PublicEntity::TaskProjection(task)) = &change.operation else {
+            panic!("no card in board delta");
+        };
+        assert!(task.files_wait.is_none());
+        let wire = serde_json::to_value(task).unwrap();
+        assert!(wire.get("checkoutWaitWorkContinues").is_none());
+        workspace_protocol::validate("Task", &wire).unwrap();
+        assert_eq!(task.checkout_wait_work_continues(), expected);
+        let scopes =
+            serde_json::to_value(r.task_changes(&batch.generation, batch.through_sequence))
+                .unwrap();
+        assert_eq!(scopes[0]["card"], true);
+        for query in [
+            CoreQuery::TasksBoard(Target { id: "p".into() }),
+            CoreQuery::TaskGet(Target { id: "task".into() }),
+        ] {
+            // These are the same strict reply types the 1.28 client uses.
+            let wire = serde_json::to_value(r.query(query).unwrap()).unwrap();
+            let reply: workspace_protocol::read::ReadReply = serde_json::from_value(wire).unwrap();
+            reply.validate().unwrap();
+            let card = match reply.data {
+                QueryReply::Board(board) => board.items.into_iter().next().unwrap(),
+                QueryReply::Task(task) => task,
+                _ => panic!("missing task projection"),
+            };
+            assert_eq!(card.checkout_wait_work_continues(), expected);
+        }
+    };
+    s.write(|db| channels::bind_session_tx(db, &worker, "worker-session"))
+        .unwrap();
+    expect_delta(Some(true));
+    for (status, active) in [("open", false), ("delivered", true)] {
+        s.write(|db| {
+            event_tx(db, "runtime", "WORKER_WAIT_CHANGED", json!({
+                "wait_id":"worker-wait","assignment_ref":"worker","channel_id":worker.channel_id,
+                "kind":"command","status":status
+            }))?;
+            Ok(())
+        }).unwrap();
+        expect_delta(Some(active));
+    }
+    s.write(|db| {
+        event_tx(
+            db,
+            "runtime",
+            "NATIVE_RESOURCE_WAITING",
+            json!({
+                "wait_id":"resource-wait","assignment_ref":"worker","owner_epoch":1,
+                "revision":1,"reason":"heavy_command_slot"
+            }),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    expect_delta(Some(false));
+    s.write(|db| {
+        event_tx(
+            db,
+            "runtime",
+            "NATIVE_RESOURCE_WAIT_ENDED",
+            json!({"wait_id":"resource-wait"}),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    expect_delta(Some(true));
+    s.write(|db| channels::revoke_tx(db, &worker.channel_id))
+        .unwrap();
+    expect_delta(Some(false));
+    s.write(|db| {
+        leases::release_tx(db, editor, &checkout, &path, lease.expose())?;
+        event_tx(db, "runtime", "NATIVE_WRITE_CONFLICT_WAIT_ENDED", json!({}))?;
+        Ok(())
+    })
+    .unwrap();
+    expect_delta(None);
+}
+
 fn get(r: &ProjectionReader) -> workspace_protocol::read::TaskProjection {
     match r
         .query(CoreQuery::TaskGet(Target { id: "task".into() }))
@@ -410,13 +635,106 @@ fn automatic_attempts_name_what_they_were_spent_on_and_a_repeated_review_dead_en
             "REVIEW_DEAD_END_ROUTED",
             dead_end("README.md: every line over 2000 characters"),
         )?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='WAITING_USER', blocker='review_incomplete'
+             WHERE task_id='runtime'",
+            [],
+        )?;
         Ok(())
     })
     .unwrap();
     let a = get(&reader(&p)).automatic_continuation.unwrap();
     assert_eq!(a["reviewDeadEnd"], json!({"item":"README.md","count":2}));
+    // Answers and runtime resumptions retire the card, not the escalation history.
+    for (boundary, payload) in [
+        ("USER_ANSWER_RECEIVED", json!({"question_id":"question"})),
+        ("AUTOMATIC_RESUMED", json!({})),
+        ("PLAN_ACCEPTED", json!({})),
+        ("ASSIGNMENT_CREATED", json!({})),
+        ("REVIEW_STARTED", json!({})),
+        (
+            "TASK_STATE_CHANGED",
+            json!({"previous":"WAITING_USER","state":"EXECUTING","blocker":null}),
+        ),
+    ] {
+        s.write(|db| {
+            use cortex_core::lifecycle::{automatic::repeated_review_dead_end, event_tx};
+
+            event_tx(db, "runtime", boundary, payload)?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='EXECUTING', blocker=NULL WHERE task_id='runtime'",
+                [],
+            )?;
+            assert!(repeated_review_dead_end(db, "runtime")?.is_some());
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            get(&reader(&p))
+                .automatic_continuation
+                .unwrap()
+                .get("reviewDeadEnd")
+                .is_none(),
+            "{boundary} should retire the previous dead end"
+        );
+
+        s.write(|db| {
+            // A different stop must not revive the decision, even if its reason
+            // also happens to be review_incomplete.
+            db.execute(
+                "UPDATE runtime_tasks SET state='WAITING_USER', blocker='review_incomplete'
+                 WHERE task_id='runtime'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(get(&reader(&p))
+            .automatic_continuation
+            .unwrap()
+            .get("reviewDeadEnd")
+            .is_none());
+
+        s.write(|db| {
+            cortex_core::lifecycle::event_tx(
+                db,
+                "runtime",
+                "REVIEW_DEAD_END_ROUTED",
+                dead_end("README.md"),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            get(&reader(&p)).automatic_continuation.unwrap()["reviewDeadEnd"]["item"],
+            "README.md"
+        );
+    }
+    assert_eq!(
+        get(&reader(&p)).automatic_continuation.unwrap()["reviewDeadEnd"]["count"],
+        8
+    );
+    // An unrelated stop cannot advertise the historical review even if there
+    // was no separate resume event from an older runtime.
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET blocker='verification_failed' WHERE task_id='runtime'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(get(&reader(&p))
+        .automatic_continuation
+        .unwrap()
+        .get("reviewDeadEnd")
+        .is_none());
     // A newer dead end on another item: the repeated one may have been fixed.
     s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET blocker='review_incomplete' WHERE task_id='runtime'",
+            [],
+        )?;
         cortex_core::lifecycle::event_tx(
             db,
             "runtime",

@@ -33,12 +33,272 @@ pub struct Identity {
 pub enum Principal<'a> {
     Coordinator,
     ActiveSteering,
-    PeerCoordination { through: i64 },
-    OwnerDecision { obstacle: &'a str },
-    Handoff { node: &'a str },
-    DependencyHandoff { wait: &'a str, snapshot: &'a str },
-    SharedConflict { conflict: &'a str },
-    Worker { assignment: &'a str },
+    PeerCoordination {
+        through: i64,
+    },
+    OwnerDecision {
+        obstacle: &'a str,
+    },
+    Handoff {
+        node: &'a str,
+    },
+    DependencyHandoff {
+        wait: &'a str,
+        snapshot: &'a str,
+        repair: bool,
+    },
+    SharedConflict {
+        conflict: &'a str,
+    },
+    TechnicalRecovery {
+        request: &'a str,
+        action: &'a str,
+    },
+    Worker {
+        assignment: &'a str,
+    },
+}
+
+const RECOVERY_DECISION: &str = "TECHNICAL_RECOVERY_DECISION";
+pub const TECHNICAL_RECOVERY_TOOL: &str = "runtime_recovery_decide";
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TechnicalRecoveryQuestion {
+    pub text: String,
+    pub description: Option<String>,
+    options: Vec<TechnicalRecoveryOption>,
+    recommended: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct TechnicalRecoveryOption {
+    action: String,
+    label: String,
+    detail: Option<String>,
+}
+
+impl TechnicalRecoveryQuestion {
+    pub fn action_ids(&self) -> Vec<&str> {
+        self.options
+            .iter()
+            .map(|option| option.action.as_str())
+            .collect()
+    }
+
+    pub fn stored_options(&self) -> Vec<serde_json::Value> {
+        self.options
+            .iter()
+            .map(|option| {
+                let mut selected = serde_json::json!({"label":option.label});
+                if let Some(detail) = &option.detail {
+                    selected["detail"] = serde_json::json!(detail);
+                }
+                if self.recommended.as_ref() == Some(&option.action) {
+                    selected["recommended"] = serde_json::json!(true);
+                }
+                selected
+            })
+            .collect()
+    }
+
+    fn validate(&self, allowed: &[String]) -> CoreResult<()> {
+        let bounded = |text: &str, max| !text.trim().is_empty() && text.chars().count() <= max;
+        if allowed.is_empty()
+            || self.action_ids() != allowed
+            || self
+                .recommended
+                .as_ref()
+                .is_some_and(|action| !allowed.contains(action))
+            || !bounded(&self.text, 240)
+            || self.text.contains(['\n', '\r'])
+            || self.options.iter().any(|option| {
+                !bounded(&option.label, 1000)
+                    || option
+                        .detail
+                        .as_deref()
+                        .is_some_and(|detail| !bounded(detail, 1000))
+            })
+        {
+            return refuse("technical_recovery_invalid_question");
+        }
+        let mut labels = std::collections::BTreeSet::new();
+        if self
+            .options
+            .iter()
+            .any(|option| !labels.insert(option.label.trim()))
+        {
+            return refuse("technical_recovery_invalid_question");
+        }
+        if let Some(description) = &self.description {
+            crate::lifecycle::waits::question_description(
+                &serde_json::json!({"description":description}),
+                &self.text,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn contains_literal(&self, literal: &str) -> bool {
+        self.text.contains(literal)
+            || self
+                .description
+                .as_ref()
+                .is_some_and(|text| text.contains(literal))
+            || self.options.iter().any(|option| {
+                option.label.contains(literal)
+                    || option
+                        .detail
+                        .as_ref()
+                        .is_some_and(|detail| detail.contains(literal))
+            })
+    }
+}
+
+pub fn technical_recovery_question(
+    db: &Connection,
+    task: &str,
+    request: &str,
+) -> CoreResult<Option<TechnicalRecoveryQuestion>> {
+    let raw: Option<Option<String>> = db.query_row(
+        "SELECT json_extract(payload_json,'$.question') FROM runtime_events
+         WHERE task_id=?1 AND type=?2 AND actor='runtime'
+          AND json_extract(payload_json,'$.request')=?3 AND json_extract(payload_json,'$.decision')='ask_owner'
+         ORDER BY id DESC LIMIT 1",
+        (task, RECOVERY_DECISION, request), |row| row.get(0),
+    ).optional()?;
+    Ok(raw
+        .flatten()
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()?)
+}
+
+fn technical_question_actions(
+    db: &Connection,
+    task: &str,
+    request: &str,
+) -> CoreResult<Vec<String>> {
+    let actions = if request.starts_with("stop:") {
+        crate::lifecycle::automatic::consultation_question_actions(db, task, request)?
+    } else if request.starts_with("checkout:") {
+        crate::workspace::worktrees::assignments::consultation::question_actions(db, task, request)?
+    } else if request.starts_with("owner-routing:") {
+        return crate::lifecycle::question_routing::actions(db, task, request);
+    } else {
+        Vec::new()
+    };
+    Ok(actions.into_iter().map(str::to_owned).collect())
+}
+
+fn check_recovery_admission(
+    db: &Connection,
+    task: &str,
+    request: &str,
+    action: &str,
+) -> CoreResult<bool> {
+    if request.starts_with("owner-routing:") {
+        return crate::lifecycle::question_routing::admitted(db, task, request, action);
+    }
+    match action {
+        "retry" | "ask_owner" if request.starts_with("stop:") => {
+            crate::lifecycle::automatic::consultation_admitted(db, task, request)
+        }
+        "keep_both" | "preserve_separate" | "ask_owner" if request.starts_with("checkout:") => {
+            crate::workspace::worktrees::assignments::consultation::admitted(
+                db, task, request, action,
+            )
+        }
+        _ => Ok(false),
+    }
+}
+
+pub fn technical_recovery_decision(
+    db: &Connection,
+    task: &str,
+    request: &str,
+) -> CoreResult<Option<String>> {
+    Ok(technical_recovery_result(db, task, request)?.map(|(decision, _)| decision))
+}
+
+pub(crate) fn technical_recovery_result(
+    db: &Connection,
+    task: &str,
+    request: &str,
+) -> CoreResult<Option<(String, String)>> {
+    Ok(db.query_row(
+        "SELECT json_extract(payload_json,'$.decision'),json_extract(payload_json,'$.reason') FROM runtime_events
+         WHERE task_id=?1 AND type=?2 AND json_extract(payload_json,'$.request')=?3 ORDER BY id DESC LIMIT 1",
+        (task, RECOVERY_DECISION, request), |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?)
+}
+
+pub fn record_technical_recovery_tx(
+    db: &Transaction<'_>,
+    identity: &Identity,
+    channel: &str,
+    arguments: &serde_json::Value,
+) -> CoreResult<serde_json::Value> {
+    if identity.role != "coordinator" || identity.stage.as_deref() != Some("technical_recovery") {
+        return refuse("technical_recovery_not_current");
+    }
+    let task = &identity.task;
+    let (_, revision) = domain::task_tx(db, task)?;
+    let (request, action): (String, String) = db.query_row(
+        "SELECT json_extract(payload_json,'$.request'),json_extract(payload_json,'$.action') FROM runtime_events
+         WHERE task_id=?1 AND type='TECHNICAL_RECOVERY_CHANNEL' AND json_extract(payload_json,'$.channel_id')=?2
+           AND json_extract(payload_json,'$.revision')=?3",
+        (task, channel, revision), |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?.ok_or(CoreError::Refused("technical_recovery_not_current"))?;
+    crate::lifecycle::request_tx(
+        db,
+        task,
+        "technical-recovery",
+        &request,
+        TECHNICAL_RECOVERY_TOOL,
+        arguments,
+        || {
+            if !check_recovery_admission(db, task, &request, &action)? {
+                return refuse("technical_recovery_not_current");
+            }
+            let decision = arguments["decision"]
+                .as_str()
+                .ok_or(CoreError::Refused("technical_recovery_invalid_decision"))?;
+            let reason = arguments["reason"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty() && value.chars().count() <= 800)
+                .ok_or(CoreError::Refused("technical_recovery_invalid_decision"))?;
+            if decision != "ask_owner" && decision != action {
+                return refuse("technical_recovery_invalid_decision");
+            }
+            let question = if decision == "ask_owner" {
+                let question: TechnicalRecoveryQuestion =
+                    serde_json::from_value(arguments["question"].clone())
+                        .map_err(|_| CoreError::Refused("technical_recovery_question_required"))?;
+                question.validate(&technical_question_actions(db, task, &request)?)?;
+                if request.starts_with("owner-routing:")
+                    && crate::lifecycle::question_routing::required_literals(db, task, &request)?
+                        .iter()
+                        .any(|literal| !question.contains_literal(literal))
+                {
+                    return refuse("technical_recovery_question_facts_required");
+                }
+                Some(question)
+            } else {
+                if arguments.get("question").is_some() {
+                    return refuse("technical_recovery_invalid_decision");
+                }
+                None
+            };
+            crate::lifecycle::event_tx(
+                db,
+                task,
+                RECOVERY_DECISION,
+                serde_json::json!({"request":request,"decision":decision,"reason":reason,"channel_id":channel,"revision":revision,"question":question}),
+            )?;
+            Ok(serde_json::json!({"decision":decision,"recorded":true}))
+        },
+    )
 }
 /// Worker assignments must already be claimed by the scheduler. Never replay a
 /// launch with an existing provisioning intent, even if its process is unknown.
@@ -64,7 +324,11 @@ pub fn issue_tx(
         _ => None,
     };
     let dependency = match who {
-        Principal::DependencyHandoff { wait, snapshot } => Some((wait, snapshot)),
+        Principal::DependencyHandoff {
+            wait,
+            snapshot,
+            repair,
+        } => Some((wait, snapshot, repair)),
         _ => None,
     };
     let conflict = match who {
@@ -109,10 +373,15 @@ pub fn issue_tx(
             }
             ("coordinator", "orchestrator".to_owned(), None)
         }
-        Principal::DependencyHandoff { wait, snapshot } => {
-            if crate::lifecycle::waits::dependency::pending(db, task)?
-                .is_none_or(|pending| pending["wait_id"] != wait)
-                || crate::lifecycle::waits::dependency::decision_snapshot(db, task, revision)? != snapshot
+        Principal::DependencyHandoff {
+            wait,
+            snapshot,
+            repair,
+        } => {
+            if crate::lifecycle::waits::dependency::pending(db, task)?.is_none_or(|pending| {
+                pending["wait_id"] != wait || (pending["repair"] == true) != repair
+            }) || crate::lifecycle::waits::dependency::decision_snapshot(db, task, revision)?
+                != snapshot
             {
                 return refuse("dependency_handoff_not_expected");
             }
@@ -126,6 +395,15 @@ pub fn issue_tx(
             }
             ("coordinator", "orchestrator".to_owned(), None)
         }
+        Principal::TechnicalRecovery { request, action } => {
+            let issued: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type='TECHNICAL_RECOVERY_CHANNEL'
+                 AND json_extract(payload_json,'$.request')=?2)", (task, request), |row| row.get(0))?;
+            if issued || !check_recovery_admission(db, task, request, action)? {
+                return refuse("technical_recovery_not_current");
+            }
+            ("coordinator", "orchestrator".to_owned(), None)
+        }
         Principal::Worker { assignment } => {
             let row: Option<(String, String)> = db.query_row(
                 "SELECT role,stage FROM runtime_nodes WHERE task_id=? AND revision=? AND assignment_ref=? AND status='running' AND result_json IS NULL",
@@ -133,7 +411,8 @@ pub fn issue_tx(
             let (profile, stage) = row.ok_or(CoreError::Refused("stale_assignment"))?;
             if !matches!(
                 (state, stage.as_str()),
-                (TaskState::Executing, "execution" | "outcome_review") | (TaskState::Reviewing, "review")
+                (TaskState::Executing, "execution" | "outcome_review")
+                    | (TaskState::Reviewing, "review")
             ) {
                 return refuse("stale_assignment");
             }
@@ -201,13 +480,29 @@ pub fn issue_tx(
             serde_json::json!({"channel_id":channel_id,"node":node,"assignment_ref":assignment,"revision":revision}),
         )?;
     }
-    if let Some((wait, snapshot)) = dependency {
-        crate::lifecycle::event_tx(db, task, "DEPENDENCY_COORDINATOR_STARTED",
-            serde_json::json!({"channel_id":channel_id,"wait_id":wait,"revision":revision,"decision_snapshot":snapshot}))?;
+    if let Some((wait, snapshot, repair)) = dependency {
+        crate::lifecycle::event_tx(
+            db,
+            task,
+            "DEPENDENCY_COORDINATOR_STARTED",
+            serde_json::json!({"channel_id":channel_id,"wait_id":wait,"revision":revision,"decision_snapshot":snapshot,"repair":repair}),
+        )?;
     }
     if let Some(conflict) = conflict {
-        crate::lifecycle::event_tx(db, task, "SHARED_CONFLICT_COORDINATOR_STARTED",
-            serde_json::json!({"channel_id":channel_id,"conflict_id":conflict,"revision":revision}))?;
+        crate::lifecycle::event_tx(
+            db,
+            task,
+            "SHARED_CONFLICT_COORDINATOR_STARTED",
+            serde_json::json!({"channel_id":channel_id,"conflict_id":conflict,"revision":revision}),
+        )?;
+    }
+    if let Principal::TechnicalRecovery { request, action } = who {
+        crate::lifecycle::event_tx(
+            db,
+            task,
+            "TECHNICAL_RECOVERY_CHANNEL",
+            serde_json::json!({"channel_id":channel_id,"request":request,"action":action,"revision":revision}),
+        )?;
     }
     Ok(Credential { channel_id, secret })
 }
@@ -224,10 +519,13 @@ pub fn issue_outcome_provider_tx(
     outcome: &str,
 ) -> CoreResult<Credential> {
     ownership::check_tx(db, task, owner)?;
-    if crate::lifecycle::outcome_readiness::provider_in_flight(db,task,Some(outcome))? {
+    if crate::lifecycle::outcome_readiness::provider_in_flight(db, task, Some(outcome))? {
         return refuse("outcome_action_in_flight");
     }
-    if !matches!(domain::task_tx(db,task)?.0, TaskState::Executing | TaskState::Reconciling) {
+    if !matches!(
+        domain::task_tx(db, task)?.0,
+        TaskState::Executing | TaskState::Reconciling
+    ) {
         return refuse("outcome_action_not_expected");
     }
     let channel_id = format!("ch_{}", uuid::Uuid::new_v4().simple());
@@ -239,9 +537,14 @@ pub fn issue_outcome_provider_tx(
     db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at)
         VALUES (?,?,?,'outcome-provider','ready','ready',?,?,?,?)",
         (&attempt,task,&attempt,&channel_id,owner.epoch,crate::now(),crate::now()))?;
-    crate::lifecycle::event_tx(db,task,"OUTCOME_PROVIDER_STARTED",serde_json::json!({
-        "outcome":outcome,"channel_id":channel_id,
-    }))?;
+    crate::lifecycle::event_tx(
+        db,
+        task,
+        "OUTCOME_PROVIDER_STARTED",
+        serde_json::json!({
+            "outcome":outcome,"channel_id":channel_id,
+        }),
+    )?;
     Ok(Credential { channel_id, secret })
 }
 
@@ -274,7 +577,11 @@ pub fn authenticate(
              WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
                  AND e.type='SHARED_CONFLICT_COORDINATOR_STARTED' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
                  AND json_extract(e.payload_json,'$.revision')=t.revision)
-             THEN 'shared_conflict' WHEN n.stage='outcome_review' THEN 'review' ELSE n.stage END,
+             THEN 'shared_conflict'
+             WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
+                 AND e.type='TECHNICAL_RECOVERY_CHANNEL' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
+                 AND json_extract(e.payload_json,'$.revision')=t.revision)
+             THEN 'technical_recovery' WHEN n.stage='outcome_review' THEN 'review' ELSE n.stage END,
         CASE WHEN c.role='worker' THEN p.idempotency_key END,p.engine_session_ref,p.step,p.status,t.state,
         EXISTS(SELECT 1 FROM runtime_events e, json_each(e.payload_json,'$.plan.tasks') j
           WHERE e.id=(SELECT max(p.id) FROM runtime_events p WHERE p.task_id=n.task_id
@@ -306,20 +613,48 @@ pub fn authenticate(
         return refuse("channel_authority_refused");
     }
     let state: TaskState = state.parse().map_err(CoreError::Refused)?;
-    let permitted = if matches!(
+    let permitted = if identity.stage.as_deref() == Some("technical_recovery") {
+        if matches!(state, TaskState::Recovering | TaskState::Executing) {
+            true
+        } else if matches!(
+            state,
+            TaskState::Planning | TaskState::Reconciling | TaskState::WaitingUser
+        ) {
+            // These phases allow a scoped decision only while its exact request is live.
+            let scope: Option<(String, String)> = db.query_row(
+                "SELECT json_extract(payload_json,'$.request'),json_extract(payload_json,'$.action')
+                 FROM runtime_events WHERE task_id=?1 AND actor='runtime' AND type='TECHNICAL_RECOVERY_CHANNEL'
+                   AND json_extract(payload_json,'$.channel_id')=?2
+                   AND (json_extract(payload_json,'$.request') LIKE 'checkout:%'
+                        OR json_extract(payload_json,'$.request') LIKE 'owner-routing:%')",
+                (&identity.task, channel), |row| Ok((row.get(0)?,row.get(1)?)),
+            ).optional()?;
+            match scope {
+                Some((request, action)) => {
+                    check_recovery_admission(db, &identity.task, &request, &action)?
+                }
+                None => false,
+            }
+        } else {
+            false
+        }
+    } else if matches!(
         identity.stage.as_deref(),
         Some("handoff" | "peer_coordination" | "dependency_handoff" | "shared_conflict")
     ) {
         state == TaskState::Executing
-    } else if matches!(
-        identity.stage.as_deref(),
-        Some(
-            crate::lifecycle::steering::ACTIVE_STAGE | crate::lifecycle::obstacles::DECISION_STAGE
-        )
-    ) {
+    } else if identity.stage.as_deref() == Some(crate::lifecycle::obstacles::DECISION_STAGE) {
+        matches!(state, TaskState::Executing | TaskState::Reviewing)
+    } else if identity.stage.as_deref() == Some(crate::lifecycle::steering::ACTIVE_STAGE) {
         state == TaskState::Executing
     } else if identity.role == "outcome-provider" {
-        matches!(state, TaskState::Executing | TaskState::Reviewing | TaskState::Verifying | TaskState::Reconciling)
+        matches!(
+            state,
+            TaskState::Executing
+                | TaskState::Reviewing
+                | TaskState::Verifying
+                | TaskState::Reconciling
+        )
     } else if identity.role == "coordinator" {
         matches!(
             state,
@@ -333,18 +668,30 @@ pub fn authenticate(
         matches!(
             (state, identity.stage.as_deref()),
             (TaskState::Executing, Some("execution")) | (TaskState::Reviewing, Some("review"))
-        ) || state == TaskState::Executing && identity.stage.as_deref() == Some("review")
-            && identity.assignment.as_deref().map(|assignment| {
-                crate::lifecycle::outcome_review::scoped_assignment(db, &identity.task, assignment)
-            }).transpose()?.unwrap_or(false)
+        ) || state == TaskState::Executing
+            && identity.stage.as_deref() == Some("review")
+            && identity
+                .assignment
+                .as_deref()
+                .map(|assignment| {
+                    crate::lifecycle::outcome_review::scoped_assignment(
+                        db,
+                        &identity.task,
+                        assignment,
+                    )
+                })
+                .transpose()?
+                .unwrap_or(false)
     };
     if !permitted
         || !matches!(
             (step.as_str(), status.as_str()),
             ("starting", "starting") | ("ready", "ready")
         )
-        || ready && (step != "ready" || (identity.role != "outcome-provider"
-            && identity.session.as_deref().is_none_or(str::is_empty)))
+        || ready
+            && (step != "ready"
+                || (identity.role != "outcome-provider"
+                    && identity.session.as_deref().is_none_or(str::is_empty)))
     {
         return refuse("channel_authority_refused");
     }

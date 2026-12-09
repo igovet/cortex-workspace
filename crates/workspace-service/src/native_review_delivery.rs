@@ -180,7 +180,8 @@ fn reports(store: &Store, c: &Credential, i: &Identity, missing: &[String]) -> V
         if spent >= INLINE_BYTES {
             break;
         }
-        let resume = outstanding.iter()
+        let resume = outstanding
+            .iter()
             .find(|report| report["report_id"] == id.as_str())
             .and_then(|report| report["next_cursor"].as_str());
         let mut args = match resume {
@@ -427,11 +428,11 @@ mod tests {
         let args = json!({"report_id":id,"limit":4000});
         assert_eq!(
             crate::native_documents::execute_read(&store, &c, &i, "read_report", &args, true)
-                .unwrap_err().code(),
+                .unwrap_err()
+                .code(),
             "required_report_direct_read",
         );
-        let first = crate::native_documents::execute(&store, &c, &i, "read_report", &args)
-            .unwrap();
+        let first = crate::native_documents::execute(&store, &c, &i, "read_report", &args).unwrap();
         let delivery = inline(
             &store,
             &c,
@@ -445,8 +446,12 @@ mod tests {
         let pages = delivery["items"].as_array().unwrap();
         assert!(pages.len() >= 2 && pages.last().unwrap()["next_cursor"].is_null());
         assert!(first["next_cursor"].is_string());
-        assert!(crate::native_results::predecessor_reading(&store, &c, &i, &Value::Null)
-            .unwrap().0.is_empty());
+        assert!(
+            crate::native_results::predecessor_reading(&store, &c, &i, &Value::Null)
+                .unwrap()
+                .0
+                .is_empty()
+        );
         let read: i64 = store
             .read(|db| {
                 Ok(db.query_row(

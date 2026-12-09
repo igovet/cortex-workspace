@@ -290,7 +290,12 @@ fn token_total(tokens: &Value) -> Option<i64> {
     if let Some(total) = tokens["totalTokens"].as_i64() {
         return Some(total);
     }
-    let parts = ["inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens"];
+    let parts = [
+        "inputTokens",
+        "outputTokens",
+        "cachedReadTokens",
+        "cachedWriteTokens",
+    ];
     let known: Vec<i64> = parts.iter().filter_map(|f| tokens[*f].as_i64()).collect();
     if known.is_empty() {
         None
@@ -342,7 +347,9 @@ fn usage(
                AND (?3 IS NULL OR created_at>=?3) AND (?4 IS NULL OR created_at<?4)",
         )?;
         let (from, until) = window.map_or((None, None), |(f, u)| (Some(f), u));
-        let rows = statement.query_map(params![task, attempt, from, until], |r| r.get::<_, String>(0))?;
+        let rows = statement.query_map(params![task, attempt, from, until], |r| {
+            r.get::<_, String>(0)
+        })?;
         for raw in rows {
             prompts += 1;
             let parsed: Value = serde_json::from_str(&raw?).unwrap_or(Value::Null);
@@ -432,7 +439,11 @@ fn derive(
             .filter(|s| !s.is_empty())
             .unwrap_or("other")
             .to_owned();
-        let scope = if task_type == "review" { "review" } else { "worker" };
+        let scope = if task_type == "review" {
+            "review"
+        } else {
+            "worker"
+        };
         let retries = evs
             .iter()
             .filter(|e| {
@@ -447,9 +458,11 @@ fn derive(
                 .filter(|e| {
                     e.kind == "REVIEW_CHANGES_REQUESTED"
                         && e.id > route.id
-                        && e.payload["fixes"]
-                            .as_array()
-                            .is_some_and(|f| f.iter().filter_map(Value::as_str).any(|f| is_fix_of(f, node)))
+                        && e.payload["fixes"].as_array().is_some_and(|f| {
+                            f.iter()
+                                .filter_map(Value::as_str)
+                                .any(|f| is_fix_of(f, node))
+                        })
                 })
                 .count() as i64
         } else {
@@ -482,12 +495,25 @@ fn derive(
             id: format!("{task}:{scope}:{}", route.id),
             scope,
             task_type,
-            tier: route.payload["decision"]["role_tier"].as_str().map(str::to_owned),
-            complexity: route.payload["timing_complexity"].as_str().map(str::to_owned),
-            engine: route.payload["engine"].as_str().unwrap_or_default().to_owned(),
-            model: route.payload["model"].as_str().unwrap_or_default().to_owned(),
+            tier: route.payload["decision"]["role_tier"]
+                .as_str()
+                .map(str::to_owned),
+            complexity: route.payload["timing_complexity"]
+                .as_str()
+                .map(str::to_owned),
+            engine: route.payload["engine"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            model: route.payload["model"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             effort: effort_of(&route.payload["parameters"]),
-            source: route.payload["decision"]["basis"].as_str().unwrap_or("auto").to_owned(),
+            source: route.payload["decision"]["basis"]
+                .as_str()
+                .unwrap_or("auto")
+                .to_owned(),
             outcome,
             first_pass,
             rework: retries,
@@ -499,7 +525,14 @@ fn derive(
             tokens,
         });
     }
-    out.extend(coordinator_outcomes(db, task, state, terminal_event, terminal_at, &evs)?);
+    out.extend(coordinator_outcomes(
+        db,
+        task,
+        state,
+        terminal_event,
+        terminal_at,
+        &evs,
+    )?);
     Ok(out)
 }
 
@@ -549,7 +582,11 @@ fn coordinator_outcomes(
                 let capability = e.payload["auto"] == true
                     && matches!(e.payload["kind"].as_str(), Some("effort" | "model"));
                 (
-                    if capability { Boundary::Capability } else { Boundary::Availability },
+                    if capability {
+                        Boundary::Capability
+                    } else {
+                        Boundary::Availability
+                    },
                     &e.payload["pin"]["resolution"],
                 )
             }
@@ -654,7 +691,12 @@ fn coordinator_outcomes(
 /// `FAILED` or `CANCELLED`) through the event `event_id`. Idempotent: a task
 /// recorded again replaces its earlier rows and corrects the cells by the
 /// difference. Returns the number of outcome rows written.
-pub fn record_task_tx(db: &Connection, task: &str, state: &str, event_id: i64) -> CoreResult<usize> {
+pub fn record_task_tx(
+    db: &Connection,
+    task: &str,
+    state: &str,
+    event_id: i64,
+) -> CoreResult<usize> {
     if !table_exists(db, "routing_outcomes")? || !table_exists(db, "routing_cells")? {
         return Ok(0);
     }
@@ -714,7 +756,14 @@ pub fn record_task_tx(db: &Connection, task: &str, state: &str, event_id: i64) -
                 apply(db, &key, new, None, at, &terminal_at)?;
             }
             Some((_, old_contribution, old_at)) => {
-                apply(db, &key, new, old_contribution.map(|c| (c, old_at)), at, &terminal_at)?;
+                apply(
+                    db,
+                    &key,
+                    new,
+                    old_contribution.map(|c| (c, old_at)),
+                    at,
+                    &terminal_at,
+                )?;
             }
             None => apply(db, &key, new, None, at, &terminal_at)?,
         }
@@ -788,11 +837,20 @@ mod tests {
             OpenMode::Initialize,
         )
         .unwrap();
-        lifecycle::TaskMachine::new(&store).create("t", "Work", "owner").unwrap();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "Work", "owner")
+            .unwrap();
         (store, root)
     }
 
-    fn route(db: &Connection, assignment: &str, node: &str, kind: &str, model: &str, effort: &str) -> i64 {
+    fn route(
+        db: &Connection,
+        assignment: &str,
+        node: &str,
+        kind: &str,
+        model: &str,
+        effort: &str,
+    ) -> i64 {
         lifecycle::event_tx(
             db,
             "t",
@@ -883,7 +941,13 @@ mod tests {
             .collect()
     }
 
-    fn cell<'a>(cells: &'a [Cell], scope: &str, task_type: &str, model: &str, effort: &str) -> Option<&'a Cell> {
+    fn cell<'a>(
+        cells: &'a [Cell],
+        scope: &str,
+        task_type: &str,
+        model: &str,
+        effort: &str,
+    ) -> Option<&'a Cell> {
         cells.iter().find(|c| {
             c.scope == scope && c.task_type == task_type && c.model == model && c.effort == effort
         })
@@ -928,18 +992,27 @@ mod tests {
         let first = read(at);
         // Two implementation outcomes in one cell: one first-pass success, one with a review failure.
         let implementation = cell(&first, "worker", "implementation", "sol", "medium").unwrap();
-        assert!((implementation.weight - 2.0).abs() < 1e-6, "{implementation:?}");
+        assert!(
+            (implementation.weight - 2.0).abs() < 1e-6,
+            "{implementation:?}"
+        );
         assert!((implementation.ok - 1.0).abs() < 1e-6);
         assert!((implementation.review_fail - 1.0).abs() < 1e-6);
         // Tokens are known for one of them only; the unknown one is not counted as zero.
-        assert!((implementation.token_sum - 1250.0).abs() < 1e-3, "{implementation:?}");
+        assert!(
+            (implementation.token_sum - 1250.0).abs() < 1e-3,
+            "{implementation:?}"
+        );
         assert!((implementation.token_weight - 1.0).abs() < 1e-6);
         // The owner-stopped worker contributed nothing.
         let review = cell(&first, "review", "review", "sol", "high").unwrap();
         assert!((review.weight - 1.0).abs() < 1e-6 && (review.ok - 1.0).abs() < 1e-6);
         let coordinator = cell(&first, "coordinator", "debugging", "sol", "high").unwrap();
         assert!((coordinator.weight - 1.0).abs() < 1e-6);
-        assert!(coordinator.ok.abs() < 1e-6, "a review failure means no first pass");
+        assert!(
+            coordinator.ok.abs() < 1e-6,
+            "a review failure means no first pass"
+        );
         assert!(cell(&first, "coordinator", "debugging", "luna", "low").is_none());
         let rows: i64 = store
             .read(|db| Ok(db.query_row("SELECT count(*) FROM routing_outcomes", [], |r| r.get(0))?))
@@ -965,7 +1038,10 @@ mod tests {
             .unwrap();
         let again = read(at);
         for (a, b) in first.iter().zip(again.iter()) {
-            assert!((a.weight - b.weight).abs() < 1e-3 && (a.ok - b.ok).abs() < 1e-3, "{a:?} {b:?}");
+            assert!(
+                (a.weight - b.weight).abs() < 1e-3 && (a.ok - b.ok).abs() < 1e-3,
+                "{a:?} {b:?}"
+            );
         }
         // Observations fade: a reading a half-life later sees half the weight.
         let later = read(at + HALF_LIFE_DAYS * DAY);
@@ -1001,8 +1077,12 @@ mod tests {
         // The task is reopened, a review then asks for a fix of that node, and it ends again.
         store
             .write(|db| {
-                lifecycle::event_tx(db, "t", "REVIEW_CHANGES_REQUESTED",
-                    json!({"review":"rv","fixes":["_fix_1_n1"],"targeted":true}))?;
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "REVIEW_CHANGES_REQUESTED",
+                    json!({"review":"rv","fixes":["_fix_1_n1"],"targeted":true}),
+                )?;
                 let end = lifecycle::event_tx(db, "t", "TASK_PROGRESS", json!({}))?;
                 record_task_tx(db, "t", "COMPLETED", end)?;
                 Ok(())
@@ -1024,13 +1104,20 @@ mod tests {
                 deliver(db, "a1", "at1", r);
                 finish(db, "WORKER_COMPLETED", "a1", "at1");
                 // The hook in `event_tx` records on the terminal transition.
-                lifecycle::event_tx(db, "t", "TASK_STATE_CHANGED", json!({"previous":"EXECUTING","state":"FAILED"}))?;
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "TASK_STATE_CHANGED",
+                    json!({"previous":"EXECUTING","state":"FAILED"}),
+                )?;
                 Ok(())
             })
             .unwrap();
         let count = |table: &str| -> i64 {
             store
-                .read(|db| Ok(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?))
+                .read(|db| {
+                    Ok(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
+                })
                 .unwrap()
         };
         assert_eq!(count("routing_outcomes"), 1);
@@ -1042,7 +1129,12 @@ mod tests {
                 assert!(cells(db, now_epoch())?.is_empty());
                 let end = lifecycle::event_tx(db, "t", "TASK_PROGRESS", json!({}))?;
                 assert_eq!(record_task_tx(db, "t", "COMPLETED", end)?, 0);
-                lifecycle::event_tx(db, "t", "TASK_STATE_CHANGED", json!({"previous":"FAILED","state":"CANCELLED"}))?;
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "TASK_STATE_CHANGED",
+                    json!({"previous":"FAILED","state":"CANCELLED"}),
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -1077,10 +1169,16 @@ mod tests {
         settle(&store, "COMPLETED", json!({}));
         let cells = coordinator_cells(&store);
         let weak = cell(&cells, "coordinator", "debugging", "luna", "low").unwrap();
-        assert!((weak.weight - 1.0).abs() < 1e-6 && weak.ok.abs() < 1e-6, "{weak:?}");
+        assert!(
+            (weak.weight - 1.0).abs() < 1e-6 && weak.ok.abs() < 1e-6,
+            "{weak:?}"
+        );
         let replacement = cell(&cells, "coordinator", "debugging", "sol", "high").unwrap();
         assert!((replacement.weight - 1.0).abs() < 1e-6, "{replacement:?}");
-        assert!((replacement.ok - 1.0).abs() < 1e-6, "no rework of its own: {replacement:?}");
+        assert!(
+            (replacement.ok - 1.0).abs() < 1e-6,
+            "no rework of its own: {replacement:?}"
+        );
         assert!(replacement.review_fail.abs() < 1e-6);
         let escalations: Vec<(String, i64)> = store
             .read(|db| {
@@ -1091,7 +1189,10 @@ mod tests {
                 Ok(rows.collect::<Result<_, _>>()?)
             })
             .unwrap();
-        assert_eq!(escalations, vec![("luna".to_owned(), 1), ("sol".to_owned(), 0)]);
+        assert_eq!(
+            escalations,
+            vec![("luna".to_owned(), 1), ("sol".to_owned(), 0)]
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1105,8 +1206,12 @@ mod tests {
                 dispatch(db, "co1");
                 switch(db, "effort", "luna", "high");
                 dispatch(db, "co2");
-                lifecycle::event_tx(db, "t", "REVIEW_CHANGES_REQUESTED",
-                    json!({"review":"rv","fixes":["_fix_1_n"],"targeted":true}))?;
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "REVIEW_CHANGES_REQUESTED",
+                    json!({"review":"rv","fixes":["_fix_1_n"],"targeted":true}),
+                )?;
                 Ok(())
             })
             .unwrap();
@@ -1114,9 +1219,15 @@ mod tests {
         let cells = coordinator_cells(&store);
         // The earlier route handed over before any review: judged by its escalation only.
         let first = cell(&cells, "coordinator", "debugging", "luna", "low").unwrap();
-        assert!(first.review_fail.abs() < 1e-6 && first.ok.abs() < 1e-6, "{first:?}");
+        assert!(
+            first.review_fail.abs() < 1e-6 && first.ok.abs() < 1e-6,
+            "{first:?}"
+        );
         let second = cell(&cells, "coordinator", "debugging", "luna", "high").unwrap();
-        assert!((second.review_fail - 1.0).abs() < 1e-6 && second.ok.abs() < 1e-6, "{second:?}");
+        assert!(
+            (second.review_fail - 1.0).abs() < 1e-6 && second.ok.abs() < 1e-6,
+            "{second:?}"
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1132,15 +1243,22 @@ mod tests {
                 switch(db, "availability", "sol", "high");
                 dispatch(db, "co2");
                 // A legacy provider switch without a policy resolution, then a third run.
-                lifecycle::event_tx(db, "t", "NATIVE_COORDINATOR_ESCALATED",
-                    json!({"pin":{"route_id":"xr_x"},"reason":"authentication"}))?;
+                lifecycle::event_tx(
+                    db,
+                    "t",
+                    "NATIVE_COORDINATOR_ESCALATED",
+                    json!({"pin":{"route_id":"xr_x"},"reason":"authentication"}),
+                )?;
                 dispatch(db, "co3");
                 Ok(())
             })
             .unwrap();
         settle(&store, "COMPLETED", json!({}));
         let cells = coordinator_cells(&store);
-        assert!(cells.iter().all(|c| c.weight.abs() < 1e-6), "no observation: {cells:?}");
+        assert!(
+            cells.iter().all(|c| c.weight.abs() < 1e-6),
+            "no observation: {cells:?}"
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1157,12 +1275,19 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(fail_task(&store, "native_session_start_failed").as_deref(), Some("engine_failure"));
+        assert_eq!(
+            fail_task(&store, "native_session_start_failed").as_deref(),
+            Some("engine_failure")
+        );
         let cells = coordinator_cells(&store);
         let weak = cell(&cells, "coordinator", "debugging", "luna", "low").unwrap();
-        assert!((weak.weight - 1.0).abs() < 1e-6, "escalated away is a capability verdict: {weak:?}");
         assert!(
-            cell(&cells, "coordinator", "debugging", "sol", "high").is_none_or(|c| c.weight.abs() < 1e-6),
+            (weak.weight - 1.0).abs() < 1e-6,
+            "escalated away is a capability verdict: {weak:?}"
+        );
+        assert!(
+            cell(&cells, "coordinator", "debugging", "sol", "high")
+                .is_none_or(|c| c.weight.abs() < 1e-6),
             "never dispatched"
         );
         drop(store);
@@ -1179,9 +1304,15 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(fail_task(&second, "native_session_start_failed").as_deref(), Some("engine_failure"));
+        assert_eq!(
+            fail_task(&second, "native_session_start_failed").as_deref(),
+            Some("engine_failure")
+        );
         let cells = coordinator_cells(&second);
-        assert!(cells.iter().all(|c| c.weight.abs() < 1e-6), "no observation: {cells:?}");
+        assert!(
+            cells.iter().all(|c| c.weight.abs() < 1e-6),
+            "no observation: {cells:?}"
+        );
         drop(second);
         let _ = std::fs::remove_dir_all(second_root);
 
@@ -1195,10 +1326,16 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(fail_task(&third, "answer_not_certified:completion_review_missing"), None);
+        assert_eq!(
+            fail_task(&third, "answer_not_certified:completion_review_missing"),
+            None
+        );
         let cells = coordinator_cells(&third);
         let failed = cell(&cells, "coordinator", "debugging", "luna", "low").unwrap();
-        assert!((failed.weight - 1.0).abs() < 1e-6 && failed.ok.abs() < 1e-6, "{failed:?}");
+        assert!(
+            (failed.weight - 1.0).abs() < 1e-6 && failed.ok.abs() < 1e-6,
+            "{failed:?}"
+        );
         drop(third);
         let _ = std::fs::remove_dir_all(third_root);
     }
@@ -1229,37 +1366,52 @@ mod tests {
         // Every worker failure of the attempt is the infrastructure's (a lost worker):
         // the failed end is not the route's.
         let (lost, lost_root) = self::tests::store();
-        lost
-            .write(|db| {
-                pin(db, "xr_a", "luna", "low");
-                dispatch(db, "co1");
-                lifecycle::event_tx(db, "t", "WORKER_FAILED",
-                    json!({"assignment_ref":"a1","failure_class":"worker_lost","result":{}}))?;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(fail_task(&lost, "worker_failed").as_deref(), Some("sandbox_unavailable"));
+        lost.write(|db| {
+            pin(db, "xr_a", "luna", "low");
+            dispatch(db, "co1");
+            lifecycle::event_tx(
+                db,
+                "t",
+                "WORKER_FAILED",
+                json!({"assignment_ref":"a1","failure_class":"worker_lost","result":{}}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fail_task(&lost, "worker_failed").as_deref(),
+            Some("sandbox_unavailable")
+        );
         let cells = coordinator_cells(&lost);
-        assert!(cells.iter().all(|c| c.weight.abs() < 1e-6), "no observation: {cells:?}");
+        assert!(
+            cells.iter().all(|c| c.weight.abs() < 1e-6),
+            "no observation: {cells:?}"
+        );
         drop(lost);
         let _ = std::fs::remove_dir_all(lost_root);
 
         // Neighbor: a worker that failed on its own work leaves the failed end a capability
         // failure of the route.
         let (own, own_root) = self::tests::store();
-        own
-            .write(|db| {
-                pin(db, "xr_a", "luna", "low");
-                dispatch(db, "co1");
-                lifecycle::event_tx(db, "t", "WORKER_FAILED",
-                    json!({"assignment_ref":"a1","result":{"blocker":{"kind":"other"}}}))?;
-                Ok(())
-            })
-            .unwrap();
+        own.write(|db| {
+            pin(db, "xr_a", "luna", "low");
+            dispatch(db, "co1");
+            lifecycle::event_tx(
+                db,
+                "t",
+                "WORKER_FAILED",
+                json!({"assignment_ref":"a1","result":{"blocker":{"kind":"other"}}}),
+            )?;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(fail_task(&own, "worker_failed"), None);
         let cells = coordinator_cells(&own);
         let failed = cell(&cells, "coordinator", "debugging", "luna", "low").unwrap();
-        assert!((failed.weight - 1.0).abs() < 1e-6 && failed.ok.abs() < 1e-6, "{failed:?}");
+        assert!(
+            (failed.weight - 1.0).abs() < 1e-6 && failed.ok.abs() < 1e-6,
+            "{failed:?}"
+        );
         drop(own);
         let _ = std::fs::remove_dir_all(own_root);
 
@@ -1290,7 +1442,10 @@ mod tests {
 
     #[test]
     fn token_totals_prefer_the_reported_total() {
-        assert_eq!(token_total(&serde_json::json!({"totalTokens": 40, "inputTokens": 1})), Some(40));
+        assert_eq!(
+            token_total(&serde_json::json!({"totalTokens": 40, "inputTokens": 1})),
+            Some(40)
+        );
         assert_eq!(
             token_total(&serde_json::json!({"inputTokens": 10, "outputTokens": 5})),
             Some(15)
@@ -1300,11 +1455,25 @@ mod tests {
 
     #[test]
     fn a_cancelled_attempt_contributes_nothing() {
-        assert_eq!(contribution("cancelled", None, 0, 0, Some(5), Some(5)), None);
+        assert_eq!(
+            contribution("cancelled", None, 0, 0, Some(5), Some(5)),
+            None
+        );
         let c = contribution("completed", Some(true), 0, 0, None, Some(1200)).unwrap();
-        assert_eq!((c.weight, c.ok, c.token_weight, c.duration_weight), (1.0, 1.0, 0.0, 1.0));
+        assert_eq!(
+            (c.weight, c.ok, c.token_weight, c.duration_weight),
+            (1.0, 1.0, 0.0, 1.0)
+        );
         let c = contribution("completed", Some(false), 2, 1, Some(9), None).unwrap();
-        assert_eq!((c.ok, c.rework, c.review_fail, c.token_sum), (0.0, 2.0, 1.0, 9.0));
-        assert_eq!(contribution("failed", Some(false), 0, 0, None, None).unwrap().ok, 0.0);
+        assert_eq!(
+            (c.ok, c.rework, c.review_fail, c.token_sum),
+            (0.0, 2.0, 1.0, 9.0)
+        );
+        assert_eq!(
+            contribution("failed", Some(false), 0, 0, None, None)
+                .unwrap()
+                .ok,
+            0.0
+        );
     }
 }

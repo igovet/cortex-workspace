@@ -544,7 +544,10 @@ fn review_repair_without_an_output_claim_resolves_authority_from_its_lineage() -
     let sibling = Worker::start(&store, task, "evidence")?;
     let (other, _) = sibling.draft(&store, "Observation.")?;
     assert_eq!(
-        sibling.publish(&store, &other, &json!([output])).unwrap_err().code(),
+        sibling
+            .publish(&store, &other, &json!([output]))
+            .unwrap_err()
+            .code(),
         "deliverable_output_wrong_node"
     );
     request_changes(
@@ -554,7 +557,10 @@ fn review_repair_without_an_output_claim_resolves_authority_from_its_lineage() -
         json!([{"node":"guide","files":["docs/guide.md"],"cross_cutting":false,"fix":"Update the guide."}]),
     )?;
     let fix = "_fix_1_guide";
-    assert_eq!(brief(&store, task, fix)?["sprint_deliverables"]["produces"], json!([]));
+    assert_eq!(
+        brief(&store, task, fix)?["sprint_deliverables"]["produces"],
+        json!([])
+    );
     let repair = Worker::start(&store, task, fix)?;
     let (draft, bytes) = repair.draft(&store, "Corrected guide.")?;
     let corrected = repair.publish(&store, &draft, &json!([output]))?;
@@ -643,7 +649,10 @@ fn refused_repair_publication_raises_the_coordinator_requirement_immediately() -
     let (draft, _) = repair.draft(&store, "Corrected guide.")?;
     lineage(99)?;
     assert_eq!(
-        repair.publish(&store, &draft, &json!([output])).unwrap_err().code(),
+        repair
+            .publish(&store, &draft, &json!([output]))
+            .unwrap_err()
+            .code(),
         "deliverable_output_wrong_node"
     );
     assert_eq!(count("HANDOFF_COORDINATOR_REQUIRED"), 0);
@@ -667,7 +676,10 @@ fn refused_repair_publication_raises_the_coordinator_requirement_immediately() -
     })?;
     assert_eq!(required["node"], "_fix_1_guide");
     assert_eq!(required["blocker"]["kind"], "other_role_work");
-    assert!(required["blocker"]["detail"].as_str().unwrap().contains("guide v1"));
+    assert!(required["blocker"]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("guide v1"));
     assert_eq!(count("DELIVERABLE_OUTPUT_OWNERSHIP_CONFLICT"), 1);
     // A repeated pass raises nothing new.
     assert!(!store.write(|db| {
@@ -708,7 +720,10 @@ fn repair_that_later_owns_its_output_is_not_escalated() -> CoreResult<()> {
     let (draft, _) = repair.draft(&store, "Corrected guide.")?;
     lineage(99)?;
     assert_eq!(
-        repair.publish(&store, &draft, &json!([output])).unwrap_err().code(),
+        repair
+            .publish(&store, &draft, &json!([output]))
+            .unwrap_err()
+            .code(),
         "deliverable_output_wrong_node"
     );
     lineage(1)?;

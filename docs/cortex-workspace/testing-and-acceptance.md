@@ -83,6 +83,22 @@ The launcher starts a private authenticated Xvfb (never the developer's display)
 
 Limits: capture is private X11 with software rendering, so Wayland, GPU presentation, physical phones and real OS input are not covered; they need their own recorded checks. Applicable states without captures are reported as not run, not as unsupported. In the current `s04` evidence, startup loading, startup read error and first-run empty Home captures are not run; seeded Home, Not found and offline captures do not substitute for them. States not implemented by a screen are not applicable, rather than untested applicable states. The seeded dev loop is described in [verification](../project/verification.md#native-workspace-dev-loop).
 
+### Acceptance of the slice screens
+
+The task Conversation, the machine Board, Settings Orchestration > Defaults, Home and the phone Home and conversation at 390 × 844 (see [slice screens](native-design-system.md#slice-screens)) are accepted with these checks, in this order. None is a paid run.
+
+1. **Targeted tests** for the native crates, with the view-model, Slint interaction and layout tests of the screens:
+
+   ```bash
+   umask 022 && timeout --kill-after=5 1140 ~/.cargo/bin/cargo test --locked --offline -p workspace-slint-ui -p cortex-workspace-slint-desktop -p cortex-workspace-slint-android -p workspace-client-core
+   ```
+
+2. **Screenshots** of every registered state, light and dark, with `bash scripts/native-screen-check.sh <fresh-key>` and, without a display, `bash scripts/native-screen-check.sh --verify <key>` (file list, PNG dimensions and hashes).
+3. **Transition recordings**: `bash scripts/native-record-transitions.sh <key>` records the Board crossing, the feed insert, the page switch, the Inspector sheet and the phone stack as short H.264 clips under `.design-evidence/<key>/recordings/`. It needs an existing, verified capture directory for the key, a private Xvfb and `xdotool`, `ffmpeg`, `ffprobe` and `jq`. The clips are seeded demonstrations, not interactive acceptance.
+4. **Side-by-side comparison with the webview.** `.design-evidence/webview-ref/` holds webview captures of the same screens and sizes, with `index.md` naming each rendered state. For every file name present in both it and `.design-evidence/<key>/`, a side-by-side image (webview left, native right) is written to `.design-evidence/<key>/compare/`, and each pair is looked at. A difference is classified in `.design-evidence/<key>/summary.md` as an owner-approved native-only deviation, a fixture or state limit, or a proposal pending the owner's decision; an unlisted difference is a defect to fix. The pairs come from seeded fixtures whose states can differ from the webview's (for example a waiting question against an accepted result), so they do not by themselves show same-state parity.
+
+The captures are git-ignored local evidence. The `--verify` mode accepts the supplemental `compare/` and `recordings/` directories beside the strict screenshot inventory.
+
 ## Result acceptance when workspace observation fails
 
 Manual acceptance, owner-approved Automatic finish, and unattended acceptance

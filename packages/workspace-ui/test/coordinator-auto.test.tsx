@@ -238,12 +238,18 @@ describe("what Auto resolved for a task", () => {
     const auto: TaskSettings = { ...MANUAL, coordinator: { mode: "auto", strategy: "balanced", adaptiveEscalation: true } };
     const { root } = await open(world(auto, recorded));
     root.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!.click();
-    await vi.waitFor(() => expect(root.querySelector("[data-auto-route]")).not.toBeNull());
+    // Run details is an intentionally collapsed fold in the current inspector.
+    const details = [...root.querySelectorAll<HTMLDetailsElement>(".work-fold")].find(el => el.querySelector("summary")?.textContent?.includes("Run details"))!;
+    expect(details.querySelector("[data-auto-route]")).toBeNull();
+    details.querySelector("summary")!.click();
+    await vi.waitFor(() => expect(details.querySelector("[data-auto-route]")).not.toBeNull());
     const text = root.querySelector(".work-dock-overview [data-auto-route]")?.textContent ?? root.querySelector("[data-auto-route]")!.textContent!;
     for (const part of ["Auto routing", "Resolved model6 Sol", "EffortExtra high", "ComplexityDeep, target effort High", "Task type", "Selection reason", "Classification confidence92%", "Escalation"])
       expect(text.replace(/\s+/g, "")).toContain(part.replace(/\s+/g, ""));
     const route = [...root.querySelectorAll(".ins-sec")].find(e => e.querySelector(".ins-h")?.textContent === "Route and access");
     expect(route?.textContent).toContain("Auto · Balanced");
+    details.querySelector("summary")!.click();
+    await vi.waitFor(() => expect(details.querySelector("[data-auto-route]")).toBeNull());
   });
 });
 

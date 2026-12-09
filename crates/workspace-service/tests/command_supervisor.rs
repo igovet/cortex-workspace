@@ -114,12 +114,20 @@ fn launch_at_deadline(outside: bool, already_running: bool) {
         fs::create_dir(path(name)).unwrap();
     }
     for name in ["out", "late"] {
-        fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
-            .open(path(name)).unwrap();
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(path(name))
+            .unwrap();
     }
     let (_keep_open, open) = tokio::sync::watch::channel(false);
     let absolute = CommandRequest::new(open, Duration::from_secs(2)).deadline();
-    let profile = if outside { "outside_confirmed" } else { "development" };
+    let profile = if outside {
+        "outside_confirmed"
+    } else {
+        "development"
+    };
     let mut spec = json!({"root":project,"cwd":project,
         "argv":["/bin/sh","-ec","printf x >> ran; while [ ! -f finish ]; do sleep 0.02; done"],
         "profile":profile,"auto":true,"writes":[project],"protected":[],"output":path("out"),
@@ -141,23 +149,33 @@ fn launch_at_deadline(outside: bool, already_running: bool) {
         .env("XDG_CACHE_HOME", path("cache"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .spawn().unwrap();
+        .spawn()
+        .unwrap();
     let mut child = SupervisorChild(child, path("stop"));
     let mut input = child.0.stdin.take().unwrap();
     writeln!(input, "{spec}").unwrap();
     let mut output = BufReader::new(child.0.stdout.take().unwrap());
     loop {
         let mut line = String::new();
-        assert_ne!(output.read_line(&mut line).unwrap(), 0, "supervisor never became ready");
+        assert_ne!(
+            output.read_line(&mut line).unwrap(),
+            0,
+            "supervisor never became ready"
+        );
         let message: Value = serde_json::from_str(&line).unwrap();
-        if message["ready"].is_object() { break; }
+        if message["ready"].is_object() {
+            break;
+        }
         assert_eq!(message["authorize"], true, "{message}");
         writeln!(input, "go").unwrap();
     }
     let wait = |condition: &dyn Fn() -> bool| {
         let until = std::time::Instant::now() + Duration::from_secs(5);
         while !condition() {
-            assert!(std::time::Instant::now() < until, "fixture did not reach expected launch state");
+            assert!(
+                std::time::Instant::now() < until,
+                "fixture did not reach expected launch state"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     };
@@ -172,7 +190,10 @@ fn launch_at_deadline(outside: bool, already_running: bool) {
     drop(input);
     if already_running {
         wait(&|| ran.exists());
-        assert!(!launch_deadline_expired(Some(absolute)), "payload did not start before the deadline");
+        assert!(
+            !launch_deadline_expired(Some(absolute)),
+            "payload did not start before the deadline"
+        );
         wait(&|| launch_deadline_expired(Some(absolute)));
         fs::write(project.join("finish"), "").unwrap();
     }

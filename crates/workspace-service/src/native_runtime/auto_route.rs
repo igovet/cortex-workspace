@@ -213,19 +213,24 @@ mod tests {
                 adaptive: false
             })
         );
-        let manual = json!({"coordinator":{"mode":"manual","strategy":"fast","adaptiveEscalation":true}});
+        let manual =
+            json!({"coordinator":{"mode":"manual","strategy":"fast","adaptiveEscalation":true}});
         assert_eq!(settings(Some(&manual)), None);
         // A legacy settings object has no coordinator key at all.
         assert_eq!(settings(Some(&json!({"model":"m"}))), None);
         assert_eq!(settings(None), None);
         // An unknown strategy is Balanced, the default.
-        let odd = json!({"coordinator":{"mode":"auto","strategy":"cheapest","adaptiveEscalation":true}});
+        let odd =
+            json!({"coordinator":{"mode":"auto","strategy":"cheapest","adaptiveEscalation":true}});
         assert_eq!(settings(Some(&odd)).unwrap().strategy, "balanced");
     }
 
     #[test]
     fn a_failed_classification_is_recorded_under_its_own_source() {
-        assert_eq!(source_of(&Classification::fallback("classifier_timeout")), "auto_fallback");
+        assert_eq!(
+            source_of(&Classification::fallback("classifier_timeout")),
+            "auto_fallback"
+        );
         assert_eq!(source_of(&Classification::declared("normal")), "auto");
     }
 
@@ -263,27 +268,29 @@ mod tests {
         let root = state.join("project");
         std::fs::create_dir_all(&root).unwrap();
         let make = || {
-        let mut launch = selected.session_launch(&root).unwrap();
-        // The launcher script runs the service binary in launcher mode; a test binary
-        // is not that binary, so point the artifact at the built service.
-        if let Some(service) = std::env::var_os("CLS_SERVICE") {
-            use std::os::unix::fs::PermissionsExt;
-            let prepared = launch.codex_launcher.as_ref().unwrap().prepare().unwrap();
-            let text = std::fs::read_to_string(&prepared).unwrap();
-            let binary: String = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
-            let artifact = crate::native_codex_runtime::artifact(
-                std::path::Path::new(&service),
-                std::path::Path::new(&binary),
-            )
-            .unwrap();
-            let path = state.join("launcher");
-            std::fs::write(&path, artifact).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            launch.codex_launcher = Some(cortex_engine::environment::CodexLauncher::new(move || {
-                Ok(path.clone())
-            }));
-        }
-        launch
+            let mut launch = selected.session_launch(&root).unwrap();
+            // The launcher script runs the service binary in launcher mode; a test binary
+            // is not that binary, so point the artifact at the built service.
+            if let Some(service) = std::env::var_os("CLS_SERVICE") {
+                use std::os::unix::fs::PermissionsExt;
+                let prepared = launch.codex_launcher.as_ref().unwrap().prepare().unwrap();
+                let text = std::fs::read_to_string(&prepared).unwrap();
+                let binary: String =
+                    serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+                let artifact = crate::native_codex_runtime::artifact(
+                    std::path::Path::new(&service),
+                    std::path::Path::new(&binary),
+                )
+                .unwrap();
+                let path = state.join("launcher");
+                std::fs::write(&path, artifact).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                launch.codex_launcher =
+                    Some(cortex_engine::environment::CodexLauncher::new(move || {
+                        Ok(path.clone())
+                    }));
+            }
+            launch
         };
         let description = std::env::var("CLS_TASK").unwrap_or_else(|_| {
             "Investigate why the desktop client slows down after a long session and fix the leak"

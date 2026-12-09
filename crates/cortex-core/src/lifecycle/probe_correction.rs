@@ -649,12 +649,8 @@ pub(super) fn fixture_observation(
         let ast::Stmt::For(rows) = tree.last_mut()? else {
             return None;
         };
-        let [
-            ast::Stmt::Assign(call),
-            ast::Stmt::Assign(_),
-            ast::Stmt::Expr(print),
-            ast::Stmt::Assert(assertion),
-        ] = rows.body.as_mut_slice()
+        let [ast::Stmt::Assign(call), ast::Stmt::Assign(_), ast::Stmt::Expr(print), ast::Stmt::Assert(assertion)] =
+            rows.body.as_mut_slice()
         else {
             return None;
         };

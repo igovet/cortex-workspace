@@ -24,8 +24,8 @@
 //! checkout is an open write tree: entries inside it (`.cortex`, `.env`, owner
 //! denials) are not protected by Landlock, which would otherwise make files
 //! created directly in the checkout unusable; the live-store argv seal and
-//! deletion consent still apply there. No namespace, mount, overlay or snapshot
-//! is created.
+//! deletion consent still apply there. The sandbox creates no namespace, mount
+//! or overlay. The npm verifier can prepare a private source copy before launch.
 #[path = "native_command_live_policy.rs"]
 pub(crate) mod policy;
 #[path = "native_command_ssh.rs"]
@@ -51,6 +51,7 @@ pub(crate) struct Sandbox {
     ssh_environment: BTreeMap<OsString, OsString>,
     /// Worktree and managed commands may only run inside their checkout.
     confined_cwd: bool,
+    pub(super) linked_checkout: bool,
 }
 
 fn unavailable(reason: &str) -> io::Error {
@@ -361,6 +362,7 @@ impl Sandbox {
             rules,
             ssh_environment: BTreeMap::new(),
             confined_cwd: false,
+            linked_checkout: false,
         };
         ssh::configure(&mut s, home.as_deref())?;
         let probe = Instant::now();
@@ -475,6 +477,10 @@ impl Sandbox {
         for (key, value) in &self.ssh_environment {
             command.env(key, value);
         }
+        crate::native_command_sandbox::set_compose_scope(
+            &mut command,
+            self.linked_checkout.then_some(self.root.as_path()),
+        );
         Ok(command)
     }
 
@@ -909,7 +915,11 @@ d=$(mktemp -d); case "$d" in "$1/.tmp/command-"*) ;; *) exit 33;; esac"#
             assert!(!scratch.exists(), "scratch is removed with the sandbox");
         }
         // The setup also made the directory private and ignored it for Git.
-        let mode = fs::metadata(root.join(".tmp")).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(root.join(".tmp"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o700);
     }
 

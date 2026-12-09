@@ -52,7 +52,37 @@ A coordinator message can carry `questionContextSequence` when the service can b
 The same row returns through forward, backward and replay reads. Older history
 without a retained dispatch row is still readable. Worker details are read
 separately by their assignment, with bounded activity pages, reported checks
-and a report reference. Thoughts, read bodies, raw envelopes and private report
+and a report reference. Pass `workerSummaryOnly: true` to `product.facts` to
+skip worker activity pages in the bundled roster. A projected worker marks
+this with `activityDeferred: true`, an empty `activity` list and no
+`activityCursor`. The roster still carries status, timing, route, and the
+check summary used by task-level status. To load activity, call `workers`
+with `taskIds`, `workerId`, and the recorded `runtimeAttemptId`; omit
+`cursor` for the newest page and pass the returned `activityCursor` for
+earlier pages. Existing callers without the opt-in still receive activity in
+the bundled roster.
+
+To read plan progress without node detail, pass `planSummaryOnly: true` to
+`product.facts`. A task with a current plan returns `workerPlan: {revision, done, total}`;
+without the flag, `workerPlan` retains its existing `{revision, note, nodes}`
+shape. Read the full current plan with `workers` for the same project and
+`{taskId, planDetail: true}`. A valid task with no current plan returns null;
+unknown or out-of-project tasks are refused. Clients discard detail once the
+disclosure closes or its revision changes.
+
+For a compact verification projection, pass `verificationSummaryOnly: true` to
+`product.facts` or `product.read`. Each selected task's `verificationRuns` contains
+`runId`, `count`, `at` and `state`; `runId: null` groups older commands without a
+recorded run ID. The aggregate state uses failed, stopped, running, passed priority.
+The existing update/read path recomputes these summaries as command events change.
+The opt-in omits `verificationCommands`; without it the old field remains for
+existing clients. To read a run, call `workers` for the same project with
+`{ "taskId": "...", "verificationRun": { "runId": "..." }, "cursor": null }`.
+Use `runId: null` for the legacy group. The result is `{commands, nextCursor}`;
+follow the returned cursor until null. Pages contain at most 50 commands in
+recorded start order. An unknown run is refused as `verification_run_not_found`;
+an unknown or foreign task is refused as `invalid_task`. A client should discard
+run pages on collapse and refresh an open run after a summary update. Thoughts, read bodies, raw envelopes and private report
 bodies remain excluded.
 Every history page also carries `tailCursor`, an opaque forward cursor at the
 last source row the page consumed (the frozen high-water mark once `nextCursor`
@@ -180,6 +210,17 @@ Stable refusal codes on this path: `remote_incompatible_version` (probe-confirme
 The first implementation covers only the subset below. It is the contract of [CW-S02](backlog/CW-S02.md) to [CW-S12](backlog/CW-S12.md) and is described in [ADR 0014](adr/0014-local-service-transport.md). The current local wire version is 1.23. A task waiting for files may include `filesWait` with the same-project holder’s Workspace task ID and the release target text. Wire 1.20 adds an optional list of affected paths for the expandable file list. Clients use the holder’s current display title when available and otherwise show `waitReason`.
 
 **Transport.** The desktop shell reaches the service through a native bridge. The service listens on a Unix domain socket in a private runtime directory. Frames are length-prefixed UTF-8 JSON with a 4-byte big-endian length and an 8 MiB maximum, carrying JSON-RPC 2.0 requests and bounded subscription notifications. ACP keeps its own newline-delimited framing. No TCP, loopback HTTP or WebSocket listener is used. The service serves at most 64 connections at once; a later caller waits in the listen backlog until one ends and is never accepted and dropped. The desktop bridge keeps at most 48 ordinary requests in flight, so `service.status` and the subscription's own `projects.list` resync always find a connection (see [consistency and recovery](consistency-and-recovery.md)).
+
+For a checkout wait, the task card and subscription deltas use the existing
+`warnings` array to carry `checkout_wait_work_continues` or
+`checkout_wait_no_active_work`. The service reads the wait and active worker
+state in one store snapshot. An owner editing lease carries this status even
+when no `filesWait` holder card is available. Older services omit both codes.
+
+An execution or review with no confirmed current executor carries
+`execution_activity_unconfirmed` in the same array. The clients can show the
+specific wait when one is known, or show that they are waiting for runtime
+activity. Host verification has its own phase and requires no engine session.
 
 **Operation layers.** The service handles these local operations itself: `service.status`,
 `service.capabilities`, `service.subscribe`, `service.stop`, `projects.register`, `projects.rename`,

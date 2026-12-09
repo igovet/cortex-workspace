@@ -86,12 +86,20 @@ fn main() {
         use slint::fontique_012::{fontique, shared_collection};
         let mut collection = shared_collection();
         for (script, family) in [(*b"Cyrl", "Noto Serif")] {
-            let id = collection.family_id(family).expect("the imported family is registered");
-            collection.append_fallbacks(fontique::FallbackKey::new(fontique::Script::from_bytes(script), None), [id].into_iter());
+            let id = collection
+                .family_id(family)
+                .expect("the imported family is registered");
+            collection.append_fallbacks(
+                fontique::FallbackKey::new(fontique::Script::from_bytes(script), None),
+                [id].into_iter(),
+            );
         }
         println!("EVENT cyrillic fallback registered");
     }
-    if let Some(ms) = std::env::var("SPIKE_EXIT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(ms) = std::env::var("SPIKE_EXIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
         slint::Timer::single_shot(std::time::Duration::from_millis(ms), || {
             slint::quit_event_loop().ok();
         });

@@ -470,7 +470,8 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
     }
     if role == "coordinator" {
         if let Some(plan_tool) = tools.iter_mut().find(|t| t["name"] == "plan_submit") {
-            plan_tool["inputSchema"]["properties"]["plan"]["properties"]["outcomes"]["items"]["properties"]["ready_action"] = json!({
+            plan_tool["inputSchema"]["properties"]["plan"]["properties"]["outcomes"]["items"]
+                ["properties"]["ready_action"] = json!({
                 "type":"object","additionalProperties":false,"required":["repository","issue"],
                 "description":"Close one exact GitHub issue when its single repair node, independent scoped review and every verification command bound to this outcome have current evidence. Only use for an owner-requested early close. Use one repair node whose delivers contains this outcome. The repository must match the checkout's GitHub origin. This declaration grants no authorization.",
                 "properties":{
@@ -596,6 +597,38 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                     "text":{"type":"string","minLength":1,"maxLength":4000,
                         "description":"English instruction within the current assignment's authority."}}}}));
     }
+    if role == "coordinator" && stage == Some("technical_recovery") {
+        tools.retain(|t| active_steering_read(t["name"].as_str().unwrap_or_default()));
+        tools.push(json!({
+            "name":"runtime_recovery_decide",
+            "description":"Decide this exact technical recovery in the current task. If only the owner can decide, select ask_owner and author the complete question and choices in the task language. Use the exact action IDs in the prompt in the listed order and describe each consequence accurately. The tool records the decision without performing the action or granting consent.",
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["decision","reason"],
+                "if":{"properties":{"decision":{"enum":["ask_owner"]}},"required":["decision"]},
+                "then":{"required":["question"]},"else":{"not":{"required":["question"]}},
+                "properties":{
+                    "decision":{"type":"string","enum":["ask_owner","retry","keep_both","preserve_separate"],
+                        "description":"ask_owner requests a decision from the owner. Other decisions are allowed only when named as the available action for this turn."},
+                    "reason":{"type":"string","minLength":1,"maxLength":800,
+                        "description":"Explain which retained observation supports this decision and why it fits the existing limits. Omit credentials and private command output."},
+                    "question":{"type":"object","additionalProperties":false,"required":["text","options"],
+                        "properties":{
+                            "text":{"type":"string","minLength":1,"maxLength":240,"description":"Author a one-line question about this exact blocker in the task language."},
+                            "description":{"type":"string","minLength":1,"maxLength":3997,"description":"Explain the facts, limits and consequences the owner needs to decide. Use exact paths in backticks."},
+                            "options":{"type":"array","minItems":1,"maxItems":8,"items":{
+                                "type":"object","additionalProperties":false,"required":["action","label"],
+                                "properties":{
+                                    "action":{"type":"string","minLength":1,"maxLength":128,"description":"Exact offered action ID from the runtime packet."},
+                                    "label":{"type":"string","minLength":1,"maxLength":1000,"description":"Author a concise owner-facing label in the task language."},
+                                    "detail":{"type":"string","minLength":1,"maxLength":1000,"description":"Author the concrete consequence of this choice in the task language."}
+                                }
+                            }},
+                            "recommended":{"type":"string","minLength":1,"maxLength":128,"description":"Exact action ID matching your recommendation, when warranted."}
+                        }
+                    }
+                }
+            }
+        }));
+    }
     if role == "coordinator" && stage == Some("owner_decision") {
         let mut question = tools
             .iter()
@@ -605,10 +638,16 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         let original = &question["inputSchema"]["properties"];
         question["inputSchema"] = json!({
             "type":"object","additionalProperties":false,
-            "required":["question","options","recommended","request_key"],
+            "required":["request_key"],
+            "if":{"required":["worker_question_ref"]},
+            "then":{"not":{"anyOf":[{"required":["question"]},{"required":["options"]},
+                {"required":["recommended"]},{"required":["description"]},{"required":["owner_action"]}]}},
+            "else":{"required":["question","options","recommended"]},
             "properties":{"question":original["question"],"options":original["options"],
                 "description":original["description"],"recommended":original["recommended"],
-                "request_key":original["request_key"],"owner_action":original["owner_action"]}
+                "request_key":original["request_key"],"owner_action":original["owner_action"],
+                "worker_question_ref":{"type":"string","minLength":1,"maxLength":128,
+                    "description":"Exact worker question proposal from this consultation. Select it to ask the owner the original question or batch."}}
         });
         question["inputSchema"]["properties"]["question"]["description"] =
             json!("Pose one clear, short question about this blocked node in the resolved task language. In description, give the context the owner needs, including exact paths in backticks for verified files the owner must inspect.");
@@ -616,7 +655,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             json!("Meaningful choices, with labels and any details in the resolved task language.");
         question["inputSchema"]["properties"]["recommended"]["description"] =
             json!("One recommended choice, by its 1-based position in options.");
-        question["description"] = json!("Ask one plain question about this turn's blocked node, with context in description, meaningful options and one recommendation. Write the question, description and option labels/details in the task language from the prompt. Custom free text stays available. The runtime binds the question to the exact failed assignment without pausing unrelated work. End the turn after the call commits.");
+        question["description"] = json!("Ask the owner about this turn's scoped decision. For a live worker proposal, select its exact worker_question_ref and let the runtime publish the retained questions. For a failed node, ask one concrete question in the task language with context, meaningful options and one recommendation. End the turn after the call commits.");
         tools.retain(|t| active_steering_read(t["name"].as_str().unwrap_or_default()));
         for t in &mut tools {
             if t["name"] == "read_source" {
@@ -631,6 +670,16 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             .cloned()
             .ok_or(Error::Forbidden)?;
         tools.extend([question, retry]);
+        tools.push(json!({
+            "name":"worker_question_resolve","title":"Resolve worker question",
+            "description":"Give the proposing worker an evidence-backed answer or safe next step within existing authority. This is a coordinator answer and cannot grant owner consent. Use only for the live worker proposal in the current consultation. End the turn after the call commits.",
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "required":["worker_question_ref","answer","request_key"],"properties":{
+                    "worker_question_ref":{"type":"string","minLength":1,"maxLength":128,"description":"Exact worker proposal from this consultation."},
+                    "answer":{"type":"string","minLength":1,"maxLength":4000,"description":"English answer or next step for the worker. Use exact evidence and preserve existing authority."},
+                    "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Stable request key for this disposition."}
+                }}
+        }));
     }
     if role == "worker" {
         if let Some(tool) = tools.iter_mut().find(|t| {
@@ -741,8 +790,10 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
     describe_batch_members(&mut tools);
     tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     if role == "coordinator" && stage == Some(conflict::STAGE) {
-        tools.retain(|t| t["name"] == conflict::ASSIGN
-            || active_steering_read(t["name"].as_str().unwrap_or_default()));
+        tools.retain(|t| {
+            t["name"] == conflict::ASSIGN
+                || active_steering_read(t["name"].as_str().unwrap_or_default())
+        });
     }
     Ok(tools)
 }
@@ -1003,6 +1054,16 @@ fn owner_decision_tools_are_only_offered_on_the_scoped_coordinator_channel() {
         .find(|t| t["name"] == "user_question_request")
         .unwrap();
     let schema = &ask["inputSchema"];
+    assert!(validate(
+        schema,
+        &json!({"worker_question_ref":"wqc_fixture","request_key":"ref"})
+    )
+    .is_ok());
+    assert!(validate(
+        schema,
+        &json!({"worker_question_ref":"wqc_fixture","request_key":"ref","question":"Rewrite it?"})
+    )
+    .is_err());
     assert!(validate(
         schema,
         &json!({"question":"Keep it?", "options":["Yes","No"],
@@ -1294,13 +1355,28 @@ fn shared_file_coordination_advertises_exact_execution_worker_actions() {
     .is_err());
     assert!(validate(schema, &json!({"action":"inbox","path":"scripts/check.sh"})).is_err());
     assert!(validate(schema, &json!({"action":"propose_edit","path":"scripts/check.sh","edit":"Add the new check to this file.","request_key":"ref"})).is_ok());
-    assert!(validate(schema, &json!({"action":"proposals","before_proposal_id":"some-id"})).is_ok());
-    assert!(validate(schema, &json!({"action":"take_responsibility","proposal_id":"id","request_key":"ref"})).is_ok());
+    assert!(validate(
+        schema,
+        &json!({"action":"proposals","before_proposal_id":"some-id"})
+    )
+    .is_ok());
+    assert!(validate(
+        schema,
+        &json!({"action":"take_responsibility","proposal_id":"id","request_key":"ref"})
+    )
+    .is_ok());
     assert!(validate(schema, &json!({"action":"propose_edit","path":"scripts/check.sh","edit":"Fix it","request_key":"ref","peer_task_id":"untrusted"})).is_err());
     let coordinator = catalogue("coordinator", None, None).unwrap();
-    let reader = coordinator.iter().find(|t| t["name"] == "shared_file_coordination").unwrap();
+    let reader = coordinator
+        .iter()
+        .find(|t| t["name"] == "shared_file_coordination")
+        .unwrap();
     assert!(validate(&reader["inputSchema"], &json!({"action":"proposals"})).is_ok());
-    assert!(validate(&reader["inputSchema"], &json!({"action":"take_responsibility","proposal_id":"id","request_key":"ref"})).is_err());
+    assert!(validate(
+        &reader["inputSchema"],
+        &json!({"action":"take_responsibility","proposal_id":"id","request_key":"ref"})
+    )
+    .is_err());
     assert!(validate(
         schema,
         &json!({"action":"ask","request_key":"ref","path":"scripts/check.sh"})
@@ -1731,22 +1807,44 @@ mod tests {
 fn shared_conflict_tools_follow_the_dedicated_channel_contract() {
     use cortex_core::lifecycle::shared_conflict as conflict;
     let coordinator = catalogue("coordinator", None, Some(conflict::STAGE)).unwrap();
-    let assign = coordinator.iter().find(|t| t["name"] == conflict::ASSIGN).unwrap();
-    assert!(coordinator.iter().all(|t| t["name"] == conflict::ASSIGN
-        || active_steering_read(t["name"].as_str().unwrap())));
-    assert!(validate(&assign["inputSchema"], &json!({
-        "request_key":"resolve", "conflict_id":"conflict:example"
-    })).is_ok());
-    assert!(catalogue("coordinator", None, None).unwrap().iter().all(|t| t["name"] != conflict::ASSIGN));
+    let assign = coordinator
+        .iter()
+        .find(|t| t["name"] == conflict::ASSIGN)
+        .unwrap();
+    assert!(coordinator.iter().all(
+        |t| t["name"] == conflict::ASSIGN || active_steering_read(t["name"].as_str().unwrap())
+    ));
+    assert!(validate(
+        &assign["inputSchema"],
+        &json!({
+            "request_key":"resolve", "conflict_id":"conflict:example"
+        })
+    )
+    .is_ok());
+    assert!(catalogue("coordinator", None, None)
+        .unwrap()
+        .iter()
+        .all(|t| t["name"] != conflict::ASSIGN));
     let worker = catalogue("worker", Some("worker-backend-dev"), Some("execution")).unwrap();
-    let submit = worker.iter().find(|t| t["name"] == conflict::SUBMIT).unwrap();
-    assert!(validate(&submit["inputSchema"], &json!({
-        "request_key":"bytes", "conflict_id":"conflict:example",
-        "files":[{"path":"alpha.txt","text":"resolved\n"}]
-    })).is_ok());
-    assert!(validate(&submit["inputSchema"], &json!({
-        "request_key":"bytes", "conflict_id":"conflict:example", "files":[]
-    })).is_err());
+    let submit = worker
+        .iter()
+        .find(|t| t["name"] == conflict::SUBMIT)
+        .unwrap();
+    assert!(validate(
+        &submit["inputSchema"],
+        &json!({
+            "request_key":"bytes", "conflict_id":"conflict:example",
+            "files":[{"path":"alpha.txt","text":"resolved\n"}]
+        })
+    )
+    .is_ok());
+    assert!(validate(
+        &submit["inputSchema"],
+        &json!({
+            "request_key":"bytes", "conflict_id":"conflict:example", "files":[]
+        })
+    )
+    .is_err());
     let mut page = json!({"request_key":"page", "conflict_id":"conflict:example",
         "page":{"path":"alpha.txt","offset":0,"text":"resolved","complete":true}});
     assert!(validate(&submit["inputSchema"], &page).is_ok());
@@ -1757,5 +1855,7 @@ fn shared_conflict_tools_follow_the_dedicated_channel_contract() {
     page["seal"] = json!(false);
     assert!(validate(&submit["inputSchema"], &page).is_err());
     let reviewer = catalogue("worker", Some("worker-code-reviewer"), Some("review")).unwrap();
-    assert!(reviewer.iter().all(|t| t["name"] != conflict::READ && t["name"] != conflict::SUBMIT));
+    assert!(reviewer
+        .iter()
+        .all(|t| t["name"] != conflict::READ && t["name"] != conflict::SUBMIT));
 }

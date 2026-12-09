@@ -100,7 +100,7 @@ async fn native_obstacle_card_resolution_dispatches_only_the_blocked_node() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn owner_decision_fallback_after_idle_failure_and_live_timeout() {
+async fn unfinished_owner_consultation_never_opens_owner_question() {
     use cortex_core::lifecycle::{event_tx, obstacles};
     use std::time::Duration;
     for (language, failure, live) in [
@@ -152,74 +152,39 @@ async fn owner_decision_fallback_after_idle_failure_and_live_timeout() {
             tokio::time::advance(CAPACITY_PEER_DEADLINE).await;
             tokio::time::resume();
         }
-        let (question, starts, siblings) = tokio::time::timeout(Duration::from_secs(8), async {
+        let (disposition, starts, siblings, questions) = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let result = runtime.host.executor.read(move |db| {
                     use rusqlite::OptionalExtension;
-                    let question: Option<String> = db.query_row(
-                        "SELECT e.payload_json FROM runtime_events e JOIN pending_questions q
-                         ON q.task_id=e.task_id AND q.id=json_extract(e.payload_json,'$.question_id')
-                         WHERE e.type='USER_QUESTION_REQUESTED' AND q.assignment_ref='old-work' AND q.status='open'",
+                    let disposition: Option<String> = db.query_row(
+                        "SELECT payload_json FROM runtime_events
+                         WHERE type='OWNER_DECISION_CONSULTATION_UNRESOLVED'
+                           AND json_extract(payload_json,'$.assignment_ref')='old-work'",
                         [], |r| r.get(0),
                     ).optional()?;
                     let starts: i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE type='OWNER_DECISION_COORDINATOR_STARTED'",
                         [], |r| r.get(0))?;
                     let siblings: i64 = db.query_row("SELECT count(*) FROM capacity_reservations WHERE kind='worker' AND state='reserved'",
                         [], |r| r.get(0))?;
-                    Ok((question, starts, siblings))
+                    let questions: i64 = db.query_row(
+                        "SELECT count(*) FROM pending_questions WHERE assignment_ref='old-work'",
+                        [], |r| r.get(0),
+                    )?;
+                    Ok((disposition, starts, siblings, questions))
                 }).unwrap().await.unwrap().unwrap();
-                if let (Some(question), starts, siblings) = result {
-                    break (serde_json::from_str::<Value>(&question).unwrap(), starts, siblings);
+                if let (Some(disposition), starts, siblings, questions) = result {
+                    break (serde_json::from_str::<Value>(&disposition).unwrap(), starts, siblings, questions);
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }).await.unwrap();
         let received = std::fs::read_to_string(root.join("decision-prompts"));
         assert_eq!(received.as_deref().ok(), Some("received\n"),
-            "the peer did not receive exactly one matching decision prompt for {failure}: {received:?}; {question}");
-        assert_eq!(question["fallback_reason"], failure);
-        assert_eq!(question["language"], language);
+            "the peer did not receive exactly one matching decision prompt for {failure}: {received:?}; {disposition}");
+        assert_eq!(disposition["reason"], failure);
         assert_eq!(starts, 1);
         assert_eq!(siblings, i64::from(live));
-        if language == "ru" {
-            assert!(question["question"]
-                .as_str()
-                .unwrap()
-                .starts_with("Как продолжить эту работу?"));
-            assert!(question["question"]
-                .as_str()
-                .unwrap()
-                .contains("«Retain the old API?»"));
-            assert_eq!(
-                question["options"][0],
-                "Продолжить только уже разрешённую работу"
-            );
-        } else {
-            assert!(question["question"]
-                .as_str()
-                .unwrap()
-                .starts_with("How should this work continue?"));
-            assert!(question["question"]
-                .as_str()
-                .unwrap()
-                .contains("“Retain the old API?”"));
-            assert_eq!(
-                question["options"][0],
-                "Continue only with work already authorized"
-            );
-        }
-        assert_eq!(question["options"][1]["recommended"], true);
-        if failure == "no_decision" {
-            // Another node's failure must not move the task to reconciliation
-            // while this exact question still awaits an owner.
-            let step = runtime
-                .host
-                .advance(task.clone(), owner.clone())
-                .await
-                .unwrap();
-            assert_eq!(step["obstacleWait"], true, "{step}");
-            assert_eq!(step["state"], "EXECUTING", "{step}");
-        }
+        assert_eq!(questions, 0);
         cancel.send_replace(true);
         let _ = tokio::time::timeout(Duration::from_secs(10), pump)
             .await
@@ -992,7 +957,11 @@ async fn worker_memory_wait_preserves_capacity_and_recovers_above_four() {
         }
         Ok(())
     }).unwrap().await.unwrap().unwrap();
-    let claims = runtime.host.refill_execution(task, owner.clone(), 1).await.unwrap();
+    let claims = runtime
+        .host
+        .refill_execution(task, owner.clone(), 1)
+        .await
+        .unwrap();
     assert_eq!(claims.len(), 6);
 
     let batch = CapacityBatch::new();
@@ -1004,29 +973,48 @@ async fn worker_memory_wait_preserves_capacity_and_recovers_above_four() {
     headroom.store(0, Ordering::SeqCst);
     let queued = batch.launch_with_limit(&runtime, &owner, &claims[5], 6);
     let count = |event: &'static str| {
-        runtime.host.executor.read(move |db| Ok((
-            db.query_row(
-                "SELECT count(*) FROM capacity_reservations
+        runtime
+            .host
+            .executor
+            .read(move |db| {
+                Ok((
+                    db.query_row(
+                        "SELECT count(*) FROM capacity_reservations
                  WHERE task_id='t' AND kind='worker' AND state='reserved'",
-                [], |row| row.get::<_, i64>(0),
-            )?,
-            db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
-                [event], |row| row.get::<_, i64>(0),
-            )?,
-        ))).unwrap()
+                        [],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                    db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
+                        [event],
+                        |row| row.get::<_, i64>(0),
+                    )?,
+                ))
+            })
+            .unwrap()
     };
     tokio::time::timeout(Duration::from_secs(8), async {
         while count("NATIVE_RESOURCE_WAITING").await.unwrap().unwrap() != (5, 1) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert!(!queued.is_finished());
-    assert_eq!(std::fs::read_to_string(root.join("starts")).unwrap().lines().count(), 5);
+    assert_eq!(
+        std::fs::read_to_string(root.join("starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        5
+    );
 
     headroom.store(u64::MAX, Ordering::SeqCst);
     workers.push(launched(queued).await);
-    assert_eq!(count("NATIVE_RESOURCE_WAIT_ENDED").await.unwrap().unwrap(), (6, 1));
+    assert_eq!(
+        count("NATIVE_RESOURCE_WAIT_ENDED").await.unwrap().unwrap(),
+        (6, 1)
+    );
 
     for worker in workers {
         worker.shutdown().await.unwrap();
@@ -1048,52 +1036,95 @@ async fn shutdown_fences_a_command_wait_claim_already_queued_at_the_writer() {
     let channel = driver.channel_id().to_owned();
     let assignment = claims[0]["assignment_ref"].as_str().unwrap().to_owned();
     let ex = &runtime.host.executor;
-    let (identity, channel, session) = ex.read(move |db| {
-        let (attempt, session): (String, String) = db.query_row(
+    let (identity, channel, session) = ex
+        .read(move |db| {
+            let (attempt, session): (String, String) = db.query_row(
             "SELECT attempt_id,engine_session_ref FROM delegation_provisioning WHERE channel_id=?",
             [&channel], |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let identity = Identity {
-            task, attempt, principal: "fixture".into(), epoch: owner.epoch,
-            role: "worker".into(), profile: Some("worker-devops-engineer".into()),
-            stage: Some("execution".into()), read_only: false,
-            assignment: Some(assignment), session: Some(session.clone()),
-        };
-        Ok((identity, channel, session))
-    }).unwrap().await.unwrap().unwrap();
+            let identity = Identity {
+                task,
+                attempt,
+                principal: "fixture".into(),
+                epoch: owner.epoch,
+                role: "worker".into(),
+                profile: Some("worker-devops-engineer".into()),
+                stage: Some("execution".into()),
+                read_only: false,
+                assignment: Some(assignment),
+                session: Some(session.clone()),
+            };
+            Ok((identity, channel, session))
+        })
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     let ready = |reference: &'static str| {
         let (identity, channel, session) = (identity.clone(), channel.clone(), session.clone());
         ex.write(move |db| {
-            db.execute("INSERT INTO runtime_requests VALUES (?,?,?,'command_run','fixture',?)",
-                (&identity.task, reference, &channel,
-                json!({"tool_call_ref":reference,"complete":false,"settled":false}).to_string()))?;
-            assert_eq!(waits::request_command_tx(
-                db, &identity, &channel, &session, reference, &format!("wait-{reference}"),
-            )?["state"], "waiting");
-            db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND request_key=?",
-                (json!({"tool_call_ref":reference,"complete":true,"settled":true,"exit_code":0}).to_string(),
-                &identity.task, reference))?;
-            let mut wait = waits::current_tx(db, &identity.task, identity.assignment.as_deref().unwrap())?.unwrap();
+            db.execute(
+                "INSERT INTO runtime_requests VALUES (?,?,?,'command_run','fixture',?)",
+                (
+                    &identity.task,
+                    reference,
+                    &channel,
+                    json!({"tool_call_ref":reference,"complete":false,"settled":false}).to_string(),
+                ),
+            )?;
+            assert_eq!(
+                waits::request_command_tx(
+                    db,
+                    &identity,
+                    &channel,
+                    &session,
+                    reference,
+                    &format!("wait-{reference}"),
+                )?["state"],
+                "waiting"
+            );
+            db.execute(
+                "UPDATE runtime_requests SET result_json=? WHERE task_id=? AND request_key=?",
+                (
+                    json!({"tool_call_ref":reference,"complete":true,"settled":true,"exit_code":0})
+                        .to_string(),
+                    &identity.task,
+                    reference,
+                ),
+            )?;
+            let mut wait =
+                waits::current_tx(db, &identity.task, identity.assignment.as_deref().unwrap())?
+                    .unwrap();
             waits::refresh_command_tx(db, &mut wait, false)?;
             assert_eq!(wait["status"], "ready");
             Ok(())
-        }).unwrap()
+        })
+        .unwrap()
     };
 
     ready("before-stop").await.unwrap().unwrap();
     std::fs::write(root.join("release-next"), "").unwrap();
-    assert!(driver.deliver_wait_with_shutdown(Some(runtime.stop.subscribe())).await.unwrap().is_some());
+    assert!(driver
+        .deliver_wait_with_shutdown(Some(runtime.stop.subscribe()))
+        .await
+        .unwrap()
+        .is_some());
 
     ready("after-stop").await.unwrap().unwrap();
     let (entered, queued) = tokio::sync::oneshot::channel();
     let (release, blocked) = std::sync::mpsc::channel();
     // Use a non-grouped writer job so this claim cannot execute until released.
-    let blocker = ex.publication(move |_| {
-        entered.send(()).unwrap();
-        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
-        Ok(())
-    }).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), queued).await.unwrap().unwrap();
+    let blocker = ex
+        .publication(move |_| {
+            entered.send(()).unwrap();
+            blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), queued)
+        .await
+        .unwrap()
+        .unwrap();
     {
         let delivery = driver.deliver_wait_with_shutdown(Some(runtime.stop.subscribe()));
         tokio::pin!(delivery);
@@ -1106,13 +1137,23 @@ async fn shutdown_fences_a_command_wait_claim_already_queued_at_the_writer() {
     }
     ex.read(|db| {
         let saved = waits::projection_tx(db, "t")?;
-        let first = saved.iter().find(|w| w["tool_call_ref"] == "before-stop").unwrap();
-        let second = saved.iter().find(|w| w["tool_call_ref"] == "after-stop").unwrap();
+        let first = saved
+            .iter()
+            .find(|w| w["tool_call_ref"] == "before-stop")
+            .unwrap();
+        let second = saved
+            .iter()
+            .find(|w| w["tool_call_ref"] == "after-stop")
+            .unwrap();
         assert_eq!(first["status"], "resumed");
         assert_eq!(second["status"], "ready");
         assert!(second["delivery_id"].is_null());
         Ok(())
-    }).unwrap().await.unwrap().unwrap();
+    })
+    .unwrap()
+    .await
+    .unwrap()
+    .unwrap();
     driver.shutdown().await.unwrap();
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();
@@ -2254,18 +2295,42 @@ async fn worker_refusal_offline() {
         ("end_turn", vec![chunk(&quoted)], None),
         ("end_turn", vec![chunk(&code)], None),
         ("end_turn", vec![ordinary_item], None),
-        ("end_turn", vec![chunk("Warning: "), chunk(&banner[9..])], None),
-        ("end_turn", vec![chunk("Warning: an unrelated diagnostic\n\n")], None),
-        ("end_turn", vec![json!({"sessionUpdate":"tool_call_update",
-            "toolCallId":"some-tool","rawOutput":banner})], None),
-        ("end_turn", vec![chunk(banner)], Some("codex_warning_unbound")),
+        (
+            "end_turn",
+            vec![chunk("Warning: "), chunk(&banner[9..])],
+            None,
+        ),
+        (
+            "end_turn",
+            vec![chunk("Warning: an unrelated diagnostic\n\n")],
+            None,
+        ),
+        (
+            "end_turn",
+            vec![json!({"sessionUpdate":"tool_call_update",
+            "toolCallId":"some-tool","rawOutput":banner})],
+            None,
+        ),
+        (
+            "end_turn",
+            vec![chunk(banner)],
+            Some("codex_warning_unbound"),
+        ),
         ("cancelled", vec![chunk(banner)], None),
         ("foreign-session", vec![chunk(banner)], None),
     ] {
         let (mut runtime, owner, task, root) = fixture().await;
-        assert!(std::process::Command::new("git").args(["init", "-q"])
-            .current_dir(&root).status().unwrap().success());
-        let claims = runtime.host.refill_execution(task.clone(), owner.clone(), 1).await.unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        let claims = runtime
+            .host
+            .refill_execution(task.clone(), owner.clone(), 1)
+            .await
+            .unwrap();
         let assignment = claims[0]["assignment_ref"].as_str().unwrap().to_owned();
         if expected == Some("codex_warning") {
             runtime.host.executor.write(|db| {
@@ -2294,10 +2359,22 @@ async fn worker_refusal_offline() {
         }
         std::fs::write(root.join("prompt-stop-reason"), stop).unwrap();
         let (_cancel, cancelled) = watch::channel(false);
-        runtime.turn_once(&task, &owner, SessionRole::Worker { assignment },
-            CapacityPeer.route(&root, "next").unwrap(), "Synthetic ACP fixture.",
-            cancelled, None).await.unwrap();
-        let prompts = std::fs::read_to_string(root.join("prompt-count")).unwrap().lines().count();
+        runtime
+            .turn_once(
+                &task,
+                &owner,
+                SessionRole::Worker { assignment },
+                CapacityPeer.route(&root, "next").unwrap(),
+                "Synthetic ACP fixture.",
+                cancelled,
+                None,
+            )
+            .await
+            .unwrap();
+        let prompts = std::fs::read_to_string(root.join("prompt-count"))
+            .unwrap()
+            .lines()
+            .count();
         if expected == Some("codex_warning") {
             runtime.host.executor.write(|db| {
                 db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'independent','worker-devops-engineer','Continue','[]','[\"lib\"]','execution','pending',NULL,NULL)", [])?;
@@ -2318,35 +2395,77 @@ async fn worker_refusal_offline() {
             drop(runtime);
             runtime = open_refill_runtime(root.clone(), Arc::new(UnqualifiedRoutes)).await;
         }
-        let refill = runtime.host.refill_execution(task.clone(), owner.clone(), 1).await.unwrap();
+        let refill = runtime
+            .host
+            .refill_execution(task.clone(), owner.clone(), 1)
+            .await
+            .unwrap();
         if expected == Some("codex_warning") {
-            assert_eq!(refill.iter().map(|n| n["node"].as_str().unwrap()).collect::<Vec<_>>(), ["independent"]);
-            assert!(runtime.host.refill_execution(task.clone(), owner.clone(), 1).await.unwrap().is_empty());
-            let notices = runtime.host.executor.publication(|store| {
-                use cortex_core::{projections::ProjectionReader, OpenMode, Store};
-                use workspace_protocol::{core::{CoreQuery, Page}, read::QueryReply};
-                let (project, actor) = store.read(|db| {
-                    Ok(db.query_row("SELECT p.project_id,p.activated_by FROM workspace_projects p
+            assert_eq!(
+                refill
+                    .iter()
+                    .map(|n| n["node"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["independent"]
+            );
+            assert!(runtime
+                .host
+                .refill_execution(task.clone(), owner.clone(), 1)
+                .await
+                .unwrap()
+                .is_empty());
+            let notices = runtime
+                .host
+                .executor
+                .publication(|store| {
+                    use cortex_core::{projections::ProjectionReader, OpenMode, Store};
+                    use workspace_protocol::{
+                        core::{CoreQuery, Page},
+                        read::QueryReply,
+                    };
+                    let (project, actor) = store.read(|db| {
+                        Ok(db.query_row(
+                            "SELECT p.project_id,p.activated_by FROM workspace_projects p
                         JOIN workspace_tasks USING(project_id) WHERE task_id='fixture'",
-                        [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?)
-                })?;
-                let reader = ProjectionReader::new(
-                    Store::open(store.key().clone(), OpenMode::LiveReadOnly)?, project, actor,
-                )?;
-                let reply = reader.query(CoreQuery::History(Page {
-                    target: "fixture".into(), cursor: None, limit: 50,
-                }))?;
-                let QueryReply::History(page) = reply.data else {
-                    panic!("expected Workspace history");
-                };
-                Ok(page.items.into_iter()
-                    .filter(|row| row.reason.as_deref() == Some("worker_refusal"))
-                    .collect::<Vec<_>>())
-            }).unwrap().await.unwrap().unwrap();
-            assert_eq!(notices.len(), 1, "reopen and refill must not repeat the notice");
+                            [],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )?)
+                    })?;
+                    let reader = ProjectionReader::new(
+                        Store::open(store.key().clone(), OpenMode::LiveReadOnly)?,
+                        project,
+                        actor,
+                    )?;
+                    let reply = reader.query(CoreQuery::History(Page {
+                        target: "fixture".into(),
+                        cursor: None,
+                        limit: 50,
+                    }))?;
+                    let QueryReply::History(page) = reply.data else {
+                        panic!("expected Workspace history");
+                    };
+                    Ok(page
+                        .items
+                        .into_iter()
+                        .filter(|row| row.reason.as_deref() == Some("worker_refusal"))
+                        .collect::<Vec<_>>())
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                notices.len(),
+                1,
+                "reopen and refill must not repeat the notice"
+            );
             assert_eq!(notices[0].kind, "system");
             assert!(notices[0].result_snapshot.is_none());
-            assert!(notices[0].text.as_deref().unwrap().contains("the provider's reason was not confirmed"));
+            assert!(notices[0]
+                .text
+                .as_deref()
+                .unwrap()
+                .contains("the provider's reason was not confirmed"));
             assert!(!notices[0].text.as_deref().unwrap().contains(banner.trim()));
             let guide = runtime.recovery_failure_guidance(&task).await.unwrap();
             assert!(guide.contains("Do not retry those steps"));
@@ -2367,7 +2486,11 @@ async fn worker_refusal_offline() {
         runtime.shutdown().await;
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(observations.iter().map(String::as_str).collect::<Vec<_>>(), expected.into_iter().collect::<Vec<_>>(), "{stop}");
+        assert_eq!(
+            observations.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>(),
+            "{stop}"
+        );
         if matches!(expected, Some("acp_refusal" | "codex_warning")) {
             assert_eq!((prompts, failed, retried), (1, 1, 0), "{expected:?}");
         } else if stop == "foreign-session" {
@@ -2448,27 +2571,44 @@ async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
             .refill_execution(task.clone(), owner.clone(), 1)
             .await
             .unwrap();
-        let (failed, ended, retry, changes, settled) = runtime.host.executor.read(move |db| {
-            let failure: String = db.query_row(
-                "SELECT payload_json FROM task_events WHERE task_id='t'
+        let (failed, ended, retry, changes, settled) = runtime
+            .host
+            .executor
+            .read(move |db| {
+                let failure: String = db.query_row(
+                    "SELECT payload_json FROM task_events WHERE task_id='t'
                  AND event_type='assignment_failed' AND assignment_ref=?",
-                [&assignment], |r| r.get(0),
-            )?;
-            let payload = |event| -> CoreResult<Value> {
-                let raw: String = db.query_row(
-                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=?",
-                    [event], |r| r.get(0),
+                    [&assignment],
+                    |r| r.get(0),
                 )?;
-                Ok(serde_json::from_str(&raw)?)
-            };
-            let settled: Option<String> = db.query_row(
-                "SELECT json_extract(payload_json,'$.stop_reason') FROM runtime_events
+                let payload = |event| -> CoreResult<Value> {
+                    let raw: String = db.query_row(
+                        "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=?",
+                        [event],
+                        |r| r.get(0),
+                    )?;
+                    Ok(serde_json::from_str(&raw)?)
+                };
+                let settled: Option<String> = db
+                    .query_row(
+                        "SELECT json_extract(payload_json,'$.stop_reason') FROM runtime_events
                  WHERE task_id='t' AND type='NATIVE_TURN_SETTLED'",
-                [], |r| r.get(0),
-            ).optional()?;
-            Ok((serde_json::from_str::<Value>(&failure)?, payload("ATTEMPT_ENDED")?,
-                payload("ASSIGNMENT_RETRIED")?, payload("NATIVE_WRITER_TURN_CHANGES")?, settled))
-        }).unwrap().await.unwrap().unwrap();
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok((
+                    serde_json::from_str::<Value>(&failure)?,
+                    payload("ATTEMPT_ENDED")?,
+                    payload("ASSIGNMENT_RETRIED")?,
+                    payload("NATIVE_WRITER_TURN_CHANGES")?,
+                    settled,
+                ))
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         runtime.shutdown().await;
         drop(runtime);
         std::fs::remove_dir_all(root).unwrap();
@@ -2483,7 +2623,10 @@ async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
         assert_eq!(ending["stderr_bytes"], 0, "{reply}: {ending}");
         if reply == "auth" {
             assert!(ending.get("prompt_failure").is_none(), "{reply}: {ending}");
-            assert_eq!(failed["error"], "engine_authentication_required_before_work");
+            assert_eq!(
+                failed["error"],
+                "engine_authentication_required_before_work"
+            );
             assert_eq!(failed["failure_class"], "authorization_loss");
             assert_eq!(ending["auth_replay_safe"], true);
             assert_eq!(retry["auth_retry"], true);
@@ -2493,13 +2636,22 @@ async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
             assert!(ending.get("prompt_failure").is_none(), "{reply}: {ending}");
             assert_eq!(failed["error"], "turn_ended", "{reply}");
             assert_eq!(settled.as_deref(), Some(reply));
-            assert_eq!(changes["changed_paths_complete"], true, "{reply}: {changes}");
+            assert_eq!(
+                changes["changed_paths_complete"], true,
+                "{reply}: {changes}"
+            );
         } else {
             assert_eq!(failed["error"], "native_turn_outcome_unknown", "{reply}");
             assert_eq!(retry["failure_class"], "transport_failure", "{reply}");
-            categories.push((category, ending["prompt_failure"].as_str().map(str::to_owned)));
+            categories.push((
+                category,
+                ending["prompt_failure"].as_str().map(str::to_owned),
+            ));
             assert!(settled.is_none(), "{reply}");
-            assert_eq!(changes["changed_paths_complete"], false, "{reply}: {changes}");
+            assert_eq!(
+                changes["changed_paths_complete"], false,
+                "{reply}: {changes}"
+            );
             assert_eq!(changes["changed_paths_reason"], "turn_outcome_unknown");
             if category == "protocol" {
                 assert_eq!(

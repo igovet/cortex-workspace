@@ -18,7 +18,11 @@ fn main() {
     i_slint_backend_testing::init_integration_test_with_system_time();
     let window = new_window();
     let theme = window.global::<Theme>();
-    println!("before: reduced-motion={} motion={}ms", theme.get_reduced_motion(), theme.get_motion());
+    println!(
+        "before: reduced-motion={} motion={}ms",
+        theme.get_reduced_motion(),
+        theme.get_motion()
+    );
 
     match reduced_motion::read_portal() {
         Ok(Some(reduced)) => println!(
@@ -33,17 +37,32 @@ fn main() {
     }
     reduced_motion::apply_and_watch(&window);
     let theme = window.global::<Theme>();
-    println!("after apply: reduced-motion={} motion={}ms", theme.get_reduced_motion(), theme.get_motion());
+    println!(
+        "after apply: reduced-motion={} motion={}ms",
+        theme.get_reduced_motion(),
+        theme.get_motion()
+    );
 
-    if let Some(ms) = std::env::var("SPIKE_WATCH_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(ms) = std::env::var("SPIKE_WATCH_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
         let weak = window.as_weak();
         let timer = slint::Timer::default();
-        timer.start(slint::TimerMode::Repeated, Duration::from_millis(500), move || {
-            if let Some(window) = weak.upgrade() {
-                let theme = window.global::<Theme>();
-                println!("watch: reduced-motion={} motion={}ms", theme.get_reduced_motion(), theme.get_motion());
-            }
-        });
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(500),
+            move || {
+                if let Some(window) = weak.upgrade() {
+                    let theme = window.global::<Theme>();
+                    println!(
+                        "watch: reduced-motion={} motion={}ms",
+                        theme.get_reduced_motion(),
+                        theme.get_motion()
+                    );
+                }
+            },
+        );
         slint::Timer::single_shot(Duration::from_millis(ms), || {
             slint::quit_event_loop().ok();
         });

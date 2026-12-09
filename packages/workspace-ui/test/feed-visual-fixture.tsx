@@ -149,5 +149,23 @@ if (selectedView === "review") {
 }
 const VIEW: Record<string, string> = { "file-wait": query.has("split") ? "/m/local/t/t/workers/w" : "/m/local/t/t", "inline-worker": "/m/local/t/t/workers/w", "inline-conversation": "/m/local/t/t", "worker-attempts": "/m/local/t/task-1", "answered-question": "/m/local/t/t", "batch-conversation": "/m/local/t/t", "batch-worker": "/m/local/t/t/workers/w", links: "/m/local/t/t", review: "/m/local/t/t/changes", worker: "/m/local/t/t/workers/w", working: "/m/local/t/t/workers/w2", coordinator: "/m/local/t/t/workers/cortex", conversation: "/m/local/t/t", settings: "/settings/app/appearance", board: "/m/local/p/p/board" };
 history.replaceState(null, "", VIEW[selectedView] ?? VIEW.worker);
-render(() => <Workspace port={selectedView === "worker-attempts" ? createRealPort({ transport: attemptMachine(query.has("runningRetry")).transport, actorId: "owner", registry: true }) : port} shell={phoneShell ? { kind: "phone", machine: () => ({name: "Development", state: "connected", path: "direct", lastConnectedAt: null}), openMachines: () => {}, openSettings: () => {}, retry: () => {}, attach: () => {} } : undefined} openResultTarget={selectedView === "links" ? async () => { throw new Error("Native opening is not available in this fixture."); } : undefined} />, document.getElementById("root")!);
-(window as any).fixture = { emit };
+const attemptFixture = selectedView === "worker-attempts" ? attemptMachine(query.has("runningRetry"), query.has("compact")) : null;
+const activityReads = { facts: 0, workerRows: 0, verificationRows: 0, detailCalls: 0 };
+const attemptTransport = attemptFixture && {
+  ...attemptFixture.transport,
+  async request(operation: string, message: unknown) {
+    const reply = await attemptFixture.transport.request(operation, message);
+    if (operation === "machine.call") {
+      const { op, params } = message as {op: string; params?: { workerId?: string; verificationRun?: unknown }};
+      if (op === "product.facts") {
+        const bundle = (reply as {result?: {workers?: Worker[]; product?: {tasks?: Record<string, {verificationCommands?: Activity[]}>}}}).result;
+        activityReads.facts++;
+        activityReads.workerRows += (bundle?.workers ?? []).reduce((n, worker) => n + worker.activity.length, 0);
+        activityReads.verificationRows += Object.values(bundle?.product?.tasks ?? {}).reduce((n, task) => n + (task.verificationCommands?.length ?? 0), 0);
+      } else if (op === "workers" && (params?.workerId || params?.verificationRun)) activityReads.detailCalls++;
+    }
+    return reply;
+  },
+};
+render(() => <Workspace port={attemptTransport ? createRealPort({ transport: attemptTransport, actorId: "owner", registry: true }) : port} shell={phoneShell ? { kind: "phone", machine: () => ({name: "Development", state: "connected", path: "direct", lastConnectedAt: null}), openMachines: () => {}, openSettings: () => {}, retry: () => {}, attach: () => {} } : undefined} openResultTarget={selectedView === "links" ? async () => { throw new Error("Native opening is not available in this fixture."); } : undefined} />, document.getElementById("root")!);
+(window as any).fixture = { emit, activityReads };
