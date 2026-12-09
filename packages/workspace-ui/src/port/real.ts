@@ -1303,9 +1303,16 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   // Cache row sizes when a page is incorporated, never while a view is being closed.
   const rowBytes = new WeakMap<HistoryRow, number>();
   const arrayBytes = new WeakMap<HistoryRow[], number>();
+  /** A row's weight in memory without serializing it: two bytes per character of every text field, plus a per-field overhead.
+   *  Only the bound it is compared with matters, never an exact size. */
+  const estimateBytes = (row: HistoryRow) => {
+    let bytes = 64;
+    for (const value of Object.values(row)) bytes += typeof value === "string" ? 2 * value.length + 16 : value && typeof value === "object" ? 2 * JSON.stringify(value).length : 16;
+    return bytes;
+  };
   const sizeRow = (row: HistoryRow) => {
     let bytes = rowBytes.get(row);
-    if (bytes === undefined) { bytes = 2 * JSON.stringify(row).length; rowBytes.set(row, bytes); }
+    if (bytes === undefined) { bytes = estimateBytes(row); rowBytes.set(row, bytes); }
     return bytes;
   };
   const sizeRows = (rows: HistoryRow[]) => {
@@ -1465,11 +1472,13 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     };
   };
   const firstWindow = () => Math.max(1, options.firstWindow?.() ?? firstWindowEntries());
+  const sparseTails = new Set<string>();
   async function readLatest(projectId: string, taskId: string, current: () => boolean, first?: (page: HistoryWindow) => Promise<void>): Promise<HistoryWindow> {
     if (backward()) {
       try {
         const description = nativeSnapshots.get(projectId)?.items.find(t => t.taskId === taskId)?.description ?? "";
-        const screen = firstWindow(), normalLimit = Math.min(HISTORY_PAGE_ROWS, screen);
+        // A tail seen to be sparse (mostly service events and hidden worker rows) is read in full-size pages from the start.
+        const screen = firstWindow(), normalLimit = sparseTails.has(taskId) ? HISTORY_PAGE_ROWS : Math.min(HISTORY_PAGE_ROWS, screen);
         const normalPages = Math.ceil(HISTORY_FIRST_ROWS / normalLimit);
         let rows: HistoryRow[] = [], anchors: PageAnchor[] = [], seen = new Set<string>(), bytes = 0;
         let probeRows: HistoryRow[] = [], reading: ReturnType<typeof firstWindowReading> | undefined;
@@ -1517,6 +1526,18 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
             if (reply) break;
           } else if ((reply || !orderedConversations && !cut) && count >= screen) {
             break;
+          } else if (!reply && page >= 1 && orderedConversations && limit < HISTORY_PAGE_ROWS && count < screen && probeRows.length * 2 < (page + 1) * limit) {
+            // Two pages returned under half of the rows asked for: the tail is service events, not conversation. Switch to
+            // full-size pages now rather than after every small page of the first window has been read.
+            lookingForReply = true;
+            pages = HISTORY_REPLY_PAGES;
+            sparseTails.add(taskId);
+            if (sparseTails.size > 128) sparseTails.delete(sparseTails.values().next().value!);
+            limit = HISTORY_PAGE_ROWS;
+            page = -1;
+            rows = []; anchors = []; seen = new Set<string>(); bytes = 0;
+            probeRows = []; reading = undefined; probeDirty = true;
+            earlier = null; decisionRevision = undefined;
           } else if (page + 1 === pages && !reply && (cut || orderedConversations &&
               (rows.length < (page + 1) * limit || rows.some(row => row.kind !== "user")))) {
             lookingForReply = true;

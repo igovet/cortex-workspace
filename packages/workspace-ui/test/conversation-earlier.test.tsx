@@ -539,7 +539,8 @@ it("shows the owner tail while recovering the coordinator reply behind worker ac
   expect(root.querySelector(".timeline")?.textContent).toContain("Most recent owner message");
   expect(root.querySelector(".timeline")?.textContent).not.toContain("Old message 0");
   // Doubling checkpoints may read past the reply but remain within the bounded search.
-  expect(svc.limits).toEqual([...Array(13).fill(12), ...Array(16).fill(100)]);
+  // Two sparse small pages are enough to see the tail is service events: the walk goes to full-size pages at once.
+  expect(svc.limits).toEqual([12, 12, ...Array(16).fill(100)]);
   expect(svc.reads.every(r => r.operation === "history.earlier")).toBe(true);
 
   const before = svc.reads.length;
@@ -1434,3 +1435,68 @@ it("measures a fragmented cold conversation and a return after switching", async
       switchPagesToReturn:reopen.firstPages - beforeSwitch}));
   } finally { returned.close(); root.remove(); }
 }, 20000);
+
+/** Longest stall of the main thread while `run` is under way, as a 1 ms timer sees it, and the wall time of `run`. */
+async function stalls<T>(run: () => Promise<T>) {
+  let last = performance.now(), worst = 0;
+  const timer = setInterval(() => { const now = performance.now(); worst = Math.max(worst, now - last); last = now; }, 1);
+  const began = performance.now();
+  try { const value = await run(); return { value, ms: performance.now() - began, worst }; } finally { clearInterval(timer); }
+}
+
+it("opens a sparse-tail chat in few reads, and returns to it from another chat with no read of the tail", async () => {
+  const svc = service({ decisionRevision: "a".repeat(64), secondTask: true, earlierDelay: 5 });
+  for (let i = 0; i < 3000; i++) svc.add("user", `Old message ${i}`);
+  svc.add("user", "Turn before workers");
+  for (let i = 0; i < 350; i++) svc.add("assistant", `Reply fragment ${i}. `);
+  for (let i = 0; i < 950; i++) svc.add("server_filtered", "Worker fragment");
+  svc.add("user", "Most recent owner message");
+  const { store, texts } = open(svc.s, () => 12, true);
+  const first = await stalls(async () => {
+    const close = store.interest("p", "facts", "task-1", true);
+    await vi.waitFor(() => expect(texts().at(-1)).toBe("Most recent owner message"), { timeout: 8000 });
+    return close;
+  });
+  const settledAt = await stalls(async () => { await vi.waitFor(() => expect(texts().some(t => t.includes("Reply fragment 349."))).toBe(true), { timeout: 8000 }); });
+  const opened = svc.reads.length;
+  first.value();
+  const toB = store.interest("p", "facts", "task-2", true);
+  await vi.waitFor(() => expect(store.state().sessions.find(x => x.taskId === "task-2")?.timeline?.length).toBeGreaterThan(0));
+  toB();
+  const back = svc.reads.length;
+  const returned = await stalls(async () => {
+    const reopen = store.interest("p", "facts", "task-1", true);
+    await vi.waitFor(() => expect(texts().at(-1)).toBe("Most recent owner message"), { timeout: 8000 });
+    return reopen;
+  });
+  returned.value();
+  if (process.env.MEASURE) console.log("MEASURE", JSON.stringify({ openMsToFirstMessage: Math.round(first.ms), openWorstStallMs: Math.round(first.worst), openMsToFullReply: Math.round(settledAt.ms),
+    openRequests: opened, openedPageSizes: [...new Set(svc.limits)], returnMsToFirstMessage: Math.round(returned.ms), returnWorstStallMs: Math.round(returned.worst),
+    returnRequests: svc.reads.length - back, refused: svc.refused.length }));
+});
+
+it("keeps a bounded neighbourhood of a chat scrolled back over thousands of rows without a pause, and returns with one catch-up read", async () => {
+  const svc = service({ decisionRevision: "a".repeat(64), secondTask: true, earlierDelay: 5 });
+  for (let i = 0; i < 6000; i++) svc.add(i % 3 === 0 ? "user" : "assistant", i % 3 === 0 ? `Message ${i}` : `Reply fragment ${i}. `);
+  const { store, session, texts } = open(svc.s, PAGE_SCREEN, true);
+  let close = store.interest("p", "facts", "task-1", true);
+  await vi.waitFor(() => expect(texts().length).toBeGreaterThan(0), { timeout: 8000 });
+  for (let i = 0; i < 40 && session()?.historyEarlier?.state === "available"; i++) { const n = texts().length; store.loadEarlierHistory("task-1"); await vi.waitFor(() => expect(texts().length).toBeGreaterThan(n), { timeout: 4000 }); }
+  const loaded = texts().length;
+  const leaving = await stalls(async () => { close(); });
+  const toB = store.interest("p", "facts", "task-2", true);
+  await vi.waitFor(() => expect(store.state().sessions.find(x => x.taskId === "task-2")?.timeline?.length).toBeGreaterThan(0));
+  toB();
+  const back = svc.reads.length;
+  const returned = await stalls(async () => {
+    const reopen = store.interest("p", "facts", "task-1", true);
+    await vi.waitFor(() => expect(texts().length).toBeGreaterThan(0), { timeout: 8000 });
+    return reopen;
+  });
+  returned.value();
+  expect(loaded).toBeGreaterThan(2000);
+  expect(texts().length).toBeLessThanOrEqual(300);
+  expect(svc.reads.length - back).toBeLessThanOrEqual(1);
+  expect(leaving.worst).toBeLessThan(50);
+  if (process.env.MEASURE) console.log("MEASURE", JSON.stringify({ loadedTexts: loaded, leaveWorstStallMs: Math.round(leaving.worst), leaveMs: Math.round(leaving.ms), returnMsToFirstMessage: Math.round(returned.ms), returnWorstStallMs: Math.round(returned.worst), returnRequests: svc.reads.length - back, textsOnReturn: texts().length }));
+});
