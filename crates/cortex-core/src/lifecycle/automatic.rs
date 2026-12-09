@@ -809,7 +809,8 @@ pub(super) fn infrastructure_stop(
 ) -> CoreResult<Option<&'static str>> {
     let attempt = attempt_start(db, task)?;
     let owner_paused: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='OWNER_TASK_PAUSED' AND id>?)",
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='OWNER_TASK_PAUSED' AND id>?
+           AND coalesce(json_extract(payload_json,'$.initiator'),'owner')='owner')",
         (task, attempt),
         |r| r.get(0),
     )?;

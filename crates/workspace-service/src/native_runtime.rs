@@ -193,6 +193,7 @@ pub fn worker_ending_facts(
     )?;
     let paused: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events p WHERE p.task_id=?1 AND p.type='OWNER_TASK_PAUSED'
+         AND coalesce(json_extract(p.payload_json,'$.initiator'),'owner')='owner'
          AND p.id>coalesce((SELECT min(id) FROM runtime_events WHERE task_id=?1 AND type='NATIVE_ATTEMPT_DELIVERY'
             AND json_extract(payload_json,'$.attempt')=?2),
           (SELECT max(id) FROM runtime_events WHERE task_id=?1)))",
@@ -3246,6 +3247,16 @@ impl Runtime {
             for job in jobs {
                 let _ = job.await;
             }
+        }
+        // The live workers have ended and their copies are retained. Record what each
+        // changed so the replacement after the restart continues from it. Bounded: a
+        // slow observation never delays the stop; the replacement observes the copy
+        // itself when no stop-time record exists.
+        let checkpoint = self.host.executor.write(|db| {
+            cortex_core::worker_checkpoint::record_running_tx(db, "service_stop")
+        });
+        if let Ok(pending) = checkpoint {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pending).await;
         }
     }
 }

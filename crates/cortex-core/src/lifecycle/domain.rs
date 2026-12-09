@@ -732,6 +732,36 @@ pub fn pause_version_tx(db: &Transaction<'_>, task: &str) -> CoreResult<i64> {
         )?,
     })
 }
+/// Who caused a pause or resume. Every runtime event is written with the actor
+/// `runtime`, so the initiator is recorded in the event payload: an owner pause must
+/// stay distinguishable from one the runtime recorded around a service stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseInitiator {
+    /// The owner paused or resumed through Workspace or the incoming ACP client.
+    Owner,
+    /// The runtime created the task paused (for example a pull resolver).
+    Runtime,
+    /// A service stop or package upgrade recorded the pause around its stop.
+    ServiceStop,
+}
+impl PauseInitiator {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Runtime => "runtime",
+            Self::ServiceStop => "service_stop",
+        }
+    }
+    /// Pauses recorded by stop/upgrade tooling carry a `service-stop:` or
+    /// `owner-upgrade-pause` request key; every other keyed pause is the owner's.
+    pub fn for_key(key: &str) -> Self {
+        if key.starts_with("service-stop:") || key.starts_with("owner-upgrade-pause") {
+            Self::ServiceStop
+        } else {
+            Self::Owner
+        }
+    }
+}
 /// Called only by the authenticated owner adapter, not model dispatch.
 /// An urgent pause ignores stale displayed content; resume requires its exact version.
 pub fn owner_pause_tx(
@@ -741,6 +771,25 @@ pub fn owner_pause_tx(
     key: &str,
     resume: bool,
     expected_version: i64,
+) -> CoreResult<Value> {
+    owner_pause_as_tx(
+        db,
+        task,
+        owner,
+        key,
+        resume,
+        expected_version,
+        PauseInitiator::for_key(key),
+    )
+}
+pub fn owner_pause_as_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    owner: &OwnerEpoch,
+    key: &str,
+    resume: bool,
+    expected_version: i64,
+    initiator: PauseInitiator,
 ) -> CoreResult<Value> {
     ownership::check_tx(db, task, owner)?;
     request_tx(
@@ -815,7 +864,8 @@ pub fn owner_pause_tx(
                     db,
                     task,
                     "OWNER_TASK_RESUMED",
-                    json!({"state":target,"questionIds":saved["questionIds"],"barrier":barrier}),
+                    json!({"state":target,"questionIds":saved["questionIds"],"barrier":barrier,
+                        "initiator":initiator.as_str()}),
                 )?;
                 (
                     target,
@@ -856,7 +906,8 @@ pub fn owner_pause_tx(
                     task,
                     "OWNER_TASK_PAUSED",
                     json!({"previous":before,"resumeState":resume_state,
-                "blocker":blocker,"questionIds":questions,"waitIds":ids}),
+                "blocker":blocker,"questionIds":questions,"waitIds":ids,
+                "initiator":initiator.as_str()}),
                 )?;
                 (TaskState::Paused, blocker)
             };

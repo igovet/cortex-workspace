@@ -28,6 +28,7 @@ pub mod strategy;
 #[doc(hidden)]
 pub mod test_observations;
 pub mod visual_evidence;
+pub mod worker_checkpoint;
 pub mod workspace;
 pub use error::{CoreError, CoreResult};
 pub use store::{OpenMode, ProjectKey, Store, StoreChannel};

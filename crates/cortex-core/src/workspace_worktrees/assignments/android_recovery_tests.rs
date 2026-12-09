@@ -410,14 +410,33 @@ fn same_revision_retry_rebinds_only_a_confirmed_predecessor_checkout() {
         fs::remove_file(&file)?;
         fs::write(&file, "interrupted work\n")?;
 
+        // A vanished process (`worker_lost`) keeps its copy just as a restart does.
+        db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.failure_class','worker_lost')
+            WHERE task_id='fixture' AND type='ASSIGNMENT_RETRIED'", [])?;
         let RetryCheckout::Ready(predecessor, epoch, checkpoint) =
             retry_checkout_checkpoint(db, "fixture", 1, "first")? else {
             panic!("expected the observed checkout to be ready");
         };
+        // The replacement's brief names the worker's own changes in the kept copy.
+        let carried = crate::worker_checkpoint::continuation(db, "fixture", 1, "first")?
+            .expect("the retained copy's changes are carried");
+        assert_eq!(carried["resumes_assignment"], "a1");
+        assert_eq!(carried["changes_in_your_copy"]["available"], true);
+        assert_eq!(carried["changes_in_your_copy"]["summary"]["files"][0]["path"], "alpha.txt");
         db.execute("UPDATE runtime_nodes SET status='running',assignment_ref='successor'
             WHERE task_id='fixture' AND node_id='first'", [])?;
         rebind_checkpoint(db, "fixture", 1, "first", &predecessor, "successor", epoch, &checkpoint)?;
         assert_eq!(root_on(db, "fixture", "successor")?.as_deref(), Some(checkout.path()));
+        // A service stop records each running worker's changes before the restart.
+        assert_eq!(crate::worker_checkpoint::record_running_tx(db, "service_stop")?, 1);
+        assert_eq!(crate::worker_checkpoint::record_running_tx(db, "service_stop")?, 1);
+        assert_eq!(db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id='fixture' AND type='ASSIGNMENT_CHECKPOINT_RECORDED'
+              AND json_extract(payload_json,'$.assignment_ref')='successor'
+              AND json_extract(payload_json,'$.reason')='service_stop'
+              AND json_extract(payload_json,'$.changes.summary.files[0].path')='alpha.txt'",
+            [], |row| row.get::<_, i64>(0),
+        )?, 1, "recorded once per assignment and reason");
         Ok(())
     }).unwrap();
     assert_eq!(

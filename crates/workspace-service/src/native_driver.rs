@@ -165,6 +165,13 @@ pub(crate) fn assignment_brief(
     if !retained_dependencies.is_empty() {
         item["retained_dependency_results"] = json!(retained_dependencies);
     }
+    if stage == "execution" {
+        if let Some(checkpoint) =
+            cortex_core::worker_checkpoint::continuation(db, task, revision, node)?
+        {
+            item["recovery_checkpoint"] = checkpoint;
+        }
+    }
     if let Some(answer) = lifecycle::obstacles::retry_decision_answer(db, task, node, revision)? {
         item["owner_decision_answer"] = json!(answer);
     }

@@ -629,6 +629,40 @@ engine's token use during one turn is reported only when the prompt ends, so no
 per-turn token budget can be enforced; the call, repetition and silence bounds
 stand in for it.
 
+### Continuing an interrupted worker
+
+When a worker attempt ends for an infrastructure reason (an owner pause, a
+service stop or restart, a vanished process, an engine or transport fault) and the
+node is retried, the replacement continues the same work instead of starting over.
+The runtime keeps the worker's isolated copy for `runtime_restart`, `owner_paused`
+and `worker_lost` retries (after the predecessor's process, channel and capacity
+are confirmed gone) and rebinds it to the replacement. The replacement's assignment
+brief carries `recovery_checkpoint`, built only from recorded state:
+`completed_commands` with their recorded exit or signal (never their output),
+`unsettled_commands` that have no recorded outcome, the count of recorded file
+operations, `reports_already_read`, a bounded summary of the changes in the kept
+copy (`changes_in_your_copy`, from `ASSIGNMENT_CHECKPOINT_RECORDED`), the recorded
+ending, and the rule not to rerun a command listed as completed. A second
+interruption keeps the earlier attempts' commands. A quality failure (a refused
+result, a degenerate turn) carries no checkpoint.
+
+The checkpoint is a new session with a runtime-built brief. It is not a provider
+session resume. Bundled `codex-acp` 2.6.0 and `claude-agent-acp` 0.107.0 advertise
+`loadSession`, but the native client does not call `session/load`, because the
+provider's saved transcript is not part of Cortex's recorded state and a replayed
+session would repeat the very commands the checkpoint records. Required reports
+must be read again by the replacement attempt; the result check binds reads to one
+attempt.
+
+A service stop records the checkpoint of each running worker after the workers have
+ended and before the store closes (`ASSIGNMENT_CHECKPOINT_RECORDED` with
+`reason: service_stop`; bounded to 2 seconds, after which the replacement observes
+its copy itself). `OWNER_TASK_PAUSED` and `OWNER_TASK_RESUMED` carry
+`initiator`: `owner` (Workspace or the incoming client), `runtime` (a task created
+paused) or `service_stop` (a pause recorded with a `service-stop:` or
+`owner-upgrade-pause` key). Only an `owner` pause classes an attempt ending as
+`owner_paused`; events from before the field was added count as the owner's.
+
 ### Service restarts
 
 A service restart is infrastructure, never the model's failure. When recovery

@@ -808,6 +808,50 @@ fn neutralize_filters(path: &Path, cmd: &mut Command) -> CoreResult<()> {
     Ok(())
 }
 
+/// A bounded, content-free summary of what a worker has changed in its isolated
+/// copy: changed paths with their status and added/removed line counts. Observation
+/// only; it never alters the checkout.
+pub fn change_summary(root: &Path) -> CoreResult<serde_json::Value> {
+    const LIMIT: usize = 60;
+    let mut status = git(root);
+    status.args(["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+    neutralize_filters(root, &mut status)?;
+    let raw = checked(&mut status)?;
+    let mut counts = std::collections::BTreeMap::new();
+    let mut numstat = git(root);
+    numstat.args(["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", "HEAD"]);
+    neutralize_filters(root, &mut numstat)?;
+    if let Ok(out) = checked(&mut numstat) {
+        // `added\tremoved\tpath\0`; renames use an empty path and two following fields.
+        for record in out.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let text = String::from_utf8_lossy(record);
+            let mut parts = text.splitn(3, '\t');
+            if let (Some(added), Some(removed), Some(path)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                counts.insert(path.to_owned(), (added.to_owned(), removed.to_owned()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    for record in raw.split(|b| *b == 0).filter(|r| r.len() > 3) {
+        total += 1;
+        if files.len() >= LIMIT {
+            continue;
+        }
+        let code = String::from_utf8_lossy(&record[..2]).trim().to_owned();
+        let path = String::from_utf8_lossy(&record[3..]).into_owned();
+        let mut item = serde_json::json!({"path":path,"status":code});
+        if let Some((added, removed)) = counts.get(&path) {
+            item["added"] = serde_json::json!(added);
+            item["removed"] = serde_json::json!(removed);
+        }
+        files.push(item);
+    }
+    Ok(serde_json::json!({"changed_files":total,"files":files,"clipped":total>files.len()}))
+}
+
 impl Worktree {
     fn remove_empty_registration(&self, logical: &Path, witness: &Witness) -> CoreResult<()> {
         // Git's non-forced worktree removal treats absent tracked files as

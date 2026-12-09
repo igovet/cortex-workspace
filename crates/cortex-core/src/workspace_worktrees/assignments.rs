@@ -1201,7 +1201,7 @@ fn retry_bound_assignment(
            AND cap.assignment_ref=w.assignment_ref AND cap.kind='worker'
          WHERE w.task_id=?1 AND w.revision=?2 AND w.node_id=?3 AND w.state='bound'
            AND json_extract(retry.payload_json,'$.previous_assignment')=w.assignment_ref
-           AND (json_extract(retry.payload_json,'$.failure_class')='runtime_restart'
+           AND (json_extract(retry.payload_json,'$.failure_class') IN ('runtime_restart','owner_paused','worker_lost')
                 OR json_extract(retry.payload_json,'$.obstacle_retry')=1)
            AND EXISTS(SELECT 1 FROM runtime_events bound JOIN runtime_events created
              ON created.task_id=w.task_id AND created.id<bound.id AND created.actor='runtime'
@@ -1227,6 +1227,37 @@ fn retry_bound_assignment(
     ).optional()?)
 }
 
+/// Every running execution worker's bound checkout: `(task, revision, node,
+/// assignment, path)`. Observation input for stop-time checkpoints; it neither
+/// verifies nor changes the checkout.
+pub fn running_worker_checkouts(
+    db: &Connection,
+) -> CoreResult<Vec<(String, i64, String, String, std::path::PathBuf)>> {
+    if !installed(db)? {
+        return Ok(Vec::new());
+    }
+    let rows = db
+        .prepare(
+            "SELECT n.task_id,n.revision,n.node_id,n.assignment_ref,w.plan_json
+             FROM runtime_nodes n JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
+             JOIN assignment_worktrees w ON w.task_id=n.task_id AND w.revision=n.revision
+               AND w.assignment_ref=n.assignment_ref AND w.state='bound'
+             WHERE n.status='running' AND n.stage='execution' AND n.result_json IS NULL
+               AND n.assignment_ref IS NOT NULL",
+        )?
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for (task, revision, node, assignment, plan) in rows {
+        if let Ok(worktree) = serde_json::from_str::<Worktree>(&plan) {
+            out.push((task, revision, node, assignment, worktree.path));
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) enum RetryCheckout {
     Absent,
     Blocked,
@@ -1248,10 +1279,24 @@ pub(crate) fn retry_checkout_checkpoint(
     let checkpoint =
         checkpoint_checkout(db, task, revision, node, &assignment, epoch).and_then(|checkout| {
             let checkout = checkout.ok_or(CoreError::Refused("assignment_worktree_stale"))?;
-            checkpoint_observation(&checkout)
+            let observed = checkpoint_observation(&checkout)?;
+            Ok((checkout.path.clone(), observed))
         });
     let reason = match checkpoint {
-        Ok(checkpoint) => return Ok(RetryCheckout::Ready(assignment, epoch, checkpoint)),
+        Ok((path, checkpoint)) => {
+            // The worker's own changes stay in this copy for the replacement; record what
+            // they are so its brief names them (once per assignment, observation only).
+            crate::worker_checkpoint::record_changes_tx(
+                db,
+                task,
+                revision,
+                node,
+                &assignment,
+                &path,
+                "worker_replaced",
+            )?;
+            return Ok(RetryCheckout::Ready(assignment, epoch, checkpoint));
+        }
         Err(CoreError::Refused(reason)) => reason,
         Err(CoreError::Io(_)) => "worktree_unavailable",
         Err(error) => return Err(error),

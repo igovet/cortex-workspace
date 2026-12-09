@@ -9,7 +9,7 @@ pub mod assignments;
 #[path = "workspace_worktree_git.rs"]
 mod checkout;
 pub(super) use checkout::observe_sprint_checkout_base;
-pub use checkout::Worktree;
+pub use checkout::{change_summary, Worktree};
 pub(crate) use checkout::{check_project_branch, plan, plan_existing, Witness};
 
 pub(crate) const SCHEMA: &str = r#"

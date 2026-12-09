@@ -1165,7 +1165,8 @@ fn admit_native_start(
                 return refuse("invalid_pull_resolver");
             }
             crate::lifecycle::event_tx(db, &task, "WORKSPACE_PULL_RESOLVER", json!({"request":request}))?;
-            crate::lifecycle::domain::owner_pause_tx(db, &task, &owner, request, false, 0)?;
+            crate::lifecycle::domain::owner_pause_as_tx(db, &task, &owner, request, false, 0,
+                crate::lifecycle::domain::PauseInitiator::Runtime)?;
         }
         if let Some(settings) = &saved {
             let session: String = db.query_row("SELECT acp_session_id FROM workspace_executions WHERE execution_id=?",
