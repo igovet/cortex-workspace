@@ -252,6 +252,52 @@ fn own_writes_unchanged(
     }
     Ok(true)
 }
+/// The recorded own writes of a project-folder task whose current content differs from
+/// what the task wrote (changed, removed or unreadable), at most `limit` plus the exact
+/// count. Used only to tell the owner which of the task's files someone else changed.
+pub(super) fn own_files_changed(
+    store: &cortex_core::Store,
+    project: &str,
+    task: &str,
+    root: &std::path::Path,
+    limit: usize,
+) -> CoreResult<(Vec<String>, usize)> {
+    store.read(|db| {
+        let Some(runtime): Option<String> = db
+            .query_row(
+                "SELECT e.runtime_task_id FROM workspace_tasks t JOIN workspace_executions e ON e.execution_id=t.execution_id WHERE t.project_id=? AND t.task_id=?",
+                (project, task),
+                |r| r.get(0),
+            )
+            .ok()
+        else {
+            return Ok((Vec::new(), 0));
+        };
+        let mut q = db.prepare(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_RECONCILED') ORDER BY id LIMIT 1001",
+        )?;
+        let mut written = std::collections::BTreeMap::new();
+        for raw in q
+            .query_map([&runtime], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        {
+            let value: Value = serde_json::from_str(&raw)?;
+            if let (Some(path), Some(sha)) = (value["path"].as_str(), value["sha256"].as_str()) {
+                written.insert(path.to_owned(), sha.to_owned());
+            }
+        }
+        let changed: Vec<String> = written
+            .into_iter()
+            .filter(|(path, sha)| {
+                !matches!(safe_bytes(root, path, 64 * 1024 * 1024),
+                    Ok(data) if &format!("{:x}", Sha256::digest(&data)) == sha)
+            })
+            .map(|(path, _)| path)
+            .collect();
+        let count = changed.len();
+        Ok((changed.into_iter().take(limit).collect(), count))
+    })
+}
 /// Whether the files this task recorded writing still hold what it wrote, for the
 /// commit/finish staleness check of a project-folder task (other writers are ignored).
 pub(super) fn own_files_intact(

@@ -152,6 +152,27 @@ async fn commit_source(plan: &Plan<'_>, git: &mut Git) -> Result<()> {
         }
     }
 }
+/// Most foreign paths named on the record; the count is always exact.
+const FOREIGN_LISTED: usize = 50;
+/// Uncommitted paths in the checkout that are not among the task's own pending paths:
+/// the other writers' work this commit leaves untouched. `None` when Git cannot list them.
+async fn foreign_paths(plan: &Plan<'_>, git: &mut Git) -> Option<(Vec<String>, usize)> {
+    let mut dirty = std::collections::BTreeSet::new();
+    for args in [
+        &["diff", "--name-only", "-z", "HEAD"][..],
+        &["ls-files", "--others", "--exclude-standard", "-z"][..],
+    ] {
+        let out = git.out(plan.path, args).await.ok()?;
+        dirty.extend(
+            out.split('\0')
+                .filter(|s| !s.is_empty() && !RESERVED.contains(&s.split('/').next().unwrap_or("")))
+                .filter(|s| !plan.pending_paths.iter().any(|own| own == s))
+                .map(str::to_owned),
+        );
+    }
+    let count = dirty.len();
+    Some((dirty.into_iter().take(FOREIGN_LISTED).collect(), count))
+}
 fn done(record: &mut Value, method: &str, plan: &Plan<'_>, source_head: &str) {
     record["status"] = json!("done");
     record["work"] = json!("merged");
@@ -185,19 +206,32 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
         let branch = git.out(path, &["branch", "--show-current"]).await?;
         let observed =
             crate::machine::legacy_source::capture(path).map_err(crate::machine::context::core)?;
-        if branch.trim() != plan.target
-            || (observed.as_deref() != product["tasks"][plan.task]["acceptedRevision"].as_str()
-                && !crate::machine::integration::own_files_intact_since_acceptance(
-                    plan.root,
-                    plan.project,
-                    plan.task,
-                    &product["tasks"][plan.task],
-                    path,
-                )?)
-        {
+        if branch.trim() != plan.target {
             return Err(refuse(
                 "workspace_drift",
                 "The checkout changed before automatic finish. No commit was attempted.",
+            ));
+        }
+        // Changes to other paths are another writer's work and do not matter; only the
+        // task's own files must still hold what it wrote.
+        if observed.as_deref() != product["tasks"][plan.task]["acceptedRevision"].as_str()
+            && !crate::machine::integration::own_files_intact_since_acceptance(
+                plan.root,
+                plan.project,
+                plan.task,
+                &product["tasks"][plan.task],
+                path,
+            )?
+        {
+            return Err(refuse(
+                "workspace_drift",
+                crate::machine::integration::own_files_changed_reason(
+                    plan.root,
+                    plan.project,
+                    plan.task,
+                    path,
+                    "The checkout changed before automatic finish. No commit was attempted.",
+                ),
             ));
         }
         if plan.verified_no_effect
@@ -224,6 +258,13 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
         let source_head = git.out(path, &["rev-parse", "HEAD"]).await?;
         return pull_request(plan, product, source_head.trim(), git).await;
     }
+    // Paths other writers left uncommitted in this folder. The commit names only the task's
+    // own paths, so these stay as they are; the set is kept on the record for audit.
+    let tolerated = if plan.method == "commit" && !plan.already_landed {
+        foreign_paths(plan, git).await
+    } else {
+        None
+    };
     if !plan.already_landed && !(plan.owned_worktree && plan.method == "squash") {
         commit_source(plan, git).await?;
     }
@@ -256,6 +297,10 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
             plan,
             &source_head,
         );
+        if let Some((paths, count)) = tolerated.filter(|(_, count)| *count > 0) {
+            product["tasks"][plan.task]["integration"]["toleratedForeignPaths"] =
+                json!({"count":count,"paths":paths,"truncated":count > paths.len()});
+        }
         save(plan, product)?;
         return Ok(json!({"done":true}));
     }

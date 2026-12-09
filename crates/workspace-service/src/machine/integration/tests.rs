@@ -2065,6 +2065,12 @@ async fn foreign_changes_after_acceptance_do_not_block_the_commit_of_the_tasks_o
         "a.txt"
     );
     assert_eq!(git(&env.root, &["status", "--porcelain"]), "?? foreign.txt");
+    // The tolerated foreign set is auditable on the record.
+    let saved = super::super::native::product(&env.state, "p1").unwrap();
+    let tolerated = &saved["tasks"]["t1"]["integration"]["toleratedForeignPaths"];
+    assert_eq!(tolerated["count"], 1, "{saved}");
+    assert_eq!(tolerated["paths"], json!(["foreign.txt"]));
+    assert_eq!(tolerated["truncated"], false);
 }
 
 #[tokio::test]
@@ -2086,6 +2092,11 @@ async fn a_foreign_change_to_the_tasks_own_file_after_acceptance_still_blocks_th
         "{error:?}"
     );
     assert_eq!(git(&env.root, &["log", "-1", "--format=%s"]), "Base");
+    assert!(
+        error.code != "workspace_drift"
+            || error.message.contains("a.txt") && error.message.contains("changed by someone else"),
+        "{error:?}"
+    );
 }
 
 /// A member of a shared sprint worktree finishes onto the sprint branch (its record's

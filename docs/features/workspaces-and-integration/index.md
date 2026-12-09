@@ -38,6 +38,18 @@ send precise proposals for the shared paths to their writer.
 
 Automatic and Hybrid sprints can start independent ready members together in the
 project folder or a shared sprint worktree.
+
+A task that writes in the shared project folder is judged by its own write set,
+never by the whole tree. Changes to other paths (another task's or the owner's
+uncommitted work) neither invalidate its review and verification binding nor
+block Automatic finish. Automatic finish and Commit stage and commit only the
+task's own pending paths (an exact-path commit) and leave every other change in
+the tree untouched; the finished task's integration record keeps the foreign
+paths it left uncommitted (`toleratedForeignPaths`: exact count, at most 50
+names). A change to one of the task's own recorded files, an unreadable state
+or a failed listing still blocks with `workspace_drift`, and the reason names
+which of the task's files someone else changed. This applies to Manual
+Commit as well; it is not specific to Automatic.
 The runtime binds the admitted executions to their sprint, the exact draft
 roster and, when available, the clean local target branch and commit. Eligible
 writers use their own assignment worktrees against that common base. The

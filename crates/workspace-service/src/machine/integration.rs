@@ -126,6 +126,38 @@ pub(super) fn own_files_intact_since_acceptance(
     )
     .map_err(context::core)
 }
+/// The owner-facing reason a project-folder task's own files no longer match, naming the
+/// files (a bounded list) when the record can say which; otherwise `lead` alone.
+pub(super) fn own_files_changed_reason(
+    root: &Path,
+    project: &str,
+    task: &str,
+    path: &Path,
+    lead: &str,
+) -> String {
+    let named = context::open(root, OpenMode::LiveReadOnly)
+        .ok()
+        .flatten()
+        .and_then(|store| {
+            super::task_facts_work::own_files_changed(&store, project, task, path, 5).ok()
+        })
+        .filter(|(paths, _)| !paths.is_empty());
+    match named {
+        Some((paths, count)) => {
+            let more = count.saturating_sub(paths.len());
+            format!(
+                "{lead} Files this task wrote were changed by someone else: {}{}.",
+                paths.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            )
+        }
+        None => lead.to_owned(),
+    }
+}
 /// The task's current runtime result, bound to the `digest` the owner reviewed: only a
 /// completed execution (no worker still running, nothing paused or failed) whose
 /// evidence still matches. `incomplete` is what the owner reads otherwise.
@@ -717,7 +749,13 @@ async fn integrate(
         {
             return Err(refuse(
                 "workspace_drift",
-                "Files changed after acceptance. Rerun checks and accept the new result.",
+                own_files_changed_reason(
+                    root,
+                    project,
+                    task,
+                    &path,
+                    "Files changed after acceptance. Rerun checks and accept the new result.",
+                ),
             ));
         }
     }
