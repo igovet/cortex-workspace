@@ -157,6 +157,27 @@ export const stoppedAt = (m: SessionModel) => {
 /** Whether work is going on right now: the task runs or a worker still does. A task that waits for an answer with nothing
  *  running is waiting for the owner, and says so wherever its state shows, never "Working". */
 export const workingNow = (m: SessionModel) => m.running.length > 0 || (m.view.task.status === "working" && !m.view.waitFact);
+
+/** Observed runtime phases in which an actor (coordinator, worker, independent reviewer, verification) is doing work. */
+const ACTIVE_PHASES = new Set(["planning", "execution", "review", "verification", "finalizing"]);
+const NOT_RUNNING = new Set<string>(["draft", "done", "closed_unverified", "paused", "stopping", "failed", "cancelled"]);
+/** Whether a live actor works right now, from any fact: a running worker, a working task, or the runtime's newer observed
+ *  active phase (a later snapshot than the status or the hold that still says waiting). A wait or hold banner at the bottom
+ *  of the conversation must never show while this is true; the strip says who works instead. */
+export const actorWorking = (m: SessionModel) => !m.view.unknown && !m.view.task.archive && (workingNow(m)
+  || (m.view.task.process === "live" && !!m.view.task.observedPhase && ACTIVE_PHASES.has(m.view.task.observedPhase)
+    && !NOT_RUNNING.has(m.view.task.status) && !m.view.waitFact));
+/** Who works, in words, for the live strip: the running workers, else the phase's actor, else the coordinator. */
+export const actorLine = (m: SessionModel) => {
+  if (m.running.length) return coordinatorLine(m);
+  switch (m.view.task.observedPhase) {
+    case "review": return "Independent review is running…";
+    case "verification": return "Verification is running…";
+    case "finalizing": return "Finishing the task…";
+    case "planning": return "The coordinator is planning…";
+    default: return coordinatorLine(m);
+  }
+};
 /** The Conversation's live line, which speaks for the coordinator alone: while workers run it waits for them, and a worker's own
  *  step (its command, edit or read) is read on that worker's page, never here. */
 // Legacy servers and retained roles may not send a label.

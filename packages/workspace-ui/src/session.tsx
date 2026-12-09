@@ -21,7 +21,7 @@ import { inConflict, mergeControls, repoOf, sentence, stale, taskCheckout } from
 import type { Route } from "./router";
 import { age, attemptsSpentOn, automaticFinishTarget, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
 import { inTask } from "./status-text";
-import { dispatchFace, dispatchReason, attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, type SessionModel } from "./session-model";
+import { dispatchFace, dispatchReason, attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, actorWorking, actorLine, type SessionModel } from "./session-model";
 import { externalWaiters } from "./session-model";
 import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, type StreamMemory, WaitingIndicator, WorkingIndicator } from "./worker";
 import { TaskOwnerActions } from "./owner-actions";
@@ -663,7 +663,7 @@ const ASK_AGENT_TEXT = "Try again from the recorded state. Finish every unfinish
 export function OwnerHoldCard(props: { m: SessionModel; route: TaskRoute }) {
   const ws = useWs();
   const view = () => props.m.view;
-  const hold = () => props.m.open.length || workingNow(props.m) ? null : ownerHold(view());
+  const hold = () => props.m.open.length || actorWorking(props.m) ? null : ownerHold(view());
   // allowedAt acknowledges the offer; it does not identify a different offer. The queue can
   // replace the actions under the same holdId (for example with Close only after a refused repair).
   const holdKey = (h: OwnerHold) => JSON.stringify([view().id, h.source, h.sprintId, h.holdId ?? view().task.executionId, h.code, h.reason, h.actions]);
@@ -768,7 +768,7 @@ export function OwnerHoldCard(props: { m: SessionModel; route: TaskRoute }) {
  */
 export function DeadEndCard(props: { m: SessionModel }) {
   const ws = useWs();
-  const text = () => props.m.open.length || workingNow(props.m) || ownerHold(props.m.view)?.nextActor === "owner" || props.m.mode === "unconfirmed"
+  const text = () => props.m.open.length || actorWorking(props.m) || ownerHold(props.m.view)?.nextActor === "owner" || props.m.mode === "unconfirmed"
     || props.m.view.task.warnings?.includes("owner_question_authoring_pending") ? null : reviewDeadEnd(props.m.view.task);
   const blocked = () => closeBlocked(props.m);
   return <Show when={text()}>{t => <section class="chat-review-hold" aria-label="Your decision is needed">
@@ -916,7 +916,7 @@ function ConversationStatus(props: { m: SessionModel; stranded: boolean; questio
   return <>
     <For each={external()}>{w => <ExternalWaitLine wait={w.externalWait!} />}</For>
     <Show when={ownerWaiting()} fallback={<Show when={showFiles()} fallback={<Show when={!recovery() && !external().length}>
-      <Show when={model().view.waitFact && !model().running.length} fallback={<Show when={workingNow(model())}><WorkingIndicator text={coordinatorLine(model())} /></Show>}>
+      <Show when={model().view.waitFact && !model().running.length} fallback={<Show when={actorWorking(model())}><WorkingIndicator text={actorLine(model())} /></Show>}>
         <div class="ws-working ws-waiting" role="status"><I n="hourglass" s={12} class="st-warn" /><span>{model().view.waitFact?.text}</span></div>
       </Show>
     </Show>}>

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptySession, emptyWorkspace, mapProjectSlice, type AutomaticContinuation, type AutomaticQueue, type PortCapabilities, type QueryResults, type Worker, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { attemptsSpentOn, buildIndex, refusalLine, refusalReason, reviewDeadEnd, sideWord, stopReason } from "../src/selectors";
-import { attemptsByNode, sessionModel, stateChip, workerState } from "../src/session-model";
+import { actorLine, actorWorking, attemptsByNode, sessionModel, stateChip, workerState } from "../src/session-model";
 import { GENERIC_STATUS, inTask, plainReason } from "../src/status-text";
 import { createRealPort } from "../src/port/real";
 import { capabilitiesWire, flush, projection, scriptedPort, scriptedTransport, wireDecision, wireTask, withTask } from "./support";
@@ -381,7 +381,7 @@ describe("a review that cannot be completed", () => {
   it("does not pin a stale dead end while the coordinator is working", async () => {
     await mount(world({ phase: "review", runtimeState: "REVIEWING", executionState: "running",
       automaticContinuation: continuation({ reviewDeadEnd: { item: "README.md", count: 2 } }) }, { automatic: true }));
-    expect(document.body.textContent).toContain("Working…");
+    expect(document.body.textContent).toContain("Independent review is running…");
     expect(document.body.textContent).not.toContain("This review cannot be completed");
     expect(button(document, "See what is needed")).toBeFalsy();
   });
@@ -451,6 +451,32 @@ describe("See what is needed", () => {
     expect(document.querySelector(".chat-review-hold")).toBeNull();
     expect(button(document, "See what is needed")).toBeFalsy();
   });
+  it("hides the hold and the wait line while the coordinator works, and says who works", async () => {
+    await mount(world({ phase: "execution", runtimeState: "EXECUTING", executionState: "running" }, { hold }));
+    expect(document.querySelector(".chat-review-hold")).toBeNull();
+    expect(document.body.textContent).not.toContain("You allowed this");
+    expect(document.querySelector(".ws-working")?.textContent).toContain("Working");
+    expect(document.querySelector(".ws-working")?.textContent).not.toContain("Waiting for you");
+  });
+  it.each([["review", "Independent review is running"], ["verification", "Verification is running"]])(
+    "hides the hold while %s runs without a listed worker and names the actor", async (phase, line) => {
+      await mount(world({ phase, runtimeState: phase === "review" ? "REVIEWING" : "VERIFYING", executionState: "running" }, { hold }));
+      expect(document.querySelector(".chat-review-hold")).toBeNull();
+      expect(document.querySelector(".ws-hold-quiet")).toBeNull();
+      expect(document.body.textContent).toContain(line);
+    });
+  it("hides the hold while a reviewer worker works", async () => {
+    await mount(world({ phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user" }, { hold, workers: [worker({ role: "code-reviewer", status: "working" })] }));
+    expect(document.querySelector(".chat-review-hold")).toBeNull();
+    expect(document.querySelector(".ws-hold-quiet")).toBeNull();
+    const state = world({ phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user" }, { hold, workers: [worker({ role: "code-reviewer", status: "working" })] });
+    expect(actorWorking(model(state))).toBe(true);
+    expect(actorLine(model(state))).toBe("Waiting for Code reviewer…");
+  });
+  it("shows the hold when nothing works", async () => {
+    await mount(world({ phase: "failed", runtimeState: "FAILED", executionState: "failed" }, { hold }));
+    expect(document.querySelector(".chat-review-hold")).toBeTruthy();
+  });
   it("is not offered while an open question hides the card and Answer already leads there", async () => {
     await mount(world({ phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user" }, { hold, decision: true }));
     expect(document.querySelector(".chat-review-hold")).toBeNull();
@@ -502,4 +528,18 @@ it("does not render a Waiting section for long unassigned future steps", async (
   expect(document.querySelector('[aria-label="Waiting"]')).toBeNull();
   expect(document.querySelector(".ws-wait-list")).toBeNull();
   expect(document.body.textContent).toContain("Active worker");
+});
+
+describe("actorWorking", () => {
+  it("is false for a genuine wait with nothing running and for stopped runs", () => {
+    expect(actorWorking(model(world({ phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user" })))).toBe(false);
+    expect(actorWorking(model(world({ phase: "failed", runtimeState: "FAILED", executionState: "failed" })))).toBe(false);
+  });
+  it("is true for a coordinator, review or verification phase and names the actor", () => {
+    for (const [phase, runtimeState, line] of [["execution", "EXECUTING", "Working…"], ["review", "REVIEWING", "Independent review is running…"], ["verification", "VERIFYING", "Verification is running…"]] as const) {
+      const m = model(world({ phase, runtimeState, executionState: "running" }));
+      expect(actorWorking(m)).toBe(true);
+      expect(actorLine(m)).toBe(line);
+    }
+  });
 });
