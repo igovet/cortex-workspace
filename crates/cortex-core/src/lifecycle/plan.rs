@@ -2242,6 +2242,18 @@ pub fn accept_routed_tx(
         // Required verification commands (failed checks, an approved stage that missed the
         // goal) are runtime-owned: a plan that leaves one out gets it appended, never refused.
         let mut canonical = canonical.clone();
+        // Step size belongs to the runtime: fold tiny same-role steps into coherent
+        // deliverables before ownership binding. Nodes of the plan in force stay as
+        // submitted so retained work keeps its node.
+        let submitted_tasks = canonical["tasks"].clone();
+        let merges = {
+            let keep: BTreeSet<String> = plan_in_force(db, task)?
+                .iter()
+                .flat_map(|p| p["tasks"].as_array().cloned().unwrap_or_default())
+                .filter_map(|n| n["id"].as_str().map(str::to_owned))
+                .collect();
+            super::plan_merge::normalize(&mut canonical, &keep)
+        };
         // Outcomes carried forward are bound to the approved review of the plan in force.
         bind_carried_tx(db, task, &mut canonical)?;
         // A producer's typed sprint outputs are runtime-owned deliverables.
@@ -2396,7 +2408,14 @@ pub fn accept_routed_tx(
                 ),
             )?;
         }
-        let mut strategy = crate::strategy::select_plan(db, task, &stored)?;
+        // Depth reflects the work as planned, not the step size the runtime chose.
+        let mut strategy = if merges.is_empty() {
+            crate::strategy::select_plan(db, task, &stored)?
+        } else {
+            let mut planned = stored.clone();
+            planned["tasks"] = submitted_tasks;
+            crate::strategy::select_plan(db, task, &planned)?
+        };
         if escalation.is_some() {
             strategy["consultation"] = json!("scheduled");
         }
@@ -2412,7 +2431,18 @@ pub fn accept_routed_tx(
         if !warnings.is_empty() {
             accepted["scope_warnings"] = json!(warnings);
         }
+        if !merges.is_empty() {
+            accepted["merged_nodes"] = json!(merges);
+        }
         event_tx(db, task, "PLAN_ACCEPTED", accepted)?;
+        if !merges.is_empty() {
+            event_tx(
+                db,
+                task,
+                super::plan_merge::MERGED,
+                json!({"revision":revision,"merges":merges}),
+            )?;
+        }
         if let Some(mut scope) = scope {
             scope["applied_revision"] = json!(revision);
             event_tx(db, task, super::scope_reduction::APPLIED, scope)?;
@@ -2445,6 +2475,9 @@ pub fn accept_routed_tx(
         }
         if !kept_verification.is_empty() {
             reply["verification_kept_by_runtime"] = json!(kept_verification);
+        }
+        if !merges.is_empty() {
+            reply["nodes_merged_by_runtime"] = json!(merges);
         }
         Ok(reply)
     })

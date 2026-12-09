@@ -13,7 +13,7 @@
       "7eb47a96c6a1e8605565738842393dc2de8439ae059c0435a013424caf0e5976",
       "f20a516a2d42b59b1c4d26c5a79f9a47962746b65bde2386a3c757444fbfee82",
       "d6b133ed9657b577407a4306c4066fa46e4a16caabd1e6426a75437cc7ae4798",
-      "0b9abed7f634114cefb12917ffd740ff046368efa0f2e8708c867dcbdd7dee43",
+      "5b534846a0eb1100aa0d9e3497244c852ef3c176124fdeaff66c0b5b80f0b67a",
       "ceecde636a42aea65fb632268d65f08d391d5f30f678ef6c93ac32896d342b36",
       "768f16b111c3f790ab15df16b6348a1291dd9acd84d2446ea11c00929c46b0cc",
       "040480e7997f898d35c6039b3f55f6d841564b8454b93a921ee2cfbe6b1ac64d",
@@ -3068,7 +3068,7 @@
       "name": "read_skill",
       "title": "Read skill"
     },
-    "0b9abed7f634114cefb12917ffd740ff046368efa0f2e8708c867dcbdd7dee43": {
+    "5b534846a0eb1100aa0d9e3497244c852ef3c176124fdeaff66c0b5b80f0b67a": {
       "_meta": {
         "anthropic/alwaysLoad": true
       },
@@ -3165,7 +3165,7 @@
                 "type": "array"
               },
               "tasks": {
-                "description": "Required: 1 to 64 items; [] is rejected. Plan tasks, each a bounded implementation or investigation objective for one specialist role.",
+                "description": "Required: 1 to 64 items; [] is rejected. Plan tasks, each a bounded implementation or investigation objective for one specialist role. Each task is a coherent deliverable that one worker session can finish end to end, not a single edit or file. Split only for independent parallel work (disjoint scope that needs no ordering) or a different role or access class. The runtime merges consecutive or overlapping-scope tasks of the same role into one task at acceptance (at most 3 tasks and 8 scope paths per merged task) and reports it as nodes_merged_by_runtime, so do not plan one task per file or per small step.",
                 "items": {
                   "additionalProperties": false,
                   "description": "Structured fields; use the exact advertised properties.",

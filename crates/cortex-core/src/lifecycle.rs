@@ -20,6 +20,7 @@ pub mod outcome_review;
 mod peer_verification;
 pub mod pinned_checks;
 pub mod plan;
+pub mod plan_merge;
 mod probe_correction;
 pub mod progress;
 pub mod project_release;

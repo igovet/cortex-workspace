@@ -161,7 +161,7 @@ fn owner_scope_selection_recalculates_actions_and_exclusively_bound_checks() {
     use cortex_core::lifecycle::{scope_reduction, skill_proposals, waits};
     let (project, s) = setup();
     let (task, execution) = started(&s, 302);
-    let mut retained = node("keep", "general", &["exclude"]);
+    let mut retained = node("keep", "frontend-dev", &["exclude"]);
     retained["delivers"] = json!(["keep"]);
     let mut excluded = node("exclude", "general", &[]);
     excluded["delivers"] = json!(["exclude"]);
@@ -393,7 +393,7 @@ fn direct_live_scope_reduction_retains_an_independent_completed_result() {
     let (task, execution) = started(&s, 304);
     let mut keep = node("keep", "general", &[]);
     keep["delivers"] = json!(["keep"]);
-    let mut exclude = node("exclude", "general", &[]);
+    let mut exclude = node("exclude", "frontend-dev", &[]);
     exclude["delivers"] = json!(["exclude"]);
     let keep_check = json!(["test", "-f", "src/kept"]);
     let drop_check = json!(["test", "-f", "src/excluded"]);
@@ -507,8 +507,8 @@ fn active_plan_replaces_only_unclaimed_work_and_locks_verification_routing_and_s
     let (_p, s) = setup();
     let (task, execution) = started(&s, 1);
     let proposed = json!({
-        "tasks":[node("claimed", "backend-dev", &[]), node("drop", "backend-dev", &["claimed"]),
-                 node("pending", "backend-dev", &["claimed"]), node("previouslyClaimed", "backend-dev", &["claimed"])],
+        "tasks":[node("claimed", "backend-dev", &[]), node("drop", "frontend-dev", &["claimed"]),
+                 node("pending", "fullstack-dev", &["claimed"]), node("previouslyClaimed", "mobile-dev", &["claimed"])],
         "verification":[["cargo","test"]],
     });
     begin_plan(&s, &task, &proposed);
@@ -581,8 +581,8 @@ fn active_amendment_updates_dependencies_with_live_and_completed_nodes_intact() 
     let (_p, s) = setup();
     let (task, _) = started(&s, 1);
     let proposed = json!({
-        "tasks": [node("done", "backend-dev", &[]), node("live", "backend-dev", &["done"]),
-                  node("omit", "backend-dev", &[]), node("finish", "backend-dev", &["omit"])],
+        "tasks": [node("done", "backend-dev", &[]), node("live", "frontend-dev", &["done"]),
+                  node("omit", "mobile-dev", &[]), node("finish", "fullstack-dev", &["omit"])],
         "verification": [["cargo", "test"]],
     });
     begin_plan(&s, &task, &proposed);
@@ -691,7 +691,7 @@ fn targeted_steering_keeps_completed_work_consent_and_pending_qualification() {
     let (_p, s) = setup();
     let (task, execution) = started(&s, 1);
     let checked = |id: &str, deps: &[&str], delivers: &str| {
-        let mut n = node(id, "general", deps);
+        let mut n = node(id, if deps.is_empty() { "general" } else { "explorer" }, deps);
         n["delivers"] = json!([delivers]);
         n
     };
@@ -848,7 +848,7 @@ fn active_amendment_preserves_dependencies_of_runtime_owned_nodes() {
         &s,
         &task,
         &json!({
-            "tasks":[node("required", "backend-dev", &[]), node("other", "backend-dev", &[])],
+            "tasks":[node("required", "backend-dev", &[]), node("other", "frontend-dev", &[])],
             "verification":[["cargo","test"]],
         }),
     );
@@ -910,7 +910,7 @@ fn active_consultation_plan_preserves_runtime_node_and_gates_new_work() {
             json!({"operation":"escalation_request","revision":0,"proposal":{"reason":"Independent advice"}}))?;
         Ok(())
     }).unwrap();
-    let proposed = json!({"tasks":[node("study", "explorer", &[]), node("followup", "explorer", &["study"])],
+    let proposed = json!({"tasks":[node("study", "explorer", &[]), node("followup", "general", &["study"])],
         "verification":[["cargo","test"]]});
     begin_plan(&s, &task, &proposed);
     s.write(|db| {

@@ -117,6 +117,43 @@ verdicts that were not approvals. The final review still binds every task file a
 still reads every predecessor report; it re-reads only files without a retained
 approval, and judges the cross-node integration.
 
+## Step size
+
+The runtime owns step size. Each worker session re-reads the task capsule and
+reports, so many tiny steps cost more than the work itself. A step is a
+coherent deliverable one worker session can finish, and the `plan_submit`
+`tasks` description tells the coordinator to split only for independent
+parallel work or a different role or access class.
+
+At plan acceptance the runtime normalizes the submitted graph
+deterministically, after validation has passed and before typed outputs are
+bound. It merges two nodes into one when all of these hold:
+
+- they have the same role, read-only flag and routing (`complexity`,
+  `work_kind`, `provider`, `model`);
+- they deliver the same outcomes, or one or both deliver none, so outcomes stay
+  separable for scope reduction, review and completion;
+- their declared paths overlap on a specific path (the root scope `.` does not
+  count), or one strictly feeds the other: the later node depends only on the
+  earlier and nothing else consumes the earlier;
+- neither carries required reports, visual evidence or a test-first marker;
+- no other dependency path connects them (the merge never creates a cycle), and
+  their typed outputs do not collide.
+
+A merged node keeps the upstream id, the union of scope paths, `delivers`,
+typed outputs and competencies, the union of outside dependencies, and the
+objectives in order. It stands for at most 3 submitted nodes and 8 scope
+paths, so merging never builds a giant node. Independent nodes with disjoint
+paths stay parallel, nodes of different roles or access classes never merge,
+and a node id of the plan in force is never merged, so retained work keeps its
+node. Review and verification are runtime-owned and are never merged away.
+
+The merge is recorded: the `PLAN_NODES_MERGED` event and `merged_nodes` in
+`PLAN_ACCEPTED` name each merged node and the submitted ids it replaced, and
+the `plan_submit` reply carries `nodes_merged_by_runtime`. Depth (Fast,
+Collaborative, Deep) is chosen from the plan as submitted, not from the merged
+graph.
+
 ## Risk-based review
 
 A coordinator plan can contain up to 64 steps. Scheduling counts these steps

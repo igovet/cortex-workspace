@@ -44,7 +44,7 @@ fn deep_plan_risk_does_not_request_a_consultant() {
             .map(|i| {
                 json!({
                     "id":format!("work{i}"),"role":"backend-dev","objective":"Proceed",
-                    "complexity":complexity,"dependencies":[],"scope":[scope]
+                    "complexity":complexity,"dependencies":[],"scope":[format!("{scope}.{i}")]
                 })
             })
             .collect();
@@ -213,6 +213,7 @@ fn worker_failure_replan_keeps_thirteen_accepted_reports_for_fresh_review() {
         })
         .collect();
     tasks[12]["dependencies"] = json!(["independent_11"]);
+    tasks[12]["role"] = json!("backend-dev");
     tasks.push(
         json!({"id":"blocked","role":"general","objective":"Implement the final part",
         "scope":["src/final.rs"],"dependencies":["independent_12"]}),
