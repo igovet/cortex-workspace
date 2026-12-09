@@ -219,7 +219,7 @@ function RemotePlanRead(props: {
     const plan = await props.read?.(props.taskId);
     if (!plan || plan.revision !== props.revision) throw new Error("Plan revision changed.");
     return plan;
-  }, () => false, () => `${props.done}:${assignments()}`);
+  }, () => false, () => `${props.done}:${assignments()}`, () => JSON.stringify(["plan", props.taskId, props.revision]));
   return <ActivityRead read={read} label="Loading plan…" failure="Plan could not be loaded.">{props.children}</ActivityRead>;
 }
 

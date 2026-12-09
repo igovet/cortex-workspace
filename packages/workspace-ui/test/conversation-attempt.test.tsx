@@ -188,7 +188,7 @@ it("requests worker and verification detail only while open, ignores a closed re
   toggle.click(); resolve(); await wait();
   expect(row.textContent).toContain("src/sync/retry.rs");
   expect(row.textContent).not.toContain("tests/retry.rs");
-  expect(reads()).toHaveLength(5);
+  expect(reads()).toHaveLength(4); // re-expanding the unchanged attempt is served from the bounded cache
   const verify = verification.querySelector<HTMLButtonElement>(".attempt-toggle")!;
   verify.click();
   expect(verification.querySelector('[aria-busy="true"]')).not.toBeNull();
@@ -196,11 +196,42 @@ it("requests worker and verification detail only while open, ignores a closed re
   expect(verification.textContent).toContain("npm run verify");
   verify.click();
   expect(verification.querySelector(".attempt-evidence")).toBeNull();
-  verify.click(); resolve(); await wait();
-  expect(reads()).toHaveLength(7);
+  verify.click(); await wait();
+  expect(verification.textContent).toContain("npm run verify");
+  expect(reads()).toHaveLength(5);
   service.gate.read = undefined;
   row.querySelector<HTMLAnchorElement>(".attempt-worker-link")!.click(); await wait();
   expect(document.querySelector(".dock-worker-detail")?.textContent).toContain("Edited 1 file and ran 1 command");
+});
+
+it("shows a skeleton on expand, serves an unchanged re-expand from the cache, and reads again once the attempt changes", async () => {
+  const service = attemptMachine(true, true);
+  let resolve!: () => void;
+  service.gate.read = () => new Promise<void>(yes => { resolve = yes; });
+  await mount(service);
+  const reads = () => service.calls.filter(call => call.operation === "machine.call" && (call.message as {op: string}).op === "workers");
+  const row = attempts()[1];
+  const toggle = row.querySelector<HTMLButtonElement>(".attempt-toggle")!;
+  const nodes = () => document.getElementsByTagName("*").length;
+  const collapsed = nodes();
+  expect(reads()).toHaveLength(0);
+  toggle.click();
+  expect(row.querySelector('[aria-busy="true"]')).not.toBeNull();
+  expect(row.textContent).not.toContain("src/sync/retry.rs");
+  resolve(); await wait();
+  expect(row.textContent).toContain("src/sync/retry.rs");
+  const expandedNodes = nodes();
+  expect(reads()).toHaveLength(1);
+  toggle.click(); await wait();
+  expect(row.querySelector(".attempt-evidence")).toBeNull();
+  expect(nodes()).toBeLessThan(expandedNodes);
+  expect(nodes() - collapsed).toBeLessThanOrEqual(5);
+  console.info("Attempt expand:", JSON.stringify({ collapsedNodes: collapsed, expandedNodes, reads: reads().length }));
+  service.gate.read = undefined;
+  service.workers[0].status = "completed";
+  toggle.click(); await wait();
+  expect(row.textContent).toContain("src/sync/retry.rs");
+  expect(reads().length).toBeGreaterThan(1);
 });
 
 it("refreshes only the expanded running worker and stops refreshing on collapse", async () => {

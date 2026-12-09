@@ -28,19 +28,41 @@ function editOf(item: Activity) {
   return { path, label, diff, failed };
 }
 
-/** Owned by the expanded body. Keep the last snapshot on refresh and discard late replies on close. */
-export function createActivityRead<T>(read: () => Promise<T>, live: () => boolean, version: () => unknown) {
+const READ_CACHE_LIMIT = 24;
+type CachedRead = { version: string; value: unknown };
+const readCaches = new WeakMap<object, Map<string, CachedRead>>();
+
+/**
+ * Owned by the expanded body: it mounts on expand and is disposed on collapse, so a collapsed block holds no data, no timer and no
+ * subscription. Keep the last snapshot on refresh and discard late replies on close. A small per-store cache keyed by `cacheKey`
+ * and stamped with `version` makes re-expanding an unchanged block instant; a running block still re-reads.
+ */
+export function createActivityRead<T>(read: () => Promise<T>, live: () => boolean, version: () => unknown, cacheKey?: () => string | undefined) {
+  const ws = useWs();
+  const cache = (() => { let c = readCaches.get(ws.store); if (!c) readCaches.set(ws.store, c = new Map()); return c; })();
+  const stamp = () => { try { return JSON.stringify(version()) ?? ""; } catch { return ""; } };
   const [detail, setDetail] = createSignal<T>();
   const [error, setError] = createSignal(false);
   let disposed = false, reading = false, queued = false;
+  const key = cacheKey?.();
+  const hit = key === undefined ? undefined : cache.get(key);
+  const fresh = !!hit && hit.version === stamp();
+  if (hit) { cache.delete(key!); cache.set(key!, hit); setDetail(() => hit.value as T); }
   const load = async (afterCurrent = false) => {
     if (disposed) return;
     if (reading) { queued ||= afterCurrent; return; }
     reading = true;
     setError(false);
+    const at = stamp();
     try {
       const value = await read();
-      if (!disposed) setDetail(() => value);
+      if (!disposed) {
+        setDetail(() => value);
+        if (key !== undefined) {
+          cache.delete(key); cache.set(key, { version: at, value });
+          while (cache.size > READ_CACHE_LIMIT) cache.delete(cache.keys().next().value!);
+        }
+      }
     } catch { if (!disposed) setError(true); }
     finally {
       reading = false;
@@ -48,7 +70,7 @@ export function createActivityRead<T>(read: () => Promise<T>, live: () => boolea
     }
   };
   onMount(() => {
-    void load();
+    if (!fresh || live()) void load();
     const timer = setInterval(() => { if (live() && !error()) void load(); }, 4000);
     onCleanup(() => clearInterval(timer));
   });
@@ -76,7 +98,8 @@ function DeferredAttempt(props: { row: Dispatch; taskId: string; worker?: Worker
       throw new Error("Worker attempt unavailable.");
     return worker;
   }, () => props.worker?.status === "working" || props.worker?.status === "waiting_you",
-    () => props.worker?.status ?? props.row.terminalStatus);
+    () => props.worker?.status ?? props.row.terminalStatus,
+    () => JSON.stringify(["attempt", props.taskId, props.row.workerId, props.row.attemptId]));
   return <ActivityRead read={read}>{worker => <AttemptEvidence w={worker()} state={props.state} scope={props.row.id} />}</ActivityRead>;
 }
 
@@ -197,7 +220,8 @@ function DeferredVerification(props: {summary: VerificationRunSummary; taskId: s
   const ws = useWs();
   const fetchPage = (cursor?: string) => ws.store.readVerificationRun!(props.taskId, props.summary.runId, cursor);
   const read = createActivityRead(() => fetchPage(), () => props.summary.state === "running",
-    () => JSON.stringify([props.summary.count, props.summary.state]));
+    () => JSON.stringify([props.summary.count, props.summary.state]),
+    () => JSON.stringify(["verification", props.taskId, props.summary.runId]));
   const [pages, setPages] = createSignal<Activity[]>([]);
   const [cursor, setCursor] = createSignal<string | null>();
   const next = () => cursor() === undefined ? read.detail()?.nextCursor : cursor();
