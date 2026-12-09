@@ -14,7 +14,7 @@
 //! (every file's metadata). A failed or oversized listing, a nested checkout, or
 //! too many changed paths records `changed_paths_complete: false` with the reason:
 //! the review of that task then requires every changed file and binds the whole
-//! checkout, as before. A read-only command, or one that provably never started,
+//! checkout, as before; the review packet names the reason. A read-only command, or one that provably never started,
 //! records an empty, complete list without listing anything.
 //!
 //! The limit is exact: a path changed and restored to the same status record and
@@ -37,8 +37,10 @@ use std::{
 const PATH_LIMIT: usize = 200_000;
 /// Bytes of one `git status` listing; a longer one is not kept.
 const OUTPUT_LIMIT: usize = 64 << 20;
-/// Changed paths recorded for one command; more make its record incomplete.
-pub(crate) const CHANGED_LIMIT: usize = 5_000;
+/// Changed paths recorded for one command or turn; more make its record incomplete.
+/// It equals what a review can bind by the task's own files, so a record that fits
+/// here never forces the whole-checkout binding by size alone.
+pub(crate) const CHANGED_LIMIT: usize = cortex_core::lifecycle::reconciliation::REVIEW_BINDING_FILES;
 /// Bytes hashed for the files one observation binds; past it a file is identified
 /// by its metadata (including ctime, which restoring an mtime cannot reset).
 const BINDING_BYTES: u64 = 256 << 20;
@@ -942,5 +944,54 @@ mod tests {
         assert!(states["src/lib.rs"].starts_with("file:"));
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&plain).unwrap();
+    }
+
+    /// Two tasks share a folder: a command writes its files and build output while
+    /// another task writes elsewhere. The command's own files stay its binding and a
+    /// foreign file outside the window never enters it; a path both wrote stays bound
+    /// to the command, so that overlap still invalidates the binding.
+    #[tokio::test]
+    async fn a_parallel_tasks_files_stay_outside_a_commands_binding() {
+        let root = repository("parallel");
+        std::fs::write(root.join("foreign.txt"), "someone else's, before").unwrap();
+        let before = snapshot(root.clone()).await;
+        // The command writes its file and ignored build output.
+        std::fs::write(root.join("src/lib.rs"), "fn b() {}").unwrap();
+        std::fs::write(root.join("target/debug/out"), "o").unwrap();
+        let after = snapshot(root.clone()).await;
+        let r = record(&before, &after);
+        assert_eq!(r["changed_paths_complete"], true, "{r}");
+        assert_eq!(paths(&r), ["src/lib.rs"], "ignored output is not a change");
+        let own: BTreeSet<String> = paths(&r).into_iter().collect();
+        let digest = |own: &BTreeSet<String>| {
+            let mut snapshot = completion::EvidenceSnapshot::default();
+            snapshot.task_files = identify(&root, own.clone());
+            completion::task_files_digest(&own.iter().cloned().collect::<Vec<_>>(), &snapshot)
+                .unwrap()
+        };
+        let bound = digest(&own);
+        // Another task edits its own file later: the binding is unchanged.
+        std::fs::write(root.join("foreign.txt"), "edited again").unwrap();
+        std::fs::write(root.join("other.txt"), "new foreign file").unwrap();
+        assert_eq!(digest(&own), bound);
+        // Another task edits a path the command wrote: the binding changes.
+        std::fs::write(root.join("src/lib.rs"), "fn c() {}").unwrap();
+        assert_ne!(digest(&own), bound);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A change set that a review can bind (up to its bound) is recorded in full;
+    /// only a larger one makes the record incomplete, naming why.
+    #[test]
+    fn a_large_change_set_is_recorded_up_to_the_binding_bound() {
+        let listing = |n: usize, hash: u64| -> Snapshot {
+            Ok((0..n).map(|i| (format!("gen/f{i}.rs"), hash)).collect())
+        };
+        let r = record(&listing(0, 0), &listing(CHANGED_LIMIT, 1));
+        assert_eq!(r["changed_paths_complete"], true);
+        assert_eq!(paths(&r).len(), CHANGED_LIMIT);
+        let r = record(&listing(0, 0), &listing(CHANGED_LIMIT + 1, 1));
+        assert_eq!(r["changed_paths_complete"], false);
+        assert_eq!(r["changed_paths_reason"], "too_many_changed_paths");
     }
 }

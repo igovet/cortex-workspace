@@ -50,6 +50,21 @@ names). A change to one of the task's own recorded files, an unreadable state
 or a failed listing still blocks with `workspace_drift`, and the reason names
 which of the task's files someone else changed. This applies to Manual
 Commit as well; it is not specific to Automatic.
+
+The task's own paths come from the paths each of its commands and writing turns
+changed between a dirty-file listing before and after it (tracked and untracked
+files, never Git-ignored build output such as `target/` or `node_modules/`), plus
+its write receipts. A path another task changed during the same window cannot be
+told apart and stays bound to the command (an overlap invalidates; paths outside
+the window never do). Up to 20,000 paths bind individually. The review binds the
+whole checkout only when a record is genuinely unknown: a command recovered
+after a restart without its listing (`outcome_unknown`,
+`settled_without_listing`), a writing turn that ended without a reply while its
+engine was still alive (`turn_outcome_unknown`; a turn whose engine process had
+exited is complete), a failed or nested-checkout listing, or more than 20,000
+changed paths. A review invalidated by drift records on
+`VERIFICATION_REVISION_CHANGED` what it bound (`binding`) and a plain-language
+`why`.
 The runtime binds the admitted executions to their sprint, the exact draft
 roster and, when available, the clean local target branch and commit. Eligible
 writers use their own assignment worktrees against that common base. The

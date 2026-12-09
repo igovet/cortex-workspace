@@ -3652,9 +3652,18 @@ impl SessionDriver {
                     Ok(true)
                 ));
         let record = if valid_checkout {
+            // A turn without a reply is only unknown while its engine can still write.
+            // Once the engine process was observed to exit (before the listing below),
+            // that listing is the turn's complete change set.
+            let engine_gone = !ended
+                && tokio::time::timeout(std::time::Duration::from_millis(50), self.engine.exited())
+                    .await
+                    .is_ok();
             let after = crate::native_change_set::snapshot(self.policy.root.clone()).await;
             let mut observed = crate::native_change_set::record(&window.before, &after);
-            if !ended && observed["changed_paths_complete"] == true {
+            if engine_gone && observed["changed_paths_complete"] == true {
+                observed["changed_paths_source"] = json!("listing_after_engine_exit");
+            } else if !ended && observed["changed_paths_complete"] == true {
                 observed["changed_paths_complete"] = json!(false);
                 observed["changed_paths_source"] = json!("partial_listing");
                 observed["changed_paths_reason"] = json!("turn_outcome_unknown");

@@ -1525,13 +1525,47 @@ pub fn review_changed_checkout_tx(
     if reviewed == current {
         return refuse("verification_revision_unchanged");
     }
-    event_tx(
-        db,
-        task,
-        "VERIFICATION_REVISION_CHANGED",
-        json!({"review_event":review_event,"reviewed_digest":reviewed,"observed_digest":current}),
-    )?;
+    // Name what the review bound, so an owner can tell a change to the task's own
+    // files from a whole-checkout binding that another actor's change invalidated.
+    let packet: Option<String> = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.binding') FROM runtime_events
+             WHERE task_id=? AND type='REVIEW_PACKET' AND id<=? ORDER BY id DESC LIMIT 1",
+            (task, review_event),
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let bound: Value = packet
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    let mut changed = json!({"review_event":review_event,"reviewed_digest":reviewed,"observed_digest":current,
+        "binding":{"kind":bound["kind"],"reason":bound["reason"]},
+        "why":if bound["kind"] == "task_files" {
+            "A file this task's review bound changed after the review."
+        } else if let Some(reason) = bound["reason"].as_str() {
+            checkout_binding_why(reason)
+        } else {
+            "The review bound the whole checkout, so any change in it, including another task's, invalidated it."
+        }});
+    if bound["kind"] != "task_files" && bound["reason"].is_null() {
+        changed["binding"]["reason"] = json!("not_recorded");
+    }
+    event_tx(db, task, "VERIFICATION_REVISION_CHANGED", changed)?;
     schedule_review_tx(db, task, snapshot, true)
+}
+
+/// Owner-facing cause of a whole-checkout review binding, from the packet's reason code.
+fn checkout_binding_why(reason: &str) -> &'static str {
+    match reason {
+        "turn_outcome_unknown" => "A writing turn ended without a reply and its engine may still have been writing, so its changes are unknown and the review bound the whole checkout.",
+        "outcome_unknown" | "settled_without_listing" => "A command's outcome was recovered without a record of the files it changed, so the review bound the whole checkout.",
+        "too_many_changed_paths" | "too_many_paths" | "too_many_task_files" => "The task changed more files than a review can bind individually, so it bound the whole checkout.",
+        "command_without_change_record" | "turn_without_change_record" => "A command or turn of an earlier build kept no record of the files it changed, so the review bound the whole checkout.",
+        "effects_unconfirmed" => "An effect of this task was not confirmed, so the review bound the whole checkout.",
+        "nested_checkout" | "listing_failed" => "The checkout's changes could not be listed, so the review bound the whole checkout.",
+        _ => "The review bound the whole checkout because the task's changes could not be fully attributed.",
+    }
 }
 
 fn schedule_review_tx(
