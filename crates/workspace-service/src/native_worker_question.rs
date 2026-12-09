@@ -429,6 +429,10 @@ impl CorePolicy {
             .iter()
             .map(|item| item["topic"].as_str().map(str::to_owned))
             .collect::<Vec<_>>();
+        let technical = items
+            .iter()
+            .map(|item| item["decision_kind"] == "technical")
+            .collect::<Vec<_>>();
         let forms = items
             .iter()
             .map(|item| {
@@ -448,7 +452,7 @@ impl CorePolicy {
 
         let c = self.credential.clone();
         let expected = channel.clone();
-        let source = (forms.clone(), topics.clone(), key.clone());
+        let source = (forms.clone(), topics.clone(), key.clone(), technical);
         let (receipt, mediation) = receive(
             self.executor
                 .write(move |db| {
@@ -456,7 +460,7 @@ impl CorePolicy {
                     if !same(&current, &expected) {
                         return Err(CoreError::Refused("channel_identity_changed"));
                     }
-                    let (forms, topics, key) = source;
+                    let (forms, topics, key, technical) = source;
                     if let Some(result) = waits::question_replay_tx(
                         db,
                         &current.task,
@@ -513,6 +517,17 @@ impl CorePolicy {
                             forms: &forms,
                             topics: &topics,
                         },
+                    )? {
+                        return Ok((Some(reply(result)), None));
+                    }
+                    if let Some(result) = waits::decide_worker_technical_tx(
+                        db,
+                        &current.task,
+                        &c.channel_id,
+                        &key,
+                        &forms,
+                        &topics,
+                        &technical,
                     )? {
                         return Ok((Some(reply(result)), None));
                     }

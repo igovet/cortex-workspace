@@ -413,7 +413,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             });
             let kind = json!({
                 "type":"string","enum":["technical"],
-                "description":"Optional. Set technical only for a purely technical or process choice (for example whether to run a full test suite, retry, keep both versions of a conflicting file or re-route work) that the runtime may decide for you. Give a recommended option: the runtime applies it without asking the owner, records the decision and its reason as an event the owner sees, and returns it to you; only the other questions of a batch are asked, together. Omit it for product or scope decisions, and never set it for credentials, deletion, sudo, paid or production actions, Cortex private state or any owner consent: such a question is always asked."
+                "description":"Optional. Use technical, with a recommended option, whenever the choice is purely technical or process and you can name the safe default (for example whether to run a full test suite, retry, keep both versions of a conflicting file, re-route work or pick between equivalent implementations): the runtime applies your recommendation without asking the owner, records the decision and its reason as an event the owner sees, and returns it to you; only the other questions of a batch are asked, together. This is the default for technical choices, because every owner question costs the owner waiting time. Omit it only for product or scope decisions, and never set it for credentials, deletion, sudo, paid or production actions, Cortex private state or any owner consent: such a question is always asked."
             });
             schema["properties"]["decision_kind"] = kind.clone();
             if let Some(items) = schema["properties"]["questions"]["items"]["properties"].as_object_mut() {
@@ -430,6 +430,19 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                 {"required":["skill_proposal"]},{"required":["owner_action"]}
             ]}});
             schema["else"] = normal;
+        }
+    }
+    if role == "worker" {
+        if let Some(question) = tools.iter_mut().find(|t| t["name"] == "ask_question") {
+            let kind = json!({
+                "type":"string","enum":["technical"],
+                "description":"Optional. Set technical, with a recommended option, for a purely technical or process choice that you can settle yourself (for example whether to run a full test suite, retry, keep both versions of a conflicting file or pick between equivalent implementations): the runtime applies your recommendation without asking, records the decision as an event the owner sees, and returns it to you. Every worker question reaches your coordinator before the owner; a technical question the runtime may not decide (its wording touches consent or safety) is consulted there first. Omit it for product or scope decisions, and never set it for credentials, deletion, sudo, paid or production actions, Cortex private state or any owner consent: such a question is always asked."
+            });
+            let schema = &mut question["inputSchema"];
+            schema["properties"]["decision_kind"] = kind.clone();
+            if let Some(items) = schema["properties"]["questions"]["items"]["properties"].as_object_mut() {
+                items.insert("decision_kind".to_owned(), kind);
+            }
         }
     }
     if stage == Some("review") {

@@ -614,34 +614,11 @@ pub fn request(
 /// coordinator's recommendation, instead of asking the owner.
 pub const TECHNICAL_DECIDED: &str = "OWNER_QUESTION_DECIDED_BY_RUNTIME";
 
-/// Wording of a consent or product decision: such a question is never decided
-/// for the owner, whatever the coordinator declared.
-const SAFETY_WORDS: &[&str] = &[
-    "sudo", "password", "credential", "secret", "token", "api key", "private key", "delet",
-    "erase", "wipe", "destroy", "force-push", "force push", "production", "deploy", "release",
-    "paid", "billing", "payment", "purchase", "consent", "permission", "authoriz", ".cortex",
-    "парол", "учётн", "учетн", "секрет", "токен", "удал", "платн", "продакш", "выкат", "согласи", "разрешени",
-];
-
 fn technical_default(form: &Value, asked: &super::waits::QuestionForm) -> Option<(usize, String)> {
     if form["decision_kind"] != "technical" {
         return None;
     }
-    let mut text = asked.question.to_lowercase();
-    if let Some(description) = &asked.description {
-        text.push(' ');
-        text.push_str(&description.to_lowercase());
-    }
-    for option in &asked.options {
-        text.push(' ');
-        text.push_str(&option.to_string().to_lowercase());
-    }
-    if SAFETY_WORDS.iter().any(|word| text.contains(word)) {
-        return None;
-    }
-    let position = super::waits::recommended_position(&asked.options)?;
-    let label = super::waits::option_label(asked.options.get(position - 1)?)?;
-    Some((position, label.to_owned()))
+    super::waits::technical_choice(asked)
 }
 pub fn record_decision(
     db: &Transaction<'_>,

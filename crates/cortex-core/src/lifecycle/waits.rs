@@ -393,6 +393,83 @@ pub fn recommended_options(
     Ok(options)
 }
 
+/// Wording of a consent or product decision: such a question is never decided
+/// for the owner, whatever its author declared. Shared by the coordinator and
+/// worker question paths.
+const SAFETY_WORDS: &[&str] = &[
+    "sudo", "password", "credential", "secret", "token", "api key", "private key", "delet",
+    "erase", "wipe", "destroy", "force-push", "force push", "production", "deploy", "release",
+    "paid", "billing", "payment", "purchase", "consent", "permission", "authoriz", ".cortex",
+    "парол", "учётн", "учетн", "секрет", "токен", "удал", "платн", "продакш", "выкат", "согласи", "разрешени",
+];
+
+/// The option the runtime may apply for a question declared technical: its
+/// recommended one, unless the question, description or an option carries
+/// safety wording or there is no recommendation.
+pub(super) fn technical_choice(asked: &QuestionForm) -> Option<(usize, String)> {
+    let mut text = asked.question.to_lowercase();
+    if let Some(description) = &asked.description {
+        text.push(' ');
+        text.push_str(&description.to_lowercase());
+    }
+    for option in &asked.options {
+        text.push(' ');
+        text.push_str(&option.to_string().to_lowercase());
+    }
+    if SAFETY_WORDS.iter().any(|word| text.contains(word)) {
+        return None;
+    }
+    let position = recommended_position(&asked.options)?;
+    let label = option_label(asked.options.get(position - 1)?)?;
+    Some((position, label.to_owned()))
+}
+
+/// A worker question whose every member is declared technical and passes the
+/// shared guard is decided with its recommended options and recorded as
+/// `OWNER_QUESTION_DECIDED_BY_RUNTIME`; otherwise `None` and the question takes
+/// the coordinator consultation. The receipt is bound to the request key.
+pub fn decide_worker_technical_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    key: &str,
+    forms: &[QuestionForm],
+    topics: &[Option<String>],
+    technical: &[bool],
+) -> CoreResult<Option<Value>> {
+    if forms.is_empty() || technical.len() != forms.len() || !technical.iter().all(|t| *t) {
+        return Ok(None);
+    }
+    let choices = forms.iter().map(technical_choice).collect::<Option<Vec<_>>>();
+    let Some(choices) = choices else {
+        return Ok(None);
+    };
+    let payload = question_payload(forms, topics);
+    request_tx(db, task, channel, key, "ask_question", &payload, || {
+        let automatic = super::automatic::enabled(db, task)?;
+        let (_, revision) = domain::task_tx(db, task)?;
+        let mut answers = Vec::new();
+        for ((form, topic), (position, label)) in forms.iter().zip(topics).zip(choices) {
+            event_tx(
+                db,
+                task,
+                super::skill_proposals::TECHNICAL_DECIDED,
+                json!({"question":form.question,"topic":topic,
+                    "options":form.options.iter().filter_map(option_label).collect::<Vec<_>>(),
+                    "chosen":label,"chosen_position":position,"decision_kind":"technical",
+                    "reason":"technical_decision_recommended_option","automatic":automatic,
+                    "revision":revision,"request_key":key,"decided_by":"runtime","asked_by":"worker"}),
+            )?;
+            answers.push(json!({"question":form.question,"answer":label,
+                "decided_by":"runtime","reason":"technical_decision_recommended_option"}));
+        }
+        Ok(json!({"status":"decided_by_runtime","complete":true,"answers":answers,
+            "answer_source":"runtime",
+            "next":"These technical decisions were applied with your recommended options and recorded for the owner. Continue the work from them; do not ask again."}))
+    })
+    .map(Some)
+}
+
 pub(super) fn recommended_position(options: &[Value]) -> Option<usize> {
     options
         .iter()
