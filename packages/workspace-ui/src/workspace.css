@@ -89,7 +89,7 @@ html:not([data-keyboard]) [data-placed-focus] { --focus-line: 1px solid var(--fg
  * The bar exists only while the work is pending, so it runs only then. It moves by transform and fades by opacity alone,
  * so each frame is a compositor change, never layout or paint.
  */
-[data-busy], .btn[aria-busy="true"] { position: relative; cursor: default; }
+[data-busy], .btn[aria-busy="true"] { position: relative; }
 [data-busy]::after, .btn[aria-busy="true"]::after { content: ""; position: absolute; left: 6px; right: 6px; bottom: 3px; height: 2px; border-radius: 1px; pointer-events: none; opacity: 0;
   background: currentColor; transform: scaleX(.3); will-change: transform; animation: ws-busy-in 1ms linear 150ms forwards, ws-busy-run .9s ease-in-out 150ms infinite alternate; }
 @keyframes ws-busy-in { to { opacity: .7; } }
@@ -708,8 +708,19 @@ button, a[href], summary, select, label, input[type="button"], input[type="submi
 [role="button"], [role="tab"], [role="option"], [role="menuitem"], [role="treeitem"], [role="switch"], [role="checkbox"], [role="radio"], [role="link"],
 .card, .ws-pointer, .ws-tr, .pt-row, .ws-node, [draggable="true"] { cursor: pointer; }
 input:not([type]), input[type="text"], input[type="search"], input[type="password"], input[type="email"], input[type="number"], input[type="url"], textarea, [contenteditable="true"] { cursor: text; }
-button:disabled, input:disabled, select:disabled, textarea:disabled, [aria-disabled="true"], [data-busy],
-button:disabled *, [aria-disabled="true"] *, [data-busy] * { cursor: default; }
+input:disabled, select:disabled, textarea:disabled, [aria-disabled="true"], [data-busy],
+[aria-disabled="true"] *, [data-busy] * { cursor: default; }
+/* Every link and button shows the pointer on hover in every state, also while it is disabled or busy (owner decision,
+   2026-12-07). Only the cursor changes: the disabled attribute, the dimmed look and the reason box still say it cannot be
+   used now, and pressing, keyboard, focus and touch behave as before. Text fields and other disabled controls keep theirs. */
+button:disabled, button[aria-disabled="true"], button[data-busy], a[href][aria-disabled="true"], a[href][data-busy],
+[role="button"][aria-disabled="true"], [role="button"][data-busy], [role="link"][aria-disabled="true"], [role="link"][data-busy],
+input[type="button"]:disabled, input[type="submit"]:disabled, input[type="reset"]:disabled,
+[aria-disabled="true"] button, [aria-disabled="true"] a[href], [aria-disabled="true"] [role="button"], [aria-disabled="true"] [role="link"],
+[data-busy] button, [data-busy] a[href], [data-busy] [role="button"], [data-busy] [role="link"],
+button:disabled *, button[aria-disabled="true"] *, button[data-busy] *, a[href][aria-disabled="true"] *, a[href][data-busy] *,
+[role="button"][aria-disabled="true"] *, [role="button"][data-busy] *, [role="link"][aria-disabled="true"] *, [role="link"][data-busy] *,
+[aria-disabled="true"] button *, [aria-disabled="true"] a[href] *, [data-busy] button *, [data-busy] a[href] * { cursor: pointer; }
 .titlebar, .sidebar, button, summary, label, [role="button"], [role="tab"], [role="option"], [role="menuitem"], [role="treeitem"], [draggable="true"], .ws-resize, .col-h, .kbd { -webkit-user-select: none; user-select: none; }
 a[href]:not([role="tab"]), input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-select: text; }
 /* A dialog sits in the top layer but inherits from the element it was rendered in (a tab, a row or a button), so its body states
@@ -759,7 +770,6 @@ dialog.dlg, dialog.dlg .dlg-b { -webkit-user-select: text; user-select: text; }
 
 /* A name edited where it stands. */
 .ws-edit { display: block; max-width: 100%; overflow: hidden; font: inherit; line-height: inherit; text-align: left; white-space: nowrap; text-overflow: ellipsis; color: inherit; }
-.ws-edit[aria-disabled="true"] { cursor: default; }
 .ws-edit-in { width: 100%; height: 24px; }
 /* A text saved explicitly: the field, Save and Cancel on one line, and a refused save in words on its own line below. */
 .ws-fe { display: inline-flex; flex-direction: column; align-items: stretch; gap: 4px; min-width: 0; max-width: 100%; vertical-align: middle; white-space: normal; }
@@ -1306,7 +1316,7 @@ button.step-t { text-align: left; font: inherit; }
    shortens in place and nothing runs into its neighbour. */
 .tb-main { container: tb / inline-size; }
 /* Back and Forward always keep their places; with nowhere to go they stay visible but dimmed and inert. */
-.tb-main > .ib.tb-nav-off { opacity: .35; cursor: default; }
+.tb-main > .ib.tb-nav-off { opacity: .35; }
 .tb-main > .ib.tb-nav-off:hover { background: none; }
 .tb-main > .crumbs { display: contents; }
 .tb-main > .crumbs > .sep { margin-inline: -2px; }

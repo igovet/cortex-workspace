@@ -369,8 +369,8 @@ fn no_profile_route_leaves_the_task_on_the_default_coordinator() {
 /// An Auto sprint (`settings.coordinator`, mode `auto`) makes every task Auto too: no
 /// model is pinned, and the strategy follows the complexity the sprint coordinator
 /// declared (low Fast, high Quality), else the sprint's own strategy.
-#[test]
-fn an_auto_sprint_creates_auto_tasks_with_the_strategy_the_sprint_coordinator_picked() {
+#[tokio::test]
+async fn an_auto_sprint_creates_auto_tasks_with_the_strategy_the_sprint_coordinator_picked() {
     for task_route in [Some("automatic"), None] {
         let env = env("autosprint", 3);
         reshape(
@@ -396,6 +396,14 @@ fn an_auto_sprint_creates_auto_tasks_with_the_strategy_the_sprint_coordinator_pi
         let saved = env.saved();
         let store = Store::open(context::key(&env.root).unwrap(), OpenMode::LiveReadOnly).unwrap();
         let drafts = env.drafts();
+        let projected = context::product(
+            &env.root,
+            &env.state,
+            "p",
+            &mut super::super::git::Git::new(),
+        )
+        .await
+        .unwrap();
         for (key, strategy) in [("t1", "quality"), ("t2", "fast"), ("t3", "balanced")] {
             let id = task_id("p", "sp", 1, key);
             let (_, _, options) = drafts.iter().find(|d| d.0 == id).unwrap();
@@ -405,9 +413,14 @@ fn an_auto_sprint_creates_auto_tasks_with_the_strategy_the_sprint_coordinator_pi
             assert_eq!(options["sprintMemberDefaults"], expected, "{key}");
             assert_eq!(
                 core_workspace::draft_settings(&store, "p", &crate::actor(), &id).unwrap(),
-                Some(expected),
+                Some(expected.clone()),
                 "{key} starts as an Auto task"
             );
+            assert_eq!(
+                projected["tasks"][&id]["settings"]["coordinator"],
+                expected["coordinator"]
+            );
+            assert_eq!(projected["tasks"][&id]["settings"]["model"], "");
             assert!(saved["tasks"][&id].get("sprintRoute").is_none(), "{key}");
         }
     }
@@ -1193,7 +1206,13 @@ fn bundled_coordinators_bind_sprint_members_at_materialization_and_dispatch() {
             None,
             ["gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol"],
         ),
-        (None, Some(None), false, None, ["sonnet", "sonnet", "sonnet"]),
+        (
+            None,
+            Some(None),
+            false,
+            None,
+            ["sonnet", "sonnet", "sonnet"],
+        ),
         (Some(None), Some(None), true, None, ["gpt-6.2-sol"; 3]),
         (
             Some(None),

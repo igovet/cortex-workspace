@@ -17,6 +17,46 @@ fn landing_content(
     recorded_writes(db, task, false)
 }
 
+/// The runtime's canonical write readback replaces the isolated worker's
+/// bytes. A later combined review can confirm a peer's merge on the same path.
+pub(super) fn integrated_sprint_paths(
+    db: &rusqlite::Connection,
+    task: &str,
+    before: i64,
+) -> cortex_core::CoreResult<Option<BTreeMap<String, (String, i64, Option<i64>)>>> {
+    let mut statement = db.prepare(
+        "SELECT p.key,coalesce((
+            SELECT merged.value FROM runtime_events follow
+            JOIN json_each(follow.payload_json,'$.path_hashes') merged ON merged.key=p.key
+            WHERE follow.id>e.id AND follow.id<?2 AND follow.type=e.type AND follow.actor='runtime'
+            AND json_extract(follow.payload_json,'$.sprint_cohort')=json_extract(e.payload_json,'$.sprint_cohort')
+            AND json_extract(follow.payload_json,'$.sprint_target')=json_extract(e.payload_json,'$.sprint_target')
+            AND json_extract(follow.payload_json,'$.base')=json_extract(e.payload_json,'$.base')
+            ORDER BY follow.id DESC LIMIT 1
+         ),p.value),e.id,cast(strftime('%s',e.created_at) as integer)
+         FROM runtime_events e JOIN json_each(e.payload_json,'$.path_hashes') p
+         WHERE e.task_id=?1 AND e.id<?2 AND e.type='ASSIGNMENT_WORKTREE_INTEGRATED'
+         AND e.actor='runtime' AND json_type(e.payload_json,'$.sprint_cohort')='text'
+         ORDER BY e.id LIMIT 1001",
+    )?;
+    let rows = statement.query_map((task, before), |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?))
+    })?;
+    let mut content = BTreeMap::new();
+    for (index, row) in rows.enumerate() {
+        let (path, sha, event, time) = row?;
+        if index == 1000 || relative(&path).is_err() || !valid_sha(&sha) {
+            return Ok(None);
+        }
+        content.insert(path, (sha, event, time));
+    }
+    Ok(Some(content))
+}
+
+fn valid_sha(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn recorded_writes(
     db: &rusqlite::Connection,
     task: &str,
@@ -230,8 +270,21 @@ fn recorded_writes(
             .map(str::to_owned);
         content.insert(name.to_owned(), (sha, at));
     }
+    let Some(integrated) = integrated_sprint_paths(db, &runtime, i64::MAX)? else {
+        return Ok(None);
+    };
     if !handoff {
         reviewed_content(db, &runtime, &written, &mut content)?;
+    }
+    // Review certifies the bytes it read. An authoritative transfer or later
+    // attributed write identifies whose bytes a commit may stage.
+    for (path, (sha, event, at)) in integrated {
+        if written.get(&path).is_none_or(|last| *last < event) {
+            written.insert(path.clone(), event);
+            content.insert(path, (Some(sha), at));
+        }
+    }
+    if !handoff {
         reviewed_outside_writes(db, task, &runtime, &written, &mut content)?;
     }
     Ok(if content.len() > 100 {

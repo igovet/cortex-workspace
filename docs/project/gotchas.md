@@ -692,11 +692,9 @@ or "... usage quota to reset"). The same route is probed once after the
 reported reset or a growing delay (5 s doubling to 5 min); other models and
 siblings stay eligible and nothing is substituted. Plain-text-only messages,
 authentication, billing, account-hold and invalid-model errors are not holds and
-keep the normal failure path. A chat session can run at most four
-workers across engines and connections; a connection's
-`max_concurrent_sessions` can only lower that session's share. Excess ready
-nodes remain pending, and queued worker opens wait for capacity. Plan size does
-not raise the session cap.
+keep the normal failure path. Worker startup waits for host memory and the
+connection's `max_concurrent_sessions` capacity. With an explicit
+`CORTEX_WORKER_LIMIT` ceiling, excess ready nodes remain pending.
 
 A read-only role (ux-designer, architect, …) can never write its output file,
 whatever scope the plan gives it: its `command_run` jail binds nothing

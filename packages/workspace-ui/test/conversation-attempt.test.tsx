@@ -80,7 +80,7 @@ it("never displays evidence from a different attempt even if its worker id match
   service.workers[0].runtimeAttemptId = "different-attempt";
   await mount(service);
   const row = attempts()[1];
-  expect(row.textContent).toContain("Not confirmed");
+  expect(row.querySelector(".attempt-state")?.textContent).toBe("Status unavailable");
   expect(row.querySelector(".attempt-worker-link")).toBeNull();
   expect(row.querySelector(".attempt-route")?.textContent).toBe("Codex · GPT-6.2 Astra, High");
   row.querySelector<HTMLButtonElement>(".attempt-toggle")!.click(); await wait();
@@ -120,4 +120,19 @@ it("omits an unconfirmed historical route even when the roster has one for the s
   expect(first.querySelector(".attempt-worker-link")?.nextElementSibling?.classList.contains("attempt-state")).toBe(true);
   expect(first.querySelector(".attempt-route")).toBeNull();
   expect(retry.querySelector(".attempt-route")?.textContent).toBe("Codex · GPT-6.2 Astra");
+});
+
+it("shows a historical interruption and its recorded reason separately from the active retry", async () => {
+  const service = attemptMachine(true);
+  const historical = service.pages[0].find(row => row.workerDispatch)!.workerDispatch!;
+  historical.terminalStatus = "interrupted";
+  historical.terminalReason = "native_service_stopped";
+  service.workers.pop();
+  await mount(service);
+  const [first, retry] = attempts();
+  expect(first.querySelector(".attempt-state")?.textContent).toBe("Interrupted");
+  expect(retry.querySelector(".attempt-state")?.textContent).toBe("Working");
+  first.querySelector<HTMLButtonElement>(".attempt-toggle")!.click(); await wait();
+  expect(first.textContent).toContain("The workspace service stopped");
+  expect(retry.textContent).not.toContain("The workspace service stopped");
 });

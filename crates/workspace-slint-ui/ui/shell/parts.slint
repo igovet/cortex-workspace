@@ -1,0 +1,397 @@
+// The parts of the desktop shell frame: the sidebar's destinations, the Inspector's
+// machine section, the work panel, the connection band and the page area. Sizes and
+// colours follow the webview (mockup-styles.css, workspace.css, layout.css); a touch
+// layout uses the kit's enlarged phone sizes (deviation 10).
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { InputModality, FocusLine } from "../focus.slint";
+import { KitButton, ControlSize, ButtonVariant, KitEmpty } from "../kit/controls/index.slint";
+import { KitScroller } from "../kit/overlays/index.slint";
+import { ShellIcons, ShellGlyph } from "icons.slint";
+import { ShellSideRow, ShellSideList } from "sidebar.slint";
+
+// What the page area shows for the current address. `no-projects` is Home on a
+// machine without projects (the first run).
+export enum ShellPage { home, not-found, placeholder, no-projects }
+// The band at the top of the main area: none, or the lost connection.
+export enum ShellBand { none, lost }
+
+// A sidebar destination (`.nav` in the webview's sidebar top).
+export struct ShellNavItem {
+    id: string,
+    label: string,
+    current: bool,
+    count: string,
+}
+
+// One title band fact (`.tb-facts` on Home); `warn` uses the warning status colour.
+export struct ShellFact {
+    text: string,
+    warn: bool,
+}
+
+// One name and value row of an Inspector section (`.kv`).
+export struct ShellKv {
+    name: string,
+    value: string,
+}
+
+// `.nav`: a 30 px row (a 52 px row on a touch layout), icon, label and count.
+export component ShellNavRow inherits Rectangle {
+    in property <ShellNavItem> item;
+    in property <bool> touch-layout;
+    out property <bool> has-focus: key.has-focus;
+    callback activated();
+    public function focus-control() { key.focus(); }
+
+    height: root.touch-layout ? Metrics.touch-row : Typography.fit(30px);
+    border-radius: Metrics.control-radius;
+    background: root.item.current ? Theme.selected-surface
+        : hit.has-hover && !root.touch-layout ? Theme.hover-surface : transparent;
+    accessible-role: button;
+    accessible-label: root.item.label;
+    accessible-description: root.item.current ? "Current page" : "";
+    accessible-action-default => { root.activated(); }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ShellGlyph {
+                icon: ShellIcons.for-destination(root.item.id);
+                size: root.touch-layout ? Metrics.phone-icon-size : Metrics.hint-size;
+            }
+        }
+        Text {
+            text: root.item.label;
+            font-family: Typography.ui-family;
+            font-size: root.touch-layout ? Typography.reading-size : Typography.ui-size;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        if root.item.count != "": Text {
+            text: root.item.count;
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            color: Theme.secondary;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+            accessible-role: none;
+        }
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    FocusLine { focused: key.has-focus; border-radius: Metrics.control-radius; }
+    hit := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+        clicked => { root.activated(); }
+    }
+}
+
+// The sidebar column (`.sidebar.sidebar-e`): the destinations of `.sb-top`, then the
+// scrolling list of pinned tasks and the project tree (`.sb-scroll`).
+export component ShellSidebar inherits Rectangle {
+    in property <[ShellNavItem]> items;
+    in property <[ShellSideRow]> rows;
+    in property <string> view-id: "projects";
+    in property <bool> touch-layout;
+    // False while the sidebar is not on view (a closed sheet, a covered page).
+    in property <bool> in-view: true;
+    // The docked column draws its own end edge; a sheet or a page has its own frame.
+    in property <bool> edge-line: true;
+    callback nav-requested(string);
+    callback row-activated(int);
+    callback row-toggled(int);
+    callback view-selected(string);
+
+    background: Theme.sidebar;
+    accessible-role: groupbox;
+    accessible-label: "Workspace";
+
+    VerticalLayout {
+        // `.sb-top`: 8 px 8 px 0, no border.
+        VerticalLayout {
+            padding-top: 8px;
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: root.touch-layout ? 4px : 0px;
+            vertical-stretch: 0;
+            for item in root.items: ShellNavRow {
+                item: item;
+                touch-layout: root.touch-layout;
+                activated => { root.nav-requested(item.id); }
+            }
+        }
+        ShellSideList {
+            vertical-stretch: 1;
+            rows: root.rows;
+            view-id: root.view-id;
+            touch-layout: root.touch-layout;
+            in-view: root.in-view;
+            row-activated(i) => { root.row-activated(i); }
+            row-toggled(i) => { root.row-toggled(i); }
+            view-selected(id) => { root.view-selected(id); }
+        }
+    }
+    if root.edge-line: Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.line;
+    }
+}
+
+// The Inspector column (`.inspector`) with its machine section (`MachinePanel`).
+export component ShellInspector inherits Rectangle {
+    in property <[ShellKv]> facts;
+    in property <bool> edge-line: true;
+
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: "Inspector";
+
+    VerticalLayout {
+        alignment: start;
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 8px;
+        Text {
+            text: "Machine";
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            color: Theme.muted;
+        }
+        VerticalLayout {
+            spacing: 4px;
+            for row in root.facts: HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    width: 92px;
+                    text: row.name;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.cap-size;
+                    color: Theme.muted;
+                }
+                Text {
+                    text: row.value;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.cap-size;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+    if root.edge-line: Rectangle {
+        x: 0px;
+        width: 1px;
+        background: Theme.line;
+    }
+}
+
+// The work panel column (the webview's detail column). Its content arrives with the
+// task screens; until then it says that nothing is open in it.
+export component ShellDetail inherits Rectangle {
+    in property <bool> touch-layout;
+    in property <bool> edge-line: true;
+
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: "Work panel";
+
+    VerticalLayout {
+        alignment: start;
+        KitEmpty {
+            message: "Nothing is open in the work panel.";
+            touch-layout: root.touch-layout;
+        }
+    }
+    if root.edge-line: Rectangle {
+        x: 0px;
+        width: 1px;
+        background: Theme.line;
+    }
+}
+
+// A notice band (`.l-strip.ws-conn`): icon, at most two lines and one action at its end.
+export component ShellStrip inherits Rectangle {
+    in property <string> text;
+    in property <string> action-label;
+    in property <bool> touch-layout;
+    callback action();
+
+    min-height: Metrics.strip-min-height;
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: "Connection";
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ShellGlyph {
+                icon: ShellIcons.wifi-off;
+                size: 14px;
+                box: 24;
+                line: 1.6;
+                ink: Theme.muted;
+            }
+        }
+        Text {
+            text: root.text;
+            font-family: Typography.ui-family;
+            font-size: Typography.section-size;
+            color: Theme.text;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.text;
+            accessible-live-region: assertive;
+        }
+        if root.action-label != "": VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            KitButton {
+                width: self.preferred-width;
+                label: root.action-label;
+                size: ControlSize.small;
+                touch-layout: root.touch-layout;
+                activated => { root.action(); }
+            }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.line;
+    }
+}
+
+// The page area. Home and the screens not yet ported show their title and a line;
+// an address that names nothing shows the webview's Not found note with Back to Home,
+// and Home on a machine without projects says so (home.tsx).
+export component ShellPageArea inherits Rectangle {
+    in property <ShellPage> page;
+    in property <string> title;
+    in property <string> message;
+    in property <bool> touch-layout;
+    // How far the page is scrolled (a workspace tab keeps it while in the background).
+    out property <length> offset: scroller.offset;
+    callback home-requested();
+    public function scroll-to(offset: length) { scroller.scroll-to(offset); }
+
+    private property <bool> note: root.page == ShellPage.not-found || root.page == ShellPage.no-projects;
+
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: root.page == ShellPage.not-found ? "Not found" : root.title;
+
+    // `.page` / `.page-h`: 16 px 24 px 28 px padding, an 18 px heading and a 13 px lead.
+    scroller := KitScroller {
+        visible: !root.note;
+        label: root.title;
+        inline-gap: 24px;
+        block-gap: 0px;
+        touch-layout: root.touch-layout;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 16px;
+            padding-bottom: 28px;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                font-family: Typography.ui-family;
+                font-size: Typography.settings-title-size;
+                font-weight: Typography.control-weight;
+                color: Theme.text;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+            }
+            if root.message != "": Text {
+                text: root.message;
+                font-family: Typography.ui-family;
+                font-size: Typography.section-size;
+                color: Theme.secondary;
+                wrap: word-wrap;
+            }
+        }
+    }
+    // `.note-panel` of Home without projects: the two lines, centred. Adding a project
+    // needs the project picker, which the native app does not have yet, so the webview's
+    // Add project button is not offered.
+    if root.page == ShellPage.no-projects: VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        spacing: 4px;
+        Text {
+            text: root.title;
+            font-family: Typography.ui-family;
+            font-size: Typography.section-size;
+            font-weight: Typography.control-weight;
+            color: Theme.text;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+            accessible-label: self.text;
+        }
+        Text {
+            text: root.message;
+            font-family: Typography.ui-family;
+            font-size: Typography.section-size;
+            color: Theme.secondary;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+            accessible-label: self.text;
+        }
+    }
+    // `.note-panel`: the message and Back to Home, centred.
+    if root.page == ShellPage.not-found: VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        spacing: 4px;
+        Text {
+            text: root.message;
+            font-family: Typography.ui-family;
+            font-size: Typography.section-size;
+            font-weight: Typography.control-weight;
+            color: Theme.secondary;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+        }
+        HorizontalLayout {
+            alignment: center;
+            KitButton {
+                label: "Back to Home";
+                size: ControlSize.small;
+                touch-layout: root.touch-layout;
+                activated => { root.home-requested(); }
+            }
+        }
+    }
+}

@@ -103,6 +103,7 @@
     "runtime_requests",
     "runtime_tasks"
   ],
+  ["external_job_poll_checkpoints"],
   [
     "runtime_open_commands",
     "runtime_open_commands_dirty"

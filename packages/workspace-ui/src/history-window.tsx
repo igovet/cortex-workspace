@@ -147,40 +147,60 @@ export function createHistoryWindow(ids: Accessor<string[]>, scroller: () => HTM
     onCleanup(() => document.removeEventListener("focusin", focus));
   });
   const Feed = (props: { children: (id: string) => JSX.Element; onMeasure: () => void }) => {
+    const mounted = new Set<HTMLDivElement>();
+    let scheduled = false, followScheduled = false, disposed = false;
+    onCleanup(() => { disposed = true; mounted.clear(); });
+    const notifyFollow = () => {
+      if (followScheduled) return;
+      followScheduled = true;
+      queueMicrotask(() => {
+        followScheduled = false;
+        if (!disposed && list?.isConnected) props.onMeasure();
+      });
+    };
+    const measureMounted = () => {
+      scheduled = false;
+      if (disposed) return;
+      const index = layout();
+      // Read the entire mounted batch before writing any positions.
+      const heights = [...mounted].map(row => [row, row.getBoundingClientRect().height] as const);
+      mounted.clear();
+      let resized = false;
+      for (const [row, height] of heights) if (setHeight(index, row, height)) resized = true;
+      if (resized) {
+        changed(n => n + 1);
+        notifyFollow();
+      }
+    };
     onMount(() => {
       if (typeof ResizeObserver === "undefined") return;
-      const measured = new Map<HTMLDivElement, number>();
-      let frame = 0;
-      const applyMeasurements = () => {
-        frame = 0;
-        let resized = false;
-        const index = layout();
-        for (const [element, height] of measured) {
-          if (setHeight(index, element, height)) resized = true;
-        }
-        measured.clear();
-        if (resized) {
-          changed(n => n + 1);
-          // The follow anchor must see the row positions after Solid applies them.
-          queueMicrotask(() => { if (list?.isConnected) props.onMeasure(); });
-        }
-      };
       observer = new ResizeObserver(entries => {
+        const index = layout();
+        let resized = false;
         for (const { target, borderBoxSize } of entries ?? []) {
           const element = target as HTMLDivElement;
-          measured.set(element, borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height);
+          const height = borderBoxSize?.[0]?.blockSize ?? element.getBoundingClientRect().height;
+          if (setHeight(index, element, height)) resized = true;
         }
-        // Updating the virtual list also resizes its observed scroll container.
-        // Apply the latest row sizes together after observer delivery finishes.
-        if (measured.size && !frame) frame = requestAnimationFrame(applyMeasurements);
+        if (resized) {
+          // ResizeObserver runs before paint. Apply the whole batch now: waiting
+          // for another frame paints rows at estimated, potentially overlapping positions.
+          changed(n => n + 1);
+          notifyFollow();
+        }
       });
       for (const el of elements.values()) observer.observe(el);
-      onCleanup(() => { observer?.disconnect(); if (frame) cancelAnimationFrame(frame); });
+      onCleanup(() => observer?.disconnect());
     });
     const mount = (id: string, el: HTMLDivElement) => {
       elements.set(id, el);
       observer?.observe(el);
+      // A newly mounted row can otherwise wait for ResizeObserver's next
+      // delivery when another delivery is already in progress.
+      mounted.add(el);
+      if (!scheduled) { scheduled = true; queueMicrotask(measureMounted); }
       onCleanup(() => {
+        mounted.delete(el);
         observer?.unobserve?.(el);
         elements.delete(id);
       });

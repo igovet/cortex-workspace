@@ -220,6 +220,13 @@ pub(super) async fn product_scoped(
                 record[name] = v.clone();
             }
         }
+        let inherited = &options["sprintMemberDefaults"];
+        if options.get("settings").is_none() && inherited["coordinator"]["mode"] == "auto" {
+            record["settings"] = json!({
+                "model": "", "effort": "", "mode": inherited["mode"],
+                "language": inherited["language"], "coordinator": inherited["coordinator"],
+            });
+        }
         if let Some(title) = options.get("draftTitle") {
             record["title"] = title.clone();
             record["titleState"] = json!("user");

@@ -62,6 +62,27 @@ an absent, inactive or unwritable recorder cannot fall back to a browser.
 Compare each scenario record with the independently read GitHub URL. This proves
 the address handoff, not browser navigation, PR creation or a rendered click by itself.
 
+## Native screen acceptance
+
+Every screen ported to the native Slint app (`apps/cortex-workspace-slint-desktop`, kit in `crates/workspace-slint-ui`) meets this standard. Mock and fixture evidence is not release qualification, and nothing here is a paid run.
+
+1. **View-model unit tests** for the screen's state and ordering rules, on the shared client core where the logic lives.
+2. **Slint testing-backend interaction tests** for each action path (select, open, close, Back, Escape, retry and so on), using `i-slint-backend-testing` and accessible-label queries. Pointer dispatch exercises Slint hit-testing, not OS-level input.
+3. **Screenshots of each applicable state** (loading, empty, offline or stale, permission denied, conflict, error) at 960x540, 1280x800, 1920x1080 and the 390x844 phone frame, in light and dark themes. They are produced by the screen-check harness into `.design-evidence/<task-key>/` with `manifest.json` listing, per image, screen, state, size (`WxH`), theme, relative file path and SHA-256. Layout facts (panel widths, sheet versus docked, 52 px phone rows) are asserted from Slint geometry, not judged from the picture alone. The directory is git-ignored; the images are inspected, not merely generated.
+4. **Idle redraw**: no frames are rendered while nothing changes. The harness attaches a winit event filter, confirms with a positive control that it sees a requested redraw, then counts redraws over 500 ms without input or data changes at a registered size (currently the 1280x800 seeded Home, both themes). It counts redraw events on Linux/X11 software rendering; it is not a GPU-present counter, and it is not inferred from identical images. A screen that registers no idle size has no idle evidence.
+
+Run the harness from the checkout with a task key that has not been used (an existing key is refused, never overwritten):
+
+```bash
+umask 022
+bash scripts/native-screen-check.sh <fresh-task-key>
+bash scripts/native-screen-check.sh --verify <task-key>
+```
+
+The launcher starts a private authenticated Xvfb (never the developer's display), isolates XDG and the session bus, runs every case first on the testing backend with mock time and again in a mapped winit/X11 window at scale 1, publishes the set only after validating it, and removes its Xvfb and scratch on exit. `--verify` re-checks the file list, PNG dimensions and hashes without a display. A later screen registers a `Scenario` (screen, state, sizes, setup and check callbacks, optional idle size) in `SCENARIOS` in `apps/cortex-workspace-slint-desktop/examples/native_screen_check/scenarios.rs`, adding real state fixtures rather than empty placeholders.
+
+Limits: capture is private X11 with software rendering, so Wayland, GPU presentation, physical phones and real OS input are not covered; they need their own recorded checks. A state the harness has no fixture for is reported as not run. The seeded dev loop is described in [verification](../project/verification.md#native-workspace-dev-loop).
+
 ## Result acceptance when workspace observation fails
 
 Manual acceptance, owner-approved Automatic finish, and unattended acceptance

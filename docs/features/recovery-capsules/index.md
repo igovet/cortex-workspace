@@ -52,6 +52,13 @@ bounded by construction and never stops a task for size:
   state and plan revision, saying whether the retained state changed since; the
   model reads the current capsule with `read_capsule` (see
   [context generations](../context-generations/index.md)).
+- Native reviewers receive a separate projection in place of the general task
+  history. It keeps the current review node and scope, packet edition and
+  binding event, predecessor report pointers, and retained owner constraints.
+  Oversized fields are marked as clipped. Use `read_capsule` for the complete
+  current packet and `read_large_output` when it is deferred. If the packet is
+  missing or stale the capsule says so and never substitutes an older packet.
+  The packet and its digest are evidence pointers, not authority or coverage.
 - The accepted plan is carried once. `plan_summary` holds node ids and a bounded
   verification list; `PLAN_ACCEPTED` and `WORKER_COMPLETED`/`WORKER_FAILED`
   decision rows are reduced to ids, and results live only in `current_nodes`.

@@ -71,6 +71,83 @@ fn require_native_health(output: &str) -> Res<()> {
     )
 }
 
+fn require_bundled_mcp(output: &str) -> Res<()> {
+    let events = output
+        .lines()
+        .filter(|line| {
+            line.contains("\"step\": \"installed_bundled_mcp_worker_restart\"")
+                || line.contains("\"step\": \"installed_bundled_mcp_service_restart\"")
+        })
+        .map(parse)
+        .collect::<Res<Vec<_>>>()?;
+    require(
+        events.len() == 4,
+        "missing or duplicate installed bundled MCP evidence",
+    )?;
+    let mut tasks = BTreeSet::new();
+    let mut workers = BTreeSet::new();
+    let mut assignments = BTreeSet::new();
+    for (pair, (adapter, transport)) in events
+        .chunks_exact(2)
+        .zip([("codex-acp", "launcher"), ("opencode", "acp")])
+    {
+        let worker = &pair[0];
+        let service = &pair[1];
+        let field = |key| service.get(key).and_then(Value::as_str);
+        require(
+            worker.get("step").and_then(Value::as_str)
+                == Some("installed_bundled_mcp_worker_restart")
+                && field("step") == Some("installed_bundled_mcp_service_restart")
+                && worker.get("adapter").and_then(Value::as_str) == Some(adapter)
+                && field("adapter") == Some(adapter)
+                && worker.get("transport").and_then(Value::as_str) == Some(transport)
+                && worker.get("state").and_then(Value::as_str) == Some("COMPLETED")
+                && worker.get("paused_resumed") == Some(&Value::Bool(true))
+                && worker
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty() && tasks.insert(id))
+                && ["first_pid", "resumed_pid"].iter().all(|key| {
+                    field(key)
+                        .and_then(|pid| pid.parse::<u32>().ok())
+                        .is_some_and(|pid| pid > 0)
+                })
+                && field("first_pid") != field("resumed_pid")
+                && ["service_sha256", "cbm_sha256"].iter().all(|key| {
+                    field(key).is_some_and(|sha| {
+                        sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit())
+                    })
+                }),
+            "incorrect installed bundled MCP route, lifecycle or process evidence",
+        )?;
+        for (key, seen) in [
+            ("channels", &mut workers),
+            ("assignments", &mut assignments),
+        ] {
+            let values = worker
+                .get(key)
+                .and_then(Value::as_arr)
+                .ok_or("missing MCP worker identities")?;
+            require(
+                values.len() == 2
+                    && values.iter().all(|value| {
+                        value
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty() && seen.insert(id))
+                    }),
+                "installed bundled MCP identities missing or replayed",
+            )?;
+        }
+    }
+    for key in ["service_sha256", "cbm_sha256"] {
+        require(
+            events[1].get(key) == events[3].get(key),
+            "installed MCP binaries changed between adapters",
+        )?;
+    }
+    Ok(())
+}
+
 fn require_native_journey(output: &str, backend: &str) -> Res<()> {
     let mut rows = Vec::new();
     for text in output.lines() {
@@ -224,6 +301,10 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
     };
     // A diagnostic single-phase run; never acceptance evidence.
     let only = cli.flag("only-phase").filter(|p| !p.is_empty());
+    require(
+        only.is_none_or(|phase| matches!(phase, "journey" | "native-journey" | "bundled-mcp")),
+        "invalid installed diagnostic phase",
+    )?;
     let display = cli.flag("display").unwrap_or("both");
     if !["both", "x11", "wayland"].contains(&display) {
         return Err("--display must be both, x11 or wayland".into());
@@ -439,6 +520,9 @@ fn run_inner(cli: &Cli, channel: &Channel, close_cycles: u32) -> Res<()> {
                     require(code == 0, &format!("{backend} {mode} failed"))?;
                     require_native_health(&output)?;
                     require_python_policy(&output, python_allowed)?;
+                    if only.is_none() || only == Some("bundled-mcp") {
+                        require_bundled_mcp(&output)?;
+                    }
                     if only.is_some() {
                         return Ok(());
                     }
@@ -577,6 +661,57 @@ mod tests {
             ("contained_checks", n(checks)),
             ("paused_resumed", b(paused)),
         ]))
+    }
+
+    #[test]
+    fn bundled_mcp_requires_independent_workers_for_both_adapter_transports() {
+        let rows = |duplicate: bool| {
+            [("codex-acp", "launcher", "1"), ("opencode", "acp", "2")]
+                .into_iter()
+                .flat_map(|(adapter, transport, nonce)| {
+                    let channel = if duplicate { "1" } else { nonce };
+                    [
+                        line(&obj(vec![
+                            ("step", s("installed_bundled_mcp_worker_restart")),
+                            ("adapter", s(adapter)),
+                            ("transport", s(transport)),
+                            ("state", s("COMPLETED")),
+                            ("paused_resumed", b(true)),
+                            ("task_id", s(format!("task-{nonce}"))),
+                            (
+                                "channels",
+                                arr(vec![
+                                    s(format!("fresh-{channel}")),
+                                    s(format!("resumed-{nonce}")),
+                                ]),
+                            ),
+                            (
+                                "assignments",
+                                arr(vec![
+                                    s(format!("live-{nonce}")),
+                                    s(format!("retry-{nonce}")),
+                                ]),
+                            ),
+                        ])),
+                        line(&obj(vec![
+                            ("step", s("installed_bundled_mcp_service_restart")),
+                            ("adapter", s(adapter)),
+                            ("first_pid", s("101")),
+                            ("resumed_pid", s("102")),
+                            ("service_sha256", s("a".repeat(64))),
+                            ("cbm_sha256", s("b".repeat(64))),
+                        ])),
+                    ]
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let evidence = rows(false);
+        assert!(require_bundled_mcp(&evidence).is_ok());
+        assert!(require_bundled_mcp(&rows(true)).is_err());
+        assert!(require_bundled_mcp(&evidence.replace("launcher", "acp")).is_err());
+        assert!(require_bundled_mcp(&evidence.replace("102", "101")).is_err());
+        assert!(require_bundled_mcp(evidence.lines().next().unwrap()).is_err());
     }
 
     #[test]

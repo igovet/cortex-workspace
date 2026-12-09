@@ -336,6 +336,15 @@ CREATE INDEX IF NOT EXISTS runtime_events_delivery_attempt_timing ON runtime_eve
  WHERE type='NATIVE_ATTEMPT_DELIVERY';
 CREATE INDEX IF NOT EXISTS runtime_events_type ON runtime_events(type,task_id,id);
 
+-- Mutable timing for unchanged external-job polls, bound to the exact event
+-- that established the state and reason. A wait transition removes the row.
+CREATE TABLE IF NOT EXISTS external_job_poll_checkpoints (
+ event_id INTEGER PRIMARY KEY REFERENCES runtime_events(id) ON DELETE CASCADE,
+ generation INTEGER NOT NULL,
+ observed_at_ms INTEGER NOT NULL,
+ next_probe_ms INTEGER NOT NULL
+);
+
 -- Runtime-owned coordinator-to-coordinator messages.  The source and target
 -- attempt/channel bindings are retained for provenance and stale-delivery
 -- rejection; message bodies are bounded by the native tool schema.

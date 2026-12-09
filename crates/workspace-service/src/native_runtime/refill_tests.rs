@@ -709,7 +709,19 @@ if [ -f "$0/isolated-refill" ]; then
     case "$1" in next|other) mode=read-only ;; esac
 fi
 config=$(printf '[{"id":"model","type":"select","currentValue":"%s","options":[{"value":"%s","name":"Fixture"}]},{"id":"mode","type":"select","currentValue":"%s","options":[{"value":"%s","name":"Fixture Mode"}]}]' "$model" "$model" "$mode" "$mode")
-while IFS= read -r line; do
+while :; do
+if [ -f "$0/block-prompt-read" ]; then
+    IFS= read -r -n 64 line || break
+    case "$line" in
+        *'"method":"session/prompt"'*) exec /usr/bin/sleep 120 ;;
+    esac
+    if [ "${#line}" -eq 64 ]; then
+        IFS= read -r tail || break
+        line=$line$tail
+    fi
+else
+    IFS= read -r line || break
+fi
 id=${line#*\"id\":}
 id=${id%%,*}
 id=${id%%\}*}
@@ -789,6 +801,23 @@ case "$line" in
         fi
         if [ -f "$0/interrupt-$1" ]; then
             exit 0
+        fi
+        if [ -f "$0/prompt-updates" ]; then
+            printf '%s\n' "$id" >> "$0/prompt-count"
+            if [ -f "$0/defer-updates" ] && [ -z "${skipped_updates:-}" ]; then
+                skipped_updates=yes
+            elif [ ! -f "$0/updates-sent" ]; then
+                : > "$0/updates-sent"
+                /usr/bin/cat "$0/prompt-updates"
+            fi
+        fi
+        if [ -f "$0/prompt-stop-reason" ]; then
+            reason=$(/usr/bin/cat "$0/prompt-stop-reason")
+            if [ "$reason" = private-invalid-stop-reason ]; then
+                printf 'fixture partial work\n' > "$0/src/partial.txt"
+            fi
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"%s"}}\n' "$id" "$reason"
+            continue
         fi
         if [ -f "$0/refuse-$1" ]; then
             printf 'received\n' >> "$0/refused-prompts-$1"
@@ -899,6 +928,16 @@ impl CapacityBatch {
         owner: &OwnerEpoch,
         claim: &Value,
     ) -> tokio::task::JoinHandle<CoreResult<crate::native_sessions::SessionDriver>> {
+        self.launch_with_limit(runtime, owner, claim, 1)
+    }
+
+    fn launch_with_limit(
+        &self,
+        runtime: &Runtime,
+        owner: &OwnerEpoch,
+        claim: &Value,
+        limit: u16,
+    ) -> tokio::task::JoinHandle<CoreResult<crate::native_sessions::SessionDriver>> {
         let assignment: String = claim["assignment_ref"].as_str().unwrap().into();
         let ticket = self
             .order
@@ -909,9 +948,10 @@ impl CapacityBatch {
             self.batch.subscribe(),
             self.worker.subscribe(),
         );
-        let route = CapacityPeer
+        let mut route = CapacityPeer
             .route(&runtime.host.root, claim["node"].as_str().unwrap())
             .unwrap();
+        route.connection_limit = limit;
         let host = runtime.host.clone();
         let owner = owner.clone();
         tokio::spawn(async move {
@@ -935,6 +975,147 @@ async fn launched(
         .unwrap()
         .unwrap()
         .unwrap()
+}
+
+#[tokio::test]
+async fn worker_memory_wait_preserves_capacity_and_recovers_above_four() {
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+    seed_capacity_nodes(&runtime).await;
+    runtime.host.executor.write(|db| {
+        for node in ["fifth", "sixth"] {
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES ('t',1,?,'worker-devops-engineer','Work','[]',?,'execution','pending',NULL,NULL)",
+                (node, json!([node]).to_string()),
+            )?;
+        }
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    let claims = runtime.host.refill_execution(task, owner.clone(), 1).await.unwrap();
+    assert_eq!(claims.len(), 6);
+
+    let batch = CapacityBatch::new();
+    let mut workers = Vec::new();
+    for claim in &claims[..5] {
+        workers.push(launched(batch.launch_with_limit(&runtime, &owner, claim, 6)).await);
+    }
+    let headroom = &runtime.host.fixture_worker_available_kib;
+    headroom.store(0, Ordering::SeqCst);
+    let queued = batch.launch_with_limit(&runtime, &owner, &claims[5], 6);
+    let count = |event: &'static str| {
+        runtime.host.executor.read(move |db| Ok((
+            db.query_row(
+                "SELECT count(*) FROM capacity_reservations
+                 WHERE task_id='t' AND kind='worker' AND state='reserved'",
+                [], |row| row.get::<_, i64>(0),
+            )?,
+            db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
+                [event], |row| row.get::<_, i64>(0),
+            )?,
+        ))).unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while count("NATIVE_RESOURCE_WAITING").await.unwrap().unwrap() != (5, 1) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(!queued.is_finished());
+    assert_eq!(std::fs::read_to_string(root.join("starts")).unwrap().lines().count(), 5);
+
+    headroom.store(u64::MAX, Ordering::SeqCst);
+    workers.push(launched(queued).await);
+    assert_eq!(count("NATIVE_RESOURCE_WAIT_ENDED").await.unwrap().unwrap(), (6, 1));
+
+    for worker in workers {
+        worker.shutdown().await.unwrap();
+    }
+    runtime.shutdown().await;
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_fences_a_command_wait_claim_already_queued_at_the_writer() {
+    use cortex_core::{channels::Identity, lifecycle::waits};
+    use std::{task::Poll, time::Duration};
+
+    let (runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+    let claims = capacity_claims(&runtime, &owner, &task).await;
+    let batch = CapacityBatch::new();
+    let driver = launched(batch.launch(&runtime, &owner, &claims[0])).await;
+    let channel = driver.channel_id().to_owned();
+    let assignment = claims[0]["assignment_ref"].as_str().unwrap().to_owned();
+    let ex = &runtime.host.executor;
+    let (identity, channel, session) = ex.read(move |db| {
+        let (attempt, session): (String, String) = db.query_row(
+            "SELECT attempt_id,engine_session_ref FROM delegation_provisioning WHERE channel_id=?",
+            [&channel], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let identity = Identity {
+            task, attempt, principal: "fixture".into(), epoch: owner.epoch,
+            role: "worker".into(), profile: Some("worker-devops-engineer".into()),
+            stage: Some("execution".into()), read_only: false,
+            assignment: Some(assignment), session: Some(session.clone()),
+        };
+        Ok((identity, channel, session))
+    }).unwrap().await.unwrap().unwrap();
+    let ready = |reference: &'static str| {
+        let (identity, channel, session) = (identity.clone(), channel.clone(), session.clone());
+        ex.write(move |db| {
+            db.execute("INSERT INTO runtime_requests VALUES (?,?,?,'command_run','fixture',?)",
+                (&identity.task, reference, &channel,
+                json!({"tool_call_ref":reference,"complete":false,"settled":false}).to_string()))?;
+            assert_eq!(waits::request_command_tx(
+                db, &identity, &channel, &session, reference, &format!("wait-{reference}"),
+            )?["state"], "waiting");
+            db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND request_key=?",
+                (json!({"tool_call_ref":reference,"complete":true,"settled":true,"exit_code":0}).to_string(),
+                &identity.task, reference))?;
+            let mut wait = waits::current_tx(db, &identity.task, identity.assignment.as_deref().unwrap())?.unwrap();
+            waits::refresh_command_tx(db, &mut wait, false)?;
+            assert_eq!(wait["status"], "ready");
+            Ok(())
+        }).unwrap()
+    };
+
+    ready("before-stop").await.unwrap().unwrap();
+    std::fs::write(root.join("release-next"), "").unwrap();
+    assert!(driver.deliver_wait_with_shutdown(Some(runtime.stop.subscribe())).await.unwrap().is_some());
+
+    ready("after-stop").await.unwrap().unwrap();
+    let (entered, queued) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    // Use a non-grouped writer job so this claim cannot execute until released.
+    let blocker = ex.publication(move |_| {
+        entered.send(()).unwrap();
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        Ok(())
+    }).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), queued).await.unwrap().unwrap();
+    {
+        let delivery = driver.deliver_wait_with_shutdown(Some(runtime.stop.subscribe()));
+        tokio::pin!(delivery);
+        // Precisely one poll submits the writer job, then waits for its result.
+        assert!(matches!(futures::poll!(delivery.as_mut()), Poll::Pending));
+        runtime.shutdown().await;
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        assert!(delivery.await.unwrap().is_none());
+    }
+    ex.read(|db| {
+        let saved = waits::projection_tx(db, "t")?;
+        let first = saved.iter().find(|w| w["tool_call_ref"] == "before-stop").unwrap();
+        let second = saved.iter().find(|w| w["tool_call_ref"] == "after-stop").unwrap();
+        assert_eq!(first["status"], "resumed");
+        assert_eq!(second["status"], "ready");
+        assert!(second["delivery_id"].is_null());
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    driver.shutdown().await.unwrap();
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 async fn observe_waits(runtime: &Runtime, count: i64) {
@@ -2055,6 +2236,287 @@ async fn provider_hold_does_not_replay_partial_or_hard_and_untyped_refusals() {
             .unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_refusal_offline() {
+    fn chunk(text: &str) -> Value {
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}})
+    }
+    let banner = "Warning: This request has been flagged for possible cybersecurity risk.\n\n";
+    let quoted = format!("> {banner}");
+    let code = format!("```text\n{banner}```");
+    let mut ordinary_item = chunk(banner);
+    ordinary_item["messageId"] = json!("item-1");
+    for (stop, updates, expected) in [
+        ("end_turn", vec![chunk(banner)], Some("codex_warning")),
+        ("refusal", vec![], Some("acp_refusal")),
+        ("end_turn", vec![chunk(&quoted)], None),
+        ("end_turn", vec![chunk(&code)], None),
+        ("end_turn", vec![ordinary_item], None),
+        ("end_turn", vec![chunk("Warning: "), chunk(&banner[9..])], None),
+        ("end_turn", vec![chunk("Warning: an unrelated diagnostic\n\n")], None),
+        ("end_turn", vec![json!({"sessionUpdate":"tool_call_update",
+            "toolCallId":"some-tool","rawOutput":banner})], None),
+        ("end_turn", vec![chunk(banner)], Some("codex_warning_unbound")),
+        ("cancelled", vec![chunk(banner)], None),
+        ("foreign-session", vec![chunk(banner)], None),
+    ] {
+        let (mut runtime, owner, task, root) = fixture().await;
+        assert!(std::process::Command::new("git").args(["init", "-q"])
+            .current_dir(&root).status().unwrap().success());
+        let claims = runtime.host.refill_execution(task.clone(), owner.clone(), 1).await.unwrap();
+        let assignment = claims[0]["assignment_ref"].as_str().unwrap().to_owned();
+        if expected == Some("codex_warning") {
+            runtime.host.executor.write(|db| {
+                assert_eq!(db.execute("INSERT INTO workspace_tasks(task_id,project_id,description,version,execution_id,created_at)
+                    SELECT 'fixture',p.project_id,'Fixture',1,'fixture-ex','now'
+                    FROM workspace_projects p JOIN tasks t ON t.project_root=p.project_root WHERE t.id='t'", [])?, 1);
+                db.execute("INSERT INTO acp_host_sessions
+                    SELECT 'fixture-session',project_root,id,?,'{}','[]','now',NULL FROM tasks WHERE id='t'",
+                    [r#"{"name":"cortex-native"}"#])?;
+                db.execute("INSERT INTO workspace_executions(execution_id,task_id,runtime_task_id,acp_session_id,owner_epoch,bound_at)
+                    VALUES ('fixture-ex','fixture','t','fixture-session',1,'now')", [])?;
+                Ok(())
+            }).unwrap().await.unwrap().unwrap();
+        }
+        let mut wire = String::new();
+        for update in updates {
+            wire.push_str(&json!({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":if stop == "foreign-session" { "another-session" } else { "worker" },
+                "update":update
+            }}).to_string());
+            wire.push('\n');
+        }
+        std::fs::write(root.join("prompt-updates"), wire).unwrap();
+        if expected == Some("codex_warning_unbound") {
+            std::fs::write(root.join("defer-updates"), "").unwrap();
+        }
+        std::fs::write(root.join("prompt-stop-reason"), stop).unwrap();
+        let (_cancel, cancelled) = watch::channel(false);
+        runtime.turn_once(&task, &owner, SessionRole::Worker { assignment },
+            CapacityPeer.route(&root, "next").unwrap(), "Synthetic ACP fixture.",
+            cancelled, None).await.unwrap();
+        let prompts = std::fs::read_to_string(root.join("prompt-count")).unwrap().lines().count();
+        if expected == Some("codex_warning") {
+            runtime.host.executor.write(|db| {
+                db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'independent','worker-devops-engineer','Continue','[]','[\"lib\"]','execution','pending',NULL,NULL)", [])?;
+                db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'dependent','worker-devops-engineer','Wait','[\"next\"]','[]','execution','pending',NULL,NULL)", [])?;
+                db.execute("INSERT INTO reports(id,task_id,kind,filename,created_at)
+                    VALUES ('r_0a1b2c3d4e5f','t','report','fixture.md','now')", [])?;
+                db.execute("INSERT INTO runtime_requests(task_id,request_key,actor,operation,digest,result_json)
+                    SELECT task_id,'published-report',channel_id,'write_report','fixture',?
+                    FROM trusted_channels WHERE task_id='t' AND role='worker'",
+                    [json!({"complete":true,"result":{"report_id":"r_0a1b2c3d4e5f"}}).to_string()])?;
+                db.execute("INSERT INTO runtime_requests(task_id,request_key,actor,operation,digest,result_json)
+                    SELECT task_id,'recorded-command',channel_id,'command_run','fixture',?
+                    FROM trusted_channels WHERE task_id='t' AND role='worker'",
+                    [json!({"complete":true,"tool_call_ref":"native-command:synthetic","exit_code":1}).to_string()])?;
+                Ok(())
+            }).unwrap().await.unwrap().unwrap();
+            runtime.shutdown().await;
+            drop(runtime);
+            runtime = open_refill_runtime(root.clone(), Arc::new(UnqualifiedRoutes)).await;
+        }
+        let refill = runtime.host.refill_execution(task.clone(), owner.clone(), 1).await.unwrap();
+        if expected == Some("codex_warning") {
+            assert_eq!(refill.iter().map(|n| n["node"].as_str().unwrap()).collect::<Vec<_>>(), ["independent"]);
+            assert!(runtime.host.refill_execution(task.clone(), owner.clone(), 1).await.unwrap().is_empty());
+            let notices = runtime.host.executor.publication(|store| {
+                use cortex_core::{projections::ProjectionReader, OpenMode, Store};
+                use workspace_protocol::{core::{CoreQuery, Page}, read::QueryReply};
+                let (project, actor) = store.read(|db| {
+                    Ok(db.query_row("SELECT p.project_id,p.activated_by FROM workspace_projects p
+                        JOIN workspace_tasks USING(project_id) WHERE task_id='fixture'",
+                        [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?)
+                })?;
+                let reader = ProjectionReader::new(
+                    Store::open(store.key().clone(), OpenMode::LiveReadOnly)?, project, actor,
+                )?;
+                let reply = reader.query(CoreQuery::History(Page {
+                    target: "fixture".into(), cursor: None, limit: 50,
+                }))?;
+                let QueryReply::History(page) = reply.data else {
+                    panic!("expected Workspace history");
+                };
+                Ok(page.items.into_iter()
+                    .filter(|row| row.reason.as_deref() == Some("worker_refusal"))
+                    .collect::<Vec<_>>())
+            }).unwrap().await.unwrap().unwrap();
+            assert_eq!(notices.len(), 1, "reopen and refill must not repeat the notice");
+            assert_eq!(notices[0].kind, "system");
+            assert!(notices[0].result_snapshot.is_none());
+            assert!(notices[0].text.as_deref().unwrap().contains("the provider's reason was not confirmed"));
+            assert!(!notices[0].text.as_deref().unwrap().contains(banner.trim()));
+            let guide = runtime.recovery_failure_guidance(&task).await.unwrap();
+            assert!(guide.contains("Do not retry those steps"));
+            assert!(guide.contains("r_0a1b2c3d4e5f"));
+            assert!(guide.contains("native-command:synthetic"));
+        }
+        let (observations, failed, retried): (Vec<String>, i64, i64) = runtime.host.executor.read(move |db| {
+            let observations = db.prepare("SELECT json_extract(payload_json,'$.observation')
+                FROM runtime_events WHERE task_id='t' AND type='WORKER_REFUSAL_OBSERVED' ORDER BY id")?
+                .query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok((
+                observations,
+                db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='t'
+                    AND node_id='next' AND status='failed' AND result_json IS NULL", [], |r| r.get(0))?,
+                db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='ASSIGNMENT_RETRIED'", [], |r| r.get(0))?,
+            ))
+        }).unwrap().await.unwrap().unwrap();
+        runtime.shutdown().await;
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(observations.iter().map(String::as_str).collect::<Vec<_>>(), expected.into_iter().collect::<Vec<_>>(), "{stop}");
+        if matches!(expected, Some("acp_refusal" | "codex_warning")) {
+            assert_eq!((prompts, failed, retried), (1, 1, 0), "{expected:?}");
+        } else if stop == "foreign-session" {
+            assert_eq!((prompts, failed, retried), (1, 0, 1), "{stop}");
+        } else {
+            assert_eq!((prompts, failed, retried), (3, 0, 1), "{stop}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
+    use rusqlite::OptionalExtension;
+
+    let mut categories = Vec::new();
+    for (reply, category, transport) in [
+        ("write-timeout", "deadline", "write_timeout"),
+        ("private-invalid-stop-reason", "protocol", "host_shutdown"),
+        ("end_turn", "", "host_shutdown"),
+        ("cancelled", "", "host_shutdown"),
+        ("auth", "", "host_shutdown"),
+    ] {
+        let (runtime, owner, task, root) = fixture().await;
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        let claims = runtime
+            .host
+            .refill_execution(task.clone(), owner.clone(), 1)
+            .await
+            .unwrap();
+        let assignment = claims[0]["assignment_ref"].as_str().unwrap().to_owned();
+        let mut route = CapacityPeer.route(&root, "next").unwrap();
+        let prompt = if reply == "write-timeout" {
+            // A partial frame fills the pipe, exercising the real engine write
+            // deadline rather than a synthetic provider "timeout" message.
+            route.launch.executable = "/bin/bash".into();
+            std::fs::write(root.join("block-prompt-read"), "").unwrap();
+            "x".repeat(2 * 1024 * 1024)
+        } else if reply == "auth" {
+            // The executable stays the fake shell peer; only ACP semantics differ.
+            route.launch.engine = cortex_engine::environment::EngineKind::Claude;
+            route
+                .launch
+                .args
+                .extend(["fixture-model".into(), "default".into()]);
+            provider_error(&root, "refuse-next", -32000, json!({}));
+            "Observe the fake ACP authorization refusal".to_owned()
+        } else {
+            if category == "protocol" {
+                std::fs::create_dir(root.join("src")).unwrap();
+            }
+            std::fs::write(root.join("prompt-stop-reason"), reply).unwrap();
+            "Observe the fake ACP turn".to_owned()
+        };
+        let (_cancel, cancelled) = watch::channel(false);
+        runtime
+            .turn_once(
+                &task,
+                &owner,
+                SessionRole::Worker {
+                    assignment: assignment.clone(),
+                },
+                route,
+                &prompt,
+                cancelled,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // The real refill path uses the settled attempt to decide the retry.
+        runtime
+            .host
+            .refill_execution(task.clone(), owner.clone(), 1)
+            .await
+            .unwrap();
+        let (failed, ended, retry, changes, settled) = runtime.host.executor.read(move |db| {
+            let failure: String = db.query_row(
+                "SELECT payload_json FROM task_events WHERE task_id='t'
+                 AND event_type='assignment_failed' AND assignment_ref=?",
+                [&assignment], |r| r.get(0),
+            )?;
+            let payload = |event| -> CoreResult<Value> {
+                let raw: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=?",
+                    [event], |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            };
+            let settled: Option<String> = db.query_row(
+                "SELECT json_extract(payload_json,'$.stop_reason') FROM runtime_events
+                 WHERE task_id='t' AND type='NATIVE_TURN_SETTLED'",
+                [], |r| r.get(0),
+            ).optional()?;
+            Ok((serde_json::from_str::<Value>(&failure)?, payload("ATTEMPT_ENDED")?,
+                payload("ASSIGNMENT_RETRIED")?, payload("NATIVE_WRITER_TURN_CHANGES")?, settled))
+        }).unwrap().await.unwrap().unwrap();
+        runtime.shutdown().await;
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(failed["ending"], ended["ending"], "{reply}");
+        assert_eq!(failed["ending"], retry["ending"], "{reply}");
+        assert_eq!(retry["observed_session"], "absent", "{reply}");
+        let ending = &failed["ending"];
+        assert_eq!(ending["transport_close"], transport, "{reply}: {ending}");
+        assert_eq!(ending["exit"], "signal:15", "{reply}: {ending}");
+        assert_eq!(ending["exited_unprompted"], false, "{reply}: {ending}");
+        assert_eq!(ending["stderr_bytes"], 0, "{reply}: {ending}");
+        if reply == "auth" {
+            assert!(ending.get("prompt_failure").is_none(), "{reply}: {ending}");
+            assert_eq!(failed["error"], "engine_authentication_required_before_work");
+            assert_eq!(failed["failure_class"], "authorization_loss");
+            assert_eq!(ending["auth_replay_safe"], true);
+            assert_eq!(retry["auth_retry"], true);
+            assert!(settled.is_none());
+            assert!(!failed.to_string().contains("untrusted provider prose"));
+        } else if category.is_empty() {
+            assert!(ending.get("prompt_failure").is_none(), "{reply}: {ending}");
+            assert_eq!(failed["error"], "turn_ended", "{reply}");
+            assert_eq!(settled.as_deref(), Some(reply));
+            assert_eq!(changes["changed_paths_complete"], true, "{reply}: {changes}");
+        } else {
+            assert_eq!(failed["error"], "native_turn_outcome_unknown", "{reply}");
+            assert_eq!(retry["failure_class"], "transport_failure", "{reply}");
+            categories.push((category, ending["prompt_failure"].as_str().map(str::to_owned)));
+            assert!(settled.is_none(), "{reply}");
+            assert_eq!(changes["changed_paths_complete"], false, "{reply}: {changes}");
+            assert_eq!(changes["changed_paths_reason"], "turn_outcome_unknown");
+            if category == "protocol" {
+                assert_eq!(
+                    changes["changed_paths"],
+                    json!(["entered-next", "src/partial.txt"])
+                );
+            }
+            assert!(!failed.to_string().contains("private-invalid-stop-reason"));
+        }
+    }
+    assert_eq!(
+        categories,
+        [
+            ("deadline", Some("deadline".into())),
+            ("protocol", Some("protocol".into())),
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

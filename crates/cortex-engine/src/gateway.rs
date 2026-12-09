@@ -68,6 +68,16 @@ pub trait GatewayCore: Send + Sync + 'static {
     /// schema, a tool not offered). A host may count these: a model that repeats such a
     /// refusal never reaches `execute`.
     fn call_rejected(&self, _name: &str, _arguments: &Value, _code: &str) {}
+    /// Optionally enrich an authenticated schema refusal without executing the call.
+    fn schema_refusal<'a>(
+        &'a self,
+        _channel: &'a Channel,
+        _name: &'a str,
+        _arguments: &'a Value,
+        error: Error,
+    ) -> FutureResult<'a, Value> {
+        Box::pin(async move { Err(error) })
+    }
     fn execute<'a>(
         &'a self,
         credentials: &'a Credentials,
@@ -93,6 +103,10 @@ pub fn refusal_hint(code: &str) -> &'static str {
         "deletion_not_confirmed" | "outside_action_not_confirmed" | "skill_link_replace_not_confirmed" =>
             "The owner did not confirm this action, so nothing happened. Do not retry it to obtain consent; continue without it or report the blocker.",
         "writing_scope_required" => "This action requires an assignment with a non-empty declared work area.",
+        "command_request_expired_before_start" | "command_cancelled_before_start" =>
+            "Cortex fenced this payload before launch. Use the retained receipt to distinguish it from a command that might have started.",
+        "command_ingress_overloaded_before_start" =>
+            "The Cortex request queue filled before this payload could start. Let pending calls settle, check any existing command receipt, then retry with a fresh request key if the command is still needed.",
         _ => "This action is refused under the runtime's authority rules; do not retry it unchanged.",
     }
 }
@@ -100,7 +114,7 @@ pub fn refusal_hint(code: &str) -> &'static str {
 pub struct Gateway {
     core: Arc<dyn GatewayCore>,
     credentials: Arc<Credentials>,
-    lane: Arc<tokio::sync::Semaphore>,
+    lane: Arc<broker::RequestLane>,
 }
 impl Gateway {
     pub fn new(core: Arc<dyn GatewayCore>, credentials: Credentials) -> Self {
@@ -248,7 +262,12 @@ impl Gateway {
         };
         if let Err(error) = schema::validate(&tool["inputSchema"], &args) {
             self.core.call_rejected(name, &args, "invalid_arguments");
-            return Err(error);
+            return self.core.schema_refusal(&channel, name, &args, error).await;
+        }
+        if matches!(name, "command_run" | "outside_command") {
+            if let Some(code) = broker::command_cancellation().and_then(|request| request.refusal()) {
+                return Err(Error::Refused(code));
+            }
         }
         self.core
             .execute(&self.credentials, &channel, name, args, id)

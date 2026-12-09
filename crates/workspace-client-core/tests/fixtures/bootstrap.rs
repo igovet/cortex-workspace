@@ -1,7 +1,10 @@
 // Shared in-process peer for both native app startup tests. The result bodies
 // follow the recorded store/view-reads fixture and its bridge test.
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     sync::Notify,
@@ -14,6 +17,10 @@ pub struct Peer {
     projects: Arc<Mutex<Value>>,
     reads: Arc<Value>,
     subscription_closed: Arc<Notify>,
+    disconnect: Arc<Notify>,
+    refuse_projects: Arc<AtomicBool>,
+    held_boards: Option<Arc<tokio::sync::Semaphore>>,
+    board_arrived: Arc<Notify>,
 }
 
 impl Peer {
@@ -27,6 +34,35 @@ impl Peer {
             ]))),
             reads: Arc::new(reads),
             subscription_closed: Arc::default(),
+            disconnect: Arc::default(),
+            refuse_projects: Arc::default(),
+            held_boards: None,
+            board_arrived: Arc::default(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn hold_boards(&mut self, count: usize) -> Arc<tokio::sync::Semaphore> {
+        *self.projects.lock().unwrap() = Value::Array(
+            (0..count)
+                .map(|n| project(&format!("held-{n:02}"), "Held project"))
+                .collect(),
+        );
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.held_boards = Some(gate.clone());
+        gate
+    }
+
+    #[allow(dead_code)]
+    pub async fn wait_for_boards(&self, count: usize) {
+        while self
+            .calls()
+            .iter()
+            .filter(|call| call["method"] == "native.board.snapshot")
+            .count()
+            < count
+        {
+            self.board_arrived.notified().await;
         }
     }
 
@@ -37,6 +73,16 @@ impl Peer {
     #[allow(dead_code)]
     pub fn change_projects(&self) {
         *self.projects.lock().unwrap() = json!([project("fixture-project", "Changed")]);
+    }
+
+    #[allow(dead_code)]
+    pub fn disconnect(&self) {
+        self.disconnect.notify_one();
+    }
+
+    #[allow(dead_code)]
+    pub fn refuse_projects(&self, refuse: bool) {
+        self.refuse_projects.store(refuse, Ordering::SeqCst);
     }
 
     pub async fn wait_for_close(&self) {
@@ -56,19 +102,39 @@ impl Peer {
             "service.capabilities" => {
                 json!({"methods":["machine.call","projects.list","terminal.open","native.board.snapshot"]})
             }
+            "projects.list"
+                if self.refuse_projects.load(Ordering::SeqCst)
+                    && self.calls.lock().unwrap().iter().filter(|call| call["method"] == method).count() == 2 =>
+            {
+                // The subscription handshake's first list still succeeds.
+                Value::Null
+            }
             "projects.list" => self.projects.lock().unwrap().clone(),
             "machine.call" if request["params"] == json!({"op":"overview","params":{}}) => {
                 json!({"ok":true,"result":self.reads["overview"]})
             }
+            "native.board.snapshot"
+                if self.held_boards.is_some() || request["params"]["projectId"] == "other-project" =>
+            {
+                if let Some(gate) = &self.held_boards {
+                    self.board_arrived.notify_one();
+                    gate.acquire().await.unwrap().forget();
+                }
+                let mut board = self.reads["board"].clone();
+                board["projection"]["projectId"] = request["params"]["projectId"].clone();
+                board["projection"]["data"]["value"]["items"] = json!([]);
+                board["boardProduct"] = json!({"tasks": {}, "sprints": []});
+                board
+            }
             "native.board.snapshot" => self.reads["board"].clone(),
             _ => return, // An unexpected request is retained and fails the call assertions.
         };
-        write_frame(
-            &mut stream,
-            &json!({"jsonrpc":"2.0","id":request["id"],"result":reply}),
-        )
-        .await
-        .unwrap();
+        let response = if method == "projects.list" && reply.is_null() {
+            json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"Project registry refused"}})
+        } else {
+            json!({"jsonrpc":"2.0","id":request["id"],"result":reply})
+        };
+        write_frame(&mut stream, &response).await.unwrap();
         if method == "native.history.follow" {
             write_frame(
                 &mut stream,
@@ -78,8 +144,10 @@ impl Peer {
             .unwrap();
             let _ = stream.read_u8().await;
         } else if method.starts_with("service.subscribe") {
-            let _ = stream.read_u8().await;
-            self.subscription_closed.notify_one();
+            tokio::select! {
+                _ = stream.read_u8() => self.subscription_closed.notify_one(),
+                _ = self.disconnect.notified() => {}
+            }
         }
     }
 }

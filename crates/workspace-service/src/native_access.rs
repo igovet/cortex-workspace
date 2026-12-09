@@ -12,6 +12,7 @@ use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -347,6 +348,7 @@ pub(super) async fn execute(
         args,
         None,
         scoped,
+        None,
     )
     .await
 }
@@ -375,6 +377,7 @@ pub(super) async fn execute_rerouted(
         args,
         Some(note),
         false,
+        None,
     )
     .await
 }
@@ -441,7 +444,7 @@ fn in_flight_outside_reply_tx(
         Some(reference) if saved["wait_supported"] == true => {
             let mut reply = json!({"state":"running","tool_call_ref":reference,
                 "complete":false,"settled":false});
-            crate::native_commands::suggest_wait(&mut reply, reference);
+            crate::native_commands::suggest_wait(&mut reply, reference)?;
             Ok(reply)
         }
         _ => defer_outside_reply_tx(db, task, channel, attempt, key),
@@ -501,6 +504,7 @@ async fn execute_as(
     args: Value,
     rerouted: Option<Value>,
     scoped: bool,
+    ready: Option<ReadyProvider>,
 ) -> CoreResult<Value> {
     let write = name == "outside_write";
     if !write {
@@ -518,8 +522,12 @@ async fn execute_as(
     let k = key.clone();
     let h = hash.clone();
     let n = name.clone();
+    let ready_check = ready.clone();
     let (mode,incoming,saved,who,ru,writing_assignment,worker,task)=recv(executor.write(move|db|{
         let (i,writing_assignment)=actor(db,&c,write)?;
+        if (i.role == "outcome-provider") != ready_check.is_some() {
+            return Err(CoreError::Refused("outcome_action_runtime_required"));
+        }
         if i.read_only && write {
             return Err(CoreError::Refused("read_only_outside_command_refused"));
         }
@@ -556,11 +564,23 @@ async fn execute_as(
             if saved["complete"]!=true {return Err(CoreError::Refused("outside_outcome_unknown"));}
             return Ok((mode,None,Some(saved["reply"].clone()),who,false,writing_assignment,worker,i.task));
         }
+        let mut intent = json!({"complete":false,"mode":mode,"origin_attempt":i.attempt});
+        if let Some(ready) = ready_check {
+            let source = outcome::authorization(db,&i.task,&ready.spec,&ready.binding)?;
+            if source != Some(ready.source) {
+                return Err(CoreError::Refused("outcome_owner_authorization_required"));
+            }
+            intent["ready_action"] = json!({"outcome":ready.spec.id,"binding":ready.binding,"source":ready.source});
+            if ready.close {
+                outcome::authorize_tx(db,&i.task,&ready.spec.id,&ready.binding,&k,&c.channel_id,ready.source,
+                    &ready.snapshot,&ready.work_sets)?;
+            }
+        }
         let sessions=db.prepare("SELECT session_id FROM acp_host_sessions WHERE task_id=? AND json_extract(client_info,'$.name')='cortex-rust-acp'")?
             .query_map([&i.task],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
         if sessions.len()>1 {return Err(CoreError::Refused("incoming_session_binding_conflict"));}
         db.execute("INSERT INTO runtime_requests VALUES (?,?,?,?,?,?)",
-            (&i.task,&k,&c.channel_id,&n,&h,json!({"complete":false,"mode":mode,"origin_attempt":i.attempt}).to_string()))?;
+            (&i.task,&k,&c.channel_id,&n,&h,intent.to_string()))?;
         lifecycle::event_tx(db,&i.task,"NATIVE_OUTSIDE_REQUESTED",json!({"channel_id":c.channel_id,"operation":n,"request_key":k,"mode":mode}))?;
         let ru = lifecycle::domain::task_language_tx(db, &i.task)? == "ru";
         Ok((mode,sessions.into_iter().next(),None,who,ru,writing_assignment,worker,i.task))
@@ -633,6 +653,8 @@ async fn execute_as(
             || crate::native_store_policy::in_home_store(&std::env::vars_os().collect(), &path));
     let (approved, decider) = if sealed_write {
         (false, "runtime".to_owned())
+    } else if let Some(ready) = &ready {
+        (true, format!("owner_steering:{}", ready.source))
     } else if mode == "auto" && repeat.is_none() {
         // Auto approves eligible outside effects: deletions and administrative
         // commands included.
@@ -699,7 +721,9 @@ async fn execute_as(
         } else if worker && args["allow_wait"] == true {
             let (started, mut launch) = tokio::sync::watch::channel(None);
             let waiting = crate::native_commands::OutsideWait {
-                dispatch_approval: repeat.clone(), started: Some(started), rule: rule.to_owned(), decider: decider.clone(),
+                dispatch_approval: repeat.clone(), started: Some(started),
+                wire_cancel: cortex_engine::broker::command_cancellation(),
+                rule: rule.to_owned(), decider: decider.clone(),
             };
             let pending_reroute = rerouted.clone();
             let mut job = tokio::spawn(monitor_outside_command(
@@ -724,7 +748,7 @@ async fn execute_as(
                 }
                 let mut reply = json!({"state":"running","tool_call_ref":reference,"complete":false,
                     "settled":false});
-                crate::native_commands::suggest_wait(&mut reply, &reference);
+                crate::native_commands::suggest_wait(&mut reply, &reference)?;
                 if let Some(note) = pending_reroute {
                     reply["rerouted"] = note;
                 }
@@ -734,7 +758,9 @@ async fn execute_as(
             }
         } else {
             let waiting = crate::native_commands::OutsideWait {
-                dispatch_approval: repeat.clone(), started: None, rule: rule.to_owned(), decider: decider.clone(),
+                dispatch_approval: repeat.clone(), started: None,
+                wire_cancel: cortex_engine::broker::command_cancellation(),
+                rule: rule.to_owned(), decider: decider.clone(),
             };
             let mut job = tokio::spawn(monitor_outside_command(
                 executor.clone(), credential.clone(), running, path, args.clone(), mode.clone(),
@@ -983,20 +1009,23 @@ mod deferred_reply_tests {
             INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,assignment_id,owner_epoch,issued_at)
               VALUES ('channel','fixture','t','thread','worker','attempt','a',1,'now');").unwrap();
         let saved = json!({"origin_attempt":"attempt","complete":false,"wait_supported":true,
-            "tool_call_ref":"native-command:live","handle":{"reference":"native-command:live"}});
+            "tool_call_ref":"native-command:0123456789ab-cdef01234567","handle":{"reference":"native-command:0123456789ab-cdef01234567"}});
         db.execute("INSERT INTO runtime_requests VALUES ('t','request','channel','outside_command','digest',?)",
             [saved.to_string()]).unwrap();
         // Launch observed and waitable: the tracked running reference.
         let reply = in_flight_outside_reply_tx(&db, "t", "channel", "attempt", "request", &saved).unwrap();
         assert_eq!(reply["state"], "running");
-        assert_eq!(reply["tool_call_ref"], "native-command:live");
+        assert_eq!(reply["tool_call_ref"], "native-command:0123456789ab-cdef01234567");
         assert_eq!(reply["wait_supported"], true);
         assert_eq!(reply["next_action"], "command_wait");
+        let guidance = reply["message"].as_str().unwrap();
+        assert!(guidance.contains("tool_call_ref native-command:0123456789ab-cdef01234567"));
+        assert!(guidance.contains("fresh request_key") && guidance.contains("retrying the identical wait"));
         // Not waitable or not yet launched: a pending reply bound to the request.
         for unsettled in [
             json!({"origin_attempt":"attempt","complete":false}),
-            json!({"origin_attempt":"attempt","complete":false,"tool_call_ref":"native-command:live",
-                "handle":{"reference":"native-command:live"}}),
+            json!({"origin_attempt":"attempt","complete":false,"tool_call_ref":"native-command:0123456789ab-cdef01234567",
+                "handle":{"reference":"native-command:0123456789ab-cdef01234567"}}),
         ] {
             let reply = in_flight_outside_reply_tx(&db, "t", "channel", "attempt", "request", &unsettled).unwrap();
             assert_eq!(reply["state"], "pending");
@@ -1075,4 +1104,272 @@ mod deferred_reply_tests {
             );
         }
     }
+}
+
+use cortex_core::lifecycle::{completion::EvidenceSnapshot, outcome_readiness as outcome};
+
+#[derive(Clone)]
+struct ReadyProvider {
+    spec: outcome::Spec,
+    binding: String,
+    source: i64,
+    close: bool,
+    snapshot: Arc<EvidenceSnapshot>,
+    work_sets: Arc<BTreeMap<Vec<String>, String>>,
+}
+
+pub(super) async fn github_origin(root: &Path) -> CoreResult<String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new("git")
+            .arg("-C").arg(root).args(["remote", "get-url", "--all", "origin"])
+            .kill_on_drop(true).output(),
+    ).await.map_err(|_| CoreError::Refused("outcome_github_origin_unverified"))??;
+    let body = std::str::from_utf8(&output.stdout)
+        .map_err(|_| CoreError::Refused("outcome_github_origin_unverified"))?;
+    if !output.status.success() || body.lines().count() != 1 {
+        return Err(CoreError::Refused("outcome_github_origin_unverified"));
+    }
+    outcome::github_repository(body).ok_or(CoreError::Refused("outcome_github_origin_unverified"))
+}
+
+pub(super) async fn readiness_inputs(
+    executor: &StoreExecutor, root: &Path, task: &str, spec: &outcome::Spec,
+) -> CoreResult<(Arc<EvidenceSnapshot>, Arc<BTreeMap<Vec<String>, String>>)> {
+    let id = task.to_owned();
+    let spec = spec.clone();
+    let cwd = root.to_path_buf();
+    let (paths, checks, checkout) = recv(executor.read(move |db| {
+        let Some((execution_event, event)) = outcome::execution(db, &id, &spec)? else {
+            return Ok((Vec::new(),Vec::new(),None));
+        };
+        let mut receipt = json!({"cwd":cwd});
+        cortex_core::workspace::worktrees::bind_outside_receipt(db,&id,&mut receipt)?;
+        let checkout = receipt.get("checkout").is_some().then_some(receipt);
+        let checks = outcome::verification_sources(db,&id,&spec,&event)?.into_iter()
+            .flat_map(|source| outcome::check_inputs(&source["result"])).collect::<Vec<_>>();
+        Ok((lifecycle::outcome_review::paths(db, &id, &spec, execution_event)?.unwrap_or_default(),
+            checks, checkout))
+    })?).await?;
+    let mut snapshot = match crate::native_effects::observe(root.to_owned()).await {
+        Ok(snapshot) => snapshot,
+        Err(CoreError::Refused("project_unobservable_changed_while_reading")) =>
+            EvidenceSnapshot { incomplete:true,..Default::default() },
+        Err(error) => return Err(error),
+    };
+    let root = root.to_owned();
+    let (task_files, work_sets) = tokio::task::spawn_blocking(move || {
+        let files = crate::native_change_set::identify(&root, paths.into_iter().collect());
+        let work_sets = checks.into_iter().filter_map(|scope| {
+            crate::native_work_set::digest(&root, &scope).map(|d| (scope,d))
+        }).collect();
+        (files,work_sets)
+    }).await.map_err(|_| CoreError::Refused("outcome_observation_failed"))?;
+    snapshot.task_files = task_files;
+    snapshot.checkout_evidence = checkout;
+    Ok((Arc::new(snapshot),Arc::new(work_sets)))
+}
+
+/// Fixed provider arguments use the ordinary durable host-command supervisor.
+/// A fresh read before every launch also reconciles an earlier uncertain effect.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_outcome(
+    executor: Arc<StoreExecutor>,
+    credential: Credential,
+    root: PathBuf,
+    permissions: Option<Arc<dyn ClientPermissions>>,
+    protected_roots: Vec<PathBuf>,
+    running: crate::native_commands::Running,
+    args: Value,
+) -> CoreResult<Value> {
+    let outcome_id = args["outcome"].as_str().ok_or(CoreError::Refused("invalid_request"))?.to_owned();
+    let request = args["request_key"].as_str().ok_or(CoreError::Refused("invalid_request"))?;
+    let c = credential.clone();
+    let lookup = outcome_id.clone();
+    let (task,spec) = recv(executor.read(move |db| {
+        let id = channels::authenticate(db,&c.channel_id,c.secret(),true)?;
+        if id.role != "outcome-provider" {
+            return Err(CoreError::Refused("outcome_action_runtime_required"));
+        }
+        let spec = outcome::specs(db,&id.task)?.into_iter().find(|spec| spec.id == lookup)
+            .ok_or(CoreError::Refused("outcome_ready_action_unknown"))?;
+        Ok((id.task,spec))
+    })?).await?;
+    let (snapshot,work_sets) = readiness_inputs(&executor,&root,&task,&spec).await?;
+    let (t, id, obs, sets) = (task.clone(), outcome_id.clone(), snapshot.clone(), work_sets.clone());
+    let current = recv(executor.read(move |db| outcome::status(db,&t,&id,&obs,&sets))?).await?;
+    if args["apply"] != true || !matches!(current["state"].as_str(),Some("ready"|"reconciliation_required")) {
+        return Ok(crate::native_sources::reply(current));
+    }
+    if github_origin(&root).await? != spec.repository {
+        return Err(CoreError::Refused("outcome_github_origin_unverified"));
+    }
+    let binding = current["binding"].as_str().ok_or(CoreError::Refused("outcome_not_ready"))?.to_owned();
+    let source = ready_owner(&executor,&credential,&task,&spec,&binding,request,permissions).await?;
+    let prefix = digest(&serde_json::to_vec(&json!([request,&task,&outcome_id]))?);
+    let read = |step: &str| format!("outcome-read-{}-{step}",&prefix[..40]);
+    let close_key = format!("outcome-close-{}",&prefix[..40]);
+    let run = |key: String, argv: Vec<String>, ready: ReadyProvider| {
+        execute_as(executor.clone(),credential.clone(),root.clone(),None,protected_roots.clone(),
+            running.clone(),"outside_command",json!({"argv":argv,"request_key":key,"timeout_seconds":30}),
+            None,false,Some(ready))
+    };
+    let ready = ReadyProvider { spec:spec.clone(), binding:binding.clone(), source, close:false,
+        snapshot,work_sets };
+    let reconcile = |key: String| {
+        let (t,id,b,c) = (task.clone(),outcome_id.clone(),binding.clone(),credential.clone());
+        async {
+            recv(executor.write(move |db| {
+                let identity = channels::authenticate(db,&c.channel_id,c.secret(),true)?;
+                if identity.task != t { return Err(CoreError::Refused("channel_identity_changed")); }
+                outcome::observe_provider_tx(db,&t,&id,&b,&c.channel_id,&key)
+            })?).await
+        }
+    };
+    let before = read("before");
+    run(before.clone(),spec.view_argv(),ready.clone()).await?;
+    let observed = reconcile(before).await?;
+    if observed["provider_state"] == "CLOSED" {
+        return Ok(crate::native_sources::reply(observed));
+    }
+    let (snapshot, work_sets) = readiness_inputs(&executor,&root,&task,&spec).await?;
+    let action = ReadyProvider { close:true,snapshot,work_sets,..ready.clone() };
+    let launch = run(close_key,spec.close_argv(),action).await;
+    // Even an ambiguous or nonzero exit can follow a delivered provider effect.
+    let after = read("after");
+    run(after.clone(),spec.view_argv(),ready).await?;
+    match reconcile(after).await {
+        Ok(result) => Ok(crate::native_sources::reply(result)),
+        Err(error) => {
+            launch?;
+            Err(error)
+        }
+    }
+}
+
+impl crate::native_sessions::NativeHost {
+    /// Tick the ready provider actions from the ordinary task driver. Results are
+    /// projected from the command journal on every re-entry, including recovery.
+    pub(super) fn drive_ready_outcomes<'a>(
+        &'a self, task: &'a str, owner: &'a cortex_core::ownership::OwnerEpoch,
+    ) -> futures::future::BoxFuture<'a, CoreResult<()>> {
+        // Keep the command supervisor's future out of the scheduler's state
+        // machine, including the branches that handle only sprint planning.
+        Box::pin(self.poll_ready_outcomes(task, owner))
+    }
+
+    async fn poll_ready_outcomes(
+        &self, task: &str, owner: &cortex_core::ownership::OwnerEpoch,
+    ) -> CoreResult<()> {
+        let t = task.to_owned();
+        let candidates = recv(self.executor.read(move |db| {
+            let mut candidates = Vec::new();
+            for spec in outcome::specs(db,&t)? {
+                if outcome::awaiting_provider(db,&t,&spec)? { candidates.push(spec); }
+            }
+            Ok(candidates)
+        })?).await?;
+        if candidates.is_empty() { return Ok(()); }
+        let root = self.execution_checkout(task,owner).await?.path().to_path_buf();
+        for spec in candidates {
+            let (snapshot,sets) = readiness_inputs(&self.executor,&root,task,&spec).await?;
+            let (t,id) = (task.to_owned(),spec.id.clone());
+            let o = owner.clone();
+            let probe_spec = spec.clone();
+            let (ready,source) = recv(self.executor.write(move |db| {
+                cortex_core::ownership::check_tx(db,&t,&o)?;
+                let ready = outcome::status(db,&t,&id,&snapshot,&sets)?;
+                if ready["state"] == "review_pending" {
+                    if let Some(event) = ready["execution_event"].as_i64() {
+                        lifecycle::outcome_review::refresh_tx(db,&t,&probe_spec,&snapshot,event)?;
+                    }
+                }
+                Ok((ready,outcome::owner_context(db,&t)?.map(|(event,_)| event)))
+            })?).await?;
+            let Some(source) = source else { continue; };
+            if !matches!(ready["state"].as_str(),Some("ready"|"reconciliation_required")) { continue; }
+            let request = json!({"outcome":spec.id,"apply":true,"request_key":crate::native_effects::identity()?});
+            let (t, o, id) = (task.to_owned(),owner.clone(),spec.id.clone());
+            let credential = recv(self.executor.write(move |db| channels::issue_outcome_provider_tx(db,&t,&o,&id))?).await?;
+            let executor = self.executor.clone();
+            let commands = self.commands.clone();
+            let permissions = self.permissions.read().unwrap().clone();
+            let notify = self.capacity_changed.clone();
+            let (t,o,root) = (task.to_owned(),owner.clone(),root.clone());
+            let event = ready["evidence"]["execution_event"].as_i64();
+            tokio::spawn(async move {
+                let effect = execute_outcome(executor.clone(),credential.clone(),root,
+                    permissions,Vec::new(),commands,request).await;
+                let code = effect.as_ref().err().map(|error| error.code());
+                let _ = async {
+                    recv(executor.write(move |db| {
+                        channels::revoke_tx(db,&credential.channel_id)?;
+                        db.execute("UPDATE delegation_provisioning SET step='terminated',status='terminated',updated_at=?
+                            WHERE task_id=? AND channel_id=? AND role_id='outcome-provider'",
+                            (cortex_core::now(),&t,&credential.channel_id))?;
+                        if cortex_core::ownership::check_tx(db,&t,&o).is_ok() {
+                            if let Some(code) = code {
+                                if code != "outcome_action_in_flight" {
+                                    lifecycle::event_tx(db,&t,"OUTCOME_PROVIDER_ERROR",json!({
+                                        "outcome":spec.id,"source_event":source,"execution_event":event,"code":code,
+                                    }))?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })?).await
+                }.await;
+                notify.notify_waiters();
+            });
+        }
+        Ok(())
+    }
+}
+
+async fn ready_owner(
+    executor: &Arc<StoreExecutor>, credential: &Credential, task: &str,
+    spec: &outcome::Spec, binding: &str, request_key: &str,
+    permissions: Option<Arc<dyn ClientPermissions>>,
+) -> CoreResult<i64> {
+    let (t,s,b) = (task.to_owned(),spec.clone(),binding.to_owned());
+    let (authorized,incoming,context,mode,ru) = recv(executor.read(move |db| {
+        let authorized = outcome::authorization(db,&t,&s,&b)?;
+        let sessions = db.prepare("SELECT session_id FROM acp_host_sessions WHERE task_id=?
+            AND json_extract(client_info,'$.name')='cortex-rust-acp' LIMIT 2")?
+            .query_map([&t],|r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+        if sessions.len() > 1 { return Err(CoreError::Refused("incoming_session_binding_conflict")); }
+        Ok((authorized,sessions.into_iter().next(),outcome::owner_context(db,&t)?.map(|(id,_)| id),
+            access::current(db,&t)?,lifecycle::domain::task_language_tx(db,&t)? == "ru"))
+    })?).await?;
+    if let Some(id) = authorized { return Ok(id); }
+    let context = context.ok_or(CoreError::Refused("outcome_owner_authorization_required"))?;
+    let target = format!("https://github.com/{}/issues/{}",spec.repository,spec.issue);
+    let title = if ru {
+        format!("Разрешить закрыть проверенную задачу GitHub {target}?")
+    } else {
+        format!("Allow closing verified GitHub issue {target}?")
+    };
+    let card = json!({"toolCall":{"toolCallId":request_key,"kind":"execute","title":title,
+        "rawInput":{"argv":spec.close_argv(),"provider_issue":target,"outcome":spec.id}},
+        "options":cortex_engine::permission::one_shot_options(ru)});
+    let details = crate::native_owner_decisions::details(&card,"Cortex",
+        "outcome_ready_issue_close",&mode,false);
+    use crate::native_owner_decisions::Owner;
+    match crate::native_owner_decisions::ask(executor,credential,permissions,incoming,request_key,&card,details).await? {
+        Owner::Allowed => {}
+        Owner::Denied => return Err(CoreError::Refused("outcome_owner_denied")),
+        Owner::Withdrawn(_) | Owner::Unavailable => return Err(CoreError::Refused("outcome_owner_authorization_required")),
+    }
+    let (t,s,b,c,k) = (task.to_owned(),spec.clone(),binding.to_owned(),credential.clone(),request_key.to_owned());
+    recv(executor.write(move |db| {
+        let identity = channels::authenticate(db,&c.channel_id,c.secret(),true)?;
+        if identity.task != t || identity.role != "outcome-provider" || access::current(db,&t)? != mode
+            || outcome::owner_context(db,&t)?.map(|(id,_)| id) != Some(context) {
+            return Err(CoreError::Refused("outcome_owner_authorization_required"));
+        }
+        lifecycle::event_tx(db,&t,"OUTCOME_OWNER_CONFIRMED",json!({
+            "outcome":s.id,"binding":b,"repository":s.repository,"issue":s.issue,
+            "source_context":context,"channel_id":c.channel_id,"request_key":k,
+        }))
+    })?).await
 }

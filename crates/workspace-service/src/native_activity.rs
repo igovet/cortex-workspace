@@ -339,6 +339,148 @@ fn failure_detail(update: &Value, prior: &Value, cortex: bool) -> Value {
     json!({"code":code,"reason":reason,"exit_code":exit})
 }
 
+// In Codex ACP 2.6.0 the reserved server's MCP start is typed and the
+// matching completion repeats the server and tool, but carries the MCP result
+// and transport error in separate slots. Never decode a wrapper in result text.
+fn codex_cortex_tool(update: &Value) -> Option<&str> {
+    let input = &update["rawInput"];
+    let tool = input["tool"].as_str()?;
+    (input["server"] == "cortex"
+        && input["arguments"].is_object()
+        && (1..=128).contains(&tool.len())
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+    .then_some(tool)
+}
+
+const VALIDATION_HINT: &str =
+    "Consult tools_discover for this tool and correct the indicated argument.";
+
+fn validated_rpc_field(
+    error: &Value,
+    tool: &str,
+    arguments: &Value,
+    role: &str,
+    stage: Option<&str>,
+) -> Option<Option<String>> {
+    let wrapped = if let Some(message) = error["message"]
+        .as_str()
+        .filter(|_| error.as_object().is_some_and(|object| object.len() == 1))
+    {
+        let prefix = format!(
+            "tool call error: tool call failed for `cortex/{tool}`\n\nCaused by:\n    Mcp error: -32602: invalid_arguments("
+        );
+        if message.len() > 2048 {
+            return None;
+        }
+        Some(message.strip_prefix(&prefix)?.strip_suffix(')')?)
+    } else if error["code"] == -32602 && error["message"] == "invalid_arguments" {
+        None
+    } else {
+        return None;
+    };
+    // Recompute the field against Cortex's own advertised schema. This ties
+    // metadata to a known tool and excludes arbitrary text in error.data.
+    let (channel_role, profile) = if role == "orchestrator" {
+        ("coordinator", None)
+    } else {
+        ("worker", Some(role))
+    };
+    let schema = cortex_engine::schema::catalogue(channel_role, profile, stage)
+        .ok()?
+        .into_iter()
+        .find(|entry| entry["name"] == tool)?;
+    let Err(cortex_engine::Error::InvalidField { field, reason }) =
+        cortex_engine::schema::validate(&schema["inputSchema"], arguments)
+    else {
+        return None;
+    };
+    let data =
+        json!({"code":"invalid_arguments","field":field,"reason":reason,"hint":VALIDATION_HINT});
+    if let Some(body) = wrapped {
+        if body != data.to_string() {
+            return None;
+        }
+    } else if *error != json!({"code":-32602,"message":"invalid_arguments","data":data}) {
+        return None;
+    }
+    // Unexpected-property paths contain caller-controlled names. Keep the
+    // code for that refusal, never the unknown name (even one shaped like a field).
+    let safe_field = reason != "unexpected_property"
+        && field.len() <= 128
+        && !field
+            .split(['.', '[', ']'])
+            .any(crate::machine::secret_name)
+        && redacted(&field, 128) == field;
+    Some(safe_field.then_some(field))
+}
+
+fn project_codex_mcp_failure(
+    update: &Value,
+    prior: &Value,
+    safe: &mut Value,
+    role: &str,
+    stage: Option<&str>,
+) {
+    let Some(tool) = codex_cortex_tool(update) else {
+        return;
+    };
+    // Write only our whitelist-checked identity, not engine-supplied activity
+    // metadata. prior_call resolves it in this task and exact attempt/call.
+    if update["sessionUpdate"] == "tool_call"
+        && update["_meta"]["is_mcp_tool_call"] == true
+        && update["kind"] == "execute"
+        && matches!(update["status"].as_str(), Some("pending" | "in_progress"))
+        && update["title"] == format!("mcp.cortex.{tool}")
+    {
+        safe["_meta"]["cortexMcpTool"] = json!(tool);
+        return;
+    }
+    if update["sessionUpdate"] != "tool_call_update"
+        || safe["status"] != "failed"
+        || prior["cortexMcpTool"] != tool
+    {
+        return;
+    }
+    let raw = &update["rawOutput"];
+    if !raw
+        .as_object()
+        .is_some_and(|o| o.len() == 2 && o.contains_key("result") && o.contains_key("error"))
+    {
+        return;
+    }
+    let arguments = &update["rawInput"]["arguments"];
+    let (code, field) = if raw["result"].is_null() {
+        let Some(field) = validated_rpc_field(&raw["error"], tool, arguments, role, stage) else {
+            return;
+        };
+        // Do not retain the adapter wrapper or a caller-provided unexpected
+        // field in the new diagnostic. Existing display redaction is unchanged.
+        safe["failure"] = json!(VALIDATION_HINT);
+        safe.as_object_mut()
+            .expect("display tool update")
+            .remove("rawOutput");
+        ("invalid_arguments", field)
+    } else if raw["error"].is_null() {
+        let Some(code) =
+            crate::native_tool_errors::registered_activity_refusal(tool, arguments, &raw["result"])
+        else {
+            return;
+        };
+        (code, None)
+    } else {
+        return;
+    };
+    let failure = &mut safe["_meta"]["cortexToolFailure"];
+    failure["code"] = json!(code);
+    failure["reason"] = json!("tool_reported_code");
+    failure["tool"] = json!(tool);
+    if let Some(field) = field {
+        failure["field"] = json!(field);
+    }
+}
+
 /// Display only the meaning of a batch envelope, not its read bodies. Inspect the
 /// full observed reply before the normal display output can be clipped.
 fn batch_display(update: &Value, safe: &mut Value) -> bool {
@@ -503,6 +645,34 @@ fn observed_command_wait(update: &Value, title: Option<&str>) -> bool {
     })
 }
 
+fn codebase_index_abort(update: &Value, title: Option<&str>) -> Option<Value> {
+    if !matches!(
+        title,
+        Some("mcp.codebase-memory-mcp.index_repository" | "mcp__codebase-memory-mcp__index_repository")
+    ) {
+        return None;
+    }
+    let raw = &update["rawOutput"];
+    let text = output_text(raw, 0).or_else(|| output_text(&update["content"], 0))?;
+    let payload: Value = serde_json::from_str(unfenced(&text)).ok()?;
+    if payload["stage"] != "before_publication" {
+        return None;
+    }
+    let status = payload["status"].as_str()?;
+    let available = payload.get("previous_index_available")?;
+    if !matches!(
+        (status, available.as_bool()),
+        ("index_bootstrap_aborted", Some(false)) | ("index_refresh_aborted", Some(true))
+    ) && !(status == "index_aborted" && available.is_null())
+    {
+        return None;
+    }
+    Some(json!({
+        "code": status,"reason":"indexer_reported_abort","stage":"before_publication",
+        "tool":"index_repository","previous_index_available":available,
+    }))
+}
+
 /// What a row shows of one tool update: its kind, its input, its result, file
 /// locations and the engine's own diff blocks. Every text is bounded and
 /// credential-redacted; no call is hidden as a whole.
@@ -531,8 +701,19 @@ fn selected(update: &Value, safe: &mut Value, prior: &Value, role: &str) {
             safe["failure"] = json!(reason);
         }
     }
-    if safe["status"] == "failed" {
+    if let Some(failure) = codebase_index_abort(update, tool) {
+        safe["_meta"]["cortexToolFailure"] = failure;
+    } else if safe["status"] == "failed" {
         safe["_meta"]["cortexToolFailure"] = failure_detail(update, prior, cortex);
+        if matches!(tool, Some("mcp.cortex.command_wait" | "mcp__cortex__command_wait"))
+            && safe["failure"].as_str().and_then(|message| message.lines().last())
+                .is_some_and(|line| line.trim().eq_ignore_ascii_case("user cancelled MCP tool call"))
+        {
+            safe["failure"] = json!("The engine reported that the wait was interrupted. Retry the identical wait or look up the retained command status.");
+            safe["_meta"]["cortexToolFailure"] = json!({
+                "code":"command_wait_interrupted","reason":"engine_reported_cancellation"
+            });
+        }
     }
     if let Some(raw) = update.get("rawInput").and_then(input) {
         safe["rawInput"] = raw;
@@ -696,7 +877,11 @@ fn prior_call(
     let v: Value = found
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(json!({}));
-    Ok(json!({"title":v["title"],"kind":v["kind"]}))
+    let mut prior = json!({"title":v["title"],"kind":v["kind"]});
+    if let Some(tool) = v["_meta"]["cortexMcpTool"].as_str() {
+        prior["cortexMcpTool"] = json!(tool);
+    }
+    Ok(prior)
 }
 /// Records one engine update in display history. A message chunk is not committed on
 /// its own: its row is a deferred writer job ([`StoreExecutor::write_deferred`]) that
@@ -825,7 +1010,10 @@ fn record_tx(
     // or task state. An old owner can never append into a replacement session.
     let rows = db
         .prepare(
-            "SELECT c.task_id,c.attempt_id,p.role_id FROM trusted_channels c
+            "SELECT c.task_id,c.attempt_id,p.role_id,
+                (SELECT n.stage FROM runtime_nodes n
+                 WHERE n.task_id=c.task_id AND n.assignment_ref=p.idempotency_key)
+                FROM trusted_channels c
                 JOIN task_owners o ON o.task_id=c.task_id AND o.epoch=c.owner_epoch
                 JOIN delegation_provisioning p ON p.channel_id=c.channel_id AND p.task_id=c.task_id
                     AND p.attempt_id=c.attempt_id AND p.owner_epoch=c.owner_epoch
@@ -836,13 +1024,14 @@ fn record_tx(
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     if rows.len() != 1 {
         return Err(CoreError::Refused("native_activity_binding_invalid"));
     }
-    let (task, attempt, role) = &rows[0];
+    let (task, attempt, role, stage) = &rows[0];
     let reply_turn = message.as_ref().and_then(|(_, _, turn)| turn.clone());
     let item = match message {
         Some((text, engine_id, _)) => Display::Message(text, engine_id),
@@ -852,6 +1041,15 @@ fn record_tx(
                 return Ok(None);
             };
             if let (Display::Update(update), Some(engine)) = (&mut item, engine) {
+                if engine == cortex_engine::environment::EngineKind::Codex {
+                    project_codex_mcp_failure(
+                        &params["update"],
+                        &prior,
+                        update,
+                        role,
+                        stage.as_deref(),
+                    );
+                }
                 if let Some(failure) = update
                     .get_mut("_meta")
                     .and_then(|meta| meta.get_mut("cortexToolFailure"))
@@ -1400,6 +1598,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn command_wait_does_not_attribute_adapter_cancellation_to_owner() {
+        let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"wait",
+            "status":"failed","rawOutput":{"error":{"message":"user cancelled MCP tool call"}}});
+        let prior = json!({"title":"worker: mcp.cortex.command_wait"});
+        let Some(Display::Update(row)) = display(
+            &json!({"sessionId":"wire","update":update}), "wire", "attempt", "worker", &prior
+        ).unwrap() else {
+            panic!("missing command wait display update");
+        };
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["_meta"]["cortexToolFailure"]["code"], "command_wait_interrupted");
+        assert!(row["failure"].as_str().unwrap().contains("Retry the identical wait"));
+    }
+
     #[tokio::test]
     async fn failed_tool_activity_keeps_code_and_exact_producer_binding() {
         use cortex_engine::environment::EngineKind;
@@ -1437,6 +1650,351 @@ mod tests {
             }
             Ok(())
         }).unwrap().await.unwrap().unwrap();
+    }
+
+    // The pinned Codex ACP reporter emits item/started as a marked tool_call,
+    // and item/completed as an untitled tool_call_update with opaqueResult.
+    fn codex_mcp_item(id: &str, server: &str, tool: &str, args: &Value) -> Value {
+        json!({"sessionUpdate":"tool_call","toolCallId":id,"kind":"execute","status":"in_progress",
+            "title":format!("mcp.{server}.{tool}"),"_meta":{"is_mcp_tool_call":true},
+            "rawInput":{"server":server,"tool":tool,"arguments":args}})
+    }
+
+    fn codex_mcp_end(start: &Value, status: &str, result: Value, error: Value) -> Value {
+        json!({"sessionUpdate":"tool_call_update","toolCallId":start["toolCallId"],"status":status,
+            "rawInput":start["rawInput"],"rawOutput":{"result":result,"error":error}})
+    }
+
+    async fn record_codex_mcp(f: &Streaming, update: Value) {
+        record(
+            f.executor(),
+            &f.credential,
+            "wire",
+            cortex_engine::environment::EngineKind::Codex,
+            json!({"sessionId":"wire","update":update}),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn recorded_mcp_rows(f: &Streaming) -> Vec<Value> {
+        f.executor()
+            .read(|db| {
+                let rows = db
+                    .prepare("SELECT update_json FROM host_updates WHERE session_id='display' ORDER BY seq")?
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows.into_iter().map(|row| serde_json::from_str(&row).unwrap()).collect())
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn validation_message(tool: &str, data: &Value) -> Value {
+        json!({"message": format!(
+            "tool call error: tool call failed for `cortex/{tool}`\n\nCaused by:\n    Mcp error: -32602: invalid_arguments({data})"
+        )})
+    }
+
+    struct ActivityGateway {
+        executor: Arc<StoreExecutor>,
+    }
+
+    impl cortex_engine::gateway::GatewayCore for ActivityGateway {
+        fn authenticate<'a>(
+            &'a self,
+            credentials: &'a cortex_engine::gateway::Credentials,
+        ) -> cortex_engine::FutureResult<'a, cortex_engine::gateway::Channel> {
+            Box::pin(async move {
+                let (id, secret) = (
+                    credentials.channel_id.clone(),
+                    credentials.secret().to_owned(),
+                );
+                let i = self
+                    .executor
+                    .read(move |db| channels::authenticate(db, &id, &secret, true))
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                Ok(cortex_engine::gateway::Channel {
+                    task: i.task,
+                    attempt: i.attempt,
+                    owner_epoch: i.epoch as u64,
+                    principal: i.principal,
+                    role: i.role,
+                    profile: i.profile,
+                    stage: i.stage,
+                })
+            })
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _: &'a cortex_engine::gateway::Credentials,
+            _: &'a cortex_engine::gateway::Channel,
+            name: &'a str,
+            _: Value,
+            _: Value,
+        ) -> cortex_engine::FutureResult<'a, Value> {
+            Box::pin(async move {
+                assert_eq!(
+                    name, "project_read",
+                    "invalid inputs must not execute a handler"
+                );
+                Ok(json!({"isError":false,"content":[{"type":"text","text":"fixture success"}]}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_activity_retains_gateway_validation_fields() {
+        use cortex_engine::gateway::{Credentials, Gateway};
+        let f = Streaming::new();
+        let gateway = Gateway::new(
+            Arc::new(ActivityGateway {
+                executor: f.executor().clone(),
+            }),
+            Credentials::new(
+                f.credential.channel_id.clone(),
+                f.root.clone(),
+                f.credential.secret().to_owned(),
+            )
+            .unwrap(),
+        );
+        let cases = [
+            (
+                "missing",
+                "project_git",
+                json!({"kind":"status"}),
+                true,
+                "arguments.request_key",
+                "missing_required_field",
+            ),
+            (
+                "range",
+                "project_read",
+                json!({"path":"README.md","limit":2001}),
+                true,
+                "arguments.limit",
+                "number_out_of_bounds",
+            ),
+            (
+                "structured",
+                "project_read",
+                json!({"path":"README.md","limit":0}),
+                false,
+                "arguments.limit",
+                "number_out_of_bounds",
+            ),
+            (
+                "unknown",
+                "project_read",
+                json!({"path":"README.md","fixture_unknown_property":true}),
+                true,
+                "arguments.fixture_unknown_property",
+                "unexpected_property",
+            ),
+        ];
+        for (i, tool, args, wrap, field, reason) in &cases {
+            let rpc = gateway
+                .handle(json!({"jsonrpc":"2.0","id":i,"method":"tools/call",
+                "params":{"name":tool,"arguments":args}}))
+                .await
+                .unwrap();
+            assert!(rpc.get("result").is_none());
+            assert_eq!(rpc["error"]["code"], -32602);
+            assert_eq!(
+                rpc["error"]["data"],
+                json!({
+                    "code":"invalid_arguments","field":field,"reason":reason,"hint":VALIDATION_HINT
+                })
+            );
+            let error = if *wrap {
+                validation_message(tool, &rpc["error"]["data"])
+            } else {
+                rpc["error"].clone()
+            };
+            let start = codex_mcp_item(i, "cortex", tool, args);
+            record_codex_mcp(&f, start.clone()).await;
+            record_codex_mcp(&f, codex_mcp_end(&start, "failed", Value::Null, error)).await;
+        }
+        let rpc = gateway
+            .handle(json!({"jsonrpc":"2.0","id":"success","method":"tools/call",
+            "params":{"name":"project_read","arguments":{"path":"README.md","limit":1}}}))
+            .await
+            .unwrap();
+        assert_eq!(rpc["result"]["isError"], false);
+        let start = codex_mcp_item(
+            "success",
+            "cortex",
+            "project_read",
+            &json!({"path":"README.md","limit":1}),
+        );
+        record_codex_mcp(&f, start.clone()).await;
+        record_codex_mcp(
+            &f,
+            codex_mcp_end(&start, "completed", rpc["result"].clone(), Value::Null),
+        )
+        .await;
+
+        let rows = recorded_mcp_rows(&f).await;
+        for (row, (_, tool, _, _, field, reason)) in rows.iter().skip(1).step_by(2).zip(cases) {
+            assert_eq!(row["status"], "failed");
+            let failure = &row["_meta"]["cortexToolFailure"];
+            assert_eq!(failure["code"], "invalid_arguments");
+            assert_eq!(failure["tool"], tool);
+            if reason == "unexpected_property" {
+                assert!(failure.get("field").is_none());
+            } else {
+                assert_eq!(failure["field"], field);
+            }
+            assert_eq!(row["failure"], VALIDATION_HINT);
+            assert!(row.get("rawOutput").is_none());
+        }
+        let success = rows.last().unwrap();
+        assert_eq!(success["status"], "completed");
+        assert!(success["_meta"]["cortexToolFailure"].is_null());
+        assert_eq!(success["rawOutput"], "fixture success");
+    }
+
+    #[tokio::test]
+    async fn codex_activity_retains_registered_metadata_read_refusal() {
+        let f = Streaming::new();
+        let start = codex_mcp_item(
+            "metadata",
+            "cortex",
+            "project_read",
+            &json!({"path":"README.md","metadata_only":true}),
+        );
+        record_codex_mcp(&f, start.clone()).await;
+        let reply = crate::native_tool_errors::reply("metadata_only_requires_credential_file");
+        record_codex_mcp(&f, codex_mcp_end(&start, "failed", reply, Value::Null)).await;
+        let row = &recorded_mcp_rows(&f).await[1];
+        assert_eq!(row["status"], "failed");
+        assert_eq!(
+            row["_meta"]["cortexToolFailure"]["code"],
+            "metadata_only_requires_credential_file"
+        );
+        assert_eq!(row["_meta"]["cortexToolFailure"]["tool"], "project_read");
+    }
+
+    #[test]
+    fn codebase_abort_activity_retains_the_normalized_stage_and_status() {
+        let body = json!({"status":"index_bootstrap_aborted","stage":"before_publication",
+            "previous_index_available":false,"project":"local","hint":"use direct project reads"});
+        let update = json!({"rawOutput":{"result":{"isError":true,"content":[
+            {"type":"text","text":body.to_string()}
+        ]}}});
+        assert_eq!(
+            codebase_index_abort(&update, Some("mcp.codebase-memory-mcp.index_repository")).unwrap(),
+            json!({"code":"index_bootstrap_aborted","reason":"indexer_reported_abort",
+                "stage":"before_publication","tool":"index_repository",
+                "previous_index_available":false}),
+        );
+        assert!(codebase_index_abort(&update, Some("mcp.another.index_repository")).is_none());
+    }
+
+    #[tokio::test]
+    async fn codex_activity_does_not_promote_unbound_or_lookalike_replies() {
+        let f = Streaming::new();
+        let tool = "project_read";
+        let args = json!({"path":"README.md","limit":2001});
+        let data = json!({"code":"invalid_arguments","field":"arguments.limit",
+            "reason":"number_out_of_bounds","hint":VALIDATION_HINT});
+        let wrapper = validation_message(tool, &data);
+        let bad_code = "other_credential_like_code";
+        for id in [
+            "external",
+            "missing-start",
+            "untyped",
+            "result-text",
+            "wrong-field",
+            "wrong-tool",
+            "suffix",
+            "oversized",
+            "private-code",
+            "fake-static",
+            "tool-refusal",
+        ] {
+            let server = if id == "external" {
+                "external"
+            } else {
+                "cortex"
+            };
+            let mut start = codex_mcp_item(id, server, tool, &args);
+            if id == "private-code" {
+                start["rawInput"]["arguments"]["credential"] = json!("fixture-secret-activity");
+            }
+            if id == "untyped" {
+                start["_meta"] = json!({"cortexMcpTool":tool});
+            }
+            if id != "missing-start" {
+                record_codex_mcp(&f, start.clone()).await;
+            }
+            let mut error = wrapper.clone();
+            let mut result = Value::Null;
+            match id {
+                "external" | "missing-start" | "untyped" => {}
+                "result-text" => {
+                    result = json!({"content":[{"type":"text","text":wrapper["message"]}]});
+                    error = Value::Null;
+                }
+                "wrong-field" => {
+                    let mut wrong = data.clone();
+                    wrong["field"] = json!("arguments.credential");
+                    error = validation_message(tool, &wrong);
+                }
+                "wrong-tool" => error = validation_message("project_git", &data),
+                "suffix" | "oversized" => {
+                    let tail = if id == "suffix" {
+                        "\nextra text".to_owned()
+                    } else {
+                        " ".repeat(2048)
+                    };
+                    error["message"] =
+                        json!(format!("{}{tail}", wrapper["message"].as_str().unwrap()));
+                }
+                "private-code" | "fake-static" | "tool-refusal" => {
+                    error = Value::Null;
+                    result = crate::native_tool_errors::reply(match id {
+                        "private-code" => bad_code,
+                        "fake-static" => "metadata_only_requires_credential_file",
+                        _ => "file_missing",
+                    });
+                }
+                _ => unreachable!(),
+            }
+            record_codex_mcp(&f, codex_mcp_end(&start, "failed", result, error)).await;
+        }
+        let rows = recorded_mcp_rows(&f).await;
+        let failed: Vec<_> = rows
+            .iter()
+            .filter(|row| row["status"] == "failed")
+            .collect();
+        assert_eq!(failed.len(), 11);
+        for row in failed {
+            let failure = &row["_meta"]["cortexToolFailure"];
+            let id = row["toolCallId"].as_str().unwrap();
+            assert_eq!(
+                failure["code"],
+                if id.ends_with(":tool-refusal") {
+                    "file_missing"
+                } else if id.ends_with(":external") {
+                    "native_command_failed"
+                } else if id.ends_with(":missing-start") {
+                    "native_tool_failed"
+                } else {
+                    "cortex_tool_failed"
+                },
+                "{id}"
+            );
+            assert!(failure.get("field").is_none(), "{id}");
+            assert!(failure.get("tool").is_none(), "{id}");
+            assert!(!row.to_string().contains("fixture-secret-activity"), "{id}");
+        }
     }
 
     #[tokio::test]

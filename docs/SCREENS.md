@@ -50,6 +50,19 @@ Use a uniform neutral 1-unit border and radius 8 that never changes color or wid
 - State any clipping/truncation and keep retained report/activity paths available for details. A bounded UI projection is not the full underlying evidence.
 - Questions and access decisions remain in the existing host question channel. No new permission, grant, retry-worker or resume action.
 
+## Standalone Workspace: coordinator dock
+**Purpose:** Keep the coordinator conversation's input, its main actions and the team's state in one stable surface at the foot of the feed.
+
+**Content order (one surface, top to bottom)**
+1. Queued messages, when any: the existing queue header and rows with their Edit, Send now, Remove and reorder actions; at most about four rows high, then the queue scrolls inside itself.
+2. One status line: the lead worker's marker, role, status and summary; `+N working`; Plan; the team control with its count. Text shortens with an ellipsis; at narrow widths the summary and the Plan label are dropped before any control.
+3. The field and its bar: attach, voice, the route selector (`Auto - Balanced - Model - Effort` in Auto), delivery, discard draft and send.
+
+**Behavior**
+- At a fixed viewport and draft size, new queue rows, worker counts, summaries and timeline updates do not move the field, the send control or the route selector, do not take focus and do not change the draft or caret. A reader of older entries stays in place and Latest appears; at the end the feed keeps following.
+- The lead button opens the worker's full activity; the team control opens Work details and carries the full count in its accessible description. Queue rows keep their action menus, and Escape returns focus to the opener.
+- No native hover titles, no empty page or dock scroll range, no horizontal overflow at wide, narrow or phone widths.
+
 ## Responsive and interaction acceptance
 Use wrapping/shrinkable layouts; compact-density signal does not equal measured viewport width. Verify narrow and wide sizes with long titles/routes/check text, normal and enlarged text, light/dark themes, keyboard focus, touch target and reduced motion. Worker tab prose/check rows wrap; existing technical command/diff horizontal scrolling remains local to those surfaces. Hide optional open-engine-chat navigation if host navigation is unavailable.
 

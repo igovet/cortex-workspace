@@ -1,0 +1,387 @@
+// The shell's title band (`TitleBar` in packages/workspace-ui/src/frame.tsx): the
+// sidebar toggle and machine over the sidebar column, Back and Forward, the place,
+// the Home facts, the page's next action, the panel toggles and, in a frameless
+// window, the window controls. The free part of the band moves the window once the
+// pointer has travelled 3 px while pressed, and a double click maximizes or restores
+// it (bandHandlers in frame.tsx); a framed window leaves both to its own frame.
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { InputModality, FocusLine } from "../focus.slint";
+import { StatusStyles, StatusKind, StatusLabel } from "../status.slint";
+import { KitButton, KitIconButton, ControlSize, ButtonVariant } from "../kit/controls/index.slint";
+import { ShellIcons, ShellGlyph } from "icons.slint";
+import { ShellFact } from "parts.slint";
+
+// `.win button`: 36 x 39 px, the secondary ink, the full ink on hover and the danger
+// colour on the Close button's hover; no background.
+export component ShellWindowButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> danger;
+    out property <bool> has-focus: key.has-focus;
+    callback activated();
+
+    width: 36px;
+    height: 39px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.activated(); }
+
+    ShellGlyph {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        icon: root.icon;
+        size: Metrics.icon-size;
+        ink: !hit.has-hover ? Theme.secondary
+            : root.danger ? StatusStyles.for-kind(StatusKind.danger).color : Theme.text;
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    FocusLine { focused: key.has-focus; border-radius: Metrics.control-radius; }
+    hit := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+        clicked => { root.activated(); }
+    }
+}
+
+// The three window controls of `.win`.
+export component ShellWindowButtons inherits HorizontalLayout {
+    in property <bool> maximized;
+    callback minimize-requested();
+    callback maximize-requested();
+    callback close-requested();
+
+    ShellWindowButton {
+        label: "Minimize";
+        icon: ShellIcons.minus;
+        activated => { root.minimize-requested(); }
+    }
+    ShellWindowButton {
+        label: root.maximized ? "Restore" : "Maximize";
+        icon: root.maximized ? ShellIcons.restore : ShellIcons.square;
+        activated => { root.maximize-requested(); }
+    }
+    ShellWindowButton {
+        label: "Close window";
+        icon: ShellIcons.close;
+        danger: true;
+        activated => { root.close-requested(); }
+    }
+}
+
+// The free part of a band: a press that moves 3 px asks to move the window and a
+// double click asks to maximize or restore it. Controls placed above it keep their
+// own presses.
+export component ShellFreeBand inherits TouchArea {
+    in property <bool> enabled-moves: true;
+    callback drag-requested();
+    callback maximize-requested();
+
+    private property <bool> pressing;
+    private property <bool> dragging;
+    private property <length> press-x;
+    private property <length> press-y;
+
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+            InputModality.pointer-pressed();
+            root.pressing = true;
+            root.dragging = false;
+            root.press-x = self.mouse-x;
+            root.press-y = self.mouse-y;
+        } else if (event.kind == PointerEventKind.move && root.pressing && !root.dragging) {
+            let dx = (self.mouse-x - root.press-x) / 1px;
+            let dy = (self.mouse-y - root.press-y) / 1px;
+            // DRAG_SLOP in frame.tsx: 3 px.
+            if (root.enabled-moves && dx * dx + dy * dy >= 9) {
+                root.dragging = true;
+                root.drag-requested();
+            }
+        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+            root.pressing = false;
+            root.dragging = false;
+        }
+    }
+    double-clicked => {
+        if (root.enabled-moves) { root.maximize-requested(); }
+    }
+}
+
+export component ShellTitleBand inherits Rectangle {
+    in property <bool> frameless: true;
+    in property <bool> maximized;
+    in property <bool> touch-layout;
+    // The width the docked sidebar takes now; the band's sidebar part follows it.
+    in property <length> sidebar-occupied;
+    in property <bool> sidebar-docked;
+    in property <string> machine-name;
+    in property <bool> connected;
+    in property <string> crumb;
+    in property <[ShellFact]> facts;
+    in property <bool> can-go-back;
+    in property <bool> can-go-forward;
+    in property <string> next-action-label;
+    in property <bool> next-action-enabled: true;
+    in property <string> next-action-reason;
+    out property <bool> sidebar-toggle-focused: sidebar-toggle.has-focus;
+    out property <bool> inspector-toggle-focused: inspector-toggle.has-focus;
+    out property <bool> detail-toggle-focused: detail-toggle.has-focus;
+    callback minimize-requested();
+    callback maximize-requested();
+    callback close-requested();
+    callback drag-requested();
+    callback back-requested();
+    callback forward-requested();
+    callback next-action-requested();
+    callback sidebar-toggled();
+    callback inspector-toggled();
+    callback detail-toggled();
+
+    public function focus-sidebar-toggle() { sidebar-toggle.focus-control(); }
+    public function focus-inspector-toggle() { inspector-toggle.focus-control(); }
+    public function focus-detail-toggle() { detail-toggle.focus-control(); }
+
+    height: Metrics.titlebar-height;
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: "Title bar";
+
+    // The free band lies under every control: only presses that no control takes reach it.
+    ShellFreeBand {
+        enabled-moves: root.frameless;
+        drag-requested => { root.drag-requested(); }
+        maximize-requested => { root.maximize-requested(); }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    HorizontalLayout {
+        // `.tb-side`: the sidebar column's width while it is docked, 44 px otherwise.
+        Rectangle {
+            width: max(44px, root.sidebar-occupied);
+            background: root.sidebar-docked ? Theme.sidebar : transparent;
+            if root.sidebar-docked: Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Theme.line;
+            }
+            if root.sidebar-docked: Rectangle {
+                accessible-role: AccessibleRole.text;
+                accessible-label: root.machine-name + ", " + (root.connected ? "Connected" : "Offline");
+                HorizontalLayout {
+                    padding-left: 44px;
+                    padding-right: 6px;
+                    spacing: 7px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        ShellGlyph { icon: ShellIcons.monitor; }
+                    }
+                    Text {
+                        text: root.machine-name;
+                        font-family: Typography.ui-family;
+                        font-size: Typography.section-size;
+                        font-weight: Typography.control-weight;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        accessible-role: none;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        StatusLabel {
+                            kind: root.connected ? StatusKind.okay : StatusKind.idle;
+                            label: root.connected ? "Connected" : "Offline";
+                        }
+                    }
+                }
+            }
+        }
+
+        // `.tb-main`
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: root.frameless ? 0px : 8px;
+            spacing: 8px;
+            horizontal-stretch: 1;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                KitIconButton {
+                    width: self.height;
+                    label: "Back";
+                    icon-path: ShellIcons.back;
+                    enabled: root.can-go-back;
+                    touch-layout: root.touch-layout;
+                    activated => { root.back-requested(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                KitIconButton {
+                    width: self.height;
+                    label: "Forward";
+                    icon-path: ShellIcons.forward;
+                    enabled: root.can-go-forward;
+                    touch-layout: root.touch-layout;
+                    activated => { root.forward-requested(); }
+                }
+            }
+            // `.crumbs > .cur` (flex 0 1 auto, min-width 64 px): the place keeps its whole
+            // name while there is room and shortens with an ellipsis, down to 64 px, only
+            // once the facts have given all theirs. The controls after it never shrink, so
+            // the band holds them at every window and sidebar width.
+            Text {
+                text: root.crumb;
+                font-family: Typography.ui-family;
+                font-size: Typography.ui-size;
+                font-weight: Typography.control-weight;
+                color: Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 0;
+                min-width: min(64px, self.preferred-width);
+                accessible-role: AccessibleRole.text;
+                accessible-label: "Place: " + root.crumb;
+            }
+            // `.tb-facts` (flex 1 1 0, min-width 0): 14 px apart, 10 px after the place,
+            // in the room the place and the actions leave; this room is also the free
+            // band (`.grow`) between the place and the actions. A fact is whole or absent:
+            // when the room is too narrow for all of them the leading ones give way first,
+            // so the count of what needs you goes last, as in the webview.
+            facts-room := Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                preferred-width: 0px;
+                clip: true;
+                facts-row := HorizontalLayout {
+                    // Left-aligned after the place when everything fits; otherwise the
+                    // row ends at the room's end and the facts that would start before
+                    // the room are hidden.
+                    x: min(0px, parent.width - self.preferred-width);
+                    y: 0px;
+                    width: self.preferred-width;
+                    height: parent.height;
+                    padding-left: 2px;
+                    spacing: 14px;
+                    for fact in root.facts: Text {
+                        text: fact.text;
+                        font-family: Typography.ui-family;
+                        font-size: Typography.section-size;
+                        color: fact.warn ? StatusStyles.for-kind(StatusKind.warning).color : Theme.secondary;
+                        vertical-alignment: center;
+                        visible: facts-row.x + self.x >= 0px;
+                        accessible-role: AccessibleRole.text;
+                    }
+                }
+            }
+            // `.tb-actions`: the page's next action.
+            if root.next-action-label != "": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                KitButton {
+                    width: self.preferred-width;
+                    label: root.next-action-label;
+                    icon-path: ShellIcons.plus;
+                    variant: ButtonVariant.primary;
+                    enabled: root.next-action-enabled;
+                    disabled-reason: root.next-action-reason;
+                    touch-layout: root.touch-layout;
+                    activated => { root.next-action-requested(); }
+                }
+            }
+            // `.tb-fixed`: the panel toggles, 2 px apart.
+            HorizontalLayout {
+                spacing: 2px;
+                horizontal-stretch: 0;
+                VerticalLayout {
+                    alignment: center;
+                    detail-toggle := KitIconButton {
+                        width: self.height;
+                        label: "Work panel";
+                        icon-path: ShellIcons.panel-bottom;
+                        touch-layout: root.touch-layout;
+                        activated => { root.detail-toggled(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    inspector-toggle := KitIconButton {
+                        width: self.height;
+                        label: "Inspector";
+                        icon-path: ShellIcons.panel-right;
+                        touch-layout: root.touch-layout;
+                        activated => { root.inspector-toggled(); }
+                    }
+                }
+            }
+            // `.win`: 6 px after the toggles, flush with the window's end edge.
+            if root.frameless: HorizontalLayout {
+                padding-left: 6px;
+                horizontal-stretch: 0;
+                ShellWindowButtons {
+                    maximized: root.maximized;
+                    minimize-requested => { root.minimize-requested(); }
+                    maximize-requested => { root.maximize-requested(); }
+                    close-requested => { root.close-requested(); }
+                }
+            }
+        }
+    }
+
+    // `.tb-toggle`: fixed at the band's start, over the sidebar column.
+    sidebar-toggle := KitIconButton {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: self.height;
+        label: "Sidebar";
+        icon-path: ShellIcons.panel-left;
+        touch-layout: root.touch-layout;
+        activated => { root.sidebar-toggled(); }
+    }
+}
+
+// The narrow phone frame of a frameless desktop window keeps only the free band and
+// the window controls; the stack pages below carry Back and the page title.
+export component ShellCompactBand inherits Rectangle {
+    in property <bool> maximized;
+    callback minimize-requested();
+    callback maximize-requested();
+    callback close-requested();
+    callback drag-requested();
+
+    height: Metrics.titlebar-height;
+    background: Theme.sidebar;
+    accessible-role: groupbox;
+    accessible-label: "Title bar";
+
+    ShellFreeBand {
+        drag-requested => { root.drag-requested(); }
+        maximize-requested => { root.maximize-requested(); }
+    }
+    HorizontalLayout {
+        alignment: end;
+        ShellWindowButtons {
+            maximized: root.maximized;
+            minimize-requested => { root.minimize-requested(); }
+            maximize-requested => { root.maximize-requested(); }
+            close-requested => { root.close-requested(); }
+        }
+    }
+}

@@ -1,0 +1,197 @@
+use super::*;
+use crate::shell::seed::{self, demo, task};
+
+fn seeded(seed: &Seed) -> ClientIndex {
+    let mut client = ClientIndex::new("local", None);
+    for event in seed.events() {
+        client.accept(&event);
+    }
+    client
+}
+
+/// One board's task changes, relative to the rows the test keeps for it.
+fn board(seed: &Seed, project: &str, rows: &mut KeyedRows<TaskId, Task>, tasks: Vec<Task>) -> Event {
+    Event::Store(Box::new(StoreChanges {
+        board: Some(BoardChanges {
+            project: seed.key(project),
+            tasks: rows
+                .reconcile(tasks.into_iter().map(|task| (task.id.clone(), task)))
+                .unwrap(),
+            sprints: ChangeSet::default(),
+            overlays: ChangeSet::default(),
+            metadata_changed: false,
+        }),
+        ..StoreChanges::default()
+    }))
+}
+
+fn connection(state: ConnectionState) -> Event {
+    Event::State(StartupState::Connection(ConnectionInfo {
+        state,
+        reason: None,
+        path: None,
+    }))
+}
+
+#[test]
+fn seeded_boards_build_the_shared_index() {
+    let client = seeded(&demo());
+    assert!(client.connected() && client.loaded() && client.settled());
+    assert!(!client.out_of_step());
+    assert_eq!(client.project_count(), 2);
+    let projects = client.projects();
+    assert_eq!(
+        projects.iter().map(|p| p.project.name.as_str()).collect::<Vec<_>>(),
+        ["Alpha", "Beta"]
+    );
+    assert_eq!(projects[0].views.len(), 4);
+    assert_eq!(projects[0].sprints.len(), 1);
+    assert!(projects[0].confirmed && !projects[0].offline);
+    let home = client.home();
+    assert_eq!(home.working.len(), 2, "t1 and t2 work");
+    assert_eq!(home.attention.len(), 2, "t3 needs the owner, t5 waits for review");
+    assert_eq!(client.inbox().len(), 2);
+    assert_eq!(client.task("t3").unwrap().title(), "Answer the schema question");
+    assert_eq!(client.machine().unwrap().name, "This computer");
+}
+
+#[test]
+fn boards_are_asked_for_once_per_connection() {
+    let seed = demo();
+    let mut client = ClientIndex::new("local", None);
+    let events = seed.events();
+    // The connection, the machine and the project list.
+    for event in &events[..3] {
+        client.accept(event);
+    }
+    let wanted = client.take_wanted_boards();
+    assert_eq!(wanted, [seed.key("alpha"), seed.key("beta")]);
+    assert!(client.take_wanted_boards().is_empty(), "asked for once");
+    client.board_not_requested(seed.key("beta"));
+    assert_eq!(client.take_wanted_boards(), [seed.key("beta")], "a full queue asks again");
+
+    client.accept(&connection(ConnectionState::Disconnected));
+    assert!(client.take_wanted_boards().is_empty(), "nothing is read while offline");
+    client.accept(&connection(ConnectionState::Connected));
+    client.accept(&Event::MachineReadsStarted { new_connection: true });
+    assert_eq!(
+        client.take_wanted_boards().len(),
+        2,
+        "a new connection reads every board again"
+    );
+}
+
+#[test]
+fn the_list_settles_once_every_board_is_read_or_nothing_more_will_come() {
+    let seed = demo();
+    let mut client = ClientIndex::new("local", None);
+    let events = seed.events();
+    for event in &events[..4] {
+        client.accept(event);
+    }
+    assert!(client.loaded());
+    assert!(!client.settled(), "the boards are still being read");
+    client.accept(&events[4]);
+    assert!(!client.settled(), "one board of two");
+    client.accept(&events[5]);
+    assert!(client.settled());
+
+    let mut offline = ClientIndex::new("local", None);
+    offline.accept(&connection(ConnectionState::Disconnected));
+    assert!(offline.settled() && offline.unreachable());
+
+    let mut failed = ClientIndex::new("local", None);
+    for event in &events[..4] {
+        failed.accept(event);
+    }
+    failed.accept(&Event::RequestFailed(ClientError::Unavailable {
+        reason: "board read failed".into(),
+    }));
+    assert!(failed.settled());
+    assert_eq!(failed.read_issue(), Some("board read failed"));
+}
+
+#[test]
+fn offline_refresh_preserves_read_failures_until_reconnect() {
+    let mut client = seeded(&demo());
+    client.accept(&connection(ConnectionState::Disconnected));
+    client.accept(&Event::RequestFailed(ClientError::Disconnected));
+    assert!(client.unreachable());
+    assert_eq!(client.read_issue(), None);
+
+    client.accept(&Event::RequestFailed(ClientError::Refused {
+        code: "busy".into(), message: "Store busy".into(),
+    }));
+    client.accept(&Event::RequestFailed(ClientError::Disconnected));
+    assert_eq!(client.read_issue(), Some("Store busy"));
+    client.accept(&connection(ConnectionState::Connected));
+    client.accept(&Event::MachineReadsStarted { new_connection: true });
+    assert!(!client.unreachable());
+    assert_eq!(client.read_issue(), None);
+    client.accept(&Event::MachineReadsFinished { registry_read: true });
+    assert!(client.loaded());
+}
+
+#[test]
+fn rows_out_of_step_are_noticed() {
+    let mut list: Vec<(&str, Arc<u8>)> = Vec::new();
+    let mut keyed = KeyedRows::default();
+    assert!(apply_rows(&mut list, &keyed.reconcile([("a", 1u8), ("b", 2)]).unwrap()));
+    assert_eq!(list.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["a", "b"]);
+    assert!(apply_rows(&mut list, &keyed.reconcile([("b", 3u8), ("a", 1)]).unwrap()));
+    assert_eq!(list.iter().map(|(k, r)| (*k, **r)).collect::<Vec<_>>(), [("b", 3), ("a", 1)]);
+    // The same removal again no longer fits the list.
+    let removal = keyed.reconcile([("b", 3u8)]).unwrap();
+    assert!(apply_rows(&mut list, &removal));
+    assert!(!apply_rows(&mut list, &removal), "index past the end");
+}
+
+#[test]
+fn a_new_change_is_unseen_until_its_row_is_opened_and_the_marks_are_kept() {
+    let seed = demo();
+    let mut client = ClientIndex::new("local", None);
+    for event in seed.events() {
+        client.accept(&event);
+    }
+    let alpha = seed.key("alpha");
+    assert!(!client.unseen(&alpha, "t:t1"), "the first read is the baseline");
+    let marks = client.legacy_marks().expect("marks of this machine");
+
+    // Re-apply alpha's board with t1 now asking the owner.
+    let (_, tasks, _) = &seed.boards[0];
+    let mut rows = KeyedRows::default();
+    rows.reconcile(tasks.iter().map(|t| (t.id.clone(), t.clone()))).unwrap();
+    let mut changed = tasks.clone();
+    changed[0] = task("t1", "alpha", "Fix the login form", "needs_you", None);
+    client.accept(&board(&seed, "alpha", &mut rows, changed));
+    assert!(client.unseen(&alpha, "t:t1"));
+    assert!(!client.unseen(&alpha, "t:t3"), "unchanged rows stay seen");
+
+    // Opening the task marks it seen.
+    let key = client.task("t1").unwrap().key.clone();
+    assert!(client.set_open(Some(VisibleRow::Task(key))));
+    assert!(!client.unseen(&alpha, "t:t1"));
+    let after = client.legacy_marks().unwrap();
+    assert_ne!(after, marks, "the opened change is remembered");
+
+    // A restart with the stored marks does not show the opened change again.
+    let mut later = demo();
+    later.boards[0].1[0] = task("t1", "alpha", "Fix the login form", "needs_you", None);
+    let mut restored = ClientIndex::new("local", Some(&after));
+    for event in later.events() {
+        restored.accept(&event);
+    }
+    assert!(!restored.unseen(&alpha, "t:t1"));
+    // Without the stored marks the same state is the new baseline, also seen.
+    let fresh = seeded(&later);
+    assert!(!fresh.unseen(&alpha, "t:t1"));
+}
+
+#[test]
+fn a_machine_without_projects_is_loaded_and_settled() {
+    let client = seeded(&Seed::new("local"));
+    assert!(client.loaded() && client.settled());
+    assert_eq!(client.project_count(), 0);
+    assert!(client.projects().is_empty());
+    let _ = seed::project("x", "X");
+}

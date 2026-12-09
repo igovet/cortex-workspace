@@ -60,6 +60,29 @@ const names = ["Workers", "Plan", "Board", "Summary", "Queue"];
 const conversation = () => $('section.task-panel[aria-label="Conversation"]');
 
 describe("a sprint planned by a runtime task", () => {
+  it("shows the saved Auto strategy and offers the sprint routing options in planning", async () => {
+    const settings = { model: "manual-fallback", effort: "high", mode: "guarded", language: "en",
+      coordinator: { mode: "auto", strategy: "quality", adaptiveEscalation: false } } as const;
+    const p = await mount(`/m/${M}/p/p/s/sp/planning`, world({
+      asking: false, sprint: { planning: "planning", settings }, task: { settings },
+    }));
+    p.emit({ kind: "machine", facts: { machineId: M, patch: {}, options: {
+      models: [{ id: settings.model, label: "Manual fallback", engine: "Codex" }], efforts: [{ id: "high", label: "High" }],
+      modes: [], languages: [],
+    } } });
+    await settle();
+    expect(conversation()?.querySelector("[data-route-model]")?.textContent).toBe("Auto");
+    expect(conversation()?.querySelector("[data-route-effort]")?.textContent).toBe("Quality");
+    expect(conversation()?.querySelector('[aria-label="Task settings"][popover]')?.textContent).toContain("Default routing strategy");
+    const balanced = [...conversation()!.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(button => button.querySelector(".grow")?.firstChild?.textContent === "Balanced")!;
+    balanced.click();
+    await settle();
+    expect(p.commands.at(-1)?.payload).toMatchObject({
+      type: "set_sprint_settings", sprintId: "sp",
+      settings: { coordinator: { mode: "auto", strategy: "balanced", adaptiveEscalation: false } },
+    });
+  });
+
   it("shows the planning task's conversation as an ordinary task's, under the sprint's description", async () => {
     await mount(`/m/${M}/p/p/s/sp/planning`);
     await openDock(); expect(tabs()).toEqual(names);

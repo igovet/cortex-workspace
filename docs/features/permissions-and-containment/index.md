@@ -22,6 +22,17 @@ inside the candidate service process before desktop input. It fails on an
 incomplete receipt rather than substituting a successful bare-host check. See
 [extracted Dev readiness gates](../../cortex-workspace/testing-and-acceptance.md#extracted-dev-readiness-gates).
 
+## Built-in codebase endpoint
+
+`crates/workspace-service/src/native_mcp.rs` selects a private runtime directory for the bundled codebase-memory server using the canonical checkout and the complete socket path budget for the effective UID. If the project scratch path is too long, the owner's `XDG_RUNTIME_DIR` is eligible only when it is canonical, owner-owned and mode 0700. System temporary directories are not used. If neither candidate fits, Cortex withholds this server before launch with `runtime_endpoint_path_too_long`; failure to prepare the private directory is `runtime_directory_unavailable`. These categories do not establish the cause of an earlier server exit. A shorter eligible project or runtime path can avoid the length limit without weakening the ownership checks.
+
+When the bundled indexer reports a pre-publication abort, the proxy checks its
+catalogue on the same authorized connection. It distinguishes a missing
+index from an existing listed index with graph nodes. An incomplete or
+unavailable catalogue leaves availability unknown. The reply retains the
+confirmed stage and a bounded diagnostic. Projects can use direct reads if
+index coverage is unavailable.
+
 ## Workspace draft proposals
 
 [Agent proposals for saved tasks](../../cortex-workspace/local-task-execution.md#agent-proposals-for-saved-tasks)
@@ -363,6 +374,7 @@ route can delete files, run administrative commands or write to the live store.
 Managed Codex scoped commands do not use this route. Each Auto host invocation
 gets a private directory at `CORTEX_COMMAND_TMPDIR` (also `TMPDIR`, `TMP`, `TEMP` and the tool-specific temp variables) below the
 project's `.tmp`, which Cortex removes when the command ends; every other access mode does the same for host commands.
+To inspect generated files in a later call, place them at an authorized checkout path and use the project-relative path in `project_read`.
 See [project-local scratch](../../../SECURITY.md#project-local-scratch-orchestration-never-writes-the-system-temp). No access mode selects Claude `bypassPermissions` or
 Codex `agent-full-access`, and no Cortex Claude or Codex session has a native
 shell, so commands go through the brokered gateway tools.
@@ -741,6 +753,12 @@ sudo shim precedes that path when present. A failed exec reports
 `executable_or_interpreter_not_found` or `exec_permission_denied` when the OS
 returns that error. A program that starts and fails retains its actual exit code.
 
+The original MCP call's [pre-launch fence](../failures-and-cancellation/index.md)
+also applies to a `command_run` rerouted to the host. A queued or preparing
+command still needs current authorization and a live launch budget. This is a
+limit on when Cortex may start the payload, not a way to grant access, reorder
+mutations, or stop a command already released to its supervisor.
+
 An owner can also request stopping one exact running brokered worker command
 with a reason, through `/cortex-kill`, the Paseo worker-panel control, or the
 owner-local command CLI. This is a user-originated command-control path, not a
@@ -752,7 +770,9 @@ A worker that repeats a host request (a redelivered tool call, including a
 never answered `outside_outcome_unknown` and never relaunches the command: with
 `allow_wait` it receives the running `tool_call_ref` of that single launch to pass to
 `command_wait`, otherwise a pending reply bound to the same request whose terminal
-receipt the runtime delivers.
+receipt the runtime delivers. Copy the reference and choose a fresh request key for
+the first wait. Reuse that wait key only for an identical retry. An already-settled
+command returns its retained outcome immediately without starting a continuation.
 A refused Cortex tool call keeps its refusal code in the worker's activity record even
 when inline read pages or further blocks follow the refusal in the same reply: the code
 is read from the leading JSON value of the reply text, which is the refusal envelope, so

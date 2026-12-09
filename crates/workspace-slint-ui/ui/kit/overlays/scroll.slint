@@ -44,7 +44,9 @@ export component KitScroller inherits Rectangle {
             return accept;
         }
         // Pinned to the start: an element outside a layout is centred by default, which
-        // moved the content half a track width away from its inline gap.
+        // moved the content half a track width away from its inline gap. The content is
+        // pinned to the top for the same reason: content shorter than the viewport was
+        // centred in it, leaving a blank band above a short list.
         view := Flickable {
             x: 0px;
             width: max(0px, parent.width - root.track-width);
@@ -53,6 +55,8 @@ export component KitScroller inherits Rectangle {
             mouse-drag-pan-enabled: false;
 
             content := VerticalLayout {
+                x: 0px;
+                y: 0px;
                 width: view.width;
                 height: self.preferred-height;
                 spacing: root.item-gap;

@@ -165,11 +165,12 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
       else if (said && said !== known.description.trim()) out.push({ ...position(row), entry: { id: `history:${row.historyId}:${row.revision}`, kind: "said", text: said } });
     } else if (row.kind === "system" && row.workerDispatch) {
       const { workerId, attemptId, route, roleLabel } = row.workerDispatch;
-      const terminalStatus = (outcomes.get(JSON.stringify([workerId, attemptId])) ?? row.workerDispatch).terminalStatus;
+      const outcome = outcomes.get(JSON.stringify([workerId, attemptId]));
+      const { terminalStatus, terminalReason } = outcome ?? row.workerDispatch;
       endText(); endSteps(); leading = false;
       const at = recordedInstant(row.recordedAt);
       out.push({ ...position(row), entry: { id: `worker-attempt:${attemptId}`, kind: "worker_attempt", workerId, attemptId,
-        ...(roleLabel ? {roleLabel} : {}), ...(terminalStatus ? {terminalStatus} : {}),
+        ...(roleLabel ? {roleLabel} : {}), ...(terminalStatus ? {terminalStatus, terminalReason} : {}),
         ...(at === undefined ? {} : { at }), ...(route === undefined ? {} : { route }) } });
     } else if (row.kind === "system" && row.resultSnapshot) {
       endText(); endSteps(); leading = false;
@@ -193,6 +194,9 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
       const at = recordedInstant(row.recordedAt);
       out.push({ ...position(row), entry: { id: `runtime-verification:${runId}`, kind: "runtime_verification", runId,
         ...(at === undefined ? {} : { at }) } });
+    } else if (row.kind === "system" && row.reason === "worker_refusal" && body) {
+      endText(); endSteps(); leading = false;
+      out.push({ ...position(row), entry: { id: `history:${row.historyId}:${row.revision}`, kind: "line", icon: "help", text: body, at: recordedInstant(row.recordedAt) ?? null, rule: false } });
     } else if (row.kind === "system" && body === COMPACTED) {
       endText(); endSteps(); leading = false;
       out.push({ ...position(row), entry: { id: `history:${row.historyId}:${row.revision}`, kind: "divider", text: COMPACTED } });

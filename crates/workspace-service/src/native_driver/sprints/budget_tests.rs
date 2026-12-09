@@ -2296,6 +2296,11 @@ async fn sprint_owner_writes_survive_sustained_contention() {
     let start = tokio::time::Instant::now();
     let last_background_ticket = writer.submitted();
     let mut requests = tokio::task::JoinSet::new();
+    let (send_ack, mut acks) = tokio::sync::mpsc::unbounded_channel();
+    // Hold one follow-up link until all acknowledgements have been collected.
+    // The other links can still compete with the settings requests.
+    let (release_link, held_link) = tokio::sync::oneshot::channel();
+    let mut held_link = Some(held_link);
     for (index, execution) in live.iter().enumerate() {
         let mut update = json!({"projectId":project,"executionId":execution,
             "requestId":format!("load-settings-{index}"),"action":"task_settings","settings":settings});
@@ -2307,25 +2312,49 @@ async fn sprint_owner_writes_survive_sustained_contention() {
         );
         let svc = service.clone();
         let (project_id, sprint) = (project.clone(), sprint_id.clone());
+        let draft_ack = send_ack.clone();
+        let held_link = held_link.take();
         requests.spawn(async move {
             let preflight = call(&svc, "product.read", &project_id, json!({})).await;
-            let ready = preflight["sprints"].as_array().unwrap().iter()
+            let ready = preflight["sprints"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .any(|row| row["id"] == sprint && row["planning"] == "created");
-            assert!(ready, "desktop sprint preflight must succeed while saturated");
+            assert!(
+                ready,
+                "desktop sprint preflight must succeed while saturated"
+            );
             let result = svc.workspace(draft.clone()).await;
             // The acknowledgement time is the draft call's own: taken before the
             // separate sprint link below, which is not part of the bounded reply.
             let acknowledged = start.elapsed();
-            if let Ok(receipt) = &result {
-                if receipt["outcome"] == "recorded" {
-                    call(&svc, "product.task", &project_id, json!({
-                        "action":"sprint","taskId":receipt["target"],"sprintId":sprint,"dependencies":[]
-                    })).await;
-                }
+            let target = result
+                .as_ref()
+                .ok()
+                .filter(|receipt| receipt["outcome"] == "recorded")
+                .map(|receipt| receipt["target"].clone());
+            draft_ack
+                .send((false, draft, result, acknowledged))
+                .unwrap();
+            drop(draft_ack); // Do not keep the acknowledgement stream open for the link.
+            if let Some(gate) = held_link {
+                gate.await.unwrap();
             }
-            vec![(false, draft, result, acknowledged)]
+            if let Some(target) = target {
+                call(
+                    &svc,
+                    "product.task",
+                    &project_id,
+                    json!({
+                        "action":"sprint","taskId":target,"sprintId":sprint,"dependencies":[]
+                    }),
+                )
+                .await;
+            }
         });
         let svc = service.clone();
+        let settings_ack = send_ack.clone();
         requests.spawn(async move {
             // Each acknowledgement is stamped right after its own awaited call, before
             // the next request is prepared.
@@ -2334,12 +2363,17 @@ async fn sprint_owner_writes_survive_sustained_contention() {
             let mut effort = update.clone();
             effort["requestId"] = json!(format!("load-effort-{index}"));
             effort["settings"]["effort"] = json!("high");
-            let model = (true, update, result, model_acknowledged);
+            settings_ack
+                .send((true, update, result, model_acknowledged))
+                .unwrap();
             let result = svc.control_execution(effort.clone()).await;
             let effort_acknowledged = start.elapsed();
-            vec![model, (true, effort, result, effort_acknowledged)]
+            settings_ack
+                .send((true, effort, result, effort_acknowledged))
+                .unwrap();
         });
     }
+    drop(send_ack);
     tokio::time::timeout(Duration::from_secs(1), async {
         while writer.submitted() < last_background_ticket + 5 {
             tokio::task::yield_now().await;
@@ -2375,23 +2409,28 @@ async fn sprint_owner_writes_survive_sustained_contention() {
     // writer release and does not depend on when this test collects the replies or
     // on the separate sprint link.
     tokio::time::timeout(Duration::from_secs(2), async {
-        while let Some(reply) = requests.join_next().await {
-            for reply in reply.unwrap() {
-                let lane = usize::from(reply.0);
-                counts[lane] += usize::from(reply.2.is_ok());
-                busy[lane] += usize::from(
-                    reply
-                        .2
-                        .as_ref()
-                        .is_err_and(|e| e.to_string() == "owner_queue_busy"),
-                );
-                max[lane] = max[lane].max(reply.3);
-                replies.push(reply);
-            }
+        while let Some(reply) = acks.recv().await {
+            let lane = usize::from(reply.0);
+            counts[lane] += usize::from(reply.2.is_ok());
+            busy[lane] += usize::from(
+                reply
+                    .2
+                    .as_ref()
+                    .is_err_and(|e| e.to_string() == "owner_queue_busy"),
+            );
+            max[lane] = max[lane].max(reply.3);
+            replies.push(reply);
         }
     })
     .await
     .expect("bounded owner acknowledgement after the writer was released");
+    assert!(max
+        .iter()
+        .all(|elapsed| *elapsed < held_for + Duration::from_secs(2)));
+    release_link.send(()).unwrap();
+    while let Some(request) = requests.join_next().await {
+        request.expect("sprint membership follow-up completed");
+    }
     std::fs::write(folder.join("load-release"), "").unwrap();
     let peer_start = tokio::time::Instant::now();
     let peers = tokio::time::timeout(Duration::from_secs(2), async {
@@ -2426,9 +2465,6 @@ async fn sprint_owner_writes_survive_sustained_contention() {
     );
     drop(generic_actions);
     drop(controls);
-    assert!(max
-        .iter()
-        .all(|elapsed| *elapsed < held_for + Duration::from_secs(2)));
     eprintln!(
         "sprint owner load: admitted={admitted_in:?}; saturated={held_for:?}; \
         background=128+1; create/settings replies={counts:?}; busy={busy:?}; max latency={max:?}"
@@ -2922,11 +2958,6 @@ async fn sprint_live_priority_fences_stale_queue_claims_and_decisions() {
         let after = read().await;
         assert_eq!(after["order"]["queueState"], "running");
         assert_eq!(after["members"][1]["editable"], false);
-        assert!(after["order"]["notStarted"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["next"] == false));
         for (revision, expected) in [
             (&fresh["graphRevision"], "stale_graph_revision"),
             (&after["graphRevision"], "sprint_member_read_only"),
@@ -5317,6 +5348,163 @@ async fn isolated_automatic_sprint_admits_independent_drafts_with_capacity() {
         decision(&snapshot, 4),
         None,
         "shared checkout remains sequential"
+    );
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn main_sprint_identifies_exact_parallel_batch_and_respects_dependencies() {
+    let (_scratch, root, service, runtime, project, id, tasks) =
+        automatic_fixture("dev", "main", "main").await;
+    let mut snapshot = runtime
+        .sprint_queue_snapshot(project, id.as_str().unwrap().to_owned())
+        .await
+        .unwrap();
+    let (first, second) = (&tasks[0], &tasks[1]);
+    let batch = |snapshot: &Snapshot, task| parallel_start_with_limit(snapshot, task, &root, 2);
+    assert!(batch(&snapshot, first).is_none(), "second requires first");
+    snapshot.records[second]["dependencies"] = json!([]);
+    assert!(parallel_start_with_limit(&snapshot, first, &root, 1).is_none());
+    let isolated = batch(&snapshot, first).unwrap();
+    let cohort = isolated.cohort.as_ref().unwrap();
+    assert_eq!(isolated.members, tasks);
+    assert_eq!(cohort.branch, "dev");
+    assert_eq!(
+        cohort.head.trim(),
+        git_fixture(&root, &["rev-parse", "HEAD"]).trim()
+    );
+
+    std::fs::write(root.join("work.txt"), "preserve owner edits\n").unwrap();
+    let fallback = batch(&snapshot, first).unwrap();
+    assert!(fallback.cohort.is_none());
+    assert_eq!(fallback.members, tasks);
+    assert_eq!(
+        std::fs::read_to_string(root.join("work.txt")).unwrap(),
+        "preserve owner edits\n"
+    );
+    let no_git = parallel_start_with_limit(&snapshot, first, root.parent().unwrap(), 2).unwrap();
+    assert_eq!(
+        no_git, fallback,
+        "non-Git uses the same serial writer authority"
+    );
+
+    snapshot.tasks.get_mut(first).unwrap()["phase"] = json!("execution");
+    snapshot
+        .parallel_starts
+        .insert(first.clone(), isolated.clone());
+    let decision = |snapshot: &Snapshot, limit: usize| {
+        let facts = queue_disposition(snapshot);
+        match observed_step_with_limit(snapshot, &facts, false, limit) {
+            QueueStep::Start(task) => Some(task.to_owned()),
+            QueueStep::Wait => None,
+            _ => panic!("unexpected queue decision"),
+        }
+    };
+    assert_eq!(decision(&snapshot, 2).as_ref(), Some(second));
+    assert_eq!(batch(&snapshot, second), Some(isolated));
+    assert_eq!(
+        decision(&snapshot, 1),
+        None,
+        "running task occupies the slot"
+    );
+    snapshot.records[second]["dependencies"] = json!([first]);
+    assert_eq!(decision(&snapshot, 2), None, "dependency still waits");
+    snapshot.records[second]["dependencies"] = json!([]);
+    snapshot.tasks.get_mut(first).unwrap()["phase"] = json!("review");
+    assert_eq!(
+        decision(&snapshot, 2),
+        None,
+        "private writers cannot join canonical review"
+    );
+    snapshot
+        .parallel_starts
+        .insert(first.clone(), fallback.clone());
+    assert_eq!(
+        decision(&snapshot, 2).as_ref(),
+        Some(second),
+        "fallback can plan while a writer is reviewing"
+    );
+    assert_eq!(batch(&snapshot, second), Some(fallback));
+    service.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_sprint_binds_parallel_starts_to_the_witnessed_checkout() {
+    let (scratch, root, service, runtime, project, id, tasks) =
+        automatic_fixture("dev", "worktree", "worktree").await;
+    let sprint_id = id.as_str().unwrap().to_owned();
+    for task in tasks.clone() {
+        let marker = json!({"sprintId":sprint_id,"title":"Shared"}).to_string();
+        runtime.host.executor.write(move |db| {
+            db.execute(
+                "UPDATE workspace_task_options SET options_json=json_set(options_json,'$.sprintWorktree',json(?)) WHERE task_id=?",
+                (marker, task),
+            )?;
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+    }
+    let path = crate::machine::native::product_path(&scratch.0.join("state"), &project).unwrap();
+    let mut saved = crate::machine::settings::read_json(&path, json!({})).unwrap();
+    saved["tasks"][&tasks[1]]["dependencies"] = json!([]);
+    crate::machine::settings::write_json(&path, &saved).unwrap();
+    let snapshot = runtime
+        .sprint_queue_snapshot(project.clone(), sprint_id.clone())
+        .await
+        .unwrap();
+    let first = parallel_start_with_limit(&snapshot, &tasks[0], &root, 2).unwrap();
+    assert!(
+        first.cohort.is_none(),
+        "shared branch does not exist before Start"
+    );
+    let start = |snapshot: &Snapshot, task: &str, batch: SprintParallelStart| {
+        let project = project.clone();
+        let trees = scratch.0.join("trees");
+        let request = json!({"protocol":{"major":1,"minor":8},
+            "requestId":format!("shared-start-{task}"),"projectId":project,
+            "actorId":actor(),"operation":"tasks.start","target":task,
+            "expectedVersion":snapshot.tasks[task]["version"],"ownerEpoch":null,"payload":{}});
+        runtime.host.executor.publication_wait(move |store| {
+            cortex_core::workspace::start_native_shared_sprint_member(
+                store,
+                &project,
+                &actor(),
+                &request,
+                &trees,
+                Some(cortex_core::workspace::NativeExecutionPolicy::AutomaticContinuation),
+                &batch,
+            )
+        })
+    };
+    let admitted = start(&snapshot, &tasks[0], first).await.unwrap();
+    assert_eq!(admitted["fresh"], true);
+    let alongside = runtime
+        .sprint_queue_snapshot(project.clone(), sprint_id.clone())
+        .await
+        .unwrap();
+    let selected = parallel_start_with_limit(&alongside, &tasks[1], &root, 2).unwrap();
+    let base = selected.cohort.as_ref().unwrap();
+    assert!(base.branch.starts_with("cw/shared-"));
+    assert_eq!(base.head, git_fixture(&root, &["rev-parse", "HEAD"]));
+    assert_eq!(selected, alongside.parallel_starts[&tasks[0]]);
+    let admitted = start(&alongside, &tasks[1], selected.clone())
+        .await
+        .unwrap();
+    assert_eq!(admitted["fresh"], true);
+    let parallel = runtime
+        .sprint_queue_snapshot(project.clone(), sprint_id)
+        .await
+        .unwrap();
+    assert_eq!(parallel.parallel_starts[&tasks[1]], selected);
+    let first_execution = &parallel.tasks[&tasks[0]]["executionId"];
+    let second_execution = &parallel.tasks[&tasks[1]]["executionId"];
+    assert!(first_execution.is_string() && second_execution.is_string());
+    assert_ne!(first_execution, second_execution);
+    assert_eq!(
+        git_fixture(&root, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count(),
+        2
     );
     service.stop().await.unwrap();
 }

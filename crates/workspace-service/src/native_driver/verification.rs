@@ -446,16 +446,21 @@ impl NativeHost {
                 if ready {
                     let passed =
                         completion::record_verification_tx(db, &t, &keys, &final_snapshot)?;
-                    if let Some(id) = &checkout_id {
-                        if passed && !keys.is_empty() {
-                            let elapsed_ms = u64::try_from(started.elapsed().as_millis())
-                                .unwrap_or(u64::MAX)
-                                .max(1);
+                    if passed && !keys.is_empty() {
+                        let checkouts = match &checkout_id {
+                            Some(id) => vec![id.clone()],
+                            None => cortex_core::workspace::worktrees::assignments::integrated_checkout_ids(db, &t)?,
+                        };
+                        let elapsed_ms = u64::try_from(started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX)
+                            .max(1);
+                        for id in checkouts {
                             lifecycle::event_tx(
                                 db,
                                 &t,
                                 "NATIVE_WORKTREE_VERIFICATION_TIME",
-                                json!({"checkout_id":id, "run":run, "elapsed_ms":elapsed_ms}),
+                                json!({"checkout_id":id, "run":run, "elapsed_ms":elapsed_ms,
+                                    "canonical_checkout":checkout_id.is_none()}),
                             )?;
                         }
                     }
@@ -597,11 +602,17 @@ impl NativeHost {
                 raw["observation"]["complete"] = json!(false);
                 raw["observation"]["failure"] = json!("cargo_artifact_stale");
             }
-            lifecycle::request_tx(db,&t,"native-verifier-output",&output_key,"native_command_output",&raw,||Ok(raw.clone()))?;
             let observation=&raw["observation"];
             let failed=observation["complete"]==true && observation["exit_code"].as_i64().is_some_and(|c|c!=0);
             let worker_passed=mode != CargoMode::Rebuild && failed && completion::worker_passed_tx(db,&t,&argv,&[digests[0].as_str(),digests[1].as_str()],&raw)?;
-            Ok((completion::verifier_environment(observation,worker_passed), stale, raw))
+            let environment = completion::verifier_environment(observation, worker_passed);
+            if environment == Some("verification_output_write_denied") {
+                let diagnostic = completion::verifier_output_write_diagnostic(observation)
+                    .map(|line| crate::machine::redact_display_text(&line.chars().take(1000).collect::<String>()));
+                raw["verifier_environment"] = json!({"reason":environment,"diagnostic":diagnostic});
+            }
+            lifecycle::request_tx(db,&t,"native-verifier-output",&output_key,"native_command_output",&raw,||Ok(raw.clone()))?;
+            Ok((environment, stale, raw))
         })?).await?;
         Ok((raw, environment, stale))
     }

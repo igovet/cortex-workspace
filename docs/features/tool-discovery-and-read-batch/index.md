@@ -27,6 +27,10 @@ project-read fallback, not a guessed alias.
 Existing individual tools and ordinary engine loading remain available to the authenticated role.
 This is not a Cortex-owned Code Mode sandbox or a two-tool replacement for MCP.
 
+Bursts of direct reads wait for capacity in the bounded MCP ingress queue.
+If the queue fills, outstanding uncommitted command launches are fenced with
+`command_ingress_overloaded_before_start`. The stream remains usable.
+
 A direct gateway call with an unexpected property in a closed argument object
 returns `-32602` (`invalid_arguments`), with reason `unexpected_property`
 and the offending path in `error.data.field`, for example `arguments.artifacts`
@@ -65,6 +69,19 @@ the original request order. An inline `project_read` adds channel
 read coverage just like a direct read; `project_git` retains its snapshot under
 its `request_key`. A refusal of a member, such as a private path, is that item's
 error in the standard shape.
+
+To continue text paging, copy `next_offset` into `offset` and `next_column`
+into `column`. A null column starts at character one of the returned line.
+An integer column continues a split line. Before the first Git commit,
+`project_git` diff shows tracked working-tree contents against Git's empty tree
+and identifies the baseline in the returned command arguments.
+
+An MCP cancellation names an exact request ID on the same connection. It
+skips a queued independent read or batch, or suppresses a started read's reply
+once that read settles. The broker bounds read-ahead, so cancellation behind
+a full queue can be delayed. Clients that time out locally must send the
+cancellation for Cortex to observe it.
+
 Arguments are declarative JSON, not expressions or references to prior results.
 Writes, command launches, questions, submissions, access/scope/escalation
 requests, availability probes (`check_preflight`), external calls, publishing,

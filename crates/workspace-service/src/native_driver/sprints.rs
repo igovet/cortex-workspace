@@ -5,10 +5,12 @@ use crate::{
     native_runtime::Runtime,
     Service,
 };
+use cortex_core::workspace::{SprintCheckoutCohort, SprintParallelStart};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap},
     io,
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -942,7 +944,16 @@ fn automatic_queue_step<'a>(
     disposition: &Disposition,
     hybrid: bool,
 ) -> QueueStep<'a> {
-    queue_step_in_order(members, members, tasks, records, disposition, hybrid, None)
+    queue_step_in_order(
+        members,
+        members,
+        tasks,
+        records,
+        disposition,
+        hybrid,
+        None,
+        None,
+    )
 }
 
 fn queue_step_in_order<'a>(
@@ -953,6 +964,7 @@ fn queue_step_in_order<'a>(
     disposition: &Disposition,
     hybrid: bool,
     isolated_slots: Option<usize>,
+    allowed_members: Option<&[String]>,
 ) -> QueueStep<'a> {
     let done = |id: &str| dependency_settled(id, records, disposition, hybrid);
     let pending: Vec<_> = members
@@ -1085,7 +1097,11 @@ fn queue_step_in_order<'a>(
     let eligible: BTreeSet<_> = pending
         .iter()
         .copied()
-        .filter(|id| !held(id) && tasks[*id]["phase"] == "not_started")
+        .filter(|id| {
+            !held(id)
+                && tasks[*id]["phase"] == "not_started"
+                && allowed_members.is_none_or(|members| members.iter().any(|member| member == id))
+        })
         .collect();
     if let Some(id) = priority.iter().map(String::as_str).find(|id| {
         eligible.contains(id)
@@ -1211,6 +1227,7 @@ fn has_independent_ready_step(
             disposition,
             hybrid,
             isolated_slots(snapshot, disposition, 1),
+            None,
         ),
         QueueStep::Start(_)
     )
@@ -1260,6 +1277,28 @@ fn staged_for_owner(snapshot: &Snapshot, id: &str) -> bool {
         && snapshot.records[id]["integration"].is_null()
 }
 
+fn waiting_for_parallel_peer(snapshot: &Snapshot, task: &str, disposition: &Disposition) -> bool {
+    snapshot
+        .parallel_pending_effects
+        .get(task)
+        .is_some_and(|peer| {
+            !automatic_skip(&snapshot.records[peer], disposition.get(peer))
+                && snapshot.tasks.get(peer).is_some_and(|task| {
+                    matches!(
+                        task["phase"].as_str(),
+                        Some(
+                            "planning"
+                                | "execution"
+                                | "review"
+                                | "verification"
+                                | "finalizing"
+                                | "result"
+                        )
+                    )
+                })
+        })
+}
+
 fn isolated_slots(snapshot: &Snapshot, disposition: &Disposition, limit: usize) -> Option<usize> {
     if !snapshot.isolated_worktree_sprint() {
         return None;
@@ -1287,12 +1326,161 @@ fn isolated_slots(snapshot: &Snapshot, disposition: &Disposition, limit: usize) 
     Some(limit.saturating_sub(active))
 }
 
+fn parallel_checkout_sprint(sprint: &Value) -> bool {
+    crate::machine::queue_driven_mode(sprint)
+        && match sprint["checkout"]["kind"].as_str() {
+            None | Some("main") => true,
+            Some("worktree") => sprint["checkout"]["shared"] == true,
+            _ => false,
+        }
+}
+
+fn active_checkout_batch<'a>(
+    snapshot: &'a Snapshot,
+    disposition: &Disposition,
+) -> Option<(&'a SprintParallelStart, usize)> {
+    if !parallel_checkout_sprint(&snapshot.sprint) {
+        return None;
+    }
+    let mut batch = None;
+    let mut active = 0;
+    for id in &snapshot.roster {
+        if dependency_settled(id, &snapshot.records, disposition, false)
+            || automatic_skip(&snapshot.records[id], disposition.get(id))
+            || snapshot.tasks.get(id)?["phase"] == "not_started"
+        {
+            continue;
+        }
+        let admitted = snapshot.parallel_starts.get(id)?;
+        if batch.is_some_and(|earlier| earlier != admitted) {
+            return None;
+        }
+        batch = Some(admitted);
+        active += 1;
+    }
+    Some((batch?, active))
+}
+
+fn batch_can_admit(snapshot: &Snapshot, batch: &SprintParallelStart) -> bool {
+    // Once a Git member has left the execution stage, canonical review or
+    // finish may already be using the integrated result. Do not join late.
+    batch.cohort.is_none()
+        || batch.members.iter().all(|member| {
+            snapshot.parallel_starts.get(member) != Some(batch)
+                || snapshot
+                    .tasks
+                    .get(member)
+                    .is_some_and(|task| match task["phase"].as_str() {
+                        Some("planning" | "execution") => true,
+                        Some("waiting") => matches!(
+                            task["runtimeState"].as_str(),
+                            Some("PLAN_READY" | "EXECUTING")
+                        ),
+                        _ => false,
+                    })
+        })
+}
+
+pub(crate) fn parallel_start(
+    snapshot: &Snapshot,
+    task: &str,
+    root: &Path,
+) -> Option<SprintParallelStart> {
+    parallel_start_with_limit(
+        snapshot,
+        task,
+        root,
+        crate::native_resources::sprint_task_limit(),
+    )
+}
+
+fn parallel_start_with_limit(
+    snapshot: &Snapshot,
+    task: &str,
+    root: &Path,
+    limit: usize,
+) -> Option<SprintParallelStart> {
+    let shared = snapshot.sprint["checkout"]["kind"] == "worktree";
+    let checkouts = if shared {
+        &snapshot.shared_checkouts
+    } else {
+        &snapshot.main_checkouts
+    };
+    if !parallel_checkout_sprint(&snapshot.sprint) || !checkouts.contains(task) {
+        return None;
+    }
+    let disposition = queue_disposition(snapshot);
+    if let Some((batch, _)) = active_checkout_batch(snapshot, &disposition) {
+        return (batch_can_admit(snapshot, batch) && batch.members.iter().any(|id| id == task))
+            .then(|| batch.clone());
+    }
+    if limit < 2 {
+        return None;
+    }
+    let members: Vec<_> = snapshot
+        .priority
+        .iter()
+        .filter(|id| {
+            let record = &snapshot.records[*id];
+            checkouts.contains(*id)
+                && snapshot
+                    .tasks
+                    .get(*id)
+                    .is_some_and(|t| t["phase"] == "not_started")
+                && !automatic_skip(record, disposition.get(*id))
+                && record["revisionPending"] != true
+                && record["deliverableBlocker"].is_null()
+                && dependencies_ready(record, |dep| {
+                    dependency_settled(dep, &snapshot.records, &disposition, false)
+                })
+        })
+        .take(limit)
+        .cloned()
+        .collect();
+    if members.len() < 2 || members.first().is_none_or(|first| first != task) {
+        return None;
+    }
+    let id = snapshot.queue_revision.clone();
+    let cohort = (!shared)
+        .then(|| cortex_core::workspace::observe_sprint_checkout_base(root))
+        .flatten()
+        .filter(|(branch, _)| {
+            snapshot.sprint["targetBranch"]
+                .as_str()
+                .is_none_or(|target| target.is_empty() || target == branch)
+        })
+        .map(|(branch, head)| SprintCheckoutCohort {
+            id: id.clone(),
+            members: members.clone(),
+            branch,
+            head,
+        });
+    Some(SprintParallelStart {
+        sprint_id: snapshot.sprint["id"].as_str()?.to_owned(),
+        batch_id: id,
+        members,
+        cohort,
+    })
+}
+
 fn observed_step_with_limit<'a>(
     snapshot: &'a Snapshot,
     disposition: &Disposition,
     hybrid: bool,
     limit: usize,
 ) -> QueueStep<'a> {
+    let batch = active_checkout_batch(snapshot, disposition);
+    let slots = if let Some((batch, active)) = batch {
+        Some(if batch_can_admit(snapshot, batch) {
+            limit.saturating_sub(active)
+        } else {
+            0
+        })
+    } else if hybrid {
+        None
+    } else {
+        isolated_slots(snapshot, disposition, limit)
+    };
     queue_step_in_order(
         &snapshot.roster,
         &snapshot.priority,
@@ -1300,11 +1488,8 @@ fn observed_step_with_limit<'a>(
         &snapshot.records,
         disposition,
         hybrid,
-        if hybrid {
-            None
-        } else {
-            isolated_slots(snapshot, disposition, limit)
-        },
+        slots,
+        batch.map(|(batch, _)| batch.members.as_slice()),
     )
 }
 
@@ -1313,7 +1498,8 @@ fn observed_step<'a>(
     disposition: &Disposition,
     hybrid: bool,
 ) -> QueueStep<'a> {
-    let limit = if snapshot.isolated_worktree_sprint() {
+    let limit = if snapshot.isolated_worktree_sprint() || parallel_checkout_sprint(&snapshot.sprint)
+    {
         crate::native_resources::sprint_task_limit()
     } else {
         1
@@ -1844,7 +2030,10 @@ mod schedule_tests {
         assert!(deadline < end);
         assert!(s.next().unwrap() <= end + PASS_FLOOR);
         assert_eq!(s.next(), Some(end + PASS_FLOOR));
-        assert!(s.due(end + PASS_FLOOR - ms(1)).is_empty(), "never inside the floor");
+        assert!(
+            s.due(end + PASS_FLOOR - ms(1)).is_empty(),
+            "never inside the floor"
+        );
         assert_eq!(s.due(end + PASS_FLOOR), vec!["p".to_owned()]);
         // The later successful re-check settles it and clears the deadline.
         s.after_pass("p", false, None, true, end + PASS_FLOOR);
@@ -2327,6 +2516,15 @@ impl Service {
         let product = self
             .product_call("product.board", project, json!({}))
             .await?;
+        if product["sprints"].as_array().is_some_and(|sprints| {
+            sprints
+                .iter()
+                .any(|sprint| sprint["queueState"] != "running")
+        }) {
+            runtime
+                .release_paused_sprint_writers(project.to_owned())
+                .await?;
+        }
         let sprints = product["sprints"].as_array().into_iter().flatten();
         let ids: BTreeSet<_> = sprints.clone().filter_map(|s| s["id"].as_str()).collect();
         let failures = jobs.1.entry(project.to_owned()).or_default();
@@ -2341,7 +2539,7 @@ impl Service {
         }
         // Settle waiting results in queue-driven modes, even when the queue
         // is paused (for example just after a switch from Manual). Manual
-        // sprints cost nothing here: no task read, no settle call, no folder scan.
+        // sprints have no automatic result settlement in this pass.
         let automatic: Vec<&Value> = product["sprints"]
             .as_array()
             .into_iter()
@@ -2716,7 +2914,9 @@ impl Service {
             // An Auto sprint plans on the coordinator Auto resolves at Start (the saved
             // model stays its manual fallback), like an Auto task.
             let auto = &settings["coordinator"];
-            if auto["mode"] == "auto" && workspace_protocol::validate("CoordinatorSettings", auto).is_ok() {
+            if auto["mode"] == "auto"
+                && workspace_protocol::validate("CoordinatorSettings", auto).is_ok()
+            {
                 payload["settings"]["coordinator"] = auto.clone();
             }
         }
@@ -3205,6 +3405,11 @@ impl Service {
             {
                 continue;
             }
+            let was_accepted =
+                record["status"] == "ready_to_merge" && record["acceptance"].is_object();
+            if was_accepted && waiting_for_parallel_peer(observed, task, disposition) {
+                continue;
+            }
             let acceptance =
                 if record["status"] == "ready_to_merge" && record["acceptance"].is_object() {
                     Settle::Accepted
@@ -3226,7 +3431,9 @@ impl Service {
                     .await?;
                 return Ok(true);
             }
-            if observed.isolated_worktree_sprint() && observed.isolated_checkout(task) {
+            if waiting_for_parallel_peer(observed, task, disposition)
+                || (observed.isolated_worktree_sprint() && observed.isolated_checkout(task))
+            {
                 // Automatic acceptance changed the overlay. Re-read it before
                 // admitting more work or offering the owner an integration.
                 return Ok(true);
@@ -3680,7 +3887,7 @@ impl Service {
     ) -> io::Result<()> {
         let version = &observed.tasks[task]["version"];
         let request = json!({"protocol":{"major":1,"minor":8},
-            "requestId":format!("sprint-start-{task}-{}",version.as_str().unwrap_or("0")),
+            "requestId":format!("sprint-start-{task}-{}-{}",version.as_str().unwrap_or("0"),&observed.queue_revision[..16]),
             "projectId":project,"actorId":actor(),"operation":"tasks.start","target":task,
             "expectedVersion":version,"ownerEpoch":null,"payload":{}});
         let start = runtime

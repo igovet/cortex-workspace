@@ -20,14 +20,23 @@ node delays that claim. Workers already running can finish and the owner can sti
 cancel them. The next claim rechecks the owner and current revision.
 Measurements removed by task retention are no longer available.
 
-The host environment variable `CORTEX_WORKER_LIMIT` configures the task's worker
-ceiling from one to four. The default and hard safety ceiling are four. Core
-checks the same limit at claim and process reservation. At dispatch the owner
-connection limit can lower concurrency further. An observed quota usage of
-95% or higher for the selected worker route reduces that connection's admission
-limit to one; unavailable quota observations leave the connection limit in force.
-Read-only assignments can share a checkout with writers. Overlapping write
-scopes and checkout review reservations still serialize conflicting work.
+The host environment variable `CORTEX_WORKER_LIMIT` can set a positive per-task
+worker ceiling. Core applies a configured ceiling at claim and process
+reservation. By default, worker concurrency depends on available memory and
+connection capacity. Before reserving a connection slot, the first eligible
+worker waits for host and cgroup memory headroom. It polls for recovery and
+rechecks owner and assignment authority. The startup lock serializes engine
+initialization across local services and refreshes the memory sample before
+each start. Workers already running can finish while a launch waits. An
+observed quota usage of 95% or higher for the selected worker route reduces that
+connection's admission limit to one. The connection limit applies when quota
+observations are unavailable.
+Existing connection limits are preserved. In Workspace Settings, use the
+connection menu's **Maximum sessions…** action to change a stored limit.
+Read-only assignments can share a checkout with writers. For overlapping edits,
+Workspace checks the exact paths, checkout and current writer. Eligible workers
+can edit tracked files in separate assignment worktrees; findings and required
+checks apply to the integrated result. [Workspace integration](../workspaces-and-integration/index.md)
 
 Scheduling leaves model and route authorization in the routing policy. Token
 cost is deferred until a comparable price source with a defined unit is available.
@@ -53,8 +62,10 @@ as a host condition (`out_of_memory`: one rerun, then the environment wait) inst
 replanning the work. The slice is bound to the service unit, killed with `cgroup.kill`
 and stopped when the command ends, and slices of a service that was killed are removed at
 the next start. Without a user manager, a delegated cgroup or the memory controller the
-command runs unbudgeted, as before, with its `oom_score_adj` raised to 800 so the kernel
-takes it before the service's processes.
+command runs unbudgeted. On Linux the runtime attempts an `oom_score_adj` of at least 800
+and above the service's adjustment where the 1000 ceiling permits, without lowering the
+child's existing value. Missing procfs or denied adjustment does not block launch. This
+is a preference, not a guarantee of the kernel's victim choice.
 
 On SIGTERM or Ctrl-C the service first kills every budgeted slice (kernel writes only),
 then runs the orderly stop under a 20-second bound (the units use `TimeoutStopSec=30s`);
@@ -69,63 +80,56 @@ wait forever on a busy host and the slice's own limit still applies. The wait en
 when the command is cancelled, and a wait is recorded on the receipt as `memory_wait`
 (`waited_ms`, last `reason`). Not verified against an installed Release service.
 
-Before starting an orchestration engine (including coordinators, workers and
-reviewers), a brokered command or a verification command, the runtime samples
-Linux `/proc/meminfo` and, when available, `/proc/pressure/memory`. It delays
-launch when `MemAvailable` is below `CORTEX_MEMORY_CRITICAL_MIB` (default
-512 MiB) or full memory PSI averaged over ten seconds is at least 10%.
-Recognized heavy commands also require `CORTEX_MEMORY_HEAVY_MIB` (default
-1536 MiB). The same floor applies to new engine starts.
-Memory settings accept integers from 64 to 1,048,576 MiB; the heavy floor is
-never below the critical floor. On Linux cgroup v2, the service uses the tightest remaining headroom under
-`memory.high` and `memory.max` across its cgroup and its ancestors. Inactive file cache
-is treated as reclaimable. The runtime still uses available metrics when
-others are missing.
+Brokered commands use measured launch admission, not a permit held for the life
+of a command. A small direct-executable allowlist is light; unknown executables
+and unparsed shells use the heavier reserve. Arguments and file extensions do
+not classify a direct executable. One heavy or unknown payload starts per shared
+launch cycle, with a 128 MiB startup reservation until a fresh 250 ms sample;
+a light launch can overlap if its reserve still fits. Errors and cancellation
+release the reservation. Already running work continues under pressure.
 
-All projects in a service share one admission sample per second. New engine
-starts, recognized heavy commands and sprint capacity wait when full memory
-PSI reaches 5%, partial memory PSI reaches 20%, or headroom falls below the
-heavy floor. The service uses the highest ten-second PSI average observed
-on the host, in its cgroup or in its ancestors. After pressure falls, launches
-resume after ten seconds with full PSI below 1%, partial PSI below 5% and
-sufficient headroom, using the available signals. Running work keeps its permits.
+On Linux, command headroom is the smaller known value of kernel `MemAvailable`
+(which already includes reclaimable cache) and finite `memory.max` minus current
+usage at the destination and its relevant ancestors. The configured scope limit
+is considered before creation and actual placement is checked when observable.
+A sibling scope does not use the service-only leaf. Missing or malformed data is
+unknown, not zero or an explicit unbounded maximum; known observations still
+apply. Host and attributable cgroup PSI and a 95% finite hard-limit guard also
+affect admission. High counter changes are diagnostics, not triggers; the kernel's
+`MemoryHigh` throttling remains in force.
 
-The default heavy-command limit adapts from one to four. Each automatic
-slot needs four available logical CPUs and 4 GiB of sampled headroom above
-the heavy-command memory floor. Full memory pressure must be below 1% and
-partial CPU pressure below 25%, averaged over ten seconds. Higher pressure
-or missing budget metrics leave one slot when memory admission allows it.
-The slots are shared across projects and Cortex processes for the same
-Linux user in the same network namespace. When the budget falls, active
-commands keep their slots and new commands wait for capacity.
+`CORTEX_MEMORY_CRITICAL_MIB` and `CORTEX_MEMORY_HEAVY_MIB` set the light
+and heavy floors (defaults 512 and 1536 MiB, range 64–1,048,576 MiB; heavy is
+at least critical). Light launches wait at full PSI 10% or some PSI 40%;
+heavy/unknown launches at 5% or 20%. After pressure, two stable seconds with
+available full PSI below 1% and some PSI below 5% and sufficient headroom allow
+recovery. Each preflight or release wait has a 30-second refusal bound; it does
+not start anyway. Waits can display the controlling measurement.
 
-A process that must not share those slots, such as a test process that starts its own
-service next to a running one, sets `CORTEX_RESOURCE_NAMESPACE` to a name of letters,
-digits, `.`, `-` and `_` (at most 64 characters). Its service then uses its own slots,
-while the memory and pressure checks still apply. An empty or malformed value is ignored.
+`CORTEX_RESOURCE_NAMESPACE` isolates shared admission for a separate service;
+names use letters, digits, `.`, `-`, `_` and at most 64 characters. Invalid
+or empty values are ignored. `CORTEX_HEAVY_COMMAND_LIMIT` and
+`CORTEX_HEAVY_COMMAND_AUTO_MAX` no longer control brokered payloads. Engines,
+sprint capacity, runtime-owned and shared verification retain their separate
+protections. Engine launches use the heavy floor and the smaller known headroom
+from host `MemAvailable` and the service cgroup hierarchy. The cgroup estimate
+considers finite `memory.max` and `memory.high` and credits inactive file cache.
+After pressure, engine launches wait through a ten-second quiet window.
+Verification uses the bounded pressure wait described above. Background Git
+fetch retains its separate one-fetch permit, host capacity checks and
+per-repository lock.
 
-Set `CORTEX_HEAVY_COMMAND_AUTO_MAX` from one to eight to change the ceiling while retaining automatic sizing. For example, a ceiling of eight allows six commands on a quiet host with 24 available logical CPUs and at least 24 GiB of headroom above the memory floor.
-
-Workspace allows one background Git fetch per Linux user and network namespace alongside builds. It skips a fetch if another fetch holds the permit, available memory falls below the heavy-command floor, or observed memory or CPU pressure reaches the thresholds above. The existing per-repository Git lock still serializes operations in the checkout.
-
-Set `CORTEX_HEAVY_COMMAND_LIMIT` to an integer from one to eight to use a fixed
-limit across those processes, overriding the automatic ceiling. Missing or invalid fixed limits select the adaptive
-default. The memory checks apply with either limit. Cortex recognizes builds,
-Cargo tests, package-manager commands and package build scripts, including
-common shell wrappers. Engine startups use a separate slot until setup
-finishes. A queued task rechecks about once a second and revalidates authority
-before launch. Short-text helpers return a retryable resource refusal when
-admission is unavailable.
+Commands remain ordered in the serial lane. Eligible authenticated independent
+reads can progress while a command waits; replies are reauthorized, and an
+intervening serial barrier preserves order. Exact request cancellation and
+authority changes can prevent a queued payload from launching. Admission is not
+permission, containment or an OS limit. Sampling cannot prevent a workload or
+another application from exhausting memory.
 
 Where the user systemd manager supports the resource and lifetime properties,
 ordinary engine processes start in separate scopes bound to the service. Their
 Codex App Server and helpers inherit that engine scope. Launch arguments keep
 literal dollar signs, and each payload retains its prepared environment.
-
-The budget limits start concurrency. Running commands retain their existing
-allocation and can continue under pressure. Arbitrary scripts can hide what they will
-run, and programs outside the runtime's launch paths are not controlled.
-A single workload or another application can still exhaust memory.
 
 ### Recovery handoff, output ownership and waits
 
@@ -158,11 +162,24 @@ finding names existing plan nodes and non-empty paths within their declared scop
 cross-cutting findings are assigned to all affected branches, and an unassignable
 finding remains a coordinator recovery item.
 
+An evidence finding names a current execution result and specifies the missing
+observation. Cortex puts that execution node back into scheduling with the
+original scope, the exact review action and references to its prior result and
+the independent review. The previous result closed its channel, so this path
+starts a read-only continuation under a fresh attempt, preserving the original
+plan node and the task checkout. Independent branches keep their completed
+results. The next independent review receives the continuation report.
+
 Worker and task waits are persisted as typed records rather than inferred from a
 screen: node, revision, assignment reference, reason, next actor, resume condition
 and recheck time. On service restart the runtime reconstructs these records from
-durable state. Unknown effects remain held for observation and are never replayed
-just because a session was reloaded.
+durable state. An [external job wait](../tool-discovery-and-read-batch/index.md#waiting-for-an-external-job)
+keeps its deadline and persists its next probe even when an unchanged poll adds
+no event. A claimed command wait stays distinct from a claimed owner
+answer, even when the command outcome is unknown. The runtime keeps the
+command reference for [restart reconciliation](../failures-and-cancellation/index.md#service-restarts)
+rather than treating it as grounds for an answer-delivery replan. Unknown
+effects are never replayed just because a session was reloaded.
 
 > The lifecycle state machine and runtime synthesis are grounded in the Rust sources linked below. Detailed recovery and client behavior without a Rust source or versioned observation remains unverified.
 
@@ -268,6 +285,28 @@ apply to the amended work. The `PLAN_AMENDED` event and tool receipt identify
 the added, changed and cancelled nodes. The retained `PLAN_ACCEPTED` event
 continues to identify the execution revision. See
 [live steering](../steering-and-questions/index.md) for owner message delivery.
+
+## Close ready GitHub issues during execution
+
+An owner can ask Cortex to close fixed issues as each one is verified. Each
+managed issue has a plan outcome, a distinct repair step and its own bound
+verification commands. Cortex checks the repair report, current source, scoped
+independent review and retained command receipts for that issue. An outcome with
+a missing check can stay pending while Cortex closes other confirmed issues.
+The final review and verification of the full tree still run.
+
+The issue must belong to the checkout's single GitHub origin. Cortex can
+use a clear owner instruction for the current project's ready issues, including
+an exact list of issue numbers. If the instruction is ambiguous, Cortex asks
+for one-time approval of the exact issue through the existing permission
+route. It reads the issue state from GitHub before attempting closure and
+verifies the observed state after the command settles. An interrupted or
+ambiguous attempt is reconciled with GitHub before another write can occur.
+
+When an owner update changes an outcome's requirements, a steering amendment
+can name the affected outcome and why its earlier evidence expired. Cortex
+records the source input and retains the other outcomes' evidence. Affected
+work with active dependents returns through ordinary planning.
 
 ## Generated Git text in Workspace
 
@@ -713,7 +752,12 @@ verifier's environment rather than the reviewed work
 not a failed check. That covers a run that never completed (its output did not
 reach its end, its launch or sandbox failed, or something outside killed it before
 the verifier's own 20-minute deadline), exit 126 or 127 (the program could not be
-executed or was not found), a full disk or exceeded quota, and a refused loopback connection when a worker passed the identical command on the same checkout. An unexplained nonzero exit goes to repair even when a worker previously passed. The runtime reruns the
+executed or was not found), a full disk or exceeded quota, a TypeScript emit
+failure with a write-permission diagnostic, and a refused loopback connection
+when a worker passed the identical command on the same checkout. Direct generated
+output to the verifier's invocation scratch (`TMPDIR`) or use an isolated build
+with a writable output directory. The receipt retains a bounded diagnostic for
+an observed emit denial. An unexplained nonzero exit goes to repair even when a worker previously passed. The runtime reruns the
 identical command once itself, with no model call (`VERIFICATION_RERUN {revision,
 argv, reason}`), and the rerun's outcome counts. If the rerun fails the same
 environmental way, the task stays VERIFYING as the runtime's own wait

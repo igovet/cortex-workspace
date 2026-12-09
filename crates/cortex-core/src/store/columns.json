@@ -1,4 +1,5 @@
 {
+  "external_job_poll_checkpoints": ["event_id", "generation", "observed_at_ms", "next_probe_ms"],
   "large_output_blocks": ["output_id", "block_index", "digest"],
   "fact_memory": ["sequence", "task_id", "report_id", "revision", "assignment_ref", "attempt_ref", "path", "sha256", "observation", "failure", "failed_check"],
   "routing_outcomes": [

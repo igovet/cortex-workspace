@@ -12,6 +12,7 @@ pub(crate) mod gate;
 mod git_branches;
 pub(crate) mod input;
 mod inside;
+mod mcp_worker;
 pub(crate) mod native;
 mod payload;
 mod probe;
@@ -94,6 +95,7 @@ pub const COMMANDS: &[&str] = &[
     "installed-gate",
     "installed-inside",
     "installed-session",
+    "installed-mcp-worker",
     "installed-seed-large",
     "installed-drag-source",
     "installed-clipboard-owner",
@@ -140,6 +142,9 @@ pub fn run(command: &str, raw: &[String]) -> Res<i32> {
             cli.flag("only-phase").filter(|p| !p.is_empty()),
         )?,
         "installed-session" => session::run(&channel()?, pos(0)?, pos(1)?, cycles()?)?,
+        "installed-mcp-worker" => {
+            mcp_worker::exercise(&channel()?, std::path::Path::new(pos(0)?), pos(1)?, pos(2)?)?
+        }
         "installed-seed-large" => match pos(0)? {
             "api" => seed_large::api(&channel()?)?,
             "store" => seed_large::store(&channel()?)?,

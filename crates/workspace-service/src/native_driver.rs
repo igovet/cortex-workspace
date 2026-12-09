@@ -12,6 +12,7 @@ use cortex_core::{
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 
+#[derive(Clone, Copy)]
 struct WorkspaceScheduling(bool);
 struct VerificationLease<'a> {
     running: &'a std::sync::Mutex<std::collections::HashSet<String>>,
@@ -31,6 +32,10 @@ impl scheduler::SchedulingPolicy for WorkspaceScheduling {
 
     fn supports_assignment_worktrees(&self) -> bool {
         self.0
+    }
+
+    fn supports_shared_file_proposals(&self) -> bool {
+        true
     }
 }
 
@@ -67,6 +72,7 @@ pub(crate) fn assignment_brief(
     scope_json: &str,
     stage: &str,
 ) -> CoreResult<Value> {
+    let stage = if stage == lifecycle::outcome_review::STAGE { "review" } else { stage };
     let mut item = json!({"assignment_ref":assignment, "node":node, "role":role,
         "objective":objective, "scope":serde_json::from_str::<Value>(scope_json)?, "stage":stage});
     if let Value::Object(extra) =
@@ -74,11 +80,56 @@ pub(crate) fn assignment_brief(
     {
         item.as_object_mut().unwrap().extend(extra);
     }
+    if stage == "execution" {
+        if let Some(conflict) = lifecycle::shared_conflict::resolver_conflict(db, task, assignment)? {
+            item["shared_conflict"] = conflict;
+        }
+        let paths = cortex_core::workspace::worktrees::assignments::shared_paths(db, task, assignment)?;
+        if !paths.is_empty() {
+            item["shared_files"] = json!({
+                "paths": paths,
+                "guidance": "An independent worker is assigned changes in these same files. Make precise edits to your own regions and preserve surrounding content and formatting. Runtime integration compares both changes with their common base. If the changes conflict, both checkout versions are retained for resolution."
+            });
+        }
+    }
+    if stage == "execution" {
+        use cortex_core::scheduler::policy;
+        let outgoing = policy::proposal_scope(db, task, assignment)?;
+        if !outgoing.is_empty() {
+            item["scope"] = json!(policy::effective_scope_tx(db, task, Some(assignment), scope_json)?);
+            item["shared_file_proposals"] = json!({
+                "files":outgoing,
+                "guidance":"Continue your independent edits through project_edit or project_write. For the listed paths, use shared_file_coordination with propose_edit for each precise suggested edit. The current writer owns application.",
+            });
+        }
+        let incoming = policy::incoming_proposal_paths(db, task, assignment)?;
+        if !incoming.is_empty() {
+            item["shared_file_responsibility"] = json!({
+                "paths": incoming,
+                "guidance": "Peers may submit precise changes for these paths while you continue your work. Read proposals with shared_file_coordination before publishing your result. Use take_responsibility for a proposal you will reconcile with your edits.",
+            });
+        }
+    }
     let revision: i64 = db.query_row(
         "SELECT revision FROM runtime_tasks WHERE task_id=?",
         [task],
         |row| row.get(0),
     )?;
+    if stage == "execution" {
+        if let Some(resume) = lifecycle::review::evidence_continuation(db, task, revision, node)? {
+            item["objective"] = json!(format!(
+                "Continue this assignment by supplying the exact evidence the independent reviewer requested. Read the previous result and the review first. If the requested evidence already exists, cite its retained receipt. Otherwise perform the exact requested action and report its observed outcome.\n{}",
+                resume["action"].as_str().unwrap_or_default()
+            ));
+            item["review_evidence_continuation"] = json!({
+                "previous_assignment": resume["previous_assignment"],
+                "previous_report": resume["previous_report"],
+                "review_report": resume["review_report"],
+                "original_objective": objective,
+                "findings": resume["findings"],
+            });
+        }
+    }
     if let Some(mut contract) = cortex_core::deliverables::runtime_contract(db, task)? {
         if stage == "execution" {
             if let Some(owned) =
@@ -88,6 +139,14 @@ pub(crate) fn assignment_brief(
             }
         }
         item["sprint_deliverables"] = contract;
+    }
+    if let Some(checkpoint) = lifecycle::waits::dependency::continuation(db, task, revision, node, assignment)? {
+        item["dependency_continuation"] = checkpoint;
+    }
+    let retained_dependencies =
+        lifecycle::waits::dependency::retained_results(db, task, revision, node, assignment)?;
+    if !retained_dependencies.is_empty() {
+        item["retained_dependency_results"] = json!(retained_dependencies);
     }
     if let Some(answer) = lifecycle::obstacles::retry_decision_answer(db, task, node, revision)? {
         item["owner_decision_answer"] = json!(answer);
@@ -126,6 +185,7 @@ pub(crate) fn review_reading(
     Ok(())
 }
 fn retry_stopped_workers(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResult<bool> {
+    lifecycle::waits::dependency::park_settled(db, task, None)?;
     lifecycle::waits::cancel_lost_tx(db, task)?;
     let now = cortex_core::now();
     let mut preserved_wait = false;
@@ -247,12 +307,21 @@ impl NativeHost {
         let _driver = self.driver.lock().await;
         let machine_state = self.workspace_state.clone();
         let scheduling = WorkspaceScheduling(machine_state.is_some());
-        recv(self.executor.publication(move |store| {
-            if prepare_execution(store, machine_state.as_deref(), &t, &o, Some(expected_revision))?
-                == ExecutionPreparation::Inactive
-            {
-                return Ok(Vec::new());
-            }
+        let task = t.clone();
+        let owner = o.clone();
+        let preparation = {
+            let (task, owner) = (t.clone(), o.clone());
+            recv(self.executor.publication(move |store| {
+                prepare_execution(store, machine_state.as_deref(), &task, &owner, Some(expected_revision))
+            })?).await?
+        };
+        if preparation == ExecutionPreparation::Inactive {
+            return Ok(Vec::new());
+        }
+        if preparation == ExecutionPreparation::Ready {
+            self.drive_ready_outcomes(&task, &owner).await?;
+        }
+        let mut assignments = recv(self.executor.publication(move |store| {
             // A temporarily blocked checkout cannot release its dependents.
             // The common claim policy can still admit independent siblings.
             store.write(|db| {
@@ -277,29 +346,43 @@ impl NativeHost {
                     lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
                 }
                 if lifecycle::obstacles::unparked_failure(db, &t)?
+                    && !lifecycle::obstacles::unparked_failures_are_worker_refusals(db, &t)?
                     && !localized
                     && !lifecycle::obstacles::parked(db, &t)?.iter()
                         .any(|(_, class, _)| class == lifecycle::obstacles::OWNER_DECISION)
                 {
                     return Ok(Vec::new());
                 }
+                lifecycle::outcome_review::queue_tx(db, &t)?;
                 let claimed = claim_ready(db, &t, &o, scheduling)?;
                 if !claimed.is_empty() {
                     lifecycle::progress::spend_tx(db, &t, lifecycle::progress::PROGRESS_BUDGET)?;
                 }
                 let mut assignments = Vec::new();
                 for assignment_ref in claimed {
-                    let (node, role, objective, scope): (String, String, String, String) = db.query_row(
-                        "SELECT node_id,role,objective,scope_json FROM runtime_nodes WHERE task_id=? AND revision=? AND assignment_ref=? AND stage='execution' AND status='running'",
+                    let (node, role, objective, scope, stage): (String, String, String, String, String) = db.query_row(
+                        "SELECT node_id,role,objective,scope_json,stage FROM runtime_nodes WHERE task_id=? AND revision=? AND assignment_ref=? AND status='running'",
                         (&t, revision, &assignment_ref),
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )?;
-                    assignments.push(assignment_brief(db, &t, &assignment_ref, &node, &role, &objective, &scope, "execution")?);
+                    assignments.push(assignment_brief(db, &t, &assignment_ref, &node, &role, &objective, &scope, &stage)?);
                 }
                 Ok(assignments)
             })
         })?)
-        .await
+        .await?;
+        for item in &mut assignments {
+            if item["stage"] != "review" {
+                continue;
+            }
+            let node = item["node"].as_str().ok_or(CoreError::Refused("review_assignment_unavailable"))?;
+            let assignment = item["assignment_ref"].as_str().ok_or(CoreError::Refused("review_assignment_unavailable"))?;
+            if let Some(packet) = self.prepare_review_packet(&task, &owner, expected_revision, node, assignment).await? {
+                item["review_packet"] = packet;
+            }
+        }
+        assignments.retain(|item| item["stage"] != "review" || item["review_packet"].is_object());
+        Ok(assignments)
     }
 
     #[cfg(test)]
@@ -391,6 +474,9 @@ impl NativeHost {
             if automatic_hold {
                 return Ok(json!({"state":state,"assignments":[],"automaticHold":true}));
             }
+            if state == TaskState::Reconciling {
+                self.drive_ready_outcomes(&task, &owner).await?;
+            }
             match state {
                 TaskState::PlanReady | TaskState::Executing | TaskState::Reviewing => {
                     if state == TaskState::Executing {
@@ -404,6 +490,12 @@ impl NativeHost {
                         if settled != ExecutionPreparation::Ready {
                             return Ok(json!({"state":state,"assignments":[],"obstacleWait":true}));
                         }
+                        let t = task.clone();
+                        let pending = recv(self.executor.read(move |db| lifecycle::shared_conflict::pending(db, &t))?).await?;
+                        if let Some(conflict) = pending {
+                            return Ok(json!({"state":state,"revision":revision,"assignments":[],"sharedConflict":conflict}));
+                        }
+                        self.drive_ready_outcomes(&task, &owner).await?;
                     }
                     let checkout = self.execution_checkout(&task, &owner).await?;
                     let (mut e, baseline_manifest) = if (state == TaskState::PlanReady
@@ -446,6 +538,22 @@ impl NativeHost {
                                 if let (Some(digest),Some(manifest))=(e.project_digest.as_deref(),baseline_manifest.as_ref()){lifecycle::reconciliation::record_baseline_manifest_tx(db,&t,digest,manifest)?;}
                             },
                             TaskState::Executing=>{
+                                if let Some(conflict) = cortex_core::workspace::worktrees::assignments::active_conflict(db, &t)? {
+                                    let id = conflict["conflict_id"].as_str().ok_or(CoreError::Refused("invalid_shared_conflict"))?;
+                                    let node = lifecycle::shared_conflict::designated_node(db, &t, id)?
+                                        .ok_or(CoreError::Refused("shared_conflict_assignment_missing"))?;
+                                    let status: String = db.query_row(
+                                        "SELECT status FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
+                                        (&t, revision, &node), |row| row.get(0),
+                                    )?;
+                                    if matches!(status.as_str(), "failed" | "cancelled") {
+                                        return Err(CoreError::Refused("shared_conflict_resolution_failed"));
+                                    }
+                                    if status == "completed" {
+                                        return Ok(json!({"state":state,"revision":revision,"assignments":[],"obstacleWait":true}));
+                                    }
+                                }
+
                                 if write_baseline && completion::needs_write_baseline(db,&t,revision)? {
                                     completion::record_write_baseline_tx(db,&t,&e)?;
                                 }
@@ -456,8 +564,9 @@ impl NativeHost {
                                 lifecycle::obstacles::classify_failed_tx(db,&t)?;
                                 lifecycle::obstacles::retry_unblocked_tx(db,&t)?;
                                 let failed=lifecycle::obstacles::unparked_failure(db,&t)?;
+                                lifecycle::outcome_review::queue_tx(db, &t)?;
                                 let unfinished:bool=db.query_row(
-                                    "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id) WHERE n.task_id=? AND n.revision=t.revision AND n.status!='completed')",
+                                    "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id) WHERE n.task_id=? AND n.revision=t.revision AND n.status!='completed' AND (n.stage!='outcome_review' OR n.status IN ('pending','running')))",
                                      [&t],|r|r.get(0))?;
                                 // Do not abandon an unresolved decision or its pending
                                 // question when a different node fails or is stopped.
@@ -472,10 +581,23 @@ impl NativeHost {
                                 } else if failed && lifecycle::obstacles::has_local_handoff_failure(db,&t)? {
                                     lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
                                 } else if !active && (failed || owner_stopped) {
-                                    let decision_waiting = lifecycle::obstacles::parked(db, &t)?.iter()
-                                        .any(|(_, class, _)| class == lifecycle::obstacles::OWNER_DECISION);
-                                    if !decision_waiting {
-                                        let reason = if failed { "worker_failed" } else { "worker_stopped_by_owner" };
+                                    let parked = lifecycle::obstacles::parked(db, &t)?;
+                                    let refusal = failed && lifecycle::obstacles::unparked_failures_are_worker_refusals(db, &t)?;
+                                    // A refusal never releases its dependents. Drain
+                                    // independent work through the normal claim policy
+                                    // before returning the recorded partial evidence.
+                                    let independent = refusal && !claim_ready(db, &t, &o, scheduling)?.is_empty();
+                                    if !independent && !parked.iter().any(|(_, class, _)| class == lifecycle::obstacles::OWNER_DECISION) {
+                                        if refusal {
+                                            match lifecycle::automatic::settle_unknown_effects_tx(db, &t) {
+                                                Ok(_) => {}
+                                                Err(error) if error.code() == "native_command_outcome_pending" => {
+                                                    return Ok(json!({"state":state,"assignments":[],"obstacleWait":true}));
+                                                }
+                                                Err(error) => return Err(error),
+                                            }
+                                        }
+                                        let reason = if refusal { "worker_refusal" } else if failed { "worker_failed" } else { "worker_stopped_by_owner" };
                                         if !domain::return_to_coordinator_tx(db, &t, reason)? {
                                             domain::stop_tx(db, &t, reason)?;
                                         }
@@ -557,6 +679,9 @@ impl NativeHost {
                         } else { None };
                         if assignments.is_empty() && !active && !lifecycle::obstacles::parked(db,&t)?.is_empty() {
                             return Ok(json!({"state":current,"revision":revision,"assignments":[],"obstacleWait":true,"retryNotBefore":retry_at}));
+                        }
+                        if assignments.is_empty() && lifecycle::waits::dependency::decision_stalled(db, &t)? {
+                            return Ok(json!({"state":current,"revision":revision,"assignments":[],"dependencyDecisionWait":true}));
                         }
                         if assignments.is_empty() && preserved_wait {
                             return Ok(json!({"state":current,"assignments":[],"preservedWait":true}));
@@ -661,6 +786,12 @@ impl NativeHost {
                     continue;
                 }
                 TaskState::AnswerReady | TaskState::Reconciling => {
+                    if state == TaskState::Reconciling {
+                        let t = task.clone();
+                        if recv(self.executor.read(move |db| lifecycle::outcome_readiness::provider_in_flight(db,&t,None))?).await? {
+                            return Ok(json!({"state":state,"assignments":[],"obstacleWait":true}));
+                        }
+                    }
                     let checkout = self.execution_checkout(&task, &owner).await?;
                     let root = checkout.path().to_owned();
                     let (mut e, manifest) = native_effects::observe_manifest(root.clone()).await?;
@@ -773,6 +904,10 @@ impl NativeHost {
                             let certification = if state==TaskState::AnswerReady { lifecycle::reconciliation::close_answer_tx(db,&t,&e) }
                                 else { completion::complete_tx(db,&t,&e) };
                             match certification {
+                                Err(CoreError::Refused("outcome_provider_unconfirmed")) => {
+                                    db.execute("UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?", [&t])?;
+                                    return Ok((false,false));
+                                }
                                 Err(CoreError::Refused("sprint_plan_completion_required")) => {
                                     db.execute("UPDATE runtime_tasks SET synthesis=NULL WHERE task_id=?", [&t])?;
                                     return Ok((false,false));

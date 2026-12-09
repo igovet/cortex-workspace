@@ -81,7 +81,7 @@ async fn scenarios() {
         children()
     );
 
-    // A model that is not offered is never substituted.
+    // An unavailable model fails during configuration, before the prompt.
     let answer = complete(
         launch(EngineKind::Claude, &home),
         "not-offered",
@@ -90,7 +90,7 @@ async fn scenarios() {
         Duration::from_secs(20),
     )
     .await;
-    assert_eq!(answer, Err("engine_failed"));
+    assert_eq!(answer, Err("engine_configuration_failed"));
 
     // An engine asking for a permission is denied, and its answer is not used.
     let answer = complete(

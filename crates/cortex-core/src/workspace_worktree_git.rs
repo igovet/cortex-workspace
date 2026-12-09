@@ -247,6 +247,66 @@ fn safe_parent(path: &Path, logical: &Path, create: bool) -> CoreResult<()> {
     Ok(())
 }
 
+/// Observe the base for automatic shared-checkout work at the registered root.
+pub(crate) fn observe_sprint_checkout_base(root: &Path) -> CoreResult<(String, String)> {
+    let identity = checked(git(root).args([
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-path",
+        "MERGE_HEAD",
+        "--git-path",
+        "CHERRY_PICK_HEAD",
+        "--git-path",
+        "REVERT_HEAD",
+        "--git-path",
+        "rebase-merge",
+        "--git-path",
+        "rebase-apply",
+        "--git-path",
+        "sequencer",
+        "--git-path",
+        "BISECT_LOG",
+    ]))?;
+    let identity =
+        String::from_utf8(identity).map_err(|_| CoreError::Refused("sprint_checkout_changed"))?;
+    let mut paths = identity.lines().map(Path::new);
+    if paths.next() != Some(root) || paths.clone().count() != 7 {
+        return refuse("sprint_checkout_changed");
+    }
+    for path in paths {
+        match fs::symlink_metadata(path) {
+            Err(error) if path.is_absolute() && error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return refuse("sprint_checkout_changed"),
+        }
+    }
+
+    let status = checked(git(root).env("GIT_OPTIONAL_LOCKS", "0").args([
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--untracked-files=normal",
+        "--ignore-submodules=none",
+    ]))?;
+    let status =
+        String::from_utf8(status).map_err(|_| CoreError::Refused("sprint_checkout_changed"))?;
+    let mut head = None;
+    let mut branch = None;
+    for line in status.lines() {
+        if let Some(value) = line.strip_prefix("# branch.oid ") {
+            head = (matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit()))
+                .then_some(value);
+        } else if let Some(value) = line.strip_prefix("# branch.head ") {
+            branch = (!value.is_empty() && value != "(detached)").then_some(value);
+        } else if !line.starts_with("# branch.upstream ") && !line.starts_with("# branch.ab ") {
+            return refuse("sprint_checkout_changed");
+        }
+    }
+    let head = head.ok_or(CoreError::Refused("sprint_checkout_changed"))?;
+    let branch = branch.ok_or(CoreError::Refused("sprint_checkout_changed"))?;
+    Ok((branch.to_owned(), head.to_owned()))
+}
+
 pub(crate) fn plan(
     root: &Path,
     machine: &Path,

@@ -33,27 +33,27 @@ fn receipt(
         .transpose()
 }
 
-pub(super) fn recorded_exit(db: &Connection, wait: &Value) -> CoreResult<Option<Value>> {
-    if wait["kind"] != "command" {
-        return Ok(None);
-    }
-    let (Some(task), Some(channel), Some(reference), Some(operation)) = (
-        wait["task_id"].as_str(),
-        wait["channel_id"].as_str(),
-        wait["tool_call_ref"].as_str(),
-        wait["operation"].as_str(),
-    ) else {
-        return Ok(None);
+/// A terminal receipt already in the store needs no supervisor reconciliation.
+pub fn has_settled_command(
+    db: &Connection,
+    task: &str,
+    channel: &str,
+    reference: &str,
+) -> CoreResult<bool> {
+    Ok(receipt(db, task, channel, reference)?
+        .is_some_and(|(_, receipt)| receipt["settled"] == true))
+}
+
+pub(super) fn retained_outcome(db: &Connection, wait: &Value) -> CoreResult<Value> {
+    let task = field(wait, "task_id")?;
+    let channel = field(wait, "channel_id")?;
+    let reference = field(wait, "tool_call_ref")?;
+    let operation = field(wait, "operation")?;
+    let retained = match receipt(db, task, channel, reference)? {
+        Some((op, record)) if op == operation => outcome(db, task, reference, operation, &record)?,
+        _ => None,
     };
-    let Some((_, record)) = receipt(db, task, channel, reference)?.filter(|(op, record)| {
-        op == operation
-            && record["settled"] == true
-            && record["complete"] == true
-            && record["exit_code"].as_i64().is_some()
-    }) else {
-        return Ok(None);
-    };
-    outcome(db, task, reference, operation, &record)
+    Ok(retained.unwrap_or_else(|| unknown_outcome(reference, operation)))
 }
 
 fn outcome(
@@ -245,12 +245,8 @@ pub fn command_wait_history(
         let wait: Value = serde_json::from_str(&raw)?;
         let reference = field(&wait,"tool_call_ref")?;
         let operation = field(&wait,"operation")?;
-        let record = receipt(db, task, field(&wait,"channel_id")?, reference)?;
-        let outcome = if let Some((op, record)) = record.filter(|(op, _)| op == operation) {
-            outcome(db, task, reference, &op, &record)?
-        } else { None };
         Ok(json!({"tool_call_ref":reference,"operation":operation,"wait_state":wait["status"],
-            "attempt":wait["attempt_id"],"outcome":outcome.unwrap_or_else(|| unknown_outcome(reference,operation))}))
+            "attempt":wait["attempt_id"],"outcome":retained_outcome(db, &wait)?}))
     }).collect()
 }
 
@@ -424,8 +420,16 @@ mod tests {
         assert!(super::super::claim_tx(&db, "t", "a", "session")
             .unwrap()
             .is_some());
-        assert!(super::super::active_delivery_unknown_tx(&db, "t").unwrap());
+        assert!(!super::super::active_delivery_unknown_tx(&db, "t").unwrap());
         super::super::recover_deliveries_tx(&db, "t").unwrap();
+        let recovered = projection_tx(&db, "t").unwrap();
+        let recovered = recovered
+            .iter()
+            .find(|w| w["tool_call_ref"] == "unknown")
+            .unwrap();
+        assert_eq!(recovered["reason"], "command_continuation_interrupted");
+        assert_eq!(recovered["command_outcome"]["state"], "unknown");
+        assert_eq!(recovered["command_outcome"]["tool_call_ref"], "unknown");
         assert!(super::super::claim_tx(&db, "t", "a", "session")
             .unwrap()
             .is_none());

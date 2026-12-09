@@ -1413,12 +1413,37 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             continue;
         }
         let signals = node_signals(db, task, &assignment)?;
-        let mut found = classify(&signals);
-        // The decision's identity and coordinator context come from the worker's whole
-        // text, never from the clipped display summary in `found.detail`.
-        let own = signals.blocker_detail.as_deref().unwrap_or("");
-        let full_detail = clip(own, DECISION_DETAIL_CHARS);
-        let subject = decision_subject_digest(own);
+        let worker_refusal: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='WORKER_FAILED'
+             AND actor='runtime' AND json_extract(payload_json,'$.assignment_ref')=?
+             AND json_extract(payload_json,'$.reason')='worker_refusal')",
+            (task, &assignment), |row| row.get(0),
+        )?;
+        let mediation = if worker_refusal {
+            None
+        } else {
+            super::waits::mediation::for_failed_assignment(db, task, &assignment, revision)?
+        };
+        let mut found = if worker_refusal {
+            Classification::new(TECHNICAL, "worker_refusal", "The worker turn was held; do not retry the blocked step.".into())
+        } else if mediation.is_some() {
+            Classification::new(
+                OWNER_DECISION, "worker_question_mediation_failed",
+                "The worker's question could not be localized.".into(),
+            )
+        } else {
+            classify(&signals)
+        };
+        // The decision's identity comes from the full worker source, never the display summary.
+        let (full_detail, subject) = if let Some(event) = &mediation {
+            (
+                found.detail.clone(),
+                crate::digest(&serde_json::to_vec(&event["original_questions"])?),
+            )
+        } else {
+            let own = signals.blocker_detail.as_deref().unwrap_or("");
+            (clip(own, DECISION_DETAIL_CHARS), decision_subject_digest(own))
+        };
         if found.class == OWNER_DECISION {
             if decision_already_retried(db, task, &node, revision, &subject, &found.detail)? {
                 found = Classification::new(TECHNICAL, "owner_decision_repeated", found.detail);
@@ -1449,7 +1474,8 @@ pub fn classify_failed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 task,
                 "OWNER_DECISION_REQUIRED",
                 json!({"id":id,"kind":OWNER_DECISION,"detail":found.detail,"full_detail":full_detail,
-                    "subject_sha256":subject,"node":node,"revision":revision,"assignment_ref":assignment}),
+                    "subject_sha256":subject,"node":node,"revision":revision,"assignment_ref":assignment,
+                    "mediation_ref":mediation.as_ref().and_then(|event| event["mediation_ref"].as_str())}),
             )?;
             Some(id)
         } else {
@@ -1482,6 +1508,7 @@ pub struct DecisionTrigger {
     pub node: String,
     pub objective: String,
     pub detail: String,
+    pub mediation: Option<Value>,
     pub started: bool,
 }
 
@@ -1497,9 +1524,12 @@ pub fn decision_trigger(
     if let Some(trigger) = review_outcome_trigger(db, task, obstacle)? {
         return Ok(Some(trigger));
     }
-    Ok(db.query_row(
+    let found = db.query_row(
         "SELECT json_extract(d.payload_json,'$.obstacle'),n.assignment_ref,n.node_id,n.objective,
                 coalesce(json_extract(s.payload_json,'$.full_detail'),json_extract(s.payload_json,'$.detail')),
+                (SELECT json_remove(m.payload_json,'$.channel_id','$.request_digest','$.owner_epoch')
+                    FROM runtime_events m WHERE m.task_id=d.task_id AND m.type='WORKER_QUESTION_MEDIATION_FAILED'
+                      AND json_extract(m.payload_json,'$.mediation_ref')=json_extract(s.payload_json,'$.mediation_ref')),
                 EXISTS(SELECT 1 FROM runtime_events c WHERE c.task_id=d.task_id
                     AND c.type='OWNER_DECISION_COORDINATOR_STARTED'
                     AND json_extract(c.payload_json,'$.obstacle')=json_extract(d.payload_json,'$.obstacle'))
@@ -1520,11 +1550,17 @@ pub fn decision_trigger(
              AND q.dedup_key='obstacle:'||json_extract(d.payload_json,'$.obstacle'))
          ORDER BY d.id LIMIT 1",
         (task, obstacle),
-        |r| Ok(DecisionTrigger {
+        |r| Ok((DecisionTrigger {
             review_outcomes: false, obstacle: r.get(0)?, assignment: r.get(1)?, node: r.get(2)?,
-            objective: r.get(3)?, detail: r.get(4)?, started: r.get(5)?,
-        }),
-    ).optional()?)
+            objective: r.get(3)?, detail: r.get(4)?, started: r.get(6)?, mediation: None,
+        }, r.get::<_, Option<String>>(5)?)),
+    ).optional()?;
+    found
+        .map(|(mut trigger, mediation)| {
+            trigger.mediation = mediation.map(|raw| serde_json::from_str(&raw)).transpose()?;
+            Ok(trigger)
+        })
+        .transpose()
 }
 
 /// A submitted independent review can identify undelivered goals beyond all executable nodes.
@@ -1557,6 +1593,7 @@ fn review_outcome_trigger(
         (task, obstacle),
         |row| Ok(DecisionTrigger {
             review_outcomes: true,
+            mediation: None,
             detail: row.get(0)?,
             assignment: row.get(1)?,
             node: row.get(2)?,
@@ -1682,6 +1719,18 @@ pub fn ask_decision_tx(
                 &arguments["recommended"],
                 false,
             )?;
+            if let Some(mediation) = &trigger.mediation {
+                let source = &mediation["original_questions"][0];
+                if source["options"].as_array().is_none_or(|original| {
+                    original.len() != options.len()
+                        || original.iter().zip(&options).any(|(before, after)| {
+                            before["recommended"] != after["recommended"]
+                                || before["detail"].is_string() != after["detail"].is_string()
+                        })
+                }) || source["description"].is_string() != arguments["description"].is_string() {
+                    return refuse("worker_question_mediation_invalid");
+                }
+            }
             publish_decision_question_tx(
                 db,
                 task,
@@ -1719,10 +1768,15 @@ pub fn fallback_decision_tx(
         return Ok(true);
     }
     let (question, options) = if domain::task_language_tx(db, task)? == "ru" {
+        let detail = if trigger.mediation.is_some() {
+            "Не удалось перевести исходный вопрос исполнителя".to_owned()
+        } else {
+            trigger.detail.clone()
+        };
         (
             format!(
                 "Как продолжить эту работу? Причина остановки (по словам исполнителя): «{}».",
-                trigger.detail
+                detail
             ),
             json!([
                 "Продолжить только уже разрешённую работу",
@@ -2053,6 +2107,23 @@ pub fn unparked_failure(db: &Connection, task: &str) -> CoreResult<bool> {
     Ok(failed_nodes(db, task)?
         .iter()
         .any(|f| !parked.contains(&f.node)))
+}
+
+/// A terminal refusal holds its dependent steps but is not a reason to stop
+/// claiming independent ready work before returning to the coordinator.
+pub fn unparked_failures_are_worker_refusals(db: &Connection, task: &str) -> CoreResult<bool> {
+    let parked: Vec<String> = parked(db, task)?.into_iter().map(|p| p.0).collect();
+    let mut found = false;
+    for failed in failed_nodes(db, task)? {
+        if parked.contains(&failed.node) {
+            continue;
+        }
+        if !classified(db, task, &failed.assignment)?.is_some_and(|c| c["rule"] == "worker_refusal") {
+            return Ok(false);
+        }
+        found = true;
+    }
+    Ok(found)
 }
 
 mod handoff;

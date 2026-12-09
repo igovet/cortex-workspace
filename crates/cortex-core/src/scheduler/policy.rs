@@ -16,7 +16,7 @@ use std::{collections::BTreeSet, os::unix::fs::MetadataExt, path::Path};
 mod coordination;
 pub mod peer_task_wait;
 pub mod peer_yield;
-pub use coordination::{shared_file_coordination, SHARED_FILE_COORDINATION};
+pub use coordination::{handoff_pending as shared_file_handoff_pending, incoming_proposals, shared_file_coordination, SHARED_FILE_COORDINATION};
 pub use peer_yield::peer_pending_turn;
 mod peer;
 pub use peer::{
@@ -61,7 +61,12 @@ pub fn node_read_only(
         "SELECT EXISTS(SELECT 1 FROM runtime_events e, json_each(e.payload_json,'$.plan.tasks') n
          WHERE e.id=(SELECT max(p.id) FROM runtime_events p WHERE p.task_id=?1
             AND p.type IN ('PLAN_ACCEPTED','PLAN_AMENDED') AND json_extract(p.payload_json,'$.revision')=?2)
-           AND json_extract(n.value,'$.id')=? AND json_extract(n.value,'$.read_only')=1)",
+           AND json_extract(n.value,'$.id')=?3 AND json_extract(n.value,'$.read_only')=1)
+         OR EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.type='SHARED_CONFLICT_ASSIGNED'
+           AND json_extract(e.payload_json,'$.revision')=?2 AND json_extract(e.payload_json,'$.node')=?3)
+         OR EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.type='REVIEW_EVIDENCE_RETURNED'
+            AND e.actor='runtime' AND json_extract(e.payload_json,'$.revision')=?2
+            AND json_extract(e.payload_json,'$.node')=?3)",
         (task, revision, node), |r| r.get(0),
     )?)
 }
@@ -175,6 +180,121 @@ pub(crate) fn absolute(root: &str, paths: &[String]) -> Vec<String> {
         })
         .collect()
 }
+const SHARED_FILE_PROPOSAL_SCOPE: &str = "SHARED_FILE_PROPOSAL_SCOPE";
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct SharedProposalFile {
+    pub path: String,
+    pub holder_assignment: String,
+}
+
+pub fn proposal_scope(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<Vec<SharedProposalFile>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT CASE WHEN e.type=?3 THEN json_extract(e.payload_json,'$.files') ELSE NULL END
+         FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id AND n.assignment_ref=?2
+         JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
+         WHERE e.task_id=?1 AND e.actor='runtime' AND e.type IN (?3,'ASSIGNMENT_CREATED')
+           AND json_extract(e.payload_json,'$.assignment_ref')=?2
+           AND json_extract(e.payload_json,'$.revision')=n.revision
+         ORDER BY e.id DESC LIMIT 1",
+            (task, assignment, SHARED_FILE_PROPOSAL_SCOPE),
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw
+        .map(|value| serde_json::from_str(&value))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+/// Paths for which this assignment can receive a peer's suggested edit.
+pub fn incoming_proposal_paths(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<Vec<String>> {
+    let mut statement = db.prepare(
+        "SELECT DISTINCT json_extract(file.value,'$.path') FROM runtime_events e
+         JOIN runtime_tasks t ON t.task_id=e.task_id
+         JOIN runtime_nodes n ON n.task_id=e.task_id AND n.revision=t.revision
+           AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
+         JOIN json_each(e.payload_json,'$.files') AS file
+         WHERE e.task_id=? AND e.type=? AND e.actor='runtime'
+           AND json_extract(e.payload_json,'$.revision')=t.revision
+           AND json_extract(file.value,'$.holder_assignment')=?
+         ORDER BY 1 LIMIT 64",
+    )?;
+    let paths = statement.query_map((task, SHARED_FILE_PROPOSAL_SCOPE, assignment), |row| {
+        row.get::<_, String>(0)
+    })?;
+    Ok(paths.collect::<Result<Vec<_>, _>>()?)
+}
+
+pub(crate) fn retain_proposal_scope(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    node: &str,
+    assignment: &str,
+    files: &[SharedProposalFile],
+) -> CoreResult<()> {
+    event_tx(
+        db,
+        task,
+        SHARED_FILE_PROPOSAL_SCOPE,
+        json!({
+            "revision":revision,"node":node,"assignment_ref":assignment,"files":files,
+        }),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn proposal_blockers(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
+) -> CoreResult<Vec<SharedProposalFile>> {
+    let root = root_tx(db, task)?;
+    let raw: String = db.query_row(
+        "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
+        (task, revision, node),
+        |row| row.get(0),
+    )?;
+    let scope = strings(&serde_json::from_str(&raw)?)?;
+    let holders = holdings_tx(db)?;
+    let mut files = Vec::new();
+    for path in scope {
+        if crate::store::owner_file_leases::RelativePath::new(&path).is_err()
+            || !safe_path(&root, &path)
+            || Path::new(&root).join(&path).is_dir()
+        {
+            continue;
+        }
+        let absolute = format!("{}/{path}", root.trim_end_matches('/'));
+        let holder = holders.iter().find(|h| {
+            h.task == task && h.node != node && h.paths.iter().any(|held| held == &absolute)
+        });
+        if let Some(assignment) = holder.and_then(|h| h.assignment.as_ref()) {
+            files.push(SharedProposalFile {
+                path,
+                holder_assignment: assignment.clone(),
+            });
+        }
+    }
+    Ok(files)
+}
+
+fn without_proposals(scope: &mut Vec<String>, files: &[SharedProposalFile]) {
+    scope.retain(|candidate| !files.iter().any(|file| overlaps(candidate, &file.path)));
+}
+
 pub fn effective_scope_tx(
     db: &Connection,
     task: &str,
@@ -193,6 +313,7 @@ pub fn effective_scope_tx(
         for s in grants {
             scopes.extend(strings(&serde_json::from_str::<Value>(&s)?["added_paths"])?);
         }
+        without_proposals(&mut scopes, &proposal_scope(db, task, a)?);
     }
     Ok(scopes
         .into_iter()
@@ -365,13 +486,61 @@ fn review_paths(
     })
 }
 
+/// A live writer of a scoped result can still alter its canonical paths,
+/// including through later integration of an isolated checkout.
+pub(crate) fn outcome_write_pending(db: &Connection, task: &str, scope: &[String]) -> CoreResult<bool> {
+    let root = root_tx(db, task)?;
+    let paths = absolute(&root, scope);
+    if owner_blocker_tx(db, &root, &paths)?.is_some() {
+        return Ok(true);
+    }
+    for holding in holdings_tx(db)? {
+        let Some(held_root) = holding.root.as_deref() else { continue };
+        if held_root != root && root_tx(db, &holding.task)? != root {
+            continue;
+        }
+        let held = absolute(held_root, scope);
+        if held.iter().any(|path| holding.paths.iter().any(|writer| overlaps(writer, path))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn scoped_review_holder(
+    db: &Connection,
+    root: &str,
+    paths: &[String],
+) -> CoreResult<Option<(String, Vec<String>)>> {
+    let mut query = db.prepare(
+        "SELECT n.task_id,p.value FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         JOIN tasks b ON b.id=t.task_id LEFT JOIN task_workspaces w ON w.task_id=t.task_id,
+              json_each(n.scope_json) p
+         WHERE t.state='EXECUTING' AND n.revision=t.revision AND n.stage='outcome_review'
+           AND n.status='running' AND coalesce(w.workspace_root,b.project_root)=?",
+    )?;
+    let rows = query.query_map([root], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (task, relative) = row?;
+        let path = Path::new(root).join(relative);
+        if paths.iter().any(|scope| overlaps_file(scope, &path)) {
+            return Ok(Some((task, vec![path.to_string_lossy().into_owned()])));
+        }
+    }
+    Ok(None)
+}
+
 /// Check for an overlapping review input or full-checkout verification hold.
 pub(crate) fn review_holder_tx(
     db: &Connection,
     task: &str,
     paths: &[String],
 ) -> CoreResult<Option<(String, Vec<String>)>> {
-    review_holders(db, Some(task), &root_tx(db, task)?, None, None, |held| {
+    let root = root_tx(db, task)?;
+    if let Some(holder) = scoped_review_holder(db, &root, paths)? {
+        return Ok(Some(holder));
+    }
+    review_holders(db, Some(task), &root, None, None, |held| {
         paths.iter().any(|scope| overlaps_file(scope, held))
     })
 }
@@ -424,6 +593,15 @@ fn review_holders(
     })?;
     for row in rows {
         let (candidate, state, revision) = row?;
+        if state == "EXECUTING" {
+            if let Some(task) = task {
+                if crate::workspace::worktrees::assignments::sprint::review_waits_on_batch(
+                    db, &candidate, task,
+                )? {
+                    continue;
+                }
+            }
+        }
         let held = review_paths(
             db,
             &candidate,
@@ -524,6 +702,14 @@ pub fn review_writer_tx(db: &Connection, task: &str) -> CoreResult<Option<Value>
     )?;
     let root = root_tx(db, task)?;
     let paths = review_paths(db, task, &root, &state, revision, ReviewCheckout::Entry)?;
+    if state == "EXECUTING" {
+        if let Some(peer) = crate::workspace::worktrees::assignments::sprint::review_peer(db, task)?
+        {
+            return Ok(Some(
+                json!({"node":"review","holder_task":peer,"paths":[root]}),
+            ));
+        }
+    }
     if paths.is_empty() {
         return Ok(None);
     }
@@ -851,13 +1037,15 @@ pub fn ready_retry_deadline_tx(
     stage: &str,
     now: f64,
 ) -> CoreResult<Option<f64>> {
-    let nodes = super::revision_nodes(db, task, revision)?
+    let mut nodes = super::revision_nodes(db, task, revision)?
         .into_iter()
         .map(|(node, _)| node)
         .collect::<Vec<_>>();
+    crate::lifecycle::waits::dependency::apply_edges(db, task, revision, &mut nodes)?;
+    let blocked = crate::lifecycle::waits::dependency::awaiting_decision(db, task, revision)?;
     let ready = super::dependency_ready(&nodes, stage)?;
     let mut earliest = None;
-    for node in ready {
+    for node in ready.into_iter().filter(|node| !blocked.contains(node)) {
         if let Some(due) = node_retry_deadline(db, task, revision, &node)?
             .filter(|due| due.is_finite() && *due > now)
         {
@@ -869,7 +1057,7 @@ pub fn ready_retry_deadline_tx(
 
 impl SchedulingPolicy for NativePolicy {
     fn may_claim(&self, db: &Transaction<'_>, task: &str, node: &str) -> CoreResult<bool> {
-        self.may_claim_with_checkout(db, task, node, false)
+        self.may_claim_with_checkout(db, task, node, false, None)
     }
 }
 impl NativePolicy {
@@ -879,6 +1067,29 @@ impl NativePolicy {
         task: &str,
         node: &str,
         isolated: bool,
+        shared_peer: Option<&str>,
+    ) -> CoreResult<bool> {
+        self.may_claim_scoped(db, task, node, isolated, shared_peer, &[])
+    }
+
+    pub(crate) fn may_claim_with_proposals(
+        &self,
+        db: &Transaction<'_>,
+        task: &str,
+        node: &str,
+        files: &[SharedProposalFile],
+    ) -> CoreResult<bool> {
+        self.may_claim_scoped(db, task, node, false, None, files)
+    }
+
+    fn may_claim_scoped(
+        &self,
+        db: &Transaction<'_>,
+        task: &str,
+        node: &str,
+        isolated: bool,
+        shared_peer: Option<&str>,
+        proposals: &[SharedProposalFile],
     ) -> CoreResult<bool> {
         let (role,stage,scope,assignment,revision):(String,String,String,Option<String>,i64)=db.query_row(
             "SELECT role,stage,scope_json,assignment_ref,revision FROM runtime_nodes WHERE task_id=? AND revision=(SELECT revision FROM runtime_tasks WHERE task_id=?) AND node_id=?",
@@ -896,10 +1107,15 @@ impl NativePolicy {
         if stage == "review" {
             return Ok(review_writer_tx(db, task)?.is_none());
         }
+        if stage == crate::lifecycle::outcome_review::STAGE {
+            let scope = strings(&serde_json::from_str(&scope)?)?;
+            return Ok(!outcome_write_pending(db, task, &scope)?);
+        }
         if node_read_only(db, task, revision, node, &role, &stage)? {
             return Ok(true);
         }
-        let scope = effective_scope_tx(db, task, assignment.as_deref(), &scope)?;
+        let mut scope = effective_scope_tx(db, task, assignment.as_deref(), &scope)?;
+        without_proposals(&mut scope, proposals);
         let denied = denied_tx(db, task)?;
         if scope.iter().any(|a| denied.iter().any(|b| overlaps(a, b))) {
             return Ok(false);
@@ -914,16 +1130,45 @@ impl NativePolicy {
         if peer_blocked {
             return Ok(false);
         }
-        if !isolated && review_holder_for_node(db, task, node, &root, &paths)?.is_some() {
+        if !isolated && (scoped_review_holder(db, &root, &paths)?.is_some()
+            || review_holder_for_node(db, task, node, &root, &paths)?.is_some()) {
             return Ok(false);
         }
         if owner_blocker_tx(db, &root, &paths)?.is_some() {
             return Ok(false);
         }
         for h in holdings_tx(db)? {
-            if paths.iter().any(|a| h.paths.iter().any(|b| overlaps(a, b))) {
-                return Ok(false);
+            if !paths.iter().any(|a| h.paths.iter().any(|b| overlaps(a, b))) {
+                continue;
             }
+            if isolated
+                && h.task != task
+                && h.root.as_deref() != Some(&root)
+                && paths
+                    .iter()
+                    .all(|a| h.paths.iter().all(|b| !overlaps(a, b) || a == b))
+            {
+                if let Some(assignment) = &h.assignment {
+                    if crate::workspace::worktrees::assignments::sprint::shares_with(
+                        db, task, revision, node, &h.task, assignment,
+                    )? {
+                        continue;
+                    }
+                }
+            }
+            if isolated && h.task == task && shared_peer == Some(h.node.as_str()) {
+                if let Some(assignment) = &h.assignment {
+                    if crate::workspace::worktrees::assignments::shares_with(
+                        db, task, assignment, node,
+                    )? && paths
+                        .iter()
+                        .all(|a| h.paths.iter().all(|b| !overlaps(a, b) || a == b))
+                    {
+                        continue;
+                    }
+                }
+            }
+            return Ok(false);
         }
         for w in pending_tx(db)? {
             let p = absolute(
@@ -1002,6 +1247,14 @@ pub(crate) fn write_conflict(db: &Connection, task: &str) -> CoreResult<Option<V
             &root,
             &effective_scope_tx(db, task, assignment.as_deref(), &scope)?,
         );
+        if node_stage == "execution" {
+            use crate::workspace::worktrees::assignments::sprint::{self, Admission};
+            if let Admission::Wait(holder) = sprint::admission(db, task, revision, &node)? {
+                return Ok(Some(
+                    json!({"node":node,"holder_task":holder,"paths":paths,"sprint_settlement":true}),
+                ));
+            }
+        }
         if let Some((holder, overlap)) = review_holder_for_node(db, task, &node, &root, &paths)? {
             return Ok(Some(
                 json!({"node":node,"holder_task":holder,"paths":overlap}),
@@ -1453,6 +1706,12 @@ pub fn request_access_tx(
         &json!({"paths":paths}),
         || {
             waits::check_mutation_tx(db, task, &assignment)?;
+            if proposal_scope(db, task, &assignment)?
+                .iter()
+                .any(|file| paths.iter().any(|path| overlaps(path, &file.path)))
+            {
+                return refuse("shared_file_proposal_only");
+            }
             let reason = predicate_tx(db, &w, paths)?;
             if reason == Some("active_writer_conflict") {
                 w["paths"] = json!(paths.iter().map(|path| canonical(path)).collect::<Vec<_>>());

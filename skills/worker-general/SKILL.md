@@ -11,6 +11,13 @@ Deliver the bounded change through the project's existing entry points and
 verify its observable behavior. Keep edits coordinated with the assigned scope
 and record residual risks and failed checks.
 
+Fix issues within your assignment and verify the result in the current attempt.
+When another step owns a result you need, use the offered dependency handoff
+as soon as the need is clear. Continue the work you can do in this session.
+Use the checkpoint when progress depends on receiving that result. When the
+runtime reports overlapping writes, tell the other worker which parts you
+intend to change and use the checkout and write permissions Cortex assigned.
+
 For a defect, establish the failing behavior from a reproduction or retained observation. Trace it to the component responsible, repair it there and check other callers that share the cause. Exercise the original trigger on the corrected path and a nearby valid case. Record what each check actually showed.
 
 Complete the delegated implementation within the smallest coherent ownership
@@ -128,11 +135,13 @@ ask for an export only when supported discovery cannot resolve the missing data.
 
 Never write to the system `/tmp` or `/var/tmp`. Every command and session the runtime
 starts has `TMPDIR`, `TMP`, `TEMP` and the tool-specific temp variables set to a private
-directory below the project's own `.tmp`, which Git ignores locally. Keep scratch files,
-build output, copies and evidence there: use `$TMPDIR` (for one host command also
-`$CORTEX_COMMAND_TMPDIR`) and never an absolute `/tmp/...` path. Remove what you created
-when the work ends. The runtime creates `.tmp` itself; do not create it, commit it or edit
-ignore rules for it.
+directory below the project's own `.tmp`, which Git ignores locally. For a host
+command, `$TMPDIR` and `$CORTEX_COMMAND_TMPDIR` refer to the same invocation-scoped
+directory, which Cortex removes when the command ends. Use it for transient files.
+If another call needs to read a generated file, write it to an authorized path in
+the current checkout, retain its project-relative path, and remove it when it is
+no longer needed. Use the existing project scratch root only if it is in scope.
+The runtime creates `.tmp` itself; do not create it, commit it or edit ignore rules for it.
 
 ## Recovery
 

@@ -12,7 +12,12 @@ const EMBEDDED_CODE = /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g;
 /** What an unrecognised bare code reads as: the code itself is never shown. */
 export const GENERIC_STATUS = "This step stopped for a reason the app cannot describe. Open the task for details";
 
+// Measured reasons are produced by launch admission, with fixed source labels
+// and numeric measurements. Keep arbitrary transport text out of the wait badge.
+const MEASURED_RESOURCE = /^(?:Waiting for stable memory readings \(2 s\); last measurement: )?Memory (?:at (?:host|destination cgroup|cgroup ancestor \d{1,4}|configured command scope): \d{1,14}\.\d (?:MiB available, \d{1,14}\.\d MiB reserve|% of hard limit \(95% launch threshold\))|PSI at (?:host|destination cgroup|cgroup ancestor \d{1,4}): (?:full|some) \d{1,3}\.\d{2}% ≥ \d{1,2}%)$/;
+
 export function resourceWaitLabel(reason: string | undefined): string | undefined {
+  if (reason && MEASURED_RESOURCE.test(reason)) return reason;
   switch (reason) {
     case "memory_critical":
     case "memory_headroom":
@@ -21,6 +26,9 @@ export function resourceWaitLabel(reason: string | undefined): string | undefine
     case "waiting_for_engine_start_slot": return "Waiting for another engine to start";
     case "heavy_command_slot":
     case "waiting_for_heavy_command_slot": return "Waiting for another heavy command to finish";
+    case "command_launch_cycle":
+    case "waiting_for_command_launch": return "Waiting for a fresh memory sample";
+    case "Waiting for a fresh memory sample after another launch (128 MiB startup reserve)": return reason;
     default: return undefined;
   }
 }
@@ -47,6 +55,8 @@ export const STATUS_TEXT: Record<string, string> = {
   review_blocked: "The independent review blocked this result",
   review_changes_without_findings: "The review requested changes without identifying findings",
   review_project_revision_changed: "The project changed while it was being reviewed",
+  native_task_interrupted: "The task was interrupted",
+  native_service_stopped: "The workspace service stopped",
   review_project_revision_unstable: "The project kept changing during review",
   review_cycle_limit: "The review reached its retry limit",
   review_no_progress: "Fixes and reviews stopped making progress",
@@ -70,6 +80,7 @@ export const STATUS_TEXT: Record<string, string> = {
   review_in_flight: "A review is in progress",
   automatic_acceptance_blocked: "Automatic acceptance needs your decision",
   automatic_acceptance_required: "The result still needs to be accepted",
+  worker_retry_limit_waiting_for_delivery: "Worker retries are exhausted. Recovery is waiting for an active worker step",
   automatic_continuation_pending: "Preparing the next automatic step",
   automatic_continuation_paused: "Automatic continuation is paused",
   automatic_continuation: "Continuing automatically",

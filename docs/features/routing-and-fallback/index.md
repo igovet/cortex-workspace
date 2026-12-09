@@ -748,15 +748,14 @@ any engine process is launched. It refuses, with a concrete
   (`count_task_attempts`, counted from the audit table
   itself — every past attempt, authorized or fallback, counts).
 
-the runtime atomically enforces a four-worker cap per chat
-session (the ACP session and task it drives), counting reservations across all
-engines and connections. The connection's `max_concurrent_sessions` limit
-(default 4, configurable from 1 through 64) can further restrict that session's
-workers on that connection; it cannot raise the session cap or combine capacity
-across sessions. Coordinator reservations are recorded but never limited: any
+The runtime atomically enforces an explicit per-task worker limit when configured,
+counting reservations across all engines and connections in that task. The
+connection's `max_concurrent_sessions` setting ranges from 1 through 64 and
+limits worker reservations on that connection. Workers also wait for memory
+headroom before starting. Coordinator reservations are recorded but never limited: any
 number of chat sessions' coordinators run at once on one connection, and they
-never take a worker slot. When capacity is full, a worker waits; the scheduler leaves excess
-ready nodes `pending` instead of claiming them as running.
+never take a worker slot. When the connection is full, a claimed worker waits for a slot. The scheduler
+leaves ready nodes over an explicit per-task ceiling `pending`.
 Only `PolicyCeiling.limits['attempts']` is enforced anywhere in the runtime
 (both pre-dispatch, via `authorize_dispatch`, and pre-fallback, via
 `authorize_fallback` — a fallback attempt is still an attempt, counted by
@@ -1979,6 +1978,9 @@ strategy"), starts from the saved Auto default exactly like a task, and is
 kept on the sprint as `settings.coordinator` (mode `auto`). The sprint's
 planning task then starts as an Auto task: the runtime resolves its coordinator
 at Start, and the saved model stays only the manual fallback.
+The planning conversation shows the saved Auto strategy and the resolved model
+and effort once the runtime records them. The planning settings menu changes
+the sprint's default strategy and escalation before its tasks are created.
 
 Tasks created from the plan, at creation and through an approved sprint
 revision, are Auto tasks too. They pin no model and carry `coordinator` (mode
@@ -1986,7 +1988,9 @@ revision, are Auto tasks too. They pin no model and carry `coordinator` (mode
 runtime resolves each one's coordinator when it starts. The sprint coordinator
 picks the strategy per task through the `complexity` it declares in the plan:
 `low` runs Fast, `normal` Balanced and `high` Quality. A plan item that leaves
-`complexity` out uses the strategy chosen for the sprint. An Auto sprint never
+`complexity` out uses the strategy chosen for the sprint, including when a
+reviewed revision adds the item. The Board and task composer show the inherited
+Auto strategy before Start. An Auto sprint never
 applies the per-complexity tier routing of the owner's profile, and
 `taskRoute` is ignored for it. A sprint without Auto behaves as before.
 

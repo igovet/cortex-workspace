@@ -95,14 +95,22 @@ pub(super) fn prepare(
     let (result, origin, root) = store.read(|db| {
         let current = current_revision(db, identity)?;
         let rows = db.prepare(
-            "SELECT DISTINCT n.assignment_ref,n.result_json,e.payload_json,e.id
-             FROM runtime_nodes n JOIN reports r ON r.task_id=n.task_id
+            "WITH results AS (
+               SELECT task_id,revision,assignment_ref,result_json FROM runtime_nodes
+               WHERE task_id=?1 AND stage='execution' AND status IN ('completed','failed')
+               UNION ALL
+               SELECT task_id,json_extract(payload_json,'$.revision'),
+                 json_extract(payload_json,'$.previous_assignment'),json_extract(payload_json,'$.previous_result')
+               FROM runtime_events WHERE task_id=?1 AND type='REVIEW_EVIDENCE_RETURNED' AND actor='runtime'
+                    AND json_extract(payload_json,'$.previous_report')=?2
+             )
+             SELECT DISTINCT n.assignment_ref,n.result_json,e.payload_json,e.id
+             FROM results n JOIN reports r ON r.task_id=n.task_id
                AND r.id=json_extract(n.result_json,'$.report_ref') AND r.kind='report'
              JOIN runtime_events e ON e.task_id=n.task_id AND e.type IN ('WORKER_COMPLETED','WORKER_FAILED')
                AND e.actor='runtime' AND json_extract(e.payload_json,'$.assignment_ref')=n.assignment_ref
                AND json_extract(e.payload_json,'$.result.report_ref')=r.id
-             WHERE n.task_id=? AND r.id=? AND n.stage='execution' AND n.status IN ('completed','failed')
-               AND n.assignment_ref != ? AND n.revision <= ? LIMIT 2",
+             WHERE n.task_id=?1 AND r.id=?2 AND n.assignment_ref != ?3 AND n.revision <= ?4 LIMIT 2",
         )?.query_map((&identity.task, report, active, current), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
         })?.collect::<Result<Vec<_>, _>>()?;

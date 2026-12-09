@@ -240,7 +240,11 @@ slint::slint! {
                 x: 290px; y: 140px; width: 180px; height: 90px;
                 narrow: root.narrow-scroll;
                 touch-layout: root.touch;
-                Rectangle { height: root.scroll-content; }
+                Rectangle {
+                    height: root.scroll-content;
+                    accessible-role: groupbox;
+                    accessible-label: "Scrolled content";
+                }
             }
             transition := KitContentTransition {
                 kind: root.motion-kind;
@@ -603,6 +607,26 @@ fn reserved_scroll_gutter_preserves_content_width() {
     ui.set_scroll_content(30.);
     advance(0);
     assert_eq!(ui.get_scroll_offset(), 0.);
+}
+
+#[test]
+fn short_scroll_content_starts_at_the_top_of_the_viewport() {
+    let ui = fixture();
+    let top = || {
+        let content = ElementHandle::find_by_accessible_label(&ui, "Scrolled content")
+            .next()
+            .expect("the scrolled content");
+        (content.absolute_position().y, content.size().height)
+    };
+    // The scroller is 90 px tall at y 140; 30 px of content sits at its top, not its middle.
+    assert_eq!(top(), (140., 30.));
+    ui.set_scroll_content(60.);
+    advance(0);
+    assert_eq!(top(), (140., 60.));
+    // Taller content starts at the top too until it is scrolled.
+    ui.set_scroll_content(280.);
+    advance(0);
+    assert_eq!(top(), (140., 280.));
 }
 
 fn with_control(ui: &OverlayFixture, text: &str) {

@@ -2,7 +2,7 @@
 use cortex_core::{
     channels, lifecycle, ownership, store::executor::StoreExecutor, CoreError, CoreResult,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     fs,
     future::Future,
@@ -184,12 +184,20 @@ impl Host {
     }
 
     fn sample() -> Self {
+        Self::sample_with_cache(true)
+    }
+
+    fn sample_engine() -> Self {
+        Self::sample_with_cache(false)
+    }
+
+    fn sample_with_cache(reuse: bool) -> Self {
         static ADMISSION: Mutex<PressureAdmission> = Mutex::new(PressureAdmission::new());
-        ADMISSION.lock().unwrap_or_else(|e| e.into_inner()).sample(
-            Instant::now(),
-            Limits::host(),
-            Self::read,
-        )
+        let mut admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        if !reuse {
+            admission.cached = None;
+        }
+        admission.sample(Instant::now(), Limits::host(), Self::read)
     }
 
     fn parallel_slots(
@@ -270,63 +278,16 @@ pub(super) enum Work {
 }
 
 impl Work {
-    /// Recognize tool names even inside common wrappers, shell strings or absolute paths.
-    /// This is a conservative scheduling heuristic, not a shell parser or a security control.
+    /// Only known low-footprint direct executables use the lighter reserve.
+    /// Wrappers and shells are unknown; their arbitrary argument text is not code we parse.
     pub(super) fn command(argv: &[String]) -> Self {
-        if argv
-            .iter()
-            .flat_map(|arg| {
-                arg.split(|c: char| {
-                    !c.is_ascii_alphanumeric() && !matches!(c, '/' | '_' | '-' | '.' | '+')
-                })
-            })
-            .any(|word| {
-                let base = Path::new(word)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default();
-                matches!(
-                    base,
-                    "cargo"
-                        | "rustc"
-                        | "npm"
-                        | "npx"
-                        | "pnpm"
-                        | "yarn"
-                        | "bun"
-                        | "make"
-                        | "gmake"
-                        | "cmake"
-                        | "ninja"
-                        | "meson"
-                        | "bazel"
-                        | "gradle"
-                        | "gradlew"
-                        | "mvn"
-                        | "go"
-                        | "gcc"
-                        | "g++"
-                        | "clang"
-                        | "node"
-                        | "tsc"
-                        | "vite"
-                        | "webpack"
-                        | "vitest"
-                        | "docker"
-                        | "podman"
-                        | "dpkg-deb"
-                        | "debuild"
-                        | "rpmbuild"
-                        | "cortex-xtask"
-                        | "cortex-xtask.sh"
-                        | "web-dev.sh"
-                ) || base.starts_with("build-")
-                    || base.ends_with(".sh")
-            })
+        match argv
+            .first()
+            .and_then(|program| Path::new(program).file_name())
+            .and_then(|p| p.to_str())
         {
-            Self::Heavy
-        } else {
-            Self::Light
+            Some("rg" | "grep" | "cat" | "ls" | "pwd" | "printf" | "true" | "false") => Self::Light,
+            _ => Self::Heavy,
         }
     }
 }
@@ -387,7 +348,7 @@ impl Limits {
     }
 }
 
-/// Budget for independently checked out members of one Automatic sprint.
+/// Budget for concurrent members of one queue-driven sprint.
 /// A missing pressure signal leaves a single admission slot. Active members
 /// keep running when the budget contracts.
 pub(super) fn sprint_task_limit() -> usize {
@@ -407,6 +368,7 @@ fn sprint_limit(limits: Limits, host: Host) -> usize {
 /// The kernel releases it when the last descriptor closes.
 pub(super) struct Permit {
     _slot: Option<UnixDatagram>,
+    launch: Option<Launch>,
 }
 
 fn bind_slot(namespace: &str, name: &str) -> CoreResult<Option<UnixDatagram>> {
@@ -424,6 +386,16 @@ fn try_admit(
     work: Work,
     namespace: &str,
 ) -> CoreResult<Result<Permit, &'static str>> {
+    // Serialize the measurement and start across services of this user.
+    // The next startup sees a fresh sample after the last engine handshake.
+    let slot = if work == Work::Engine {
+        let Some(slot) = bind_slot(namespace, "engine.0")? else {
+            return Ok(Err("engine_start_slot"));
+        };
+        Some(slot)
+    } else {
+        None
+    };
     let sample = source();
     if let Some(reason) = limits.pressure(sample.memory, work) {
         return Ok(Err(reason));
@@ -446,17 +418,470 @@ fn try_admit(
         if active >= limits.heavy_slots(sample) {
             return Ok(Err("heavy_command_slot"));
         }
-        return Ok(Ok(Permit { _slot: slot }));
+        return Ok(Ok(Permit {
+            _slot: slot,
+            launch: None,
+        }));
     }
-    let slot = if work == Work::Engine {
-        bind_slot(namespace, "engine.0")?
+    Ok(Ok(Permit {
+        _slot: slot,
+        launch: None,
+    }))
+}
+
+const SAMPLE_CYCLE: Duration = Duration::from_millis(250);
+const COMMAND_RECOVERY: Duration = Duration::from_secs(2);
+const COMMAND_ADMISSION_BOUND: Duration = Duration::from_secs(30);
+const STARTUP_RESERVE_KIB: u64 = 128 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Destination {
+    group: Option<String>,
+    configured_max: Option<u64>,
+}
+
+impl From<&crate::native_command_scope::Placement> for Destination {
+    fn from(placement: &crate::native_command_scope::Placement) -> Self {
+        Self {
+            group: placement.group.clone(),
+            configured_max: placement.configured_max(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HardLimit {
+    Missing,
+    Malformed,
+    Unbounded,
+    Finite { bytes: u64, current: Option<u64> },
+}
+
+impl HardLimit {
+    fn read(path: &Path) -> Self {
+        match fs::read_to_string(path.join("memory.max")) {
+            Ok(raw) if raw.trim() == "max" => Self::Unbounded,
+            Ok(raw) => raw
+                .trim()
+                .parse()
+                .map_or(Self::Malformed, |bytes| Self::Finite {
+                    bytes,
+                    current: fs::read_to_string(path.join("memory.current"))
+                        .ok()
+                        .and_then(|current| current.trim().parse().ok()),
+                }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Malformed,
+        }
+    }
+
+    fn known(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Finite {
+                bytes,
+                current: Some(current),
+            } => Some((bytes, current)),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Malformed => "malformed_or_unreadable",
+            Self::Unbounded => "unbounded",
+            Self::Finite { current: None, .. } => "current_unknown",
+            Self::Finite { .. } => "finite",
+        }
+    }
+}
+
+fn high_events(path: &Path) -> Option<u64> {
+    fs::read_to_string(path)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("high ")?.trim().parse().ok())
+}
+
+#[derive(Clone, Debug)]
+struct ControlGroup {
+    level: usize,
+    limit: HardLimit,
+    pressure: [Option<f64>; 2],
+    high: [Option<u64>; 2],
+}
+
+#[derive(Clone, Debug)]
+struct CommandSample {
+    host_headroom: Option<u64>,
+    host_pressure: [Option<f64>; 2],
+    groups: Vec<ControlGroup>,
+    configured_max: Option<u64>,
+}
+
+fn command_pressure(text: &str) -> [Option<f64>; 2] {
+    [pressure_avg10(text, "full"), pressure_avg10(text, "some")]
+}
+
+fn cgroup_relative(group: &str) -> Option<&Path> {
+    let relative = Path::new(group.strip_prefix('/')?);
+    relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        .then_some(relative)
+}
+
+fn command_sample(
+    root: &Path,
+    destination: &Destination,
+    meminfo: &str,
+    pressure: &str,
+) -> CommandSample {
+    let mut groups = Vec::new();
+    if let Some(path) = destination.group.as_deref().and_then(cgroup_relative) {
+        let mut dir = root.join(path);
+        let mut level = usize::from(destination.configured_max.is_some());
+        loop {
+            groups.push(ControlGroup {
+                level,
+                limit: HardLimit::read(&dir),
+                pressure: command_pressure(
+                    &fs::read_to_string(dir.join("memory.pressure")).unwrap_or_default(),
+                ),
+                high: ["memory.events.local", "memory.events"]
+                    .map(|file| high_events(&dir.join(file))),
+            });
+            if dir == root {
+                break;
+            }
+            dir.pop();
+            level += 1;
+        }
+    }
+    CommandSample {
+        host_headroom: Memory::parse(meminfo, pressure).available_kib,
+        host_pressure: command_pressure(pressure),
+        groups,
+        configured_max: destination.configured_max,
+    }
+}
+
+impl CommandSample {
+    fn read(destination: &Destination) -> Self {
+        command_sample(
+            Path::new(CGROUP_ROOT),
+            destination,
+            &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+            &fs::read_to_string("/proc/pressure/memory").unwrap_or_default(),
+        )
+    }
+
+    fn observations(&self, previous: Option<&Self>) -> Value {
+        let groups: Vec<_> = self
+            .groups
+            .iter()
+            .map(|g| {
+                let prior =
+                    previous.and_then(|sample| sample.groups.iter().find(|p| p.level == g.level));
+                let growth = |index: usize| {
+                    g.high[index]?
+                        .checked_sub(prior?.high[index]?)
+                        .filter(|delta| *delta > 0)
+                };
+                json!({"ancestor_depth":g.level,"hard_limit":g.limit.label(),
+                "high_local_delta":growth(0),"high_hierarchical_delta":growth(1)})
+            })
+            .collect();
+        json!({"host_mem_available_kib":self.host_headroom,
+            "configured_scope_max_bytes":self.configured_max,
+            "destination_or_ancestry_observed":!self.groups.is_empty(),"groups":groups})
+    }
+
+    fn pressures(&self) -> impl Iterator<Item = (Option<usize>, [Option<f64>; 2])> + '_ {
+        std::iter::once((None, self.host_pressure))
+            .chain(self.groups.iter().map(|g| (Some(g.level), g.pressure)))
+    }
+
+    fn reason(&self, limits: Limits, work: Work, startup_kib: u64) -> Option<WaitReason> {
+        let label = |depth: Option<usize>| match depth {
+            None => "host".to_owned(),
+            Some(0) => "destination cgroup".to_owned(),
+            Some(depth) => format!("cgroup ancestor {depth}"),
+        };
+        let thresholds = if work == Work::Light {
+            [10.0, 40.0]
+        } else {
+            [5.0, 20.0]
+        };
+        let pressure = self
+            .pressures()
+            .flat_map(|(depth, raw)| {
+                raw.into_iter().enumerate().filter_map(move |(kind, avg)| {
+                    let value = avg?;
+                    let threshold = thresholds[kind];
+                    (value >= threshold).then_some((depth, kind, value, threshold))
+                })
+            })
+            .max_by(|a, b| (a.2 / a.3).total_cmp(&(b.2 / b.3)));
+        if let Some((depth, kind, value, threshold)) = pressure {
+            let metric = ["full", "some"][kind];
+            return Some(WaitReason::new(
+                "memory_psi",
+                format!(
+                    "Memory PSI at {}: {metric} {value:.2}% ≥ {threshold:.0}%",
+                    label(depth),
+                ),
+            ));
+        }
+        let bounded = self
+            .groups
+            .iter()
+            .filter_map(|g| {
+                let (bytes, current) = g.limit.known()?;
+                Some((label(Some(g.level)), bytes, current))
+            })
+            .chain(
+                self.configured_max
+                    .map(|bytes| ("configured command scope".to_owned(), bytes, 0)),
+            );
+        let headroom = self
+            .host_headroom
+            .map(|kib| ("host".to_owned(), kib))
+            .into_iter()
+            .chain(
+                bounded
+                    .clone()
+                    .map(|(name, bytes, current)| (name, bytes.saturating_sub(current) / 1024)),
+            )
+            .min_by_key(|(_, kib)| *kib);
+        let floor = if work == Work::Light {
+            limits.critical_kib
+        } else {
+            limits.heavy_kib
+        };
+        let reserve = floor + startup_kib;
+        if let Some((name, kib)) = headroom.filter(|(_, kib)| *kib < reserve) {
+            return Some(WaitReason::new(
+                "memory_reserve",
+                format!(
+                    "Memory at {name}: {:.1} MiB available, {:.1} MiB reserve",
+                    kib as f64 / 1024.0,
+                    reserve as f64 / 1024.0,
+                ),
+            ));
+        }
+        if let Some((name, used)) = bounded
+            .filter(|(_, bytes, _)| *bytes > 0)
+            .map(|(name, bytes, current)| (name, current as f64 * 100.0 / bytes as f64))
+            .filter(|(_, used)| *used >= 95.0)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            return Some(WaitReason::new(
+                "memory_hard_limit",
+                format!("Memory at {name}: {used:.1}% of hard limit (95% launch threshold)",),
+            ));
+        }
+        None
+    }
+
+    fn quiet(&self) -> bool {
+        self.pressures().all(|(_, [full, some])| {
+            full.is_none_or(|value| value < 1.0) && some.is_none_or(|value| value < 5.0)
+        })
+    }
+}
+
+#[derive(Clone)]
+struct WaitReason {
+    code: &'static str,
+    detail: String,
+    observations: Value,
+}
+
+impl WaitReason {
+    fn new(code: &'static str, detail: String) -> Self {
+        Self {
+            code,
+            detail,
+            observations: Value::Null,
+        }
+    }
+}
+
+impl From<&'static str> for WaitReason {
+    fn from(code: &'static str) -> Self {
+        Self::new(code, code.into())
+    }
+}
+
+#[derive(Default)]
+struct Recovery {
+    last: Option<String>,
+    quiet_since: Option<Instant>,
+}
+
+impl Recovery {
+    fn evaluate(
+        &mut self,
+        now: Instant,
+        sample: &CommandSample,
+        limits: Limits,
+        work: Work,
+        reserved: u64,
+    ) -> Option<WaitReason> {
+        if let Some(reason) = sample.reason(limits, work, reserved) {
+            // A finishing startup reservation is not persistent memory pressure.
+            if reserved == 0 || sample.reason(limits, work, 0).is_some() {
+                self.last = Some(reason.detail.clone());
+                self.quiet_since = None;
+            }
+            return Some(reason);
+        }
+        if let Some(last) = &self.last {
+            let stable = if sample.quiet() {
+                now.duration_since(*self.quiet_since.get_or_insert(now)) >= COMMAND_RECOVERY
+            } else {
+                self.quiet_since = None;
+                false
+            };
+            if !stable {
+                return Some(WaitReason::new(
+                    "memory_recovering",
+                    format!("Waiting for stable memory readings (2 s); last measurement: {last}",),
+                ));
+            }
+        }
+        self.last = None;
+        self.quiet_since = None;
+        None
+    }
+}
+
+struct SampleCycle {
+    destination: Destination,
+    measured: Option<(Instant, CommandSample)>,
+    observations: Value,
+    recovery: [Recovery; 2],
+}
+
+impl SampleCycle {
+    fn new(destination: Destination) -> Self {
+        Self {
+            destination,
+            measured: None,
+            observations: Value::Null,
+            recovery: Default::default(),
+        }
+    }
+
+    fn measure(&mut self, now: Instant, fresh: bool, read: impl FnOnce() -> CommandSample) {
+        if fresh
+            || self
+                .measured
+                .as_ref()
+                .is_none_or(|(then, _)| now.duration_since(*then) >= SAMPLE_CYCLE)
+        {
+            let sample = read();
+            self.observations = sample.observations(self.measured.as_ref().map(|(_, old)| old));
+            self.measured = Some((now, sample));
+        }
+    }
+}
+
+fn with_cycle<T>(destination: &Destination, f: impl FnOnce(&mut SampleCycle) -> T) -> T {
+    // At most an inherited target and a scope parent per service. Actual scope leaves
+    // are short lived and are read without entering this cache.
+    static CYCLES: Mutex<[Option<SampleCycle>; 2]> = Mutex::new([None, None]);
+    let mut cycles = CYCLES.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = &mut cycles[usize::from(destination.configured_max.is_some())];
+    if entry
+        .as_ref()
+        .is_none_or(|entry| &entry.destination != destination)
+    {
+        *entry = Some(SampleCycle::new(destination.clone()));
+    }
+    f(entry.as_mut().unwrap())
+}
+
+struct Launch {
+    placement: crate::native_command_scope::Placement,
+    startup: Option<UnixDatagram>,
+}
+
+fn try_command_launch(
+    placement: &crate::native_command_scope::Placement,
+    limits: Limits,
+    work: Work,
+    namespace: &str,
+    cycle: &mut SampleCycle,
+    sample: impl FnOnce() -> CommandSample,
+) -> CoreResult<Result<Launch, WaitReason>> {
+    let slot = bind_slot(namespace, "command.launch")?;
+    if work != Work::Light && slot.is_none() {
+        return Ok(Err(WaitReason::new(
+            "command_launch_cycle",
+            "Waiting for a fresh memory sample after another launch (128 MiB startup reserve)"
+                .into(),
+        )));
+    }
+    let submitting_heavy = work != Work::Light;
+    let reserved = if submitting_heavy || slot.is_some() {
+        0
     } else {
+        STARTUP_RESERVE_KIB
+    };
+    // A light command never holds the shared startup lease.
+    let startup = if submitting_heavy {
+        slot
+    } else {
+        drop(slot);
         None
     };
-    if work == Work::Engine && slot.is_none() {
-        return Ok(Err("engine_start_slot"));
+    let now = Instant::now();
+    // Refresh on each new heavy cycle, even following another service process.
+    // Pressure retries and light reads share the periodic samples.
+    let index = usize::from(submitting_heavy);
+    cycle.measure(
+        now,
+        submitting_heavy && cycle.recovery[index].last.is_none(),
+        sample,
+    );
+    let sample = &cycle.measured.as_ref().unwrap().1;
+    if let Some(mut reason) = cycle.recovery[index].evaluate(now, sample, limits, work, reserved) {
+        reason.observations = cycle.observations.clone();
+        return Ok(Err(reason));
     }
-    Ok(Ok(Permit { _slot: slot }))
+    Ok(Ok(Launch {
+        placement: placement.clone(),
+        startup,
+    }))
+}
+
+impl Permit {
+    pub(super) fn placement(&self) -> Option<&crate::native_command_scope::Placement> {
+        self.launch.as_ref().map(|launch| &launch.placement)
+    }
+
+    pub(super) fn released(&mut self) {
+        let Some(launch) = self.launch.take() else {
+            return;
+        };
+        let Some(startup) = launch.startup else {
+            return;
+        };
+        let destination = Destination::from(&launch.placement);
+        // Keep only this short reservation after release, never a lifetime slot.
+        // On refusal before release the descriptor is dropped with the permit.
+        tokio::spawn(async move {
+            tokio::time::sleep(SAMPLE_CYCLE).await;
+            // The common parent now accounts for the command's usage. The next
+            // command also reads its exact destination before payload release.
+            with_cycle(&destination, |cycle| {
+                cycle.measure(Instant::now(), true, || CommandSample::read(&destination));
+            });
+            drop(startup);
+        });
+    }
 }
 
 struct Notice {
@@ -630,23 +1055,61 @@ where
     let namespace = admission_namespace();
     let limits = Limits::host();
     wait_for_admission(executor, task, assignment, epoch, authorize, || {
-        try_admit(Host::sample, limits, work, &namespace)
+        let source = if work == Work::Engine {
+            Host::sample_engine
+        } else {
+            Host::sample
+        };
+        try_admit(source, limits, work, &namespace)
     })
     .await
 }
 
-async fn wait_for_admission<F>(
+pub(super) fn worker_memory_pressure() -> Option<&'static str> {
+    Limits::host().pressure(Host::sample().memory, Work::Engine)
+}
+
+#[cfg(test)]
+pub(super) fn fixture_worker_memory_pressure(available_kib: u64) -> Option<&'static str> {
+    Limits::host().pressure(
+        Memory {
+            available_kib: Some(available_kib),
+            ..Memory::default()
+        },
+        Work::Engine,
+    )
+}
+
+pub(super) async fn wait_for_worker_memory<F>(
+    executor: &Arc<StoreExecutor>,
+    task: &str,
+    assignment: &str,
+    epoch: i64,
+    authorize: impl Fn() -> F,
+    pressure: impl Fn() -> Option<&'static str>,
+) -> CoreResult<()>
+where
+    F: Future<Output = CoreResult<()>> + Send,
+{
+    wait_for_admission(executor, task, Some(assignment), epoch, authorize, || {
+        Ok(pressure().map_or(Ok(()), Err))
+    })
+    .await
+}
+
+async fn wait_for_admission<T, F, R>(
     executor: &Arc<StoreExecutor>,
     task: &str,
     assignment: Option<&str>,
     epoch: i64,
     authorize: impl Fn() -> F,
-    try_launch: impl Fn() -> CoreResult<Result<Permit, &'static str>>,
-) -> CoreResult<Permit>
+    try_launch: impl Fn() -> CoreResult<Result<T, R>>,
+) -> CoreResult<T>
 where
     F: Future<Output = CoreResult<()>> + Send,
+    R: Into<WaitReason>,
 {
-    let mut notice: Option<(Notice, &str)> = None;
+    let mut notice: Option<(Notice, &'static str)> = None;
     loop {
         authorize().await?;
         match try_launch()? {
@@ -658,7 +1121,9 @@ where
                 return Ok(permit);
             }
             Err(reason) => {
-                if notice.as_ref().is_none_or(|(_, last)| *last != reason) {
+                let reason = reason.into();
+                let code = reason.code;
+                if notice.as_ref().is_none_or(|(_, last)| *last != code) {
                     if let Some((notice, _)) = notice.take() {
                         notice.finish().await?;
                     }
@@ -678,15 +1143,29 @@ where
                             "NATIVE_RESOURCE_WAITING",
                             json!({
                                 "wait_id":id, "assignment_ref":assignment, "owner_epoch":epoch,
-                                "revision":revision, "reason":reason
+                                "revision":revision, "reason":code,
+                                "detail":(reason.detail != code).then_some(reason.detail),
+                                "measurements":reason.observations
                             }),
                         )?;
                         Ok(())
                     })?)
                     .await?;
-                    notice = Some((wait, reason));
+                    notice = Some((wait, code));
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                let interval = if matches!(
+                    code,
+                    "command_launch_cycle"
+                        | "memory_psi"
+                        | "memory_reserve"
+                        | "memory_hard_limit"
+                        | "memory_recovering"
+                ) {
+                    SAMPLE_CYCLE
+                } else {
+                    Duration::from_secs(1)
+                };
+                tokio::time::sleep(interval).await;
             }
         }
     }
@@ -720,6 +1199,194 @@ pub(super) async fn channel(
     .await
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct CommandFence {
+    identity: channels::Identity,
+    mode: String,
+    revision: i64,
+    scopes: Vec<String>,
+    denials: Vec<String>,
+}
+
+impl CommandFence {
+    fn read(db: &rusqlite::Connection, credential: &channels::Credential) -> CoreResult<Self> {
+        use rusqlite::OptionalExtension;
+        let identity =
+            channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+        let task = &identity.task;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+                (task, &identity.assignment),
+                |row| row.get(0),
+            )
+            .optional()?;
+        let scopes = cortex_core::scheduler::policy::effective_scope_tx(
+            db,
+            task,
+            identity.assignment.as_deref(),
+            raw.as_deref().unwrap_or("[]"),
+        )?;
+        let mode = cortex_core::access::current(db, task)?;
+        let (_, revision) = lifecycle::domain::task_tx(db, task)?;
+        let denials = crate::native_commands::denials(db, task)?;
+        Ok(Self {
+            identity,
+            mode,
+            revision,
+            scopes,
+            denials,
+        })
+    }
+
+    pub(super) async fn capture(
+        executor: &StoreExecutor,
+        credential: &channels::Credential,
+        expected: &channels::Identity,
+        mode: &str,
+    ) -> CoreResult<Self> {
+        let c = credential.clone();
+        let fence = receive(executor.read(move |db| Self::read(db, &c))?).await?;
+        if fence.identity != *expected || fence.mode != mode {
+            return Err(CoreError::Refused("channel_or_access_changed"));
+        }
+        Ok(fence)
+    }
+
+    pub(super) fn check_tx(
+        &self,
+        db: &rusqlite::Connection,
+        credential: &channels::Credential,
+    ) -> CoreResult<()> {
+        if Self::read(db, credential)? != *self {
+            return Err(CoreError::Refused("channel_or_access_changed"));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check(
+        &self,
+        executor: &StoreExecutor,
+        credential: &channels::Credential,
+    ) -> CoreResult<()> {
+        let (fence, c) = (self.clone(), credential.clone());
+        receive(executor.read(move |db| fence.check_tx(db, &c))?).await
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static COMMAND_NAMESPACE_FIXTURE: String;
+}
+
+#[cfg(test)]
+pub(super) fn hold_command_cycle_for_test(namespace: &str) -> UnixDatagram {
+    bind_slot(namespace, "command.launch").unwrap().unwrap()
+}
+
+/// The broker signal is command-local and remains bound to the same request
+/// while the outside route performs the original request in its monitor.
+pub(super) fn check_wire_launch(
+    request: Option<&cortex_engine::broker::CommandRequest>,
+) -> CoreResult<()> {
+    match request.and_then(cortex_engine::broker::CommandRequest::refusal) {
+        Some(code) => Err(CoreError::Refused(code)),
+        None => Ok(()),
+    }
+}
+
+async fn wait_wire_launch_closed(
+    request: Option<cortex_engine::broker::CommandRequest>,
+) -> &'static str {
+    match request {
+        Some(request) => request.wait_until_closed().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_cancellation(mut cancel: Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(cancel) = &mut cancel {
+        if cancel.wait_for(|pending| *pending).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+pub(super) async fn command_channel<F>(
+    executor: &Arc<StoreExecutor>,
+    identity: &channels::Identity,
+    argv: &[String],
+    placement: &crate::native_command_scope::Placement,
+    payload_pid: Option<u32>,
+    wire_cancel: Option<cortex_engine::broker::CommandRequest>,
+    owner_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    authorize: impl Fn() -> F,
+) -> CoreResult<Permit>
+where
+    F: Future<Output = CoreResult<()>> + Send,
+{
+    let namespace = admission_namespace();
+    let limits = Limits::host();
+    #[cfg(test)]
+    let namespace = COMMAND_NAMESPACE_FIXTURE
+        .try_with(Clone::clone)
+        .unwrap_or(namespace);
+    let work = Work::command(argv);
+    let planned = Destination::from(placement);
+    let destination = payload_pid
+        .and_then(crate::native_command_scope::observed_group)
+        .filter(|group| cgroup_relative(group).is_some())
+        .map_or_else(
+            || planned.clone(),
+            |group| Destination {
+                group: Some(group),
+                configured_max: None,
+            },
+        );
+    let local = Mutex::new(SampleCycle::new(destination.clone()));
+    let waiting = wait_for_admission(
+        executor,
+        &identity.task,
+        identity.assignment.as_deref(),
+        identity.epoch,
+        authorize,
+        || {
+            let decide = |cycle: &mut SampleCycle| {
+                try_command_launch(placement, limits, work, &namespace, cycle, || {
+                    CommandSample::read(&destination)
+                })
+                .map(|result| {
+                    result.map(|mut launch| {
+                        if payload_pid.is_none() {
+                            // This first gate allows supervisor preparation, not payload
+                            // release. Slow preparation cannot hold the startup lease.
+                            launch.startup.take();
+                        }
+                        Permit {
+                            _slot: None,
+                            launch: Some(launch),
+                        }
+                    })
+                })
+            };
+            if destination == planned {
+                with_cycle(&destination, decide)
+            } else {
+                decide(&mut local.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        },
+    );
+    tokio::select! {
+        biased;
+        code = wait_wire_launch_closed(wire_cancel) => Err(CoreError::Refused(code)),
+        _ = wait_cancellation(owner_cancel) => Err(CoreError::Refused("owner_stopped")),
+        result = tokio::time::timeout(COMMAND_ADMISSION_BOUND, waiting) => {
+            result.map_err(|_| CoreError::Refused("command_admission_timeout"))?
+        },
+    }
+}
+
 pub(super) async fn launch_authority(
     executor: &Arc<StoreExecutor>,
     task: &str,
@@ -744,7 +1411,10 @@ fn try_background_fetch(host: Host, limits: Limits, namespace: &str) -> CoreResu
     {
         return Ok(None);
     }
-    Ok(bind_slot(namespace, "git.fetch")?.map(|slot| Permit { _slot: Some(slot) }))
+    Ok(bind_slot(namespace, "git.fetch")?.map(|slot| Permit {
+        _slot: Some(slot),
+        launch: None,
+    }))
 }
 
 pub(super) fn background_fetch() -> Option<Permit> {
@@ -784,7 +1454,7 @@ pub(super) fn background_fetch_for_test() -> Permit {
 
 pub(super) fn auxiliary_engine() -> Result<Permit, &'static str> {
     let namespace = admission_namespace();
-    try_admit(Host::sample, Limits::host(), Work::Engine, &namespace)
+    try_admit(Host::sample_engine, Limits::host(), Work::Engine, &namespace)
         .map_err(|_| "resource_admission_unavailable")?
         .map_err(|reason| {
             if reason == "engine_start_slot" {
@@ -798,6 +1468,122 @@ pub(super) fn auxiliary_engine() -> Result<Permit, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_start_slot_is_acquired_before_sampling_resource_headroom() {
+        let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let start = || {
+            try_admit(
+                || sample(16, 0.0, 16, Some(0.0)),
+                limits,
+                Work::Engine,
+                &namespace,
+            )
+            .unwrap()
+        };
+        let startup = start().ok().unwrap();
+        assert!(matches!(
+            try_admit(
+                || panic!("a competing startup sampled before acquiring the lock"),
+                limits,
+                Work::Engine,
+                &namespace,
+            ).unwrap(),
+            Err("engine_start_slot")
+        ));
+        drop(startup);
+        assert!(matches!(
+            try_admit(
+                || sample(1, 0.0, 16, Some(0.0)),
+                limits,
+                Work::Engine,
+                &namespace,
+            ).unwrap(),
+            Err("memory_headroom")
+        ));
+        assert!(start().is_ok());
+    }
+
+    #[tokio::test]
+    async fn sleeping_monitor_does_not_hold_command_launch_admission() {
+        let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+        let placement = crate::native_command_scope::Placement::select(false);
+        let destination = Destination::from(&placement);
+        let mut cycle = SampleCycle::new(destination.clone());
+        let sample = || {
+            command_sample(
+                Path::new(CGROUP_ROOT),
+                &Destination {
+                    group: None,
+                    configured_max: None,
+                },
+                "MemAvailable: 19398656 kB\nCached: 18000000 kB\n",
+                "some avg10=0.00\nfull avg10=0.00\n",
+            )
+        };
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: 4,
+        };
+        let monitor = ["sh", "-c", "# docker monitor\nexec sleep 30"].map(str::to_owned);
+        let mut admit =
+            |work| try_command_launch(&placement, limits, work, &namespace, &mut cycle, sample);
+        let search = ["rg", "-n", "MemoryHigh", "scripts/build-dev-deb.sh"].map(str::to_owned);
+        let launch = admit(Work::command(&monitor)).unwrap().ok().unwrap();
+        let mut permit = Permit {
+            _slot: None,
+            launch: Some(launch),
+        };
+        let mut child = tokio::process::Command::new(&monitor[0])
+            .args(&monitor[1..])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            admit(Work::Heavy).unwrap().err().unwrap().code,
+            "command_launch_cycle"
+        );
+        assert!(
+            admit(Work::command(&search)).unwrap().is_ok(),
+            "direct rg on a shell file waited behind the sleeping monitor"
+        );
+        permit.released();
+        let second = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(launch) = admit(Work::Heavy).unwrap() {
+                    break launch;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("admission resumes after sampling while the monitor still sleeps");
+        assert!(child.try_wait().unwrap().is_none());
+        // A refusal after admission but before release drops the reservation
+        // immediately, without a payload or a startup window.
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if admit(Work::Heavy).unwrap().is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("a refused launch must release its startup lease");
+        assert_eq!(
+            cycle.measured.as_ref().unwrap().1.host_headroom,
+            Some(19398656)
+        );
+        child.kill().await.unwrap();
+    }
 
     #[tokio::test]
     async fn host_memory_admission_queues_and_resumes_without_a_start_event() {
@@ -1137,6 +1923,155 @@ some avg10=24.0
         );
     }
 
+    #[test]
+    fn command_admission_uses_actual_hard_limits_and_pressure_with_hysteresis() {
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "cortex-launch-cgroup-{}",
+            crate::native_effects::identity().unwrap()
+        )));
+        let root = &fixture.0;
+        fs::create_dir_all(root.join("app/command.scope")).unwrap();
+        fs::create_dir_all(root.join("app/service")).unwrap();
+        let write = |path, text| fs::write(root.join(path), text).unwrap();
+        let mib = |mib: u64| mib * 1024 * 1024;
+        let put_bytes =
+            |path: &str, count| fs::write(root.join(path), mib(count).to_string()).unwrap();
+        put_bytes("app/memory.max", 8192);
+        put_bytes("app/memory.current", 2000);
+        put_bytes("app/memory.high", 1024);
+        put_bytes("app/memory.stat", 1024);
+        write("app/memory.events.local", "high 20\n");
+        write("app/memory.events", "high 100\n");
+        write("app/command.scope/memory.max", "max\n");
+        write(
+            "app/service/memory.pressure",
+            "some avg10=97.50\nfull avg10=90.00\n",
+        );
+        put_bytes("app/service/memory.max", 256);
+        put_bytes("app/service/memory.current", 256);
+        let host = "MemAvailable: 19398656 kB\nCached: 18000000 kB\n";
+        let psi = "some avg10=0.00\nfull avg10=0.00\n";
+        let planned = Destination {
+            group: Some("/app".into()),
+            configured_max: Some(mib(6144)),
+        };
+        let observed = Destination {
+            group: Some("/app/command.scope".into()),
+            configured_max: None,
+        };
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: 4,
+        };
+        assert!(command_sample(root, &planned, host, psi)
+            .reason(limits, Work::Heavy, 0)
+            .is_none());
+        let earlier = command_sample(root, &observed, host, psi);
+        assert!(earlier.reason(limits, Work::Heavy, 0).is_none());
+        assert_eq!(earlier.groups[0].limit, HardLimit::Unbounded);
+        assert_eq!(earlier.groups[2].limit, HardLimit::Missing);
+
+        // These are post-growth observations of a shared ancestor, not a workload count.
+        put_bytes("app/memory.current", 7292);
+        write("app/memory.stat", "inactive_file 5000000000\n");
+        write("app/memory.events.local", "high 23\n");
+        write("app/memory.events", "high 110\n");
+        let later = command_sample(root, &observed, host, psi);
+        let mut recovery = Recovery::default();
+        let t = Instant::now();
+        let reason = recovery
+            .evaluate(t, &later, limits, Work::Heavy, 0)
+            .unwrap();
+        assert_eq!(reason.code, "memory_reserve");
+        assert_eq!(
+            reason.detail,
+            "Memory at cgroup ancestor 1: 900.0 MiB available, 1536.0 MiB reserve"
+        );
+        assert_eq!(
+            later.observations(Some(&earlier))["groups"][1]["high_local_delta"],
+            3
+        );
+        assert_eq!(
+            later.observations(Some(&earlier))["groups"][1]["high_hierarchical_delta"],
+            10
+        );
+        assert!(later
+            .reason(limits, Work::Light, STARTUP_RESERVE_KIB)
+            .is_none());
+
+        // Host memory and the other healthy observations remain usable with malformed telemetry.
+        write("app/command.scope/memory.max", "corrupt\n");
+        write(
+            "app/command.scope/memory.pressure",
+            "full avg10=NaN\nsome avg10=invalid\n",
+        );
+        let malformed = command_sample(root, &observed, "MemAvailable: NaN kB\n", "");
+        assert_eq!(malformed.host_headroom, None);
+        assert_eq!(malformed.groups[0].limit, HardLimit::Malformed);
+        assert_eq!(malformed.groups[0].pressure, [None, None]);
+        assert_eq!(
+            malformed.reason(limits, Work::Heavy, 0).unwrap().code,
+            "memory_reserve"
+        );
+
+        put_bytes("app/memory.current", 2000);
+        let healthy = command_sample(root, &observed, host, psi);
+        assert_eq!(
+            recovery
+                .evaluate(t + SAMPLE_CYCLE, &healthy, limits, Work::Heavy, 0)
+                .unwrap()
+                .code,
+            "memory_recovering"
+        );
+        assert!(recovery
+            .evaluate(
+                t + SAMPLE_CYCLE + COMMAND_RECOVERY,
+                &healthy,
+                limits,
+                Work::Heavy,
+                0
+            )
+            .is_none());
+
+        write("app/command.scope/memory.pressure", "full avg10=7.00\n");
+        let stalled = command_sample(root, &observed, host, psi);
+        assert_eq!(
+            stalled.reason(limits, Work::Heavy, 0).unwrap().detail,
+            "Memory PSI at destination cgroup: full 7.00% ≥ 5%"
+        );
+        assert!(stalled.reason(limits, Work::Light, 0).is_none());
+        let undersized = Destination {
+            configured_max: Some(mib(900)),
+            ..planned
+        };
+        assert_eq!(
+            command_sample(root, &undersized, host, psi)
+                .reason(limits, Work::Heavy, 0)
+                .unwrap()
+                .detail,
+            "Memory at configured command scope: 900.0 MiB available, 1536.0 MiB reserve"
+        );
+
+        put_bytes("app/memory.max", 65536);
+        put_bytes("app/memory.current", 63500);
+        write("app/command.scope/memory.pressure", psi);
+        assert_eq!(
+            command_sample(root, &observed, host, psi)
+                .reason(limits, Work::Heavy, 0)
+                .unwrap()
+                .code,
+            "memory_hard_limit"
+        );
+    }
+
     /// Run `attempt` until it yields `Some`, for at most five seconds. A released slot is a
     /// closed socket, but a process forked by a parallel test still holds a copy of it until
     /// it executes, so a bind right after a release can fail (a probe with other threads
@@ -1162,12 +2097,18 @@ some avg10=24.0
         let private = namespace_for(1000, Some("test.4242"));
         assert_ne!(private, shared);
         // A heavy command of the private namespace is admitted while the shared slot is held.
-        let held = bind_slot(&format!("{shared}.unit.{}", std::process::id()), "command.0")
-            .unwrap()
-            .unwrap();
+        let held = bind_slot(
+            &format!("{shared}.unit.{}", std::process::id()),
+            "command.0",
+        )
+        .unwrap()
+        .unwrap();
         let name = format!("{private}.unit.{}", std::process::id());
         let own = bind_slot(&name, "command.0").unwrap();
-        assert!(own.is_some(), "the private namespace must not see the shared holder");
+        assert!(
+            own.is_some(),
+            "the private namespace must not see the shared holder"
+        );
         drop((held, own));
         // Unusable suffixes fall back to the shared namespace rather than a malformed address.
         for bad in ["", "a b", "x/y", &"z".repeat(65)] {
@@ -1260,7 +2201,9 @@ some avg10=24.0
                 .err(),
             Some("heavy_command_slot")
         );
-        assert!(try_admit(sample, limits, Work::Light, &namespace)
+        let search = Work::command(&["rg".into(), "-n".into(), "fixture".into(), "build.sh".into()]);
+        assert!(search == Work::Light);
+        assert!(try_admit(sample, limits, search, &namespace)
             .unwrap()
             .is_ok());
         drop(permit);
@@ -1278,7 +2221,7 @@ some avg10=24.0
             ]) == Work::Heavy
         );
         assert!(
-            Work::command(&["sh".into(), "-c".into(), "sleep 1; printf ok".into()]) == Work::Light
+            Work::command(&["sh".into(), "-c".into(), "sleep 1; printf ok".into()]) == Work::Heavy
         );
     }
 
@@ -1308,10 +2251,15 @@ some avg10=24.0
         );
         // Pressure that never lifts: the wait ends at its bound with the last reason.
         let started = Instant::now();
-        let (waited, reason) =
-            headroom_wait(limits, || host(100), Duration::from_millis(40), poll, &cancel)
-                .await
-                .unwrap();
+        let (waited, reason) = headroom_wait(
+            limits,
+            || host(100),
+            Duration::from_millis(40),
+            poll,
+            &cancel,
+        )
+        .await
+        .unwrap();
         assert_eq!(reason, "memory_critical");
         assert!(waited >= Duration::from_millis(40), "{waited:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -1330,11 +2278,15 @@ some avg10=24.0
         // A cancelled caller stops waiting at once.
         let (stop, cancelled) = tokio::sync::watch::channel(true);
         let began = Instant::now();
-        assert!(
-            headroom_wait(limits, || host(100), Duration::from_secs(30), poll, &cancelled)
-                .await
-                .is_some()
-        );
+        assert!(headroom_wait(
+            limits,
+            || host(100),
+            Duration::from_secs(30),
+            poll,
+            &cancelled
+        )
+        .await
+        .is_some());
         assert!(began.elapsed() < Duration::from_secs(5));
         drop(stop);
     }

@@ -309,6 +309,7 @@ enum Change<'a> {
         title: &'a str,
         description: &'a str,
         complexity: &'a str,
+        declared_complexity: Option<&'a str>,
         corrects: Option<&'a str>,
     },
     Cancel {
@@ -595,6 +596,7 @@ fn check<'a>(
                 }
                 out.push(Change::Add {
                     complexity,
+                    declared_complexity: c["complexity"].as_str(),
                     corrects,
                     id: keys[key].clone(),
                     key,
@@ -1055,6 +1057,7 @@ fn apply(
         let Change::Add {
             id,
             complexity,
+            declared_complexity,
             corrects,
             ..
         } = c
@@ -1068,9 +1071,11 @@ fn apply(
         }
         if let Some(route) = &route {
             o["settings"] = route.clone();
-        } else if sprint_materialize::apply_auto_member_settings(&mut o, &sprint, Some(complexity)) {
-            // An Auto sprint: the added task is Auto too, with the strategy of its complexity.
-        } else {
+        } else if !sprint_materialize::apply_auto_member_settings(
+            &mut o,
+            &sprint,
+            *declared_complexity,
+        ) {
             let declared: &str = complexity;
             let (selected, unmet) = sprint_materialize::split_decision(routes(declared));
             sprint_materialize::apply_automatic_member_settings(

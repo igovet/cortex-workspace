@@ -199,6 +199,46 @@ impl RuntimeClient {
         self.traffic.clone()
     }
 
+    fn next_request_id(&self) -> Result<RequestId, SubmitError> {
+        self.sequence
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map(RequestId)
+            .map_err(|_| SubmitError::Closed)
+    }
+
+    /// Wait for both transport limits. Cancelling before submission returns
+    /// any acquired capacity without sending the request.
+    pub(crate) async fn submit_board_when_ready(
+        &self,
+        project: &ProjectKey,
+    ) -> Result<(), SubmitError> {
+        if *self.shutdown.borrow() || self.commands.is_closed() {
+            return Err(SubmitError::Closed);
+        }
+        let admitted = self
+            .admitted
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| SubmitError::Closed)?;
+        let slot = self
+            .commands
+            .reserve()
+            .await
+            .map_err(|_| SubmitError::Closed)?;
+        if *self.shutdown.borrow() {
+            return Err(SubmitError::Closed);
+        }
+        slot.send(Control::Submit(
+            self.next_request_id()?,
+            Box::new(ClientRequest::Board {
+                project: project.clone(),
+            }),
+            admitted,
+        ));
+        Ok(())
+    }
+
     fn send(&self, control: Control) -> Result<(), SubmitError> {
         if *self.shutdown.borrow() {
             return Err(SubmitError::Closed);
@@ -222,11 +262,7 @@ impl WorkspaceClient for RuntimeClient {
             .clone()
             .try_acquire_owned()
             .map_err(|_| SubmitError::Full)?;
-        let id = RequestId(
-            self.sequence
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .map_err(|_| SubmitError::Closed)?,
-        );
+        let id = self.next_request_id()?;
         self.send(Control::Submit(id, Box::new(request), permit))?;
         Ok(id)
     }

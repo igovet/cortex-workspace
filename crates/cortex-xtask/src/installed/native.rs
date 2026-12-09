@@ -43,13 +43,38 @@ pub fn prepare_with(
     scenario: &str,
     engine: &str,
 ) -> Res<PathBuf> {
+    prepare_route(
+        home,
+        channel,
+        name,
+        scenario,
+        engine,
+        "codex-acp",
+        "desktop-auto",
+    )
+}
+
+pub(super) fn prepare_route(
+    home: &Path,
+    channel: &Channel,
+    name: &str,
+    scenario: &str,
+    engine: &str,
+    adapter: &str,
+    entry: &str,
+) -> Res<PathBuf> {
     chmod(home, 0o700)?;
     let root = home.join(name);
     std::fs::create_dir(&root).map_err(|e| e.to_string())?;
     write(&root.join("work.txt"), "before")?;
     write(&root.join("scenario.txt"), scenario)?;
     let config = channel.config(home);
-    let catalog = channel.catalog(home).join("cn_00000000f1f0");
+    let connection = match (adapter, entry) {
+        ("opencode", _) => "cn_00000000f1f2",
+        ("codex-acp", "desktop-auto") => "cn_00000000f1f0",
+        _ => "cn_00000000f1f1",
+    };
+    let catalog = channel.catalog(home).join(connection);
     for folder in [&config, &catalog] {
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
         let mut parent = Some(folder.as_path());
@@ -61,14 +86,22 @@ pub fn prepare_with(
             parent = p.parent();
         }
     }
-    let launch = arr(vec![s(engine), s("desktop-auto")]);
+    let launch = arr(vec![s(engine), s(entry)]);
+    let credentials = if adapter == "opencode" {
+        let path = home.join(".local/share/opencode");
+        std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+        chmod(&path, 0o700)?;
+        path
+    } else {
+        home.to_path_buf()
+    };
     let mut record = obj(vec![
-        ("id", s("cn_00000000f1f0")),
+        ("id", s(connection)),
         ("name", s("Fixture engine")),
         ("key_kind", Value::Null),
         ("created_at", s("2026-01-01T00:00:00+00:00")),
         ("updated_at", s("2026-01-01T00:00:00+00:00")),
-        ("engine", s("codex-acp")),
+        ("engine", s(adapter)),
         ("provider", s("fixture")),
         ("endpoint", Value::Null),
         ("launch_command", launch.clone()),
@@ -79,14 +112,14 @@ pub fn prepare_with(
             "credential_ref",
             obj(vec![
                 ("kind", s("engine_native_dir")),
-                ("path", s(home.to_string_lossy())),
+                ("path", s(credentials.to_string_lossy())),
                 ("owned", b(false)),
             ]),
         ),
         ("max_concurrent_sessions", n(4)),
     ]);
     let approved = obj(vec![
-        ("engine", s("codex-acp")),
+        ("engine", s(adapter)),
         ("provider", s("fixture")),
         ("endpoint", Value::Null),
         ("launch_command", launch),
@@ -96,7 +129,7 @@ pub fn prepare_with(
         &config.join("connections.json"),
         &obj(vec![
             ("schema_version", n(1)),
-            ("connections", obj(vec![("cn_00000000f1f0", record)])),
+            ("connections", obj(vec![(connection, record)])),
         ]),
     )?;
     write_json(
@@ -104,7 +137,7 @@ pub fn prepare_with(
         &obj(vec![(
             "defaults",
             obj(vec![
-                ("route_connection_id", s("cn_00000000f1f0")),
+                ("route_connection_id", s(connection)),
                 ("route_model", s("fixture-model")),
                 ("parameters", obj(vec![])),
             ]),
@@ -116,12 +149,12 @@ pub fn prepare_with(
             ("model_policy_version", n(2)),
             (
                 "enabled",
-                obj(vec![("codex-acp", arr(vec![s("fixture-model")]))]),
+                obj(vec![(adapter, arr(vec![s("fixture-model")]))]),
             ),
             (
                 "models",
                 obj(vec![(
-                    "codex-acp",
+                    adapter,
                     obj(vec![
                         ("auto", arr(vec![s("fixture-model")])),
                         (
@@ -141,12 +174,15 @@ pub fn prepare_with(
                     ]),
                 )]),
             ),
-            ("pin", obj(vec![("*", s("codex-acp/fixture-model"))])),
+            (
+                "pin",
+                obj(vec![("*", s(format!("{adapter}/fixture-model")))]),
+            ),
         ]),
     )?;
     let mut route = obj(vec![
-        ("engine", s("codex-acp")),
-        ("connection_id", s("cn_00000000f1f0")),
+        ("engine", s(adapter)),
+        ("connection_id", s(connection)),
         ("model", s("fixture-model")),
         ("supported_parameters", arr(vec![])),
     ]);
@@ -160,7 +196,7 @@ pub fn prepare_with(
                 "entries",
                 arr(vec![obj(vec![
                     ("route", route),
-                    ("connection_id", s("cn_00000000f1f0")),
+                    ("connection_id", s(connection)),
                     ("catalog_snapshot_id", s("cs_fixture")),
                     (
                         "evidence",

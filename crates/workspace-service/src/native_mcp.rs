@@ -104,22 +104,65 @@ fn without_builtins(raw: &mut Option<Value>) {
     }
 }
 
-/// Longest runtime directory (bytes) that still leaves room for a server's Unix socket
-/// name below it inside `sockaddr_un.sun_path` (108 bytes including the NUL).
-const SOCKET_DIRECTORY_BUDGET: usize = 72;
+const PLAYWRIGHT_SOCKET_DIRECTORY_BUDGET: usize = 72;
+
+fn codebase_memory_runtime_budget(uid: libc::uid_t) -> usize {
+    // Pinned CBM 0.12.1 validates the complete Linux socket address before
+    // starting its daemon: <runtime>/cbm-daemon-<euid>/cbm-<16 hex>.sock.
+    // The .anc address used to bind is one byte shorter. Reserve the NUL.
+    const UNIX_SOCKET_PATH_MAX: usize = 107;
+    let suffix = "/cbm-daemon-/cbm-.sock".len() + uid.to_string().len() + 16;
+    UNIX_SOCKET_PATH_MAX - suffix
+}
+
+fn private_runtime_parent(dir: &Path, uid: libc::uid_t) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    dir.is_absolute()
+        && !cortex_core::project_tmp::is_system_temp(dir)
+        && dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o7777 == 0o700)
+        && dir.canonicalize().is_ok_and(|resolved| resolved == dir)
+}
+
+fn codebase_memory_runtime(
+    root: &Path,
+    user_runtime: Option<PathBuf>,
+    name: &str,
+) -> Result<PathBuf, &'static str> {
+    let root = root
+        .canonicalize()
+        .ok()
+        .filter(|root| !cortex_core::project_tmp::is_system_temp(root))
+        .ok_or("runtime_directory_unavailable")?;
+    let uid = unsafe { libc::geteuid() };
+    short_runtime_in(
+        &root,
+        user_runtime.filter(|dir| private_runtime_parent(dir, uid)),
+        name,
+        codebase_memory_runtime_budget(uid),
+    )
+}
+
+fn runtime_candidate(parent: &Path, name: &str, budget: usize) -> Option<PathBuf> {
+    let candidate = parent.join(name);
+    (candidate.as_os_str().len() <= budget).then_some(candidate)
+}
 
 /// The runtime directory of a built-in server that binds Unix sockets below it: a short
 /// name inside the project's private `.tmp` (`cortex_core::project_tmp`), or, when the
 /// project path is too long for a socket, the owner's per-user runtime directory
 /// (`XDG_RUNTIME_DIR`). Never the system `/tmp` or `/var/tmp`; with neither short enough
-/// the server is withheld (`runtime_directory_unavailable`).
-fn short_runtime(root: &Path, name: &str) -> Result<PathBuf, &'static str> {
+/// the server is withheld before spawn.
+fn playwright_runtime(root: &Path, name: &str) -> Result<PathBuf, &'static str> {
     short_runtime_in(
         root,
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         name,
-        SOCKET_DIRECTORY_BUDGET,
+        PLAYWRIGHT_SOCKET_DIRECTORY_BUDGET,
     )
+    .map_err(|_| "runtime_directory_unavailable")
 }
 
 fn short_runtime_in(
@@ -129,17 +172,14 @@ fn short_runtime_in(
     budget: usize,
 ) -> Result<PathBuf, &'static str> {
     let project = cortex_core::project_tmp::ensure(root).map_err(|_| "runtime_directory_unavailable")?;
-    let candidate = project.join(name);
-    if candidate.as_os_str().len() <= budget {
+    if let Some(candidate) = runtime_candidate(&project, name, budget) {
         return Ok(candidate);
     }
     user_runtime
         .filter(|dir| dir.is_absolute() && dir.is_dir())
-        .map(|dir| dir.join(format!("cortex-{name}")))
-        .filter(|dir| {
-            dir.as_os_str().len() <= budget && !cortex_core::project_tmp::is_system_temp(dir)
-        })
-        .ok_or("runtime_directory_unavailable")
+        .and_then(|dir| runtime_candidate(&dir, &format!("cortex-{name}"), budget))
+        .filter(|dir| !cortex_core::project_tmp::is_system_temp(dir))
+        .ok_or("runtime_endpoint_path_too_long")
 }
 
 fn invalid() -> CoreError {
@@ -693,11 +733,15 @@ impl Registry {
         let runtime = if server.built_in && server.name == "codebase-memory-mcp" {
             // CBM binds a Unix socket below CBM_RUNTIME_DIR. Session parents
             // (especially an extracted archive's) can exceed sun_path.
-            short_runtime(root, &format!("cbm-{}", &id[..12]))?
+            codebase_memory_runtime(
+                root,
+                std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+                &format!("cbm-{}", &id[..12]),
+            )?
         } else if server.built_in && server.name == "playwright" {
             // Playwright's own driver also creates Unix sockets. Keep every
             // runtime-derived socket path short; Attachment::drop removes it.
-            short_runtime(root, &format!("pw-{}", &id[..12]))?
+            playwright_runtime(root, &format!("pw-{}", &id[..12]))?
         } else {
             parent.join(format!("external-runtime-{id}"))
         };
@@ -1371,7 +1415,7 @@ mod tests {
         let too_long = short.as_os_str().len() + 10;
         assert_eq!(
             short_runtime_in(&short, None, "cbm-0123456789ab", too_long),
-            Err("runtime_directory_unavailable")
+            Err("runtime_endpoint_path_too_long")
         );
         let user = base.join("r");
         std::fs::create_dir_all(&user).unwrap();
@@ -1385,13 +1429,80 @@ mod tests {
         // The system temp directories are never an acceptable fallback.
         assert_eq!(
             short_runtime_in(&short, Some(PathBuf::from("/tmp")), "pw-0123456789ab", 20),
-            Err("runtime_directory_unavailable")
+            Err("runtime_endpoint_path_too_long")
         );
         assert_eq!(
             short_runtime_in(Path::new("/nonexistent-project"), None, "pw-1", roomy),
             Err("runtime_directory_unavailable")
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codebase_memory_endpoint_budget_fits_the_pinned_socket_path() {
+        use std::os::unix::net::SocketAddr;
+
+        let uid = unsafe { libc::geteuid() };
+        let budget = codebase_memory_runtime_budget(uid);
+        let name = "cbm-0123456789ab";
+        let root_budget = budget - "/.tmp/".len() - name.len();
+        let root_prefix = "/é";
+        let normal = PathBuf::from(format!(
+            "{root_prefix}{}",
+            "p".repeat(root_budget - root_prefix.len())
+        ))
+        .join(".tmp");
+        let moved = PathBuf::from(format!(
+            "{root_prefix}{}",
+            "p".repeat(root_budget + 1 - root_prefix.len())
+        ))
+        .join(".tmp");
+        let endpoint = |parent: PathBuf| {
+            parent
+                .join(name)
+                .join(format!("cbm-daemon-{uid}"))
+                .join("cbm-0123456789abcdef.sock")
+        };
+        assert_eq!(endpoint(normal.clone()).as_os_str().len(), 107);
+        assert!(SocketAddr::from_pathname(endpoint(normal.clone())).is_ok());
+        assert_eq!(endpoint(moved.clone()).as_os_str().len(), 108);
+        assert!(SocketAddr::from_pathname(endpoint(moved.clone())).is_err());
+        assert!(runtime_candidate(&normal, name, budget).is_some());
+        assert!(runtime_candidate(&moved, name, budget).is_none());
+        assert!(
+            runtime_candidate(
+                Path::new(&format!("/run/user/{uid}")),
+                &format!("cortex-{name}"),
+                budget
+            )
+            .is_some()
+        );
+        assert_eq!(codebase_memory_runtime_budget(0), 68);
+        assert_eq!(codebase_memory_runtime_budget(u32::MAX), 59);
+    }
+
+    #[test]
+    fn codebase_memory_endpoint_requires_a_private_canonical_fallback_parent() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = scratch("runtime-parent");
+        let parent = base.join("runtime");
+        let link = base.join("link");
+        let uid = unsafe { libc::geteuid() };
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(private_runtime_parent(&parent, uid));
+        assert!(!private_runtime_parent(&parent, uid.wrapping_add(1)));
+        symlink(&parent, &link).unwrap();
+        assert!(!private_runtime_parent(&link, uid));
+        symlink(&base, base.join("parent-link")).unwrap();
+        assert!(!private_runtime_parent(
+            &base.join("parent-link/runtime"),
+            uid
+        ));
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(!private_runtime_parent(&parent, uid));
+        assert!(!private_runtime_parent(Path::new("/tmp"), uid));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -2013,6 +2124,50 @@ mod tests {
                 "fixture-credentials-0001".into(),
             )
         };
+        // Recreate the vendor endpoint failure under the same runtime environment
+        // and Landlock policy, bypassing only the corrected parent selection.
+        let overlong = base.0.join("runtime");
+        let uid = unsafe { libc::geteuid() };
+        assert!(overlong.as_os_str().len() > codebase_memory_runtime_budget(uid));
+        let (launch, sandbox) = registry
+            .prepare(
+                &registry.servers[0],
+                binary,
+                &channel,
+                &root,
+                &[],
+                &overlong,
+            )
+            .unwrap();
+        let bad = ExternalProxy::launch_contained(
+            launch,
+            credentials().unwrap(),
+            Arc::new(Port),
+            registry.servers[0].grants(),
+            Arc::new(sandbox.unwrap()),
+        )
+        .await
+        .expect("overlong fixture must reach the server child");
+        let refused = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if bad.exited() {
+                    if let Some(detail) = bad.stderr_line() {
+                        break detail;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        bad.shutdown().await.unwrap();
+        assert_eq!(
+            refused.expect("overlong server did not exit with a startup diagnostic"),
+            "codebase-memory-mcp: secure daemon endpoint could not be created"
+        );
+        let rendezvous = overlong.join(format!("cbm-daemon-{uid}"));
+        assert!(rendezvous.is_dir(), "the private directory was created");
+        assert_eq!(std::fs::read_dir(rendezvous).unwrap().count(), 0);
+
         let mut attachments = Vec::new();
         let result = registry
             .attach_one(
@@ -2028,12 +2183,24 @@ mod tests {
                 &mut attachments,
             )
             .await;
-        let attachment = attachments.pop().unwrap();
         if let Err(reason) = result {
-            attachment.shutdown().await.unwrap();
-            panic!("cold read-only index not attached: {reason}");
+            if let Some(attachment) = attachments.pop() {
+                attachment.shutdown().await.unwrap();
+            }
+            let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+            panic!(
+                "cold read-only index not attached: {reason} (XDG parent bytes: {:?}; eligible: {})",
+                xdg.as_deref().map(|p| p.as_os_str().len()),
+                xdg.is_some_and(|p| private_runtime_parent(&p, uid))
+            );
         }
+        let attachment = attachments.pop().expect("successful attachment");
         let runtime = attachment.runtime.clone();
+        assert!(runtime.as_os_str().len() <= codebase_memory_runtime_budget(uid));
+        assert_eq!(
+            attachment.offered().unwrap(),
+            json!({"server":"codebase-memory-mcp","tools":10})
+        );
         let proxy = attachment.proxy.as_ref().unwrap().clone();
         let ask = |id: u32, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let checked = tokio::time::timeout(Duration::from_secs(20), async {
@@ -2113,6 +2280,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(source).unwrap(), body);
         assert!(!root.join(".codebase-memory").exists());
         assert!(!runtime.exists());
+        println!("Overlong contained endpoint refused before bind; selected endpoint completed MCP discovery and lookup");
     }
 
     #[test]

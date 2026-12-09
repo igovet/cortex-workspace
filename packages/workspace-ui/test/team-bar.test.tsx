@@ -172,10 +172,11 @@ it("pins one worker's bar above the composer, outside the feed's scroller, namin
   // Not part of the feed: the scroller holds no part of it, and it stands in the dock just above the composer.
   expect(document.querySelector(".timeline")!.contains(b)).toBe(false);
   expect(b.closest(".task-panel > .dock")).not.toBeNull();
-  // The composer follows the team bar.
-  const after = [...b.parentElement!.children].slice([...b.parentElement!.children].indexOf(b) + 1)
-    .find(e => !e.matches("[popover], dialog, .conversation-result-actions:empty"));
-  expect(after?.matches(".composer, .mc-fold")).toBe(true);
+  // The bar heads the composer's one surface: inside it, before the field.
+  const surface = b.closest(".dock-surface")!;
+  expect(surface?.matches(".composer")).toBe(true);
+  const field = surface.querySelector(".mc-field")!;
+  expect(b.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   const lead = b.querySelector(".ws-team-lead")!;
   expect(lead.querySelector(".ws-team-role")?.textContent).toBe("Frontend dev");
   expect(lead.querySelector(".ws-team-now")?.textContent).toBe("Editing the header");

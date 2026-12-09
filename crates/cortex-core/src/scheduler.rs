@@ -5,7 +5,7 @@ use crate::{
     error::refuse,
     lifecycle::event_tx,
     ownership::{self, OwnerEpoch},
-    CoreResult, Store,
+    CoreError, CoreResult, Store,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -228,21 +228,15 @@ fn duration_estimates(
     Ok(estimates)
 }
 
-pub const DEFAULT_WORKER_LIMIT: u16 = 4;
-pub const MAX_WORKER_LIMIT: u16 = 4;
-
-fn bounded_worker_limit(setting: Option<&str>) -> u16 {
+fn configured_worker_limit(setting: Option<&str>) -> Option<i64> {
     setting
         .and_then(|value| value.parse::<u64>().ok())
-        .map_or(DEFAULT_WORKER_LIMIT, |value| {
-            value.clamp(1, u64::from(MAX_WORKER_LIMIT)) as u16
-        })
+        .map(|value| value.clamp(1, i64::MAX as u64) as i64)
 }
 
 fn worker_limit() -> i64 {
-    i64::from(bounded_worker_limit(
-        std::env::var("CORTEX_WORKER_LIMIT").ok().as_deref(),
-    ))
+    configured_worker_limit(std::env::var("CORTEX_WORKER_LIMIT").ok().as_deref())
+        .unwrap_or(i64::MAX)
 }
 
 /// Additional adapter restrictions, checked in the same transaction after the
@@ -251,6 +245,10 @@ pub trait SchedulingPolicy {
     fn may_claim(&self, db: &Transaction<'_>, task: &str, node: &str) -> CoreResult<bool>;
 
     fn supports_assignment_worktrees(&self) -> bool {
+        false
+    }
+
+    fn supports_shared_file_proposals(&self) -> bool {
         false
     }
 }
@@ -336,9 +334,31 @@ pub fn claim_ready_batch_tx(
         return Ok(ClaimBatch::default());
     }
     let estimates = duration_estimates(db, &nodes, plan.as_deref())?;
-    let nodes = nodes.into_iter().map(|(node, _)| node).collect::<Vec<_>>();
+    let mut nodes = nodes.into_iter().map(|(node, _)| node).collect::<Vec<_>>();
+    crate::lifecycle::waits::dependency::apply_edges(db, task, revision, &mut nodes)?;
+    let dependency_waits =
+        crate::lifecycle::waits::dependency::awaiting_decision(db, task, revision)?;
     let mut claimed = Vec::new();
-    for node in dependency_ready_with_durations(&nodes, stage, &estimates)? {
+    let mut ready = dependency_ready_with_durations(&nodes, stage, &estimates)?;
+    if stage == "execution" {
+        let mut reviews = dependency_ready_with_durations(&nodes, crate::lifecycle::outcome_review::STAGE, &estimates)?;
+        reviews.append(&mut ready);
+        ready = reviews;
+    }
+    ready.retain(|node| !dependency_waits.contains(node));
+    let conflict_node = if let Some(conflict) =
+        crate::workspace::worktrees::assignments::active_conflict(db, task)?
+    {
+        let id = conflict["conflict_id"]
+            .as_str()
+            .ok_or(CoreError::Refused("invalid_shared_conflict"))?;
+        let node = crate::lifecycle::shared_conflict::designated_node(db, task, id)?;
+        ready.retain(|candidate| Some(candidate) == node.as_ref());
+        node
+    } else {
+        None
+    };
+    for node in &ready {
         if slots == 0 {
             break;
         }
@@ -350,18 +370,98 @@ pub fn claim_ready_batch_tx(
             continue;
         }
         let native = self::policy::NativePolicy::default();
-        let isolated = if native.may_claim(db, task, &node)? {
+        let checkout_supported = stage == "execution"
+            && !nodes.iter().any(|entry| &entry.id == node && entry.stage == crate::lifecycle::outcome_review::STAGE)
+            && conflict_node.as_ref() != Some(node)
+            && policy.supports_assignment_worktrees();
+        let retained_checkout = stage == "execution"
+            && crate::workspace::worktrees::assignments::retains_checkpoint(
+                db, task, revision, node,
+            )?;
+        if retained_checkout && !checkout_supported {
+            continue;
+        }
+        use crate::workspace::worktrees::assignments::sprint::{self, Admission};
+        let sprint = if stage == "execution" && conflict_node.as_ref() != Some(node) {
+            sprint::admission(db, task, revision, node)?
+        } else {
+            Admission::Ordinary
+        };
+        let shared_peer = if checkout_supported
+            && !retained_checkout
+            && !matches!(sprint, Admission::Canonical | Admission::Wait(_))
+        {
+            crate::workspace::worktrees::assignments::shared_peer(
+                db, task, revision, node, &ready, slots,
+            )?
+        } else {
+            None
+        };
+        let shared_peer = if let Some(peer) = shared_peer {
+            // Validate both claims against the adapter and the native policy.
+            // A running peer already passed those checks at its original claim.
+            let peer_running: bool = db.query_row(
+                "SELECT status='running' FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
+                (task, revision, &peer), |row| row.get(0),
+            )?;
+            if native.may_claim_with_checkout(db, task, node, true, Some(&peer))?
+                && (peer_running
+                    || policy.may_claim(db, task, &peer)?
+                        && native.may_claim_with_checkout(db, task, &peer, true, Some(node))?
+                        && !crate::workspace::worktrees::assignments::pending_dependencies(
+                            db, task, revision, &peer,
+                        )?)
+            {
+                Some(peer)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut proposals = Vec::new();
+        let isolated = if retained_checkout {
+            if !native.may_claim_with_checkout(db, task, node, true, None)?
+                || !crate::workspace::worktrees::assignments::checkpoint_claim_ready(
+                    db, task, revision, node,
+                )?
+            {
+                continue;
+            }
+            true
+        } else if matches!(sprint, Admission::Wait(_)) {
+            continue;
+        } else if matches!(sprint, Admission::Isolate) && checkout_supported {
+            if !native.may_claim_with_checkout(db, task, node, true, shared_peer.as_deref())? {
+                continue;
+            }
+            true
+        } else if shared_peer.is_some() {
+            true
+        } else if native.may_claim(db, task, node)? {
             false
-        } else if stage == "execution"
-            && policy.supports_assignment_worktrees()
-            && native.may_claim_with_checkout(db, task, &node, true)?
-            && crate::workspace::worktrees::assignments::beneficial(db, task, revision, &node)?
+        } else if checkout_supported
+            && matches!(sprint, Admission::Ordinary)
+            && native.may_claim_with_checkout(db, task, node, true, None)?
+            && crate::workspace::worktrees::assignments::beneficial(db, task, revision, node)?
         {
             true
+        } else if stage == "execution" && conflict_node.as_ref() != Some(node)
+            && policy.supports_shared_file_proposals()
+            && matches!(sprint, Admission::Ordinary | Admission::Canonical)
+        {
+            proposals = self::policy::proposal_blockers(db, task, revision, node)?;
+            if proposals.is_empty()
+                || !native.may_claim_with_proposals(db, task, node, &proposals)?
+            {
+                continue;
+            }
+            false
         } else {
             continue;
         };
-        let retry:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
+        let retry:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=?
+                AND type IN ('ASSIGNMENT_RETRIED','REVIEW_EVIDENCE_RETURNED')
                 AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=?",(task,&node,revision),|r|r.get(0))?;
         let key = format!("runtime:{revision}:{node}:{retry}");
         let assignment = crate::digest(format!("{task}|{channel}|{key}").as_bytes());
@@ -378,10 +478,15 @@ pub fn claim_ready_batch_tx(
                 db,
                 task,
                 "ASSIGNMENT_WORKTREE_SELECTED",
-                json!({"node":node,"assignment_ref":assignment,"revision":revision}),
+                json!({"node":node,"assignment_ref":assignment,"revision":revision,
+                    "shared_peer_node":shared_peer}),
             )?;
         }
+        if !proposals.is_empty() {
+            self::policy::retain_proposal_scope(db, task, revision, node, &assignment, &proposals)?;
+        }
         self::policy::peer_yield::claimed_tx(db, task, &node, &assignment)?;
+        crate::lifecycle::waits::dependency::consume(db, task, revision, &node, &assignment)?;
         claimed.push(assignment);
         slots -= 1;
     }
@@ -416,7 +521,7 @@ pub fn replace_provider_refused_claim_tx(
          AND c.task_id=n.task_id AND c.assignment_id=n.assignment_ref AND c.revoked_at IS NOT NULL
          AND p.status='terminated' AND r.state='released' AND r.release_observation='process_exited'
          AND n.revision=t.revision AND n.status='running' AND n.result_json IS NULL
-         AND ((t.state='EXECUTING' AND n.stage='execution') OR (t.state='REVIEWING' AND n.stage='review'))
+         AND ((t.state='EXECUTING' AND n.stage IN ('execution','outcome_review')) OR (t.state='REVIEWING' AND n.stage='review'))
          AND NOT EXISTS(SELECT 1 FROM task_stopped s WHERE s.task_id=n.task_id)
          AND NOT EXISTS(SELECT 1 FROM runtime_requests q WHERE q.task_id=n.task_id AND q.actor=c.channel_id)
          AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=n.task_id AND e.type='NATIVE_PROVIDER_ROUTE_REFUSED'
@@ -426,6 +531,7 @@ pub fn replace_provider_refused_claim_tx(
     let Some((node, revision)) = row else {
         return refuse("native_provider_retry_claim_changed");
     };
+    let proposals = self::policy::proposal_scope(db, task, assignment)?;
     let replacement =
         crate::digest(format!("{task}|{assignment}|{channel}|provider_retry").as_bytes());
     db.execute(
@@ -447,6 +553,9 @@ pub fn replace_provider_refused_claim_tx(
         "ASSIGNMENT_CREATED",
         json!({"node":node,"assignment_ref":replacement,"revision":revision}),
     )?;
+    if !proposals.is_empty() {
+        self::policy::retain_proposal_scope(db, task, revision, &node, &replacement, &proposals)?;
+    }
     // The route was already authorized and is not selected again on this retry.
     let route: Option<String> = db.query_row(
         "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='NATIVE_ROUTE_SELECTED'
@@ -553,15 +662,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn configured_worker_limit_stays_within_the_runtime_boundary() {
-        assert_eq!(bounded_worker_limit(None), 4);
-        assert_eq!(bounded_worker_limit(Some("invalid")), 4);
-        assert_eq!(bounded_worker_limit(Some("0")), 1);
-        assert_eq!(bounded_worker_limit(Some("2")), 2);
-        assert_eq!(bounded_worker_limit(Some("64")), MAX_WORKER_LIMIT);
+    fn worker_limit_is_optional_and_preserves_explicit_ceilings() {
+        assert_eq!(configured_worker_limit(None), None);
+        assert_eq!(configured_worker_limit(Some("invalid")), None);
+        assert_eq!(configured_worker_limit(Some("0")), Some(1));
+        assert_eq!(configured_worker_limit(Some("1")), Some(1));
+        assert_eq!(configured_worker_limit(Some("64")), Some(64));
         assert_eq!(
-            bounded_worker_limit(Some("18446744073709551615")),
-            MAX_WORKER_LIMIT
+            configured_worker_limit(Some("18446744073709551615")),
+            Some(i64::MAX)
         );
     }
 

@@ -152,6 +152,7 @@ pub fn retire_superseded_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Vec<
         .map(|(_, c)| c.clone())
         .collect();
     plan["verification"] = json!(kept);
+    super::scope_reduction::prune_bindings(&mut plan);
     db.execute(
         "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
         (plan.to_string(), task),

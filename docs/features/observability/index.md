@@ -12,6 +12,13 @@ The runtime records task state transitions and related events through [Core life
 
 The runtime records elapsed times in `observability_events`. The [timing reader](#timing-diagnostics) combines these records with exact intervals derived from retained lifecycle events.
 
+For an [external job wait](../tool-discovery-and-read-batch/index.md#waiting-for-an-external-job),
+an observation that repeats the same nonterminal state and reason updates the
+latest observation time and next check in the current wait, not in event
+history. Opening the wait, a state or reason change, the deadline and other
+terminal transitions still produce lifecycle events. Existing history is not
+rewritten. See [the wait transaction](../../../crates/cortex-core/src/lifecycle/waits/external_job.rs).
+
 ### Bounded ACP event projections
 
 Worker activity is retained in the durable task event history, while the ACP
@@ -21,6 +28,23 @@ bounded failure line, and only the open-issue count of a terminal result;
 generic clients receive a rolling tail of at most 20 action lines and 4 KiB.
 Runtime worker prose is buffered by message block instead of being emitted per
 token.
+
+Workspace retains the structured code and known tool name for a validation
+failure attributed to the reserved Cortex MCP server by the Codex ACP tool
+call and its matching completion. A field is retained separately only if it
+matches Cortex's schema check and is safe to show; names of unexpected
+properties are omitted. Cortex recognizes the pinned adapter's bounded RPC
+error wrapper only in its transport error slot, not in tool output text.
+The static `metadata_only_requires_credential_file` refusal can also appear
+as a code for a matching `project_read` result. This narrow exception does not
+relax credential redaction or turn engine prose into a trusted diagnosis.
+These fields are display metadata, not permission or retry evidence.
+
+When a command reaches the
+[30-second admission bound](../task-lifecycle/index.md#host-memory-and-heavy-commands),
+the model-facing `command_admission_timeout` hint says that no payload ran.
+After pressure or launch contention clears, the model can retry the same
+command with a fresh `request_key`. The hint does not grant authorization.
 
 In Paseo, the coordinator conversation keeps worker cards compact. The
 runtime sends `cortexWorkerOutcome: { status, openIssues }` in a panel card's
@@ -386,6 +410,10 @@ route selection to first delivery, and time from a completed graph
 prerequisite to the dependent attempt's first delivery. A graph handoff
 interval measures the recorded dependency boundary and elapsed dispatch
 time. The receiving agent's report-reading evidence remains in its own history.
+Early dependency intervals use the recorded signal and linked decision, the
+checkpoint request and settled park, and the accepted producer result and
+exact delivery. A live continuation contributes a handoff interval only after
+its delivery is confirmed.
 Unmatched, malformed or backwards time boundaries provide no interval.
 Overlapping categories, concurrent nodes and multiple prerequisite edges can
 cover the same elapsed time. Read each total on its own.

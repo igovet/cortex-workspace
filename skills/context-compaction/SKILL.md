@@ -11,7 +11,16 @@ what the summary lacks for the next action, in the order below, and stop once
 you have it. Reload the next needed live tool declaration before calling it;
 remembered arguments are not authoritative.
 
-## Coordinator
+## Coordinator on an active steering turn
+
+Start from the live steering snapshot in the handoff. If it lacks context
+needed for the next action, call `read_capsule`. Read the relevant immutable
+reports and owner sources by exact reference with the live read tools.
+
+## Coordinator on other turns
+
+If the live catalogue offers `task_get_context`, follow the steps below.
+On specialized turns that offer `read_capsule` instead, start with that tool.
 
 1. Call `task_get_context` to recover the current task, requirements, plan
    revision, results and unresolved decisions in the same session.

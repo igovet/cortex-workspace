@@ -582,6 +582,29 @@ fn decision_snapshot_is_execution_bound_and_replay_preserves_session_identity() 
 }
 
 #[test]
+fn machine_overview_preserves_fractional_disk_usage() {
+    let peer = Peer::new();
+    let (client, mut inbox, mut store) = setup(&peer);
+    let machine = project().machine_id;
+    let (read, reply) = request(
+        &client,
+        &mut inbox,
+        ClientRequest::MachineOverview {
+            machine: machine.clone(),
+        },
+    );
+    let ClientReply::MachineOverview(overview) = reply.unwrap() else {
+        panic!("missing overview")
+    };
+    store.apply_machine_overview(&read, overview).unwrap();
+    let facts = store.snapshot().machines.get(&machine).unwrap();
+    assert_eq!(
+        serde_json::to_value(&facts.facts).unwrap()["diskMb"],
+        json!(3.7)
+    );
+}
+
+#[test]
 fn auxiliary_reads_use_the_existing_service_shapes() {
     let peer = Peer::new();
     let (client, mut inbox, mut store) = setup(&peer);

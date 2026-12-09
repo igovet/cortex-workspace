@@ -121,6 +121,8 @@ pub struct WorkerDispatch {
     pub role_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
     /// A later cursor position updates the original dispatch without adding another visible row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub update_only: bool,

@@ -2,7 +2,7 @@
 //! Parity reference: delegation/evidence.py current_outcomes/accept_checks.
 use super::{
     completion::{
-        compound_checks, compound_checks_diagnostic, diagnostic_exit, trivial_command,
+        compound_checks_diagnostic, diagnostic_exit, trivial_command,
         unproved_inline_shell,
     },
     probe_correction,
@@ -471,7 +471,9 @@ pub fn accept_recorded_bindings(
         {
             (&check["rerun_binding"], &check["closed_by"])
         } else {
-            (&check["revision_binding"], &check["tool_call_ref"])
+            let primary = &check["revision_binding"];
+            let binding = if primary["kind"] == "work_set" { primary } else { &check["verified_work_set"] };
+            (binding, &check["tool_call_ref"])
         };
         if binding["kind"] != "work_set" {
             continue;
@@ -699,6 +701,7 @@ pub fn evaluate_with_review(
             "claimed_outcome",
             "revision_digest",
             "revision_binding",
+            "verified_work_set",
             "closed_as",
             "rerun_binding",
             "flaky",
@@ -719,6 +722,11 @@ pub fn evaluate_with_review(
             if a.strength == "verified" {
                 let run = &runs[a.run.unwrap()];
                 c["revision_digest"] = run.receipt["revision_digest"].clone();
+                // The exact checkout and the independently observed stable work
+                // set can both remain applicable to this command.
+                if let Some(binding) = &run.work_set {
+                    c["verified_work_set"] = binding.clone();
+                }
                 // What the pass is bound to: the exact submitted checkout, or only
                 // the run's work set (its scope and own writes; other files may differ).
                 c["revision_binding"] = match (&run.work_set, run.exact(digest)) {
@@ -750,20 +758,17 @@ pub fn evaluate_with_review(
                     assess(&c, runs, digest, false).strength
                 });
                 if c["outcome"] == "unverified" {
-                    // A compound shell script is several checks in one receipt: name
-                    // them and show the split instead of the bare gap.
-                    let compound = (gap == "trivial_command")
+                    let guidance = (gap == "trivial_command")
                         .then(|| {
                             let run = &runs[a.run?];
                             let argv: Vec<String> =
                                 serde_json::from_value(run.receipt["argv"].clone()).ok()?;
-                            compound_checks(&argv)
+                            compound_checks_diagnostic(&argv)
                         })
                         .flatten();
-                    c["blocker"] = json!(match compound {
-                        Some(checks) => format!(
-                            "Runtime kept this passed claim unverified: {gap}; {}.",
-                            compound_checks_diagnostic(&checks)
+                    c["blocker"] = json!(match guidance {
+                        Some(guidance) => format!(
+                            "Runtime kept this passed claim unverified: {gap}; {guidance}."
                         ),
                         None => format!("Runtime kept this passed claim unverified: {gap}."),
                     });
@@ -2423,8 +2428,22 @@ mod tests {
         assert_eq!(out[0]["evidence_gap"], "trivial_command");
         let blocker = out[0]["blocker"].as_str().unwrap();
         assert!(blocker.contains("trivial_command"), "{blocker}");
-        assert!(blocker.contains("`npx tsc`, `npx vitest`"), "{blocker}");
-        assert!(blocker.contains("one argv per check"), "{blocker}");
+        assert!(blocker.contains("[\"npx\",\"tsc\",\"--noEmit\"]"), "{blocker}");
+        assert!(blocker.contains("[\"npx\",\"vitest\",\"run\"]"), "{blocker}");
+        assert!(blocker.contains("inspect the original output"), "{blocker}");
+        for script in [
+            "for x in a b; do cargo test; done", "f() { cargo test; }; f",
+            "if cargo check; then cargo test; fi", "cargo check | cargo test",
+            "cargo check || cargo test", "cargo check && cargo test '$HOME'",
+            "cargo check && cargo test $HOME", "cargo check && true",
+        ] {
+            let run = run("opaque", 1, 0, json!(["sh", "-c", script]), "passed");
+            let out = evaluate_pair(&[check("passed", "opaque")], &[run]).unwrap();
+            assert_eq!(out[0]["outcome"], "unverified", "{script}");
+            let blocker = out[0]["blocker"].as_str().unwrap();
+            assert!(blocker.contains("inspect the original output") && blocker.contains("opaque"), "{script}: {blocker}");
+            assert!(!blocker.contains("[\""), "{script}: {blocker}");
+        }
         // A single trivial command keeps the bare gap text.
         let echo = run("e", 1, 0, json!(["echo", "ok"]), "passed");
         let out = evaluate_pair(&[check("passed", "e")], &[echo]).unwrap();

@@ -1068,7 +1068,6 @@ mod tests {
     /// read. The server it "starts" is the in-process [`v2::tests::FakeApi`] on `port`,
     /// which checks the password the script saved from its environment.
     fn fake_opencode(f: &Fixture, version: &str, port: u16) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let binary = f.env.home.join(".opencode/bin/opencode");
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
         let script = format!(
@@ -1093,8 +1092,7 @@ exec sleep 120
             seen = f.env.home.join(".cache/opencode-seen").display(),
             password = f.env.home.join(".cache/opencode-password").display(),
         );
-        fs::write(&binary, script).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::hermetic::write_fixture_program(&binary, &script);
         binary.canonicalize().unwrap()
     }
     fn opencode_record(f: &Fixture, binary: &Path) -> Value {

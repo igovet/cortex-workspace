@@ -32,7 +32,15 @@ each member of a batch. It carries the circumstances, evidence and consequences
 that help the owner choose. When a choice depends on inspecting files, the
 description names each verified variant and its path in backticks and says what to compare. Option details
 state what each answer does. Russian worker-question translation preserves
-these paths in the saved card. Workspace opens available checkout files via
+these paths in the saved card. If that translation fails, Cortex records the
+stage and retains the original question, description, topic, ordered options and
+recommendation for the coordinator. The tool returns the same recorded failure
+for a replay of that input on the same worker channel. Cortex retries translation
+once when a completed translation fails validation. The coordinator receives recent
+retained decisions with the original context and can ask the owner in the task
+language when its question route is available. If an execution assignment fails
+with one untranslated question, Cortex uses the blocked-node coordinator turn
+to prepare the decision while independent work can continue. Workspace opens available checkout files via
 its existing link handling and offers the path when a file cannot be opened.
 Reopening uses the stored heading and description. Older questions continue
 to display their original text. ACP clients with a single question text field
@@ -373,6 +381,29 @@ the step with its amended objective without another owner message.
 When the live turn replies only in chat, the ordinary coordinator receives
 the owner's original words before completion. It can act on the instruction
 or finish after addressing an informational message.
+
+### Confirming a narrower scope
+
+A coordinator can bring an owner’s explicit removal of existing outcomes to the
+ordinary planning boundary. The runtime shows the exact outcomes and
+outcome-specific checks in the existing owner question. The owner’s confirmation
+is bound to the recorded message and plan revision. A replacement plan removes
+the confirmed exclusions and their execution dependencies. The runtime keeps
+shared checks, checks whose applicability is unspecified, and independently owed
+peer checks. Per-command outcome bindings are declared before any scope reduction
+and stay bound to the exact command. Applicable results can be carried forward
+from the approved independent review. The remaining action still needs evidence
+of delivery and passing verification. An explicit exclusion that names an exact
+outcome ID, quotes its exact statement, or quotes an action that delivers
+only that outcome applies directly. A request to exclude
+the first action and carry out only the second also applies directly when the
+current plan has exactly two actions with distinct outcomes. Ambiguous references
+use the confirmation question.
+
+The live steering snapshot reports how many outcomes can be added to the current
+plan. Targeted amendments and full proposals over the limit report the accepted
+count, proposed count and limit. Additional work can be handled at the ordinary
+planning boundary without dropping existing outcome or verification obligations.
 
 ### Stop a worker to replan
 

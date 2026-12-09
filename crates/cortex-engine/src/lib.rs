@@ -16,6 +16,8 @@ pub type FutureResult<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + '
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
+    #[error("cortex_mcp_transport_closed")]
+    McpTransportClosed(&'static str),
     #[error("transport_closed_outcome_unknown")]
     Closed,
     #[error("deadline_outcome_unknown")]

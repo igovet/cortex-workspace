@@ -13,6 +13,22 @@ table is tolerated for older stores. I/O errors, invalid historical payloads
 and other SQL faults propagate and abort the transaction rather than commit a
 failure event while leaving the graph running.
 
+An external-job wait persists its latest observation, next probe and original
+deadline even when a poll adds no event. A
+[lost worker session](../../../crates/workspace-service/src/native_recovery.rs)
+still retires its wait without transferring the continuation. Recovery keeps
+the last observation and deadline and clears the retired wait's next probe.
+
+A stop can enter ordinary recovery even if a command reply still has an open
+delivery wait for a terminated worker. The runtime checks the original
+assignment, attempt, engine session, channel and owner epoch and requires the
+recorded termination and channel revocation. When retries are exhausted and a
+live or ambiguous worker's wait still holds the stop, Workspace shows the
+blocker. The running service rechecks the wait after worker shutdown, owner
+input or a dependency update, with a timed fallback. Pause and Resume preserve
+the recovery obligation. The original command receipt must settle before
+recovery starts a new turn.
+
 ## Sequence
 
 `_ensure_coordinator` used

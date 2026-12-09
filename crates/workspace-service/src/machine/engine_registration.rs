@@ -145,7 +145,7 @@ fn register_with(
                 "approved_fingerprint":fingerprint,
                 "state":crate::config_read_model::native_login_marker(engine, &native),
                 "qualified":true, "created_at":now, "updated_at":now,
-                "max_concurrent_sessions":4
+                "max_concurrent_sessions":64
             }),
         );
         id

@@ -383,6 +383,16 @@ pub(super) fn live_mismatch(
             return Ok(None);
         }
     }
+    if name == "user_question_request"
+        && identity.role == "coordinator"
+        && identity.stage.as_deref() != Some(cortex_core::lifecycle::obstacles::DECISION_STAGE)
+    {
+        match cortex_core::lifecycle::skill_proposals::check_question_state(db, &identity.task) {
+            // Let the transactional handler deliver the state diagnostic.
+            Err(cortex_core::CoreError::QuestionState { .. }) => return Ok(None),
+            other => other?,
+        }
+    }
     let language = publication_language(db, identity, name)?;
     Ok(mismatch_field(language, name, args).map(|field| (language, field)))
 }
@@ -647,6 +657,45 @@ mod tests {
             );
         }
 
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLAN_READY' WHERE task_id='t'",
+                    [],
+                )?;
+                assert_eq!(
+                    live_mismatch(
+                        db,
+                        &who,
+                        &credential.channel_id,
+                        "user_question_request",
+                        &question
+                    )?,
+                    None
+                );
+                let error = cortex_core::lifecycle::skill_proposals::request(
+                    db,
+                    &scratch.0,
+                    "t",
+                    &credential.channel_id,
+                    "q",
+                    &question,
+                )
+                .unwrap_err();
+                let reply = crate::native_tool_errors::core_detail(&error).unwrap();
+                assert_eq!(reply["structuredContent"]["current_state"], "PLAN_READY");
+                assert_eq!(
+                    reply["structuredContent"]["eligible_states"],
+                    json!(["PLANNING", "RECONCILING"])
+                );
+                db.execute(
+                    "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
         let draft = documents(
             "create_draft",
             &json!({"template":"general","request_key":"draft"}),
@@ -696,6 +745,21 @@ mod tests {
             documents("write_report", &meta).unwrap()["report_id"],
             published["report_id"]
         );
+        let localized = json!({"question":"Как действуем?", "options":["Проверить файлы","Сохранить текущий план"],"recommended":1,"request_key":"localized"});
+        assert_eq!(mismatch("user_question_request", &localized), None);
+        let receipt = store
+            .write(|db| {
+                cortex_core::lifecycle::skill_proposals::request(
+                    db,
+                    &scratch.0,
+                    "t",
+                    &credential.channel_id,
+                    "localized",
+                    &localized,
+                )
+            })
+            .unwrap();
+        assert_eq!(receipt["state"], "WAITING_USER");
         drop(store);
     }
 }

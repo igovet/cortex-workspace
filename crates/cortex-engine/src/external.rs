@@ -249,6 +249,121 @@ async fn receive_replies(
         }
     }
 }
+fn codebase_text(reply: &Value) -> Option<Value> {
+    let content = reply["result"]["content"].as_array()?;
+    let [block] = content.as_slice() else {
+        return None;
+    };
+    if block["type"] != "text" {
+        return None;
+    }
+    let body = block["text"].as_str().filter(|s| s.len() <= 65536)?;
+    serde_json::from_str(body).ok()
+}
+
+fn aborted_index_project(reply: &Value) -> Option<String> {
+    if reply["result"]["isError"] != true {
+        return None;
+    }
+    let body = codebase_text(reply)?;
+    if body["status"] != "aborted_previous_preserved" {
+        return None;
+    }
+    body["project"]
+        .as_str()
+        .filter(|name| !name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_control))
+        .map(str::to_owned)
+}
+
+fn explain_index_abort(
+    reply: &mut Value,
+    project: &str,
+    root: &std::path::Path,
+    catalogue: Option<&Value>,
+) {
+    let available = catalogue
+        .filter(|reply| reply["result"]["isError"] == false)
+        .and_then(codebase_text)
+        .and_then(|body| {
+            let entries = body["projects"].as_array()?;
+            if body["offset"] != 0 || body["returned"] != entries.len() {
+                return None;
+            }
+            if entries.iter().any(|entry| {
+                entry["name"] == project
+                    && entry["root_path"]
+                        .as_str()
+                        .is_some_and(|s| std::path::Path::new(s) == root)
+                    && entry["nodes"].as_u64().is_some_and(|n| n > 0)
+            }) {
+                Some(true)
+            } else if body["has_more"] == false
+                && body["total"] == entries.len()
+                && entries.iter().all(|entry| entry["name"] != project)
+            {
+                Some(false)
+            } else {
+                None
+            }
+        });
+    let (status, hint) = match available {
+        Some(false) => ("index_bootstrap_aborted", "Indexing stopped before publication. The catalogue has no index for this project. Use direct project reads for coverage."),
+        Some(true) => ("index_refresh_aborted", "Indexing stopped before publication. The existing index is still listed with graph nodes. Use direct project reads for changes from this run."),
+        None => ("index_aborted", "Indexing stopped before publication. The availability of an existing index could not be verified. Use direct project reads for coverage."),
+    };
+    let body = json!({
+        "project":project,"status":status,"stage":"before_publication",
+        "previous_index_available":available,
+        "diagnostic":"The bundled indexer reports a pre-publication abort without a more specific cause.",
+        "hint":hint
+    });
+    reply["result"]["content"][0]["text"] = json!(body.to_string());
+    reply["result"]["structuredContent"] = body;
+}
+
+#[cfg(test)]
+#[test]
+fn codebase_abort_requires_observed_catalogue_availability() {
+    let mcp_reply = |body: Value, error: bool| json!({"result":{"content":[{"type":"text","text":body.to_string()}],"isError":error}});
+    let known_index = json!({"name":"p","root_path":"/project with a space","nodes":17});
+    for (entries, total, has_more, status, availability) in [
+        (vec![], 0, false, "index_bootstrap_aborted", json!(false)),
+        (
+            vec![known_index.clone()],
+            1,
+            false,
+            "index_refresh_aborted",
+            json!(true),
+        ),
+        (vec![], 1, true, "index_aborted", Value::Null),
+    ] {
+        let catalogue = mcp_reply(
+            json!({"projects":entries,"offset":0,"returned":entries.len(),
+            "total":total,"has_more":has_more}),
+            false,
+        );
+        let mut reply = mcp_reply(
+            json!({"project":"p","status":"aborted_previous_preserved",
+            "hint":"Previous index still serves. Check the run log."}),
+            true,
+        );
+        let project = aborted_index_project(&reply).unwrap();
+        explain_index_abort(
+            &mut reply,
+            &project,
+            std::path::Path::new("/project with a space"),
+            Some(&catalogue),
+        );
+        let body = codebase_text(&reply).unwrap();
+        assert_eq!(body["status"], status);
+        assert_eq!(body["stage"], "before_publication");
+        assert_eq!(body["previous_index_available"], availability);
+        assert_eq!(reply["result"]["structuredContent"], body);
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(!reply.to_string().contains("Check the run log"));
+    }
+}
+
 pub struct ExternalProxy {
     credentials: Arc<Credentials>,
     core: Arc<dyn ExternalCore>,
@@ -258,6 +373,8 @@ pub struct ExternalProxy {
     next: AtomicU64,
     admission: RwLock<()>,
     known_server: bool,
+    codebase_root: Option<PathBuf>,
+    codebase_catalogue_json: AtomicBool,
     readiness: AtomicU8,
     listed_reads: std::sync::RwLock<BTreeSet<String>>,
     reader: Option<JoinHandle<()>>,
@@ -440,6 +557,8 @@ impl ExternalProxy {
             next: AtomicU64::new(1),
             admission: RwLock::with_max_readers((), 4),
             known_server,
+            codebase_root: known_server.then_some(spec.cwd),
+            codebase_catalogue_json: AtomicBool::new(false),
             readiness: AtomicU8::new(STARTING),
             listed_reads: Default::default(),
             reader: Some(reader),
@@ -671,12 +790,59 @@ impl ExternalProxy {
             self.readiness.store(STARTING, Ordering::Release);
             self.listed_reads.write().map_err(|_| Error::Io)?.clear();
         }
+        let observe_index = self.codebase_catalogue_json.load(Ordering::Acquire)
+            && request["params"]["name"] == "index_repository";
+        let indexed_root = self
+            .codebase_root
+            .as_ref()
+            .filter(|_| observe_index)
+            .map(|cwd| {
+                request["params"]["arguments"]["repo_path"]
+                    .as_str()
+                    .map_or_else(|| cwd.clone(), |path| cwd.join(path))
+            });
         let mut reply = tokio::time::timeout(Duration::from_secs(300), self.exchange(request))
             .await
             .map_err(|_| Error::Unknown)??;
         self.core
             .authorize(&self.credentials, &self.grants.name)
             .await?;
+        if method == "initialize" && self.known_server {
+            self.codebase_catalogue_json.store(
+                reply.as_ref().is_some_and(|reply| {
+                    reply["result"]["serverInfo"]["name"] == "codebase-memory-mcp"
+                        && reply["result"]["serverInfo"]["version"] == "0.12.1"
+                }),
+                Ordering::Release,
+            );
+        }
+        if let Some(root) = indexed_root {
+            if let Some(reply) = reply.as_mut() {
+                if let Some(project) = aborted_index_project(reply) {
+                    let catalogue = if self.grants.allowed_tools.contains("list_projects") {
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            self.exchange(json!({
+                                "jsonrpc":"2.0","id":0,"method":"tools/call",
+                                "params":{"name":"list_projects","arguments":{
+                                    "format":"json","limit":50,"detail":"stats"
+                                }}
+                            })),
+                        )
+                        .await
+                        .ok()
+                        .and_then(std::result::Result::ok)
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    self.core
+                        .authorize(&self.credentials, &self.grants.name)
+                        .await?;
+                    explain_index_abort(reply, &project, &root, catalogue.as_ref());
+                }
+            }
+        }
         if method == "initialize"
             && reply.as_ref().is_some_and(|reply| {
                 reply["result"]["protocolVersion"].is_string()

@@ -1,0 +1,619 @@
+// The desktop shell frame: the title band, the sidebar column, the main area (the
+// connection band and the page) and the Inspector and work panel columns.
+//
+// Every pane's presentation comes from the kit's narrow-window rules (owner-approved
+// deviation 9): KitPanelHost decides what docks for the window width and the
+// effective panel widths, KitPanelDock docks a column, KitEdgeSheet shows a pane the
+// user opened that does not fit as a slide-over sheet, and below the phone breakpoint
+// KitStackPage shows the panes as a stack whose first page is the sidebar. The shell
+// adds no docking rule of its own. A pointer layout keeps the webview control sizes;
+// the phone frame uses the kit's touch layout (deviation 10).
+//
+// The window paints `Theme.canvas` from its first frame: the host sets the theme
+// before the window is shown, and the winit backend renders that first frame before
+// it maps the window.
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { InputScope, PointerTracker } from "../focus.slint";
+import { KitIconButton } from "../kit/controls/index.slint";
+import { KitWindow, KitPanelGrip, KitTabStrip, KitTab } from "../kit/overlays/index.slint";
+import { KitPane, KitPanePresentation, KitPanelRules, KitPanelHost, KitEdgeSheet, KitStackPage,
+         KitPanelDock } from "../kit/panels/index.slint";
+import { ShellIcons } from "icons.slint";
+import { ShellPage, ShellBand, ShellNavItem, ShellFact, ShellKv, ShellSidebar, ShellInspector,
+         ShellDetail, ShellStrip, ShellPageArea } from "parts.slint";
+import { ShellTitleBand, ShellCompactBand } from "title-band.slint";
+import { ShellSideKind, ShellSideRow } from "sidebar.slint";
+import { ShellStartup, ShellStartupState } from "startup.slint";
+
+export { ShellPage, ShellBand, ShellNavItem, ShellFact, ShellKv, ShellSideKind, ShellSideRow,
+         ShellStartupState }
+
+// The main area (`main.main`): the workspace tabs (`.ws-pane-header`), the connection
+// band and the page of the tab on view. Only the tab on view has a page: a tab in the
+// background keeps its layout with the host and runs nothing here.
+component ShellMain inherits Rectangle {
+    in property <ShellPage> page;
+    in property <string> page-title;
+    in property <string> page-message;
+    in property <ShellBand> band;
+    in property <string> band-text;
+    in property <string> band-action;
+    in property <bool> touch-layout;
+    in property <[KitTab]> tabs;
+    in property <string> active-tab;
+    in property <bool> in-view: true;
+    // Scroll requests from the window (a tab shown again goes back to where it was).
+    in property <int> scroll-serial;
+    in property <length> scroll-target;
+    out property <length> page-offset: page-area.offset;
+    callback home-requested();
+    callback band-action-requested();
+    callback tab-selected(string);
+    callback tab-close-requested(string);
+    callback tab-move-requested(string, int);
+    callback tab-new-requested();
+
+    changed scroll-serial => { page-area.scroll-to(root.scroll-target); }
+
+    background: Theme.canvas;
+    VerticalLayout {
+        KitTabStrip {
+            tabs: root.tabs;
+            active-id: root.active-tab;
+            touch-layout: root.touch-layout;
+            in-view: root.in-view;
+            close-label: "Close";
+            selected(id) => { root.tab-selected(id); }
+            close-requested(id) => { root.tab-close-requested(id); }
+            move-requested(id, to) => { root.tab-move-requested(id, to); }
+            new-requested => { root.tab-new-requested(); }
+        }
+        if root.band != ShellBand.none: ShellStrip {
+            text: root.band-text;
+            action-label: root.band-action;
+            touch-layout: root.touch-layout;
+            action => { root.band-action-requested(); }
+        }
+        page-area := ShellPageArea {
+            page: root.page;
+            title: root.page-title;
+            message: root.page-message;
+            touch-layout: root.touch-layout;
+            home-requested => { root.home-requested(); }
+        }
+    }
+}
+
+// The phone frame's conversation page toolbar: Back and Forward through the address
+// history and the two panel toggles, at touch size.
+component ShellPhoneBar inherits Rectangle {
+    in property <bool> can-go-back;
+    in property <bool> can-go-forward;
+    // Focus requests from the window: a pane whose page closed gives focus back to
+    // the toggle that opened it.
+    in property <int> focus-serial;
+    in property <KitPane> focus-pane;
+    callback back-requested();
+    callback forward-requested();
+    callback inspector-toggled();
+    callback detail-toggled();
+
+    changed focus-serial => {
+        if (root.focus-pane == KitPane.inspector) { inspector.focus-control(); }
+        if (root.focus-pane == KitPane.detail) { detail.focus-control(); }
+    }
+
+    height: Metrics.touch-button + 8px;
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: "Page actions";
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 4px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            KitIconButton {
+                width: self.height;
+                label: "Back";
+                icon-path: ShellIcons.back;
+                enabled: root.can-go-back;
+                touch-layout: true;
+                activated => { root.back-requested(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            KitIconButton {
+                width: self.height;
+                label: "Forward";
+                icon-path: ShellIcons.forward;
+                enabled: root.can-go-forward;
+                touch-layout: true;
+                activated => { root.forward-requested(); }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            detail := KitIconButton {
+                width: self.height;
+                label: "Work panel";
+                icon-path: ShellIcons.panel-bottom;
+                touch-layout: true;
+                activated => { root.detail-toggled(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            inspector := KitIconButton {
+                width: self.height;
+                label: "Inspector";
+                icon-path: ShellIcons.panel-right;
+                touch-layout: true;
+                activated => { root.inspector-toggled(); }
+            }
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.line;
+    }
+}
+
+export component ShellWindow inherits KitWindow {
+    // Window.
+    in property <bool> frameless: true;
+    in-out property <bool> window-maximized: false;
+    // Forces the touch layout at any width (a touch device). The phone frame uses it anyway.
+    in property <bool> touch-device: false;
+    out property <bool> touch-layout: root.touch-device || host.phone;
+
+    // The place: the address, its page and the title band's place, facts and action.
+    in property <string> address: "/";
+    in property <ShellPage> page: ShellPage.home;
+    in property <string> page-title: "Home";
+    in property <string> page-message;
+    in property <string> crumb: "Home";
+    in property <[ShellFact]> facts;
+    in property <bool> can-go-back;
+    in property <bool> can-go-forward;
+    in property <string> next-action-label;
+    in property <bool> next-action-enabled: true;
+    in property <string> next-action-reason;
+    in property <[ShellNavItem]> nav-items;
+    // The sidebar's list below its destinations and the Projects / Active work choice.
+    in property <[ShellSideRow]> side-rows;
+    in property <string> sidebar-view: "projects";
+
+    // Workspace tabs, in strip order, and the one on view.
+    in property <[KitTab]> tabs;
+    in property <string> active-tab;
+    // How far the page of the tab on view is scrolled.
+    out property <length> page-offset;
+
+    // The startup screen covers everything until the frame is built (startup.tsx).
+    in property <bool> framed: true;
+    in property <ShellStartupState> startup-state: ShellStartupState.starting;
+    in property <string> startup-line;
+    in property <string> startup-reason;
+
+    // The machine and its connection.
+    in property <string> machine-name: "This computer";
+    in property <bool> connected;
+    in property <ShellBand> band: ShellBand.none;
+    in property <string> band-text;
+    in property <string> band-action: "Retry";
+    in property <[ShellKv]> machine-facts;
+
+    // Panels: the effective widths (the sidebar width is the user's remembered one).
+    in-out property <length> sidebar-width: Metrics.sidebar-width;
+    in property <length> inspector-width: Metrics.inspector-width;
+    in property <length> detail-width: Metrics.detail-width;
+    in-out property <bool> sidebar-open <=> host.sidebar-open;
+    in-out property <bool> inspector-open <=> host.inspector-open;
+    in-out property <bool> detail-open <=> host.detail-open;
+
+    // Read back by the host and by tests.
+    out property <bool> phone: host.phone;
+    out property <KitPanePresentation> sidebar-presentation: host.presentation(KitPane.sidebar);
+    out property <KitPanePresentation> inspector-presentation: host.presentation(KitPane.inspector);
+    out property <KitPanePresentation> detail-presentation: host.presentation(KitPane.detail);
+    out property <KitPanePresentation> conversation-presentation: host.presentation(KitPane.conversation);
+    out property <length> conversation-width: host.conversation-width;
+    out property <length> laid-out-conversation: main.width;
+    out property <length> laid-out-sidebar: sidebar-dock.occupied;
+    out property <length> laid-out-inspector: inspector-dock.occupied;
+    out property <length> laid-out-detail: detail-dock.occupied;
+    out property <KitPane> sheet-pane: host.sheet-pane;
+    out property <KitPane> top-page: host.top-page;
+    out property <bool> sheet-presented: sheet.presented;
+    out property <length> sheet-width: sheet.sheet-width;
+    out property <length> title-band-sidebar-width: max(44px, sidebar-dock.occupied);
+    out property <bool> sidebar-toggle-focused: title-band.sidebar-toggle-focused;
+    out property <bool> inspector-toggle-focused: title-band.inspector-toggle-focused;
+    out property <bool> detail-toggle-focused: title-band.detail-toggle-focused;
+    out property <brush> painted-background: root.background;
+
+    callback minimize-requested();
+    callback maximize-requested();
+    callback close-requested();
+    callback drag-requested();
+    callback back-requested();
+    callback forward-requested();
+    callback home-requested();
+    callback nav-requested(string);
+    callback next-action-requested();
+    callback band-action-requested();
+    // The user resized the sidebar (grip release or keyboard); persist the width.
+    callback sidebar-width-committed(length);
+    // A sidebar row (by its index in `side-rows`) was opened, or a project's tasks were
+    // shown or hidden; the Projects / Active work choice changed.
+    callback side-row-activated(int);
+    callback side-row-toggled(int);
+    callback sidebar-view-selected(string);
+    callback tab-selected(string);
+    callback tab-close-requested(string);
+    callback tab-move-requested(string, int);
+    callback tab-new-requested();
+    callback startup-retry-requested();
+
+    // Scrolls the page of the tab on view (a tab shown again goes back to where it was).
+    public function restore-page-offset(offset: length) {
+        root.scroll-target = offset;
+        root.scroll-serial += 1;
+    }
+    public function open-pane(pane: KitPane) { host.open(pane); }
+    public function toggle-pane(pane: KitPane) { host.toggle(pane); }
+    public function close-pane(pane: KitPane) { host.close(pane); }
+    public function dismiss-sheet() { host.dismiss-sheet(); }
+    public function stack-back() { host.back(); }
+    public function focus-grip() { grip.focus-control(); }
+
+    // Focus requests to the phone page toolbar (it lives inside a conditional page).
+    private property <int> focus-serial;
+    private property <KitPane> focus-pane: KitPane.conversation;
+    private property <int> scroll-serial;
+    private property <length> scroll-target;
+
+    // The window's first size is where the frame starts, not a resize: the docked
+    // columns land there without the give-way motion.
+    private property <bool> sized: false;
+    changed width => {
+        if (!root.sized && root.width > 0px) {
+            root.sized = true;
+            sidebar-dock.settle();
+            detail-dock.settle();
+            inspector-dock.settle();
+        }
+    }
+
+    title: "Cortex Workspace";
+    default-font-family: Typography.ui-family;
+    default-font-size: Typography.ui-size;
+    no-frame: root.frameless;
+    background: Theme.canvas;
+    min-width: 360px;
+    min-height: 360px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
+    forward-focus: scope;
+
+    host := KitPanelHost {
+        window-width: root.width;
+        sidebar-width: root.sidebar-width;
+        inspector-width: root.inspector-width;
+        detail-width: root.detail-width;
+        restore-focus(pane) => {
+            if (root.phone) {
+                root.focus-pane = pane;
+                root.focus-serial += 1;
+            } else if (pane == KitPane.sidebar) {
+                title-band.focus-sidebar-toggle();
+            } else if (pane == KitPane.inspector) {
+                title-band.focus-inspector-toggle();
+            } else if (pane == KitPane.detail) {
+                title-band.focus-detail-toggle();
+            }
+        }
+    }
+
+    PointerTracker { }
+    scope := InputScope {
+        // Ctrl+B toggles the sidebar and Ctrl+Alt+B the Inspector, as in the webview.
+        key-pressed(event) => {
+            if (!root.framed) { return reject; }
+            if (event.modifiers.control && (event.text == "b" || event.text == "B")) {
+                host.toggle(event.modifiers.alt ? KitPane.inspector : KitPane.sidebar);
+                return accept;
+            }
+            return reject;
+        }
+
+        // The window's size comes from the window, never from what it presents: the
+        // window width decides what docks, so the frame is placed, not measured.
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            visible: root.framed;
+            title-band := ShellTitleBand {
+                visible: !host.phone;
+                height: host.phone ? 0px : Metrics.titlebar-height;
+                frameless: root.frameless;
+                maximized: root.window-maximized;
+                touch-layout: root.touch-device;
+                sidebar-occupied: sidebar-dock.occupied;
+                sidebar-docked: host.sidebar-docked;
+                machine-name: root.machine-name;
+                connected: root.connected;
+                crumb: root.crumb;
+                facts: root.facts;
+                can-go-back: root.can-go-back;
+                can-go-forward: root.can-go-forward;
+                next-action-label: root.next-action-label;
+                next-action-enabled: root.next-action-enabled;
+                next-action-reason: root.next-action-reason;
+                minimize-requested => { root.minimize-requested(); }
+                maximize-requested => { root.maximize-requested(); }
+                close-requested => { root.close-requested(); }
+                drag-requested => { root.drag-requested(); }
+                back-requested => { root.back-requested(); }
+                forward-requested => { root.forward-requested(); }
+                next-action-requested => { root.next-action-requested(); }
+                sidebar-toggled => { host.toggle(KitPane.sidebar); }
+                inspector-toggled => { host.toggle(KitPane.inspector); }
+                detail-toggled => { host.toggle(KitPane.detail); }
+            }
+            if host.phone && root.frameless: ShellCompactBand {
+                maximized: root.window-maximized;
+                minimize-requested => { root.minimize-requested(); }
+                maximize-requested => { root.maximize-requested(); }
+                close-requested => { root.close-requested(); }
+                drag-requested => { root.drag-requested(); }
+            }
+
+            body := Rectangle {
+                // Docked columns (pointer and desktop widths).
+                docked := Rectangle {
+                    visible: !host.phone;
+                    // Placed, not sized from: the window width decides what docks, so the
+                    // docked columns must not feed back into the window's own size.
+                    HorizontalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        sidebar-dock := KitPanelDock {
+                            docked: host.sidebar-docked;
+                            panel-width: root.sidebar-width;
+                            kind: host.dock-kind;
+                            ShellSidebar {
+                                items: root.nav-items;
+                                rows: root.side-rows;
+                                view-id: root.sidebar-view;
+                                touch-layout: root.touch-device;
+                                in-view: host.sidebar-docked && !host.phone;
+                                nav-requested(id) => { root.nav-requested(id); }
+                                row-activated(i) => { root.side-row-activated(i); }
+                                row-toggled(i) => { root.side-row-toggled(i); }
+                                view-selected(id) => { root.sidebar-view-selected(id); }
+                            }
+                        }
+                        main := ShellMain {
+                            page: root.page;
+                            page-title: root.page-title;
+                            page-message: root.page-message;
+                            band: root.band;
+                            band-text: root.band-text;
+                            band-action: root.band-action;
+                            touch-layout: root.touch-device;
+                            tabs: root.tabs;
+                            active-tab: root.active-tab;
+                            in-view: !host.phone;
+                            scroll-serial: root.scroll-serial;
+                            scroll-target: root.scroll-target;
+                            changed page-offset => { if (!host.phone) { root.page-offset = self.page-offset; } }
+                            home-requested => { root.home-requested(); }
+                            band-action-requested => { root.band-action-requested(); }
+                            tab-selected(id) => { root.tab-selected(id); }
+                            tab-close-requested(id) => { root.tab-close-requested(id); }
+                            tab-move-requested(id, to) => { root.tab-move-requested(id, to); }
+                            tab-new-requested => { root.tab-new-requested(); }
+                        }
+                        detail-dock := KitPanelDock {
+                            end-side: true;
+                            docked: host.detail-docked;
+                            panel-width: root.detail-width;
+                            kind: host.dock-kind;
+                            ShellDetail { touch-layout: root.touch-device; }
+                        }
+                        inspector-dock := KitPanelDock {
+                            end-side: true;
+                            docked: host.inspector-docked;
+                            panel-width: root.inspector-width;
+                            kind: host.dock-kind;
+                            ShellInspector { facts: root.machine-facts; }
+                        }
+                    }
+                    // `.ws-resize`: the sidebar's width grip on its end edge (220 to 360 px).
+                    grip := KitPanelGrip {
+                        x: sidebar-dock.occupied - self.width / 2;
+                        y: 0px;
+                        height: parent.height;
+                        visible: host.sidebar-docked && !host.phone;
+                        enabled: host.sidebar-docked && !host.phone;
+                        label: "Sidebar width";
+                        left-panel: true;
+                        panel-width: root.sidebar-width;
+                        minimum: 220px;
+                        maximum: 360px;
+                        initial-width: Metrics.sidebar-width;
+                        resize-requested(width) => {
+                            root.sidebar-width = width;
+                            root.sidebar-width-committed(width);
+                        }
+                    }
+                }
+
+                // A pane the user opened that does not fit: a slide-over sheet over the body.
+                sheet := KitEdgeSheet {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    open: host.sheet-open;
+                    end-side: host.sheet-end-side;
+                    panel-width: host.sheet-width;
+                    title: host.displayed-sheet-pane == KitPane.sidebar ? "Sidebar"
+                        : host.displayed-sheet-pane == KitPane.detail ? "Work panel" : "Inspector";
+                    close-label: host.displayed-sheet-pane == KitPane.sidebar ? "Close sidebar"
+                        : host.displayed-sheet-pane == KitPane.detail ? "Close work panel" : "Close inspector";
+                    close-requested => { host.dismiss-sheet(); }
+                    closed => { host.sheet-closed(); }
+                    if host.displayed-sheet-pane == KitPane.sidebar: ShellSidebar {
+                        items: root.nav-items;
+                        rows: root.side-rows;
+                        view-id: root.sidebar-view;
+                        touch-layout: root.touch-device;
+                        edge-line: false;
+                        nav-requested(id) => {
+                            root.nav-requested(id);
+                            host.dismiss-sheet();
+                        }
+                        row-activated(i) => {
+                            root.side-row-activated(i);
+                            host.dismiss-sheet();
+                        }
+                        row-toggled(i) => { root.side-row-toggled(i); }
+                        view-selected(id) => { root.sidebar-view-selected(id); }
+                    }
+                    if host.displayed-sheet-pane == KitPane.inspector: ShellInspector {
+                        facts: root.machine-facts;
+                        edge-line: false;
+                    }
+                    if host.displayed-sheet-pane == KitPane.detail: ShellDetail {
+                        touch-layout: root.touch-device;
+                        edge-line: false;
+                    }
+                }
+
+                // The phone frame: one stack of pages, the sidebar first.
+                if host.phone: Rectangle {
+                    KitStackPage {
+                        title: "Workspace";
+                        can-go-back: false;
+                        shown: host.in-stack(KitPane.sidebar);
+                        safe-top: root.frameless ? 0px : Metrics.phone-safe-top;
+                        safe-bottom: root.frameless ? 0px : Metrics.phone-safe-bottom;
+                        ShellSidebar {
+                            items: root.nav-items;
+                            rows: root.side-rows;
+                            view-id: root.sidebar-view;
+                            touch-layout: true;
+                            edge-line: false;
+                            in-view: host.in-stack(KitPane.sidebar);
+                            nav-requested(id) => {
+                                root.nav-requested(id);
+                                host.open(KitPane.conversation);
+                            }
+                            row-activated(i) => {
+                                root.side-row-activated(i);
+                                host.open(KitPane.conversation);
+                            }
+                            row-toggled(i) => { root.side-row-toggled(i); }
+                            view-selected(id) => { root.sidebar-view-selected(id); }
+                        }
+                    }
+                    KitStackPage {
+                        title: root.page-title;
+                        shown: host.in-stack(KitPane.conversation);
+                        safe-top: root.frameless ? 0px : Metrics.phone-safe-top;
+                        safe-bottom: root.frameless ? 0px : Metrics.phone-safe-bottom;
+                        back => { host.back(); }
+                        VerticalLayout {
+                            ShellPhoneBar {
+                                can-go-back: root.can-go-back;
+                                can-go-forward: root.can-go-forward;
+                                focus-serial: root.focus-serial;
+                                focus-pane: root.focus-pane;
+                                back-requested => { root.back-requested(); }
+                                forward-requested => { root.forward-requested(); }
+                                inspector-toggled => { host.open(KitPane.inspector); }
+                                detail-toggled => { host.open(KitPane.detail); }
+                            }
+                            ShellMain {
+                                page: root.page;
+                                page-title: root.page-title;
+                                page-message: root.page-message;
+                                band: root.band;
+                                band-text: root.band-text;
+                                band-action: root.band-action;
+                                touch-layout: true;
+                                tabs: root.tabs;
+                                active-tab: root.active-tab;
+                                in-view: host.in-stack(KitPane.conversation);
+                                scroll-serial: root.scroll-serial;
+                                scroll-target: root.scroll-target;
+                                changed page-offset => { root.page-offset = self.page-offset; }
+                                home-requested => { root.home-requested(); }
+                                band-action-requested => { root.band-action-requested(); }
+                                tab-selected(id) => { root.tab-selected(id); }
+                                tab-close-requested(id) => { root.tab-close-requested(id); }
+                                tab-move-requested(id, to) => { root.tab-move-requested(id, to); }
+                                tab-new-requested => { root.tab-new-requested(); }
+                            }
+                        }
+                    }
+                    KitStackPage {
+                        title: "Inspector";
+                        shown: host.in-stack(KitPane.inspector);
+                        safe-top: root.frameless ? 0px : Metrics.phone-safe-top;
+                        safe-bottom: root.frameless ? 0px : Metrics.phone-safe-bottom;
+                        back => { host.back(); }
+                        ShellInspector {
+                            facts: root.machine-facts;
+                            edge-line: false;
+                        }
+                    }
+                    KitStackPage {
+                        title: "Work panel";
+                        shown: host.in-stack(KitPane.detail);
+                        safe-top: root.frameless ? 0px : Metrics.phone-safe-top;
+                        safe-bottom: root.frameless ? 0px : Metrics.phone-safe-bottom;
+                        back => { host.back(); }
+                        ShellDetail {
+                            touch-layout: true;
+                            edge-line: false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Until the frame is built nothing of it is shown: the startup screen stands alone.
+    if !root.framed: ShellStartup {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        frameless: root.frameless;
+        maximized: root.window-maximized;
+        state: root.startup-state;
+        line: root.startup-line;
+        reason: root.startup-reason;
+        touch-layout: root.touch-layout;
+        minimize-requested => { root.minimize-requested(); }
+        maximize-requested => { root.maximize-requested(); }
+        close-requested => { root.close-requested(); }
+        drag-requested => { root.drag-requested(); }
+        retry-requested => { root.startup-retry-requested(); }
+    }
+}

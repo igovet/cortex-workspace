@@ -583,7 +583,7 @@ fn environment_preflight_and_rule_files_are_in_the_capsule() {
     let v = s.read(|db| snapshot(db, "t")).unwrap();
     assert_eq!(v["environment"]["facts"]["docker"]["status"], "available");
 }
-/// The brief lists every predecessor report id with role, title, size and pages, for
+/// The brief lists every predecessor report id with its digest, role, title, size and pages, for
 /// a dependent node and for the consultation (its packet's reports), and the owner's
 /// constraints and acceptance commands.
 #[test]
@@ -592,12 +592,13 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
     let p = Project::new();
     let s = p.open();
     TaskMachine::new(&s).create("t", "Goal", "owner").unwrap();
+    let digest = "d".repeat(64);
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id='t'",
             [json!({"tasks":[],"verification":[["cargo","test"]]}).to_string()])?;
         for (id, bytes) in [("r_aaaaaaaaaaaa", 9001), ("r_bbbbbbbbbbbb", 10)] {
             db.execute("INSERT INTO reports(id,task_id,kind,filename,created_at) VALUES (?,'t','report',?,'0')", (id, format!("{id}.md")))?;
-            db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES (?,'Explorer findings','S','x','0','d',?)", (id, bytes))?;
+            db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES (?,'Explorer findings','S','x','0',?,?)", (id, &digest, bytes))?;
         }
         db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'scan','worker-explorer','Scan','[]','[\"src\"]','execution','completed','a1',?)",
             [json!({"report_ref":"r_aaaaaaaaaaaa"}).to_string()])?;
@@ -620,7 +621,7 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
         reports,
         vec![
             json!({"report_id":"r_aaaaaaaaaaaa","node":"scan","role":"explorer",
-        "title":"Explorer findings","size_bytes":9001,"pages_at_most":3})
+        "title":"Explorer findings","sha256":digest,"size_bytes":9001,"pages_at_most":3})
         ]
     );
     let consult = s

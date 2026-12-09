@@ -202,6 +202,14 @@ fn validate(db: &Transaction<'_>, root: &Path, task: &str, args: &Value) -> Core
     p["observed_skill_state"] = json!(state);
     Ok(p)
 }
+pub fn check_question_state(db: &rusqlite::Connection, task: &str) -> CoreResult<()> {
+    let (current, _) = domain::task_tx(db, task)?;
+    if !matches!(current, TaskState::Planning | TaskState::Reconciling) {
+        return Err(CoreError::QuestionState { current });
+    }
+    Ok(())
+}
+
 pub fn request(
     db: &Transaction<'_>,
     root: &Path,
@@ -218,10 +226,65 @@ pub fn request(
         "user_question_request",
         args,
         || {
+            check_question_state(db, task)?;
             let (state, revision) = domain::task_tx(db, task)?;
-            if !matches!(state, TaskState::Planning | TaskState::Reconciling) {
-                return refuse("question_state");
-            }
+            let scope = args
+                .get("scope_reduction")
+                .map(|request| {
+                    if args.get("skill_proposal").is_some()
+                        || args.get("owner_action").is_some()
+                        || args.get("questions").is_some()
+                    {
+                        return refuse("owner_action_invalid");
+                    }
+                    super::scope_reduction::prepare(db, task, request)
+                })
+                .transpose()?;
+            let scope_form = if let Some(scope) = &scope {
+                let (heading, approve, decline, checks) =
+                    if domain::task_language_tx(db, task)? == "ru" {
+                        (
+                            "Исключить эти результаты из поручения?",
+                            "Подтвердить исключение",
+                            "Сохранить текущий объём",
+                            "Исключаемые проверки",
+                        )
+                    } else {
+                        (
+                            "Remove these outcomes from the request?",
+                            "Confirm scope reduction",
+                            "Keep the current scope",
+                            "Checks to remove",
+                        )
+                    };
+                let outcomes = scope["outcomes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|outcome| {
+                        format!(
+                            "- {} — {}",
+                            outcome["id"],
+                            outcome["statement"].as_str().unwrap()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut description = outcomes;
+                if let Some(commands) = scope["retired_verification"]
+                    .as_array()
+                    .filter(|v| !v.is_empty())
+                {
+                    description.push_str(&format!("\n\n{checks}\n"));
+                    for command in commands {
+                        description.push_str(&format!("\n- `{command}`"));
+                    }
+                }
+                Some(json!({"question":heading,"description":description,
+                    "options":[approve,decline],"recommended":1}))
+            } else {
+                None
+            };
             let proposal = if args.get("skill_proposal").is_some() {
                 Some(validate(db, root, task, args)?)
             } else {
@@ -236,7 +299,7 @@ pub fn request(
             let forms = args["questions"]
                 .as_array()
                 .cloned()
-                .unwrap_or_else(|| vec![args.clone()]);
+                .unwrap_or_else(|| vec![scope_form.unwrap_or_else(|| args.clone())]);
             if forms.is_empty() || forms.len() > 8 {
                 return refuse("question_batch_invalid");
             }
@@ -376,7 +439,7 @@ pub fn request(
                 .iter()
                 .map(|form| form["topic"].as_str().map(str::to_owned))
                 .collect();
-            let reused = if proposal.is_none() {
+            let reused = if proposal.is_none() && scope.is_none() {
                 let reused = super::waits::reused_answers_tx(db, task, None, &asked, &topics)?;
                 if reused.len() == asked.len() {
                     let mut refused = super::waits::already_answered(&reused);
@@ -484,6 +547,9 @@ pub fn request(
             }
             if let Some(p) = proposal {
                 saved["skill_proposal"] = p;
+            }
+            if let Some(scope) = scope {
+                saved["scope_reduction"] = scope;
             }
             event_tx(db, task, "USER_QUESTION_REQUESTED", saved.clone())?;
             domain::state_tx(db, task, TaskState::WaitingUser, None)?;

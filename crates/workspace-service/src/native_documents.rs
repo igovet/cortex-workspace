@@ -625,9 +625,17 @@ pub(super) fn read_tool(
             .map(|assignment| {
                 store
                     .read(|db| {
-                        cortex_core::required_reports::for_assignment(db, &i.task, assignment)
+                        if i.stage.as_deref() == Some("review") {
+                            let reports = cortex_core::assignment_brief::review_reports_for_assignment(
+                                db, &i.task, assignment,
+                            )?;
+                            Ok(reports["required"].as_array().into_iter().flatten()
+                                .any(|report| report["report_id"] == report_id))
+                        } else {
+                            Ok(cortex_core::required_reports::for_assignment(db, &i.task, assignment)?
+                                .iter().any(|report| report["report_id"] == report_id))
+                        }
                     })
-                    .map(|reports| reports.iter().any(|r| r["report_id"] == report_id))
             })
             .transpose()?
             .unwrap_or(false);
@@ -1269,7 +1277,7 @@ mod required_read_tests {
                 {"id":"section","role":"explorer","objective":"Use part of the source","scope":["."],"dependencies":["producer"],"delivers":["used"],"competencies":["data"],
                     "required_reports":[{"from_node":"producer","section":{"start":45,"end":65}},{"report_id":seed.report_id,"sha256":seed.sha256}]},
                 {"id":"whole","role":"explorer","objective":"Inspect entire source","scope":["."],"dependencies":["producer"],"competencies":["data"],
-                    "required_reports":[{"from_node":"producer"}]}
+                    "required_reports":[{"from_node":"producer"},{"report_id":seed.report_id,"sha256":seed.sha256,"section":{"start":0,"end":10}}]}
             ]
         });
         let mut wrong_dependency = plan.clone();
@@ -1345,6 +1353,13 @@ mod required_read_tests {
         let unread = |store: &Store, channel: &Credential, i: &Identity| {
             crate::native_results::outstanding(store, channel, i, &json!({"checks":[]})).unwrap()
         };
+        let preflight = |channel: &Credential, i: &Identity| {
+            crate::native_context_tools::capsule(&store, channel, i, &json!({}), true)
+                .unwrap()["result_preflight"]["required_reports"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
         let read = |store: &Store, channel: &Credential, i: &Identity, args: Value| {
             execute(store, channel, i, "read_report", &args).unwrap()
         };
@@ -1372,22 +1387,80 @@ mod required_read_tests {
         assert_eq!(first["end_character"], 2000);
         assert_eq!(first["remaining_characters"], total - 2000);
         assert!(first["next_cursor"].is_string());
+        // A positioned page can return the same cursor as a later linked page.
+        // Following it records the tail, but neither page connects to the start.
+        let positioned = read(
+            &store,
+            &whole,
+            &whole_identity,
+            json!({"report_id":report.report_id,"start":3000,"limit":1000}),
+        );
+        let tail = read(
+            &store,
+            &whole,
+            &whole_identity,
+            json!({"cursor":positioned["next_cursor"],"limit":2000}),
+        );
+        assert_eq!(tail["start_character"], 4000);
+        assert_eq!(tail["end_character"], total);
+        assert!(tail["next_cursor"].is_null());
+        let (_, mixed) = unread(&store, &whole, &whole_identity).unwrap();
+        assert!(mixed.iter().any(|item| item.contains("whole report: cursor continuation")));
+        assert!(mixed.iter().any(|item| item.contains("unread characters 0..10")));
+        let missing = preflight(&whole, &whole_identity);
+        assert_eq!(missing[0]["next_cursor"], first["next_cursor"]);
+        assert_eq!(missing[0]["missing_characters"], json!([{"start":2000,"end":total}]));
+        assert_eq!(missing[1]["missing_characters"], json!([{"start":0,"end":10}]));
+        read(
+            &store,
+            &whole,
+            &whole_identity,
+            json!({"report_id":seed.report_id,"start":0,"limit":10}),
+        );
+        let whole_submission = json!({"request_key":"whole-result","summary":"Read the source","checks":[],"objective_status":"complete","report":"## Evidence examined\n\nRead.\n\n## Findings\n\nDone.\n\n## Gaps and next steps\n\nNone."});
+        let submit_whole = || {
+            crate::native_results::submit(
+                &store,
+                &whole,
+                &whole_identity,
+                &whole_submission,
+                completion::EvidenceSnapshot::default(),
+                &[],
+            )
+        };
+        assert_eq!(submit_whole().unwrap_err().code(), "required_reports_unread");
+        let (code, missing) = unread(&store, &whole, &whole_identity).unwrap();
+        assert_eq!(code, "required_reports_unread");
+        assert_eq!(
+            missing,
+            [format!("{} (whole report: cursor continuation required from character 2000; resume with next_cursor from the last linked page, or restart at character 0 and follow each next_cursor)", report.report_id)]
+        );
+
+        // Add the missing link after the tail receipt, then reread every page
+        // in order. The identical tail receipt is still earlier than this link.
+        let link = read(
+            &store,
+            &whole,
+            &whole_identity,
+            json!({"cursor":first["next_cursor"],"limit":2000}),
+        );
+        assert_eq!(link["start_character"], 2000);
+        assert_eq!(link["end_character"], 4000);
+        assert_eq!(link["remaining_characters"], total - 4000);
+        assert!(link["next_cursor"] == positioned["next_cursor"]);
+        let first = read(
+            &store,
+            &whole,
+            &whole_identity,
+            json!({"report_id":report.report_id,"limit":2000}),
+        );
         let second = read(
             &store,
             &whole,
             &whole_identity,
             json!({"cursor":first["next_cursor"],"limit":2000}),
         );
-        assert_eq!(second["start_character"], 2000);
-        assert_eq!(second["end_character"], 4000);
-        assert_eq!(second["remaining_characters"], total - 4000);
-        let (code, missing) = unread(&store, &whole, &whole_identity).unwrap();
-        assert_eq!(code, "required_reports_unread");
-        assert_eq!(
-            missing,
-            [format!("{} (unread characters 4000..{total})", report.report_id)]
-        );
-        assert!(second["next_cursor"].is_string());
+        assert!(link["next_cursor"] == second["next_cursor"]);
         let last = read(
             &store,
             &whole,
@@ -1398,7 +1471,57 @@ mod required_read_tests {
         assert_eq!(last["end_character"], total);
         assert_eq!(last["remaining_characters"], 0);
         assert!(last["next_cursor"].is_null());
-        assert!(unread(&store, &whole, &whole_identity).is_none());
+        store
+            .read(|db| {
+                let observation = |start| {
+                    db.query_row(
+                        "SELECT count(*), min(id) FROM runtime_events
+                         WHERE task_id='t' AND type='REPORT_PAGE_READ' AND actor='runtime'
+                           AND json_extract(payload_json,'$.channel_id')=?1
+                           AND json_extract(payload_json,'$.report_id')=?2
+                           AND json_extract(payload_json,'$.start_character')=?3
+                           AND json_type(payload_json,'$.cursor')='text'",
+                        (&whole.channel_id, &report.report_id, start),
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                };
+                let (tail_count, tail_id) = observation(4000)?;
+                let (link_count, link_id) = observation(2000)?;
+                assert_eq!((tail_count, link_count), (1, 1));
+                assert!(tail_id < link_id);
+
+                use cortex_core::required_reports::{for_assignment, read_coverage};
+                let mut selected = for_assignment(db, "t", "whole")?.remove(0);
+                assert_eq!(selected["report_id"], report.report_id);
+                let covered = |assignment: &str, channel: &str, attempt: &str, selected: &Value| {
+                    read_coverage(db, "t", assignment, channel, attempt, selected, Some(total))
+                        .map(|coverage| coverage.complete)
+                };
+                let channel = whole.channel_id.as_str();
+                let attempt = whole_identity.attempt.as_str();
+                assert!(!covered("section", channel, attempt, &selected)?);
+                assert!(!covered("whole", &section.channel_id, attempt, &selected)?);
+                assert!(!covered("whole", channel, &section_identity.attempt, &selected)?);
+                let mut rebound = selected.clone();
+                rebound["binding_event"] = json!(db.query_row(
+                    "SELECT max(id) FROM runtime_events WHERE task_id='t'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?);
+                assert!(!covered("whole", channel, attempt, &rebound)?);
+                selected["sha256"] = json!(seed.sha256);
+                assert!(!covered("whole", channel, attempt, &selected)?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            submit_whole()
+                .map(|value| value["outcome"].clone())
+                .map_err(|error| error.code()),
+            Ok(json!("recorded")),
+            "a sequential reread must use the earlier, deduplicated tail receipt"
+        );
+        assert!(preflight(&whole, &whole_identity).is_empty());
         assert!(unread(&store, &section, &section_identity).is_some());
 
         read(
@@ -1490,7 +1613,7 @@ mod required_read_tests {
                 })
                 .unwrap()
         };
-        assert_eq!(published_count(), 2);
+        assert_eq!(published_count(), 3);
         read(
             &store,
             &replacement,
@@ -1505,7 +1628,7 @@ mod required_read_tests {
         );
         assert!(unread(&store, &replacement, &replacement_identity).is_none());
         assert_eq!(submit().unwrap()["outcome"], "recorded");
-        assert_eq!(published_count(), 3);
+        assert_eq!(published_count(), 4);
         drop(store);
         std::fs::remove_dir_all(tmp).unwrap();
     }

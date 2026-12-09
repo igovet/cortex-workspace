@@ -99,6 +99,8 @@ fn field(code: &str) -> Option<&'static str> {
         "synthesis_text_required" => "text",
         "plan_outcomes_required"
         | "invalid_plan_outcome"
+        | "invalid_outcome_ready_action"
+        | "outcome_ready_action_target_changed"
         | "plan_outcome_uncovered"
         | "plan_outcome_deferral_conflict"
         | "plan_outcome_deferral_reason_required"
@@ -126,9 +128,9 @@ fn field(code: &str) -> Option<&'static str> {
         "model_reason_required" => "plan.tasks.model_reason",
         "duplicate_or_invalid_node" => "plan.tasks.id",
         "invalid_node_objective" => "plan.tasks.objective",
-        "invalid_assignment_scope" | "forbidden_assignment_scope" | "read_only_scope_not_writable" => {
-            "plan.tasks.scope"
-        }
+        "invalid_assignment_scope"
+        | "forbidden_assignment_scope"
+        | "read_only_scope_not_writable" => "plan.tasks.scope",
         "invalid_dependencies" | "unknown_dependency" | "dependency_cycle" => {
             "plan.tasks.dependencies"
         }
@@ -181,6 +183,7 @@ fn hint(code: &str) -> &'static str {
         "managed_codex_host_command_refused" => "Use outside_command for a host operation from this channel. Provide the exact argv and cwd. Development and Guarded ask the owner, and Auto authorizes eligible commands directly.",
         "scoped_command_cwd_refused" => "Use the current checkout or a directory in it. The command runs read-only at the real checkout, with a private scratch directory in TMPDIR.",
         "invalid_arguments" => "The arguments do not match this tool's advertised inputSchema. Read its live schema with tools_discover and send only its exact properties.",
+        "command_ingress_overloaded_before_start" => cortex_engine::gateway::refusal_hint(code),
         "request_key_conflict" | "payload_conflict" => "This request_key already identifies a different action on this channel. Use a fresh request_key for a different payload, or repeat the identical call to read its retained result.",
         "invalid_request_key" | "invalid_request" => "Supply a request_key of 1 to 128 characters.",
         "invalid_cursor" => "Pass the exact next_cursor returned by the preceding page of this same document, or omit the cursor to start again.",
@@ -214,10 +217,21 @@ fn hint(code: &str) -> &'static str {
         "tool_not_available" => "That tool is not offered to this channel; tools_discover without a name lists the offered tools.",
         "invalid_scope" => "Each scope entry must be a project-relative path without wildcards or '..'.",
         "scope_conflicts_with_user_policy" => "A requested path is protected by the owner. Remove it from the request.",
-        "invalid_shared_file_coordination" => "Use an ordinary shared file and the question or response choices advertised by this tool.",
+        "shared_file_proposal_only" => "Send the proposed shared-file edit to its writer with shared_file_coordination. Continue other edits in your assigned write scope.",
+        "assignment_shared_file_precise_edit_required" => "Use project_edit with unique matching text for this shared file. Preserve unrelated regions.",
+        "invalid_shared_file_coordination" => "Use the advertised fields for this action and an exact project-relative file.",
+        "shared_file_proposal_scope_required" => "Propose an edit only for a file named in your assignment's shared-file proposal scope.",
+        "shared_file_proposal_limit" => "This attempt reached its shared-file proposal limit. Report any remaining shared-file work to the coordinator.",
+        "shared_file_proposal_not_found" => "This proposal is unavailable to the current assignment attempt. Read the current proposals again.",
         "shared_file_wait_required" => "Ask only for a file in your current pending access request.",
         "shared_file_overlap_required" => "The selected peer no longer has a verified overlapping reservation on this checkout.",
         "shared_file_exchange_not_found" => "Use the exact exchange identity returned to this attempt by its own inbox.",
+        "shared_conflict_not_current" => "Use the exact unresolved conflict from the current coordinator brief.",
+        "invalid_shared_conflict" => "Use only exact conflicted paths and UTF-8 text without NUL characters. For a submission over the direct byte limit, send pages and seal them.",
+        "shared_conflict_page_offset" => "Continue at the last accepted next_offset for this path. To replace its draft, clear it with reset_path and use new page request keys.",
+        "shared_conflict_pages_incomplete" => "Finish the pages for every exact conflicted path before sealing the upload.",
+        "shared_conflict_already_submitted" => "The resolution is already recorded for this worker attempt. Publish the result, or replay the exact accepted submission with its original request key.",
+        "shared_conflict_submission_required" => "Submit the resolved files through shared_conflict_submit before publishing a successful result.",
         "shared_file_exchange_limit" => "This attempt reached its shared-file question limit. Continue through the normal access wait.",
         "replan_limit_requires_user_input" => "The automatic replan limit for this task is reached. Ask the owner through the question route, or report the blocker.",
         "invalid_replan_operation" => "Use replan_request, scope_request or escalation_request with their advertised fields.",
@@ -228,8 +242,22 @@ fn hint(code: &str) -> &'static str {
         "synthesis_gaps_undisclosed" => "List each current unresolved check in not_verified using its exact name and a concrete blocker, then submit again.",
         "synthesis_disclosure_in_text" => "Put verification-gap disclosures only in not_verified, not in text.",
         "invalid_not_verified" | "synthesis_blocker_required" => "Each not_verified entry needs the exact check name and a concrete blocker.",
+        "scope_reduction_plan_required" => "Submit the narrowed plan with the remaining actions and verification before requesting another verification run.",
+        "scope_reduction_source_required" => "Use the latest owner steering request that explicitly narrowed the current plan.",
+        "scope_reduction_outcomes_invalid" => "Name distinct existing outcomes that the owner excluded. At least one outcome must remain.",
+        "scope_reduction_outcome_reintroduced" => "Keep the confirmed exclusion. The owner can explicitly restore the exact outcome by name.",
+        "scope_reduction_outcome_still_active" => "Omit the outcomes the owner confirmed as excluded.",
+        "scope_reduction_task_still_active" => "Remove work that delivered only excluded outcomes and recalculate the remaining dependencies.",
+        "scope_reduction_check_still_active" => "Omit the exact commands retired in the owner's confirmed scope decision.",
+        "scope_reduction_review_changed" => "Keep the existing independent handoff review requirement.",
+        "invalid_verification_outcome_bindings" => "Each binding needs one exact planned command and distinct outcome IDs from this plan.",
+        "verification_outcome_binding_changed" => "Keep the outcome binding of that command. The runtime removes the outcome IDs the owner excluded.",
         "plan_not_expected" => "A plan is accepted only while planning; end the turn and wait for the runtime.",
         "plan_outcomes_required" | "invalid_plan_outcome" => "List every required result of the original goal and the owner's messages in plan.outcomes, each with a unique id and a statement in the owner's terms.",
+        "invalid_outcome_ready_action" => "For an early issue close, name one exact GitHub target, one distinct repair node in delivers, and bind at least one substantive verification command to its outcome. Each GitHub issue can appear only once.",
+        "outcome_ready_action_target_changed" => "Keep the exact GitHub target previously accepted for this outcome. Use the existing owner scope decision to remove an unintended outcome.",
+        "outcome_invalidation_replan_required" => "A running or dependent assignment still uses the targeted result. Use the ordinary planning path after those assignments settle.",
+        "outcome_provider_unconfirmed" => "The issue closure still needs an exact GitHub confirmation. Inspect the retained issue action state in the current plan context.",
         "plan_outcome_uncovered" => "Every outcome needs a task that lists its id in delivers, or deferred with the reason a later plan delivers it.",
         "plan_outcome_deferral_conflict" => "An outcome a task delivers is not deferred; remove deferred, or remove the id from delivers.",
         "plan_carry_forward_unbound" => "A carried outcome must name an outcome that the latest independent review of the plan in force approved as delivered, with that review's exact report_ref (task_get_context plan_summary.carry_forward_available lists the exact id and report_ref pairs). Remove the entry from plan.carried_outcomes and list the outcome in a task's delivers instead, or use an id and report_ref from that list.",
@@ -255,6 +283,14 @@ fn hint(code: &str) -> &'static str {
         "unknown_model_hint" => "Use a model from list_route_options, or omit the model hint.",
         "worker_waiting_for_command" => "End this turn. Cortex will continue this assignment with the command outcome.",
         "worker_question_mediation_unavailable" => "The coordinator could not prepare a localized question. No owner question was opened. Rephrase the options clearly, or retain the decision as a blocker if the route is unavailable.",
+        "worker_question_mediation_route_unavailable" => "No localization route was available. The runtime retained the original decision for the coordinator. Report that this decision blocks the assignment if you cannot proceed.",
+        "worker_question_mediation_launch_failed" => "The localization engine process could not start. The runtime retained the original decision for the coordinator.",
+        "worker_question_mediation_initialize_failed" => "The localization engine did not initialize. The runtime retained the original decision for the coordinator.",
+        "worker_question_mediation_session_failed" => "The localization engine could not open a session. The runtime retained the original decision for the coordinator.",
+        "worker_question_mediation_setup_failed" => "The localization engine could not prepare its read-only session. The runtime retained the original decision for the coordinator.",
+        "worker_question_mediation_turn_failed" => "The localization engine did not complete its translation turn. The runtime retained the original decision for the coordinator.",
+        "worker_question_mediation_invalid" => "Keep all original options in order, the recommended option, and the original question and option details when localizing the retained worker question.",
+        "worker_question_mediation_invalid_translation" => "The localized output failed validation after a correction attempt. The runtime retained the original decision for the coordinator.",
         "worker_question_mediation_too_large" => "Shorten the question, labels and details, or split unrelated decisions. The combined localization payload exceeds 24 KiB.",
         "worker_waiting_for_external_job" => "End this turn. Cortex will continue this assignment with the observed status of the existing external job.",
         "external_job_path_refused" => "Choose a project-relative .json or .jsonl status file outside protected locations.",
@@ -321,6 +357,7 @@ fn hint(code: &str) -> &'static str {
         "verification_executable_unavailable" => "The program was not found as an executable in the read-only verification environment. For a bare program name, the verification command searches existing project tool directories (.venv/bin, venv/bin, node_modules/.bin), then the owner's validated PATH entries (or system defaults if none are retained).",
         "invalid_verification_command" | "verification_shell_syntax" => "Supply one literal argv: no shell operators, redirections or command substitution.",
         "native_command_sandbox_unavailable" => "The command did not start: its supervisor could not prepare or confirm the sandbox before release. Nothing ran. This refusal does not authorize running on the host. Report the preparation blocker; a fresh contained attempt is appropriate only if the problem has cleared and the original receipt confirms it never launched.",
+        "command_admission_timeout" => "No command payload ran. Launch admission did not clear within the 30-second wait. Once memory pressure or launch contention has cleared, retry the same command with a fresh request_key.",
         "project_mount_alias_refused" => "Use a path directly in the bound checkout; this path crosses a mount boundary.",
         "write_outside_assignment_scope" => "Use a target inside the current assignment scope or request access to an additional project path before retrying. Outside paths cannot be added to the assignment.",
         "cortex_live_store" => "Cortex refused access to a protected store file. Changes outside the runtime can corrupt the database or its sidecars. Leave the file unchanged.",
@@ -339,6 +376,7 @@ fn hint(code: &str) -> &'static str {
         "capsule_unavailable" => "This worker's own assignment is not recorded yet; retry shortly.",
         "at_revision_out_of_range" => "at_revision must not exceed the task's current source revision.",
 "turn_tool_loop_limit" => "The runtime ended this turn: the same call kept repeating without any change in the task, or the turn made too many calls. Make no further calls and end the turn. The next turn starts from the retained state; correct the call before repeating it.",
+        "review_read_budget" => "This review turn reached its call budget. End the turn. Committed file coverage remains available to the assignment.",
         "busy" | "storage_unavailable" | "session_host_closed" | "native_host_closed" => "The runtime store was briefly unavailable; nothing new is known about the outcome. Retry the identical call once, then report it.",
         _ => "No change was made by this refusal unless the code says the outcome is unknown. Correct the call according to the code and the tool's live description.",
     }
@@ -408,6 +446,73 @@ pub(crate) fn reply(code: &str) -> Value {
     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true})
 }
 
+pub(crate) fn worker_question_mediation_reply(code: &str, reference: &str) -> Value {
+    let mut value = structured(code, None);
+    value["mediation_ref"] = json!(reference);
+    value["pending_coordinator_decision"] = json!(true);
+    value["next"] = json!(
+        "If the missing decision blocks your assignment, report the blocker with this mediation reference. Keep doing independent work where possible."
+    );
+    json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true})
+}
+
+/// Exact static refusal that may bypass the secret-name heuristic for machine
+/// activity. Call only for a failed result attributed to the reserved Cortex MCP
+/// server. The known handler and its canonical reply, not arbitrary text or a
+/// credential-like identifier, provide the code.
+pub(crate) fn registered_activity_refusal(
+    tool: &str,
+    arguments: &Value,
+    result: &Value,
+) -> Option<&'static str> {
+    if tool == "ask_question" {
+        let structured = &result["structuredContent"];
+        let observed = structured["code"].as_str()?;
+        let code = [
+            "worker_question_mediation_route_unavailable",
+            "worker_question_mediation_launch_failed",
+            "worker_question_mediation_initialize_failed",
+            "worker_question_mediation_session_failed",
+            "worker_question_mediation_setup_failed",
+            "worker_question_mediation_turn_failed",
+            "worker_question_mediation_invalid_translation",
+        ]
+        .into_iter()
+        .find(|&code| code == observed)?;
+        let reference = structured["mediation_ref"].as_str()?;
+        let suffix = reference.strip_prefix("mq_")?;
+        if suffix.len() != 32 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let expected = worker_question_mediation_reply(code, reference);
+        return (result == &expected).then_some(code);
+    }
+    let code = match (tool, arguments["metadata_only"].as_bool()) {
+        ("project_read", Some(true)) => "metadata_only_requires_credential_file",
+        _ => return None,
+    };
+    let expected = structured(code, field(code));
+    if result.get("isError").is_some_and(|flag| flag != true) {
+        return None;
+    }
+    // Codex can send a text mirror without structuredContent. Only the complete
+    // canonical refusal is accepted, not a leading value or adjacent prose.
+    let [block] = result["content"].as_array()?.as_slice() else {
+        return None;
+    };
+    let text = block["text"].as_str()?;
+    if block["type"] != "text"
+        || text.len() > 1024
+        || serde_json::from_str::<Value>(text).ok()? != expected
+        || result
+            .get("structuredContent")
+            .is_some_and(|body| !body.is_null() && *body != expected)
+    {
+        return None;
+    }
+    Some(code)
+}
+
 /// `reply` naming an exact argument location (for example `calls[2].tool`).
 pub(crate) fn reply_at(code: &str, field: &str) -> Value {
     let value = structured(code, Some(field));
@@ -438,12 +543,43 @@ pub(crate) fn item_error(failed: &Value) -> Value {
         }
     }
 }
+pub(crate) fn core_detail(error: &CoreError) -> Option<Value> {
+    let code = error.code();
+    let value = match error {
+        CoreError::QuestionState { current } => json!({
+            "code":code,"current_state":current.as_str(),
+            "eligible_states":["PLANNING","RECONCILING"],
+            "hint":"Ask unresolved owner decisions before submitting a plan, or after the runtime returns the task to RECONCILING."
+        }),
+        CoreError::IndirectRequiredReport { node, entry } => json!({
+            "code":code,"field":format!("plan.tasks[{node}].required_reports[{entry}].from_node"),
+            "hint":"The referenced node must appear in this task's direct dependencies. Add it there or reference a report from a direct dependency."
+        }),
+        CoreError::PlanOutcomeLimit {
+            existing,
+            proposed,
+            maximum,
+        } => json!({
+            "code":code,"field":"plan.outcomes","existing_count":existing,
+            "proposed_count":proposed,"maximum":maximum,
+            "hint":"Keep the accepted outcomes and their verification. If the owner requested an additional result and the plan is full, bring it to the ordinary planning boundary to arrange separate work."
+        }),
+        _ => return None,
+    };
+    Some(
+        json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true}),
+    )
+}
+
 /// Map a Core failure inside an authenticated tool call: authority codes stay
 /// named refusals, every other code becomes a structured tool error.
 pub(crate) fn outcome(result: Result<Value, CoreError>) -> cortex_engine::Result<Value> {
     match result {
         Ok(value) => Ok(value),
-        Err(error) => finish(Err(cortex_engine::Error::Refused(error.code()))),
+        Err(error) => match core_detail(&error) {
+            Some(reply) => Ok(reply),
+            None => finish(Err(cortex_engine::Error::Refused(error.code()))),
+        },
     }
 }
 
@@ -524,6 +660,24 @@ mod tests {
     }
 
     #[test]
+    fn command_admission_timeout_reports_that_the_payload_did_not_run() {
+        let reply = outcome(Err(CoreError::Refused("command_admission_timeout"))).unwrap();
+        assert_eq!(reply["isError"], true);
+        let body = &reply["structuredContent"];
+        assert_eq!(body["code"], "command_admission_timeout");
+        let hint = body["hint"].as_str().unwrap();
+        assert!(hint.contains("No command payload ran"));
+        assert!(hint.contains("memory pressure") && hint.contains("30-second"));
+        assert!(hint.contains("retry the same command") && hint.contains("fresh request_key"));
+        assert!(body.get("field").is_none());
+        assert!(body.get("next").is_none());
+        assert_eq!(
+            serde_json::from_str::<Value>(reply["content"][0]["text"].as_str().unwrap()).unwrap(),
+            *body
+        );
+    }
+
+    #[test]
     fn an_unprepared_command_sandbox_does_not_authorize_host_execution() {
         let reply = reply("native_command_sandbox_unavailable");
         let hint = reply["structuredContent"]["hint"].as_str().unwrap();
@@ -598,16 +752,25 @@ mod tests {
         for code in ["invalid_source_ref", "unknown_source_ref"] {
             let hint = hint(code);
             assert!(hint.contains("correlation id"), "{code}");
-            assert!(hint.contains("read_report") && hint.contains("report_id"), "{code}");
+            assert!(
+                hint.contains("read_report") && hint.contains("report_id"),
+                "{code}"
+            );
             assert!(hint.contains("read_large_output"), "{code}");
-            assert!(hint.contains("list_sources") && hint.contains(":constraint"), "{code}");
+            assert!(
+                hint.contains("list_sources") && hint.contains(":constraint"),
+                "{code}"
+            );
         }
     }
 
     #[test]
     fn only_correctable_calls_are_told_to_retry_without_a_chat_message() {
         assert!(SILENT_RETRY.contains("Write no chat message"));
-        assert_eq!(reply("invalid_arguments")["structuredContent"]["next"], SILENT_RETRY);
+        assert_eq!(
+            reply("invalid_arguments")["structuredContent"]["next"],
+            SILENT_RETRY
+        );
         for code in [
             "rule_file_protected",
             "protected_path_not_confirmed",

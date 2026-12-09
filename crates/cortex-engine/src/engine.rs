@@ -54,13 +54,14 @@ pub enum Event {
 }
 type Pending = Arc<Mutex<HashMap<u64, PendingCall>>>;
 struct PendingCall {
-    reply: oneshot::Sender<Result<Value>>,
+    reply: oneshot::Sender<Result<(Value, bool)>>,
     prompt: Option<PromptActivity>,
 }
 
 struct PromptActivity {
     session: String,
     notice: Option<String>,
+    anonymous_text: Option<bool>,
     work: bool,
     /// MCP calls belonging to this live prompt. A tombstone prevents a
     /// duplicate or terminal call id from being reused by a later request in
@@ -90,6 +91,30 @@ impl PromptActivity {
             }
             _ => self.work = true,
         }
+    }
+
+    // The pinned Codex ACP v1 adapter emits app-server warnings as single
+    // anonymous text chunks. Ordinary assistant output from that adapter has
+    // an item/message ID. This is a display observation, not provider metadata.
+    fn observe_codex_warning(&mut self, params: &Value) {
+        let update = &params["update"];
+        if update["sessionUpdate"] != "agent_message_chunk"
+            || update.get("messageId").is_some()
+            || update["content"]["type"] != "text"
+        {
+            return;
+        }
+        let exact = params.as_object().is_some_and(|fields| fields.len() == 2)
+            && update.as_object().is_some_and(|fields| fields.len() == 2)
+            && update["content"].as_object().is_some_and(|fields| fields.len() == 2)
+            && matches!(
+                update["content"]["text"].as_str(),
+                Some(
+                    "Warning: This request has been flagged for possible cybersecurity risk.\n\n"
+                        | "Warning: This content was flagged for possible biological risk.\n\n"
+                )
+            );
+        self.anonymous_text = Some(self.anonymous_text.is_none() && exact);
     }
 
     fn before_work(&self, error: &Value) -> bool {
@@ -527,7 +552,9 @@ impl Inner {
         r
     }
     async fn call(&self, method: &str, params: Value, deadline: Option<Duration>) -> Result<Value> {
-        self.call_observed(method, params, deadline, || {}).await
+        self.call_observed(method, params, deadline, || {})
+            .await
+            .map(|(value, _)| value)
     }
     async fn call_observed(
         &self,
@@ -535,7 +562,7 @@ impl Inner {
         params: Value,
         deadline: Option<Duration>,
         sent: impl FnOnce(),
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         if id > 9_007_199_254_740_991 {
             return Err(Error::Busy);
@@ -552,6 +579,7 @@ impl Inner {
                 .map(|session| PromptActivity {
                     session: session.to_owned(),
                     notice: None,
+                    anonymous_text: None,
                     work: false,
                     mcp_calls: HashMap::new(),
                 });
@@ -903,6 +931,7 @@ impl Engine {
                                     prompt.observe(&v["params"]["update"]);
                                     if kind == crate::environment::EngineKind::Codex {
                                         prompt.observe_mcp(&v["params"]["update"]);
+                                        prompt.observe_codex_warning(&v["params"]);
                                     }
                                 }
                             }
@@ -938,7 +967,8 @@ impl Engine {
                             Err(error)
                         } else {
                             reader_inner.register_created(id, &v["result"]);
-                            Ok(v["result"].clone())
+                            let notice = call.prompt.is_some_and(|p| p.anonymous_text == Some(true));
+                            Ok((v["result"].clone(), notice))
                         };
                         let _ = call.reply.send(result);
                         continue;
@@ -1147,6 +1177,19 @@ impl Engine {
         blocks: Vec<Value>,
         sent: impl FnOnce(),
     ) -> Result<Value> {
+        self.prompt_content_with_notice(s, blocks, sent)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// The second return value describes an exact legacy display warning in
+    /// this outstanding prompt's session. It never authenticates its meaning.
+    pub async fn prompt_content_with_notice(
+        &self,
+        s: &Session,
+        blocks: Vec<Value>,
+        sent: impl FnOnce(),
+    ) -> Result<(Value, bool)> {
         if blocks.is_empty()
             || blocks
                 .iter()
@@ -1162,7 +1205,7 @@ impl Engine {
             .map_err(|_| Error::Busy)?;
         s.generation.fetch_add(1, Ordering::SeqCst);
         let _guard = TurnGuard(s.state.clone());
-        let r = self
+        let (r, notice) = self
             .inner
             .call_observed(
                 "session/prompt",
@@ -1177,8 +1220,8 @@ impl Engine {
         ) {
             return Err(Error::Protocol);
         }
-        s.state.store(0, Ordering::SeqCst);
-        Ok(r)
+        let still_current = s.state.swap(0, Ordering::SeqCst) == 1;
+        Ok((r, notice && still_current))
     }
     pub async fn cancel(&self, s: &Session) -> Result<()> {
         if !self.owns(s) {
@@ -1311,6 +1354,7 @@ mod mcp_permission_tests {
         PromptActivity {
             session: "session-a".to_owned(),
             notice: None,
+            anonymous_text: None,
             work: false,
             mcp_calls: Default::default(),
         }

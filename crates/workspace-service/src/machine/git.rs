@@ -364,11 +364,28 @@ pub(super) fn failure(verb: &str, stderr: &str) -> Refused {
             next("This branch has no upstream.", "Set one in the terminal (git push -u <remote> <branch> or git branch --set-upstream-to), then try again."),
         );
     }
+    let remote_unreachable = || {
+        refuse(
+            "remote_unreachable",
+            next(
+                "The remote could not be reached or does not exist.",
+                "Check the network and the remote's address in Git settings, then try again.",
+            ),
+        )
+    };
+    if has(&[
+        "could not resolve host",
+        "connection refused",
+        "connection timed out",
+        "network is unreachable",
+        "failed to connect",
+    ]) {
+        return remote_unreachable();
+    }
     if !has(&["does not appear to be a git repository"])
         && has(&[
             "permission denied",
             "publickey",
-            "could not read from remote repository",
             "authentication failed",
             "permission denied (publickey",
             "could not read username",
@@ -386,20 +403,18 @@ pub(super) fn failure(verb: &str, stderr: &str) -> Refused {
         );
     }
     if has(&[
-        "could not resolve host",
-        "connection refused",
-        "connection timed out",
-        "network is unreachable",
         "unable to access",
         "does not appear to be a git repository",
         "repository not found",
-        "failed to connect",
     ]) {
+        return remote_unreachable();
+    }
+    if has(&["could not read from remote repository"]) {
         return refuse(
-            "remote_unreachable",
+            "git_failed",
             next(
-                "The remote could not be reached or does not exist.",
-                "Check the network and the remote's address in Git settings, then try again.",
+                "Git could not read from the remote repository.",
+                "Check its address and whether the repository is reachable.",
             ),
         );
     }
@@ -1683,14 +1698,31 @@ impl Git {
         // current checkout. Mark this explicitly as live checkout evidence; it
         // must never be presented as a frozen task result.
         let Some(base) = base else {
-            let command = args(&["diff", "--unified=3", "HEAD", "--", &format!(":(literal){requested}")]);
+            let command = args(&[
+                "diff",
+                "--unified=3",
+                "HEAD",
+                "--",
+                &format!(":(literal){requested}"),
+            ]);
             let diff = self
                 .run_bounded(path, command, true, None, MAX_DIFF)
                 .await?
                 .map(|out| out.text)
                 .unwrap_or_default();
             let binary = self
-                .run(path, args(&["diff", "--numstat", "HEAD", "--", &format!(":(literal){requested}")]), true, None)
+                .run(
+                    path,
+                    args(&[
+                        "diff",
+                        "--numstat",
+                        "HEAD",
+                        "--",
+                        &format!(":(literal){requested}"),
+                    ]),
+                    true,
+                    None,
+                )
                 .await?
                 .text
                 .lines()
@@ -1758,13 +1790,18 @@ impl Git {
             let mut probe = vec!["diff".into(), "--numstat".into()];
             probe.extend(revisions.iter().cloned());
             probe.extend(args(&["--", &format!(":(literal){requested}")]));
-            self.run(path, probe, true, None).await?.text
-                .split('\n').any(|line| line.starts_with("-\t-\t"))
+            self.run(path, probe, true, None)
+                .await?
+                .text
+                .split('\n')
+                .any(|line| line.starts_with("-\t-\t"))
         };
         if let Some((name, mut file)) = parse_diff(&diff, false).into_iter().next() {
             file["path"] = json!(name);
             file["status"] = json!("M");
-            return Ok(json!({"file":file,"reason":if binary { "Binary file; no textual diff is available." } else { "" }}));
+            return Ok(
+                json!({"file":file,"reason":if binary { "Binary file; no textual diff is available." } else { "" }}),
+            );
         }
         // A newly created untracked file is not emitted by `git diff`; retain the
         // task's path scope and expose its status entry instead.
@@ -1772,7 +1809,9 @@ impl Git {
             for mut file in self.status(path).await? {
                 if file["path"] == requested {
                     file.as_object_mut().unwrap().remove("stage");
-                    return Ok(json!({"file":file,"reason":if binary { "Binary file; no textual diff is available." } else { "" }}));
+                    return Ok(
+                        json!({"file":file,"reason":if binary { "Binary file; no textual diff is available." } else { "" }}),
+                    );
                 }
             }
         }
@@ -1789,15 +1828,25 @@ impl Git {
         command.extend(revisions.iter().cloned());
         command.extend(args(&["--", "."]));
         let output = self.run(path, command, true, None).await?.text;
-        let mut status_command = vec!["diff".into(), "--no-renames".into(), "--name-status".into(), "-z".into()];
+        let mut status_command = vec![
+            "diff".into(),
+            "--no-renames".into(),
+            "--name-status".into(),
+            "-z".into(),
+        ];
         status_command.extend(revisions.iter().cloned());
         status_command.extend(args(&["--", "."]));
         let status_text = self.run(path, status_command, true, None).await?.text;
         let statuses = status_text
-            .split('\0').filter(|v| !v.is_empty()).collect::<Vec<_>>();
-        let status_for = |name: &str| statuses.chunks(2).find_map(|pair| {
-            (pair.get(1).copied() == Some(name)).then(|| pair[0].to_owned())
-        }).unwrap_or_else(|| "M".to_owned());
+            .split('\0')
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>();
+        let status_for = |name: &str| {
+            statuses
+                .chunks(2)
+                .find_map(|pair| (pair.get(1).copied() == Some(name)).then(|| pair[0].to_owned()))
+                .unwrap_or_else(|| "M".to_owned())
+        };
         let fields = output
             .split('\0')
             .filter(|v| !v.is_empty())
@@ -2953,8 +3002,9 @@ impl Git {
         path: &Path,
         record: &Value,
         target: &str,
+        checkout_id: Option<&str>,
     ) -> Option<crate::native_effects::CommitObservation> {
-        let source = accepted_commit_source(record, None)?;
+        let source = accepted_commit_source(record, checkout_id)?;
         let parent = source["head"].as_str()?;
         if source["branch"] != target
             || !valid_sha(parent)
@@ -3216,7 +3266,12 @@ impl Git {
                 } else if !self
                     .success(
                         &path,
-                        &["ls-files", "--error-unmatch", "--", &format!(":(literal){name}")],
+                        &[
+                            "ls-files",
+                            "--error-unmatch",
+                            "--",
+                            &format!(":(literal){name}"),
+                        ],
                     )
                     .await?
                 {
@@ -3810,6 +3865,25 @@ mod tests {
             ),
         );
         assert_eq!(gone.code, "remote_unreachable", "{}", gone.message);
+        // A generic remote-read failure is not itself evidence of rejected credentials.
+        let generic = "fatal: Could not read from remote repository.\n";
+        let failed = failure("push", generic);
+        assert_eq!(failed.code, "git_failed");
+        assert!(failed
+            .message
+            .contains("could not read from the remote repository"));
+        assert_eq!(
+            failure("push", &format!("ssh: Could not resolve hostname example.invalid: Name or service not known\n{generic}")).code,
+            "remote_unreachable"
+        );
+        assert_eq!(
+            failure(
+                "push",
+                &format!("Permission denied (publickey).\n{generic}")
+            )
+            .code,
+            "git_auth_failed"
+        );
         // Authentication needs a real server; these are Git's own messages for it.
         for text in [
             "remote: Invalid username or password.\nfatal: Authentication failed for 'https://example.invalid/o/r.git/'\n",
@@ -3981,7 +4055,8 @@ mod tests {
     fn task_on(base: &str) -> Value {
         json!({"tasks":{"t1":{"baseRevision":base,"checkout":{"kind":"main"}}}})
     }
-    const OVER: &str = "The task diff exceeds the display limit; select a file to load its bounded diff.";
+    const OVER: &str =
+        "The task diff exceeds the display limit; select a file to load its bounded diff.";
     /// A task diff whose modified paths alone exceed the display limit is decided from
     /// that cheaper read, stopped at the bound: the full diff (with rename detection) is
     /// never run, and nothing is read past the bound.

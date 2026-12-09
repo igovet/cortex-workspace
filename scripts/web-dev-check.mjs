@@ -357,6 +357,70 @@ try {
   const workerShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
   await writeFile(resolve(out,"mock-worker.png"),Buffer.from(workerShot.data,"base64"),{mode:0o600});
   console.log("No-engine worker mock opened and accepted text; screenshot saved.");
+  // Work details worker pane: only the worker's own activity scrolls (no range over the blank space under the composer), and
+  // Latest shows only while newer content lies below the reader. Real wheel and pointer input on the scripted worker.
+  const paneState=`(() => {const c=document.querySelector('.work-dock .work-dock-content'), s=c?.querySelector('.stream'), d=c?.querySelector('.dock-w'), last=s?.querySelector('.stream-in')?.lastElementChild;
+    if(!c||!s||!d)return null; const sr=s.getBoundingClientRect(), dr=d.getBoundingClientRect(), cr=c.getBoundingClientRect(), pill=c.querySelector('.ws-pill');
+    return {dockRange:c.scrollHeight-c.clientHeight, dockScrollable:/^(auto|scroll)$/.test(getComputedStyle(c).overflowY) && c.scrollHeight>c.clientHeight, dockTop:c.scrollTop,
+      range:s.scrollHeight-s.clientHeight, gap:s.scrollHeight-s.clientHeight-s.scrollTop, composerBottom:dr.bottom, paneBottom:cr.bottom, streamBottom:sr.bottom,
+      lastVisible:!!last && last.getBoundingClientRect().bottom<=sr.bottom+1, pill:pill?pill.textContent:null}})()`;
+  const openWorker=async (query,width=1280,height=800) => {
+    await call("Emulation.setDeviceMetricsOverride",{width,height,deviceScaleFactor:1,mobile:false},sessionId);
+    await call("Page.navigate",{url:new URL("/__webdev-worker?view=workers&"+query,url).href},sessionId);
+    for(let i=0;i<200;i++){ if(await evaluate(`!!document.querySelector('[aria-label="Worker composer"] textarea') && !!document.querySelector('.work-dock .stream')`)) break; await delay(100); }
+    await delay(600);
+    return evaluate(paneState);
+  };
+  const wheel=async deltaY => {
+    const p=await evaluate(`(() => {const r=document.querySelector('.work-dock .stream').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+    await call("Input.dispatchMouseEvent",{type:"mouseWheel",...p,deltaX:0,deltaY},sessionId); await delay(250);
+  };
+  const toEnd=async () => { for(let i=0;i<40 && (await evaluate(paneState)).gap>1;i++) await wheel(300); await delay(500); return evaluate(paneState); };
+  const fits=(label,state) => {
+    if(!state) throw Error(label+": worker pane did not render");
+    if(state.dockScrollable || state.dockTop!==0) throw Error(label+": the dock around the worker scrolls: "+JSON.stringify(state));
+    if(Math.abs(state.composerBottom-state.paneBottom)>1) throw Error(label+": blank space under the worker composer: "+JSON.stringify(state));
+  };
+  const workerChecks=[];
+  let pane=await openWorker("activity=3");
+  fits("short activity",pane);
+  if(pane.range>1 || pane.pill!==null || !pane.lastVisible) throw Error("Short activity has a scroll range or Latest: "+JSON.stringify(pane));
+  await evaluate("displayFixture.appendActivity(1)"); await delay(1200);
+  pane=await evaluate(paneState); fits("short activity after append",pane);
+  if(pane.gap>1 || pane.pill!==null || !pane.lastVisible) throw Error("Short activity lost its end after an append: "+JSON.stringify(pane));
+  workerChecks.push({case:"short",range:pane.range,pill:pane.pill,dockRange:pane.dockRange});
+  for(const [w,h] of [[1280,800],[1600,1200]]) {
+    pane=await openWorker("activity=80",w,h);
+    fits(`long activity ${w}x${h}`,pane);
+    if(pane.gap>1 || pane.pill!==null || !pane.lastVisible) throw Error("Long activity did not open at its end without Latest: "+JSON.stringify(pane));
+    for(let round=0;round<2;round++) {
+      await wheel(-500); pane=await evaluate(paneState);
+      if(pane.gap<=1 || pane.pill!=="Latest") throw Error("Latest did not show away from the end: "+JSON.stringify(pane));
+      pane=await toEnd();
+      if(pane.gap>1 || pane.pill!==null) throw Error("Latest stayed after scrolling to the end by wheel: "+JSON.stringify(pane));
+    }
+    await wheel(-500);
+    await evaluate("displayFixture.appendActivity(2)"); await delay(1200);
+    pane=await evaluate(paneState);
+    if(pane.pill!=="2 new") throw Error("New activity below a reader was not counted: "+JSON.stringify(pane));
+    const pill=await evaluate(`(() => {const r=document.querySelector('.work-dock .ws-pill').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+    await call("Input.dispatchMouseEvent",{type:"mousePressed",button:"left",clickCount:1,...pill},sessionId);
+    await call("Input.dispatchMouseEvent",{type:"mouseReleased",button:"left",clickCount:1,...pill},sessionId);
+    await delay(600); pane=await evaluate(paneState);
+    if(pane.gap>1 || pane.pill!==null || !pane.lastVisible) throw Error("Pressing Latest did not bring the end: "+JSON.stringify(pane));
+    await evaluate("displayFixture.appendActivity(1)"); await delay(1200);
+    pane=await evaluate(paneState);
+    if(pane.gap>1 || pane.pill!==null) throw Error("Following did not keep the end as activity arrived: "+JSON.stringify(pane));
+    // Resize the window while following and while away: the end, or Latest, stay right.
+    await call("Emulation.setDeviceMetricsOverride",{width:w,height:h-200,deviceScaleFactor:1,mobile:false},sessionId); await delay(700);
+    pane=await evaluate(paneState); fits(`long activity resized ${w}x${h-200}`,pane);
+    if(pane.gap>1 || pane.pill!==null) throw Error("A resize lost the followed end: "+JSON.stringify(pane));
+    workerChecks.push({case:`long ${w}x${h}`,range:pane.range,dockRange:pane.dockRange});
+  }
+  const scrollShot=await call("Page.captureScreenshot",{format:"png"},sessionId);
+  await writeFile(resolve(out,"worker-scroll.png"),Buffer.from(scrollShot.data,"base64"),{mode:0o600});
+  console.log("Worker pane scrolling observed: "+JSON.stringify(workerChecks)+"; Latest shown away from the end, gone at the end by wheel and by pressing it, counted for new activity; no dock scroll range.");
+  await call("Emulation.setDeviceMetricsOverride",{width:1280,height:800,deviceScaleFactor:1,mobile:false},sessionId);
   // Coordinator Auto on the real production UI and port, over scripted data: a test-only catalogue and a resolved route, no
   // engine, account or service. It proves the control and its rendering; the runtime is covered by the targeted source tests.
   await call("Page.navigate",{url:new URL("/__webdev-worker?view=coordinator",url).href},sessionId);
@@ -364,6 +428,7 @@ try {
   const itemExpr=label=>`[...${menuExpr}.querySelectorAll('[role="menuitem"]')].find(b=>b.querySelector('.grow')?.firstChild?.textContent===${JSON.stringify(label)})`;
   const pressAt=async expression => {
     let point=null;
+    await evaluate(`(${expression})?.scrollIntoView({block:"nearest"})`);
     for(let i=0;i<100;i++) {
       point=await evaluate(`(() => {const e=${expression};if(!e)return null;const r=e.getBoundingClientRect();return r.width && r.height ? {x:r.x+r.width/2,y:r.y+r.height/2}:null})()`);
       if(point) break;
@@ -383,6 +448,9 @@ try {
     await pressAt(`document.querySelector('[popovertarget="'+${menuExpr}.id+'"]')`);
     await until(`${menuExpr}.matches(':popover-open')`,"Coordinator menu did not open");
   };
+  const label = await evaluate(`document.querySelector(".c-route-combined button.sel")?.getAttribute("aria-label")`);
+  if(label !== "Model and effort: Auto - Balanced - 6 Sol - Extra high") throw Error("Resolved route label missing: "+label);
+  if(await evaluate(`!!document.querySelector("[data-auto-resolved]")`)) throw Error("Duplicate resolved line remains");
   await openMenu();
   const headings=await evaluate(`[...${menuExpr}.querySelectorAll('.mi-h')].map(h=>h.textContent)`);
   for(const heading of ["Coordinator","Routing strategy"]) if(!headings.includes(heading)) throw Error("Coordinator section is missing: "+heading);
@@ -406,6 +474,98 @@ try {
   const route=(await evaluate("document.querySelector('[data-auto-route]').textContent")).replace(/\s+/g,"");
   for(const part of ["Autorouting","Resolvedmodel6Sol","Selectionreason","Classificationconfidence92%"]) if(!route.includes(part)) throw Error("Resolved Auto route is missing: "+part);
   console.log("Resolved Auto route (model, selection reason, confidence) rendered from scripted data.");
+  // The same picker by keyboard: focus it, open it with Enter, Tab to Balanced, choose it with Enter, and Escape closes.
+  const key=async (key,code=key,keyCode=0) => {
+    await call("Input.dispatchKeyEvent",{type:"rawKeyDown",key,code,windowsVirtualKeyCode:keyCode},sessionId);
+    if(key==="Enter") await call("Input.dispatchKeyEvent",{type:"char",key,code,text:"\r",windowsVirtualKeyCode:keyCode},sessionId);
+    await call("Input.dispatchKeyEvent",{type:"keyUp",key,code,windowsVirtualKeyCode:keyCode},sessionId);
+    await delay(120);
+  };
+  const pickerExpr=`document.querySelector('[aria-label="Task composer"] .c-route-combined button.sel')`;
+  if(await evaluate(`${menuExpr}.matches(':popover-open')`)) { await key("Escape","Escape",27); }
+  await evaluate(`${pickerExpr}.focus()`);
+  if(!await evaluate(`document.activeElement===${pickerExpr}`)) throw Error("Route picker did not take keyboard focus");
+  await key("Enter","Enter",13);
+  await until(`${menuExpr}.matches(':popover-open')`,"Enter did not open the route picker");
+  let reached=false;
+  for(let i=0;i<30 && !reached;i++) {
+    await key("Tab","Tab",9);
+    reached=await evaluate(`document.activeElement===(${itemExpr("Balanced")})`);
+  }
+  if(!reached) throw Error("Tab did not reach Balanced in the open route picker");
+  await key("Enter","Enter",13);
+  await until("displayFixture.savedSettings().at(-1)?.coordinator?.strategy==='balanced'","Balanced chosen by keyboard was not saved");
+  if(await evaluate(`${menuExpr}.matches(':popover-open')`)) { await key("Escape","Escape",27); await until(`!${menuExpr}.matches(':popover-open')`,"Escape did not close the route picker"); }
+  await until(`${pickerExpr}.getAttribute("aria-label")==="Model and effort: Auto - Balanced - 6 Sol - Extra high"`,"Full accessible name after keyboard choice: "+await evaluate(`${pickerExpr}.getAttribute("aria-label")`));
+  if(await evaluate(`document.querySelectorAll("[data-auto-resolved]").length`)!==0) throw Error("Duplicate resolved line after keyboard choice");
+  console.log("Route picker operated by keyboard: opened with Enter, Balanced chosen with Tab and Enter and saved; full accessible name read back: Model and effort: Auto - Balanced - 6 Sol - Extra high.");
+  // The sprint planner keeps its saved strategy; its materialized member has no pinned model.
+  for (const [surface, strategy] of [["planning", "Balanced"], ["member", "Quality"]]) {
+    for (const resolution of ["matched", "stale", "absent"]) {
+      await call("Page.navigate",{url:new URL(`/__webdev-worker?view=coordinator&sprint=${surface}&resolution=${resolution}`,url).href},sessionId);
+      const expected = `Auto - ${strategy}${resolution === "matched" ? " - 6 Sol - Extra high" : ""}`;
+      const expectedLabel = "Model and effort: " + expected;
+      await until(`(${pickerExpr})?.getAttribute("aria-label") === ${JSON.stringify(expectedLabel)} && (${pickerExpr})?.textContent === ${JSON.stringify(expected)}`,
+        `Sprint ${surface} with ${resolution} resolution did not show ${expected}`);
+      await openMenu();
+      const heading = surface === "planning" ? "Default routing strategy" : "Routing strategy";
+      if (!await evaluate(`[...${menuExpr}.querySelectorAll(".mi-h")].some(h=>h.textContent===${JSON.stringify(heading)})`))
+        throw Error(`Sprint ${surface} did not show its strategy menu`);
+      const summary = await evaluate(`${menuExpr}.querySelector("[data-route-full]")?.textContent ?? null`);
+      if (summary !== (resolution === "matched" ? expected : null)) throw Error(`Sprint ${surface} has an incorrect ${resolution} route summary: ${summary}`);
+    }
+  }
+  console.log("Sprint planning and member pickers showed their Auto strategies, included the matching model and effort, and omitted stale and absent selections.");
+  await call("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true},sessionId);
+  await call("Page.navigate",{url:new URL("/__webdev-worker?view=coordinator&long=1",url).href},sessionId);
+  await until(`document.querySelector(".c-route-combined button.sel")?.getAttribute("aria-label")?.includes("An exceptionally long model display name for responsive testing")`,"Long route label missing");
+  const layout = await evaluate(`(() => {const composer=document.querySelector('[aria-label="Task composer"]'); const picker=composer?.querySelector(".c-route-combined button.sel"); const send=composer?.querySelector(".mc-send"); const a=picker?.getBoundingClientRect(), b=send?.getBoundingClientRect(); return {width:document.documentElement.clientWidth, scroll:document.documentElement.scrollWidth, picker:a?.toJSON(), send:b?.toJSON()};})()`);
+  if(!layout.picker || !layout.send || layout.scroll > layout.width || layout.picker.width < 20 || layout.send.width < 20 || layout.picker.right > layout.send.left || layout.send.right > layout.width) throw Error("Narrow composer controls overflow: "+JSON.stringify(layout));
+  await openMenu();
+  await pressAt(itemExpr("Quality"));
+  await until("displayFixture.savedSettings().some(s=>s.coordinator?.strategy==='quality')","Narrow picker did not save Quality");
+  console.log("Narrow long-label composer retained accessible label and usable route and send controls; Quality saved.");
+  // The coordinator dock is one surface: a burst of workers, a long summary and a long queue must not move the field or the
+  // send control, replace the draft or take focus, and the queue stays within its bound.
+  await call("Emulation.setDeviceMetricsOverride",{width:1280,height:800,deviceScaleFactor:1,mobile:false},sessionId);
+  await call("Page.navigate",{url:new URL("/__webdev-worker?view=coordinator&history=3&summary=Editing+the+header",url).href},sessionId);
+  const surfaceExpr="document.querySelector('.task-panel > .dock .dock-surface')";
+  await until(`!!${surfaceExpr}?.querySelector('.ws-team-lead') && !!${surfaceExpr}?.querySelector('textarea')`,"Coordinator dock surface did not render its worker status and field");
+  const dockGeometry=()=>evaluate(`(() => {const s=${surfaceExpr}, r=e=>{const b=e.getBoundingClientRect();return [b.x,b.y,b.width,b.height].map(Math.round).join(",")}, t=s.querySelector("textarea"), q=s.querySelector(".queue");
+    return {field:r(t), send:r(s.querySelector(".mc-send")), draft:t.value, caret:t.selectionStart, focus:document.activeElement===t, queue:q?{h:Math.round(q.getBoundingClientRect().height),rows:q.querySelectorAll(".qrow").length}:null,
+      page:document.documentElement.scrollHeight<=document.documentElement.clientHeight, titles:document.querySelectorAll(".task-panel > .dock [title]").length};})()`);
+  await evaluate(`${surfaceExpr}.querySelector('textarea').focus()`);
+  await call("Input.insertText",{text:"Dock draft"},sessionId);
+  await evaluate(`${surfaceExpr}.querySelector('textarea').setSelectionRange(4,4)`);
+  const dockBefore=await dockGeometry();
+  await evaluate("displayFixture.dock({workers:35, summary:'A long worker summary that does not fit on one line of the dock '.repeat(4), queue:12})");
+  await until(`${surfaceExpr}.querySelectorAll('.queue .qrow').length===12 && /35/.test(${surfaceExpr}.querySelector('.ws-team-all')?.textContent ?? '')`,"Coordinator dock burst did not render");
+  await delay(300);
+  const dockAfter=await dockGeometry();
+  if(dockAfter.field!==dockBefore.field || dockAfter.send!==dockBefore.send || dockAfter.draft!=="Dock draft" || dockAfter.caret!==4 || !dockAfter.focus || !dockAfter.page || dockAfter.titles!==0 || dockAfter.queue.h>150)
+    throw Error("Coordinator dock moved or lost the draft under a burst: "+JSON.stringify({dockBefore,dockAfter}));
+  console.log("Coordinator dock kept its field, send control, draft, caret and focus through a burst of 35 workers, a long summary and 12 queued messages; the queue stayed bounded.");
+  // A scripted machine, never the web bridge, answers confirmed project Push attempts.
+  // These responses test rendering only; the service classifier is exercised separately.
+  await call("Emulation.setDeviceMetricsOverride",{width:1280,height:800,deviceScaleFactor:1,mobile:false},sessionId);
+  for (const [kind, message] of [
+    ["generic", "Git refused this operation. Inspect the checkout in Git; no automatic retry was made."],
+    ["transport", "The remote could not be reached or does not exist. Nothing was pushed. Check the network and the remote's address in Git settings, then try again."],
+    ["auth", "The remote did not accept this machine's credentials. Nothing was pushed. Check your Git login or SSH key for this remote in the terminal (Ctrl+J), then try again."],
+  ]) {
+    await call("Page.navigate",{url:new URL("/__webdev-worker?view=git&case="+kind,url).href},sessionId);
+    const push='document.querySelector(".git-cmd[aria-label=Push]")';
+    await until(`!!${push}`,"Scripted Git page did not render Push");
+    await pressAt(push);
+    await until(`document.body.innerText.includes("Summary of commits being pushed")`,"Push confirmation did not open");
+    if (await evaluate("displayFixture.gitCalls().length") !== 0) throw Error("Push ran before confirmation");
+    await pressAt(`[...document.querySelectorAll('[role=dialog] button, dialog button')].find(e=>e.textContent.trim()==="Push")`);
+    await until(`displayFixture.gitCalls().length===1`,"Confirmed Push did not reach scripted port");
+    await until(`[...document.querySelectorAll("body *")].some(e=>e.children.length===0 && e.textContent?.includes(${JSON.stringify(message)}) && e.getBoundingClientRect().width>0 && e.getBoundingClientRect().height>0)`,"Push diagnosis not visibly rendered: "+kind);
+    const sent=await evaluate("displayFixture.gitCalls()[0]");
+    if(sent.action!=="push" || sent.confirmed!==true || sent.branch!=="dev" || sent.remote!=="origin") throw Error("Unexpected scripted Push: "+JSON.stringify(sent));
+    console.log("Scripted project Push confirmation rendered "+kind+" diagnosis; no Git operation performed.");
+  }
 } finally {
   eventsController.abort();
   ws?.close();

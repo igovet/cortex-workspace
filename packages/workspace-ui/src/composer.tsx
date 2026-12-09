@@ -2,7 +2,7 @@ import { LoadingBar } from "./skeleton";
 import { shortcutKey } from "./markdown-field";
 import { currentModelId, plainChoice, classifiedPlanningFailure, stoppedPlanningComposerText } from "./selectors";
 import { createEffect, createMemo, createRenderEffect, createSignal, createUniqueId, For, on, onCleanup, onMount, Show, untrack, useContext, type Accessor, type JSX } from "solid-js";
-import { capabilityOf, effortLabel, FEATURES, machineDefaults, machineEffort, modelLabel, orderedEfforts, resolveEffort, type Attachment, type AttachmentInput, type Message, type SessionOptions, type TaskSettings, type WorkspaceCommand } from "@cortex/workspace-domain";
+import { capabilityOf, effortLabel, FEATURES, machineDefaults, machineEffort, modelLabel, orderedEfforts, resolveEffort, type Attachment, type AttachmentInput, type Message, type SessionOptions, type Sprint, type TaskSettings, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { attachmentBytes, attachmentFile, attachmentName, attachmentPreview, attachmentRef, exceedsTextLimit, keepBytes, PASTE_ATTACH_CHARS, pastedText, pastedTextFile, prepareTextSubmission, readAttachments, sizeLabel, textAttachmentNote, textAtSelection, wireAttachments } from "./attachments";
 import { autoGrow } from "./autogrow";
 import { answerInputCopy, workspaceCopy } from "./copy";
@@ -20,7 +20,7 @@ import { MarkdownMirror, fenceCompletion, onFenceLine, MIRROR_MAX_CHARS } from "
 import { changesOffered, stale } from "./review-model";
 import { duration, reworkBinding, resumeState, stopLabel, stopTaskBlocked, taskSettings, workingNow, type ComposerMode, type SessionModel } from "./session-model";
 import { PlanningPlace, usePlanningSprint, useTaskRoutes } from "./task-place";
-import { autoOf, resolvedLine, STRATEGIES, strategyLabel, withAuto, withAutoPatch } from "./auto-route";
+import { autoOf, STRATEGIES, strategyLabel, withAuto, withAutoPatch } from "./auto-route";
 
 /** Attached files are uploaded once, as they are added; the draft holds their references until an explicit send or queue action. */
 type PasteOutcome = { name: string; remove?: string } | { text: string; at?: { value: string; start: number; end: number } };
@@ -276,7 +276,7 @@ export function CBar(props: { children: JSX.Element }) {
  * Model, effort, then Settings for access and language: the same choices on a new task and in every composer that calls an
  * engine. `compact` leaves Settings out where only the model and effort apply.
  */
-export function RouteBar(props: { id: string; hint?: string; settings: TaskSettings; onChange: (patch: Partial<TaskSettings>) => void; up?: boolean; combined?: boolean; disabled?: string; compact?: boolean; needs?: WorkspaceCommand["type"]; options?: SessionOptions; auto?: boolean; sprint?: boolean }) {
+export function RouteBar(props: { id: string; hint?: string; settings: TaskSettings; onChange: (patch: Partial<TaskSettings>) => void; up?: boolean; combined?: boolean; disabled?: string; compact?: boolean; needs?: WorkspaceCommand["type"]; options?: SessionOptions; auto?: boolean; sprint?: boolean; resolved?: string[] }) {
   const ws = useWs();
   const options = () => props.options ?? ws.store.state().options;
   const effortsFor = (model: string) => {
@@ -365,16 +365,22 @@ export function RouteBar(props: { id: string; hint?: string; settings: TaskSetti
   const name = (items: readonly { id: string; label: string }[], id: string) => items.length && id ? label(items, id) : ws.store.optionsKnown() ? ws.t("optionUnavailable") : ws.t("optionLoading");
   const modelText = () => auto() ? "Auto" : name(options().models, model());
   const effortText = () => auto() ? strategyLabel(auto()!.strategy) : name(efforts(), effortFor(model()));
+  const routeText = () => [modelText(), effortText(), ...(auto() ? props.resolved ?? [] : [])].join(auto() ? " - " : " · ");
   const hasChoices = () => options().models.length || efforts().length || options().modes.length || options().languages.length;
   const combinedOff = () => props.disabled ?? (props.needs && ws.gate(props.needs) ? ws.t("machineRoute") : undefined)
     ?? (hasChoices() ? undefined : ws.store.optionsKnown() ? ws.t("noOptions") : ws.t("optionLoading"));
   const combinedId = `m-route-${createUniqueId()}`;
   if (props.combined) return <div class="c-route c-route-combined">
-    <button class="sel" type="button" popovertarget={combinedOff() ? undefined : combinedId} aria-disabled={combinedOff() ? "true" : undefined} data-why={combinedOff()} aria-label={`Model and effort: ${modelText()}, ${effortText()}`}>
-      <span class="sel-t"><span data-route-model="">{modelText()}</span> · <span data-route-effort="">{effortText()}</span></span><I n="chevron-down" s={12} />
+    <button class="sel" type="button" popovertarget={combinedOff() ? undefined : combinedId} aria-disabled={combinedOff() ? "true" : undefined} data-why={combinedOff()} aria-label={`Model and effort: ${routeText()}`}>
+      <span class="sel-t"><span data-route-model="">{modelText()}</span>{auto() ? " - " : " · "}<span data-route-effort="">{effortText()}</span><Show when={auto() && props.resolved?.length}>{" - "}{props.resolved!.join(" - ")}</Show></span><I n="chevron-down" s={12} />
     </button>
     <Show when={props.hint}><span class="c-hint" role="status">{props.hint}</span></Show>
-    <Show when={!combinedOff()}><Pop id={combinedId} class={cls()} align={align()} label="Task settings" style={{width: "300px"}}>
+    <Show when={!combinedOff()}><Pop id={combinedId} class={cls()} align={align()} label="Task settings" style={{width: "300px", "max-height": "60vh", "overflow-y": "auto"}}>
+      {/* A narrow selector clips its label; its own open surface repeats the complete trusted route, wrapped, once. */}
+      <Show when={auto() && props.resolved?.length}>
+        <div class="mi-h" data-route-summary="" style={{ "white-space": "normal", "overflow-wrap": "anywhere" }}>Selected route: <span data-route-full="" style={{ color: "var(--fg)" }}>{routeText()}</span></div>
+        <div class="mi-sep"></div>
+      </Show>
       <Show when={options().models.length}>{modelItems()}</Show><Show when={efforts().length && !auto()}>{effortItems()}</Show>{setItems()}
     </Pop></Show>
   </div>;
@@ -1149,11 +1155,18 @@ export function Composer(props: { registerChanges?: (action?: (suggestion?: stri
     ws.dismissRework();
     queueMicrotask(() => { if (shown()) input?.focus(); });
   });
-  const autoLine = () => {
+  const planningSettings = (sprint: Sprint): TaskSettings => {
+    const base = props.model() ? taskSettings(m()) : machineDefaults(ws.machine()).settings;
+    return sprint.settings ? { ...base, ...sprint.settings, coordinator: sprint.settings.coordinator } : base;
+  };
+  const autoResolved = (shownSettings?: TaskSettings) => {
     const view = props.model()?.view, r = view?.task.coordinatorResolution;
-    if (!view || !r) return null;
+    const settings = view && autoOf(shownSettings ?? taskSettings(m()));
+    if (!view || !r || !settings || r.mode !== "auto" || r.strategy !== settings.strategy || r.adaptiveEscalation !== settings.adaptiveEscalation) return [];
+    const s = r.resolution?.selection;
     const catalogue = view.machine.config.catalogue as Record<string, { models: { id: string; label: string }[] } | undefined>;
-    return resolvedLine(r, (engine, id) => (engine ? catalogue[engine]?.models.find(x => x.id === id)?.label : undefined) ?? id);
+    const model = s?.engine && s.model ? catalogue[s.engine]?.models.find(x => x.id === s.model)?.label : undefined;
+    return [model, s?.effort ? effortLabel(s.effort) : undefined].filter((value): value is string => !!value);
   };
   const [stagedText, setStagedText] = taskTextStage(ws);
   createEffect(() => {
@@ -1188,26 +1201,25 @@ export function Composer(props: { registerChanges?: (action?: (suggestion?: stri
         </div>}</Show>}</For>
       </div>
     </Show>;
+  // One pinned surface: the queue on top (it grows upward, within its own bounded scroll), then the one-line worker status
+  // with Plan and the team, then the field and its bar. Nothing that changes on its own sits below a control, so new queue
+  // rows, longer summaries or larger counts never move the field, its bar or the team actions.
+  const head = () => <>{queue()}{props.team}</>;
   return <>
-    <Show when={!planning()}>{props.team}</Show>
-    <Show when={folded()}>{queue()}</Show>
-    <Show when={planning()}>{props.team}</Show>
-    <Show when={!folded()} fallback={<div class="mc-fold"><button type="button" class="btn btn-line" onClick={() => { setOpened(true); queueMicrotask(() => input?.focus()); }}>Send a separate message to the {planning() ? "planner" : "coordinator"}</button></div>}>
+    <Show when={!folded()} fallback={<div class="dock-surface mc-fold-surface" role="group" aria-label="Task composer">{head()}<div class="mc-fold"><button type="button" class="btn btn-line" onClick={() => { setOpened(true); queueMicrotask(() => input?.focus()); }}>Send a separate message to the {planning() ? "planner" : "coordinator"}</button></div></div>}>
       <Show when={!planning() && mode() === "draft"}><RequestStatus text={ws.store.pendingTask("start_task", id()) ? REQUESTING.start_task : undefined} /></Show>
       <Show when={reworkError()}><div class="mc-effect st-bad" role="alert">{reworkError()}</div></Show>
-      {/* Once Auto has resolved the coordinator, the chat says which model and effort it picked; it follows a later escalation. */}
-      <Show when={!planning() && props.model() && autoLine()}>{line => <div class="mc-effect faint" role="status" data-auto-resolved=""><I n="cpu" s={12} /> {line()}</div>}</Show>
-      <MessageComposer group="Task composer" leading={queue()} label={changeDraft() ? "What should change" : planning() ? "Message the planner" : "Message"}
+      <MessageComposer group="Task composer" class="dock-surface" leading={head()} label={changeDraft() ? "What should change" : planning() ? "Message the planner" : "Message"}
         pasteTarget={planning() ? undefined : pasteTargetForTask(props.model()?.view)}
         extra={<Show when={changeDraft()}><button type="button" class="btn btn-line btn-sm" disabled={sending()} onClick={() => { setChange(undefined); input?.focus(); }}>Cancel</button></Show>} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
         suggest={{ projectId: planning()?.projectId ?? m().view.project.id, taskId: props.model()?.view.id, commands: props.model() ? commands : undefined, skills: true }}
         effect={control()?.icon === "stop" ? undefined : effect()} off={readOnly()} attachOff={mode() === "stopping" ? STOPPING : undefined} voiceOff={mode() === "stopping" ? STOPPING : undefined}
         draft={{ shown: local.hasDraft(), warning: local.warning() ? ws.t("textDraftStorageUnavailable") : undefined, discard: () => local.set("") }}
         inputRef={el => { input = el; }}
-        route={<Show when={planning()} fallback={<RouteBar id="task" up combined auto needs="set_task_settings" settings={taskSettings(m())} hint={nextTurn() && mode() === "live" ? "Applies from the next turn" : undefined} disabled={readOnly() || mode() === "stopping" ? "Unavailable for this task now" : undefined}
+        route={<Show when={planning()} fallback={<RouteBar id="task" up combined auto resolved={autoResolved()} needs="set_task_settings" settings={taskSettings(m())} hint={nextTurn() && mode() === "live" ? "Applies from the next turn" : undefined} disabled={readOnly() || mode() === "stopping" ? "Unavailable for this task now" : undefined}
           onChange={settings => { setNextTurn(true); void ws.run({ type: "set_task_settings", taskId: id(), settings: { ...taskSettings(m()), ...settings } }); }} />}>{s =>
           // The planner's model is the sprint's, changed for the planning task and every later planning pass at once.
-          <RouteBar id="task" up combined needs="set_sprint_settings" settings={props.model() ? taskSettings(m()) : { ...machineDefaults(ws.machine()).settings, ...s().settings }} disabled={(props.model() && readOnly()) || mode() === "stopping" ? "Unavailable for planning now" : undefined}
+          <RouteBar id="task" up combined auto sprint resolved={autoResolved(planningSettings(s()))} needs="set_sprint_settings" settings={planningSettings(s())} disabled={(props.model() && readOnly()) || mode() === "stopping" ? "Unavailable for planning now" : undefined}
             onChange={settings => ws.run({ type: "set_sprint_settings", sprintId: s().id, settings })} />}</Show>}
         delivery={<Show when={mode() === "live" && !planning() && !changeDraft()}><Delivery value={delivery()} onChange={setDelivery} off={ws.gate("send_message")} /></Show>}
         send={control() ? { label: control()!.label, needs: control()!.needs, why: control()!.why, go: control()!.go, run: { icon: control()!.icon, hint: control()!.effect } }

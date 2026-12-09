@@ -147,7 +147,7 @@ slint::slint! {
 /// The scene a run opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scene {
-    /// The shared Concept E window as the desktop client builds it today.
+    /// The desktop shell frame, the app's default view.
     Shell,
     /// The spike window with the recommended title band and a short list.
     Band,
@@ -169,15 +169,27 @@ pub struct Options {
     pub settle_ms: u64,
     /// Save a PNG snapshot of the window here once it has been drawn.
     pub snapshot: Option<PathBuf>,
+    /// When the snapshot is taken, in milliseconds after the first frame (400 by default).
+    pub snapshot_at_ms: u64,
     /// Print winit events that matter for window management on stderr.
     pub log_events: bool,
-    /// Resize the shared Concept E window from its edges through a winit event filter.
+    /// Resize the frameless shell window from its edges through a winit event filter.
     pub edge_workaround: bool,
     /// Keep the native frame (decorations) instead of the frameless title band.
     pub framed: bool,
     /// Without input devices: maximize, restore, minimize through the window API on a
     /// schedule and log the compositor's answer, then quit.
     pub window_ops: bool,
+    /// The shell's Workspace service socket (`--service-socket PATH`); the compiled
+    /// channel's socket when absent.
+    pub service_socket: Option<PathBuf>,
+    /// The shell's client data directory (`--data-dir PATH`); the channel's user data
+    /// directory when absent.
+    pub data_dir: Option<PathBuf>,
+    /// The light palette (`--light`); the shell starts dark otherwise.
+    pub light: bool,
+    /// The shell's logical window size (`--size 1280x800`); its preferred size otherwise.
+    pub size: Option<(f32, f32)>,
 }
 
 impl Options {
@@ -188,10 +200,15 @@ impl Options {
             measure_seconds: None,
             settle_ms: 1000,
             snapshot: None,
+            snapshot_at_ms: 400,
             log_events: false,
             edge_workaround: true,
             framed: false,
             window_ops: false,
+            service_socket: None,
+            data_dir: None,
+            light: false,
+            size: None,
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -224,6 +241,23 @@ impl Options {
                 "--no-edge-workaround" => options.edge_workaround = false,
                 "--framed" => options.framed = true,
                 "--window-ops" => options.window_ops = true,
+                "--service-socket" => {
+                    options.service_socket = Some(PathBuf::from(value("--service-socket")?));
+                }
+                "--data-dir" => options.data_dir = Some(PathBuf::from(value("--data-dir")?)),
+                "--light" => options.light = true,
+                "--size" => {
+                    let size = value("--size")?;
+                    let parsed = size
+                        .split_once('x')
+                        .and_then(|(w, h)| Some((w.parse::<f32>().ok()?, h.parse::<f32>().ok()?)))
+                        .filter(|(w, h)| *w > 0.0 && *h > 0.0);
+                    options.size = Some(parsed.ok_or_else(|| format!("bad size {size}"))?);
+                }
+                "--snapshot-at-ms" => {
+                    let ms = value("--snapshot-at-ms")?;
+                    options.snapshot_at_ms = ms.parse().map_err(|_| format!("bad ms {ms}"))?;
+                }
                 other => return Err(format!("unknown argument {other}")),
             }
         }
@@ -501,7 +535,7 @@ pub fn start_measurement<W: ComponentHandle + 'static>(
     component: &W,
     seconds: Option<f64>,
     settle_ms: u64,
-    snapshot: Option<PathBuf>,
+    snapshot: Option<(PathBuf, u64)>,
     on_window_start: impl Fn() + 'static,
 ) {
     let window_weak = component.as_weak();
@@ -519,8 +553,8 @@ pub fn start_measurement<W: ComponentHandle + 'static>(
                 return;
             };
             let since_done = done.elapsed();
-            if let Some(path) = snapshot.as_ref() {
-                if !snapshot_done.get() && since_done >= Duration::from_millis(400) {
+            if let Some((path, at_ms)) = snapshot.as_ref() {
+                if !snapshot_done.get() && since_done >= Duration::from_millis(*at_ms) {
                     snapshot_done.set(true);
                     match window_weak.upgrade().map(|w| w.window().take_snapshot()) {
                         Some(Ok(buffer)) => {
@@ -859,5 +893,24 @@ mod tests {
         assert_eq!(options.scene, Scene::List);
         assert_eq!(options.measure_seconds, Some(5.0));
         assert!(Options::parse(["--scene".to_string(), "nope".to_string()]).is_err());
+    }
+
+    #[test]
+    fn options_parse_the_shell_endpoint_and_theme() {
+        let options = Options::parse(
+            ["--service-socket", "/run/x/service.sock", "--data-dir", "/d", "--light"].map(String::from),
+        )
+        .expect("valid options");
+        assert_eq!(options.scene, Scene::Shell);
+        assert_eq!(options.service_socket, Some(PathBuf::from("/run/x/service.sock")));
+        assert_eq!(options.data_dir, Some(PathBuf::from("/d")));
+        assert!(options.light);
+        assert!(Options::parse(["--service-socket".to_string()]).is_err());
+        let options = Options::parse(["--size", "390x844", "--snapshot-at-ms", "2000"].map(String::from))
+            .expect("valid options");
+        assert_eq!(options.size, Some((390.0, 844.0)));
+        assert_eq!(options.snapshot_at_ms, 2000);
+        assert!(Options::parse(["--size", "wide"].map(String::from)).is_err());
+        assert!(Options::parse(["--size", "0x10"].map(String::from)).is_err());
     }
 }

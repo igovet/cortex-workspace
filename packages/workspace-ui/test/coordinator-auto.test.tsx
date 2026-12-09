@@ -141,9 +141,95 @@ describe("what the chat says Auto picked", () => {
     const pending: CoordinatorResolution = { mode: "auto", strategy: "fast", adaptiveEscalation: false, resolution: null, escalations: [] };
     expect(resolvedLine(pending, model)).toBeNull();
   });
-  it("shows the line above the composer of an Auto task once it is resolved", async () => {
+  it("shows the resolved route in the picker without a duplicate line", async () => {
     const { root } = await open(world(AUTO, recorded));
-    await vi.waitFor(() => expect(root.querySelector("[data-auto-resolved]")?.textContent).toContain("Auto (Balanced) is using 6 Sol, Extra high"));
+    const picker = root.querySelector<HTMLButtonElement>('.c-route-combined button.sel')!;
+    expect(picker.textContent).toContain("Auto - Balanced - 6 Sol - Extra high");
+    expect(picker.getAttribute("aria-label")).toContain("Auto - Balanced - 6 Sol - Extra high");
+    // The full route is the accessible name; the owner reads no native hover popup.
+    expect(picker.hasAttribute("title")).toBe(false);
+    expect(root.querySelector("[data-auto-resolved]")).toBeNull();
+  });
+  it("repeats the complete route once, wrapped, at the top of the selector's own open surface", async () => {
+    const { root } = await open(world(AUTO, recorded));
+    const summaries = menu(root).querySelectorAll<HTMLElement>("[data-route-summary]");
+    expect(summaries).toHaveLength(1);
+    expect(summaries[0].querySelector("[data-route-full]")?.textContent).toBe("Auto - Balanced - 6 Sol - Extra high");
+    expect(summaries[0].style.whiteSpace).toBe("normal");
+    expect(summaries[0].style.overflowWrap).toBe("anywhere");
+    // It leads the surface, is not an option and is not reached by arrow keys; the button keeps the same full name.
+    expect(menu(root).firstElementChild).toBe(summaries[0]);
+    expect(summaries[0].closest('[role="menuitem"]')).toBeNull();
+    expect(summaries[0].querySelector("button, [tabindex]")).toBeNull();
+    const picker = root.querySelector<HTMLButtonElement>(".c-route-combined button.sel")!;
+    expect(picker.getAttribute("popovertarget")).toBe(menu(root).id);
+    expect(picker.getAttribute("aria-label")).toBe("Model and effort: Auto - Balanced - 6 Sol - Extra high");
+    // No separate line above the dock repeats it.
+    expect(root.textContent!.split("6 Sol - Extra high").length - 1).toBe(2);
+  });
+  it("shows no route summary and no guessed model before a resolution arrives", async () => {
+    const { root } = await open(world(AUTO));
+    expect(menu(root).querySelector("[data-route-summary]")).toBeNull();
+    const picker = root.querySelector<HTMLButtonElement>(".c-route-combined button.sel")!;
+    expect(picker.textContent).toBe("Auto - Balanced");
+    expect(picker.getAttribute("aria-label")).toBe("Model and effort: Auto - Balanced");
+  });
+  it("shows the inherited Auto strategy when a sprint member has no pinned model", async () => {
+    const state = world({ ...AUTO, model: "", effort: "",
+      coordinator: { mode: "auto", strategy: "quality", adaptiveEscalation: false } });
+    state.tasks[0].sprintId = "sp";
+    state.sprints = [{ id: "sp", projectId: "p", description: "Sprint", runMode: "manual", targetBranch: null,
+      planning: "created", conversation: [], plan: null, materializedVersion: 1, taskIds: ["t"], queueState: "idle", pauseReason: null }];
+    const { root } = await open(state);
+    expect(root.querySelector(".c-route-combined button.sel")?.textContent).toBe("Auto - Quality");
+  });
+  it("shows no route summary for a manual task", async () => {
+    const { root } = await open(world(MANUAL, recorded));
+    expect(menu(root).querySelector("[data-route-summary]")).toBeNull();
+  });
+  it("keeps a long route complete in the open surface", async () => {
+    const state = world(AUTO, recorded);
+    const long = "Extremely long model label that never fits a phone-width selector ".repeat(3).trim();
+    state.machines[0].config.catalogue[CODEX].models = state.machines[0].config.catalogue[CODEX].models.map(m => m.id === "gpt-6-sol" ? { ...m, label: long } : m);
+    const { root } = await open(state);
+    expect(menu(root).querySelector("[data-route-full]")?.textContent).toBe(`Auto - Balanced - ${long} - Extra high`);
+  });
+  // Escape and focus return use the browser's native popover, which jsdom lacks; the private browser loop checks them.
+  it("keeps the same selector and draft field when a resolution arrives, adding no line outside the selector", async () => {
+    const { root, s } = await open(world(AUTO));
+    const picker = root.querySelector<HTMLButtonElement>(".c-route-combined button.sel")!;
+    const field = root.querySelector<HTMLTextAreaElement>(".task-panel > .dock textarea");
+    s.emit(projection("2", world(AUTO, recorded)));
+    await vi.waitFor(() => expect(root.querySelector(".c-route-combined button.sel")?.textContent).toBe("Auto - Balanced - 6 Sol - Extra high"));
+    expect(root.querySelector(".c-route-combined button.sel")).toBe(picker);
+    expect(root.querySelector(".task-panel > .dock textarea")).toBe(field);
+    expect(picker.getAttribute("aria-label")).toBe("Model and effort: Auto - Balanced - 6 Sol - Extra high");
+    expect(root.querySelector("[data-auto-resolved]")).toBeNull();
+    expect(root.querySelector(".task-panel > .dock")!.textContent).not.toContain(" is using ");
+  });
+  it("updates the picker when a new resolution arrives", async () => {
+    const { root, s } = await open(world(AUTO, recorded));
+    const next = { ...recorded, resolution: { ...recorded.resolution, selection: { ...recorded.resolution.selection, model: "gpt-6-luna", effort: "high" } } };
+    s.emit(projection("2", world(AUTO, next)));
+    await vi.waitFor(() => expect(root.querySelector(".c-route-combined button.sel")?.textContent).toBe("Auto - Balanced - 6 Luna - High"));
+  });
+  it("omits a missing model label without exposing its ID", async () => {
+    const state = world(AUTO, recorded);
+    state.machines[0].config.catalogue[CODEX].models = state.machines[0].config.catalogue[CODEX].models.filter(m => m.id !== "gpt-6-sol");
+    const { root } = await open(state);
+    const text = root.querySelector(".c-route-combined button.sel")!.textContent!;
+    expect(text).toContain("Auto - Balanced - Extra high");
+    expect(text).not.toContain("gpt-6-sol");
+  });
+  it("omits a missing effort", async () => {
+    const missing = { ...recorded, resolution: { ...recorded.resolution, selection: { ...recorded.resolution.selection, effort: null } } };
+    const { root } = await open(world(AUTO, missing));
+    expect(root.querySelector(".c-route-combined button.sel")!.textContent).toBe("Auto - Balanced - 6 Sol");
+  });
+  it("does not reuse a resolution for a different strategy", async () => {
+    const { root } = await open(world({ ...AUTO, coordinator: { ...AUTO.coordinator!, strategy: "fast" } }, recorded));
+    expect(root.querySelector(".c-route-combined button.sel")?.textContent).toContain("Auto - Fast");
+    expect(root.querySelector(".c-route-combined button.sel")?.textContent).not.toContain("6 Sol");
   });
 });
 

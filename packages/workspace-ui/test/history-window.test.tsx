@@ -53,6 +53,70 @@ it("mounts only a window and reveals an offscreen match by identity", async () =
   } finally { dispose(); }
 });
 
+it("places following rows before paint when an observed row exceeds its estimate", () => {
+  let notify!: ResizeObserverCallback;
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: ResizeObserverCallback) { notify = callback; }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  const dispose = render(() => {
+    let box!: HTMLDivElement;
+    const windowed = createHistoryWindow(() => ["first", "second"], () => box);
+    return <div ref={box}><windowed.Feed onMeasure={() => {}}>{id => <p>{id}</p>}</windowed.Feed></div>;
+  }, document.body);
+  try {
+    const first = document.querySelector<HTMLElement>('[data-history-row="first"]')!;
+    const second = document.querySelector<HTMLElement>('[data-history-row="second"]')!;
+    expect(second.style.top).toBe("96px");
+    notify([{ target: first, borderBoxSize: [{ blockSize: 240 }] } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+    expect(second.style.top).toBe("240px");
+  } finally { dispose(); }
+});
+
+it("coalesces repeated resize batches into one follow synchronization", async () => {
+  let notify!: ResizeObserverCallback;
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: ResizeObserverCallback) { notify = callback; }
+    observe() {} unobserve() {} disconnect() {}
+  });
+  const sync = vi.fn();
+  const dispose = render(() => {
+    let box!: HTMLDivElement;
+    const windowed = createHistoryWindow(() => ["first", "second"], () => box);
+    return <div ref={box}><windowed.Feed onMeasure={sync}>{id => <p>{id}</p>}</windowed.Feed></div>;
+  }, document.body);
+  try {
+    await Promise.resolve();
+    const first = document.querySelector<HTMLElement>('[data-history-row="first"]')!;
+    const event = (height: number) => [{ target: first, borderBoxSize: [{ blockSize: height }] } as unknown as ResizeObserverEntry];
+    notify(event(240), {} as ResizeObserver);
+    notify(event(260), {} as ResizeObserver);
+    expect(sync).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect(document.querySelector<HTMLElement>('[data-history-row="second"]')!.style.top).toBe("260px");
+  } finally { dispose(); }
+});
+
+it("measures newly mounted rows before a later observer delivery", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  const bounds = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    return { height: this.dataset.historyRow === "first" ? 240 : 96, top: 0 } as DOMRect;
+  });
+  const dispose = render(() => {
+    let box!: HTMLDivElement;
+    const windowed = createHistoryWindow(() => ["first", "second"], () => box);
+    return <div ref={box}><windowed.Feed onMeasure={() => {}}>{id => <p>{id}</p>}</windowed.Feed></div>;
+  }, document.body);
+  try {
+    expect(document.querySelector<HTMLElement>('[data-history-row="second"]')!.style.top).toBe("96px");
+    await Promise.resolve();
+    expect(document.querySelector<HTMLElement>('[data-history-row="second"]')!.style.top).toBe("240px");
+  } finally { dispose(); bounds.mockRestore(); }
+});
+
 it("keeps a bounded scroll bookmark with its row-relative offset", () => {
   const scope = {};
   for (let i = 0; i < 129; i++) saveHistoryPosition(scope, `test-${i}`, { id: `row-${i}`, offset: i + .5 });

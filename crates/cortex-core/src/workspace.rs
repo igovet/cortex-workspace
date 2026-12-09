@@ -176,7 +176,7 @@ pub(crate) fn record_verification_conversation_start_tx(
     Ok(())
 }
 
-fn record_conversation_update_tx(
+pub(crate) fn record_conversation_update_tx(
     db: &rusqlite::Connection,
     task: &str,
     update: &Value,
@@ -443,6 +443,28 @@ pub enum NativeExecutionPolicy {
     PausedPullResolver,
 }
 
+/// A runtime-selected batch of independent sprint drafts. This authority is
+/// supplied by the guarded Workspace queue and never decoded from a command.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SprintParallelStart {
+    pub sprint_id: String,
+    pub batch_id: String,
+    pub members: Vec<String>,
+    pub cohort: Option<SprintCheckoutCohort>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SprintCheckoutCohort {
+    pub id: String,
+    pub members: Vec<String>,
+    pub branch: String,
+    pub head: String,
+}
+
+pub fn observe_sprint_checkout_base(root: &std::path::Path) -> Option<(String, String)> {
+    worktrees::observe_sprint_checkout_base(root).ok()
+}
+
 fn start_digest(
     command: &Value,
     client: Option<(&str, &Value)>,
@@ -509,7 +531,29 @@ pub fn start_native_input_with_policy(
     policy: Option<NativeExecutionPolicy>,
 ) -> CoreResult<Value> {
     admit_native_start(
-        store, project, actor, command, client, capture, policy, None, None,
+        store, project, actor, command, client, capture, policy, None, None, None,
+    )
+}
+
+pub fn start_native_sprint_member(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    command: &Value,
+    policy: Option<NativeExecutionPolicy>,
+    parallel: &SprintParallelStart,
+) -> CoreResult<Value> {
+    admit_native_start(
+        store,
+        project,
+        actor,
+        command,
+        None,
+        None,
+        policy,
+        None,
+        None,
+        Some(parallel),
     )
 }
 
@@ -584,7 +628,7 @@ pub fn start_native_rework(
         return start_worktree(store, project, actor, &command, machine_root, rework);
     }
     admit_native_start(
-        store, project, actor, &command, None, None, None, None, rework,
+        store, project, actor, &command, None, None, None, None, rework, None,
     )
 }
 
@@ -622,7 +666,65 @@ pub fn start_native_worktree_with_policy(
         None,
         policy,
         isolated_sprint,
+        None,
     )
+}
+
+/// Admit a parallel-planning member into its witnessed shared sprint checkout.
+pub fn start_native_shared_sprint_member(
+    store: &Store,
+    project: &str,
+    actor: &str,
+    command: &Value,
+    machine_root: &std::path::Path,
+    policy: Option<NativeExecutionPolicy>,
+    parallel: &SprintParallelStart,
+) -> CoreResult<Value> {
+    start_worktree_with(
+        store,
+        project,
+        actor,
+        command,
+        machine_root,
+        None,
+        policy,
+        false,
+        Some(parallel),
+    )
+}
+
+fn require_sprint_peer_stage(
+    db: &rusqlite::Connection,
+    project: &str,
+    batch: &SprintParallelStart,
+) -> CoreResult<()> {
+    if batch.cohort.is_some()
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events ev JOIN runtime_tasks rt USING(task_id)
+                 JOIN workspace_executions x ON x.runtime_task_id=rt.task_id
+                 JOIN workspace_tasks d ON d.execution_id=x.execution_id AND d.task_id=x.task_id
+                 WHERE d.project_id=?1 AND ev.type='SPRINT_PARALLEL_ADMITTED' AND ev.actor='runtime'
+                   AND json_extract(ev.payload_json,'$.batch_id')=?2
+                   AND rt.state NOT IN ('CREATED','PLANNING','PLAN_READY','EXECUTING'))",
+            (project, &batch.batch_id),
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return refuse("stale_sprint_selection");
+    }
+    Ok(())
+}
+
+fn parallel_start_digest(
+    digest: String,
+    parallel: Option<&SprintParallelStart>,
+) -> CoreResult<String> {
+    match parallel {
+        Some(batch) => Ok(crate::digest(&serde_json::to_vec(
+            &json!({"startDigest":digest,"sprintParallel":batch}),
+        )?)),
+        None => Ok(digest),
+    }
 }
 
 fn start_worktree(
@@ -642,6 +744,7 @@ fn start_worktree(
         rework,
         None,
         false,
+        None,
     )
 }
 
@@ -654,6 +757,7 @@ fn start_worktree_with(
     rework: Option<StartRework<'_>>,
     policy: Option<NativeExecutionPolicy>,
     isolated_sprint: bool,
+    parallel: Option<&SprintParallelStart>,
 ) -> CoreResult<Value> {
     workspace_protocol::validate("Command", command)
         .map_err(|_| CoreError::Refused("invalid_workspace_request"))?;
@@ -674,6 +778,7 @@ fn start_worktree_with(
         Some(r) => start_rework_digest(r.request)?,
         None => start_digest(command, None, None, policy)?,
     };
+    let digest = parallel_start_digest(digest, parallel)?;
     let replay = store.read(|db| {
         let authorized: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_projects WHERE project_id=? AND project_root=? AND activated_by=?)",
@@ -693,6 +798,9 @@ fn start_worktree_with(
                 return refuse("payload_conflict");
             }
             return Ok(Some(serde_json::from_str::<Value>(&encoded)?));
+        }
+        if let Some(batch) = parallel {
+            require_sprint_peer_stage(db, project, batch)?;
         }
         crate::deliverables::ready(store, db, project, draft)?
             .map_err(|issue| CoreError::Refused(issue.code))?;
@@ -774,7 +882,7 @@ fn start_worktree_with(
                     }
                     worktrees::save_plan(store, project, actor, request, &plan)?;
                     worktrees::save_witness(store, project, actor, request, &witness)?;
-                    return admit_native_start(
+                    let result = admit_native_start(
                         store,
                         project,
                         actor,
@@ -784,7 +892,21 @@ fn start_worktree_with(
                         policy,
                         Some((&plan, &witness, None)),
                         rework,
+                        parallel,
                     );
+                    if matches!(&result, Err(error) if error.code() == "stale_sprint_selection") {
+                        // This admission only observed a previously bound
+                        // shared worktree. No external effect needs recovery.
+                        worktrees::mark(
+                            store,
+                            project,
+                            actor,
+                            request,
+                            "failed-known",
+                            "stale_sprint_selection",
+                        )?;
+                    }
+                    return result;
                 }
             }
             let (plan_key, plan_title) = match &shared {
@@ -852,6 +974,7 @@ fn start_worktree_with(
         policy,
         Some((&plan, &witness, provision_ms)),
         rework,
+        parallel,
     )
 }
 
@@ -866,6 +989,7 @@ fn admit_native_start(
     policy: Option<NativeExecutionPolicy>,
     worktree: Option<(&worktrees::Worktree, &worktrees::Witness, Option<u64>)>,
     rework: Option<StartRework<'_>>,
+    parallel: Option<&SprintParallelStart>,
 ) -> CoreResult<Value> {
     workspace_protocol::validate("Command", command)
         .map_err(|_| CoreError::Refused("invalid_workspace_request"))?;
@@ -886,6 +1010,28 @@ fn admit_native_start(
         Some(r) => start_rework_digest(r.request)?,
         None => start_digest(command, client, capture, policy)?,
     };
+    let digest = parallel_start_digest(digest, parallel)?;
+    let derived_parallel = match (parallel, worktree) {
+        (Some(batch), Some((plan, witness, _)))
+            if batch.cohort.is_none()
+                && batch.members.first().is_some_and(|first| first == draft) =>
+        {
+            plan.verify(store.key().checkout_root(), witness)?;
+            observe_sprint_checkout_base(&plan.path)
+                .filter(|(branch, _)| branch == &plan.branch)
+                .map(|(branch, head)| SprintParallelStart {
+                    cohort: Some(SprintCheckoutCohort {
+                        id: batch.batch_id.clone(),
+                        members: batch.members.clone(),
+                        branch,
+                        head,
+                    }),
+                    ..batch.clone()
+                })
+        }
+        _ => None,
+    };
+    let parallel = derived_parallel.as_ref().or(parallel);
     store.write(|db| {
         let binding: Option<(String,String)> = db.query_row(
             "SELECT project_root,activated_by FROM workspace_projects WHERE project_id=?",
@@ -947,6 +1093,23 @@ fn admit_native_start(
                 worktrees::check_project_branch(store.key().checkout_root(), branch)?;
             }
         }
+        if let Some(batch) = parallel {
+            let selected_checkout = if worktree.is_some() {
+                options["sprintWorktree"]["sprintId"] == batch.sprint_id
+                    && batch.cohort.as_ref().is_none_or(|cohort| {
+                        worktree.is_some_and(|(plan, _, _)| plan.branch == cohort.branch)
+                    })
+            } else {
+                options["checkout"]["kind"].as_str().is_none_or(|kind| kind == "main")
+            };
+            if !selected_checkout || rework.is_some() || client.is_some()
+                || !batch.members.iter().any(|member| member == draft)
+                || !(2..=4).contains(&batch.members.len())
+            {
+                return refuse("sprint_parallel_start_invalid");
+            }
+            require_sprint_peer_stage(db, project, batch)?;
+        }
         let task = format!("t_{}",uuid::Uuid::new_v4().simple());
         // Start does not hold the whole checkout: structured writers are
         // admitted by their effective write scope and fenced at the effect.
@@ -979,6 +1142,11 @@ fn admit_native_start(
         crate::routing::snapshot_tx(db, &task, store.key().checkout_root())?;
         crate::lifecycle::event_tx(db,&task,"TASK_STATE_CHANGED",json!({"previous":"CREATED","state":"PLANNING"}))?;
         crate::lifecycle::event_tx(db,&task,"NATIVE_START_ADMITTED",json!({"draft":draft,"request":request,"goal":goal,"options":event_options}))?;
+        if let Some(batch) = parallel {
+            crate::lifecycle::event_tx(
+                db, &task, "SPRINT_PARALLEL_ADMITTED", serde_json::to_value(batch)?,
+            )?;
+        }
         if !inputs.is_empty() {
             crate::lifecycle::event_tx(db, &task, "SPRINT_INPUTS_BOUND", json!({"revision":0,"inputs":inputs}))?;
         }

@@ -1,5 +1,11 @@
 [
   {
+    "name": "external_job_poll_checkpoints",
+    "type": "table",
+    "tbl_name": "external_job_poll_checkpoints",
+    "sql": "CREATE TABLE external_job_poll_checkpoints (\n event_id INTEGER PRIMARY KEY REFERENCES runtime_events(id) ON DELETE CASCADE,\n generation INTEGER NOT NULL,\n observed_at_ms INTEGER NOT NULL,\n next_probe_ms INTEGER NOT NULL\n)"
+  },
+  {
     "name": "runtime_open_commands_update_collision",
     "type": "trigger",
     "tbl_name": "runtime_events",

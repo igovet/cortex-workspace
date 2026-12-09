@@ -88,6 +88,29 @@ pub(super) async fn wait_open(store: &Store) -> Value {
     .await
 }
 
+pub(super) async fn running_checkpoint(store: &Store, wait: &Value) -> Value {
+    until(
+        "no durable checkpoint for an unchanged running observation",
+        || {
+            store
+                .read(|db| {
+                    Ok(cortex_core::lifecycle::waits::projection_tx(
+                        db,
+                        wait["task_id"].as_str().unwrap(),
+                    )?
+                    .into_iter()
+                    .find(|candidate| {
+                        candidate["wait_id"] == wait["wait_id"]
+                            && candidate["last_observation"]["state"] == "running"
+                            && candidate["poll_generation"].as_i64().unwrap_or(0) >= 1
+                    }))
+                })
+                .unwrap()
+        },
+    )
+    .await
+}
+
 async fn pending_observation(store: &Store, wait: &Value, reason: &str) {
     until("no exact pending observation", || {
         rows(store, "WORKER_WAIT_CHANGED")
@@ -111,6 +134,17 @@ pub(super) async fn finish_in_session(fixture: &Fixture, store: &Store, scenario
     assert!(rows(store, "WORKER_CONTINUATION_STARTED").is_empty());
     let expected = match scenario {
         "external-job-wait-success" => {
+            let retained = running_checkpoint(store, &wait).await;
+            let events = rows(store, "WORKER_WAIT_CHANGED");
+            assert_eq!(events.len(), 2, "opening and first running only");
+            assert!(
+                retained["last_observation"]["observed_at_ms"]
+                    .as_i64()
+                    .unwrap()
+                    > events[1]["last_observation"]["observed_at_ms"]
+                        .as_i64()
+                        .unwrap()
+            );
             update(&file, &job(RUN, "success").to_string());
             "success"
         }
@@ -236,11 +270,19 @@ pub(super) async fn assert_restarted(fixture: &Fixture, store: &Store, wait: &Va
         "attempt_id",
         "engine_session_ref",
         "job",
+        "deadline_ms",
     ] {
         assert_eq!(recovered[field], wait[field], "recovery replaced {field}");
     }
     assert!(recovered["external_job_outcome"].is_null());
     assert!(recovered["next_probe_ms"].is_null());
+    assert_eq!(recovered["last_observation"]["state"], "running");
+    assert!(
+        recovered["last_observation"]["observed_at_ms"]
+            .as_i64()
+            .unwrap()
+            >= wait["last_observation"]["observed_at_ms"].as_i64().unwrap()
+    );
     tokio::time::sleep(Duration::from_millis(2250)).await;
     assert_not_delivered(fixture, store, wait);
 }

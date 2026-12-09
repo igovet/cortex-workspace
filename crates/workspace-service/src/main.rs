@@ -108,7 +108,11 @@ async fn run() -> std::io::Result<()> {
     let extraction = DevExtraction::from_env()?;
     let docker = preflight_mode(&args, extraction.is_some())?;
     let marketplace = matches!(docker, DockerProbe::MarketplaceQualification);
+    let seeded_native = matches!(docker, DockerProbe::SeededNative);
     let checkout = runtime_root(PathBuf::from(&args[1]), extraction.as_ref())?;
+    if seeded_native && !checkout.join(".git").exists() {
+        return Err(std::io::Error::other("explicit_checkout_required"));
+    }
     // Workers of a test-first baseline node run the runtime's assertion helper from here.
     cortex_core::assignment_brief::set_runtime_root(checkout.clone());
     let mut launch = LaunchSpec::native(checkout)?;
@@ -123,7 +127,9 @@ async fn run() -> std::io::Result<()> {
     workspace_service::service_tmp::adopt(&config.state_dir)?;
     // The owner's tool search path: read from their shell in the background, never
     // blocking or failing start.
-    workspace_service::tool_path::start(&config.state_dir);
+    if !seeded_native {
+        workspace_service::tool_path::start(&config.state_dir);
+    }
     if let Some(extraction) = &extraction {
         if marketplace || std::env::var_os("CORTEX_WORKSPACE_QUALIFICATION_VERIFIER").is_some() {
             // This also checks the exact extracted Dev binary and the launcher's
@@ -153,41 +159,44 @@ async fn run() -> std::io::Result<()> {
                 .map_err(|e| std::io::Error::other(e.code()))?;
         workspace_service::store_locations::configure(&environment.state)
             .map_err(|e| std::io::Error::other(e.code()))?;
-        // Route selections renew the authenticated plan and credit evidence they find
-        // due with this reader, independently of the Settings screen.
-        let renewal = Renewal(
-            workspace_service::native_routes::credit_renewal::bind_service(&config)
-                .map_err(|e| std::io::Error::other(e.code()))?,
-        );
-        let service = Service::bind_native(
-            config,
-            std::sync::Arc::new(workspace_service::native_routes::ConfiguredRoutes {
-                environment,
-                relay: std::env::current_exe()?,
-            }),
-        )
-        .await?;
-        (service, renewal)
+        if seeded_native {
+            (Service::bind_seeded_native(config).await?, None)
+        } else {
+            // Route selection renews authenticated plan and credit evidence independently
+            // of Settings. The seeded service must never bind that reader.
+            let renewal = Renewal(
+                workspace_service::native_routes::credit_renewal::bind_service(&config)
+                    .map_err(|e| std::io::Error::other(e.code()))?,
+            );
+            let service = Service::bind_native(
+                config,
+                std::sync::Arc::new(workspace_service::native_routes::ConfiguredRoutes {
+                    environment,
+                    relay: std::env::current_exe()?,
+                }),
+            )
+            .await?;
+            (service, Some(renewal))
+        }
     };
-    // Remote access never keeps the service from running: a host that cannot start is
-    // reported by `remote.status`.
-    service.start_remote().await;
-    // Open owner actions (a missing login, sudo) are checked again in the background.
-    service.start_owner_actions();
-    service.start_mcp_signin();
-    // Installed notifications can relaunch the fixed channel desktop when no window
-    // claims a click. An extracted run must not use that installed activation path.
-    if extraction.is_none() {
-        service.start_notifications().await;
+    if !seeded_native {
+        // Remote access never keeps the service from running: remote.status reports failures.
+        service.start_remote().await;
+        service.start_owner_actions();
+        service.start_mcp_signin();
+        // An extracted run must not use the installed desktop notification activation path.
+        if extraction.is_none() {
+            service.start_notifications().await;
+        }
+        // Remove budgeted verification slices of a service that was killed.
+        let _ = tokio::task::spawn_blocking(workspace_service::native_command_budget::sweep_stale).await;
     }
-    // Budgeted verification slices of a service that was killed are removed.
-    let _ = tokio::task::spawn_blocking(workspace_service::native_command_budget::sweep_stale).await;
     let server = tokio::spawn(service.clone().serve());
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         result=server=>result.map_err(|_|std::io::Error::other("server_failed"))?,
-        _=term.recv()=>{renewal.end();bounded_stop(&service).await},
-        _=tokio::signal::ctrl_c()=>{renewal.end();bounded_stop(&service).await},
+        _=term.recv()=>{drop(renewal);bounded_stop(&service).await},
+        _=tokio::signal::ctrl_c()=>{drop(renewal);bounded_stop(&service).await},
     }
 }
 
@@ -227,6 +236,13 @@ fn preflight_mode(args: &[std::ffi::OsString], extracted: bool) -> std::io::Resu
         [_, _] => Ok(DockerProbe::Enabled),
         [_, _, flag] if extracted && flag == "--mcp-marketplace-qualification" => {
             Ok(DockerProbe::MarketplaceQualification)
+        }
+        [_, _, flag]
+            if !extracted
+                && flag == "--seeded-native-no-engine"
+                && workspace_protocol::channel::current().is_dev() =>
+        {
+            Ok(DockerProbe::SeededNative)
         }
         _ => Err(std::io::Error::other("expected allowed-root runtime-root")),
     }
@@ -277,6 +293,12 @@ mod tests {
             preflight_mode(&args, true),
             Ok(DockerProbe::MarketplaceQualification)
         ));
+        args[2] = "--seeded-native-no-engine".into();
+        assert!(preflight_mode(&args, true).is_err());
+        assert_eq!(
+            matches!(preflight_mode(&args, false), Ok(DockerProbe::SeededNative)),
+            workspace_protocol::channel::current().is_dev()
+        );
         args[2] = "--unknown-qualification".into();
         assert!(preflight_mode(&args, true).is_err());
     }

@@ -863,6 +863,7 @@ an explicit `deny-write:` path is already enforced by the runtime.")
     } else {
         String::from("Owner input (oldest first; also retained in the capsule):")
     };
+    out.push_str(" Use a confirmed scope reduction in the capsule to submit the replacement plan. If an owner message removes work and the exact exclusions still need confirmation, use the scope reduction form of user_question_request.");
     if coordination {
         out.push_str(" Some live-steering messages were answered in chat without a structured plan or worker action. They are delivered history, not evidence of a change: decide once at this ordinary coordinator boundary whether each requires an amendment or is informational, and do not replan solely because this notice is present.");
     }
@@ -880,6 +881,9 @@ an explicit `deny-write:` path is already enforced by the runtime.")
             },
             message["text"].as_str().unwrap_or_default()
         ));
+        if let Some(request) = message["request"].as_str() {
+            out.push_str(&format!("\nSource request: {request}"));
+        }
         let names: Vec<&str> = message["attachments"]
             .as_array()
             .into_iter()

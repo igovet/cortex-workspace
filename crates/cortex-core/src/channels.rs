@@ -36,6 +36,8 @@ pub enum Principal<'a> {
     PeerCoordination { through: i64 },
     OwnerDecision { obstacle: &'a str },
     Handoff { node: &'a str },
+    DependencyHandoff { wait: &'a str, snapshot: &'a str },
+    SharedConflict { conflict: &'a str },
     Worker { assignment: &'a str },
 }
 /// Worker assignments must already be claimed by the scheduler. Never replay a
@@ -59,6 +61,14 @@ pub fn issue_tx(
     };
     let handoff = match who {
         Principal::Handoff { node } => Some(node),
+        _ => None,
+    };
+    let dependency = match who {
+        Principal::DependencyHandoff { wait, snapshot } => Some((wait, snapshot)),
+        _ => None,
+    };
+    let conflict = match who {
+        Principal::SharedConflict { conflict } => Some(conflict),
         _ => None,
     };
     let (role, profile, assignment) = match who {
@@ -99,6 +109,23 @@ pub fn issue_tx(
             }
             ("coordinator", "orchestrator".to_owned(), None)
         }
+        Principal::DependencyHandoff { wait, snapshot } => {
+            if crate::lifecycle::waits::dependency::pending(db, task)?
+                .is_none_or(|pending| pending["wait_id"] != wait)
+                || crate::lifecycle::waits::dependency::decision_snapshot(db, task, revision)? != snapshot
+            {
+                return refuse("dependency_handoff_not_expected");
+            }
+            ("coordinator", "orchestrator".to_owned(), None)
+        }
+        Principal::SharedConflict { conflict } => {
+            if crate::lifecycle::shared_conflict::pending(db, task)?
+                .is_none_or(|pending| pending["conflict_id"] != conflict)
+            {
+                return refuse("shared_conflict_not_current");
+            }
+            ("coordinator", "orchestrator".to_owned(), None)
+        }
         Principal::Worker { assignment } => {
             let row: Option<(String, String)> = db.query_row(
                 "SELECT role,stage FROM runtime_nodes WHERE task_id=? AND revision=? AND assignment_ref=? AND status='running' AND result_json IS NULL",
@@ -106,7 +133,7 @@ pub fn issue_tx(
             let (profile, stage) = row.ok_or(CoreError::Refused("stale_assignment"))?;
             if !matches!(
                 (state, stage.as_str()),
-                (TaskState::Executing, "execution") | (TaskState::Reviewing, "review")
+                (TaskState::Executing, "execution" | "outcome_review") | (TaskState::Reviewing, "review")
             ) {
                 return refuse("stale_assignment");
             }
@@ -174,12 +201,50 @@ pub fn issue_tx(
             serde_json::json!({"channel_id":channel_id,"node":node,"assignment_ref":assignment,"revision":revision}),
         )?;
     }
+    if let Some((wait, snapshot)) = dependency {
+        crate::lifecycle::event_tx(db, task, "DEPENDENCY_COORDINATOR_STARTED",
+            serde_json::json!({"channel_id":channel_id,"wait_id":wait,"revision":revision,"decision_snapshot":snapshot}))?;
+    }
+    if let Some(conflict) = conflict {
+        crate::lifecycle::event_tx(db, task, "SHARED_CONFLICT_COORDINATOR_STARTED",
+            serde_json::json!({"channel_id":channel_id,"conflict_id":conflict,"revision":revision}))?;
+    }
     Ok(Credential { channel_id, secret })
 }
 fn equal(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |n, (a, b)| n | (a ^ b)) == 0
 }
 /// The non-ready check permits supervision during handshake, never MCP tools.
+/// Internal runtime actor for the existing supervised host-command route.
+/// Its credential is consumed by the service and never sent to an engine.
+pub fn issue_outcome_provider_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    owner: &OwnerEpoch,
+    outcome: &str,
+) -> CoreResult<Credential> {
+    ownership::check_tx(db, task, owner)?;
+    if crate::lifecycle::outcome_readiness::provider_in_flight(db,task,Some(outcome))? {
+        return refuse("outcome_action_in_flight");
+    }
+    if !matches!(domain::task_tx(db,task)?.0, TaskState::Executing | TaskState::Reconciling) {
+        return refuse("outcome_action_not_expected");
+    }
+    let channel_id = format!("ch_{}", uuid::Uuid::new_v4().simple());
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    let attempt = format!("provider_{}", uuid::Uuid::new_v4().simple());
+    db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,owner_epoch,issued_at)
+        VALUES (?,?,?,?,'outcome-provider',?,?,?)",
+        (&channel_id,crate::digest(secret.as_bytes()),task,&attempt,&attempt,owner.epoch,crate::now()))?;
+    db.execute("INSERT INTO delegation_provisioning(idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,owner_epoch,created_at,updated_at)
+        VALUES (?,?,?,'outcome-provider','ready','ready',?,?,?,?)",
+        (&attempt,task,&attempt,&channel_id,owner.epoch,crate::now(),crate::now()))?;
+    crate::lifecycle::event_tx(db,task,"OUTCOME_PROVIDER_STARTED",serde_json::json!({
+        "outcome":outcome,"channel_id":channel_id,
+    }))?;
+    Ok(Credential { channel_id, secret })
+}
+
 pub fn authenticate(
     db: &Connection,
     channel: &str,
@@ -201,12 +266,25 @@ pub fn authenticate(
              THEN 'owner_decision'
              WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
                  AND e.type='HANDOFF_COORDINATOR_STARTED' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id)
-             THEN 'handoff' ELSE n.stage END,
+             THEN 'handoff'
+             WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
+                 AND e.type='DEPENDENCY_COORDINATOR_STARTED' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
+                 AND json_extract(e.payload_json,'$.revision')=t.revision)
+             THEN 'dependency_handoff'
+             WHEN c.role='coordinator' AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=c.task_id
+                 AND e.type='SHARED_CONFLICT_COORDINATOR_STARTED' AND json_extract(e.payload_json,'$.channel_id')=c.channel_id
+                 AND json_extract(e.payload_json,'$.revision')=t.revision)
+             THEN 'shared_conflict' WHEN n.stage='outcome_review' THEN 'review' ELSE n.stage END,
         CASE WHEN c.role='worker' THEN p.idempotency_key END,p.engine_session_ref,p.step,p.status,t.state,
         EXISTS(SELECT 1 FROM runtime_events e, json_each(e.payload_json,'$.plan.tasks') j
           WHERE e.id=(SELECT max(p.id) FROM runtime_events p WHERE p.task_id=n.task_id
             AND p.type IN ('PLAN_ACCEPTED','PLAN_AMENDED') AND json_extract(p.payload_json,'$.revision')=n.revision)
             AND json_extract(j.value,'$.id')=n.node_id AND json_extract(j.value,'$.read_only')=1)
+        OR EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=n.task_id AND e.type='SHARED_CONFLICT_ASSIGNED'
+            AND json_extract(e.payload_json,'$.revision')=n.revision AND json_extract(e.payload_json,'$.node')=n.node_id)
+        OR EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=n.task_id AND e.type='REVIEW_EVIDENCE_RETURNED'
+            AND e.actor='runtime' AND json_extract(e.payload_json,'$.revision')=n.revision
+            AND json_extract(e.payload_json,'$.node')=n.node_id)
         FROM trusted_channels c JOIN task_owners o ON o.task_id=c.task_id AND o.epoch=c.owner_epoch
         JOIN runtime_tasks t ON t.task_id=c.task_id
         JOIN delegation_provisioning p ON p.task_id=c.task_id AND p.channel_id=c.channel_id
@@ -215,6 +293,7 @@ pub fn authenticate(
         WHERE c.channel_id=? AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>?)
         AND NOT EXISTS(SELECT 1 FROM task_stopped WHERE task_id=c.task_id)
         AND (c.role='coordinator' AND p.role_id='orchestrator' OR
+            c.role='outcome-provider' AND p.role_id='outcome-provider' OR
             c.role='worker' AND n.status='running' AND n.result_json IS NULL AND n.revision=t.revision
             AND c.assignment_id=n.assignment_ref AND p.role_id=n.role)",
         (channel, crate::now()), |r| Ok((r.get(0)?, Identity {
@@ -229,7 +308,7 @@ pub fn authenticate(
     let state: TaskState = state.parse().map_err(CoreError::Refused)?;
     let permitted = if matches!(
         identity.stage.as_deref(),
-        Some("handoff" | "peer_coordination")
+        Some("handoff" | "peer_coordination" | "dependency_handoff" | "shared_conflict")
     ) {
         state == TaskState::Executing
     } else if matches!(
@@ -239,6 +318,8 @@ pub fn authenticate(
         )
     ) {
         state == TaskState::Executing
+    } else if identity.role == "outcome-provider" {
+        matches!(state, TaskState::Executing | TaskState::Reviewing | TaskState::Verifying | TaskState::Reconciling)
     } else if identity.role == "coordinator" {
         matches!(
             state,
@@ -252,14 +333,18 @@ pub fn authenticate(
         matches!(
             (state, identity.stage.as_deref()),
             (TaskState::Executing, Some("execution")) | (TaskState::Reviewing, Some("review"))
-        )
+        ) || state == TaskState::Executing && identity.stage.as_deref() == Some("review")
+            && identity.assignment.as_deref().map(|assignment| {
+                crate::lifecycle::outcome_review::scoped_assignment(db, &identity.task, assignment)
+            }).transpose()?.unwrap_or(false)
     };
     if !permitted
         || !matches!(
             (step.as_str(), status.as_str()),
             ("starting", "starting") | ("ready", "ready")
         )
-        || ready && (step != "ready" || identity.session.as_deref().is_none_or(str::is_empty))
+        || ready && (step != "ready" || (identity.role != "outcome-provider"
+            && identity.session.as_deref().is_none_or(str::is_empty)))
     {
         return refuse("channel_authority_refused");
     }

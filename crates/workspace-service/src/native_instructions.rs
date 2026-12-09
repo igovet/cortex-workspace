@@ -95,6 +95,13 @@ pub(crate) fn is_profile(name: &str) -> bool {
 }
 /// One capability filter shared by the gateway and instruction renderer.
 pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
+    use cortex_core::lifecycle::shared_conflict as conflict;
+    if stage == Some(conflict::STAGE) {
+        return name == conflict::ASSIGN || schema::active_steering_read(name);
+    }
+    if matches!(name, conflict::READ | conflict::SUBMIT) {
+        return stage == Some("execution");
+    }
     if stage == Some("peer_coordination") {
         return matches!(name, "peer_coordination" | "tools_discover");
     }
@@ -107,6 +114,10 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
     if stage == Some(cortex_core::lifecycle::obstacles::DECISION_STAGE) {
         return matches!(name, "owner_decision_retry" | "user_question_request")
             || schema::active_steering_read(name);
+    }
+    use cortex_core::lifecycle::waits::dependency;
+    if stage == Some(dependency::STAGE) {
+        return name == dependency::RESOLVE || schema::active_steering_read(name);
     }
     if stage == Some("handoff") {
         return name == "handoff_retry" || schema::active_steering_read(name);
@@ -135,10 +146,17 @@ pub(crate) fn supports(stage: Option<&str>, name: &str) -> bool {
         | crate::native_related::TOOL
         | crate::native_task_proposals::CREATE
         | crate::native_task_proposals::EDIT => true,
+        dependency::REQUEST
+        | dependency::CHECKPOINT
+        | cortex_core::workspace::worktrees::assignments::READ_DEPENDENCY_FILE => {
+            stage == Some("execution")
+        }
         "result_submit" | "command_wait" | "external_job_wait" => {
             matches!(stage, Some("execution" | "review"))
         }
-        cortex_core::scheduler::policy::SHARED_FILE_COORDINATION => stage == Some("execution"),
+        cortex_core::scheduler::policy::SHARED_FILE_COORDINATION => {
+            stage.is_none() || stage == Some("execution")
+        }
         _ => {
             crate::native_documents::supports(name)
                 || crate::native_access::supports(name)
@@ -453,6 +471,15 @@ mod tests {
                 let instructions = compose(name, stage, engine).unwrap();
                 assert_eq!(instructions.contains("needs outside_command"), offered);
             }
+        }
+    }
+    #[test]
+    fn worker_instructions_keep_cross_call_evidence_in_authorized_checkout() {
+        for engine in [EngineKind::Claude, EngineKind::Codex] {
+            let instructions = compose("worker-general", Some("execution"), engine).unwrap();
+            assert!(instructions.contains("same invocation-scoped"));
+            assert!(instructions.contains("If another call needs to read a generated file"));
+            assert!(instructions.contains("retain its project-relative path"));
         }
     }
     #[test]

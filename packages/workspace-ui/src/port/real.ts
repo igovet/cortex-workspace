@@ -3421,9 +3421,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       case "download_engine": await dirty(machine("config.action", undefined, { action: "install_engine", engine: command.engine })); return ok();
       case "enable_opencode": await dirty(machine("config.action", undefined, { action: "onboard_opencode", expected_revision: configTokens.connections, explicit_opt_in: true, name: command.name })); return ok();
       case "create_sprint": {
-        const available = await machine<ConfigRead>("config.read");
         const selected = command.settings?.model?.trim();
-        if (!selected || !sessionOptions(available.config).models.some(m => m.id === selected)) throw new Refusal("model_required", "Connect an engine and select an available model before starting sprint planning. Your description is kept.");
+        if (!selected || (command.settings?.coordinator?.mode !== "auto" &&
+            !sessionOptions((await machine<ConfigRead>("config.read")).config).models.some(m => m.id === selected))) {
+          throw new Refusal("model_required", "Connect an engine and select an available model before starting sprint planning. Your description is kept.");
+        }
         const { sprintId, titleJobId } = await machine<{ sprintId: string; titleJobId?: string }>("product.sprint", command.projectId, { action: "create", description: command.description, attachments: wireAttachments(command.attachments), runMode: command.runMode, checkout: command.checkout, settings: command.settings, targetBranch: command.targetBranch, taskRoute: command.taskRoute ?? "automatic" });
         sprintProjects.set(sprintId, command.projectId);
         if (titleJobId) void followJob(command.projectId, sprintId, titleJobId);

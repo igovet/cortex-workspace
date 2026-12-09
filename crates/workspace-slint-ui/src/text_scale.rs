@@ -5,21 +5,20 @@
 //! independent text multiplier; neither Linux display DPI nor the desktop font name
 //! is a substitute. Missing or invalid settings leave the 100% kit default alone.
 
-use crate::{ConceptEWindow, Typography};
-use slint::ComponentHandle;
+use crate::KitHost;
 
 /// Apply a verified OS or explicit preview scale. Invalid values leave the current scale intact.
-pub fn apply(window: &ConceptEWindow, factor: f32) {
+pub fn apply(window: &impl KitHost, factor: f32) {
     if factor.is_finite() && factor > 0.0 {
-        window.global::<Typography>().set_text_scale(factor);
+        window.apply_text_scale(factor);
     }
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{apply, ConceptEWindow};
+    use super::apply;
+    use crate::KitHost;
     use libloading::Library;
-    use slint::ComponentHandle;
     use std::cell::Cell;
     use std::ffi::{c_char, c_int, c_ulong, c_void};
     use std::ptr::{null, null_mut, NonNull};
@@ -213,7 +212,7 @@ mod linux {
         }
     }
 
-    pub(crate) fn apply_and_watch(window: &ConceptEWindow) -> Option<Watch> {
+    pub(crate) fn apply_and_watch<W: KitHost>(window: &W) -> Option<Watch> {
         if !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
             desktop
                 .split(':')

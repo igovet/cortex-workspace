@@ -2,6 +2,7 @@
 use slint::{Model, VecModel};
 use std::{
     cell::RefCell,
+    rc::Rc,
     sync::{Arc, Weak},
 };
 use workspace_client_core::{
@@ -32,6 +33,20 @@ pub struct WindowModels {
 }
 
 impl WindowModels {
+    /// The machine as the shell shows it: its name and kind, connection, project count.
+    pub fn machine_view(&self) -> crate::shell::view::MachineView {
+        let mut view = crate::shell::view::MachineView {
+            state: self.state.clone(),
+            projects: self.projects.row_count(),
+            ..Default::default()
+        };
+        if let Some(machine) = self.machines.row_data(0) {
+            view.name = machine.name.clone();
+            view.kind = machine.kind;
+        }
+        view
+    }
+
     pub fn accept(&mut self, event: Event) {
         match event {
             Event::Machines(changes) => apply(&self.machines, &changes),
@@ -43,8 +58,40 @@ impl WindowModels {
     }
 }
 
+type Listener = Rc<dyn Fn(&WindowModels)>;
+type EventListener = Rc<dyn Fn(&Event)>;
+
 thread_local! {
     static MODELS: RefCell<Option<WindowModels>> = const { RefCell::new(None) };
+    static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
+    static EVENTS: RefCell<Option<EventListener>> = const { RefCell::new(None) };
+}
+
+/// Applies `event` on the UI thread, then tells the listeners (the shell) what changed.
+fn accept(event: Event) {
+    if MODELS.with_borrow(Option::is_none) {
+        return;
+    }
+    let events = EVENTS.with_borrow(Clone::clone);
+    if let Some(events) = events {
+        events(&event);
+    }
+    let applied = MODELS.with_borrow_mut(|slot| {
+        slot.as_mut().map(|models| {
+            models.accept(event);
+        })
+    });
+    if applied.is_none() {
+        return;
+    }
+    let listener = LISTENER.with_borrow(Clone::clone);
+    if let Some(listener) = listener {
+        MODELS.with_borrow(|slot| {
+            if let Some(models) = slot {
+                listener(models);
+            }
+        });
+    }
 }
 
 /// Models are created and dropped on the Slint thread, never moved into the
@@ -58,11 +105,18 @@ impl WindowSession {
     }
 
     pub fn unavailable(&self) {
-        MODELS.with_borrow_mut(|slot| {
-            if let Some(models) = slot {
-                models.accept(Event::State(StartupState::Unavailable));
-            }
-        });
+        accept(Event::State(StartupState::Unavailable));
+    }
+
+    /// Called on the UI thread after every applied event, with the models as they are now.
+    pub fn on_change(&self, listener: impl Fn(&WindowModels) + 'static) {
+        LISTENER.with(|slot| slot.replace(Some(Rc::new(listener))));
+    }
+
+    /// Called on the UI thread with every event, in order, before the models apply it
+    /// (the shell's client index follows the same changes).
+    pub fn on_event(&self, listener: impl Fn(&Event) + 'static) {
+        EVENTS.with(|slot| slot.replace(Some(Rc::new(listener))));
     }
 
     pub fn dispatch(&self) -> impl Fn(Event) + Send + 'static {
@@ -71,11 +125,7 @@ impl WindowSession {
             let alive = alive.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if alive.upgrade().is_some() {
-                    MODELS.with_borrow_mut(|slot| {
-                        if let Some(models) = slot {
-                            models.accept(event);
-                        }
-                    });
+                    accept(event);
                 }
             });
         }
@@ -84,6 +134,8 @@ impl WindowSession {
 
 impl Drop for WindowSession {
     fn drop(&mut self) {
+        LISTENER.with(|slot| slot.replace(None));
+        EVENTS.with(|slot| slot.replace(None));
         MODELS.with(|slot| slot.replace(None));
     }
 }

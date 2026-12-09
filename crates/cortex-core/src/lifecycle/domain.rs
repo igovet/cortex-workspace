@@ -286,6 +286,7 @@ pub(crate) fn owner_readable_blocker(blocker: &str, ru: bool) -> String {
         "native_session_start_failed" => ("a worker session could not start", "не удалось запустить сессию воркера"),
         "coordinator_session_start_failed" => ("the coordinator session could not start", "не удалось запустить сессию координатора"),
         "worker_failed" | "worker_failure_not_retryable" => ("a worker failed", "воркер завершился с ошибкой"),
+        "worker_refusal" => ("automatic attempts for a blocked worker step stopped", "автоматические попытки заблокированного шага остановлены"),
         "worker_retry_limit" => ("a worker kept failing after the allowed retries", "воркер продолжал падать после всех разрешённых повторов"),
         "verification_failed" => ("the runtime verification failed", "проверка результата не прошла"),
         "review_blocked" => ("the independent review blocked the result", "независимое ревью заблокировало результат"),
@@ -1273,6 +1274,15 @@ pub fn return_to_coordinator_tx(
     if returned >= MAX_COORDINATOR_RETURNS as i64
         || autonomous >= MAX_AUTONOMOUS_COORDINATOR_RETURNS as i64
     {
+        // A refusal is not an ordinary failure that can take another
+        // automatic strategy or model rung when the handoff budget is spent.
+        if reason == "worker_refusal" {
+            waits::cancel_tx(db, task, None, reason, "cancelled")?;
+            cancel_nodes_tx(db, task, reason)?;
+            revoke_tx(db, task, None)?;
+            state_tx(db, task, TaskState::Failed, Some(reason))?;
+            return Ok(true);
+        }
         return Ok(false);
     }
     // Preserve the failed specialist's handoff at the routing boundary.  The

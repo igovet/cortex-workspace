@@ -780,6 +780,36 @@ async fn commit_literal_names_and_no_remote_needs_no_configuration() {
     f.stop().await;
 }
 #[tokio::test]
+async fn push_reports_remote_failures_without_guessing_authentication() {
+    let f = Fixture::new().await;
+    let ssh = f.base.join("fixture-ssh");
+    f.git(&["remote", "add", "origin", "ssh://fixture.invalid/repo"]);
+    f.git(&["config", "core.sshCommand", ssh.to_str().unwrap()]);
+    for (diagnostic, expected) in [
+        ("", "git_failed"),
+        (
+            "ssh: Could not resolve hostname fixture.invalid",
+            "remote_unreachable",
+        ),
+        ("Permission denied (publickey).", "git_auth_failed"),
+    ] {
+        fs::write(
+            &ssh,
+            format!("#!/bin/sh\necho '{diagnostic}' >&2\nexit 1\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        let reply = f
+            .call(
+                "git",
+                json!({"action":"push","remote":"origin","branch":"main","confirmed":true}),
+            )
+            .await;
+        assert_eq!(reply["code"], expected, "{reply}");
+    }
+    f.stop().await;
+}
+#[tokio::test]
 async fn first_request_push_by_name_and_display_url_fetch_and_pull() {
     for by_name in [true, false] {
         let f = Fixture::new().await;

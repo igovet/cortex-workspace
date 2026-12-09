@@ -664,6 +664,7 @@ async fn engine_connection_preserves_complete_offline_replies_and_effects() {
                 assert!((millis(started)..=millis(std::time::SystemTime::now()))
                     .contains(&u128::from(stamp)));
                 registry["connections"][id]["auth_observed_at_ms"] = json!(stamp);
+                registry["connections"][id]["max_concurrent_sessions"] = json!(64);
                 expected_files[path]["content"] = json!(registry.to_string());
             }
             assert_eq!(snapshot, expected_files, "files: {}", case["name"]);

@@ -22,8 +22,9 @@ pub(super) const IN_PROGRESS: &str =
 pub(super) const REPO_BUSY: &str =
     "Another merge, pull request or commit in this project is still running. Try again when it finishes.";
 use cortex_core::OpenMode;
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 /// Saved state or request JSON of a shape the current app never produces.
 fn malformed() -> Refused {
@@ -113,13 +114,11 @@ pub(super) fn own_files_intact_since_acceptance(
     record: &Value,
     path: &Path,
 ) -> Result<bool> {
-    if !super::task_facts::own_writes(record) {
-        return Ok(false);
-    }
     let Some(store) = context::open(root, OpenMode::LiveReadOnly)? else {
         return Ok(false);
     };
-    super::task_facts_work::own_files_intact(&store, project, task, path).map_err(context::core)
+    super::task_facts_work::own_files_intact(&store, project, task, path, super::task_facts::own_writes(record))
+        .map_err(context::core)
 }
 /// The task's current runtime result, bound to the `digest` the owner reviewed: only a
 /// completed execution (no worker still running, nothing paused or failed) whose
@@ -186,6 +185,76 @@ async fn verified_result(
         automatic,
     )
 }
+/// A commit stages a whole file. For a merged assignment worktree, each
+/// other member whose verified edits share that file must also be accepted.
+async fn verify_parallel_finish(
+    root: &Path,
+    project: &str,
+    task: &str,
+    saved: &Value,
+) -> Result<HashSet<String>> {
+    let Some(store) = context::open(root, OpenMode::LiveReadOnly)? else {
+        return Ok(HashSet::new());
+    };
+    let mut settled = HashSet::new();
+    loop {
+        let peer = store.read(|db| {
+            let runtime: Option<String> = db.query_row(
+                "SELECT x.runtime_task_id FROM workspace_tasks d
+                 JOIN workspace_executions x ON x.task_id=d.task_id AND x.execution_id=d.execution_id
+                 WHERE d.project_id=?1 AND d.task_id=?2",
+                (project, task), |row| row.get(0),
+            ).optional()?;
+            match runtime {
+                Some(runtime) => cortex_core::workspace::worktrees::assignments::sprint_unsettled_peer_effect(
+                    db, &runtime, &settled,
+                ),
+                None => Ok(None),
+            }
+        }).map_err(context::core)?;
+        let Some(peer) = peer else {
+            return Ok(settled);
+        };
+        let record = &saved["tasks"][&peer];
+        let acceptance = &record["acceptance"];
+        let accepted = acceptance.is_object()
+            && record["acceptedRevision"].is_string()
+            && record["notVerifiedByCortex"] != true
+            && record["requiresFreshResult"].is_null()
+            && ["failed", "not_run", "unverified"]
+                .iter()
+                .all(|key| acceptance["open"][key] == 0);
+        if accepted && record["status"] == "done" {
+            settled.insert(peer);
+            continue;
+        }
+        if accepted
+            && record["status"] == "ready_to_merge"
+            && verified_result(
+                root,
+                project,
+                &peer,
+                &acceptance["digest"],
+                record,
+                "The other sprint member's current shared-file result is incomplete.",
+                true,
+            )
+            .await
+            .is_ok()
+        {
+            settled.insert(peer);
+            continue;
+        }
+        let title = record["title"]
+            .as_str()
+            .filter(|title| !title.is_empty())
+            .unwrap_or("another sprint member");
+        return Err(refuse("parallel_sprint_peer_pending", format!(
+            "Files in this result also contain changes from {title}. Review, verify and accept that result before committing their shared changes."
+        )));
+    }
+}
+
 /// The recorded address of the pull request created for a task, for the desktop's own
 /// opener: only an `https` PR address on the repository currently configured as `origin`.
 pub async fn pull_request_address(
@@ -535,6 +604,7 @@ async fn integrate(
         return Err(stale());
     }
     let task = params["taskId"].as_str().ok_or_else(malformed)?;
+    let settled_peers = verify_parallel_finish(root, project, task, &saved).await?;
     // Unsupported legacy shapes retain their interpreter before inspection.
     let binding = context::owned_checkout(root, project, task)?;
     let mut inspected = record.clone();
@@ -580,14 +650,23 @@ async fn integrate(
     if contained && !no_file_changes && !record["acceptance"]["committedDigest"].is_string() {
         return already_in_target();
     }
+    let shared_external = !settled_peers.is_empty()
+        && binding.is_some()
+        && context::shared_member(root, project, task)?;
+    let external_checkout_id = binding
+        .as_ref()
+        .filter(|_| shared_external)
+        .map(|w| w.id.as_str());
     let external_commit = if automatic
         && record["acceptance"]["automatic"] == true
-        && binding.is_none()
-        && record["checkout"]["kind"] == "main"
+        && (binding.is_none() && record["checkout"]["kind"] == "main" || shared_external)
     {
         match facts["targetBranch"].as_str() {
             Some(target) => {
-                git.prove_external_accepted_commit(root, record, target)
+                let source = binding
+                    .as_ref()
+                    .map_or(root, |worktree| worktree.path.as_path());
+                git.prove_external_accepted_commit(source, record, target, external_checkout_id)
                     .await
             }
             None => None,
@@ -905,7 +984,11 @@ async fn integrate(
     let lock = Lock::new(state, "machine.lock")?;
     let mut product = super::native::product(state, project)?;
     let claim = settings::claim(state, project, task, IN_PROGRESS, &lock)?;
-    if product["tasks"][task] != *record {
+    if product["tasks"][task] != *record
+        || settled_peers
+            .iter()
+            .any(|peer| product["tasks"][peer] != saved["tasks"][peer])
+    {
         return Err(stale());
     }
     if automatic
@@ -950,6 +1033,7 @@ async fn integrate(
         already_landed,
         verified_no_effect,
         external_commit: external_commit.as_ref(),
+        external_checkout_id,
         owned_worktree: binding.is_some(),
     };
     let outcome = effects::apply(&plan, &mut product, git).await;

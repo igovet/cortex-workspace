@@ -29,6 +29,10 @@ export component KitPanelDock inherits Rectangle {
     max-width: occupied;
     clip: true;
 
+    // Land at the current `docked` state at once: for a window's first size, which
+    // is where the frame starts rather than a change to show.
+    public function settle() { motion.settle(); }
+
     motion := MotionTransition {
         kind: root.kind;
         target: root.docked ? 1 : 0;

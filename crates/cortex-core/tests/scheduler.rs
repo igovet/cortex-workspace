@@ -68,20 +68,24 @@ fn ambiguous_capacity_survives_restart_and_only_confirmed_exit_releases() {
     .unwrap();
     drop(s);
     let s = p.open();
-    assert!(s
-        .write(|db| reserve_tx(
-            db,
-            &Reservation {
-                task: "t",
-                connection: "other",
-                assignment: None,
-                attempt: "extra",
-                kind: ReservationKind::Worker,
-                connection_limit: 4
-            }
-        ))
+    let reserve_worker = || {
+        s.write(|db| {
+            reserve_tx(
+                db,
+                &Reservation {
+                    task: "t",
+                    connection: "c",
+                    assignment: None,
+                    attempt: "extra",
+                    kind: ReservationKind::Worker,
+                    connection_limit: 4,
+                },
+            )
+        })
         .unwrap()
-        .is_none());
+    };
+    // The ambiguous holder still occupies its connection slot after reopening.
+    assert!(reserve_worker().is_none());
     assert!(s
         .write(|db| reserve_tx(
             db,
@@ -99,26 +103,14 @@ fn ambiguous_capacity_survives_restart_and_only_confirmed_exit_releases() {
     assert!(!s
         .write(|db| settle_tx(db, &ids[0], ProcessObservation::Alive))
         .unwrap());
+    assert!(reserve_worker().is_none());
     assert!(s
         .write(|db| settle_tx(db, &ids[0], ProcessObservation::ConfirmedExited))
         .unwrap());
     assert!(!s
         .write(|db| settle_tx(db, &ids[0], ProcessObservation::Unknown))
         .unwrap());
-    assert!(s
-        .write(|db| reserve_tx(
-            db,
-            &Reservation {
-                task: "t",
-                connection: "c",
-                assignment: None,
-                attempt: "replacement",
-                kind: ReservationKind::Worker,
-                connection_limit: 4
-            }
-        ))
-        .unwrap()
-        .is_some());
+    assert!(reserve_worker().is_some());
 }
 #[test]
 fn coordinator_and_other_tasks_do_not_consume_this_tasks_worker_slots() {

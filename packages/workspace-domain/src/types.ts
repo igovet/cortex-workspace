@@ -336,7 +336,7 @@ export type Sprint = {
   /** String is a legacy record with no step or timestamp. */
   planningFailure?: PlanningFailure | string; planningWarning?: PlanningWarning;
   planningTaskId?: string; targetBranch: string | null; planning: "planning" | "question" | "ready" | "created" | "cancelled";
-  conversation: SprintEntry[]; settings?: { model: string; effort: string; mode?: TaskSettings["mode"]; language?: TaskSettings["language"] };
+  conversation: SprintEntry[]; settings?: Pick<TaskSettings, "model" | "effort"> & Partial<Pick<TaskSettings, "mode" | "language" | "coordinator">>;
   plan: PlanVersion | null; history?: PlanVersion[]; materializedVersion: number | null;
   taskIds: string[]; queueState: "idle" | "running" | "paused" | "complete"; pauseReason: string | null; mock?: true;
 };
@@ -534,7 +534,7 @@ export type TimelineEntry =
   | { id: string; kind: "plan" }
   | { id: string; kind: "workers"; title: string; workerIds: string[] }
   /** One authenticated worker dispatch, in the retained conversation order. */
-  | { id: string; kind: "worker_attempt"; workerId: string; attemptId: string; at?: number; route?: WorkerRoute; roleLabel?: string; terminalStatus?: "completed" | "failed" }
+  | { id: string; kind: "worker_attempt"; workerId: string; attemptId: string; at?: number; route?: WorkerRoute; roleLabel?: string; terminalStatus?: "completed" | "failed" | "interrupted"; terminalReason?: string }
   /** The first supervised command start of a runtime verification run. */
   | { id: string; kind: "runtime_verification"; runId: string; at?: number }
   /** A published result anchored to its original place in the retained conversation. */

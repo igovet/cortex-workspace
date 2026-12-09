@@ -220,6 +220,7 @@ fn task_timings_tx(db: &Connection, task: &str) -> CoreResult<TaskTimings> {
     phase_intervals(db, task, &mut intervals)?;
     worker_intervals(db, task, &mut intervals)?;
     handoff_intervals(db, task, &mut intervals)?;
+    early_handoff_intervals(db, task, &mut intervals)?;
     intervals.sort_by(|a, b| (&a.ended_at, &a.source).cmp(&(&b.ended_at, &b.source)));
     let mut totals = BTreeMap::<String, u64>::new();
     for interval in &mut intervals {
@@ -421,6 +422,63 @@ fn handoff_intervals(db: &Connection, task: &str, intervals: &mut Vec<Timing>) -
         ) {
             timing.assignment_ref = r.get(4)?;
             timing.attempt_id = r.get(5)?;
+            intervals.push(timing);
+        }
+    }
+    Ok(())
+}
+
+fn early_handoff_intervals(db: &Connection, task: &str, intervals: &mut Vec<Timing>) -> CoreResult<()> {
+    let mut query = db.prepare(
+        "WITH waits AS MATERIALIZED (
+           SELECT id, created_at, payload_json,
+                  json_extract(payload_json,'$.wait_id') AS wait_id,
+                  json_extract(payload_json,'$.status') AS status
+           FROM runtime_events
+           WHERE task_id=?1 AND type='WORKER_WAIT_CHANGED' AND actor='runtime'
+             AND json_extract(payload_json,'$.kind')='dependency'
+         )
+         SELECT 'dependency_decision',signal.id,signal.created_at,decision.id,decision.created_at,
+                json_extract(signal.payload_json,'$.assignment_ref'),json_extract(signal.payload_json,'$.attempt_id')
+         FROM waits decision JOIN waits signal ON signal.wait_id=decision.wait_id AND signal.status='signalled'
+         WHERE signal.id=(SELECT min(w.id) FROM waits w WHERE w.wait_id=signal.wait_id AND w.status='signalled')
+           AND decision.id>signal.id AND decision.id=(
+             SELECT min(w.id) FROM waits w WHERE w.wait_id=signal.wait_id
+               AND json_extract(w.payload_json,'$.decision')='linked')
+         UNION ALL
+         SELECT 'dependency_checkpoint',first.id,first.created_at,parked.id,parked.created_at,
+                json_extract(parked.payload_json,'$.assignment_ref'),json_extract(parked.payload_json,'$.attempt_id')
+         FROM waits parked JOIN waits first ON first.wait_id=parked.wait_id AND first.status='checkpoint'
+         WHERE parked.status='parked' AND first.id=(
+           SELECT min(w.id) FROM waits w WHERE w.wait_id=parked.wait_id AND w.status='checkpoint')
+           AND parked.id=(SELECT min(w.id) FROM waits w WHERE w.wait_id=parked.wait_id AND w.status='parked')
+         UNION ALL
+         SELECT 'dependency_handoff',producer.id,producer.created_at,delivery.id,delivery.created_at,
+                json_extract(delivery.payload_json,'$.assignment_ref'),json_extract(delivery.payload_json,'$.attempt')
+         FROM waits claimed
+         JOIN runtime_events producer ON producer.task_id=?1 AND producer.type='WORKER_COMPLETED'
+           AND producer.id=json_extract(claimed.payload_json,'$.producer_result.event_id')
+         JOIN runtime_events delivery ON delivery.task_id=?1 AND delivery.type='NATIVE_ATTEMPT_DELIVERY'
+           AND delivery.actor='runtime' AND delivery.id>claimed.id AND delivery.id>producer.id
+           AND json_extract(delivery.payload_json,'$.assignment_ref')=json_extract(claimed.payload_json,'$.resumed_assignment')
+           AND json_extract(delivery.payload_json,'$.first')=1
+         WHERE claimed.status='continued' AND claimed.id=(
+           SELECT min(w.id) FROM waits w WHERE w.wait_id=claimed.wait_id AND w.status='continued')
+         UNION ALL
+         SELECT 'dependency_handoff',producer.id,producer.created_at,delivered.id,delivered.created_at,
+                json_extract(delivered.payload_json,'$.assignment_ref'),json_extract(delivered.payload_json,'$.attempt_id')
+         FROM waits delivered
+         JOIN runtime_events producer ON producer.task_id=?1 AND producer.type='WORKER_COMPLETED'
+           AND producer.id=json_extract(delivered.payload_json,'$.producer_result.event_id') AND producer.id<delivered.id
+         WHERE delivered.status='resumed' AND delivered.id=(
+           SELECT min(w.id) FROM waits w WHERE w.wait_id=delivered.wait_id AND w.status='resumed')",
+    )?;
+    let mut rows = query.query([task])?;
+    while let Some(row) = rows.next()? {
+        let category: String = row.get(0)?;
+        if let Some(mut timing) = derived(&category, "recorded", boundary(row, 1, 2)?, boundary(row, 3, 4)?) {
+            timing.assignment_ref = row.get(5)?;
+            timing.attempt_id = row.get(6)?;
             intervals.push(timing);
         }
     }

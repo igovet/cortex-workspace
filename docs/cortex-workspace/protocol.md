@@ -45,6 +45,7 @@ rows, bounded to 64 KiB replies. History is task/session-bound and allowlists us
 and coordinator text, plans, selected tool display fields and recorded worker
 dispatches. A dispatch carries the exact worker and attempt identities in
 `workerDispatch` on a system row at its retained sequence and recorded time.
+Wire 1.28 adds the `interrupted` outcome and optional `terminalReason` to this row. Only a recorded outcome for the same attempt qualifies.
 The first unowned command start of a runtime verification run carries its run
 identity in `verificationStart` at that command's recorded time.
 A coordinator message can carry `questionContextSequence` when the service can bind its complete text to a question on the same recorded turn. The client presents that context before the question. A settled card displays the owner’s answer after coordinator messages already recorded before that answer, including messages read before the service could associate a turn with the question. Paging and replay use the original row sequence.

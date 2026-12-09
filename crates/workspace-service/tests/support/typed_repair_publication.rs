@@ -18,10 +18,15 @@ struct Worker {
 impl Worker {
     fn start(store: &Store, task: &str, node: &str) -> CoreResult<Self> {
         store.write(|db| {
+            let assignment = if review::evidence_continuation(db, task, 1, node)?.is_some() {
+                format!("{node}-continuation-{}", crate::identity()?)
+            } else {
+                node.to_owned()
+            };
             let updated = db.execute(
-                "UPDATE runtime_nodes SET status='running',assignment_ref=node_id
+                "UPDATE runtime_nodes SET status='running',assignment_ref=?
                  WHERE task_id=? AND revision=1 AND node_id=? AND status='pending'",
-                (task, node),
+                (&assignment, task, node),
             )?;
             assert_eq!(updated, 1);
             let owner = db.query_row(
@@ -38,9 +43,11 @@ impl Worker {
                 db,
                 task,
                 &owner,
-                channels::Principal::Worker { assignment: node },
+                channels::Principal::Worker {
+                    assignment: &assignment,
+                },
             )?;
-            channels::bind_session_tx(db, &channel, node)?;
+            channels::bind_session_tx(db, &channel, &assignment)?;
             let identity = channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
             Ok(Self { channel, identity })
         })
@@ -292,7 +299,7 @@ fn selected_typed_repair_hands_off_exact_markdown_across_two_rounds() -> CoreRes
         }
         request_changes(&store, task, cycle, json!(findings))?;
         if cycle == 1 {
-            let collector = "_evidence_1_evidence";
+            let collector = "evidence";
             assert_eq!(
                 brief(&store, task, collector)?["sprint_deliverables"]["produces"],
                 json!([])
@@ -376,6 +383,46 @@ fn selected_typed_repair_hands_off_exact_markdown_across_two_rounds() -> CoreRes
 }
 
 #[test]
+fn same_node_evidence_keeps_the_accepted_typed_report() -> CoreResult<()> {
+    let output = json!({"name":"client-hotpath-map","version":"1","kind":"markdown"});
+    let (_path, store, task) = fixture("map", json!([output]))?;
+    let producer = Worker::start(&store, &task, "map")?;
+    let (draft, _) = producer.draft(&store, "Accepted evidence map.")?;
+    let original = producer.publish(&store, &draft, &json!([output]))?;
+    producer.finish(&store, &original)?;
+    request_changes(
+        &store,
+        &task,
+        1,
+        json!([{
+            "type":"evidence","node":"map","report_ref":original["report_id"],
+            "fix":"Run the route smoke test and record its exit status.",
+            "files":[],"cross_cutting":false
+        }]),
+    )?;
+    let resumed = brief(&store, &task, "map")?;
+    assert_eq!(
+        resumed["review_evidence_continuation"]["previous_report"],
+        original["report_id"]
+    );
+    assert_eq!(resumed["sprint_deliverables"]["produces"], json!([]));
+    let continuation = Worker::start(&store, &task, "map")?;
+    assert_ne!(
+        continuation.identity.assignment,
+        producer.identity.assignment
+    );
+    assert!(continuation.identity.read_only);
+    let (draft, _) = continuation.draft(&store, "Recorded observed output.")?;
+    let evidence = continuation.publish(&store, &draft, &json!([]))?;
+    continuation.finish(&store, &evidence)?;
+    assert_eq!(
+        store.read(|db| deliverables::producer_issue(&store, db, &task, false))?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
 fn evidence_for_map_is_read_by_the_author_of_its_replacement() -> CoreResult<()> {
     let output = json!({"name":"client-hotpath-map","version":"1","kind":"markdown"});
     let (_path, store, task) = fixture("map", json!([output]))?;
@@ -399,7 +446,7 @@ fn evidence_for_map_is_read_by_the_author_of_its_replacement() -> CoreResult<()>
             "files":[],"cross_cutting":false
         }]),
     )?;
-    let collector = "_evidence_1_map";
+    let collector = "map";
     assert_eq!(
         brief(&store, task, collector)?["sprint_deliverables"]["produces"],
         json!([])

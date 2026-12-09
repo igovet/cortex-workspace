@@ -34,6 +34,7 @@ pub(super) struct Plan<'a> {
     pub already_landed: bool,
     pub verified_no_effect: bool,
     pub external_commit: Option<&'a crate::native_effects::CommitObservation>,
+    pub external_checkout_id: Option<&'a str>,
     pub owned_worktree: bool,
 }
 
@@ -170,7 +171,7 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
     if let Some(expected) = plan.external_commit {
         let record = &product["tasks"][plan.task];
         if !git
-            .prove_external_accepted_commit(path, record, plan.target)
+            .prove_external_accepted_commit(path, record, plan.target, plan.external_checkout_id)
             .await
             .is_some_and(|actual| actual.head == expected.head && actual.digest == expected.digest)
         {

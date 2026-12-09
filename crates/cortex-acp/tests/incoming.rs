@@ -168,6 +168,12 @@ impl Client {
     fn spawn(config: Option<&Path>, paseo_questions: bool) -> Self {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.arg("incoming-agent");
+        // Fixture agents share admission with each other, not with the outer
+        // verifier or unrelated host work. Memory and pressure checks still apply.
+        command.env(
+            "CORTEX_RESOURCE_NAMESPACE",
+            format!("incoming.{}", std::process::id()),
+        );
         command.env_remove("FIXTURE_MCP_ROOT");
         command.env_remove("CORTEX_PASEO_QUESTION_UI");
         if paseo_questions {

@@ -196,6 +196,11 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
       if (Math.abs(delta) > .1) delta = absorb(box, delta);
       if (Math.abs(delta) > .1) box.scrollTop += delta;
     }
+    // A reader left standing at the very end follows again, as reaching it by scrolling does: a step closed at the tail or
+    // content that shrank clamps the position to the end with no scroll event of the reader's after it, and a feed that now
+    // fits its box has nowhere to scroll to. Latest showed there although nothing was below. A hidden feed (no height) is
+    // left alone: its saved place must survive.
+    if (!following() && pendingTop === undefined && box.clientHeight > 0 && atEnd(box)) { setFollowing(true); setMissed(0); }
     remember();
     settle();
     afterSync?.();

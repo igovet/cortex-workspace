@@ -173,11 +173,20 @@ fn read_file(
 fn reports(store: &Store, c: &Credential, i: &Identity, missing: &[String]) -> Vec<Value> {
     let mut out = Vec::new();
     let mut spent = 0usize;
+    let outstanding = crate::native_results::predecessor_reading(store, c, i, &Value::Null)
+        .map(|(unread, _)| unread)
+        .unwrap_or_default();
     for id in missing.iter().take(MAX_ITEMS) {
         if spent >= INLINE_BYTES {
             break;
         }
-        let mut args = json!({"report_id":id});
+        let resume = outstanding.iter()
+            .find(|report| report["report_id"] == id.as_str())
+            .and_then(|report| report["next_cursor"].as_str());
+        let mut args = match resume {
+            Some(cursor) => json!({"cursor":cursor}),
+            None => json!({"report_id":id}),
+        };
         let mut pages = 0;
         loop {
             let Ok(page) = crate::native_documents::execute(store, c, i, "read_report", &args)
@@ -197,7 +206,7 @@ fn reports(store: &Store, c: &Credential, i: &Identity, missing: &[String]) -> V
             let Some(cursor) = next.as_str() else {
                 break;
             };
-            // A report is delivered whole (a partial one cannot resume), within a page cap.
+            // Continue the linked report within the page cap.
             pages += 1;
             if pages >= 25 {
                 break;
@@ -407,6 +416,22 @@ mod tests {
             )
             .unwrap()
             .report_id;
+        store.write(|db| {
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES ('t',1,'work','worker-backend-dev','w','[]','[\"**\"]','execution','completed','aw',?)",
+                [json!({"report_ref":id}).to_string()],
+            )?;
+            db.execute("UPDATE runtime_nodes SET dependencies_json='[\"work\"]' WHERE assignment_ref='ar'", [])?;
+            Ok(())
+        }).unwrap();
+        let args = json!({"report_id":id,"limit":4000});
+        assert_eq!(
+            crate::native_documents::execute_read(&store, &c, &i, "read_report", &args, true)
+                .unwrap_err().code(),
+            "required_report_direct_read",
+        );
+        let first = crate::native_documents::execute(&store, &c, &i, "read_report", &args)
+            .unwrap();
         let delivery = inline(
             &store,
             &c,
@@ -418,7 +443,10 @@ mod tests {
         )
         .expect("report delivery");
         let pages = delivery["items"].as_array().unwrap();
-        assert!(pages.len() >= 3 && pages.last().unwrap()["next_cursor"].is_null());
+        assert!(pages.len() >= 2 && pages.last().unwrap()["next_cursor"].is_null());
+        assert!(first["next_cursor"].is_string());
+        assert!(crate::native_results::predecessor_reading(&store, &c, &i, &Value::Null)
+            .unwrap().0.is_empty());
         let read: i64 = store
             .read(|db| {
                 Ok(db.query_row(

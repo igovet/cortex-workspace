@@ -1,7 +1,7 @@
 //! Allowlisted display projection; never return read bodies, thoughts or raw envelopes.
 use super::{field, row, ver};
 use crate::{error::refuse, CoreError, CoreResult};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{types::Value as ValueSql, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use workspace_protocol::{
@@ -1007,6 +1007,14 @@ const DISPATCH_OUTCOME_SQL: &str = "SELECT DISTINCT type FROM runtime_events
       AND json_valid(payload_json) AND json_extract(payload_json,'$.attempt_id')=?2
       AND json_extract(payload_json,'$.assignment_ref')=?3 LIMIT 2";
 
+const DISPATCH_ENDING_SQL: &str = "SELECT DISTINCT
+    json_extract(payload_json,'$.failure_class'), json_extract(payload_json,'$.cause'),
+    json_extract(payload_json,'$.ending.last_refusal')
+    FROM runtime_events
+    WHERE task_id=?1 AND type='ATTEMPT_ENDED' AND actor='runtime'
+      AND json_valid(payload_json) AND json_extract(payload_json,'$.attempt')=?2
+      AND json_extract(payload_json,'$.assignment_ref')=?3 LIMIT 2";
+
 fn dispatch_label(
     db: &Connection,
     task: &str,
@@ -1042,24 +1050,60 @@ fn dispatch_outcome(
     db: &Connection,
     task: &str,
     dispatch: &WorkerDispatch,
-) -> CoreResult<Option<String>> {
+) -> CoreResult<Option<(&'static str, Option<&'static str>)>> {
     let outcomes = db
         .prepare(DISPATCH_OUTCOME_SQL)?
         .query_map((task, &dispatch.attempt_id, &dispatch.worker_id), |r| {
             r.get::<_, String>(0)
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    if let [kind] = outcomes.as_slice() {
-        return Ok(Some(
-            if kind == "WORKER_FAILED" {
-                "failed"
-            } else {
-                "completed"
-            }
-            .into(),
-        ));
+    let endings = db
+        .prepare(DISPATCH_ENDING_SQL)?
+        .query_map((task, &dispatch.attempt_id, &dispatch.worker_id), |r| {
+            Ok((
+                r.get::<_, ValueSql>(0)?,
+                r.get::<_, ValueSql>(1)?,
+                r.get::<_, ValueSql>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let failed = |kind: &String| kind == "WORKER_FAILED";
+    let completed = |kind: &String| kind == "WORKER_COMPLETED";
+    Ok(match (outcomes.as_slice(), endings.as_slice()) {
+        ([kind], []) if failed(kind) => Some(("failed", None)),
+        ([kind], []) if completed(kind) => Some(("completed", None)),
+        ([], [(class, cause, refusal)]) => dispatch_ending(class, cause, refusal),
+        ([kind], [(class, cause, refusal)]) if failed(kind) => {
+            dispatch_ending(class, cause, refusal).filter(|(status, _)| *status == "failed")
+        }
+        _ => None,
+    })
+}
+
+fn dispatch_ending(
+    class: &ValueSql,
+    cause: &ValueSql,
+    refusal: &ValueSql,
+) -> Option<(&'static str, Option<&'static str>)> {
+    let (ValueSql::Text(class), ValueSql::Text(cause)) = (class, cause) else {
+        return None;
+    };
+    match (class.as_str(), cause.as_str(), refusal) {
+        ("owner_paused", "native_task_interrupted", _) => {
+            Some(("interrupted", Some("native_task_interrupted")))
+        }
+        ("runtime_restart", "native_service_stopped", _) => {
+            Some(("interrupted", Some("native_service_stopped")))
+        }
+        ("result_refused" | "worker_lost", _, ValueSql::Text(code))
+            if code == "review_project_revision_unstable" =>
+        {
+            Some(("failed", Some("review_project_revision_unstable")))
+        }
+        ("owner_paused" | "runtime_restart", _, _) => Some(("interrupted", None)),
+        _ if !class.is_empty() && !cause.is_empty() => Some(("failed", None)),
+        _ => None,
     }
-    Ok(None)
 }
 
 fn display_row(
@@ -1107,6 +1151,7 @@ fn display_row(
                 route: None,
                 role_label: None,
                 terminal_status: None,
+                terminal_reason: None,
                 update_only,
             })
         });
@@ -1116,7 +1161,10 @@ fn display_row(
                 dispatch_route(db, runtime, &dispatch.worker_id, &dispatch.attempt_id)?;
             dispatch.role_label = dispatch_label(db, runtime, &dispatch)?;
         }
-        dispatch.terminal_status = dispatch_outcome(db, runtime, &dispatch)?;
+        if let Some((status, reason)) = dispatch_outcome(db, runtime, &dispatch)? {
+            dispatch.terminal_status = Some(status.into());
+            dispatch.terminal_reason = reason.map(str::to_owned);
+        }
         Some(dispatch)
     } else {
         None
@@ -1167,6 +1215,17 @@ fn display_row(
                 .and_then(|update| update["text"].as_str().map(str::to_owned)),
             None,
         )
+    } else if let Some(update) = update_value
+        .as_ref()
+        .filter(|update| update["sessionUpdate"] == "workspace_worker_refusal")
+    {
+        let text = match update["observation"].as_str() {
+            Some("acp_refusal") => "The worker's engine declined this turn. Cortex stopped automatic attempts for this step.",
+            Some("codex_warning") => "Codex displayed a safety warning. Cortex stopped automatic attempts for this step; the provider's reason was not confirmed.",
+            Some("codex_warning_unbound") => "Codex displayed a possible safety warning that could not be tied to this turn. Cortex did not treat it as a refusal.",
+            _ => return Ok(None),
+        };
+        ("system".into(), Some(text.into()), None)
     } else if closed.is_some() {
         (
             "system".into(),
@@ -1247,7 +1306,10 @@ fn display_row(
         reply_turn,
         reply_closed,
         question_context_sequence: None,
-        reason: None,
+        reason: update_value
+            .as_ref()
+            .filter(|update| update["sessionUpdate"] == "workspace_worker_refusal")
+            .map(|_| "worker_refusal".into()),
     };
     if item.text.is_none() && item.worker_dispatch.is_none() && item.verification_start.is_none() {
         item.availability = "unavailable".into();
@@ -1984,6 +2046,116 @@ mod tests {
         db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
             VALUES ('r','WORKER_COMPLETED','runtime','{\"attempt_id\":\"old\",\"assignment_ref\":\"a\"}','now')", []).unwrap();
         assert!(dispatch_outcome(&db, "r", first).unwrap().is_none());
+    }
+
+    #[test]
+    fn historical_dispatch_reads_exact_attempt_ending_without_a_result() {
+        let db = retained(0);
+        db.execute_batch("DELETE FROM host_updates;
+          INSERT INTO acp_host_sessions VALUES ('s','/p','r','{\"name\":\"cortex-native\"}','{}','[]','now',NULL);").unwrap();
+        for (assignment, attempt) in [("a", "frontend"), ("r", "review"), ("r", "next")] {
+            crate::workspace::record_worker_conversation_dispatch_tx(
+                &db, "r", assignment, attempt, "now",
+            )
+            .unwrap();
+        }
+        let request = Page {
+            target: "t".into(),
+            cursor: None,
+            limit: 10,
+        };
+        let before = page(&db, "p", &request).unwrap();
+        assert!(before.items.iter().all(|row| row
+            .worker_dispatch
+            .as_ref()
+            .unwrap()
+            .terminal_status
+            .is_none()));
+        for (assignment, attempt, cause, class, refusal) in [
+            (
+                "a",
+                "frontend",
+                "native_task_interrupted",
+                "owner_paused",
+                None,
+            ),
+            (
+                "r",
+                "review",
+                "turn_ended",
+                "result_refused",
+                Some("review_project_revision_unstable"),
+            ),
+            (
+                "different-assignment",
+                "next",
+                "native_service_stopped",
+                "runtime_restart",
+                None,
+            ),
+        ] {
+            let tx = db.unchecked_transaction().unwrap();
+            assert!(crate::scheduler::retry::record_attempt_ending_tx(
+                &tx,
+                "r",
+                assignment,
+                attempt,
+                cause,
+                class,
+                &json!({"last_refusal": refusal, "stderr_tail": "private diagnostics"}),
+            )
+            .unwrap());
+            assert!(!crate::scheduler::retry::record_attempt_ending_tx(
+                &tx,
+                "r",
+                assignment,
+                attempt,
+                cause,
+                class,
+                &json!({}),
+            )
+            .unwrap());
+            tx.commit().unwrap();
+        }
+        let after = page(&db, "p", &request).unwrap();
+        let frontend = after.items[0].worker_dispatch.as_ref().unwrap();
+        assert_eq!(frontend.terminal_status.as_deref(), Some("interrupted"));
+        assert_eq!(
+            frontend.terminal_reason.as_deref(),
+            Some("native_task_interrupted")
+        );
+        let review = after.items[1].worker_dispatch.as_ref().unwrap();
+        assert_eq!(review.terminal_status.as_deref(), Some("failed"));
+        assert_eq!(
+            review.terminal_reason.as_deref(),
+            Some("review_project_revision_unstable")
+        );
+        assert!(after.items[2]
+            .worker_dispatch
+            .as_ref()
+            .unwrap()
+            .terminal_status
+            .is_none());
+        let tail = page(
+            &db,
+            "p",
+            &Page {
+                cursor: before.tail_cursor,
+                ..request
+            },
+        )
+        .unwrap();
+        assert_eq!(tail.items.len(), 3);
+        for (row, prior) in tail.items.iter().zip([frontend, review]) {
+            let update = row.worker_dispatch.as_ref().unwrap();
+            assert!(update.update_only);
+            assert_eq!(update.attempt_id, prior.attempt_id);
+            assert_eq!(update.terminal_status, prior.terminal_status);
+            assert_eq!(update.terminal_reason, prior.terminal_reason);
+        }
+        assert!(!serde_json::to_string(&after.items)
+            .unwrap()
+            .contains("private diagnostics"));
     }
 
     #[test]

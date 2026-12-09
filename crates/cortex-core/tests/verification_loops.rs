@@ -146,11 +146,23 @@ fn environmental_verifier_outcomes_are_classified_and_real_failures_stay_failure
         json!({"complete":true,"exit_code":1,"failure":null,"stdout":"1 failed","stderr":""});
     assert_eq!(verifier_environment(&differs, true), None);
     assert_eq!(verifier_environment(&differs, false), None);
+    let emit_denied = "error TS5033: Could not write file '/project/dist/index.js': EACCES: permission denied, open '/project/dist/index.js'.";
+    let output_denied = json!({"complete":true,"exit_code":2,"failure":null,
+        "stdout":format!("{emit_denied}\nerror: command exited with code 2\n")});
+    assert_eq!(
+        verifier_environment(&output_denied, false),
+        Some("verification_output_write_denied")
+    );
+    assert_eq!(verifier_output_write_diagnostic(&output_denied), Some(emit_denied));
     // Real outcomes: a pass, a nonzero exit with complete output, output past the
     // retained limit, the verifier's own deadline, a signal and an owner stop.
     for real in [
         json!({"complete":true,"exit_code":0,"failure":null}),
         json!({"complete":true,"exit_code":1,"failure":null,"stdout":"assertion failed","stderr":""}),
+        json!({"complete":true,"exit_code":2,"failure":null,"stdout":"error TS2322: Type 'string' is not assignable to type 'number'."}),
+        json!({"complete":true,"exit_code":2,"failure":null,"stdout":format!("{emit_denied}\nerror TS2322: Type 'string' is not assignable to type 'number'.")}),
+        json!({"complete":true,"exit_code":2,"failure":null,"output_truncated":true,"stdout":emit_denied}),
+        json!({"complete":true,"exit_code":2,"failure":null,"stdout":"error TS5033: Could not write file '/project/dist/index.js': path not found."}),
         json!({"complete":false,"exit_code":0,"failure":"command_output_limit","output_truncated":true}),
         json!({"complete":false,"exit_code":null,"failure":"command_timeout"}),
         json!({"complete":false,"exit_code":null,"failure":"command_signalled"}),

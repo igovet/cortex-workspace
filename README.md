@@ -10,6 +10,12 @@ Worker attempt records can retain a redacted [initiating prompt-failure category
 
 Worker briefs carry recent owner decisions across replans. Read-only verification uses a writable Cargo target, and final answers can display a translated label for a retained check.
 
+An execution worker can request another step's result as soon as it discovers
+the dependency and continue with its remaining work. When that work runs out,
+Cortex records a checkpoint. The scheduler can reuse the slot after the process
+stops and its commands settle. The original node resumes in the same plan revision
+with its checkpoint and the producing step's result. [Task orchestration](docs/features/orchestration/index.md)
+
 Independent tasks can opt into [shared offline Cargo verification](docs/project/shared-verification.md) with an owner-enabled pinned local Docker image. Sharing requires identical immutable source inputs and execution settings. Ordinary host commands record the observed exit alongside the review and checkout observations. Those observations cannot identify every input the command read.
 
 <h1 align="center">Cortex</h1>
@@ -35,6 +41,8 @@ Workspace shows the saved machine name on startup. Release and Dev each keep the
 Both Workspace Debian packages include [built-in MCP tools](docs/project/packaging.md#built-in-workspace-mcp-servers): codebase-memory-mcp and Playwright with its own headless Chromium. Eligible workers get them without setup. For read-only review, Cortex prepares a private checkout index before offering code searches. Settings shows the bundled tools as locked. If the codebase server cannot fit its private socket endpoint in an eligible runtime directory, Cortex withholds it before launch; see [containment](docs/features/permissions-and-containment/index.md#built-in-codebase-endpoint).
 
 In Workspace, open [Board](docs/cortex-workspace/SCREENS.md#conversation-adoption) just below Home to see work across the selected machine. Switch between Board and List, narrow the scope to one project, or filter by task title. On a phone, swipe across status columns and scroll within each column to see more cards. Select a card or row to open its task. Automatic sprint assignments and workers select reasoning effort by task complexity within the chosen model’s configured range. A sprint card reflects changes to the task's coordinator model and effort instead of continuing to show the original plan's route.
+
+In the native Slint desktop shell, a failed first project-list read offers **Try again** rather than showing an empty workspace. See [native desktop startup](docs/cortex-workspace/native-design-system.md#desktop-shell-frame).
 
 Workspace loads task cards and sprint membership from one project snapshot. Opening a conversation reads its history and decisions together in pages; worker and result facts load separately. The conversation keeps a window of messages on screen while you scroll.
 
@@ -62,6 +70,11 @@ Coordinators and workers can also [propose a draft change](docs/cortex-workspace
 Nothing is saved until you review and allow the exact proposal, even in Auto mode.
 
 When you use **Send now** to ask for a replan while work is running, the coordinator can [stop the affected worker](docs/features/steering-and-questions/index.md#stop-a-worker-to-replan) without interrupting unrelated workers. Workspace shows the stop and its reason. Stopping does not undo changes or accept unfinished work. If the steering session waits for an engine startup slot, its reply timer starts after setup. During sustained host or cgroup memory pressure, new engine starts and brokered command launches can wait for recovery. Running commands continue. The Linux Workspace service uses a systemd memory pressure threshold of 80% of host RAM. On supported Linux user managers, ordinary native engines run in separate resource scopes.
+
+When an owner message removes work, the coordinator can ask the owner to confirm
+the affected outcomes and checks. The replacement plan keeps applicable evidence,
+independent review and verification of the remaining actions. [Changing task scope](docs/features/steering-and-questions/index.md#confirming-a-narrower-scope).
+
 
 Use **⋯** beside a sprint in either sidebar view to close or delete it. The confirmation names the project and sprint.
 
@@ -120,13 +133,15 @@ In Workspace, Settings → Routing shows enabled models. Use Engines and models 
 
 In a task's coordinator control you can choose **Auto** instead of a fixed model. Cortex classifies the task with a light auxiliary model, then picks the cheapest model and effort that is sufficient for its difficulty. A flagship pair competes only under a guard: when the task needs one (nothing else is sufficient), when you ask for one, when observed costs show a clear saving on a hard task in a calm limit window (Balanced), or under Quality on a hard task. Otherwise a cheaper sufficient pair wins. The Fast, Balanced (default) and Quality strategy changes how much capability is required, and adaptive escalation can raise the route at a safe turn boundary when a task proves harder than assessed. Cost comes from observed provider limit consumption, falling back to your tier placement until enough has been observed. A provider at 100% plan usage whose credits are observed to be sufficient (the provider's own `unlimited` signal, or `has_credits` with a remaining positive purchased balance; a spent balance or a bare flag is not) stays eligible and is not ranked on its plan percentage; with no, spent, unknown or contradictory credits it is excluded as before. Credits decide usage-based eligibility only: a typed provider refusal hold (quota or rate) is never lifted by them and ends by expiry and its single probe. The task description and the names and sizes of its attachments (never their contents) go to the classifier. See [Auto routing](docs/features/routing-and-fallback/index.md#coordinator-auto-routing) and [provider credits](docs/features/token-and-plan-usage/index.md#provider-credits-and-plan-usage).
 
+Choose **Auto** for a sprint to use automatic routing for planning and the tasks created from its plan or reviewed revisions. A task's declared complexity selects its strategy. When the planner leaves complexity open, the task uses the sprint's default strategy, shown on the Board and in the task composer. See [Auto for sprints](docs/features/routing-and-fallback/index.md#auto-for-sprints).
+
 In Workspace, you can add a comment to a route choice without changing the selected route. Explicit refusals still apply. See [routing and consent](docs/project/native-incoming-acp.md#native-routing-and-retained-consent).
 
 Required report pages show how much remains and provide the cursor for the next page. If a submission is missing required reading, Cortex names the unread character ranges. A complete [required-report reread](docs/features/publications-and-consistency/index.md) counts even if a continuation was recorded before its linking page. See [required assignment inputs](docs/features/markdown-reports/index.md#required-inputs-for-an-assignment).
 
 The bundled preset uses Russian for the coordinator chat feed. You can choose English or Automatic instead. The next turn uses that selection for messages, questions, clarifications and final answers. Automatic follows the original owner request, including the sprint description for tasks created from a sprint plan or revision. Everything the coordinator writes outside the feed is in English, including reports and sprint deliverables; English publication needs no approval. Workers write in English. Exact commands, paths, identifiers and quotations are preserved. When streamed coordinator prose is clearly in the wrong language, Cortex asks the same coordinator once to restate it. You see the restatement, or the original text if the correction fails, without an internal notice. Structured questions and answers are instead checked before publication.
 
-Coordinator and worker questions include the context for each decision in the form and mark one suggested answer without selecting it for you. Workspace shows “Recommended” (the Workspace interface is English whatever the reply language); questions the runtime itself asks with fixed answers mark the safe default the same way, and plain ACP clients see “ (Recommended)” or “ (рекомендую)” after that option’s label; you can still choose another option or write your own answer for normal questions. See [questions and answers](docs/features/steering-and-questions/index.md).
+Coordinator and worker questions include the context for each decision in the form and mark one suggested answer without selecting it for you. Workspace shows “Recommended” (the Workspace interface is English whatever the reply language); questions the runtime itself asks with fixed answers mark the safe default the same way, and plain ACP clients see “ (Recommended)” or “ (рекомендую)” after that option’s label; you can still choose another option or write your own answer for normal questions. See [questions and answers](docs/features/steering-and-questions/index.md). If a worker question cannot be localized, the coordinator receives the original decision and options so it can prepare the question for you.
 
 Workspace result checks list recorded skips with their reasons, including checks that required authorization and did not run. For Git projects, the read-only source check used by **Accept** uses private scratch below the project's own `.tmp`, so it never needs write access to the system `/tmp`.
 
@@ -158,7 +173,10 @@ Workspace coordinators can look up another active task in the same project,
 read a short summary of its current work, and ask its coordinator a question.
 The recipient sees the sending task and can reply to that message. When two
 assignments need the same files, their coordinators can agree on a handoff at
-a safe checkpoint. [Coordination between tasks](docs/features/orchestration/index.md#coordination-between-tasks)
+a safe checkpoint. Within one task, if a shared file has a single writer, another
+worker can propose an edit while continuing its independent work. The runtime
+keeps unresolved proposals available to the coordinator if the assigned writer
+leaves. [Coordination between tasks](docs/features/orchestration/index.md#coordination-between-tasks)
 
 A project can continue using its existing Workspace history after the owner removes
 its Git directory. **Close as is** remains available in the original project folder
@@ -215,6 +233,9 @@ For an informational request that uses a read-only MCP tool, the coordinator
 records its direct answer through the normal task lifecycle. A tool result alone
 does not complete the task.
 Independent graph and code searches, symbol snippets and fresh path traces can overlap on a configured codebase-memory server after discovery.
+
+If indexing stops before publication, the bundled integration reports whether
+its catalogue shows an existing index. Project reads remain available.
 [Read batches](docs/features/tool-discovery-and-read-batch/index.md) advertise each
 member's exact arguments. In Workspace, a page with a continuation is shown as
 more to read, separately from any failed or unrun members.
@@ -222,7 +243,8 @@ For file changes that require read coverage, use direct reads or inline batch
 pages; [deferred batch reads](docs/features/tool-discovery-and-read-batch/index.md#bounds-and-delivery)
 do not count toward coverage. A line longer than 2000 characters is read in
 segments: continue it with the page's `next_offset` and `next_column`, and it
-counts toward coverage once every segment was returned.
+counts toward coverage once every segment was returned. At a line boundary
+you can pass the returned null column or omit it and follow `next_offset`.
 Question cards use Python's Paseo card shape, and the cancel Paseo sends before a
 follow-up message is held for five seconds as in Python, so the message steers and
 `/cortex-answer` still answers instead of pausing the task.
@@ -398,6 +420,8 @@ event is settled from its own receipt or a later event of another boot, so it no
 its task on every restart. Recovered output and exit status never
 invent a project-revision binding or certify a passed check.
 New native command logs use block hashes for bounded readback through `read_large_output`.
+When a retained page matches a single settled command receipt on the reading channel,
+it also returns a structured `tool_call_ref` usable with `command_status`.
 Worker results derive evidence strength and check retained output, project-digest
 or work-set bindings (an ordinary or confirmed outside command whose own scope and written files were
 unchanged across the run and at submission verifies even when another task changed
@@ -597,7 +621,7 @@ Sprint draft creation and active-task model or effort changes share eight
 reserved writer slots. Settings also use a separate per-project lane. If the
 writer reserve is full, the service returns `owner_queue_busy` without enqueueing
 the write (see [storage](docs/project/storage.md)).
-For temporary logs in Workspace Auto, write under `"$CORTEX_COMMAND_TMPDIR"` (or `"$TMPDIR"`, the same private directory) and let the runtime clean the directory when the command ends.
+For files needed only during a host command, use `"$CORTEX_COMMAND_TMPDIR"` or `"$TMPDIR"`. Both name the private directory that Cortex removes when the command ends. To read a generated file in a later call, keep it at an authorized path in the current checkout and use its project-relative path.
 
 **Orchestration never writes to the system `/tmp` or `/var/tmp`.** For every project it works on, the runtime creates a private (`0700`) `.tmp` directory in the project folder, makes Git ignore it locally (the repository's `info/exclude`, never a tracked file), and points `TMPDIR`, `TMP`, `TEMP` and the tool-specific temp variables of every command, engine session and runtime-owned helper at a private directory inside it. The directory is not project content: the project observation, change records and review digests never count it. See [temporary files](docs/configuration.md#temporary-files-and-engine-updates).
 
@@ -658,6 +682,8 @@ recorded reason. The wait survives restart. Unknown effects are re-verified,
 never replayed. A review that cannot read an item with its tools records it as
 an unverified limit, and an unusable route waits for the runtime's recheck
 (see [no-stop policy](docs/features/task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)).
+A review that reaches its tool-call budget while recording new coverage of
+required file versions can continue in the same session with those reads retained.
 Missing access can pause the affected work, but the owner can dismiss the action
 even for a registry or other named host without a built-in sign-in. A failing
 project test that prints an authentication error does not create an access action
@@ -670,7 +696,10 @@ replying; Resume continues the retained task (questions and worker waits stay an
 channel. If Pause interrupts delivery of a recorded command exit, Resume continues
 the affected branch in the same revision with the retained outcome, including a
 nonzero exit. The replacement worker can read the command's retained output.
-The command is not replayed. If recovery proves a historical command belonged
+The command is not replayed. When worker retries are exhausted, a delivery for
+an exited worker no longer blocks recovery. An active worker wait is shown as a
+blocker and the running service rechecks it until it clears. Recovery still
+waits for the original command's receipt to settle. If recovery proves a historical command belonged
 to an earlier boot of this machine, Automatic can continue on evidence from the
 current revision. The historical exit and effects stay unknown. When process
 absence cannot be established, the owner can still Close as is with the
@@ -874,7 +903,9 @@ a Python helper at test time. Matching missing-command/tool blockers can carry a
 unchanged exact target and source; neither an absent source nor a recorded success alone proves a pass.
 Standalone worker history now reads attempt identities, status, selected tool/edit/command activity,
 guidance delivery and confirmed route chains in Rust, including bounded two-position continuation.
-The Conversation places each retained worker dispatch and runtime verification run in recorded order. A worker row opens that attempt’s activity and report.
+The Conversation places each retained worker dispatch and runtime verification run in recorded order. A worker row opens that attempt’s activity and report. If a pause or service stop interrupted it, or checkout changes prevented its review from recording a verdict, the row shows the recorded reason.
+
+If the checkout keeps changing during independent review, the reviewer can return an incomplete report to the coordinator. Verification still requires a fresh review of stable inputs.
 Coordinator detail history also reads retained messages, plans and
 selected tool activity natively, with session-bound high-watermark cursors, original byte budgets and confirmed route labels. Current source-bound verification now also reads natively in plain folders and Git checkouts using the exact legacy manifest/digest format, including drift and unavailable-source refusals. Git file selection uses a fixed read-only Landlock command in ordinary checkouts and linked worktrees. It includes tracked files and non-ignored untracked files, so ignored build output does not consume the bounded fallback scan's entry budget. See [local source verification](docs/cortex-workspace/local-task-execution.md). Receipt-derived failed/passed rerun targets, potentially authorized pass receipts, claimed failed-check withdrawals, alternate timestamp forms, unsupported coordinator display shapes, large or malformed evidence and unmaterialized legacy worktree options still use the retained Python provider. This remains a partial migration; native reads do not accept unverified work.
 
@@ -1079,7 +1110,14 @@ Conversation shows a coordinator’s accompanying explanation before the questio
 Workspace resumes queued work after answered questions but does not override an owner pause. In Hybrid and
 Automatic, a result that passes the manual Accept rules is marked as automatically accepted in its review,
 result card and conversation. Automatic also finishes it on the current branch before releasing
-dependents. If Cortex could not fully observe an earlier writing turn, the finish hold names that
+dependents. Independent tasks can start together in the project folder or a shared sprint
+worktree. Eligible writers use temporary assignment worktrees based on the same recorded
+commit. Cortex integrates their changes before independent review and verification. A commit
+that includes edits from multiple members waits for their verified results to be accepted. An isolated
+step that parks on a dependency can resume in the same checkout after Cortex confirms
+the previous process exited and verifies the retained changes. Where temporary
+isolation is unavailable, writers in one task can still work on separate files. One worker edits each
+shared file and its peers can send that worker precise proposals. If Cortex could not fully observe an earlier writing turn, the finish hold names that
 gap and asks you to inspect the staged, unstaged and untracked files. When the accepted checkout
 already matches the target tree and index exactly, Automatic can finish without a commit. A complete
 match to the first execution checkout also allows a no-op finish while preserving pre-existing
@@ -1117,6 +1155,14 @@ checks nearby files for the same defect and reports the paths it changed. The
 next independent reviewer receives the repair report, previous findings and
 outstanding coverage. The review packet identifies changed bytes that invalidate
 an earlier read and credits required files with matching read evidence.
+Execution workers see outstanding required report reads when assigned, and
+reviewers see remaining file coverage against the live checkout. They can
+refresh either view before submitting through `read_capsule`.
+
+A recovered native reviewer gets a bounded view of its current packet, read
+scope, report references and retained owner constraints, not the task's full
+activity history. The reviewer can read the complete current packet with
+`read_capsule`.
 
 If a review ends because its own diagnostic command failed on the same
 reviewed inputs, Cortex retries independent review once on the current plan
@@ -1191,6 +1237,10 @@ map.
 
 ## How orchestration works
 
+Cortex can close individually verified GitHub issues while repair work on other
+issues continues. The owner authorizes closure, and the completed task still
+passes the full review and verification. [Close ready GitHub issues](docs/features/task-lifecycle/index.md#close-ready-github-issues-during-execution)
+
 A review that identifies a stale handoff after an output ownership conflict can route the exact named output to an authorized publisher. The publisher receives the original and corrected reports, and waiting sprint tasks receive the verified replacement.
 
 Reviewers can correct a mistaken fixture expectation while preserving both command receipts. The revised expectation stays unverified until supported by independent evidence.
@@ -1224,8 +1274,8 @@ flowchart LR
    [automatic routing](docs/features/routing-and-fallback/index.md#automatic-worker-routing-tiers-model-hints-and-ranking).
 3. **Independent specialist workers run in parallel**, one ACP session per
    worker, each on the engine/model the runtime picked for it. One chat
-   session runs up to four workers at once across every engine and role. The
-   host can lower that ceiling. Ready nodes are claimed by estimated remaining
+   session starts workers as host memory and the selected connections allow. The
+   host can set an explicit per-task limit. Ready nodes are claimed by estimated remaining
    time when the project retains comparable measurements, or by remaining chain
    length when it has no matching history. Workers waiting for the same engine
    connection start in claim order. If the store is briefly busy when the runtime
@@ -1513,9 +1563,10 @@ legacy project-local store. To remove a home store, list it with
 
 The [native Slint clients](docs/cortex-workspace/architecture.md#native-slint-client-startup)
 start the shared Rust client separately from the webview app. They read machine-level
-data without opening a project or task. The current Slint windows do not yet show
-these records or offer pairing controls. The shared Slint design system they will
-use (tokens, component kit, Markdown rendering, motion and the "Made with Slint"
+data without opening a project or task. The desktop shell shows project and machine
+summaries, including connection status; the Android window does not yet bind machine
+or project records. Neither window offers pairing controls. The shared Slint design
+system (tokens, component kit, Markdown rendering, motion and the "Made with Slint"
 About block) is described in the [native design system](docs/cortex-workspace/native-design-system.md).
 
 Task rows and cards show the observed Git branch for active work and the recorded branch for completed executions when available. A draft names its selected existing branch before its worktree starts. See [Git and checkouts](docs/cortex-workspace/ide-and-git.md#git-and-checkouts).
@@ -1821,8 +1872,9 @@ Local builders can share compiler and package caches on a dedicated filesystem a
 
 Review repairs keep typed-output ownership explicit. A repair receives publication
 authority only for outputs named by its finding and bound to the original producer;
-evidence-only repairs publish observations without taking ownership of a typed
-artifact. A later corrected typed report supersedes the earlier body through the
-runtime's bound repair node.
+evidence-only findings return the requested check to the original execution step.
+The continuation receives the prior report and the reviewer's instructions, and
+its new observations go back to independent review. An explicitly requested
+typed replacement is a separate publication with its own bound producer.
 
 Cortex checks plans, reports and coordinator messages for known Basic Auth credentials. For staging health checks and Git index scans, use an owner-registered reference. [Register a project-bound reference](docs/features/permissions-and-containment/index.md#registered-basic-auth-checks).

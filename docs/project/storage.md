@@ -376,6 +376,11 @@ runs below.
 
 Conversation worker dispatches use the additive `trusted_channels_by_worker_attempt` and `runtime_events_configured_channel` indexes to find the configured route of the exact attempt. Initializing opens install them in the existing format; inspection and read-only opens leave the store untouched. When either index is absent, that historical route is unconfirmed until an initializing open installs them. The lookup excludes malformed event JSON. Historical worker roles use the native delivery index and the exact assignment and attempt. The additive `runtime_events_worker_outcome` index covers runtime-authored completion and failure events for that same identity. A native terminal update advances the conversation cursor so an open view updates the original row in place.
 
+The history projection also reads `ATTEMPT_ENDED` through the event type
+index and requires both the original attempt and assignment. Older dispatches
+can show their recorded interruption or failure even if they precede the
+terminal update marker.
+
 The `runtime_events_settled_channel_time` partial index covers settled native
 turns by task, channel and timestamp. The transcript writer compares the latest
 settlement for its active channel to the previous chunk's timestamp before

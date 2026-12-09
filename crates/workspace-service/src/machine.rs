@@ -124,7 +124,12 @@ pub(crate) fn start_worktree(
         project,
         request,
         queued.map(|expected| (store, expected)),
-        || {
+        |parallel| {
+            if let Some(batch) = parallel {
+                return cortex_core::workspace::start_native_shared_sprint_member(
+                    store, project, actor, request, &directory, policy, batch,
+                );
+            }
             cortex_core::workspace::start_native_worktree_with_policy(
                 store,
                 project,

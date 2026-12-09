@@ -43,6 +43,10 @@ Closing a sidebar removes its rendered contents. Reopening navigation refreshes 
 
 Workspace keeps the current chat and up to two recently visited panes ready for quick switching. After five minutes of inactivity, a periodic check releases eligible panes. Their tabs remain available. Returning to a released chat loads its history again. An editor or terminal with protected work can keep its pane mounted.
 
+## Sidebar status marks
+
+Every task the sidebar labels **Working** has a green status mark, in each active phase: planning, executing, review, verification and finishing. Surfaces that show the task's status text, such as the coordinator header and the command palette, still name the specific phase, such as **Executing**, in the same green tone. A paused task, an unconfirmed run, a task waiting with no worker still running, an open question, a failure and a terminal state keep distinct non-green cues. If a worker is still running while another waits for files or resources, the sidebar can show **Working** in green; open the task to see the wait reason. The unread mark is separate and unchanged.
+
 ## Sidebar read status
 
 Read marks follow the selected Workspace machine and channel. Opening a new
@@ -63,8 +67,8 @@ to an older service without the feature retain the local-only behavior.
 
 ## Waiting for files and other work
 
-A task waiting for another task to release files shows an hourglass in its
-status surfaces, including the sidebar and task header. Its wait appears at the
+A task waiting for another task to release files shows an hourglass in the
+task header, and in the sidebar if no worker is still running. Its wait appears at the
 bottom of the conversation timeline, without a top banner. It says the holder
 task is working on the same files and that this task will continue automatically
 when they are available. The holder title links to its task; if it is unavailable,
@@ -77,8 +81,16 @@ status clears when the wait ends. Owner code-edit waits remain a plain bottom st
 are projected there, while **Waiting for you** is reserved for an open owner
 decision, which takes priority over background wait text. An open wait does not
 mean every parallel branch has stopped.
-Work details shows assigned workers and their current status. Questions and other
-owner actions remain in the conversation.
+Work details shows assigned workers and their current status. If the coordinator
+composer shortens a worker's status, select that worker's status in the composer
+to open its activity and read the full status in the worker header. Questions and
+other owner actions remain in the conversation.
+
+If Cortex holds an execution step after a refusal or a recognized Codex
+warning, the main conversation says what was observed and that automatic
+attempts for that step stopped. A text warning does not confirm the provider's
+reason. Independent work and recorded evidence are retained; the notice is not
+a completed result.
 
 ## Command outcome no longer observable
 
@@ -1040,7 +1052,11 @@ Cortex commands and writes are not repeated as steps unless refused. Rows carry
 their recorded time and are ordered by it. The Conversation records a worker at
 its first prompt dispatch and a runtime verification run at its first command
 start. Worker checks link to command output only when the runtime verified the
-receipt for that exact attempt. A worker read returns the newest 200
+receipt for that exact attempt. After a retry, an attempt's original row uses
+its own recorded outcome. An owner pause or service restart can interrupt an
+attempt, and an unstable checkout can prevent a reviewer from recording its
+verdict. Missing or conflicting outcome records appear as unconfirmed.
+A worker read returns the newest 200
 rows; a cut sets `activityPartial` and an `activityCursor` (`na1.<time>.<sequence>`,
 or `na2…` when the worker's queued messages continue separately), and a read of
 that worker with the cursor returns the next older rows (and older queued
@@ -1289,21 +1305,22 @@ Weekly Claude/Codex usage comes from the runtime quota reader used by route sele
 A sprint has one run mode, chosen when it is created and changed from its controls. The mode decides what starts the next task and what waits for the owner. The interface labels are **Manual**, **Hybrid** and **Automatic**, with these descriptions:
 
 - Manual: "You start each ready task. Starting one never starts its neighbours."
-- Hybrid: "The queue runs one task at a time in dependency order. You confirm each merge."
+- Hybrid: "Independent tasks can run together. You confirm each merge."
 - Automatic: "Tasks go to Done on their own in the current branch. You answer work questions and permission requests, and review blocked results."
 
 A sprint saved with the former `automatic` value (the queue and acceptance behavior without automatic finishing) opens as **Hybrid** with unchanged behavior. The first product write that persists this migration also records `sprintRunModeVersion: 1`. The three modes share the sprint's saved checkout choice and per-task options.
 
 **Manual** starts a task only when you press Start. Each result is accepted and finished by you.
 
-**Hybrid** runs the queue. When a task's result passes its checks, it is accepted by the automatic acceptance rules described below and waits in Ready to merge. The queue starts the next dependency-ready task, and you confirm each merge or pull request yourself. Hybrid holds its queue under the same next-actor rule as Automatic (see **Who acts next** below): a result that cannot be accepted, or a run that failed with every effect known, goes back to its agent first; cancelled and archived members no longer stop independent work; every hold names its task, and the hold clears by itself when its cause is gone. Only your own **Pause** stays until you continue the queue; a result that could not be accepted never replaces its reason or lifts it. A refused start also waits for **Try again** instead of being retried by itself. A Hybrid hold that needs you asks for acceptance with the recorded checks (**Accept with recorded checks…**), never for a merge.
+**Hybrid** runs the queue. When a task's result passes its checks, it is accepted by the automatic acceptance rules described below and waits in Ready to merge. The queue can start independent ready work in parallel. You confirm each merge or pull request yourself. Hybrid holds its queue under the same next-actor rule as Automatic (see **Who acts next** below): a result that cannot be accepted, or a run that failed with every effect known, goes back to its agent first; cancelled and archived members no longer stop independent work; every hold names its task, and the hold clears by itself when its cause is gone. Only your own **Pause** stays until you continue the queue; a result that could not be accepted never replaces its reason or lifts it. A refused start also waits for **Try again** instead of being retried by itself. A Hybrid hold that needs you asks for acceptance with the recorded checks (**Accept with recorded checks…**), never for a merge.
 
 **Automatic** starts ready tasks and accepts their verified results:
 
-- Project-folder and shared-worktree sprints run one member at a time. With **Separate worktree per task**, ready independent members can run together. Each Start rechecks the queue revision, dependencies, current activity and resource budget before provisioning its worktree. A dependent waits until its prerequisite is Done. Accepted results in separate worktrees wait at Ready to merge for your integration decision. The queue first advances other ready independent members, then presents the next integration it needs you to confirm.
+- Independent members can run together in a project-folder or shared-worktree sprint. When the selected checkout is clean and committed, eligible writers work in temporary assignment worktrees based on that exact commit, including writers editing the same tracked text files. Cortex integrates their changes into the selected checkout before independent review and verification. If the writes conflict, Cortex keeps both versions for a scoped resolution. Without a usable Git base or eligible write scope, independent planning and read-only work can proceed while the checkout has one writer. The next writer waits for the preceding result to be settled. A commit containing overlapping changes waits for acceptance of every contributing result.
+- **Separate worktree per task** also allows ready independent members to run together. Accepted results wait at Ready to merge for your integration decision. The queue advances other ready independent members first. Each Start rechecks the queue revision, dependencies, current activity and resource budget. A dependent waits until its prerequisite is Done.
 - A result is accepted automatically only under the rules of a manual Accept: the runtime verification has passed, no check is open or unpassed, no owner resolution is recorded, and the ordinary acceptance validator passes. An ordinary failed or missing check can return the task to its coordinator for repair. A fresh result goes through review, verification and acceptance again.
 - In the project folder or a shared sprint worktree, the accepted result is committed on the same branch as a local commit of the task's recorded files, and then reads Done. The commit does not push, fetch, create a pull request or merge. A result whose recorded changes have already landed on the target reads Done without a second commit. In a folder without Git there is no commit to make: a verified, automatically accepted result reaches Done by itself, closed as is with its acceptance and checks kept (never Not verified), no repository is created, and the queue continues. Unrelated staged files stay in the index. Dependencies release only at Done, not at Ready to merge.
-- Parallel admission allows up to four active members per isolated sprint, limited by available CPUs, memory headroom and recent host pressure. Reduced capacity delays new starts and leaves active work running. With insufficient CPU or memory pressure evidence, the queue admits at most one member.
+- Parallel admission allows up to four active members per eligible sprint, limited by available CPUs, memory headroom and recent host pressure. Reduced capacity delays new starts and leaves active work running. With insufficient CPU or memory pressure evidence, the queue admits at most one member.
 - If the workspace changed after automatic acceptance, the service can return the task for a fresh result. A Git failure or an unconfirmed effect can still pause the queue. The scheduler rechecks known preconditions and uses the same durable integration identity; a dispatched Git effect is never repeated. The queue never stages files the task did not record.
 - If an earlier writing turn left an incomplete file observation and its file changes cannot be confirmed, Automatic can accept the verified result while leaving it Ready to merge. The finish hold asks you to inspect staged, unstaged and untracked files. After checking them, finish the task outside the app or close it as is.
 - If the verified, accepted checkout exactly matches the current target tree and its index, Automatic can close it without a commit even when individual writes could not be attributed. It compares file bytes and modes and checks the same accepted branch, commit and source digest again before closing.
@@ -2082,7 +2099,7 @@ The owner disposition appears as Done with the external completion label and cle
 
 An item the owner closed **as is**, like an externally finished item, settles sprint dependencies and is never started again by the queue. Its Not verified warning remains; closure does not invent successful checks or a merge. An already-paused queue can recover through **Continue queue**, without repairing saved data; the owner decision does not silently undo a pause. Cancellation still blocks the queue. A live or unknown execution must settle before the queue can start a dependent task.
 
-Shared styles give buttons, links, tabs, menus, cards, selectable rows and toggles a pointer; disabled/busy controls use the default cursor, while text inputs retain a text cursor. Cursor tests check the real shared cascade and inventory custom JSX click targets.
+Shared styles give buttons, links, tabs, menus, cards, selectable rows and toggles a pointer. Every button and link, including shared and custom ones and their contents, keeps the pointer while it is disabled, `aria-disabled` or busy, and inside a disabled or busy container. Only the cursor changes: a disabled button still cannot be activated, stays out of the Tab order where it was before, and keeps its dimmed look and reason text. Disabled text fields, selects and other disabled non-link, non-button elements keep the default cursor, and text inputs retain a text cursor. Cursor tests check the real shared cascade and inventory custom JSX click targets.
 
 ## Refresh responsiveness
 

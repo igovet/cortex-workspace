@@ -305,12 +305,11 @@ fn binds_one_credential_free_github_origin_and_rejects_unsafe_input() {
 // Exercises the CLI boundary without authentication, networking, or a production repo.
 #[tokio::test]
 async fn gh_transport_uses_only_the_explicit_read_and_rejects_incomplete_output() {
-    use std::os::unix::fs::PermissionsExt;
     let root =
         std::env::temp_dir().join(format!("cortex-release-gh-fixture-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let script = root.join("gh");
-    std::fs::write(
+    crate::hermetic::write_fixture_program(
         &script,
         r#"#!/bin/sh
 [ "$#" = 10 ] && [ "$1" = api ] && [ "$2" = --hostname ] &&
@@ -327,17 +326,30 @@ case "${10}" in
   *) exit 3 ;;
 esac
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let cli = GitHubCli(script.as_os_str());
     let observe = repo().lookup_using(&cli).await;
     let truncated = cli.get("repos/example/truncated").await;
     let unavailable = cli.get("repos/example/unavailable").await;
     let oversized = cli.get("repos/example/oversized").await;
+    let missing = root.join("missing-gh");
+    let not_spawned = repo().lookup_using(&GitHubCli(missing.as_os_str())).await;
     std::fs::remove_dir_all(root).unwrap();
-    assert_eq!(observe, Ok(1));
-    assert_eq!(truncated, Err(ObserveFailure::Incomplete));
-    assert_eq!(unavailable, Err(ObserveFailure::Unavailable));
-    assert_eq!(oversized, Err(ObserveFailure::Incomplete));
+    assert_eq!(observe, Ok(1), "valid fixture repository lookup");
+    assert_eq!(truncated, Err(ObserveFailure::Incomplete), "partial JSON");
+    assert_eq!(
+        unavailable,
+        Err(ObserveFailure::Unavailable),
+        "nonzero fixture exit"
+    );
+    assert_eq!(
+        oversized,
+        Err(ObserveFailure::Incomplete),
+        "response too large"
+    );
+    assert_eq!(
+        not_spawned,
+        Err(ObserveFailure::Unavailable),
+        "missing fixture executable"
+    );
 }

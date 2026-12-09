@@ -148,6 +148,11 @@ pub(super) fn writable_for_command(
     }
     if let Some(path) = path {
         safe(path)?;
+        if policy::proposal_scope(db, &i.task, a)?.iter()
+            .any(|file| policy::overlaps(path, &file.path))
+        {
+            return Err(CoreError::Refused("shared_file_proposal_only"));
+        }
         // The owner's write denials in force at this write (lifted ones excluded).
         if cortex_core::lifecycle::steering::denials(db, &i.task)?
             .iter()
@@ -724,6 +729,62 @@ fn coverage_key(path: &str) -> String {
     format!("file-read:{}", digest(path.as_bytes()))
 }
 
+/// Count only retained reads of required versions in the active review packet.
+pub(super) fn review_read_progress(
+    db: &rusqlite::Connection,
+    c: &Credential,
+) -> CoreResult<Option<(i64, i64, u64)>> {
+    let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+    let Some(assignment) = i.assignment.filter(|_| i.stage.as_deref() == Some("review")) else {
+        return Ok(None);
+    };
+    let packet: Option<(i64, String)> = db.query_row(
+        "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_PACKET'
+         AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
+        (&i.task, &assignment), |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let Some((id, raw)) = packet else { return Ok(None) };
+    let packet: Value = serde_json::from_str(&raw)?;
+    let binding: Option<(i64, String)> = db.query_row(
+        "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_STARTED'
+         AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
+        (&i.task, &assignment), |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let Some((bound, binding)) = binding else { return Ok(None) };
+    let binding: Value = serde_json::from_str(&binding)?;
+    let current_packet = if binding["rebind"].is_number() {
+        id > bound && packet["refreshed_from"].is_number()
+    } else {
+        id < bound && packet.get("refreshed_from").is_none()
+    };
+    if !current_packet {
+        return Ok(None);
+    }
+    let mut covered = 0u64;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut read = db.prepare("SELECT result_json FROM runtime_requests WHERE
+        task_id=? AND request_key=? AND actor=? AND operation='native_file_read'")?;
+    for file in packet["packet"]["changed_files"]["files"].as_array().into_iter().flatten() {
+        let Some(path) = file["path"].as_str().filter(|path| seen.insert(*path)) else { continue };
+        if file["required"] == false || !file["current_sha256"].is_string() {
+            continue;
+        }
+        let receipt: Option<String> = read.query_row(
+            (&i.task, coverage_key(path), &c.channel_id), |r| r.get(0),
+        ).optional()?;
+        let Some(raw) = receipt else { continue };
+        let receipt: Value = serde_json::from_str(&raw)?;
+        if receipt["sha256"] != file["current_sha256"] || receipt["observed"] != true {
+            continue;
+        }
+        // A newly complete line outweighs its formerly partial prefix.
+        covered += receipt["lines"].as_array().map_or(0, |lines| lines.len() as u64) * (1 << 32);
+        covered += receipt["partial_lines"].as_object().into_iter().flat_map(|lines| lines.values()).filter_map(Value::as_u64).sum::<u64>();
+        covered += u64::from(receipt["complete"] == true);
+    }
+    Ok(Some((id, bound, covered)))
+}
+
 /// Coordinator file reads are planning evidence. Check the most recent retained
 /// read of each file from this checkout before committing a new proposal.
 pub(super) fn changed_plan_inputs(
@@ -1015,6 +1076,46 @@ pub(super) struct PreparedRead {
     identity: [u64; 8],
     bytes: Vec<u8>,
     hash: String,
+}
+
+pub(super) fn read_dependency_file(
+    store: &Store,
+    db: &rusqlite::Connection,
+    identity: &Identity,
+    args: &Value,
+) -> CoreResult<Value> {
+    let path = text(args, "path")?;
+    let wait = text(args, "wait_id")?;
+    safe(path)?;
+    let unavailable = || CoreError::Refused("dependency_result_file_unavailable");
+    if path == "." || protected(store.key().checkout_root(), path).is_some() {
+        return Err(unavailable());
+    }
+    let (root, expected) =
+        cortex_core::workspace::worktrees::assignments::dependency_file_binding(
+            store, db, identity, wait, path,
+        )?;
+    let root = root.as_path();
+    let file = PreparedRead::capture(root, &open_project_root(root)?, path)?
+        .ok_or_else(unavailable)?;
+    if file.hash != expected {
+        return Err(CoreError::Refused("dependency_result_file_changed"));
+    }
+    let value = std::str::from_utf8(&file.bytes)
+        .ok().filter(|text| !text.contains('\0')).ok_or_else(unavailable)?;
+    let start = args["offset"].as_u64().unwrap_or(0) as usize;
+    if !value.is_char_boundary(start) {
+        return Err(CoreError::Refused("invalid_arguments"));
+    }
+    // Bound serialized text as well as file bytes, including JSON escapes.
+    let mut end = (start + 2000).min(value.len());
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    file.validate(root, path)?;
+    Ok(json!({"wait_id":wait,"path":path,"sha256":file.hash,
+        "offset":start,"next_offset":(end < value.len()).then_some(end),
+        "encoding":"utf-8","text":&value[start..end]}))
 }
 
 impl PreparedRead {
@@ -1531,15 +1632,21 @@ fn render_file_read(
     };
     if !batched && start == 1 && column == 1 && i.role == "worker" {
         if let Some(assignment) = &i.assignment {
-            let waiters = store.read(|db| {
+            let (waiters, proposals) = store.read(|db| {
                 let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
                 if &current != i {
                     return Err(CoreError::Refused("channel_identity_changed"));
                 }
-                policy::shared_file_waiters(db, &i.task, assignment, path)
+                Ok((
+                    policy::shared_file_waiters(db, &i.task, assignment, path)?,
+                    policy::incoming_proposals(db, &i.task, assignment, &c.channel_id, path)?,
+                ))
             })?;
             if !waiters.is_empty() {
                 meta["shared_file_waiters"] = json!(waiters);
+            }
+            if !proposals.is_empty() {
+                meta["shared_file_proposal_ids"] = json!(proposals);
             }
         }
     }
@@ -1549,6 +1656,16 @@ fn render_file_read(
     // already recorded before it.
     verify()?;
     if !batched || serde_json::to_vec(&meta)?.len() <= crate::native_batch::ITEM_BYTES {
+        if i.stage.as_deref() == Some("review") {
+            covered.as_object_mut().unwrap().remove("next_read");
+            if covered["complete"] != true && meta["next_offset"].is_number() {
+                let mut next = json!({"path":path,"offset":meta["next_offset"]});
+                if meta["next_column"].is_number() {
+                    next["column"] = meta["next_column"].clone();
+                }
+                covered["next_read"] = next;
+            }
+        }
         if covered["complete"] == true && memory_source_path(path) {
             covered["fact_source_path"] = json!(path);
         }
@@ -1732,6 +1849,20 @@ mod effective_scope_tests {
         }).unwrap();
         assert_eq!(check("other/a.rs"), Some("write_denied"));
         assert_eq!(check_with_scope("other/a.rs", false), Some("write_denied"));
+        store.write(|db| {
+            db.execute("UPDATE runtime_nodes SET scope_json=? WHERE task_id='t' AND assignment_ref='a'",
+                [json!(["src/a.rs", "src/b.rs"]).to_string()])?;
+            lifecycle::event_tx(db, "t", "SHARED_FILE_PROPOSAL_SCOPE", json!({
+                "revision":1,"assignment_ref":"a","node":"n",
+                "files":[{"path":"src/a.rs","holder_assignment":"writer"}],
+            }))?;
+            assert_eq!(policy::request_access_tx(db, "t", &c.channel_id, "take-shared", &["src".into()])
+                .unwrap_err().code(), "shared_file_proposal_only");
+            Ok(())
+        }).unwrap();
+        assert_eq!(check("src/a.rs"), Some("shared_file_proposal_only"));
+        assert_eq!(check_with_scope("src/a.rs", false), Some("shared_file_proposal_only"));
+        assert_eq!(check("src/b.rs"), None);
         store
             .write(|db| {
                 db.execute("UPDATE runtime_tasks SET revision=2", [])?;
@@ -3016,6 +3147,20 @@ fn execute_inner(
     })?;
     if let Some(denied) = denied {
         return Ok(denied);
+    }
+    let writes_entire_file = name == "project_write"
+        || args["edits"].as_array().is_some_and(|edits| {
+            edits.iter().any(|edit| edit["replace_all"] == true)
+        });
+    if writes_entire_file && scoped {
+        if let Some(assignment) = &i.assignment {
+            let shared = store.read(|db| {
+                cortex_core::workspace::worktrees::assignments::shared_paths(db, &i.task, assignment)
+            })?;
+            if shared.iter().any(|shared| shared == path) {
+                return Err(CoreError::Refused("assignment_shared_file_precise_edit_required"));
+            }
+        }
     }
     let old = match parent(root_path, path) {
         Ok((folder, file)) => bytes(&folder, &file)?,

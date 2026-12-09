@@ -8,12 +8,16 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 mod command;
+pub mod dependency;
 mod external_job;
+pub mod mediation;
 pub use command::{
-    check_command_lease_tx, command_wait_history, refresh_command_tx, request_command_tx,
+    check_command_lease_tx, command_wait_history, has_settled_command, refresh_command_tx,
+    request_command_tx,
 };
 pub use external_job::{
-    external_job_wait_history, observe_external_job_tx, request_external_job_tx,
+    external_job_probe_version, external_job_wait_history, observe_external_job_tx,
+    request_external_job_tx, restore_external_job_poll,
 };
 
 pub(crate) fn field<'a>(v: &'a Value, key: &str) -> CoreResult<&'a str> {
@@ -33,6 +37,10 @@ pub fn projection_tx(db: &rusqlite::Connection, task: &str) -> CoreResult<Vec<Va
     }
     let mut values: Vec<_> = map.into_values().collect();
     values.sort_by_key(|v| v["event_id"].as_i64().unwrap_or(0));
+    for wait in &mut values {
+        let id = wait["event_id"].as_i64().unwrap_or(0);
+        restore_external_job_poll(db, id, wait)?;
+    }
     Ok(values)
 }
 pub fn current_tx(db: &Transaction<'_>, task: &str, assignment: &str) -> CoreResult<Option<Value>> {
@@ -42,20 +50,49 @@ pub fn current_tx(db: &Transaction<'_>, task: &str, assignment: &str) -> CoreRes
         .find(|v| v["assignment_ref"] == assignment && active(v)))
 }
 fn active(v: &Value) -> bool {
-    ["open", "ready", "resuming"].contains(&v["status"].as_str().unwrap_or(""))
+    ["open", "ready", "resuming", "checkpoint"].contains(&v["status"].as_str().unwrap_or(""))
 }
 /// An exact worker question can outlive its engine session during recovery.
 pub(super) fn holds_automatic_continuation(db: &Connection, task: &str) -> CoreResult<bool> {
     for wait in projection_tx(db, task)? {
-        if active(&wait) || restart_question_current(db, &wait)? {
+        if restart_question_current(db, &wait)?
+            || (active(&wait) && !terminated_command_delivery(db, task, &wait)?)
+        {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
+/// A command wait delivers its receipt to one session. Once that exact worker
+/// is terminated and revoked, the delivery cannot keep a task parked. The
+/// continuation still checks command settlement independently.
+fn terminated_command_delivery(db: &Connection, task: &str, wait: &Value) -> CoreResult<bool> {
+    if wait["kind"] != "command" {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delegation_provisioning p JOIN trusted_channels c
+           ON c.channel_id=p.channel_id AND c.task_id=p.task_id
+           AND c.assignment_id=p.idempotency_key AND c.attempt_id=p.attempt_id
+         WHERE p.task_id=? AND p.idempotency_key=? AND p.attempt_id=?
+           AND p.engine_session_ref=? AND p.channel_id=? AND p.owner_epoch=?
+           AND p.status='terminated' AND c.role='worker' AND c.revoked_at IS NOT NULL)",
+        rusqlite::params![
+            task,
+            field(wait, "assignment_ref")?,
+            field(wait, "attempt_id")?,
+            field(wait, "engine_session_ref")?,
+            field(wait, "channel_id")?,
+            wait["owner_epoch"].as_i64(),
+        ],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn change_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
     let task = field(wait, "task_id")?.to_owned();
+    external_job::clear_poll_checkpoint_tx(db, wait)?;
     if let Some(o) = wait.as_object_mut() {
         o.remove("event_id");
     }
@@ -148,15 +185,16 @@ pub fn valid_tx(db: &Connection, w: &Value) -> CoreResult<bool> {
             AND p.owner_epoch=c.owner_epoch AND p.role_id=n.role AND p.step='ready' AND p.status='ready'
             AND n.stage=? AND n.result_json IS NULL)))",
         rusqlite::params![task,assignment,revision,field(w,"attempt_id")?,field(w,"engine_session_ref")?,
-            field(w,"channel_id")?,w["owner_epoch"].as_i64(),crate::now(),w["kind"] != "external_job",
+            field(w,"channel_id")?,w["owner_epoch"].as_i64(),crate::now(),!matches!(w["kind"].as_str(), Some("external_job" | "dependency")),
             if state == TaskState::Executing { "execution" } else { "review" }],|r|r.get(0))?)
 }
 pub fn check_mutation_tx(db: &Transaction<'_>, task: &str, assignment: &str) -> CoreResult<()> {
     if let Some(wait) = current_tx(db, task, assignment)? {
-        if matches!(wait["status"].as_str(), Some("open" | "ready")) {
+        if matches!(wait["status"].as_str(), Some("open" | "ready" | "checkpoint")) {
             return refuse(match wait["kind"].as_str() {
                 Some("command") => "worker_waiting_for_command",
                 Some("external_job") => "worker_waiting_for_external_job",
+                Some("dependency") => "worker_dependency_checkpoint_requested",
                 _ => "worker_waiting_for_answer",
             });
         }
@@ -901,7 +939,8 @@ pub fn cancel_tx(
     status: &str,
 ) -> CoreResult<()> {
     for mut w in projection_tx(db, task)? {
-        if (active(&w) || restart_question(&w))
+        if (active(&w) || restart_question(&w) || w["kind"] == "dependency"
+            && matches!(w["status"].as_str(), Some("signalled" | "parked")))
             && assignment.is_none_or(|a| w["assignment_ref"] == a)
         {
             // The loss-retry can run after boot already orphaned the question.
@@ -1210,6 +1249,7 @@ pub fn answer_selected_tx(
                 json!({"question_id": question, "resume_state": "PLANNING"}),
             )?;
         }
+        super::scope_reduction::record_answer(db, task, &saved, question, text, selected)?;
         super::skill_proposals::record_decision(db, task, &saved, text)?;
         let normalized = text
             .trim()
@@ -1310,6 +1350,8 @@ pub fn claim_tx(
             "Cortex continued this assignment after observing an existing external job. Retained observation: {}. Treat this as the producer’s stated status; verification still requires its own evidence.",
             json!(outcome)
         ))
+    } else if w["kind"] == "dependency" {
+        dependency::live_answer(&w)?
     } else if w["kind"] == "access" {
         // Access decisions must be freshly revalidated by the policy provider.
         crate::scheduler::policy::revalidate_access_tx(db, &mut w)?;
@@ -1364,9 +1406,9 @@ pub fn finish_tx(
     Ok(false)
 }
 
-/// A lost delivery can affect recovery only while its exact attempt still
-/// owns an unfinished node in the current phase. Its process may already
-/// have been settled and its channel revoked during restart recovery.
+/// A lost answer delivery can affect recovery only while its exact attempt
+/// still owns an unfinished node in the current phase. Command effects are
+/// reconciled separately, regardless of whether their continuation was sent.
 pub fn active_delivery_unknown_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     let (state, revision) = domain::task_tx(db, task)?;
     let paused = if state == TaskState::Paused {
@@ -1390,8 +1432,9 @@ pub fn active_delivery_unknown_tx(db: &Transaction<'_>, task: &str) -> CoreResul
          AND n.result_json IS NULL AND n.assignment_ref=? AND p.attempt_id=?)",
     )?;
     for w in projection_tx(db, task)? {
-        if (w["status"] == "resuming"
-            || w["status"] == "orphaned" && w["reason"] == "answer_continuation_unconfirmed")
+        if w["kind"] != "command"
+            && (w["status"] == "resuming"
+                || w["status"] == "orphaned" && w["reason"] == "answer_continuation_unconfirmed")
             && w["revision"].as_i64() == Some(revision)
             && bound.query_row(
                 (
@@ -1403,7 +1446,6 @@ pub fn active_delivery_unknown_tx(db: &Transaction<'_>, task: &str) -> CoreResul
                 ),
                 |r| r.get::<_, bool>(0),
             )?
-            && command::recorded_exit(db, &w)?.is_none()
         {
             return Ok(true);
         }
@@ -1411,20 +1453,84 @@ pub fn active_delivery_unknown_tx(db: &Transaction<'_>, task: &str) -> CoreResul
     Ok(false)
 }
 
+/// A command delivery cannot reach the exact worker once its exit and channel
+/// revocation have been recorded. Retiring the delivery does not settle the command.
+pub(super) fn retire_terminated_command_deliveries_tx(
+    db: &Transaction<'_>,
+    task: &str,
+) -> CoreResult<()> {
+    let mut terminated = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM delegation_provisioning p JOIN trusted_channels c
+           ON c.channel_id=p.channel_id AND c.task_id=p.task_id
+           AND c.assignment_id=p.idempotency_key AND c.attempt_id=p.attempt_id
+           AND c.owner_epoch=p.owner_epoch
+         WHERE p.task_id=? AND p.idempotency_key=? AND p.attempt_id=?
+           AND p.engine_session_ref=? AND p.channel_id=? AND p.owner_epoch=?
+           AND p.status='terminated' AND c.role='worker' AND c.revoked_at IS NOT NULL)",
+    )?;
+    for mut wait in projection_tx(db, task)? {
+        if wait["kind"] == "command"
+            && active(&wait)
+            && terminated.query_row(
+                (
+                    task,
+                    wait["assignment_ref"].as_str(),
+                    wait["attempt_id"].as_str(),
+                    wait["engine_session_ref"].as_str(),
+                    wait["channel_id"].as_str(),
+                    wait["owner_epoch"].as_i64(),
+                ),
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            orphan_command_delivery_tx(db, &mut wait)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn recover_deliveries_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
+    retire_terminated_command_deliveries_tx(db, task)?;
+    recover_waits_tx(db, task, false)
+}
+
+/// On startup the old session cannot receive even an unclaimed command wait.
+/// Retire that delivery without settling the underlying command's process or effects.
+pub fn recover_session_waits_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
+    recover_waits_tx(db, task, true)
+}
+
+fn recover_waits_tx(db: &Transaction<'_>, task: &str, session_lost: bool) -> CoreResult<()> {
     for mut w in projection_tx(db, task)? {
-        if w["status"] == "resuming" {
+        let command = w["kind"] == "command";
+        let unclaimed =
+            session_lost && command && matches!(w["status"].as_str(), Some("open" | "ready"));
+        let misclassified = command
+            && w["status"] == "orphaned"
+            && w["reason"] == "answer_continuation_unconfirmed";
+        if w["status"] != "resuming" && !unclaimed && !misclassified {
+            continue;
+        }
+        if command {
+            orphan_command_delivery_tx(db, &mut w)?;
+        } else {
             w["status"] = json!("orphaned");
-            if let Some(result) = command::recorded_exit(db, &w)? {
-                // The old ACP turn cannot be replayed. The normal lost-worker
-                // continuation reads this receipt for the same node and revision.
-                w["reason"] = json!("command_continuation_interrupted");
-                w["command_outcome"] = result;
-            } else {
-                w["reason"] = json!("answer_continuation_unconfirmed");
-            }
+            w["reason"] = json!("answer_continuation_unconfirmed");
             change_tx(db, &mut w)?;
         }
     }
     Ok(())
+}
+
+fn orphan_command_delivery_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
+    // The old ACP turn cannot be replayed. Keep the receipt reference even if
+    // the command supervisor has not established a terminal outcome yet.
+    wait["reason"] = json!(if matches!(wait["status"].as_str(), Some("open" | "ready")) {
+        "native_session_lost"
+    } else {
+        "command_continuation_interrupted"
+    });
+    wait["status"] = json!("orphaned");
+    wait["command_outcome"] = command::retained_outcome(db, wait)?;
+    change_tx(db, wait)
 }

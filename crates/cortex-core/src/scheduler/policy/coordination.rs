@@ -8,6 +8,9 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
+mod proposals;
+pub use proposals::{handoff_pending, incoming_proposals};
+
 pub const SHARED_FILE_COORDINATION: &str = "shared_file_coordination";
 const ASKED: &str = "SHARED_FILE_CLARIFICATION_ASKED";
 const ANSWERED: &str = "SHARED_FILE_CLARIFICATION_ANSWERED";
@@ -28,6 +31,7 @@ fn binding(db: &Connection, task: &str, assignment: &str) -> CoreResult<Option<V
          JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.task_id=n.task_id AND c.attempt_id=p.attempt_id
          WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision
            AND t.state='EXECUTING' AND n.status='running' AND n.result_json IS NULL
+           AND n.stage='execution'
            AND p.status='ready' AND p.owner_epoch=o.epoch AND c.owner_epoch=o.epoch
            AND c.role='worker' AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>?)",
         (task, assignment, crate::now()),
@@ -215,6 +219,9 @@ pub fn shared_file_coordination(
         ],
         "respond" => &["action", "request_key", "exchange_id", "response"],
         "inbox" => &["action", "before_exchange_id"],
+        "propose_edit" => &["action", "request_key", "path", "edit"],
+        "proposals" => &["action", "before_proposal_id"],
+        "take_responsibility" => &["action", "request_key", "proposal_id"],
         _ => return refuse("invalid_shared_file_coordination"),
     };
     if args
@@ -222,6 +229,9 @@ pub fn shared_file_coordination(
         .is_none_or(|args| args.keys().any(|key| !allowed.contains(&key.as_str())))
     {
         return refuse("invalid_shared_file_coordination");
+    }
+    if identity.role == "coordinator" && action == "proposals" {
+        return proposals::handoffs(db, identity, channel, args);
     }
     let assignment = identity
         .assignment
@@ -240,6 +250,7 @@ pub fn shared_file_coordination(
         })
         .ok_or(CoreError::Refused("channel_authority_refused"))?;
     match action {
+        "proposals" => proposals::list(db, &caller, args),
         "inbox" => {
             let before = args.get("before_exchange_id").map(|_| -> CoreResult<i64> {
                 let id = field(args, "before_exchange_id")?;
@@ -272,19 +283,18 @@ pub fn shared_file_coordination(
             };
             Ok(json!({"exchanges":messages,"next_before_exchange_id":next}))
         }
-        action @ ("ask" | "respond") => request_tx(
+        action @ ("ask" | "respond" | "propose_edit" | "take_responsibility") => request_tx(
             db,
             &identity.task,
             channel,
             field(args, "request_key")?,
             SHARED_FILE_COORDINATION,
             args,
-            || {
-                if action == "ask" {
-                    ask(db, &caller, args)
-                } else {
-                    answer(db, &caller, args)
-                }
+            || match action {
+                "ask" => ask(db, &caller, args),
+                "respond" => answer(db, &caller, args),
+                "propose_edit" => proposals::submit(db, &caller, args),
+                _ => proposals::take(db, &caller, args),
             },
         ),
         _ => refuse("invalid_shared_file_coordination"),

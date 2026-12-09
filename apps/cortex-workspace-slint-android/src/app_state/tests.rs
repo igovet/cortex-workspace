@@ -133,7 +133,8 @@ async fn empty_storage_does_not_connect_and_saved_pair_uses_the_loopback_tunnel(
                         project_ids.push(row.id.as_str().to_owned());
                     }
                 }
-                Event::MachineReadsFinished => break,
+                Event::MachineReadsStarted { .. } => {}
+                Event::MachineReadsFinished { registry_read: true } => break,
                 _ => panic!("unexpected startup state, error or scoped read"),
             }
         }

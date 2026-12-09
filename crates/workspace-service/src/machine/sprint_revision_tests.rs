@@ -249,6 +249,36 @@ fn the_tool_is_a_coordinator_tool_only() {
 }
 
 #[test]
+fn an_approved_auto_sprint_revision_inherits_the_strategy_for_unspecified_complexity() {
+    let env = env("auto-settings", "automatic");
+    let mut product = env.saved();
+    product["sprints"][0]["settings"] = json!({"model":"manual-fallback","effort":"high","mode":"guarded","language":"en",
+        "coordinator":{"mode":"auto","strategy":"quality","adaptiveEscalation":false}});
+    settings::write_json(&product_path(&env.state, "p").unwrap(), &product).unwrap();
+    let trigger = env.trigger();
+    let reply = env.submit("a", trigger, json!([
+        {"op":"add","key":"inherit","title":"Inherit","description":"Inherit the sprint strategy","dependsOn":[]},
+        {"op":"add","key":"normal","title":"Normal","description":"Declare normal complexity","dependsOn":[],"complexity":"normal"}
+    ]));
+    assert_eq!(reply["review"], "scheduled", "{reply}");
+    env.review("APPROVE");
+    let note = settle(&env.store, &env.state, "rt", &|_| {
+        panic!("Auto assigns the route at Start")
+    })
+    .unwrap();
+    assert!(note.contains("applied"), "{note}");
+    let product = env.saved();
+    for (index, strategy) in [(3, "quality"), (4, "balanced")] {
+        let task = product["sprints"][0]["taskIds"][index].as_str().unwrap();
+        assert_eq!(
+            core_workspace::draft_settings(&env.store, "p", &crate::actor(), task).unwrap(),
+            Some(json!({"mode":"guarded","language":"en",
+                "coordinator":{"mode":"auto","strategy":strategy,"adaptiveEscalation":false}}))
+        );
+    }
+}
+
+#[test]
 fn automatic_applies_only_after_review_approval() {
     let env = env("automatic", "automatic");
     let t = env.trigger();
@@ -951,6 +981,7 @@ fn revision_review_complexity_uses_live_task_complexity_and_defaults_missing() {
                 title: "new",
                 description: "new",
                 complexity: "low",
+                declared_complexity: Some("low"),
                 corrects: None,
             },
             Change::Update {
@@ -978,6 +1009,7 @@ fn revision_review_complexity_uses_live_task_complexity_and_defaults_missing() {
             title: "new",
             description: "new",
             complexity: "low",
+            declared_complexity: Some("low"),
             corrects: None,
         }],
         links: HashMap::new(),

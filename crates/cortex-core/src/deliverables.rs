@@ -212,6 +212,9 @@ pub fn assigned_outputs(
     revision: i64,
     node: &str,
 ) -> CoreResult<Option<Vec<Output>>> {
+    if crate::lifecycle::review::evidence_continuation(db, task, revision, node)?.is_some() {
+        return Ok(Some(Vec::new()));
+    }
     let raw: Option<String> = db.query_row(
         "SELECT json_extract(plan_json,'$.typed_output_bindings') FROM runtime_tasks
          WHERE task_id=? AND revision=?",
@@ -618,7 +621,20 @@ fn accepted_publication(
     input: &Input,
 ) -> Readiness<Publication> {
     let mut stmt = db.prepare(
-        "WITH candidates AS (
+        "WITH accepted_results AS (
+           SELECT n.task_id,n.revision,n.node_id,n.assignment_ref,n.result_json
+           FROM runtime_nodes n WHERE n.task_id=?1 AND n.revision=?2
+             AND n.stage='execution' AND n.status='completed'
+           UNION ALL
+           SELECT n.task_id,n.revision,n.node_id,json_extract(e.payload_json,'$.previous_assignment'),
+             json_extract(e.payload_json,'$.previous_result')
+           FROM runtime_nodes n JOIN runtime_events e ON e.task_id=n.task_id
+             AND e.actor='runtime' AND e.type='REVIEW_EVIDENCE_RETURNED'
+             AND json_extract(e.payload_json,'$.revision')=n.revision
+             AND json_extract(e.payload_json,'$.node')=n.node_id
+           WHERE n.task_id=?1 AND n.revision=?2 AND n.stage='execution' AND n.status='completed'
+             AND json_extract(e.payload_json,'$.previous_status')='completed'
+         ), candidates AS (
          SELECT n.assignment_ref, r.id,e.digest,a.value,p.artifacts,n.node_id,
                 CASE WHEN json_type(t.plan_json,'$.typed_output_bindings') IS NULL THEN 1
                      WHEN EXISTS (
@@ -628,14 +644,13 @@ fn accepted_publication(
                           AND json_extract(b.value,'$.version')=?4
                           AND json_extract(b.value,'$.kind')=json_extract(a.value,'$.kind')
                      ) THEN 1 ELSE 0 END AS current_owner
-         FROM runtime_nodes n
+         FROM accepted_results n
          JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
          JOIN reports r ON r.task_id=n.task_id AND r.kind='report' AND r.id=json_extract(n.result_json,'$.report_ref')
          JOIN editions e ON e.report_id=r.id AND e.digest=json_extract(n.result_json,'$.report_digest')
          JOIN report_provenance p ON p.edition_sequence=e.sequence
          JOIN json_each(p.artifacts) a
-         WHERE n.task_id=?1 AND n.revision=?2 AND n.stage='execution' AND n.status='completed'
-          AND json_extract(a.value,'$.name')=?3 AND json_extract(a.value,'$.version')=?4
+         WHERE json_extract(a.value,'$.name')=?3 AND json_extract(a.value,'$.version')=?4
         )
         SELECT assignment_ref,id,digest,value,artifacts,node_id FROM candidates
          WHERE current_owner=1 LIMIT 2",
@@ -1175,9 +1190,11 @@ mod completion_gate_tests {
 
         // An older generation's completion cannot authorize a later owner's
         // receipt while the current result is still completing.
-        db.execute("UPDATE runtime_events SET id=2 WHERE id=11", []).unwrap();
+        db.execute("UPDATE runtime_events SET id=2 WHERE id=11", [])
+            .unwrap();
         assert!(!completion_keeps_deliverable(&db, "producer", 3, 10, true).unwrap());
-        db.execute("DELETE FROM runtime_events WHERE id=2", []).unwrap();
+        db.execute("DELETE FROM runtime_events WHERE id=2", [])
+            .unwrap();
 
         // The same owner decision is not a waiver when it precedes the verified result.
         db.execute("DELETE FROM runtime_events WHERE id IN (10,11,12,13)", [])

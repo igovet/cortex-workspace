@@ -1054,6 +1054,16 @@ async fn battery(
             call("project_read", json!({"path":"src/lib.rs"})),
         );
     }
+    let dependency_read = cortex_core::workspace::worktrees::assignments::READ_DEPENDENCY_FILE;
+    if served(dependency_read) {
+        push(
+            &mut calls,
+            &mut steps,
+            "dependency result requires an exact continuation",
+            false,
+            call(dependency_read, json!({"wait_id":"unbound","path":"src/lib.rs"})),
+        );
+    }
     push(
         &mut calls,
         &mut steps,
@@ -1250,6 +1260,16 @@ async fn battery(
             continue;
         };
         let batch = &reply["result"]["structuredContent"];
+        if step == "dependency result requires an exact continuation" {
+            ledger.check(
+                role,
+                step,
+                reply["result"]["isError"] == true
+                    && batch["code"] == "dependency_result_file_unavailable",
+                compact(reply),
+            );
+            continue;
+        }
         if *step == command_step {
             if namespace_unavailable {
                 ledger.check(

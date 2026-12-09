@@ -486,20 +486,23 @@ pub(crate) fn with_plain_start_guard(
     project: &str,
     request: &Value,
     queued: Option<(&Store, &super::sprint_live::Expectation)>,
-    start: impl FnOnce() -> CoreResult<Value>,
+    start: impl FnOnce(Option<&cortex_core::workspace::SprintParallelStart>) -> CoreResult<Value>,
 ) -> CoreResult<Value> {
     let _lock = Lock::new(state, "machine.lock").map_err(|e| CoreError::Refused(e.code))?;
     let task = request["target"]
         .as_str()
         .ok_or(CoreError::Refused("invalid_task"))?;
     let mut saved = product(state, project).map_err(|e| CoreError::Refused(e.code))?;
-    if let Some((store, expected)) = queued {
-        super::sprint_live::check_start(store, &saved, project, expected, task)?;
-    }
+    let parallel = queued
+        .map(|(store, expected)| {
+            super::sprint_live::check_start(store, &saved, project, expected, task)
+        })
+        .transpose()?
+        .flatten();
     if closed(&saved["tasks"][task]) || archived(&saved["tasks"][task]) {
         return Err(CoreError::Refused("task_not_resumable"));
     }
-    let admitted = start()?;
+    let admitted = start(parallel.as_ref())?;
     // A rejected or replayed Start never lifts a hold. Fresh Start already
     // owns the machine lock for admission, including the worktree path.
     if admitted["fresh"] == true && remove_archive_hold(&mut saved["tasks"][task]) {

@@ -277,6 +277,7 @@ const RETRY_MOST: Duration = Duration::from_secs(60);
 pub const CONNECTION_LIMIT: usize = 64;
 pub struct Service {
     endpoint: local::Endpoint,
+    seeded_native: bool,
     config: Config,
     state: Mutex<State>,
     native_activation: tokio::sync::RwLock<()>,
@@ -338,7 +339,17 @@ fn writable(path: &Path) -> bool {
         .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK) } == 0)
 }
 impl Service {
-    pub async fn bind(mut config: Config) -> io::Result<Arc<Self>> {
+    pub async fn bind(config: Config) -> io::Result<Arc<Self>> {
+        Self::bind_with_mode(config, false).await
+    }
+
+    /// The checkout's seeded native browser has no configured engine authority.
+    pub async fn bind_seeded_native(mut config: Config) -> io::Result<Arc<Self>> {
+        config.launch.native_routes = Some(Arc::new(native_runtime::UnqualifiedRoutes));
+        Self::bind_with_mode(config, true).await
+    }
+
+    async fn bind_with_mode(mut config: Config, seeded_native: bool) -> io::Result<Arc<Self>> {
         if config.event_capacity == 0
             || config.event_capacity > 1024
             || config.request_timeout.is_zero()
@@ -384,6 +395,7 @@ impl Service {
         let (events, _) = broadcast::channel(config.event_capacity);
         let service = Arc::new(Self {
             endpoint,
+            seeded_native,
             config,
             state: Mutex::new(State {
                 projects,
@@ -1204,7 +1216,7 @@ impl Service {
         let mut connections = JoinSet::new();
         let supervisor = tokio::spawn(self.clone().supervise());
         // Native projects have no child queue loop; this plans and runs their sprints.
-        let native_sprints = tokio::spawn(self.clone().native_sprints());
+        let native_sprints = (!self.seeded_native).then(|| tokio::spawn(self.clone().native_sprints()));
         let (retention_stop, stop_retention) = watch::channel(());
         let retention = tokio::spawn(self.clone().storage_retention(stop_retention, wall_clock));
         let result = loop {
@@ -1230,7 +1242,9 @@ impl Service {
         };
         drop(retention_stop);
         supervisor.abort();
-        native_sprints.abort();
+        if let Some(native_sprints) = &native_sprints {
+            native_sprints.abort();
+        }
         connections.abort_all();
         while connections.join_next().await.is_some() {}
         self.code_lsp.close(None).await;
@@ -1238,7 +1252,9 @@ impl Service {
         // Abort requests alone do not drop task-owned Arcs or the endpoint lock.
         // Observe the background owners before reporting the server settled.
         let _ = supervisor.await;
-        let _ = native_sprints.await;
+        if let Some(native_sprints) = native_sprints {
+            let _ = native_sprints.await;
+        }
         let _ = retention.await;
         result
     }
@@ -1409,6 +1425,9 @@ impl Service {
     }
     async fn dispatch(&self, method: &str, params: Value) -> io::Result<Value> {
         self.accepting()?;
+        if self.seeded_native && !seeded_native_request(method, &params) {
+            return Err(failure("seeded_native_operation_unavailable"));
+        }
         match method {
             "service.status" if params == json!({}) => Ok(self.status().await),
             "releaseQualification.status"
@@ -1571,6 +1590,57 @@ impl Service {
         }
     }
 }
+// The normal socket also exposes helpers that do not use NativeRoutes (for example
+// Settings refresh, side chat, generated titles, and release qualification). Only
+// admit fixture registration, browsing, and draft/start through the refusing runtime.
+fn seeded_native_request(method: &str, params: &Value) -> bool {
+    match method {
+        "service.status"
+        | "service.capabilities"
+        | "service.stop"
+        | "projects.list"
+        | "projects.register"
+        | "projects.activate"
+        | "projects.status"
+        | "native.query"
+        | "native.board"
+        | "native.board.snapshot"
+        | "sidebar.read"
+        | "sidebar.markSeen"
+        | "directories.search"
+        | "directories.cancel" => true,
+        "workspace" => matches!(
+            params["operation"].as_str(),
+            Some(
+                "capabilities.get"
+                    | "tasks.create"
+                    | "tasks.start"
+                    | "decisions.list"
+                    | "decisions.get"
+                    | "history.page"
+                    | "reports.read"
+            )
+        ),
+        "machine.call" => matches!(
+            params["op"].as_str(),
+            Some(
+                "overview"
+                    | "workflow.describe"
+                    | "product.read"
+                    | "product.board"
+                    | "product.facts"
+                    | "workers"
+                    | "repo.file"
+                    | "repo.list"
+                    | "repo.skills"
+                    | "task.diff"
+                    | "repo.snapshot"
+            )
+        ),
+        _ => false,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {

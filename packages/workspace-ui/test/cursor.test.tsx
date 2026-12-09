@@ -46,8 +46,44 @@ it("every clickable control family has a pointer in the actual shared cascade", 
   const wrong = [...document.body.children].filter(e => getComputedStyle(e).cursor !== "pointer").map(e => e.outerHTML);
   expect(wrong).toEqual([]);
 });
-it("disabled controls are not pointers and text fields retain text cursors", () => {
-  style(); document.body.innerHTML = '<button disabled>Off</button><a href="#" aria-disabled="true">Off</a><div role="button" data-busy>Busy</div><input type="text"><textarea></textarea><div contenteditable="true"></div>';
-  for (const e of [...document.body.children].slice(0, 3)) expect(["default", "not-allowed"]).toContain(getComputedStyle(e).cursor);
-  for (const e of [...document.body.children].slice(3)) expect(getComputedStyle(e).cursor).toBe("text");
+it("links and buttons keep the pointer while disabled or busy, local overrides included, and stay disabled", () => {
+  style();
+  document.body.innerHTML = [
+    '<button id="off" disabled>Off <span>label</span></button>', '<button aria-disabled="true">Off</button>', '<button data-busy>Busy</button>',
+    '<a href="#" aria-disabled="true">Off <span>link</span></a>', '<a href="#" data-busy>Busy</a>', '<div role="button" aria-disabled="true">Off</div>',
+    '<div role="button" data-busy>Busy</div>', '<div role="link" aria-disabled="true">Off</div>', '<input type="button" disabled>', '<input type="submit" disabled>',
+    // Local rules that used to put the default arrow back on a control.
+    '<div class="tb-main"><button class="ib tb-nav-off" disabled>Back</button></div>', '<button class="ws-edit" aria-disabled="true">Title</button>',
+    '<button class="btn" aria-busy="true">Saving</button>', '<div class="dc-opts"><label class="opt ws-ask-option ws-ask-disabled"><button class="ws-ask-radio" role="radio" aria-disabled="true"></button></label></div>',
+    // A control inside a container that is off or busy is still a link or a button.
+    '<div aria-disabled="true"><button>Inner <span>label</span></button><a href="#">Inner</a></div>', '<div data-busy><button>Inner</button></div>',
+  ].join("");
+  const controls = [...document.querySelectorAll<HTMLElement>("button, a[href], [role=button], [role=link], [role=radio], input")];
+  expect(controls.length).toBe(17);
+  const wrong = controls.filter(e => getComputedStyle(e).cursor !== "pointer").map(e => e.outerHTML);
+  expect(wrong).toEqual([]);
+  // What a pointer rests on inside the control reads the same.
+  for (const inner of document.querySelectorAll<HTMLElement>("button span, a[href] span")) expect(getComputedStyle(inner).cursor, inner.parentElement!.outerHTML).toBe("pointer");
+  // Only the cursor changed: a disabled button is still disabled, unfocusable and does not activate.
+  const off = document.getElementById("off") as HTMLButtonElement;
+  let pressed = 0; off.addEventListener("click", () => pressed++);
+  off.click(); off.focus();
+  expect(off.disabled).toBe(true);
+  expect(pressed).toBe(0);
+  expect(document.activeElement).not.toBe(off);
+});
+it("other disabled controls, notes, grips and text keep their own cursors", () => {
+  style();
+  document.body.innerHTML = [
+    '<input type="text" disabled>', '<select disabled><option>Off</option></select>', '<textarea disabled></textarea>', '<input type="checkbox" disabled>',
+    '<div aria-disabled="true">Off group</div>', '<div data-busy>Busy area</div>', '<span class="chip ws-static">Static</span>',
+    '<div class="mc"><span class="sel mc-fixed" role="note">Model</span></div>', '<div class="tn ws-tree-note" role="treeitem">Note</div>', '<div aria-disabled="true"><span>text</span></div>',
+  ].join("");
+  const defaults = [...[...document.body.children].filter(e => !e.classList.contains("mc")), ...document.querySelectorAll(".mc-fixed, [aria-disabled] > span")];
+  expect(defaults.length).toBe(11);
+  expect(defaults.filter(e => getComputedStyle(e).cursor !== "default").map(e => e.outerHTML)).toEqual([]);
+  document.body.innerHTML = '<input type="text"><textarea></textarea><div contenteditable="true"></div><p class="selectable">Copy me</p>';
+  for (const e of document.body.children) expect(getComputedStyle(e).cursor, e.outerHTML).toBe("text");
+  document.body.innerHTML = '<div class="sidebar"><div class="ws-resize" role="separator"></div></div>';
+  expect(getComputedStyle(document.querySelector(".ws-resize")!).cursor).toBe("col-resize");
 });

@@ -8,6 +8,7 @@ use std::path::Path;
 pub mod assignments;
 #[path = "workspace_worktree_git.rs"]
 mod checkout;
+pub(super) use checkout::observe_sprint_checkout_base;
 pub use checkout::Worktree;
 pub(crate) use checkout::{check_project_branch, plan, plan_existing, Witness};
 
@@ -67,6 +68,7 @@ pub(crate) enum Reservation {
 
 fn recorded_error(code: &str) -> &'static str {
     match code {
+        "stale_sprint_selection" => "stale_sprint_selection",
         "worktree_git_required" => "worktree_git_required",
         "worktree_head_unborn" => "worktree_head_unborn",
         "worktree_git_unavailable" => "worktree_git_unavailable",

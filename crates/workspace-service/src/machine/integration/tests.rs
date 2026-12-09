@@ -1240,6 +1240,7 @@ async fn pull_request_fixture(scenario: &str) {
         already_landed: true,
         verified_no_effect: false,
         external_commit: None,
+        external_checkout_id: None,
         owned_worktree: true,
     };
     assert_eq!(

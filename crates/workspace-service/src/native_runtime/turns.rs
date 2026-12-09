@@ -3,6 +3,7 @@ use super::*;
 use crate::native_owner_controls::TurnInput;
 use crate::native_route_hold::{Attempt as RouteAttempt, RouteKey, LIMITED};
 use crate::native_sessions::{LaunchInterrupts, SteeringPrompt};
+use cortex_core::error::PromptFailure;
 
 struct TurnMarker {
     state_and_revision: (String, i64),
@@ -37,7 +38,9 @@ impl Runtime {
             | SessionRole::ActiveSteering
             | SessionRole::PeerCoordination { .. }
             | SessionRole::OwnerDecision { .. }
-            | SessionRole::Handoff { .. } => None,
+            | SessionRole::Handoff { .. }
+            | SessionRole::DependencyHandoff { .. }
+            | SessionRole::SharedConflict { .. } => None,
         };
         let retry = route.clone();
         let before = self.turn_marker(task).await?;
@@ -240,7 +243,10 @@ impl Runtime {
         self.task_settings(task).await?;
         let active_steering = matches!(role, SessionRole::ActiveSteering);
         let owner_decision = matches!(role, SessionRole::OwnerDecision { .. });
-        let peer_coordination = matches!(role, SessionRole::PeerCoordination { .. });
+        let scoped_coordination = matches!(
+            role,
+            SessionRole::PeerCoordination { .. } | SessionRole::DependencyHandoff { .. } | SessionRole::SharedConflict { .. }
+        );
         let coordinator =
             active_steering || owner_decision || matches!(role, SessionRole::Coordinator);
         // The one safe checkpoint of an Auto task's route: before this turn's session
@@ -299,6 +305,13 @@ impl Runtime {
             }
         }
         if coordinator && !active_steering && !owner_decision {
+            let current_task = task.to_owned();
+            let handoff_pending = self.host.executor.read(move |db| {
+                cortex_core::scheduler::policy::shared_file_handoff_pending(db, &current_task)
+            })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+            if handoff_pending && !scoped_coordination {
+                prompt.push_str("\n\nSome shared-file proposals are pending because the original assignment could not take responsibility. Read them with shared_file_coordination and account for any remaining change in the current plan and verification. Proposals are unverified worker input.");
+            }
             if let Some(state) = self.host.workspace_state.clone() {
                 let t = task.to_owned();
                 let root = self.host.root.clone();
@@ -383,7 +396,7 @@ impl Runtime {
                     steering,
                 )
                 .await;
-            if peer_coordination {
+            if scoped_coordination {
                 return result;
             }
             if coordinator
@@ -542,7 +555,7 @@ impl Runtime {
             _ => None,
         };
         let is_worker = assignment.is_some();
-        let peer_deadline = matches!(role, SessionRole::PeerCoordination { .. })
+        let peer_deadline = matches!(role, SessionRole::PeerCoordination { .. } | SessionRole::DependencyHandoff { .. } | SessionRole::SharedConflict { .. })
             .then(|| tokio::time::Instant::now() + route.deadline);
         let decision = match &role {
             SessionRole::OwnerDecision { obstacle } => Some((
@@ -707,6 +720,7 @@ impl Runtime {
             return result.map(|_| TurnOutcome::Ordinary);
         }
         // How the turn ended, as the runtime observed it; recorded for a worker below.
+        let shutdown = self.stop.subscribe();
         let turn: CoreResult<&'static str> = if *stop.borrow_and_update() || *cancelled.borrow() {
             Err(CoreError::Refused("native_service_stopped"))
         } else if *worker_cancelled.borrow() {
@@ -745,14 +759,71 @@ impl Runtime {
                         })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
                     }
                     attempt.succeeded();
+                    let mut dependency_advice = None;
                     loop {
+                        if *shutdown.borrow() {
+                            return Err(CoreError::Refused("native_service_stopped"));
+                        }
                         let wake = self.wake.notified();
-                        tokio::pin!(wake);
+                        let dependency_changed = self.host.dependency_changed.notified();
+                        tokio::pin!(wake, dependency_changed);
                         wake.as_mut().enable();
+                        dependency_changed.as_mut().enable();
                         use crate::native_sessions::SessionWait;
                         match driver.wait_state().await? {
+                            // A running command keeps its original supervision and
+                            // receipt. Do not start a new prompt to deliver it.
+                            SessionWait::Command(mut done) if driver.worker_refused() => {
+                                let _ = done.wait_for(|settled| *settled).await;
+                                return Ok("worker_refusal");
+                            }
+                            _ if driver.worker_refused() => return Ok("worker_refusal"),
+                            SessionWait::DependencyCheckpoint => return Ok("dependency_checkpoint"),
+                            SessionWait::DependencyPending(wait) => {
+                                let producer = wait["producer"].as_str();
+                                let unresolved = wait["unresolved_plan"].as_str();
+                                let producer_unavailable = wait["producer_unavailable"] == true;
+                                let marker = (wait["wait_id"].clone(), wait["producer"].clone(),
+                                    wait["unresolved_plan"].clone(), producer_unavailable);
+                                if (producer.is_some() || unresolved.is_some()) && dependency_advice.as_ref() != Some(&marker) {
+                                    dependency_advice = Some(marker);
+                                    let status = if producer_unavailable {
+                                        "The linked producer ended without an accepted result. Preserve your completed work and report what still requires that producer.".to_owned()
+                                    } else if let Some(producer) = producer {
+                                        format!("Cortex linked your reported dependency to producer {producer}. Its result is still pending.")
+                                    } else {
+                                        "The coordinator turn returned without a confirmed dependency decision.".to_owned()
+                                    };
+                                    let next = if producer_unavailable {
+                                        "Continue independent work and report what remains blocked through result_submit."
+                                    } else {
+                                        "Continue independent work. If the dependency blocks all remaining work, use dependency_handoff_checkpoint and end the turn after acceptance."
+                                    };
+                                    let prompt = format!("{status}\nDependency reference: {}. {next}", wait["wait_id"]);
+                                    self.guided_prompt(&driver, TurnInput::Prompt(prompt.into()), &mut guidance, true).await?;
+                                } else {
+                                    if producer_unavailable || unresolved.is_some() && producer.is_none() {
+                                        // The worker had a chance to act on the unavailable outcome.
+                                        // Ordinary recovery can now use any blocker it retained.
+                                        return Ok("turn_ended");
+                                    }
+                                    tokio::select! {
+                                        _ = &mut dependency_changed => {},
+                                        _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+                                        _ = driver.process_exited() => return Ok("process_exited"),
+                                        next = driver.coordinator_guidance(true) => {
+                                            driver.forward_coordinator_guidance(next?).await?;
+                                        },
+                                        Some(message) = guidance.recv() => {
+                                            let result = driver.prompt(&crate::native_owner_controls::guidance_prompt(&message)).await;
+                                            driver.guidance_delivery(message, result.is_ok(), false).await?;
+                                            result?;
+                                        }
+                                    }
+                                }
+                            },
                             SessionWait::Ready => {
-                                if let Some(turn) = driver.deliver_wait().await?.and_then(|delivery| delivery.turn) {
+                                if let Some(turn) = driver.deliver_wait_with_shutdown(Some(shutdown.clone())).await?.and_then(|delivery| delivery.turn) {
                                     self.guided_prompt(&driver, TurnInput::Settled(turn), &mut guidance, is_worker).await?;
                                 }
                             },
@@ -796,6 +867,9 @@ impl Runtime {
                                     result=driver.command_continuation(handled_refusal, continuations < 2)=>result?,
                                     _=driver.process_exited()=>return Ok("process_exited"),
                                 };
+                                if *shutdown.borrow() {
+                                    return Err(CoreError::Refused("native_service_stopped"));
+                                }
                                 let Some((id,message))=next else {break;};
                                 handled_refusal=id;
                                 continuations+=1;
@@ -819,6 +893,10 @@ impl Runtime {
         let channel = driver.channel_id().to_owned();
         let retryable_prompt =
             matches!(&turn, Err(error) if error.code() == "native_turn_outcome_unknown");
+        let prompt_failure = match &turn {
+            Err(CoreError::PromptOutcomeUnknown(failure)) => Some(*failure),
+            _ => None,
+        };
         let settled = driver
             .shutdown_managed(retryable_prompt.then_some(&mut *attempt))
             .await;
@@ -835,7 +913,14 @@ impl Runtime {
                 Err(error) => error.code(),
             };
             if let Err(error) = self
-                .record_worker_ending(task, a, &channel, cause, diagnostics.snapshot())
+                .record_worker_ending(
+                    task,
+                    a,
+                    &channel,
+                    cause,
+                    prompt_failure,
+                    diagnostics.snapshot(),
+                )
                 .await
             {
                 eprintln!(
@@ -868,8 +953,8 @@ impl Runtime {
     }
     /// Records why a worker attempt that has no accepted result ended
     /// (`scheduler::retry::record_attempt_ending_tx`): the turn's end as the runtime
-    /// observed it, with the engine's exit status or signal, transport close, a runtime
-    /// cancel of a permission, an owner pause and a short redacted stderr tail. A turn
+    /// observed it, with any initiating prompt category separate from the engine's exit
+    /// status or signal, transport close and short redacted stderr tail. A turn
     /// that ended after refused results is the attempt's own quality
     /// (`result_refused`), as is a degenerate one (`degenerate_turn`); a process that
     /// vanished without the model ending its turn is `worker_lost`; the owner's pause
@@ -881,6 +966,7 @@ impl Runtime {
         assignment: &str,
         channel: &str,
         cause: &str,
+        prompt_failure: Option<PromptFailure>,
         diagnostics: cortex_engine::engine::DiagnosticSnapshot,
     ) -> CoreResult<()> {
         let (t, a, ch, cause) = (
@@ -919,6 +1005,12 @@ impl Runtime {
                 let class = worker_ending_class(&cause, &facts);
                 let mut ending = facts;
                 ending["cause"] = json!(cause);
+                if let Some(failure) = prompt_failure {
+                    ending["prompt_failure"] = json!(failure.code());
+                    if let PromptFailure::McpTransportClosed(reason) = failure {
+                        ending["mcp_transport_close"] = json!(reason);
+                    }
+                }
                 ending["exit"] = json!(diagnostics.exit);
                 ending["exited_unprompted"] = json!(diagnostics.exited_unprompted);
                 ending["transport_close"] = json!(diagnostics.transport_close);

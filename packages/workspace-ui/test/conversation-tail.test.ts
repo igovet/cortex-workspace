@@ -13,7 +13,7 @@ import { capabilitiesWire, scriptedTransport, wireTask } from "./support";
  */
 function streamingService(taskIds = ["task-1"]) {
   const versions = new Map(taskIds.map(id => [id, 1]));
-  let high = 3, reset = false, overlap = 0;
+  let high = 3, reset = false, overlap = 0, gate: Promise<void> | undefined;
   const task = (id: string) => wireTask({ taskId: id, version: String(versions.get(id)), executionId: `execution-${id}`, phase: "execution", executionState: "running", runtimeState: "EXECUTING" });
   const rows = new Map<string, Record<string, unknown>[]>(taskIds.map(id => [id, []]));
   const add = (id: string, kind: string, text: string, toolStatus: string | null = null) => {
@@ -40,7 +40,13 @@ function streamingService(taskIds = ["task-1"]) {
     "projects.list": () => [{ projectId: "p", displayName: "Project", canonicalRoot: "/p", activation: {} }],
     "capabilities.get": () => capabilitiesWire(["capabilities.get", "project.snapshot", "tasks.create", "tasks.start", "decisions.list", "decisions.answer", "history.page"]),
     "native.board": () => envelope({ type: "board", value: { items: taskIds.map(task), nextCursor: null, highWatermark: String(high) } }),
-    "native.query": raw => history((raw as { payload: { target: string; cursor: string | null; limit: number } }).payload),
+    "native.query": async raw => {
+      const result = history((raw as { payload: { target: string; cursor: string | null; limit: number } }).payload);
+      const pending = gate;
+      gate = undefined;
+      await pending;
+      return result;
+    },
     "decisions.list": () => ({ items: [], nextCursor: null, highWatermark: "1" }),
     "machine.call": raw => {
       const op = (raw as { op: string }).op;
@@ -62,7 +68,7 @@ function streamingService(taskIds = ["task-1"]) {
     const list = rows.get(id)!;
     list[index] = { ...list[index], ...patch };
   };
-  return { s, add, changed, reads, revise, reset: () => { reset = true; }, overlap: (n: number) => { overlap = n; } };
+  return { s, add, changed, reads, revise, holdNext: (pending: Promise<void>) => { gate = pending; }, reset: () => { reset = true; }, overlap: (n: number) => { overlap = n; } };
 }
 
 let dispose: (() => void) | undefined;
@@ -76,6 +82,26 @@ function open(s: ReturnType<typeof streamingService>["s"]) {
 const step = (call: string, status: string) => STEP_PREFIX + JSON.stringify({ title: "Read a.ts", callId: call, kind: "read", path: "a.ts", status });
 const whole = (reads: { cursor: string | null }[]) => reads.filter(r => r.cursor === null).length;
 const forward = (reads: { cursor: string | null }[]) => reads.filter(r => r.cursor?.startsWith("nt1.")).length;
+
+it("retains confirmed text and appends newer streaming updates after an older read settles", async () => {
+  const service = streamingService();
+  service.add("task-1", "user", "Fix it");
+  service.add("task-1", "assistant", "Start");
+  const { said } = open(service.s);
+  await vi.waitFor(() => expect(said()).toEqual(["Start"]));
+  let release!: () => void;
+  service.holdNext(new Promise<void>(resolve => { release = resolve; }));
+  const before = service.reads.length;
+  service.add("task-1", "assistant", " middle"); service.changed("task-1");
+  try {
+    await vi.waitFor(() => expect(service.reads.length).toBeGreaterThan(before));
+    expect(said()).toEqual(["Start"]);
+    service.add("task-1", "assistant", " end"); service.changed("task-1");
+    expect(said()).toEqual(["Start"]);
+    release();
+    await vi.waitFor(() => expect(said()).toEqual(["Start middle end"]), { timeout: 4000 });
+  } finally { release(); }
+});
 
 it("a streamed message grows in place across events, read forward only, and a tool's later update changes its row", async () => {
   const service = streamingService();

@@ -563,17 +563,31 @@ mod tests {
         assert!(cgroup.contains(&budget.name), "the child ran in the slice: {cgroup}");
         assert!(!budget.outcome().oom_killed);
 
-        // A hog far above the budget is killed in the slice; this test process lives.
-        let mut hog = tokio::process::Command::new("/bin/sh");
+        // Test the hard limit in this disposable slice. MemoryHigh throttling
+        // can take minutes to reach MemoryMax, even with one large allocation.
+        std::fs::write(budget.dir.join("memory.high"), b"max")
+            .expect("disable throttling in the OOM fixture's slice");
+        let mut hog = tokio::process::Command::new("dd");
+        hog.kill_on_drop(true);
         hog.args([
-            "-c",
-            "x=$(head -c 500000000 /dev/zero | tr '\\0' a); echo survived",
+            "if=/dev/zero",
+            "of=/dev/null",
+            "bs=500000000",
+            "count=1",
+            "status=none",
         ]);
         budget.join_on_exec(&mut hog);
-        let output = hog.output().await.unwrap();
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("survived"));
+        let output = tokio::time::timeout(Duration::from_secs(20), hog.output())
+            .await
+            .expect("the memory-pressure fixture did not exit within 20 seconds")
+            .unwrap();
         let outcome = budget.finish();
-        assert!(outcome.oom_killed, "the kernel recorded the kill in the slice");
+        assert!(
+            !output.status.success() && outcome.oom_killed,
+            "expected a failed child and a kernel OOM kill in the slice: status={}, outcome={outcome:?}, stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     #[tokio::test]

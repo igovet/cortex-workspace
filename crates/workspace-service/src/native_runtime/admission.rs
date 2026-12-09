@@ -285,10 +285,7 @@ impl Runtime {
             route: coordinator,
             pin,
             decided_on,
-        } = self
-            .start_route(pin_settings.as_ref())
-            .await
-            .map_err(err)?;
+        } = self.start_route(pin_settings.as_ref()).await.map_err(err)?;
         let mut auto_attachments: Vec<(String, u64)> = Vec::new();
         if auto.is_some() {
             if client.is_none() {
@@ -370,7 +367,13 @@ impl Runtime {
                                 return Err(CoreError::Refused("pull_resolution_active"));
                             }
                             crate::machine::task_rework::with_plain_start_guard(
-                                state, &project, &request, queued.as_ref().map(|expected| (store, expected)), start,
+                                state, &project, &request, queued.as_ref().map(|expected| (store, expected)),
+                                |parallel| match parallel {
+                                    Some(batch) => cortex_core::workspace::start_native_sprint_member(
+                                        store, &project, &actor(), &request, policy, batch,
+                                    ),
+                                    None => start(),
+                                },
                             )
                         } else if queued.is_some() {
                             Err(CoreError::Refused(crate::machine::sprint_live::STALE))

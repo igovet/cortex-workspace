@@ -119,29 +119,70 @@ impl ReadApi for GitHubCli<'_> {
             .stderr(Stdio::null())
             .kill_on_drop(true);
         timeout(Duration::from_secs(20), async {
-            let mut child = command.spawn().map_err(|_| ObserveFailure::Unavailable)?;
-            let stdout = child.stdout.take().ok_or(ObserveFailure::Unavailable)?;
+            // The test harness prints captured diagnostics only on failure. Never log argv,
+            // environment, stderr, or response text, even in a test build.
+            let mut child = command
+                .spawn()
+                .inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!(
+                        "GitHub CLI spawn failed: OS error {:?}",
+                        _error.raw_os_error()
+                    );
+                })
+                .map_err(|_| ObserveFailure::Unavailable)?;
+            let stdout = child.stdout.take().ok_or_else(|| {
+                #[cfg(test)]
+                eprintln!("GitHub CLI stdout pipe missing");
+                ObserveFailure::Unavailable
+            })?;
             let mut bytes = Vec::new();
             stdout
                 .take(MAX_API_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .await
+                .inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!(
+                        "GitHub CLI stdout read failed: OS error {:?}",
+                        _error.raw_os_error()
+                    );
+                })
                 .map_err(|_| ObserveFailure::Incomplete)?;
             if bytes.len() as u64 > MAX_API_BYTES {
+                #[cfg(test)]
+                eprintln!("GitHub CLI stdout exceeded the API byte limit");
                 return Err(ObserveFailure::Incomplete);
             }
-            if !child
+            let status = child
                 .wait()
                 .await
-                .map_err(|_| ObserveFailure::Unavailable)?
-                .success()
-            {
+                .inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!(
+                        "GitHub CLI wait failed: OS error {:?}",
+                        _error.raw_os_error()
+                    );
+                })
+                .map_err(|_| ObserveFailure::Unavailable)?;
+            if !status.success() {
+                #[cfg(test)]
+                eprintln!("GitHub CLI child failed: {status}");
                 return Err(ObserveFailure::Unavailable);
             }
-            serde_json::from_slice(&bytes).map_err(|_| ObserveFailure::Incomplete)
+            serde_json::from_slice(&bytes)
+                .inspect_err(|_error| {
+                    #[cfg(test)]
+                    eprintln!("GitHub CLI JSON parse failed: {:?}", _error.classify());
+                })
+                .map_err(|_| ObserveFailure::Incomplete)
         })
         .await
-        .map_err(|_| ObserveFailure::TimedOut)?
+        .map_err(|_| {
+            #[cfg(test)]
+            eprintln!("GitHub CLI timed out");
+            ObserveFailure::TimedOut
+        })?
     }
 }
 

@@ -4,7 +4,7 @@ import { TaskBranch, taskBranch } from "./task-branch";
 import { createMemo, For, Match, Show, Switch, type JSX } from "solid-js";
 import { CopyObjectId, type ObjectId } from "./object-id";
 import { LiveTerminal } from "./terminal";
-import { FEATURES, sprintCloseBlockers, queueDrivenMode, type Sprint } from "@cortex/workspace-domain";
+import { FEATURES, sprintCloseBlockers, type Sprint } from "@cortex/workspace-domain";
 import { ArchiveFacts, DeleteArchive } from "./archive";
 import { rowContextMenu, taskContextMenu, TaskMenuButton } from "./task-menu-trigger";
 import { useWs, type PhoneFrame, type WindowChrome } from "./ctx";
@@ -308,12 +308,14 @@ function TaskRow(props: { view: TaskView; nested?: boolean; needsYou?: boolean }
   const current = () => { const r = ws.router.route(); return r.name === "task" && r.machine === props.view.machine.id && r.task === props.view.id; };
   const word = () => props.needsYou ? "Needs you" : sideWord(props.view);
   const attention = () => props.needsYou || awaitsOwner(props.view);
-  const icon = () => props.needsYou && props.view.liveDecision ? (props.view.liveDecision.kind === "permission" ? "shield" : "question") : rowIcon(props.view);
+  // Match the sidebar mark to the displayed status; the task retains any concurrent wait details.
+  const working = () => word() === "Working";
+  const icon = () => working() ? "working" : props.needsYou && props.view.liveDecision ? (props.view.liveDecision.kind === "permission" ? "shield" : "question") : rowIcon(props.view);
   const fresh = () => ws.unseen?.task(props.view) ?? false;
   const branch = () => taskBranch(props.view);
   const label = () => [taskTitle(props.view.task), word(), branch() ? "Branch: " + branch() : "", fresh() ? "new update" : ""].filter(Boolean).join(" — ");
   return <div class="task-row-actions" {...taskContextMenu(() => props.view.id)}><A class={`task-row${props.nested ? " in-sprint" : ""}${fresh() ? " unseen" : ""}`} aria-label={label()} data-tooltip="" to={{ name: "task", machine: props.view.machine.id, task: props.view.id }} aria-current={current() ? "page" : undefined}>
-    <span class="sb-row-state" aria-hidden="true"><I n={icon() === "loader" ? "working" : icon()} s={14} class={attention() ? "st-warn" : props.view.fact.tone} /></span><span class="sb-row-title"><span class="trunc">{taskTitle(props.view.task)}</span><TaskBranch view={props.view} /></span><span class={`sig${attention() ? " st-warn" : ""}`}>{word()}</span>
+    <span class="sb-row-state" aria-hidden="true"><I n={icon() === "loader" ? "working" : icon()} s={14} class={working() ? "st-run" : attention() ? "st-warn" : props.view.fact.tone} /></span><span class="sb-row-title"><span class="trunc">{taskTitle(props.view.task)}</span><TaskBranch view={props.view} /></span><span class={`sig${attention() ? " st-warn" : ""}`}>{word()}</span>
     <Show when={fresh()}><span class="sb-new" aria-hidden="true"></span></Show>
   </A><TaskMenuButton view={props.view} /></div>;
 }
@@ -541,7 +543,7 @@ function SprintPanel(props: { sprintId: string }) {
     <div class="ins-sec">
       <div class="ins-h"><span>Run</span></div>
       <dl class="kv">
-        <dt>Mode</dt><dd>{sprintModeLabel[v().sprint.runMode]}{queueDrivenMode(v().sprint.runMode) ? ", one task at a time" : ""}</dd>
+        <dt>Mode</dt><dd>{sprintModeLabel[v().sprint.runMode]}</dd>
         <Show when={ws.store.index().summaries.get(v().sprint.projectId)?.project.hasGit !== false}><dt>Target branch</dt><dd class="mono">{v().sprint.targetBranch ?? ws.store.index().summaries.get(v().sprint.projectId)?.project.defaultBranch}</dd>
         <dt>Finishing</dt><dd>{v().sprint.runMode === "automatic" ? "Automatic on the current branch; another target needs confirmation" : "Each task waits for your confirmation"}</dd></Show>
         <Show when={v().sprint.pauseReason}><dt>Paused</dt><dd>{humanStatus(v().sprint.pauseReason)}</dd></Show>

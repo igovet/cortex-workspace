@@ -542,6 +542,11 @@ pub(super) fn settle(
             None
         }
     } else {
+        if status["launched"] == false {
+            value["outcome"] = json!("not_started");
+            value["launched"] = json!(false);
+            value["cause"] = status["cause"].clone();
+        }
         None
     };
     if let Some(checkout) = h.get("checkout") {
@@ -684,7 +689,9 @@ pub(super) async fn execute(
     operation: String,
     checkout: Option<Value>,
     work_set: Option<Vec<String>>,
-    permit: crate::native_resources::Permit,
+    mut permit: crate::native_resources::Permit,
+    fence: Option<crate::native_resources::CommandFence>,
+    wire_cancel: Option<cortex_engine::broker::CommandRequest>,
 ) -> CoreResult<Value> {
     let launch = crate::native_change_set::Launch::default();
     let status_file = format!("{id}.status");
@@ -725,6 +732,7 @@ pub(super) async fn execute(
         stop: dir.join(&stopping),
         reference: reference.clone(),
         timeout: args["timeout_seconds"].as_u64().unwrap_or(1800),
+        launch_deadline_ns: wire_cancel.as_ref().map(cortex_engine::broker::CommandRequest::deadline),
         outside: None,
     };
     // Until the final `go` reaches the supervisor the payload cannot start. A call
@@ -784,7 +792,10 @@ pub(super) async fn execute(
     let mut retried: Vec<String> = Vec::new();
     let (child, messages, h, input, observed_work_set) = loop {
     let attempt_result = async {
-    let mut launcher = Command::from(crate::native_command_scope::launcher(&std::env::current_exe()?));
+    crate::native_resources::check_wire_launch(wire_cancel.as_ref())?;
+    let placement = permit.placement().cloned()
+        .unwrap_or_else(|| crate::native_command_scope::Placement::select(true));
+    let mut launcher = Command::from(placement.launcher(&std::env::current_exe()?));
     // Read now, so a changed tool search path applies from the next command on.
     if let Some(path) = crate::tool_path::for_commands() {
         launcher.env("PATH", path);
@@ -881,6 +892,13 @@ pub(super) async fn execute(
             let launch_mode = mode.clone();
             let launch_denied = denied.clone();
             let launch_checkout = checkout.clone();
+            let launch_fence = fence.clone();
+            if let Some(fence) = &fence {
+                permit = crate::native_resources::command_channel(
+                    &ex, &i, &argv, &placement, child.id(), wire_cancel.clone(), None,
+                    || fence.check(&ex, &c),
+                ).await?;
+            }
             recv(ex.publication(move |store| {
                 if let Some(binding) = &launch_checkout {
                     if !crate::native_project::retained_checkout_matches(store, &t, binding)? {
@@ -888,6 +906,9 @@ pub(super) async fn execute(
                     }
                 }
                 store.write(|db| {
+                if let Some(fence) = launch_fence {
+                    fence.check_tx(db, &launch_credential)?;
+                }
                 if let Some(authority) = &launch_authority {
                     let current = channels::authenticate(db, &launch_credential.channel_id, launch_credential.secret(), true)?;
                     if access::current(db, &current.task)? != launch_mode || native_commands::denials(db, &current.task)? != launch_denied {
@@ -898,8 +919,9 @@ pub(super) async fn execute(
                 // A receipt the runtime already settled (its call was lost) never launches.
                 let bound = db.execute("UPDATE runtime_requests SET result_json=json_set(result_json,'$.handle',json(?))
                     WHERE task_id=? AND actor=? AND request_key=? AND operation=?
+                    AND json_extract(result_json,'$.tool_call_ref')=?
                     AND json_extract(result_json,'$.settled') IS NOT 1",
-                    (handle.to_string(),&t,&actor,&key,&op))?;
+                    (handle.to_string(),&t,&actor,&key,&op,handle["reference"].as_str()))?;
                 if bound != 1 {
                     return Err(CoreError::Refused("command_outcome_unknown"));
                 }
@@ -912,8 +934,10 @@ pub(super) async fn execute(
             })?).await.inspect_err(|e| cause = Some(store_cause(e)))?;
             // The payload may run from here on: a "before" observation still running is
             // checked against this instant.
+            crate::native_resources::check_wire_launch(wire_cancel.as_ref())?;
             launch.released();
             input.write_all(b"go\n").await?;
+            permit.released();
             break observed_work_set;
         }
         if v["authorize"] != true {
@@ -1194,7 +1218,7 @@ pub(super) async fn execute(
                     store.write(|db| lifecycle::event_tx(db, &identity.task, "NATIVE_COMMAND_PENDING_REPLY",
                         json!({"ref":pending_reference,"channel_id":c.channel_id,"attempt":identity.attempt})))?;
                     if suggest_wait && operation == "command_run" {
-                        native_commands::suggest_wait(&mut response["structuredContent"], &pending_reference);
+                        native_commands::suggest_wait(&mut response["structuredContent"], &pending_reference)?;
                         response["content"][0]["text"] = json!(response["structuredContent"].to_string());
                     }
                 }

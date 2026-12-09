@@ -22,7 +22,7 @@ describe("a task whose engine is still starting", () => {
     const state = launching({ phase: "planning", executionState: "running" });
     const setup = state.machines[0].config.setup["codex-acp"];
     Object.assign(setup, { status: "connected", automaticPhase: "setup_failed", automaticStage: "checking_saved_catalog" });
-    expect(view(state).fact).toMatchObject({ text: "Planning", tone: "st-idle" });
+    expect(view(state).fact).toMatchObject({ text: "Planning", tone: "st-run" });
   });
 
   it("shows the runtime's own retry notice, and its give-up as a failure that needs the owner", () => {

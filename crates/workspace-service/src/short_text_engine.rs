@@ -127,9 +127,16 @@ const START_WAIT: Duration = Duration::from_secs(10);
 async fn engine_start_slot(
     budget: Duration,
 ) -> Result<crate::native_resources::Permit, &'static str> {
+    wait_for_start_slot(budget, crate::native_resources::auxiliary_engine).await
+}
+
+async fn wait_for_start_slot<T>(
+    budget: Duration,
+    mut try_acquire: impl FnMut() -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
     let deadline = tokio::time::Instant::now() + START_WAIT.min(budget / 2);
     loop {
-        match crate::native_resources::auxiliary_engine() {
+        match try_acquire() {
             Err("engine_start_busy") if tokio::time::Instant::now() < deadline => {
                 tokio::time::sleep(START_RETRY).await;
             }
@@ -141,7 +148,8 @@ async fn engine_start_slot(
 /// One prompt on `launch` with `model` and `parameters`. The answer text, or the
 /// reason there is none: `codex_hardening_unavailable`, `no_private_directory`,
 /// `engine_start_busy`, `waiting_for_memory`, `resource_admission_unavailable`,
-/// `engine_unavailable`, `engine_failed`, `no_read_only_mode`, `timeout`,
+/// `engine_unavailable`, `engine_initialize_failed`, `engine_session_failed`,
+/// `engine_configuration_failed`, `engine_failed`, `no_read_only_mode`, `timeout`,
 /// `permission_requested`, `tool_call`, `model_refused`, `no_answer`.
 pub async fn complete(
     launch: LaunchSpec,
@@ -338,8 +346,9 @@ async fn turn(
     .await
     .map_err(|_| "engine_unavailable")?;
     let step = STEP.min(budget);
+    let mut timeout_code = "engine_initialize_failed";
     let turn = async {
-        engine.initialize(step).await.map_err(|_| "engine_failed")?;
+        engine.initialize(step).await.map_err(|_| timeout_code)?;
         let meta = claude.then(|| {
             let mut meta = crate::native_engine_policy::claude_session_meta();
             meta["systemPrompt"] = Value::from(system);
@@ -351,21 +360,23 @@ async fn turn(
             }
             meta
         });
+        timeout_code = "engine_session_failed";
         let session = engine
             .start_session_with_meta(&cwd, vec![], meta, step)
             .await
-            .map_err(|_| "engine_failed")?;
+            .map_err(|_| timeout_code)?;
         drop(startup);
+        timeout_code = "engine_configuration_failed";
         engine
             .configure(&session, "model", model, step)
             .await
-            .map_err(|_| "engine_failed")?;
+            .map_err(|_| timeout_code)?;
         for (key, value) in parameters {
             if key != "mode" {
                 engine
                     .configure(&session, key, value, step)
                     .await
-                    .map_err(|_| "engine_failed")?;
+                    .map_err(|_| timeout_code)?;
             }
         }
         if !opencode {
@@ -373,8 +384,9 @@ async fn turn(
             engine
                 .configure(&session, "mode", mode, step)
                 .await
-                .map_err(|_| "engine_failed")?;
+                .map_err(|_| timeout_code)?;
         }
+        timeout_code = "timeout";
         let mut text = String::new();
         let mut acted = false;
         // Read and search calls a side chat made, by id; their updates may omit the kind.
@@ -454,37 +466,60 @@ async fn turn(
     let outcome = tokio::time::timeout(budget, turn).await;
     let _ = engine.shutdown().await;
     drop(scratch);
-    outcome.unwrap_or(Err("timeout"))
+    outcome.unwrap_or(Err(timeout_code))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{engine_start_slot, read_only_mode};
+    use super::{read_only_mode, wait_for_start_slot, START_RETRY};
     use serde_json::json;
-    use std::time::Duration;
+    use std::{
+        cell::Cell,
+        future::Future,
+        task::{Context, Poll, Waker},
+        time::Duration,
+    };
+    use tokio::time::Instant;
 
     /// A title draft and the task's classification start their engines together and
     /// share the one engine-start slot: the later one waits for the earlier one's
     /// start (bounded) instead of failing it, and still reports a slot that stays
     /// taken as `engine_start_busy`, never as an engine failure.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_taken_engine_start_slot_is_waited_for_within_its_bound() {
-        let held = engine_start_slot(Duration::from_secs(20)).await.unwrap();
-        // Held for the whole bound (half of 1 s): the refusal is the slot's own.
+        let started = Instant::now();
         assert_eq!(
-            engine_start_slot(Duration::from_secs(1)).await.err(),
-            Some("engine_start_busy")
+            wait_for_start_slot::<()>(Duration::from_secs(1), || Err("engine_start_busy")).await,
+            Err("engine_start_busy")
         );
-        // Released during the wait: the waiter gets the slot.
-        let release = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            drop(held);
+        assert!(started.elapsed() >= Duration::from_millis(500));
+        assert!(started.elapsed() < Duration::from_millis(500) + START_RETRY);
+
+        let held = Cell::new(true);
+        let waiter = wait_for_start_slot(Duration::from_secs(20), || {
+            if held.get() {
+                Err("engine_start_busy")
+            } else {
+                Ok(())
+            }
         });
-        let started = std::time::Instant::now();
-        let permit = engine_start_slot(Duration::from_secs(20)).await;
-        assert!(permit.is_ok());
-        assert!(started.elapsed() < Duration::from_secs(10));
-        release.await.unwrap();
+        tokio::pin!(waiter);
+        assert_eq!(
+            waiter.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        );
+        let released = Instant::now();
+        held.set(false);
+        assert_eq!(waiter.await, Ok(()));
+        assert!(released.elapsed() >= START_RETRY);
+        assert!(released.elapsed() < START_RETRY * 2);
+
+        let started = Instant::now();
+        assert_eq!(
+            wait_for_start_slot::<()>(Duration::from_secs(20), || Err("waiting_for_memory")).await,
+            Err("waiting_for_memory")
+        );
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     /// The built-in read-only mode is found in codex-acp's (2.6.0) flat mode list

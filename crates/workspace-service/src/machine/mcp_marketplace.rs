@@ -11,27 +11,8 @@ pub(super) mod plan;
 #[cfg(test)]
 mod tests;
 
-/// Write fixture executables from a short-lived child. A concurrent test fork
-/// in this process must not inherit a writing descriptor to a fixture being
-/// executed (Linux can fail its exec with ETXTBSY).
 #[cfg(test)]
-fn write_fixture_program(path: &Path, script: &str) {
-    use std::{io::Write, os::unix::fs::PermissionsExt};
-    let mut writer = std::process::Command::new("/usr/bin/tee")
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("fixture writer");
-    writer
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .unwrap();
-    assert!(writer.wait().unwrap().success());
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-}
+use crate::hermetic::write_fixture_program;
 
 const SERVERS: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
 const CURL: &str = "/usr/bin/curl";

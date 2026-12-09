@@ -18,8 +18,63 @@ fn relative_status_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// The event identifies the wait transition; the generation also fences
+/// overlapping probes that started before a silent timing update.
+pub fn external_job_probe_version(wait: &Value) -> CoreResult<(i64, i64)> {
+    let event = wait["event_id"]
+        .as_i64()
+        .ok_or(CoreError::Refused("invalid_worker_wait"))?;
+    Ok((event, wait["poll_generation"].as_i64().unwrap_or(0)))
+}
+
+/// Overlay only the timing for this exact open snapshot. Inspection of older
+/// format-12 stores (before an Initialize open) uses the event on its own.
+pub fn restore_external_job_poll(
+    db: &Connection,
+    event_id: i64,
+    wait: &mut Value,
+) -> CoreResult<()> {
+    if wait["kind"] != "external_job" || wait["status"] != "open" {
+        return Ok(());
+    }
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='external_job_poll_checkpoints')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !installed {
+        return Ok(());
+    }
+    let checkpoint: Option<(i64, i64, i64)> = db
+        .query_row(
+            "SELECT generation,observed_at_ms,next_probe_ms FROM external_job_poll_checkpoints WHERE event_id=?",
+            [event_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    if let Some((generation, observed_at, next_probe)) = checkpoint {
+        wait["poll_generation"] = json!(generation);
+        wait["last_observation"]["observed_at_ms"] = json!(observed_at);
+        wait["next_probe_ms"] = json!(next_probe);
+    }
+    Ok(())
+}
+
+pub(super) fn clear_poll_checkpoint_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
+    if wait["kind"] == "external_job" && wait.get("poll_generation").is_some() {
+        let (event, _) = external_job_probe_version(wait)?;
+        db.execute(
+            "DELETE FROM external_job_poll_checkpoints WHERE event_id=?",
+            [event],
+        )?;
+        wait.as_object_mut().unwrap().remove("poll_generation");
+    }
+    Ok(())
+}
+
 fn record_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
     let task = field(wait, "task_id")?.to_owned();
+    clear_poll_checkpoint_tx(db, wait)?;
     wait.as_object_mut()
         .ok_or(CoreError::Refused("invalid_worker_wait"))?
         .remove("event_id");
@@ -47,6 +102,7 @@ fn exact_tx(
         return Ok(None);
     }
     wait["event_id"] = json!(id);
+    restore_external_job_poll(db, id, &mut wait)?;
     Ok(Some(wait))
 }
 
@@ -161,14 +217,14 @@ pub fn request_external_job_tx(
     Ok(reply(&wait))
 }
 
-/// The trusted reader records one bounded status fact. Compare the exact retained
-/// event, not merely the assignment or wait id, before accepting a later result.
+/// The trusted reader records one bounded status fact only if both the wait
+/// event and its poll generation still match the snapshot used for the probe.
 pub fn observe_external_job_tx(
     db: &Transaction<'_>,
     task: &str,
     assignment: &str,
     wait_id: &str,
-    expected_event_id: i64,
+    expected_probe: (i64, i64),
     state: &str,
     reason: Option<&str>,
 ) -> CoreResult<Option<Value>> {
@@ -177,7 +233,7 @@ pub fn observe_external_job_tx(
         task,
         assignment,
         wait_id,
-        expected_event_id,
+        expected_probe,
         state,
         reason,
         chrono::Utc::now().timestamp_millis(),
@@ -189,7 +245,7 @@ fn observe_at_tx(
     task: &str,
     assignment: &str,
     wait_id: &str,
-    expected_event_id: i64,
+    expected_probe: (i64, i64),
     state: &str,
     reason: Option<&str>,
     now: i64,
@@ -206,7 +262,7 @@ fn observe_at_tx(
     if wait["kind"] != "external_job"
         || wait["status"] != "open"
         || wait["wait_id"] != wait_id
-        || wait["event_id"].as_i64() != Some(expected_event_id)
+        || external_job_probe_version(&wait)? != expected_probe
         || wait["continuation_required"] == true
         || domain::task_tx(db, task)?.0 == TaskState::Paused
         || !valid_tx(db, &wait)?
@@ -236,10 +292,29 @@ fn observe_at_tx(
     if let Some(reason) = reason {
         observation["reason"] = json!(reason);
     }
-    wait["last_observation"] = observation.clone();
     if matches!(state, "pending" | "running") {
-        wait["next_probe_ms"] = json!(deadline.min(now.saturating_add(PROBE_INTERVAL_MS)));
+        let next_probe = deadline.min(now.saturating_add(PROBE_INTERVAL_MS));
+        let unchanged = wait["last_observation"]["state"] == observation["state"]
+            && wait["last_observation"]["reason"] == observation["reason"];
+        wait["last_observation"] = observation;
+        wait["next_probe_ms"] = json!(next_probe);
+        if unchanged {
+            let (event, generation) = expected_probe;
+            let generation = generation
+                .checked_add(1)
+                .ok_or(CoreError::Refused("invalid_worker_wait"))?;
+            db.execute(
+                "INSERT INTO external_job_poll_checkpoints(event_id,generation,observed_at_ms,next_probe_ms)
+                 VALUES (?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET
+                 generation=excluded.generation, observed_at_ms=excluded.observed_at_ms,
+                 next_probe_ms=excluded.next_probe_ms",
+                (event, generation, now, next_probe),
+            )?;
+            wait["poll_generation"] = json!(generation);
+            return Ok(Some(wait));
+        }
     } else {
+        wait["last_observation"] = observation.clone();
         wait["next_probe_ms"] = Value::Null;
         wait["status"] = json!("ready");
         observation["job"] = wait["job"].clone();
@@ -257,7 +332,7 @@ pub fn external_job_wait_history(
     assignment: Option<&str>,
 ) -> CoreResult<Vec<Value>> {
     let mut rows = db.prepare(
-        "SELECT w.payload_json FROM runtime_events w
+        "SELECT w.id,w.payload_json FROM runtime_events w
          WHERE w.task_id=?1 AND w.type='WORKER_WAIT_CHANGED'
          AND json_extract(w.payload_json,'$.kind')='external_job'
          AND (?2 IS NULL OR EXISTS (
@@ -270,15 +345,16 @@ pub fn external_job_wait_history(
             AND later.id>w.id AND json_extract(later.payload_json,'$.wait_id')=json_extract(w.payload_json,'$.wait_id'))
          ORDER BY w.id DESC LIMIT 4",
     )?;
-    let result = rows.query_map((task, assignment), |row| row.get::<_, String>(0))?
-        .map(|raw| {
-            let wait: Value = serde_json::from_str(&raw?)?;
-            Ok(json!({"job":wait["job"],"wait_state":wait["status"],
-                "attempt":wait["attempt_id"],"deadline_ms":wait["deadline_ms"],
-                "last_observation":wait["last_observation"],"outcome":wait["external_job_outcome"]}))
-        })
-        .collect();
-    result
+    let mut rows = rows.query((task, assignment))?;
+    let mut history = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut wait: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        restore_external_job_poll(db, row.get(0)?, &mut wait)?;
+        history.push(json!({"job":wait["job"],"wait_state":wait["status"],
+            "attempt":wait["attempt_id"],"deadline_ms":wait["deadline_ms"],
+            "last_observation":wait["last_observation"],"outcome":wait["external_job_outcome"]}));
+    }
+    Ok(history)
 }
 
 #[cfg(test)]
@@ -288,6 +364,11 @@ mod tests {
 
     fn connection() -> Connection {
         let db = Connection::open_in_memory().unwrap();
+        seed(&db);
+        db
+    }
+
+    fn seed(db: &Connection) {
         db.execute_batch(include_str!("../../store/schema.sql"))
             .unwrap();
         db.execute_batch("INSERT INTO tasks VALUES ('t','/project','now');
@@ -299,7 +380,6 @@ mod tests {
               VALUES ('a','t','attempt','worker-backend-dev','ready','ready','channel','session',1,'now','now');
             INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,attempt_id,owner_epoch,issued_at,assignment_id)
               VALUES ('channel','fixture','t','thread','worker','attempt',1,'now','a');").unwrap();
-        db
     }
 
     fn worker(read_only: bool) -> Identity {
@@ -319,6 +399,168 @@ mod tests {
 
     fn request(db: &Transaction<'_>, path: &str, run: &str, key: &str) -> CoreResult<Value> {
         request_external_job_tx(db, &worker(true), "channel", "session", path, run, key, 5)
+    }
+
+    #[test]
+    fn unchanged_external_polls_keep_a_bounded_event_history() {
+        let mut db = connection();
+        let db = db.transaction().unwrap();
+        let original = request_external_job_tx(
+            &db,
+            &worker(true),
+            "channel",
+            "session",
+            "ci/status.json",
+            "run-41",
+            "key",
+            3600,
+        )
+        .unwrap();
+        let wait_id = original["wait_id"].as_str().unwrap();
+        let deadline = original["deadline_ms"].as_i64().unwrap();
+        let mut wait = exact_tx(&db, "t", "a", wait_id).unwrap().unwrap();
+        for index in 1..=1000 {
+            let now = deadline - 3_600_000 + index * PROBE_INTERVAL_MS;
+            wait = observe_at_tx(
+                &db,
+                "t",
+                "a",
+                wait_id,
+                external_job_probe_version(&wait).unwrap(),
+                "running",
+                None,
+                now,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(wait["last_observation"]["observed_at_ms"], now);
+            assert_eq!(wait["next_probe_ms"], now + PROBE_INTERVAL_MS);
+        }
+        let count = |db: &Connection| {
+            db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='WORKER_WAIT_CHANGED'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(&db), 2, "only opening and first running observation");
+        let done = observe_at_tx(
+            &db,
+            "t",
+            "a",
+            wait_id,
+            external_job_probe_version(&wait).unwrap(),
+            "running",
+            None,
+            deadline,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(done["external_job_outcome"]["state"], "deadline");
+        assert_eq!(count(&db), 3);
+    }
+
+    #[test]
+    fn external_poll_generation_fences_stale_probes_across_reopen_and_transitions() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "cortex-external-poll-{}",
+            uuid::Uuid::new_v4().simple()
+        )));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let path = scratch.0.join("state.db");
+        let mut connection = Connection::open(&path).unwrap();
+        seed(&connection);
+        let db = connection.transaction().unwrap();
+        let original = request(&db, "ci/status.json", "run-41", "key").unwrap();
+        let wait_id = original["wait_id"].as_str().unwrap();
+        let deadline = original["deadline_ms"].as_i64().unwrap();
+        let opening = exact_tx(&db, "t", "a", wait_id).unwrap().unwrap();
+        let observe = |db: &Transaction<'_>, wait: &Value, state, reason, now| {
+            observe_at_tx(
+                db,
+                "t",
+                "a",
+                wait_id,
+                external_job_probe_version(wait).unwrap(),
+                state,
+                reason,
+                now,
+            )
+            .unwrap()
+        };
+        let pending = observe(&db, &opening, "pending", Some("missing"), deadline - 4999).unwrap();
+        let revised = observe(
+            &db,
+            &pending,
+            "pending",
+            Some("different_run"),
+            deadline - 4000,
+        )
+        .unwrap();
+        assert_ne!(pending["event_id"], revised["event_id"]);
+        assert_eq!(revised["last_observation"]["reason"], "different_run");
+        let latest = observe(
+            &db,
+            &revised,
+            "pending",
+            Some("different_run"),
+            deadline - 2200,
+        )
+        .unwrap();
+        assert_eq!(latest["event_id"], revised["event_id"]);
+        assert_ne!(
+            external_job_probe_version(&latest).unwrap(),
+            external_job_probe_version(&revised).unwrap()
+        );
+        assert_eq!(latest["next_probe_ms"], deadline - 200);
+        db.commit().unwrap();
+        drop(connection);
+
+        let mut connection = Connection::open(&path).unwrap();
+        let db = connection.transaction().unwrap();
+        let retained = super::super::current_tx(&db, "t", "a").unwrap().unwrap();
+        assert_eq!(retained, latest);
+        assert_eq!(retained["deadline_ms"], deadline);
+        assert_eq!(retained["next_probe_ms"], deadline - 200);
+        assert_eq!(
+            external_job_wait_history(&db, "t", Some("a")).unwrap()[0]["last_observation"],
+            latest["last_observation"],
+        );
+        assert_eq!(
+            request(&db, "ci/status.json", "run-41", "key").unwrap()["next_probe_ms"],
+            deadline - 200
+        );
+        assert!(observe(&db, &revised, "success", None, deadline - 200).is_none());
+        let running = observe(&db, &retained, "running", None, deadline - 200).unwrap();
+        assert!(running["last_observation"].get("reason").is_none());
+        assert_ne!(retained["event_id"], running["event_id"]);
+        assert!(observe(&db, &retained, "failure", None, deadline - 199).is_none());
+        // The schedule is now clamped at the same deadline. A newer
+        // checkpoint at the same clock tick must still fence an older probe.
+        let again = observe(&db, &running, "running", None, deadline - 199).unwrap();
+        let newest = observe(&db, &again, "running", None, deadline - 199).unwrap();
+        assert_eq!(again["next_probe_ms"], newest["next_probe_ms"]);
+        assert_eq!(again["last_observation"], newest["last_observation"]);
+        assert!(observe(&db, &again, "failure", None, deadline - 198).is_none());
+        let success = observe(&db, &newest, "success", None, deadline - 198).unwrap();
+        assert_eq!(success["status"], "ready");
+        assert_eq!(success["external_job_outcome"]["state"], "success");
+        assert!(observe(&db, &newest, "failure", None, deadline - 197).is_none());
+        let checkpoints: i64 = db
+            .query_row(
+                "SELECT count(*) FROM external_job_poll_checkpoints",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(checkpoints, 0);
     }
 
     #[test]
@@ -361,8 +603,7 @@ mod tests {
                 .code(),
             "worker_waiting_for_external_job"
         );
-        let first = exact_tx(&db, "t", "a", wait_id).unwrap().unwrap()["event_id"]
-            .as_i64()
+        let first = external_job_probe_version(&exact_tx(&db, "t", "a", wait_id).unwrap().unwrap())
             .unwrap();
         assert!(observe_at_tx(
             &db,
@@ -401,7 +642,7 @@ mod tests {
         )
         .unwrap()
         .is_none());
-        let event = running["event_id"].as_i64().unwrap();
+        let event = external_job_probe_version(&running).unwrap();
         assert!(observe_at_tx(
             &db,
             "t",
@@ -470,8 +711,7 @@ mod tests {
         let original = request(&db, "ci/status.json", "run-41", "key").unwrap();
         let wait_id = original["wait_id"].as_str().unwrap();
         let deadline = original["deadline_ms"].as_i64().unwrap();
-        let event = exact_tx(&db, "t", "a", wait_id).unwrap().unwrap()["event_id"]
-            .as_i64()
+        let event = external_job_probe_version(&exact_tx(&db, "t", "a", wait_id).unwrap().unwrap())
             .unwrap();
         let ready = observe_at_tx(
             &db,

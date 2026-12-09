@@ -129,6 +129,7 @@ pub enum DockerProbe {
     #[default]
     Enabled,
     MarketplaceQualification,
+    SeededNative,
 }
 static DOCKER_PROBE: OnceLock<DockerProbe> = OnceLock::new();
 
@@ -347,6 +348,9 @@ async fn observe_probe(
     home: Option<&Path>,
     deadline: tokio::time::Instant,
 ) -> Result<Outcome, Value> {
+    if matches!(docker, DockerProbe::SeededNative) {
+        return Err(json!({"status":"not_applicable","source":"seeded_native_no_engine"}));
+    }
     if probe.kind == Kind::Docker && matches!(docker, DockerProbe::MarketplaceQualification) {
         return Err(json!({"status":"not_applicable","source":"mcp_marketplace_qualification"}));
     }

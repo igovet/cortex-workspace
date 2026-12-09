@@ -57,7 +57,7 @@ fn validate_result(
     evidence: &EvidenceSnapshot,
 ) -> CoreResult<Vec<Value>> {
     let mut evidence = copy_evidence(evidence);
-    validate_result_with(store, c, i, args, &mut evidence, &Relief::default())
+    validate_result_with(store, c, i, args, &mut evidence, &Relief::default(), false)
 }
 /// What the runtime relaxes for a submission after the same correctable refusal
 /// repeated [`SAME_REFUSAL_LIMIT`] times in one attempt (see [`relieve`]): it never
@@ -80,6 +80,7 @@ fn validate_result_with(
     args: &Value,
     evidence: &mut EvidenceSnapshot,
     relief: &Relief,
+    unstable_review: bool,
 ) -> CoreResult<Vec<Value>> {
     if i.role != "worker" || !matches!(i.stage.as_deref(), Some("execution" | "review")) {
         return Err(CoreError::Refused("worker_required"));
@@ -107,6 +108,11 @@ fn validate_result_with(
         .is_some_and(|value| !value.is_null())
     {
         return Err(CoreError::Refused("invalid_arguments"));
+    }
+    if unstable_review {
+        // The runtime has already matched a blocker-only handoff to an exact
+        // unstable review. Its report makes no file coverage or check claims.
+        return Ok(Vec::new());
     }
     // Keep malformed review routing local to the reviewer. The finding is
     // refused before any report publication, so the same authenticated review
@@ -424,7 +430,7 @@ fn validate_result_with(
             worker_checks::attribute_foreign(db, &i.task, assignment, &mut checks, &runs)
         })?;
     }
-    validate_replacement_proposals(&checks, &runs, checkout_digest, evidence)?;
+    validate_replacement_proposals(&checks, submitted, &runs, checkout_digest, evidence, &c.channel_id)?;
     // A reviewer that does not approve (REQUEST_CHANGES, BLOCK or INCOMPLETE) may cite
     // an open failed check as evidence for its verdict; only APPROVE cannot.
     let review_requests_changes = i.stage.as_deref() == Some("review")
@@ -485,9 +491,11 @@ fn validate_result_with(
 /// criterion; it never changes the failed check's outcome here.
 fn validate_replacement_proposals(
     checks: &[Value],
+    submitted: &[Value],
     runs: &[lifecycle::worker_checks::Run],
     checkout_digest: Option<&str>,
     evidence: &EvidenceSnapshot,
+    channel: &str,
 ) -> CoreResult<()> {
     for check in checks {
         let Some(proposal) = check.get("replacement_proposal") else {
@@ -518,6 +526,18 @@ fn validate_replacement_proposals(
             })
             .collect();
         let Some(target) = targets.first() else {
+            if let Some(index) = submitted.iter().position(|item| item["tool_call_ref"] == check["tool_call_ref"]
+                && item.get("replacement_proposal").is_some()) {
+                if checks.iter().any(|candidate| candidate["tool_call_ref"] == corrected_by
+                    && candidate["outcome"] == "passed"
+                    && candidate["evidence_strength"] == "verified"
+                    && candidate["revision_binding"]["kind"] == "work_set")
+                {
+                    let code = "replacement_checkout_binding_required";
+                    refusal_details(channel, code, vec![format!("checks[{index}].replacement_proposal.corrected_by")]);
+                    return Err(CoreError::Refused(code));
+                }
+            }
             return Err(CoreError::Refused("invalid_replacement_proposal"));
         };
         if targets.len() != 1 || target["tool_call_ref"] == check["tool_call_ref"] {
@@ -552,40 +572,26 @@ fn validate_replacement_proposals(
 }
 
 /// A reviewer's report is not complete merely because its result mentions it.
-/// Every report the review packet requires (`assignment_brief::review_reports`: the
-/// work of this review's round and the preceding review of the revision, never every
-/// historical report) must have a successful page receipt whose `next_cursor` is
-/// null on this exact channel and attempt, unless an INCOMPLETE result names it in
-/// `not_covered` with its dead end. Returns the unread report ids, which a refusal
-/// names while the same worker session stays alive, and the required reports that
-/// cannot be read at all (no published edition, or the runtime's own read of it
-/// fails other than by a busy lock) with their reason: those are dead ends retained
-/// on the result, never a refusal the reviewer could not clear.
+/// Required predecessor reports bind to the review's current assignment and
+/// attempt. The runtime verifies the exact immutable edition and credits only
+/// a linked chain from its beginning. Review results may disclose a valid
+/// blocker for an unreadable predecessor.
 pub(super) fn predecessor_reading(
     store: &Store,
     c: &Credential,
     i: &Identity,
     args: &Value,
-) -> CoreResult<(Vec<String>, Vec<Value>)> {
+) -> CoreResult<(Vec<Value>, Vec<Value>)> {
     let Some(assignment) = i.assignment.as_deref() else {
         return Ok((Vec::new(), Vec::new()));
     };
     let blocked = lifecycle::review::blocked_items(args);
-    let (unread, mut unreadable) = store.read(|db| {
-        use rusqlite::OptionalExtension;
-        let node: Option<String> = db
-            .query_row(
-                "SELECT n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
-                 WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision",
-                (&i.task, assignment),
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(node) = node else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-        let reports = cortex_core::assignment_brief::review_reports(db, &i.task, &node)?;
-        let unreadable: Vec<Value> = reports["unavailable"]
+    let publisher = Publisher::new(store);
+    store.read(|db| {
+        let reports = cortex_core::assignment_brief::review_reports_for_assignment(
+            db, &i.task, assignment,
+        )?;
+        let mut unreadable: Vec<Value> = reports["unavailable"]
             .as_array()
             .into_iter()
             .flatten()
@@ -601,38 +607,26 @@ pub(super) fn predecessor_reading(
             if blocked.contains(id) {
                 continue;
             }
-            let read: bool = db.query_row(
-                "SELECT EXISTS(
-                   SELECT 1 FROM runtime_events
-                   WHERE task_id=? AND type='REPORT_PAGE_READ'
-                     AND json_extract(payload_json,'$.channel_id')=?
-                     AND json_extract(payload_json,'$.assignment_ref')=?
-                     AND json_extract(payload_json,'$.attempt')=?
-                     AND json_extract(payload_json,'$.report_id')=?
-                     AND json_type(payload_json,'$.next_cursor')='null'
-                 )",
-                (&i.task, &c.channel_id, assignment, &i.attempt, id),
-                |r| r.get(0),
-            )?;
-            if !read {
-                unread.push(id.to_owned());
+            let sha = report["sha256"].as_str().unwrap_or_default();
+            match publisher.verify_immutable_report_on(db, &i.task, id, sha) {
+                Ok(total) => {
+                    let coverage = cortex_core::required_reports::read_coverage(
+                        db, &i.task, assignment, &c.channel_id, &i.attempt, report, Some(total as u64),
+                    )?;
+                    if !coverage.complete {
+                        unread.push(json!({
+                            "report_id":id,"sha256":sha,"next_cursor":coverage.next_cursor,
+                            "start_character":coverage.missing.first().map_or(0, |range| range.start),
+                            "total_characters":total,
+                        }));
+                    }
+                }
+                Err(error) if error.code() == "busy" => unread.push(json!({"report_id":id,"reason":"busy"})),
+                Err(error) => unreadable.push(json!({"report_id":id,"reason":error.code()})),
             }
         }
         Ok((unread, unreadable))
-    })?;
-    // An unread report the runtime itself cannot read is a dead end, not work the
-    // reviewer can still do; a busy lock is transient and stays required.
-    let publisher = Publisher::new(store);
-    let mut missing = Vec::new();
-    for id in unread {
-        match publisher.read_report(&i.task, &id, None, 1) {
-            Err(e) if e.code() != "busy" => {
-                unreadable.push(json!({"report_id":id,"reason":e.code()}));
-            }
-            _ => missing.push(id),
-        }
-    }
-    Ok((missing, unreadable))
+    })
 }
 /// What this submission leaves undone that the worker can still do: the refusal
 /// code with the exact outstanding items, checked before anything is published.
@@ -661,7 +655,8 @@ pub(super) fn outstanding(
     if stage == "review" {
         let (unread, _) = predecessor_reading(store, c, i, args)?;
         if !unread.is_empty() {
-            return Ok(Some(("review_predecessor_reports_required", unread)));
+            let ids = unread.iter().filter_map(|item| item["report_id"].as_str().map(str::to_owned)).collect();
+            return Ok(Some(("review_predecessor_reports_required", ids)));
         }
     }
     Ok(None)
@@ -673,6 +668,18 @@ fn required_reports_unread(
     c: &Credential,
     i: &Identity,
 ) -> CoreResult<Vec<String>> {
+    Ok(required_report_preflight(store, db, &c.channel_id, i)?
+        .into_iter()
+        .filter_map(|item| item["detail"].as_str().map(str::to_owned))
+        .collect())
+}
+
+pub(super) fn required_report_preflight(
+    store: &Store,
+    db: &rusqlite::Connection,
+    channel: &str,
+    i: &Identity,
+) -> CoreResult<Vec<Value>> {
     let Some(assignment) = i.assignment.as_deref() else {
         return Ok(Vec::new());
     };
@@ -696,7 +703,7 @@ fn required_reports_unread(
                     db,
                     &i.task,
                     assignment,
-                    &c.channel_id,
+                    channel,
                     &i.attempt,
                     &report,
                     Some(total as u64),
@@ -707,8 +714,11 @@ fn required_reports_unread(
                         .is_some_and(|end| end > total as u64)
                     {
                         format!("required section extends beyond report length {total}")
+                    } else if report.get("section").is_none() {
+                        let start = coverage.missing.first().map_or(0, |range| range.start);
+                        format!("whole report: cursor continuation required from character {start}; resume with next_cursor from the last linked page, or restart at character 0 and follow each next_cursor")
                     } else if coverage.missing.is_empty() {
-                        "no complete page chain".to_owned()
+                        "no complete section coverage".to_owned()
                     } else {
                         let ranges = coverage
                             .missing
@@ -724,10 +734,22 @@ fn required_reports_unread(
                         };
                         format!("unread characters {ranges}{suffix}")
                     };
-                    missing.push(format!("{name} ({detail})"));
+                    missing.push(json!({
+                        "report_id": id, "sha256": sha,
+                        "next_cursor": coverage.next_cursor,
+                        "missing_characters": coverage.missing.iter().take(8)
+                            .map(|range| json!({"start":range.start,"end":range.end}))
+                            .collect::<Vec<_>>(),
+                        "more_ranges": coverage.missing.len().saturating_sub(8),
+                        "section": report["section"],
+                        "detail": format!("{name} ({detail})"),
+                    }));
                 }
             }
-            Err(error) => missing.push(format!("{name} ({})", error.code())),
+            Err(error) => missing.push(json!({
+                "report_id": id,"from_node": report["from_node"],"sha256": sha,
+                "reason": error.code(), "detail": format!("{name} ({})", error.code()),
+            })),
         }
     }
     Ok(missing)
@@ -788,15 +810,15 @@ fn unresolved_check_items(checks: &[Value], runs: &[lifecycle::worker_checks::Ru
                                 .collect(),
                         )
                     });
-                // Several checks chained in one inline shell script: name them and
-                // show the split, one argv per check.
-                if let Some(checks) = argv
+                // A shell's original argv is needed to distinguish a literal
+                // independent sequence from opaque control flow.
+                if let Some(guidance) = argv
                     .as_deref()
-                    .and_then(lifecycle::completion::compound_checks)
+                    .and_then(lifecycle::completion::compound_checks_diagnostic)
                 {
                     items.push(format!(
                         "{label} [{reference}]: {}",
-                        check_text(&lifecycle::completion::compound_checks_diagnostic(&checks), 600)
+                        check_text(&guidance, 600)
                     ));
                     continue;
                 }
@@ -1093,9 +1115,6 @@ mod evidence_tests {
                 &FoundationGuards,
             )
             .unwrap();
-        let c = store
-            .write(|db| channels::issue_tx(db, "t", &owner, channels::Principal::Coordinator))
-            .unwrap();
         let publisher = Publisher::new(&store);
         let publish = |key: &str| -> String {
             let d = publisher
@@ -1165,46 +1184,38 @@ mod evidence_tests {
                     }
                     add(&format!("_review_{}", rounds + 1), "review", &ids.clone(), revision < 4)?;
                 }
-                db.execute("UPDATE runtime_tasks SET revision=4 WHERE task_id='t'", [])?;
+                db.execute("UPDATE runtime_tasks SET revision=4,state='REVIEWING' WHERE task_id='t'", [])?;
                 Ok(())
             })
             .unwrap();
-        let i = Identity {
-            read_only: false,
-            task: "t".into(),
-            attempt: "xa_review".into(),
-            principal: "reviewer".into(),
-            epoch: 1,
-            role: "worker".into(),
-            profile: Some("worker-code-reviewer".into()),
-            stage: Some("review".into()),
-            assignment: Some("rv".into()),
-            session: None,
-        };
+        let c = store.write(|db| {
+            let credential = channels::issue_tx(db, "t", &owner, channels::Principal::Worker { assignment: "rv" })?;
+            channels::bind_session_tx(db, &credential, "engine")?;
+            Ok(credential)
+        }).unwrap();
+        let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true)).unwrap();
         let args = json!({"verdict":"APPROVE","findings":[],"summary":"ok"});
-        let found = outstanding(&store, &c, &i, &args).unwrap();
         assert_eq!(
-            found,
+            outstanding(&store, &c, &i, &args).unwrap(),
             Some(("review_predecessor_reports_required", live.to_vec())),
             "only the current round is required"
         );
-        let read = |report: &str, next: Value| {
-            store
-                .write(|db| {
-                    lifecycle::event_tx(db, "t", "REPORT_PAGE_READ", json!({"channel_id":c.channel_id,
-                        "assignment_ref":"rv","attempt":"xa_review","report_id":report,"next_cursor":next}))?;
-                    Ok(())
-                })
-                .unwrap()
+        let read = |args: Value| {
+            crate::native_documents::execute(&store, &c, &i, "read_report", &args).unwrap()
         };
-        // A page that is not the last does not count.
-        read(&live[0], json!("cr.next"));
-        read(&live[1], Value::Null);
+        let head = read(json!({"report_id":live[0],"limit":4000}));
+        let tail = read(json!({"report_id":live[0],"start":4000}));
+        assert!(tail["next_cursor"].is_null());
+        let next = read(json!({"report_id":live[1],"limit":4000}));
+        read(json!({"cursor":next["next_cursor"]}));
         assert_eq!(
             outstanding(&store, &c, &i, &args).unwrap(),
             Some(("review_predecessor_reports_required", vec![live[0].clone()]))
         );
-        read(&live[0], Value::Null);
+        let (unread, _) = predecessor_reading(&store, &c, &i, &args).unwrap();
+        assert_eq!(unread[0]["next_cursor"], head["next_cursor"]);
+        assert_eq!(unread[0]["start_character"], 4000);
+        read(json!({"cursor":head["next_cursor"]}));
         assert_eq!(
             outstanding(&store, &c, &i, &args).unwrap(),
             None,
@@ -1417,6 +1428,61 @@ mod evidence_tests {
         let checks = validate_result(&store, &c, &i, &args, &evidence).unwrap();
         assert_eq!(checks[0]["evidence_strength"], "verified");
         assert_eq!(checks[0]["revision_digest"], digest);
+        // Stored fixture receipts exercise result validation without executing scripts.
+        let mut failed = receipt.clone();
+        failed["tool_call_ref"] = json!("native-command:compound-failed");
+        failed["exit_code"] = json!(1);
+        failed["large_output_id"] = json!("lo_compound_failed");
+        let mut compound = receipt.clone();
+        compound["tool_call_ref"] = json!("native-command:compound-rerun");
+        store.write(|db| {
+            db.execute("INSERT INTO large_outputs VALUES ('lo_compound_failed','t',?,'terminal',?,'lo_fixture.bin',15,0,1,NULL,NULL,'fixture')", (&c.channel_id, &hash))?;
+            db.execute("INSERT INTO runtime_requests VALUES ('t','compound-failed',?,'command_run','bound',?)", (&c.channel_id, failed.to_string()))?;
+            db.execute("INSERT INTO runtime_requests VALUES ('t','compound-rerun',?,'command_run','bound',?)", (&c.channel_id, compound.to_string()))?;
+            Ok(())
+        }).unwrap();
+        let mut compound_args = args.clone();
+        compound_args["checks"] = json!([
+            {"name":"original", "outcome":"failed", "tool_call_ref":"native-command:compound-failed"},
+            {"name":"rerun", "outcome":"passed", "tool_call_ref":"native-command:compound-rerun"}
+        ]);
+        for (script, safe) in [
+            ("for x in a b; do cargo test; done", false),
+            ("f() { cargo test; }; f", false),
+            ("if cargo check; then cargo test; fi", false),
+            ("cargo test | cargo check", false),
+            ("cargo check || cargo test", false),
+            ("cargo test && cargo test '$HOME'", false),
+            ("cargo test && cargo test $HOME", false),
+            ("cargo test && true", false),
+            ("cargo test && cargo test private-token", false),
+            ("npx tsc --noEmit && npx vitest run", true),
+        ] {
+            failed["argv"] = json!(["sh", "-c", script]);
+            compound["argv"] = failed["argv"].clone();
+            store.write(|db| {
+                db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='compound-failed'", [failed.to_string()])?;
+                db.execute("UPDATE runtime_requests SET result_json=? WHERE request_key='compound-rerun'", [compound.to_string()])?;
+                Ok(())
+            }).unwrap();
+            let error = validate_result(&store, &c, &i, &compound_args, &evidence).unwrap_err();
+            assert_eq!(error.code(), "open_failed_check", "{script}");
+            let details = refusal_missing(&store, &c, &i, &compound_args, error.code()).unwrap().join(" ");
+            assert!(details.contains("inspect the original output"), "{script}: {details}");
+            if safe {
+                assert!(details.contains("[\"npx\",\"tsc\",\"--noEmit\"]") && details.contains("[\"npx\",\"vitest\",\"run\"]"), "{details}");
+            } else {
+                assert!(details.contains("opaque") && !details.contains("[\""), "{script}: {details}");
+            }
+        }
+        // Remove this isolated scenario before exercising the unrelated receipt
+        // cases below in the same disposable fixture.
+        store.write(|db| {
+            db.execute("DELETE FROM runtime_events WHERE task_id='t' AND type='CHECK_FAILURE_PRESENTED' AND json_extract(payload_json,'$.ref')='native-command:compound-failed'", [])?;
+            db.execute("DELETE FROM runtime_requests WHERE task_id='t' AND request_key IN ('compound-failed','compound-rerun')", [])?;
+            db.execute("DELETE FROM large_outputs WHERE id='lo_compound_failed'", [])?;
+            Ok(())
+        }).unwrap();
         let indexed_id = "lo_indexed";
         let indexed_path = dir.join("lo_indexed.bin");
         let mut indexed =
@@ -1890,7 +1956,9 @@ mod evidence_tests {
 pub(super) fn correctable(code: &str) -> bool {
     matches!(
         code,
-        "command_not_settled"
+        "worker_dependency_result_pending"
+        | "command_not_settled"
+            | "shared_conflict_submission_required"
             | "project_revision_unavailable"
             | "failed_check_repair_required"
             | "open_failed_check"
@@ -1903,6 +1971,7 @@ pub(super) fn correctable(code: &str) -> bool {
             | "invalid_check_retraction"
             | "invalid_check_supersession"
             | "invalid_replacement_proposal"
+            | "replacement_checkout_binding_required"
             | "invalid_replacement_decision"
             | "replacement_decision_duplicate"
             | "replacement_decision_not_bound"
@@ -2034,15 +2103,16 @@ pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, revie
         "deliverable_output_missing" => "Publish every output assigned to this node in one write_report call, then submit that report_id. See sprint_deliverables.produces in the assignment. If publication is genuinely blocked, submit an inline failed result with its blocker.",
         "deliverable_output_duplicate" => "Keep one artifact for each assigned name and version and retry publication on this assignment.",
         "deliverable_output_wrong_node" => "Publish only this node's assigned outputs. Compare each artifact name, version and kind with sprint_deliverables.produces in the assignment.",
-        "command_not_settled" => "The listed commands have no final receipt. For a supervised command still running, use command_wait with its reference and end the turn. Inspect its terminal receipt before claiming success. If its outcome cannot be established safely within your authority, submit assignment_outcome failed with blocker.kind and a concrete blocker.detail.",
+        "worker_dependency_result_pending" => "Continue independent work. If the dependency blocks all remaining work, checkpoint it and end the turn. Use the delivered producer result before claiming success.",
+        "command_not_settled" => "The listed commands have no final receipt. For a supervised command still running, use command_wait with its reference and a fresh request_key for the wait. End the turn if the reply is waiting. Inspect its terminal receipt before claiming success. If its outcome cannot be established safely within your authority, submit assignment_outcome failed with blocker.kind and a concrete blocker.detail.",
         "project_revision_unavailable" => "The listed checks lack an exact current checkout or work-set binding. The missing entries name the real checks and their retained scope; do not rerun the same command merely to obtain a new receipt. Keep the original receipt, cite the affected check as unverified, and name its exact project-relative scope. If no safe scoped repair exists, submit assignment_outcome failed with the concrete blocker. For partial work, add objective_status partial and list the unfinished parts in remaining.",
         "draft_guidance_remaining" => "The report still contains a report template's guidance comment line (<!-- ... -->). Replace it with the content it asks for.",
         "report_sections_missing" => "The report lacks required sections of its template (listed in missing). Add each as a level-two heading with its exact English text, keep the rest, and submit again; the request_key may stay the same.",
         "review_project_revision_changed" => "The project changed while you reviewed it; the review is now bound to the current state. Re-read what changed, then submit with a fresh request_key.",
-        "review_project_revision_unstable" => "The project kept changing during the review, so nothing was recorded and the review stays bound to an earlier state. Submit again with a fresh request_key once the other writers have stopped: a submission that finds the project unchanged since this refusal re-binds the review to that state and is refused review_project_revision_changed; then re-read what changed and submit once more. If it never settles, submit INCOMPLETE naming the instability.",
+        "review_project_revision_unstable" => "The project kept changing during the review. Once it settles, submit with a fresh request_key to rebind the review, then re-read the changed files. An ordinary project review can return the blocker to the coordinator now: use a fresh request_key, verdict INCOMPLETE and not_covered entries with the item, blocker other_role_work and a reason describing the checkout changes. Use empty checks and omit findings, goal coverage and replacement decisions.",
         "review_resubmit_required" => "This request_key belongs to a refused submission of this review. Submit again with a fresh request_key.",
-        "required_reports_unread" => "Read the listed missing character ranges on this assignment with direct read_report calls. For a whole report, continue with next_cursor from your last linked page, or start at the beginning if no page is linked. For a required section, use start for each missing range and follow next_cursor through its exclusive end. Then submit again. If the exact report is unavailable, tell the coordinator what is blocked.",
-        "review_predecessor_reports_required" => "The refusal's inline_reads holds the current pages of the required reports the runtime read for you; they count as read, so submit again. Any report still listed in missing and not in inline_reads: read each required predecessor report listed in missing (your review packet's predecessor_reports; optional_reports are not required) through its final page with read_report. A report the runtime cannot read is not required and is retained on your result instead. This review stays active in this session; then submit again.",
+        "required_reports_unread" => "For each whole report, continue direct read_report calls using next_cursor from the last linked page. If that cursor is lost, read the exact report_id from the beginning and follow each returned next_cursor to the end; a positioned tail does not complete the chain. For each required section, use start for the listed missing character ranges and read through their exclusive ends. Then submit again. If the exact report is unavailable, tell the coordinator what is blocked.",
+        "review_predecessor_reports_required" => "The refusal's inline_reads holds the current pages of the required reports the runtime read for you; they count as read, so submit again. For each unfinished predecessor report, continue with next_cursor from the first review_coverage page, or begin a direct read_report call with its report_id. Follow each next_cursor through the final page. A report the runtime cannot read is not required and is retained on your result instead. This review stays active in this session; then submit again.",
         "review_coverage_unfinished" => "The not_covered parts listed in missing name no dead end, so you can still cover them. Review each one now in this session, then submit again; keep in not_covered only parts you cannot reach yourself, each with its blocker.",
         "review_file_coverage_required" => "The refusal's inline_reads holds the current pages of the changed files listed in missing that the runtime read for you on this channel; they count as read, so submit the same review again. For a file still listed in missing and not fully delivered (its entry has next_offset), or not delivered at all, read it yourself: the changed files listed in missing were not read completely in their current state. Read them with project_read in this session, up to 8 files per read_batch call as inline project_read items, and submit again (for a file with review_lines in the review packet, reading those line ranges of its current bytes is enough); a part you genuinely cannot reach goes in not_covered with its blocker under verdict INCOMPLETE. After repeated refusals an approval that still leaves required files unread is recorded as INCOMPLETE naming them, never as an approval: a follow-up review reads those files, and the owner decides about any that stay unread.",
         "review_block_findings_required" => "A BLOCK must name each confirmed problem in findings. Name them, or finish the review and choose the verdict your evidence supports.",
@@ -2056,6 +2126,7 @@ pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, revie
         "objective_partial_blocker_required" => "objective_status partial (with the undone parts in remaining) is accepted only at a dead end, as assignment_outcome failed with its blocker. Finish the remaining parts listed in missing in this session and submit objective_status complete; only a part you genuinely cannot do goes back as a failed assignment.",
         "review_goal_coverage_required" => "An approval answers, in goal_coverage, every outcome of the review packet goal (listed in missing) exactly once: delivered true only when the reviewed work delivers it as the goal states it. Approving a stage that leaves an outcome undelivered is fine: report it as delivered false.",
         "invalid_replacement_proposal" => "A replacement proposal must name one criterion, a distinct verified exit-0 receipt on the current checkout, and a concrete reason. The runtime keeps the original failed evidence; correct the proposal or submit assignment_outcome failed with a blocker. Only the independent reviewer can decide equivalence.",
+        "replacement_checkout_binding_required" => "The passing receipt is verified for a work set. A replacement needs a current whole-checkout receipt. Use an authorized whole-checkout verification route if available. Otherwise remove the replacement proposal, retain both check receipts, and submit assignment_outcome failed with a concrete blocker for the required checkout verification.",
         "failed_check_repair_required" => "A project check failed. Repair the cause in your scope and rerun only when the receipt establishes that the exact command is safe and has no unknown external effect. Otherwise retain the current failed receipt and submit assignment_outcome failed with a concrete blocker. Never turn an opaque or externally-conflicted command into passed evidence.",
         "omitted_failed_check" => "A failed check run that an earlier submission cited is missing (each is named in missing by its tool_call_ref). Cite each again as a failed check; a verified exact passing rerun cited as passed under the same name closes it. At a genuine dead end, submit assignment_outcome \"failed\" with its blocker.",
         "check_blocker_required" => "Give each listed not_run or unverified check a concrete blocker. At a dead end, submit assignment_outcome failed with a blocker describing why this attempt cannot proceed safely.",
@@ -2066,6 +2137,7 @@ pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, revie
         "invalid_check_retraction" | "invalid_check_supersession" => "The cited correction is not eligible. It applies only to a failed check whose run is a mistaken invocation of your own (a standalone python/python3 -c probe for invocation_error, or a mistyped command line for command_correction), when corrected_by is the tool_call_ref of a passed check with exactly the same name, cited by no other correction, whose run is the same operation, cwd and profile, came later in this attempt and whose argv is a recognised correction of the failed one, with no other later unresolved or failed run of the failed command. A genuine nonzero observation is a real failed check: retain its receipt. Repeat it only when its effects are known and safe; otherwise submit assignment_outcome \"failed\" with a concrete blocker. A separate replacement never passes the original check.",
         "result_report_not_owned" => "The report_id must name a report this attempt published.",
         "request_key_reused" => "Use a new request_key.",
+        "shared_conflict_submission_required" => "Submit the exact resolved files through shared_conflict_submit before publishing a successful result.",
         "invalid_replacement_decision" | "replacement_decision_duplicate" | "replacement_decision_not_bound" =>
             "Use each replacement tuple from this review packet once. Include your decision and the evidence for it.",
         "replacement_review_pending" =>
@@ -2114,6 +2186,13 @@ pub(super) fn submission_refusal(code: &str, missing: Option<Vec<String>>, revie
         | "invalid_check_supersession"
         | "invalid_replacement_proposal" => Some("checks"),
         _ => None,
+    };
+    let field = if code == "replacement_checkout_binding_required" {
+        value["actual_binding"] = json!("work_set");
+        value["required_binding"] = json!("checkout");
+        missing.as_ref().and_then(|items| items.first()).map(String::as_str)
+    } else {
+        field
     };
     if let Some(field) = field {
         value["field"] = json!(field);
@@ -2683,7 +2762,21 @@ fn submit_once(
     if evidence.incomplete || evidence.cap_reached || evidence.metadata_only {
         evidence.project_digest = None;
     }
-    let mut checks = validate_result_with(store, credential, &i, args, &mut evidence, relief)?;
+    let assignment = i
+        .assignment
+        .as_deref()
+        .ok_or(CoreError::Refused("worker_required"))?;
+    let key = text(args, "request_key")?;
+    let unstable_review = i.stage.as_deref() == Some("review")
+        && store.read(|db| {
+            Ok(lifecycle::review::unstable_handoff_observation(
+                db, &i.task, assignment, key, args,
+            )?.is_some())
+        })?;
+    if args["assignment_outcome"] != "failed" {
+        store.read(|db| cortex_core::lifecycle::shared_conflict::require_submission(db, &i))?;
+    }
+    let mut checks = validate_result_with(store, credential, &i, args, &mut evidence, relief, unstable_review)?;
     if args["assignment_outcome"] != "failed" {
         // An uncited live command is superseded after the result commits. A
         // cited command must settle before its receipt can substantiate a check.
@@ -2705,13 +2798,9 @@ fn submit_once(
     }
     // What the runtime recorded open after repeated identical refusals stays visible.
     checks.extend(relief.limits.iter().cloned());
-    let assignment = i
-        .assignment
-        .as_deref()
-        .ok_or(CoreError::Refused("worker_required"))?;
     // A review verdict is compared with what its review binds: the current bytes
     // of the task's own files (`native_change_set`), or the whole checkout.
-    let review_root = if i.stage.as_deref() == Some("review") {
+    let review_root = if i.stage.as_deref() == Some("review") && !unstable_review {
         let binding = crate::native_project::checkout_binding(store, &i)?;
         let root = binding
             .as_ref()
@@ -2722,7 +2811,6 @@ fn submit_once(
     } else {
         None
     };
-    let key = text(args, "request_key")?;
     let intent_actor = format!("native-publication:{}", credential.channel_id);
     // Conflict-check the complete payload before any file effect. This committed
     // intent makes a crash/retry deterministic, not a new report or changed claim.
@@ -2745,7 +2833,7 @@ fn submit_once(
     store.write(|db| {
         channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
         waits::check_mutation_tx(db, &i.task, assignment)?;
-        if i.stage.as_deref() == Some("review") {
+        if i.stage.as_deref() == Some("review") && !unstable_review {
             // Refuse an incomplete decision before binding its key or publishing
             // the report. Core rechecks the proposal when the verdict commits.
             let revision = lifecycle::domain::task_tx(db, &i.task)?.1;
@@ -2920,7 +3008,7 @@ fn submit_once(
     // A repair finding that an earlier scope refusal of this attempt named and this
     // accepted submission no longer covers stays a finding (cross-cutting), so the
     // lifecycle layer retains it complete instead of leaving it in the summary only.
-    let carried = review_carry::carried(store, &i, args)?;
+    let carried = if unstable_review { Vec::new() } else { review_carry::carried(store, &i, args)? };
     if !carried.is_empty() {
         checks.push(json!({"name":"Review finding carried forward","outcome":"unverified",
             "blocker":format!("{} repair finding(s) named in a refused review submission were not repeated in the accepted one; the runtime kept them as cross-cutting findings.", carried.len()),
@@ -2973,7 +3061,10 @@ fn submit_once(
             }
         }
         lifecycle::request_tx(db, &i.task, &credential.channel_id, key, "result_submit", args, || {
-            if !required_reports_unread(store, db, credential, &i)?.is_empty() {
+            if args["assignment_outcome"] != "failed" {
+                cortex_core::lifecycle::shared_conflict::require_submission(db, &i)?;
+            }
+            if !unstable_review && !required_reports_unread(store, db, credential, &i)?.is_empty() {
                 return Err(CoreError::Refused("required_reports_unread"));
             }
             // Binding is created by the authenticated host, not by report text.
@@ -2983,8 +3074,12 @@ fn submit_once(
                 (&i.task, assignment, format!("native-result:{}:{key}", credential.channel_id),
                     bound.to_string(), cortex_core::now()),
             )?;
-            completion::record_result_tx(db, &i.task, assignment, &result, &evidence)?;
-            cortex_core::store::fact_memory::retain_result_tx(db, &i.task, assignment, &credential.channel_id, &result, crate::native_project::memory_source_path)?;
+            if unstable_review {
+                completion::record_unstable_review_result_tx(db, &i.task, assignment, &result, &evidence, key)?;
+            } else {
+                completion::record_result_tx(db, &i.task, assignment, &result, &evidence)?;
+                cortex_core::store::fact_memory::retain_result_tx(db, &i.task, assignment, &credential.channel_id, &result, crate::native_project::memory_source_path)?;
+            }
             let mut receipt = json!({"outcome":"recorded","report_ref":report.report_id,"assignment_ref":assignment,
                 "certified":false});
             if let Some(structure) = &structure {
@@ -3113,6 +3208,7 @@ mod refusal_limit_tests {
         OpenMode, ProjectKey, StoreChannel, TaskState,
     };
     use std::os::unix::fs::PermissionsExt;
+    include!("native_results/unstable_checkout_tests.rs");
     fn fixture(stage: &str) -> (std::path::PathBuf, Store, Credential, Identity) {
         let root = std::env::temp_dir().join(format!(
             "native-refusal-limit-{}",
@@ -3540,7 +3636,7 @@ mod refusal_limit_tests {
         let evidence = EvidenceSnapshot::default();
         let refusal = |args: &Value| {
             let mut evidence = copy_evidence(&evidence);
-            validate_result_with(&store, &c, &i, args, &mut evidence, &relief)
+            validate_result_with(&store, &c, &i, args, &mut evidence, &relief, false)
                 .unwrap_err()
                 .code()
         };
@@ -3828,3 +3924,20 @@ mod refusal_limit_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+    #[test]
+    fn replacement_candidate_work_set_refusal_names_the_submitted_field() {
+        let checks = vec![
+            json!({"tool_call_ref":"old","outcome":"failed","evidence_strength":"verified",
+                "replacement_proposal":{"criterion":"Same check","corrected_by":"candidate","reason":"Corrected invocation"}}),
+            json!({"tool_call_ref":"candidate","outcome":"passed","evidence_strength":"verified",
+                "revision_binding":{"kind":"work_set"}}),
+        ];
+        let error = validate_replacement_proposals(
+            &checks, &checks, &[], None, &EvidenceSnapshot::default(), "replacement-fixture",
+        ).unwrap_err();
+        let missing = REFUSAL_DETAILS.lock().unwrap().remove("replacement-fixture").map(|(_, items)| items);
+        let reply = refusal_reply_with(error.code(), missing);
+        assert_eq!(reply["structuredContent"]["field"], "checks[0].replacement_proposal.corrected_by");
+        assert_eq!(reply["structuredContent"]["actual_binding"], "work_set");
+        assert_eq!(reply["structuredContent"]["required_binding"], "checkout");
+    }

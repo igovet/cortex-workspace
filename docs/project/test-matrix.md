@@ -77,6 +77,7 @@ The no-paid `native_desktop` peer scenarios use disposable projects and scripted
 - `peer-multi-coordinator-probe` follows a question from one coordinator to another and the reply back to the original coordinator. It checks sender identity, reply correlation, one delivery in each direction and isolation from a third task.
 - `peer-checkout-yield-probe` exercises a cooperative checkout handoff and recovery of the original holder.
 - `peer-owner-wait-probe` registers an owner's instruction to wait for a named task. The next assignment starts after that task finishes. External operations have their own status.
+- `command-wait-probe` copies references from MCP replies into `command_wait` and `command_status`. It includes a Claude ACP Auto-routed command and a Codex ACP worker reading settled exits 0 and 7 directly and through retained output.
 
 The no-paid `native_desktop -- native-fastpath-probe` journey passes an authors
 list typo and a permission policy change through the native service with scripted
@@ -85,6 +86,8 @@ review and a single passing verification command to each change. Retained events
 provide the counts for clarifications, replans and verification runs.
 The cases can also run individually with `native-fastpath-authors-probe` and
 `native-fastpath-permission-probe`.
+
+The no-paid dependency scenarios use the native service pump and scripted ACP workers. Run the `native_desktop` test target with `dependency-pump-live-probe` for delivery to a running worker, `dependency-pump-checkpoint-probe` for a single-slot continuation, or `dependency-pump-restart-probe` for recovery after a service restart. Each checks the assignment identity and the producer result.
 
 The orchestration journeys of a local handoff and of a review repair run as explicit modes, with scripted no-paid peers and disposable stores. `native_desktop -- handoff-pump-probe` and `-- handoff-pump-interrupt-probe` drive the real runtime pump: a failed producer is handed to a different role while an independent branch keeps its running assignment and the consumer starts after the replacement completes; an interrupted coordinator records the one allowed fallback and assigns nothing twice. `native_sessions -- local-handoff`, `-- review-cross-branch`, `-- review-local-repair` and `-- review-rebind-limit` (all four run with `-- release-journeys`) cover the session-level handoff, an A+B review repair with a fresh independent review, a one-file repair that invalidates exactly one prior read and preserves two completed branches before focused runtime verification, and the second misbound review finding that falls back to repairing every branch. The `native_sessions -- review-missing-evidence` journey submits a finding for a missing transcript, collects it on a read-only assignment and checks that the next independent review receives the report while the project files retain their original contents. A journey that cannot run because the verification sandbox is unavailable is a non-pass (exit 3) in every invocation, including the default `native_sessions` run; `CORTEX_TEST_RELEASE_JOURNEYS_UNAVAILABLE=1` forces that outcome to observe it.
 
@@ -222,6 +225,27 @@ The default suite may itself run inside Cortex's runtime verification sandbox. L
 For a release-grade run, verify in a throwaway clone rather than the working checkout: `git clone --no-hardlinks`, overlay the working diff, stamp there (`scripts/cortex-xtask.sh package stamp`), then run the command above. The stamp must reproduce byte-identically in the real checkout.
 
 ## Opt-in installed-binary checks (no paid call)
+
+The bundled codebase-memory restart regression uses the staged package's actual
+`codebase-memory-mcp` executable, the native host and scripted OpenCode and Codex
+ACP peers. The OpenCode peer receives its relay over ACP. The Codex peer receives
+its relay through the launcher. Each exercises tool discovery and `list_projects`
+on a long checkout before and after the host reopens and issues a new worker
+assignment. The fixture checks the fallback runtime and binds both completed
+calls to distinct worker channels. Supply an absolute path to the executable
+from the extracted candidate and a short, writable absolute parent for the
+fixture's private runtime directory.
+
+```bash
+umask 022
+CORTEX_TEST_BUNDLED_CBM="$extracted_cbm" \
+CORTEX_TEST_CBM_RUNTIME_PARENT="$short_runtime_parent" \
+timeout --kill-after=5 900 scripts/with-build-storage.sh ~/.cargo/bin/cargo test --locked --offline \
+  -p workspace-service --test native_sessions -- bundled-mcp-restart
+```
+
+This verifies the package's CBM payload through the source-built native host.
+Running the packaged service with the real adapters is a separate check.
 
 The Python tests that exercised a real installed Codex or OpenCode binary against a loopback fake model provider (`CORTEX_PINNED_CODEX_BINARY`, `CORTEX_PINNED_OPENCODE_BINARY`, `CORTEX_CODEX_ACP_TEST_PACKAGE`) were removed with the Python suite and have no Rust replacement; the Rust fake-engine tests and the no-paid installed gate in [verification](verification.md#installed-desktop-real-input-gate) do not qualify a real Codex or OpenCode binary. Report those checks as not run. Dated 2026-09 and 2026-10 observations of the former tests are retained in the engine pages as history only.
 

@@ -1,6 +1,6 @@
 //! Owner live graph, separate from approved plans and the model-facing read.
 use super::{context, native::*, settings, sprint_dag, sprint_materialize, task_rework};
-use cortex_core::{CoreError, CoreResult, OpenMode, Store};
+use cortex_core::{workspace::SprintParallelStart, CoreError, CoreResult, OpenMode, Store};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -109,6 +109,10 @@ pub(crate) struct Snapshot {
     pub(super) revisions: Vec<Value>,
     pub queue_revision: String,
     isolated_checkouts: HashSet<String>,
+    pub main_checkouts: HashSet<String>,
+    pub shared_checkouts: HashSet<String>,
+    pub parallel_starts: HashMap<String, SprintParallelStart>,
+    pub parallel_pending_effects: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -212,6 +216,10 @@ pub(super) fn load(
     let mut graph_facts = Vec::new();
     let mut queue_facts = Vec::new();
     let mut isolated_checkouts = HashSet::new();
+    let mut main_checkouts = HashSet::new();
+    let mut shared_checkouts = HashSet::new();
+    let mut parallel_starts = HashMap::new();
+    let mut parallel_runtime_ids = HashMap::new();
     let mut revisions = store.read(|db| {
         let authorized: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_projects
@@ -227,12 +235,15 @@ pub(super) fn load(
         )?;
         let mut binding = db.prepare(
             "SELECT w.execution_id, e.runtime_task_id, json_extract(o.options_json,'$.checkout.kind'),
-             json_extract(o.options_json,'$.deletingSprint'), json_type(o.options_json,'$.sprintWorktree'),
+             json_extract(o.options_json,'$.deletingSprint'), json_extract(o.options_json,'$.sprintWorktree.sprintId'),
              EXISTS(SELECT 1 FROM workspace_starts s WHERE s.task_id=w.task_id),
              (SELECT min(ev.id) FROM runtime_events ev WHERE ev.task_id=e.runtime_task_id
               AND ev.type='NATIVE_START_ADMITTED' AND json_extract(ev.payload_json,'$.draft')=w.task_id),
              EXISTS(SELECT 1 FROM task_workspaces tw WHERE tw.task_id=e.runtime_task_id
-              AND tw.workspace_root<>wpr.project_root)
+              AND tw.workspace_root<>wpr.project_root),
+             json_type(o.options_json,'$.checkout.existingBranch') IS NOT NULL,
+             (SELECT ev.payload_json FROM runtime_events ev WHERE ev.task_id=e.runtime_task_id
+              AND ev.type='SPRINT_PARALLEL_ADMITTED' AND ev.actor='runtime' ORDER BY ev.id DESC LIMIT 1)
              FROM workspace_tasks w
              JOIN workspace_projects wpr ON wpr.project_id=w.project_id
              LEFT JOIN workspace_executions e ON e.execution_id=w.execution_id AND e.task_id=w.task_id
@@ -244,6 +255,10 @@ pub(super) fn load(
             let mut status = "confirmed";
             let mut checkout = None;
             let mut isolated_checkout = false;
+            let mut main_checkout = false;
+            let mut shared_checkout = false;
+            let mut parallel = None;
+            let mut parallel_runtime = None;
             let mut draft = false;
             let mut claim_order = None;
             let mut fact = None;
@@ -255,12 +270,12 @@ pub(super) fn load(
                 status = if record.is_null() && !foreign.contains(task.as_str()) { "missing" } else { "unreadable" };
             } else if record["purged"] == true {
                 status = "purged";
-            } else if let Some((execution, runtime, kind, deleting, shared, start_exists, order, bound_worktree)) = binding
+            } else if let Some((execution, runtime, kind, deleting, shared, start_exists, order, bound_worktree, existing_branch, parallel_start)) = binding
                 .query_row((project, task), |r| Ok((
                     r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?, r.get::<_, bool>(5)?, r.get::<_, Option<i64>>(6)?,
-                    r.get::<_, bool>(7)?,
+                    r.get::<_, bool>(7)?, r.get::<_, bool>(8)?, r.get::<_, Option<String>>(9)?,
                 ))).optional()?
             {
                 if let Some(runtime) = &runtime {
@@ -268,6 +283,14 @@ pub(super) fn load(
                 }
                 isolated_checkout = kind.as_deref() == Some("worktree") && shared.is_none()
                     && (execution.is_none() || bound_worktree);
+                main_checkout = kind.as_deref().is_none_or(|kind| kind == "main")
+                    && !existing_branch && shared.is_none() && !bound_worktree;
+                shared_checkout = kind.as_deref() == Some("worktree") && shared.as_deref() == Some(id)
+                    && !existing_branch && (execution.is_none() || bound_worktree);
+                if let Some(raw) = parallel_start {
+                    parallel = Some(serde_json::from_str::<SprintParallelStart>(&raw)?);
+                    parallel_runtime = runtime.clone();
+                }
                 checkout = kind;
                 if let Some(projection) = cortex_core::projections::task_records(db, project, &root, task)? {
                     let projected_fact = serde_json::to_value(projection)?;
@@ -320,7 +343,7 @@ pub(super) fn load(
                         .filter(|w| matches!(w.as_str(), Some("process_exit_pending" | "process_exit_unconfirmed")))
                         .collect();
                     queue_facts.push(json!([task, &checkout, isolated_checkout, &value["phase"], &value["waitReason"],
-                        exit, &value["automaticContinuation"]["pause"]]));
+                        exit, &value["automaticContinuation"]["pause"], &parallel]));
                 }
                 tasks.insert(task.clone(), value);
             } else {
@@ -328,6 +351,21 @@ pub(super) fn load(
             }
             if status == "confirmed" && isolated_checkout {
                 isolated_checkouts.insert(task.clone());
+            }
+            if status == "confirmed" && (main_checkout || shared_checkout) {
+                if main_checkout {
+                    main_checkouts.insert(task.clone());
+                }
+                if shared_checkout {
+                    shared_checkouts.insert(task.clone());
+                }
+                if let Some(batch) = parallel.filter(|batch| batch.sprint_id == id
+                    && batch.members.iter().any(|member| member == task)) {
+                    if let Some(runtime) = parallel_runtime {
+                        parallel_runtime_ids.insert(task.clone(), runtime);
+                    }
+                    parallel_starts.insert(task.clone(), batch);
+                }
             }
             members.push(Member {id:task.clone(), status, dependencies, draft, claim_order, checkout});
         }
@@ -395,6 +433,41 @@ pub(super) fn load(
 
     let sprint = projected["sprints"][0].take();
     let records = projected["tasks"].take();
+    let settled: HashSet<_> = parallel_starts
+        .keys()
+        .filter(|draft| {
+            let record = &records[*draft];
+            let (status, closed) =
+                crate::native_driver::sprints::member_disposition(record, tasks.get(*draft));
+            matches!(status.as_str(), "done" | "ready_to_merge")
+                && !matches!(closed.as_deref(), Some("cancel" | "unconfirmed"))
+                && record["acceptance"].is_object()
+                && record["notVerifiedByCortex"] != true
+        })
+        .cloned()
+        .collect();
+    let parallel_pending_effects = if parallel_runtime_ids.is_empty() {
+        HashMap::new()
+    } else {
+        store
+            .read(|db| {
+                let mut blockers = HashMap::new();
+                for (draft, runtime) in &parallel_runtime_ids {
+                    if parallel_starts[draft].cohort.is_none() {
+                        continue;
+                    }
+                    if let Some(peer) =
+                    cortex_core::workspace::worktrees::assignments::sprint_unsettled_peer_effect(
+                        db, runtime, &settled,
+                    )?
+                {
+                    blockers.insert(draft.clone(), peer);
+                }
+                }
+                Ok(blockers)
+            })
+            .map_err(context::core)?
+    };
     let graph_revision = hash(&json!([
         project,
         id,
@@ -422,8 +495,95 @@ pub(super) fn load(
         graph_revision,
         queue_revision,
         isolated_checkouts,
+        main_checkouts,
+        shared_checkouts,
+        parallel_starts,
+        parallel_pending_effects,
         revisions,
     })
+}
+
+/// The project-folder fallback keeps the writer reserved through acceptance
+/// and finish. Only the authoritative queue observation can release it.
+fn release_parallel_writers(store: &Store, project: &str, snapshot: &Snapshot) -> Result<()> {
+    for (draft, batch) in &snapshot.parallel_starts {
+        let record = &snapshot.records[draft];
+        let task = snapshot.tasks.get(draft);
+        let (status, closed) = crate::native_driver::sprints::member_disposition(record, task);
+        if status != "done" && closed.as_deref() != Some("cancel") {
+            continue;
+        }
+        let Some(execution) = task.and_then(|task| task["executionId"].as_str()) else {
+            continue;
+        };
+        let sql = "SELECT e.runtime_task_id FROM workspace_executions e
+            JOIN workspace_tasks d ON d.task_id=e.task_id AND d.execution_id=e.execution_id
+            JOIN runtime_tasks rt ON rt.task_id=e.runtime_task_id
+            WHERE d.project_id=?1 AND d.task_id=?2 AND d.execution_id=?3
+              AND rt.state IN ('COMPLETED','FAILED','CANCELLED')
+              AND NOT EXISTS(SELECT 1 FROM runtime_events r WHERE r.task_id=e.runtime_task_id
+                AND r.type='SPRINT_PARALLEL_WRITER_RELEASED' AND r.actor='runtime'
+                AND json_extract(r.payload_json,'$.batch_id')=?4)";
+        let bind = (project, draft, execution, &batch.batch_id);
+        let pending = store
+            .read(|db| {
+                Ok(db
+                    .query_row(sql, bind, |row| row.get::<_, String>(0))
+                    .optional()?
+                    .is_some())
+            })
+            .map_err(context::core)?;
+        if pending {
+            store.write(|db| {
+                if let Some(task) = db.query_row(sql, bind, |row| row.get::<_, String>(0)).optional()? {
+                    cortex_core::lifecycle::event_tx(db, &task, "SPRINT_PARALLEL_WRITER_RELEASED",
+                        json!({"batch_id":batch.batch_id, "sprint_id":batch.sprint_id, "draft_id":draft}))?;
+                }
+                Ok(())
+            }).map_err(context::core)?;
+        }
+    }
+    Ok(())
+}
+
+/// A mode change or owner pause can stop queue passes while its admitted
+/// tasks are still running. Reconcile release records when that project wakes.
+pub(crate) fn release_paused_parallel_writers(
+    store: &Store,
+    state: &Path,
+    project: &str,
+) -> Result<()> {
+    let ids = store.read(|db| {
+        let mut query = db.prepare(
+            "SELECT DISTINCT json_extract(a.payload_json,'$.sprint_id') FROM runtime_events a
+             JOIN workspace_executions x ON x.runtime_task_id=a.task_id
+             JOIN workspace_tasks d ON d.task_id=x.task_id AND d.execution_id=x.execution_id
+             JOIN runtime_tasks r ON r.task_id=a.task_id
+             WHERE d.project_id=?1 AND a.type='SPRINT_PARALLEL_ADMITTED' AND a.actor='runtime'
+               AND r.state IN ('COMPLETED','FAILED','CANCELLED')
+               AND NOT EXISTS(SELECT 1 FROM runtime_events b WHERE b.task_id=a.task_id
+                 AND b.type='SPRINT_PARALLEL_WRITER_RELEASED' AND b.actor='runtime'
+                 AND json_extract(b.payload_json,'$.batch_id')=json_extract(a.payload_json,'$.batch_id'))",
+        )?;
+        let ids = query.query_map([project], |row| row.get::<_, String>(0))?;
+        Ok(ids.collect::<std::result::Result<Vec<_>, _>>()?)
+    }).map_err(context::core)?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let _lock = settings::Lock::new(state, "machine.lock")?;
+    let saved = product(state, project)?;
+    for id in ids {
+        let Ok(index) = sprint_index(&saved, project, &id) else {
+            continue;
+        };
+        let sprint = &saved["sprints"][index];
+        if sprint["queueState"] != "running" || !queue_driven_mode(sprint) {
+            let snapshot = load(store, &saved, project, index, false)?;
+            release_parallel_writers(store, project, &snapshot)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn read_snapshot(
@@ -436,13 +596,15 @@ pub(crate) fn read_snapshot(
     let mut product = product(state, project)?;
     // Files given to the sprint reach members created without them; best effort.
     let _ = super::sprint_files::backfill(store, state, project, &mut product, sprint);
-    load(
+    let snapshot = load(
         store,
         &product,
         project,
         sprint_index(&product, project, sprint)?,
         false,
-    )
+    )?;
+    release_parallel_writers(store, project, &snapshot)?;
+    Ok(snapshot)
 }
 
 /// Called with machine.lock already held, on the same publication lane as the
@@ -453,7 +615,7 @@ pub(crate) fn check_start(
     project: &str,
     expected: &Expectation,
     task: &str,
-) -> CoreResult<()> {
+) -> CoreResult<Option<SprintParallelStart>> {
     let stale = || CoreError::Refused(STALE);
     let index = sprint_index(product, project, &expected.sprint_id).map_err(|_| stale())?;
     let sprint = &product["sprints"][index];
@@ -467,7 +629,11 @@ pub(crate) fn check_start(
     {
         return Err(stale());
     }
-    Ok(())
+    Ok(crate::native_driver::sprints::parallel_start(
+        &latest,
+        task,
+        store.key().checkout_root(),
+    ))
 }
 
 /// Compare a queue-only decision with the graph and Core facts it used.

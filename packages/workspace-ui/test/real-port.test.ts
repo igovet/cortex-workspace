@@ -1094,6 +1094,10 @@ describe("real port", () => {
       expect(await p.command(envelope({type:"create_sprint",projectId:"p",description:"Plan",attachments,runMode:"manual",checkout:{kind:"worktree"},settings:{model:"model",effort:"",mode:"guarded",language:"en"}}))).toMatchObject({ok:true,entityId:"sp"});
       // The planning model is not the tasks' model unless the owner picked it: tasks route by complexity.
       expect(asked.find(c => c.op === "product.sprint" && c.params?.action === "create")?.params).toMatchObject({attachments:refs,checkout:{kind:"worktree"},taskRoute:"automatic"});
+      const auto = { model: "unavailable-fallback", effort: "high", mode: "guarded", language: "en",
+        coordinator: { mode: "auto", strategy: "quality", adaptiveEscalation: false } } as const;
+      expect(await p.command(envelope({type:"create_sprint",projectId:"p",description:"Plan with Auto",runMode:"manual",settings:auto}, "sprint-auto"))).toMatchObject({ok:true});
+      expect(asked.filter(c => c.op === "product.sprint" && c.params?.action === "create").at(-1)?.params).toMatchObject({settings:auto});
       for (const payload of [{type:"plan_message",sprintId:"sp",text:"Look",attachments},{type:"answer_planning",sprintId:"sp",answer:"Use it",attachments}] as WorkspaceCommand[]) {
         expect(await p.command(envelope(payload))).toMatchObject({ok:true});
       }

@@ -385,12 +385,12 @@ fn report_entry(
     node: Option<&str>,
     role: Option<&str>,
 ) -> CoreResult<Value> {
-    let row: Option<(String, i64)> = db
+    let row: Option<(String, i64, String)> = db
         .query_row(
-            "SELECT e.title,e.size_bytes FROM reports r JOIN editions e ON e.report_id=r.id
+            "SELECT e.title,e.size_bytes,e.digest FROM reports r JOIN editions e ON e.report_id=r.id
              WHERE r.task_id=? AND r.id=? ORDER BY e.sequence DESC LIMIT 1",
             (task, report),
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     let mut entry = json!({"report_id":report});
@@ -401,8 +401,9 @@ fn report_entry(
         entry["role"] = json!(role.trim_start_matches("worker-"));
     }
     match row {
-        Some((title, bytes)) => {
+        Some((title, bytes, sha256)) => {
             entry["title"] = bounded(&title, 200);
+            entry["sha256"] = json!(sha256);
             entry["size_bytes"] = json!(bytes);
             entry["pages_at_most"] =
                 json!(((bytes + PAGE_CHARACTERS - 1) / PAGE_CHARACTERS).max(1));
@@ -469,6 +470,27 @@ pub fn predecessor_reports(db: &Connection, task: &str, node: &str) -> CoreResul
         .map(|d| serde_json::from_str(&d))
         .transpose()?
         .unwrap_or_default();
+    for source in std::iter::once(node).chain(deps.iter().map(String::as_str)) {
+        let Some(resume) =
+            crate::lifecycle::review::evidence_continuation(db, task, revision, source)?
+        else {
+            continue;
+        };
+        if let Some(report) = resume["previous_report"].as_str() {
+            out.push(report_entry(db, task, report, Some(source), None)?);
+        }
+        if source == node {
+            if let Some(report) = resume["review_report"].as_str() {
+                out.push(report_entry(
+                    db,
+                    task,
+                    report,
+                    resume["review"].as_str(),
+                    None,
+                )?);
+            }
+        }
+    }
     for dep in deps {
         let row: Option<(String, Option<String>, Option<String>)> = db
             .query_row(
@@ -493,7 +515,23 @@ pub fn predecessor_reports(db: &Connection, task: &str, node: &str) -> CoreResul
 /// Optional reports a review brief lists, newest first; the rest are counted.
 pub const OPTIONAL_REVIEW_REPORTS: usize = 24;
 /// How a reviewer uses the split, carried in its review packet.
-pub const REVIEW_READING_RULE: &str = "Read every predecessor_reports entry to its last page with read_report before result_submit; a review that has not is refused with the unread ids. optional_reports (earlier fix rounds and reviews, work without recorded writes, earlier plans) are context: read one only when it bears on what you judge. unavailable_reports cannot be read and are not required.";
+pub const REVIEW_READING_RULE: &str = "Read every predecessor_reports entry from its beginning with direct read_report calls. Follow each next_cursor through the final page. The first read_capsule review_coverage page shows outstanding reports and their saved continuation cursors. optional_reports are context. unavailable_reports cannot be read and are not required.";
+
+pub fn review_reports_for_assignment(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<Value> {
+    let node: Option<String> = db.query_row(
+        "SELECT n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision",
+        (task, assignment),
+        |r| r.get(0),
+    ).optional()?;
+    node.map(|node| review_reports(db, task, &node))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
 
 /// The predecessor reports of review node `review` (current revision), bounded to
 /// what that review judges.
@@ -535,6 +573,7 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
         wrote: bool,
         typed_output: bool,
         pending_replacement: bool,
+        continued_after: Option<String>,
     }
     let nodes: Vec<Node> = db
         .prepare(
@@ -549,7 +588,11 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
                   WHERE r.task_id=n.task_id AND r.id=json_extract(n.result_json,'$.report_ref')
                     AND json_extract(a.value,'$.kind') IN ('json','markdown')),
                 EXISTS(SELECT 1 FROM json_each(n.result_json,'$.checks') c
-                  WHERE json_extract(c.value,'$.replacement_review.status')='pending')
+                  WHERE json_extract(c.value,'$.replacement_review.status')='pending'),
+                (SELECT json_extract(e.payload_json,'$.review') FROM runtime_events e
+                 WHERE e.task_id=n.task_id AND e.type='REVIEW_EVIDENCE_RETURNED' AND e.actor='runtime'
+                   AND json_extract(e.payload_json,'$.revision')=n.revision
+                   AND json_extract(e.payload_json,'$.node')=n.node_id ORDER BY e.id DESC LIMIT 1)
              FROM runtime_nodes n WHERE n.task_id=? AND n.revision=? AND n.rowid!=?
              AND json_type(n.result_json,'$.report_ref')='text' ORDER BY n.rowid",
         )?
@@ -564,6 +607,7 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
                 wrote: r.get(6)?,
                 typed_output: r.get(7)?,
                 pending_replacement: r.get(8)?,
+                continued_after: r.get(9)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?
@@ -581,7 +625,12 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
     let after = previous.map_or(i64::MIN, |p| p.row);
     let round: Vec<&Node> = nodes
         .iter()
-        .filter(|n| n.stage == "execution" && n.row > after)
+        .filter(|n| {
+            n.stage == "execution"
+                && (n.row > after
+                    || previous
+                        .is_some_and(|p| n.continued_after.as_deref() == Some(p.id.as_str())))
+        })
         .collect();
     let mut chosen: Vec<&Node> = if previous.is_some() || !round.iter().any(|n| n.wrote) {
         round.clone()
@@ -630,6 +679,45 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
     }
     let mut optional = Vec::new();
     let mut more = 0usize;
+    // The follow-up supplies observations alongside the original result. In
+    // particular, any typed output the original still owns stays required.
+    let mut retained = db.prepare(
+        "SELECT json_extract(e.payload_json,'$.node'),json_extract(e.payload_json,'$.previous_report'),
+                EXISTS(SELECT 1 FROM editions d JOIN report_provenance p ON p.edition_sequence=d.sequence
+                  JOIN json_each(p.artifacts) a
+                  WHERE d.report_id=json_extract(e.payload_json,'$.previous_report')
+                    AND d.digest=json_extract(e.payload_json,'$.previous_result.report_digest')
+                    AND json_extract(a.value,'$.kind') IN ('json','markdown'))
+                  OR EXISTS(SELECT 1 FROM json_each(e.payload_json,'$.previous_result.checks') c
+                      WHERE json_extract(c.value,'$.replacement_review.status')='pending')
+         FROM runtime_events e WHERE e.task_id=? AND e.type='REVIEW_EVIDENCE_RETURNED' AND e.actor='runtime'
+           AND json_extract(e.payload_json,'$.revision')=?
+           AND json_type(e.payload_json,'$.previous_report')='text' ORDER BY e.id DESC",
+    )?;
+    for row in retained.query_map((task, revision), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (node, report, must_read) = row?;
+        if !deps.contains(&node) || !seen.insert(report.clone()) {
+            continue;
+        }
+        let mut entry = report_entry(db, task, &report, Some(&node), None)?;
+        entry["page_characters"] = json!(PAGE_CHARACTERS);
+        if must_read && entry["availability"] == "unavailable" {
+            unavailable.push(entry);
+        } else if must_read {
+            required.push(entry);
+        } else if optional.len() < OPTIONAL_REVIEW_REPORTS {
+            entry["why_optional"] = json!("continued_result");
+            optional.push(entry);
+        } else {
+            more += 1;
+        }
+    }
     for n in nodes.iter().rev() {
         if !seen.insert(n.report.clone()) {
             continue;
@@ -667,6 +755,7 @@ pub fn review_reports(db: &Connection, task: &str, review: &str) -> CoreResult<V
                     wrote: false,
                     typed_output: false,
                     pending_replacement: false,
+                    continued_after: None,
                 })
             },
         )?

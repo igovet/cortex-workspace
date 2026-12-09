@@ -362,7 +362,7 @@ impl FirstRun {
                 "credential_ref": {"kind": "engine_native_dir", "path": native, "owned": false},
                 "approved_fingerprint": fingerprint,
                 "state": native_login_marker(engine, &native), "qualified": true,
-                "created_at": now, "updated_at": now, "max_concurrent_sessions": 4,
+                "created_at": now, "updated_at": now, "max_concurrent_sessions": 64,
             }));
                 let text = state.to_json()?;
                 if bytes.as_deref() != Some(text.as_bytes()) {

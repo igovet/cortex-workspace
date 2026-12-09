@@ -5,8 +5,7 @@
 //! pulses or no transition. Motion is reduced when either of the two portal
 //! settings asks for it.
 
-use crate::{set_reduced_motion, ConceptEWindow};
-use slint::ComponentHandle;
+use crate::{set_reduced_motion, KitHost};
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
@@ -25,8 +24,8 @@ pub fn reduced_from_enable_animations(enabled: bool) -> bool {
 /// first observation misses the deadline, it can still reach the live window,
 /// just like any subsequent observation. The source should stop if publishing
 /// returns `false` because the event loop no longer accepts updates.
-pub fn apply_and_watch_from(
-    window: &ConceptEWindow,
+pub fn apply_and_watch_from<W: KitHost>(
+    window: &W,
     budget: Duration,
     source: impl FnOnce(&mut dyn FnMut(Option<bool>) -> bool) + Send + 'static,
 ) {
@@ -64,7 +63,7 @@ pub use portal::{apply_and_watch, read_portal, FALLBACK_KEY, FALLBACK_NAMESPACE,
 #[cfg(feature = "portal")]
 mod portal {
     use super::{apply_and_watch_from, reduced_from_enable_animations, STARTUP_BUDGET};
-    use crate::ConceptEWindow;
+    use crate::KitHost;
     use futures_lite::{future, Stream, StreamExt};
     use std::{
         future::{poll_fn, Future},
@@ -139,7 +138,7 @@ mod portal {
     }
 
     /// Apply the portal preference and keep watching it for the desktop window.
-    pub fn apply_and_watch(window: &ConceptEWindow) {
+    pub fn apply_and_watch(window: &impl KitHost) {
         apply_and_watch_from(window, STARTUP_BUDGET, |publish| {
             let _ = future::block_on(async {
                 let connection = Connection::session().await?;

@@ -49,12 +49,24 @@ pub fn strategy_for(count: i64) -> &'static str {
 /// The coordinator instruction for one rung of the ladder.
 pub fn strategy_instruction(strategy: &str) -> &'static str {
     match strategy {
-        "escalate_route" => "Change approach: the runtime now routes workers on escalated routes (a stronger model, preferably the other engine than the failed attempt). Plan the repair so that it does not repeat the failed steps unchanged.",
-        "consult" => "Change approach: the runtime adds a senior consultant to the next plan. Follow its advice; do not repeat an approach that already failed.",
-        "reassign" => "Change approach: give the failed work to a different role able to do it, or decompose it differently (smaller, independently checkable steps). Do not assign the same objective to the same role again.",
-        "ask_owner" => "A decision only the owner can make blocks the work. Call user_question_request now with one question and concrete options; do not plan, retry or escalate the blocked work before the owner answers.",
-        "retry_unblocked" => "The access or service that blocked this work is available again. Retry the blocked work with a fresh plan; do not change an approach that failed only because of it.",
-        _ => "Repair the recorded failure with a fresh plan. Read the cited reports first and change what failed.",
+        "escalate_route" => {
+            "Change approach: the runtime now routes workers on escalated routes (a stronger model, preferably the other engine than the failed attempt). Plan the repair so that it does not repeat the failed steps unchanged."
+        }
+        "consult" => {
+            "Change approach: the runtime adds a senior consultant to the next plan. Follow its advice; do not repeat an approach that already failed."
+        }
+        "reassign" => {
+            "Change approach: give the failed work to a different role able to do it, or decompose it differently (smaller, independently checkable steps). Do not assign the same objective to the same role again."
+        }
+        "ask_owner" => {
+            "A decision only the owner can make blocks the work. Call user_question_request now with one question and concrete options; do not plan, retry or escalate the blocked work before the owner answers."
+        }
+        "retry_unblocked" => {
+            "The access or service that blocked this work is available again. Retry the blocked work with a fresh plan; do not change an approach that failed only because of it."
+        }
+        _ => {
+            "Repair the recorded failure with a fresh plan. Read the cited reports first and change what failed."
+        }
     }
 }
 
@@ -409,7 +421,11 @@ pub(super) fn owed_failed_checks(db: &Connection, task: &str) -> CoreResult<Vec<
     let since = crate::workspace::control::owner_rework_event(db, task)?.unwrap_or(0);
     let mut stmt = db.prepare(
         "SELECT c.value FROM runtime_events e, json_each(e.payload_json,'$.commands') c
-         WHERE e.task_id=?1 AND e.type='VERIFICATION_FAILED' AND e.id>?2 ORDER BY e.id, c.key",
+         WHERE e.task_id=?1 AND e.type='VERIFICATION_FAILED' AND e.id>?2
+           AND NOT EXISTS(SELECT 1 FROM runtime_events r, json_each(r.payload_json,'$.retired_verification') retired
+              WHERE r.task_id=e.task_id AND r.actor='runtime' AND r.type='OWNER_SCOPE_REDUCTION_APPLIED'
+              AND r.id>e.id AND retired.value=c.value)
+         ORDER BY e.id, c.key",
     )?;
     let rows = stmt
         .query_map((task, since), |r| r.get::<_, String>(0))?
@@ -1025,6 +1041,7 @@ fn disclosable_review(
     let result: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
     if status != "completed"
         || result["verdict"] != "INCOMPLETE"
+        || result["review_binding"] == super::review::UNSTABLE_HANDOFF
         || super::sprint_planning::is_plan_review(&node)
     {
         return Ok(None);
@@ -1089,6 +1106,19 @@ fn disclose_review_tx(
     Ok(limits)
 }
 
+/// A retry stop cannot discard a wait that is still owned by a live or unknown
+/// session. The driver follows this blocker until the wait clears.
+pub const RETRY_LIMIT_WAIT: &str = "worker_retry_limit_waiting_for_delivery";
+
+pub fn retry_limit_waiting(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_tasks WHERE task_id=? AND blocker=?
+          AND state IN ('EXECUTING','REVIEWING'))",
+        (task, RETRY_LIMIT_WAIT),
+        |row| row.get(0),
+    )?)
+}
+
 /// Records a stop as a continuation on the strategy ladder and fences the old
 /// revision. The runtime resumes its own waits, except when it records a runtime
 /// loop question for the owner.
@@ -1116,9 +1146,30 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         return Ok(TaskState::Recovering);
     }
     let (state, revision) = domain::task_tx(db, task)?;
-    if state == TaskState::WaitingUser || waits::holds_automatic_continuation(db, task)? {
-        // A real user/access decision is already pending. Preserve its exact wait.
+    if state == TaskState::WaitingUser {
         return Ok(state);
+    }
+    // A failed retry transaction can roll back its wait cleanup. Reconcile the
+    // old command delivery in the stop transaction, before it can hold the
+    // continuation. The command receipt itself is still a separate resume fence.
+    if reason == "worker_retry_limit" {
+        waits::retire_terminated_command_deliveries_tx(db, task)?;
+    }
+    if waits::holds_automatic_continuation(db, task)? {
+        // Preserve live waits and real decisions.
+        if reason == "worker_retry_limit"
+            && matches!(state, TaskState::Executing | TaskState::Reviewing)
+            && !retry_limit_waiting(db, task)?
+        {
+            domain::state_tx(db, task, state, Some(RETRY_LIMIT_WAIT))?;
+        }
+        return Ok(state);
+    }
+    if reason == "worker_retry_limit" {
+        db.execute(
+            "UPDATE runtime_tasks SET blocker=NULL WHERE task_id=? AND blocker=?",
+            (task, RETRY_LIMIT_WAIT),
+        )?;
     }
     if reason == STORAGE_HELD_REASON {
         // A store error inside a runtime transition says nothing about the work and is
@@ -1160,9 +1211,13 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         let ru = domain::task_language_tx(db, task)? == "ru";
         let name = task_name(db, task)?;
         let text = if ru {
-            format!("Задача «{name}» остановлена: наблюдение проекта превысило лимит путей. Подтверждённых остановок драйвера: {observed}. Уточните область проекта, выберите повторную проверку или разрешите настройку Git: Cortex сам выполнит её один раз.")
+            format!(
+                "Задача «{name}» остановлена: наблюдение проекта превысило лимит путей. Подтверждённых остановок драйвера: {observed}. Уточните область проекта, выберите повторную проверку или разрешите настройку Git: Cortex сам выполнит её один раз."
+            )
         } else {
-            format!("Task \"{name}\" stopped because project observation exceeded the path limit. Confirmed driver stops: {observed}. Narrow the project scope, choose a single retry, or authorize the Git setup, which Cortex runs itself once.")
+            format!(
+                "Task \"{name}\" stopped because project observation exceeded the path limit. Confirmed driver stops: {observed}. Narrow the project scope, choose a single retry, or authorize the Git setup, which Cortex runs itself once."
+            )
         };
         let attempt = question_attempt(db, task, &history.key)?;
         details["path_observation"] = json!({"reason":reason,"driver_stops":observed});
@@ -1486,9 +1541,13 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
             let name = task_name(db, task)?;
             let failure = domain::owner_readable_blocker(reason, ru);
             let text = if ru {
-                format!("Задача «{name}»: {failure}. Это шестая серия одинаковых прерываний без продвижения. Автоматические повторы приостановлены. Как продолжить?")
+                format!(
+                    "Задача «{name}»: {failure}. Это шестая серия одинаковых прерываний без продвижения. Автоматические повторы приостановлены. Как продолжить?"
+                )
             } else {
-                format!("Task \"{name}\": {failure}. This is the sixth series of identical interruptions without progress. Automatic retries are paused. How should it continue?")
+                format!(
+                    "Task \"{name}\": {failure}. This is the sixth series of identical interruptions without progress. Automatic retries are paused. How should it continue?"
+                )
             };
             let attempt = question_attempt(db, task, &history.key)?;
             return runtime_question_tx(
@@ -1538,7 +1597,9 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
     details["strategy"] = json!(strategy);
     let instruction = strategy_instruction(strategy);
     details["instruction"] = if reason == "goal_not_met" {
-        json!(format!("{instruction} Use the independent review's undelivered outcomes to change the plan. Tie the next work to evidence that will demonstrate delivery of those outcomes."))
+        json!(format!(
+            "{instruction} Use the independent review's undelivered outcomes to change the plan. Tie the next work to evidence that will demonstrate delivery of those outcomes."
+        ))
     } else {
         json!(instruction)
     };
@@ -1789,9 +1850,13 @@ pub(super) fn loop_question_tx(
         }
     }
     let text = if ru {
-        format!("Задача «{name}»: {failure}{detail}. Лимит восстановления исчерпан.{recovery}{work} Как продолжить? Вопрос №{attempt}.")
+        format!(
+            "Задача «{name}»: {failure}{detail}. Лимит восстановления исчерпан.{recovery}{work} Как продолжить? Вопрос №{attempt}."
+        )
     } else {
-        format!("Task \"{name}\": {failure}{detail}. The recovery limit was reached.{recovery}{work} How should it continue? Question {attempt}.")
+        format!(
+            "Task \"{name}\": {failure}{detail}. The recovery limit was reached.{recovery}{work} How should it continue? Question {attempt}."
+        )
     };
     runtime_question_tx(
         db, task, revision, reason, history, items, details, &text, attempt, ru,
@@ -1892,9 +1957,13 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
     let ru = domain::task_language_tx(db, task)? == "ru";
     let name = task_name(db, task)?;
     let text = if ru {
-        format!("Задача «{name}» ещё не выполнена: после двух ходов координатора нет ни принятого плана, ни результата. Автоматические повторы приостановлены. Добавьте недостающие сведения или выберите, как продолжить.")
+        format!(
+            "Задача «{name}» ещё не выполнена: после двух ходов координатора нет ни принятого плана, ни результата. Автоматические повторы приостановлены. Добавьте недостающие сведения или выберите, как продолжить."
+        )
     } else {
-        format!("Task \"{name}\" is still incomplete: two coordinator turns ended without an accepted plan or result. Automatic retries are paused. Add missing information or choose how to continue.")
+        format!(
+            "Task \"{name}\" is still incomplete: two coordinator turns ended without an accepted plan or result. Automatic retries are paused. Add missing information or choose how to continue."
+        )
     };
     runtime_question_tx(
         db,
@@ -1925,9 +1994,13 @@ pub(crate) fn replan_limit_question_tx(
     let history = super::loop_guard::history(db, task, &key, false)?;
     let ru = domain::task_language_tx(db, task)? == "ru";
     let text = if ru {
-        format!("Наблюдалось {observed} подтверждённых failed handoff в текущей цепочке без принятого результата или проверки заблокированного узла. Runtime не подтверждает, что все стратегии были испробованы. Предоставьте новые факты или выберите дальнейшее действие.")
+        format!(
+            "Наблюдалось {observed} подтверждённых failed handoff в текущей цепочке без принятого результата или проверки заблокированного узла. Runtime не подтверждает, что все стратегии были испробованы. Предоставьте новые факты или выберите дальнейшее действие."
+        )
     } else {
-        format!("Observed {observed} confirmed failed handoffs in the current chain without an accepted result or check for the blocked node. The runtime has not established that every strategy was tried. Provide new facts or choose how to continue.")
+        format!(
+            "Observed {observed} confirmed failed handoffs in the current chain without an accepted result or check for the blocked node. The runtime has not established that every strategy was tried. Provide new facts or choose how to continue."
+        )
     };
     let state = runtime_question_tx(
         db,
@@ -2054,10 +2127,7 @@ pub(crate) fn runtime_question_tx(
         "resume_state":"RECOVERING","revision":revision,"blocker":reason,
         "runtime_loop":{"key":history.key,"attempt":attempt,"continuation_event":id,"stop":reason},"asked_by":"runtime"});
     // The work-level description and its report targets, when the stop has them.
-    if let (Some(payload), Some(notice)) = (
-        requested.as_object_mut(),
-        details_notice.as_object(),
-    ) {
+    if let (Some(payload), Some(notice)) = (requested.as_object_mut(), details_notice.as_object()) {
         for key in ["headline", "explanation", "targets"] {
             if let Some(value) = notice.get(key) {
                 payload.insert(key.into(), value.clone());
@@ -2215,10 +2285,14 @@ fn apply_loop_answer(evidence: &mut Value, answer: Option<(String, i64)>) -> Vec
         Some(_) if evidence["reason"] == "verifier_environment" => format!(
             "{instruction} The runtime's verification command {} kept failing in the verifier's environment ({}), not in the work. {}",
             evidence["verification_environment"]["argv"],
-            evidence["verification_environment"]["reason"].as_str().unwrap_or("environment"),
+            evidence["verification_environment"]["reason"]
+                .as_str()
+                .unwrap_or("environment"),
             match choice {
-                "accept_unverified" => "Submit the remaining verification with verification_submit, without that command (an empty list when the owner accepted every command of the plan).",
-                "other_approach" => "Submit a verification procedure the verifier can run (for example without a service its sandbox cannot reach) with verification_submit.",
+                "accept_unverified" =>
+                    "Submit the remaining verification with verification_submit, without that command (an empty list when the owner accepted every command of the plan).",
+                "other_approach" =>
+                    "Submit a verification procedure the verifier can run (for example without a service its sandbox cannot reach) with verification_submit.",
                 _ => "Submit the same verification again with verification_submit.",
             }
         ),
@@ -2307,9 +2381,13 @@ fn record_loop_answer_tx(db: &Transaction<'_>, task: &str, evidence: &Value) -> 
         let question = evidence["owner_question"].as_str().unwrap_or("");
         let ru = domain::task_language_tx(db, task)? == "ru";
         let blocker = if ru {
-            format!("Владелец принял повторяющийся сбой без проверки после исчерпания лимита восстановления (вопрос {question}).")
+            format!(
+                "Владелец принял повторяющийся сбой без проверки после исчерпания лимита восстановления (вопрос {question})."
+            )
         } else {
-            format!("The owner accepted this repeated failure without verification after the recovery limit was reached (question {question}).")
+            format!(
+                "The owner accepted this repeated failure without verification after the recovery limit was reached (question {question})."
+            )
         };
         let limit = json!({"name":name.chars().take(200).collect::<String>(),"outcome":"unverified",
             "blocker":blocker,"source":"runtime"});

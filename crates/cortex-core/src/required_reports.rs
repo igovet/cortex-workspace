@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, ops::Range};
 
-pub(crate) fn validate(node: &Value) -> CoreResult<()> {
+pub(crate) fn validate(node: &Value, node_index: usize) -> CoreResult<()> {
     let Some(required) = node.get("required_reports") else {
         return Ok(());
     };
@@ -13,17 +13,23 @@ pub(crate) fn validate(node: &Value) -> CoreResult<()> {
         .filter(|v| !v.is_empty() && v.len() <= 8)
         .ok_or(CoreError::Refused("invalid_required_reports"))?;
     let mut seen = BTreeSet::new();
-    for entry in entries {
+    for (entry_index, entry) in entries.iter().enumerate() {
         let fields = entry
             .as_object()
             .ok_or(CoreError::Refused("invalid_required_reports"))?;
         let valid = if let Some(source) = entry["from_node"].as_str() {
+            if !node["dependencies"]
+                .as_array()
+                .is_some_and(|deps| deps.iter().any(|v| v == source))
+            {
+                return Err(CoreError::IndirectRequiredReport {
+                    node: node_index,
+                    entry: entry_index,
+                });
+            }
             fields
                 .keys()
                 .all(|k| matches!(k.as_str(), "from_node" | "section"))
-                && node["dependencies"]
-                    .as_array()
-                    .is_some_and(|deps| deps.iter().any(|v| v == source))
         } else {
             fields
                 .keys()
@@ -166,6 +172,7 @@ pub fn for_assignment(db: &Connection, task: &str, assignment: &str) -> CoreResu
 pub struct ReadCoverage {
     pub complete: bool,
     pub missing: Vec<Range<u64>>,
+    pub next_cursor: Option<String>,
 }
 
 /// Match receipts from the current channel and attempt. Whole reports retain
@@ -188,7 +195,7 @@ pub fn read_coverage(
     )?;
     let mut rows = statement.query((
         task,
-        required["binding_event"].as_i64(),
+        required["binding_event"].as_i64().unwrap_or(0),
         assignment,
         channel,
         attempt,
@@ -199,13 +206,12 @@ pub fn read_coverage(
         .as_u64()
         .zip(required["section"]["end"].as_u64());
     let mut ranges = Vec::new();
-    let mut linked_end = 0;
-    let mut cursors = BTreeSet::new();
+    let mut whole_pages = Vec::new();
     let mut count = 0;
     while let Some(row) = rows.next()? {
         count += 1;
         if count > 10000 {
-            return refuse("required_report_read_limit");
+            break;
         }
         let raw: String = row.get(0)?;
         let page: Value = serde_json::from_str(&raw)?;
@@ -226,24 +232,46 @@ pub fn read_coverage(
                 ranges.push((start, end));
             }
         } else {
-            let linked = match page["cursor"].as_str() {
-                Some(cursor) => cursors.contains(&(cursor.to_owned(), start, total)),
-                None => start == 0,
-            };
-            if linked {
-                if let Some(next) = page["next_cursor"].as_str() {
-                    cursors.insert((next.to_owned(), end, total));
-                    if end < total {
-                        linked_end = linked_end.max(end);
-                    }
-                } else if end == total {
-                    return Ok(ReadCoverage {
-                        complete: true,
-                        missing: Vec::new(),
-                    });
+            whole_pages.push((
+                start,
+                end,
+                total,
+                page["cursor"].as_str().map(str::to_owned),
+                page["next_cursor"].as_str().map(str::to_owned),
+            ));
+        }
+    }
+
+    // A deduplicated continuation may have been recorded before its predecessor.
+    // Valid pages advance strictly, so sorting by start visits every possible
+    // predecessor before the page it links to, regardless of insertion order.
+    whole_pages.sort_unstable_by_key(|page| page.0);
+    let mut linked_end = 0;
+    let mut resume_cursor = None;
+    let mut cursors = BTreeSet::new();
+    for (start, end, total, cursor, next_cursor) in whole_pages {
+        let linked = match cursor {
+            Some(cursor) => cursors.contains(&(cursor, start, total)),
+            None => start == 0,
+        };
+        if linked {
+            if let Some(next) = next_cursor {
+                if end < total && end > linked_end {
+                    linked_end = end;
+                    resume_cursor = Some(next.clone());
                 }
+                cursors.insert((next, end, total));
+            } else if end == total {
+                return Ok(ReadCoverage {
+                    complete: true,
+                    missing: Vec::new(),
+                    next_cursor: None,
+                });
             }
         }
+    }
+    if count > 10000 {
+        return refuse("required_report_read_limit");
     }
     if let Some((mut covered, required_end)) = section {
         ranges.sort_unstable();
@@ -263,6 +291,7 @@ pub fn read_coverage(
         return Ok(ReadCoverage {
             complete: missing.is_empty(),
             missing,
+            next_cursor: None,
         });
     }
     let missing = verified_total
@@ -273,5 +302,6 @@ pub fn read_coverage(
     Ok(ReadCoverage {
         complete: false,
         missing,
+        next_cursor: resume_cursor,
     })
 }

@@ -6,6 +6,12 @@ rust-version.workspace = true
 publish.workspace = true
 description = "Native Slint desktop client for Cortex Workspace."
 
+# The shell and its view model are a library so tests, examples and the screen-check
+# harness construct the same window the app shows.
+[lib]
+name = "cortex_workspace_slint_desktop"
+path = "src/lib.rs"
+
 [[bin]]
 name = "cortex-workspace-slint-desktop"
 path = "src/main.rs"
@@ -21,6 +27,7 @@ portal = ["workspace-slint-ui/portal"]
 [dependencies]
 workspace-client-core = { path = "../../crates/workspace-client-core", default-features = false, features = ["local"] }
 workspace-slint-ui = { path = "../../crates/workspace-slint-ui" }
+serde_json = "=1.0.154"
 slint = { workspace = true, features = [
     "std",
     "compat-1-2",
@@ -35,7 +42,8 @@ slint = { workspace = true, features = [
 
 [dev-dependencies]
 i-slint-backend-testing = { workspace = true }
-serde_json = "=1.0.154"
+png = "=0.18.1"
+sha2 = "=0.10.9"
 tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "sync", "macros", "time"] }
 workspace-client = { path = "../../crates/workspace-client" }

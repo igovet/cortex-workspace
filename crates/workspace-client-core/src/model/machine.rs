@@ -45,7 +45,8 @@ pub struct Capabilities {
 pub struct MachineFacts {
     pub version: Option<String>,
     pub last_confirmed_at: Option<String>,
-    pub disk_mb: Option<u64>,
+    /// The service reports fractional MiB, and may send a whole number.
+    pub disk_mb: Option<serde_json::Number>,
     pub gh_available: Option<bool>,
     pub default_worktree_root: Option<String>,
     pub retention_days: Option<u64>,

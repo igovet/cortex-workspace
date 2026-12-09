@@ -10,6 +10,30 @@ pub fn is_private_home(path: &std::path::Path) -> bool {
             .is_some_and(|name| name.as_encoded_bytes().starts_with(b"cw-test-home-"))
 }
 
+/// Keep the executable's writable descriptor out of the multithreaded test
+/// process. A sibling test can fork while that descriptor is open and retain
+/// it until exec, even with CLOEXEC, making the fixture temporarily ETXTBSY.
+pub fn write_fixture_program(path: &std::path::Path, script: &str) {
+    use std::{
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        process::{Command, Stdio},
+    };
+
+    let mut writer = Command::new("/usr/bin/tee")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("start executable fixture writer");
+    let written = writer.stdin.take().unwrap().write_all(script.as_bytes());
+    let status = writer.wait().expect("wait for executable fixture writer");
+    written.expect("write executable fixture");
+    assert!(status.success(), "executable fixture writer: {status}");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .expect("mark fixture executable");
+}
+
 extern "C" fn private_home() {
     // Only the cargo-run test process itself. A peer the test starts with a cleared
     // environment is not cargo-run; one that inherits keeps its parent's private home.

@@ -104,11 +104,14 @@ A null next cursor marks the final page. Each direct read produces an exact rece
 An oversized page requests a smaller limit. Reads on another channel, skipped
 page chains and incomplete ranges do not satisfy the requirement.
 
-`result_submit` returns `required_reports_unread` with the outstanding
-character ranges before publishing a result. For a whole report, the worker
-continues from the last linked page's cursor and can reuse the pages already
-read on that attempt. For a required section, the worker fills its missing
-ranges. A replacement attempt reads the material on its own channel.
+The worker receives an observation of outstanding required reads with the
+assignment. Refresh it in `read_capsule` under `result_preflight.required_reports`.
+For a whole report, use the saved `next_cursor`, or start at the beginning
+when no linked page exists. For a section, fill the listed character ranges
+and refresh for any further gaps. Satisfied requirements disappear while their
+report binding and attempt remain valid. A replacement attempt reads the
+material on its own channel. The same outstanding reads produce
+`required_reports_unread` if a submission is attempted before they are complete.
 The runtime rechecks the immutable bytes on submission. If an exact input is
 unavailable, the worker can report the blocker through its question route.
 Other reports remain available for selective reading.
@@ -135,6 +138,15 @@ requirement revisions and attempt identity so stale evidence can be invalidated
 without rewriting the original report.
 
 A worker can also use `read_report` with the exact ID of a published report bound as an input to its current sprint task revision. Each page uses the verified producer report and its bound digest. Reopening the producer or changing the binding invalidates that access.
+
+Whole-report requirements use a chain of continuation cursors from the
+beginning. A positioned read can cover a required section. A whole-report refusal
+identifies where the cursor chain stops and explains how to recover the cursor.
+Late receipt of a correct predecessor page connects already-recorded successor pages.
+
+When citing command evidence, include a bounded summary in the published
+report. A reader can see that summary through `read_report`. A raw output ID
+can be paged with `read_large_output` only within the authorized output scope.
 
 ### Reports from related Workspace items
 

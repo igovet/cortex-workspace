@@ -163,8 +163,8 @@ async fn read_capsule(server: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 // Use the authenticated relay supplied to this session, not the server process directly.
-async fn terminal_fixture_call(server: &Value, params: Value) -> Value {
-    let mut child = tokio::process::Command::new(server["command"].as_str().unwrap())
+fn fixture_relay(server: &Value) -> tokio::process::Child {
+    tokio::process::Command::new(server["command"].as_str().unwrap())
         .args(
             server["args"]
                 .as_array()
@@ -176,7 +176,11 @@ async fn terminal_fixture_call(server: &Value, params: Value) -> Value {
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+async fn terminal_fixture_call(server: &Value, params: Value) -> Value {
+    let mut child = fixture_relay(server);
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     wire::write_frame(
@@ -193,6 +197,64 @@ async fn terminal_fixture_call(server: &Value, params: Value) -> Value {
     child.kill().await.unwrap();
     reply["result"].clone()
 }
+async fn bundled_mcp_catalogue(entry: &Value) {
+    let mut child = tokio::process::Command::new(entry["command"].as_str().unwrap())
+        .args(
+            entry["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| arg.as_str().unwrap()),
+        )
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-06-18","capabilities":{},
+            "clientInfo":{"name":"bundled-mcp-fixture","version":"1"}
+        }}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+            "name":"list_projects","arguments":{"format":"json"}
+        }}),
+    ] {
+        wire::write_frame(&mut input, &request).await.unwrap();
+        if request.get("id").is_none() {
+            continue;
+        }
+        let reply = wire::read_frame(&mut output).await.unwrap().unwrap();
+        assert_eq!(reply["id"], request["id"]);
+        assert!(reply.get("error").is_none(), "{reply}");
+        let result = &reply["result"];
+        match request["method"].as_str().unwrap() {
+            "initialize" => {
+                assert_eq!(result["serverInfo"]["name"], "codebase-memory-mcp");
+                assert_eq!(result["serverInfo"]["version"], "0.12.1");
+            }
+            "tools/list" => {
+                let tools = result["tools"].as_array().unwrap();
+                assert!(tools.iter().any(|tool| tool["name"] == "list_projects"));
+            }
+            "tools/call" => {
+                assert_ne!(result["isError"], true, "{reply}");
+                let catalogue: Value =
+                    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(catalogue["total"], 0, "{catalogue}");
+                assert_eq!(catalogue["projects"], json!([]), "{catalogue}");
+            }
+            _ => unreachable!(),
+        }
+    }
+    drop(input);
+    child.kill().await.unwrap();
+}
+
 const STAGE_STEERING_TEXT: &str = "Сделай только для stage";
 const STAGE_STEERING_OBJECTIVE: &str = "Write the stage-only value to stage.txt";
 const STAGE_STEERING_ORIGINAL: &str = "Write the default value to stage.txt";
@@ -712,11 +774,15 @@ pub async fn main() {
             String::new()
         }
     });
-    if mode.starts_with('/') {
+    // The installed gate points at the real packaged adapter entry so Cortex
+    // prepares its normal Codex launcher. This test peer consumes the handoff.
+    let installed_codex = mode.ends_with("/@agentclientprotocol/codex-acp/dist/index.js");
+    if mode.starts_with('/') && !installed_codex {
         let relayed = cortex_engine::broker::relay(std::path::Path::new(&mode)).await;
         // Like the shipped relay: end the process, never wait on the blocking stdin read.
         std::process::exit(i32::from(relayed.is_err()));
     }
+    let mode = if installed_codex { "desktop-auto".into() } else { mode };
     let _scope_descendant = (mode == "scope-group-fixture").then(|| {
         std::process::Command::new("/bin/sleep")
             .arg("120")
@@ -761,6 +827,7 @@ pub async fn main() {
     let mut count = 0;
     let mut permissions: HashMap<String, (Value, String)> = HashMap::new();
     let mut held = HashMap::new();
+    let mut review_read_resume = HashMap::<String, u64>::new();
     let mut prompts = HashMap::<String, usize>::new();
     // `desktop-auto` infers a session's role from its first prompt only. Later prompts of that
     // session (an owner answer or steering text delivered as the whole prompt tail) carry no
@@ -1128,6 +1195,78 @@ pub async fn main() {
                     }
                 }
                 let raw = r["params"]["prompt"][0]["text"].as_str().unwrap_or("");
+                if mode == "native-host" {
+                    let request = raw.rsplit_once("\n\n").map_or(raw, |(_, tail)| tail);
+                    let review_offset = if request.starts_with("The previous turn reached the review read budget") {
+                        let offset = review_read_resume.remove(&sid);
+                        if let Some(offset) = offset {
+                            let coverage = terminal_fixture_call(&servers[&sid], json!({
+                                "name":"read_capsule","arguments":{"review_coverage":true}
+                            })).await;
+                            assert_eq!(coverage["structuredContent"]["files"][0]["resume_project_read"],
+                                json!({"path":"review-budget.txt","offset":offset}), "{coverage}");
+                        }
+                        offset
+                    } else {
+                        (request == "fixture-review-read-budget").then_some(1)
+                    };
+                    if let Some(mut offset) = review_offset {
+                        let mut relay = fixture_relay(&servers[&sid]);
+                        let mut relay_in = relay.stdin.take().unwrap();
+                        let mut relay_out = BufReader::new(relay.stdout.take().unwrap());
+                        loop {
+                            wire::write_frame(&mut relay_in, &json!({"jsonrpc":"2.0","id":offset,"method":"tools/call",
+                                "params":{"name":"project_read","arguments":{"path":"review-budget.txt","offset":offset,"limit":1}}
+                            })).await.unwrap();
+                            let frame = wire::read_frame(&mut relay_out).await.unwrap().unwrap();
+                            assert_eq!(frame["id"], offset);
+                            assert!(frame.get("error").is_none(), "{frame}");
+                            let reply = &frame["result"];
+                            if reply["isError"] == true {
+                                assert_eq!(reply["structuredContent"]["code"], "review_read_budget");
+                                assert_eq!(offset, 2001);
+                                review_read_resume.insert(sid.clone(), offset);
+                                held.insert(sid.clone(), id.clone());
+                                break;
+                            }
+                            let Some(next) = reply["structuredContent"]["next_offset"].as_u64() else {
+                                assert_eq!(reply["structuredContent"]["read_coverage_complete"], true);
+                                wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                                break;
+                            };
+                            assert_eq!(next, offset + 1);
+                            offset = next;
+                        }
+                        relay.kill().await.unwrap();
+                        continue;
+                    }
+                    if let Some(event) = request.strip_prefix("fixture-review-compact:") {
+                        wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,
+                            "update":{"sessionUpdate":"tool_call_update","toolCallId":event,"title":"Fixture compaction",
+                                "status":"completed","_meta":{"contextCompaction":{"version":1}}}}})).await.unwrap();
+                        wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                        continue;
+                    }
+                    if let Some(probe) = request.strip_prefix("fixture-review-capsule:") {
+                        let expect: Value = serde_json::from_str(probe).unwrap();
+                        let capsule = raw.lines().find(|line| line.starts_with('{')).unwrap();
+                        assert!(capsule.chars().count() < expect["limit"].as_u64().unwrap() as usize);
+                        if let Some(contains) = expect["contains"].as_str() {
+                            assert!(capsule.contains(contains), "missing expected retained text");
+                        }
+                        let capsule: Value = serde_json::from_str(capsule).unwrap();
+                        for (pointer, value) in expect["fields"].as_object().unwrap() {
+                            assert_eq!(capsule.pointer(pointer).unwrap_or(&Value::Null), value, "{pointer}");
+                        }
+                        if let Some(event) = expect["compact"].as_str() {
+                            wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,
+                                "update":{"sessionUpdate":"tool_call_update","toolCallId":event,"title":"Fixture compaction",
+                                    "status":"completed","_meta":{"contextCompaction":{"version":1}}}}})).await.unwrap();
+                        }
+                        wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                        continue;
+                    }
+                }
                 if matches!(
                     mode.as_str(),
                     "event-burst-permission" | "event-burst-cancel" | "event-burst-exit"
@@ -1202,6 +1341,23 @@ pub async fn main() {
                         receipt["structuredContent"]["state"], "ANSWER_READY",
                         "{receipt}"
                     );
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                    )
+                    .await
+                    .unwrap();
+                    continue;
+                }
+                if mode == "native-host"
+                    && raw.rsplit_once("\n\n").map_or(raw, |(_, tail)| tail)
+                        == "bundled-mcp-catalogue"
+                {
+                    let entry = external_entries[&sid]
+                        .iter()
+                        .find(|entry| entry["name"] == "codebase-memory-mcp")
+                        .expect("bundled CBM must be handed to the adapter");
+                    bundled_mcp_catalogue(entry).await;
                     wire::write_frame(
                         &mut output,
                         &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
@@ -1379,6 +1535,27 @@ pub async fn main() {
                 let is_second = assignment["node"] == "second";
                 let is_third = assignment["node"] == "third";
                 let full_scenario = std::fs::read_to_string("scenario.txt").unwrap_or_default();
+                if mode == "desktop-worker" && full_scenario.starts_with("installed-cbm-") {
+                    let codex = full_scenario.starts_with("installed-cbm-codex-acp");
+                    assert_eq!(std::env::var_os("CORTEX_CODEX_MCP_SERVERS").is_some(), codex);
+                    let entry = external_entries[&sid]
+                        .iter()
+                        .find(|entry| entry["name"] == "codebase-memory-mcp")
+                        .expect("installed CBM must be handed to the adapter");
+                    bundled_mcp_catalogue(entry).await;
+                    if full_scenario.ends_with("-hold") {
+                        held.insert(sid, id);
+                        continue;
+                    }
+                }
+                if full_scenario.starts_with("command-wait-retry-limit-")
+                    && mode == "desktop-coordinator"
+                    && std::path::Path::new(".git/retry-limit-worker-3").exists()
+                {
+                    std::fs::write(".git/retry-limit-coordinator-recovered", "").unwrap();
+                    // Observe the admitted recovery turn without submitting a new plan.
+                    std::future::pending::<()>().await;
+                }
                 if full_scenario.trim() == "peer-owner-wait" && mode == "desktop-coordinator" {
                     let is_waiter = raw.contains("Owner wait source");
                     let marker = if is_waiter {
@@ -1694,6 +1871,76 @@ pub async fn main() {
                 if !replayed {
                     *n += 1;
                 }
+                let dependency_fixture = full_scenario.starts_with("dependency-fixture-");
+                if dependency_fixture && mode == "desktop-worker" {
+                    if assignment["node"] == "consumer" && assignment["dependency_continuation"].is_null() {
+                        if !replayed {
+                            let reply = terminal_fixture_call(&servers[&sid], json!({
+                                "name":"project_write","arguments":{
+                                    "path":"consumer.txt","content":"partial work before signalling",
+                                    "expected_sha256":"absent","request_key":"dependency-partial"}
+                            })).await;
+                            assert!(reply["structuredContent"]["sha256"].is_string(), "{reply}");
+                            let before = reply["structuredContent"]["sha256"].clone();
+                            let signal = json!({
+                                "name":"dependency_handoff_request","arguments":{
+                                    "request_key":"dependency-signal","completed_work":"Wrote consumer.txt.",
+                                    "needed_result":"An independent producer report.",
+                                    "blocker_evidence":"The consumer has no producer report to verify.",
+                                    "verification":"Read the completed producer report and verify its assignment.",
+                                    "next_action":"Use the producer report to finish the consumer."}
+                            });
+                            let reply = terminal_fixture_call(&servers[&sid], signal.clone()).await;
+                            assert_eq!(reply["structuredContent"]["status"], "signalled", "{reply}");
+                            let replay = terminal_fixture_call(&servers[&sid], signal).await;
+                            assert_eq!(reply["structuredContent"], replay["structuredContent"]);
+                            let write = terminal_fixture_call(&servers[&sid], json!({
+                                "name":"project_write","arguments":{
+                                    "path":"consumer.txt","content":"independent partial work",
+                                    "expected_sha256":before,"request_key":"dependency-independent"
+                                }
+                            })).await;
+                            assert!(write["structuredContent"]["sha256"].is_string(), "{write}");
+                            std::fs::write(".git/dependency-fixture-wait", reply["structuredContent"]["wait_id"].as_str().unwrap()).unwrap();
+                            std::fs::write(".git/dependency-fixture-consumer", std::process::id().to_string()).unwrap();
+                            releasable.insert(sid.clone(), r.clone());
+                            held.insert(sid, id);
+                            continue;
+                        }
+                        if full_scenario.contains("checkpoint") {
+                            let wait_id = std::fs::read_to_string(".git/dependency-fixture-wait").unwrap();
+                            let reply = terminal_fixture_call(&servers[&sid], json!({
+                                "name":"dependency_handoff_checkpoint","arguments":{
+                                    "request_key":"dependency-checkpoint","wait_id":wait_id,
+                                    "completed_work":"Preserve consumer.txt with its original receipt.",
+                                    "next_action":"Consume the exact completed producer report."}
+                            })).await;
+                            assert_eq!(reply["structuredContent"]["status"], "checkpoint_requested", "{reply}");
+                        }
+                        wire::write_frame(&mut output,
+                            &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})).await.unwrap();
+                        continue;
+                    }
+                    let producer = if assignment["node"] == "consumer" {
+                        assignment["dependency_continuation"]["dependency"].clone()
+                    } else {
+                        raw.lines().find_map(|line| {
+                            let (_, body) = line.split_once("Read it and verify it against the retained criteria. ")?;
+                            let value = serde_json::from_str::<Value>(body).ok()?;
+                            value.get("producer").cloned()
+                        }).unwrap_or_default()
+                    };
+                    if producer.is_object() {
+                        assert_eq!(producer["node"], "producer", "{producer}");
+                        let report = producer["report_ref"].as_str().expect("exact producer report");
+                        let page = terminal_fixture_call(&servers[&sid], json!({
+                            "name":"read_report","arguments":{"report_id":report}
+                        })).await;
+                        assert_eq!(page["structuredContent"]["report_id"], report, "{page}");
+                        assert_eq!(std::fs::read_to_string("consumer.txt").unwrap(), "independent partial work");
+                        std::fs::write(".git/dependency-fixture-delivery", std::process::id().to_string()).unwrap();
+                    }
+                }
                 let language_fixture = full_scenario == "owner-language-probe";
                 if language_fixture && !replayed {
                     // Report only what came over session/prompt, not the base instructions.
@@ -1763,7 +2010,23 @@ pub async fn main() {
                     if let Some((_, guidance)) =
                         raw.rsplit_once("\n\nOwner messages received while the work ran")
                     {
-                        assert!(guidance.contains("\n\n1. Add the first planning requirement\n\n2. Add the second planning requirement; deny-write: locked.txt"), "{guidance}");
+                        let owner_lines = guidance
+                            .lines()
+                            .filter(|line| {
+                                line.contains(". Add the ")
+                                    || line.starts_with("Source request: planning-")
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            owner_lines,
+                            [
+                                "1. Add the first planning requirement",
+                                "Source request: planning-first",
+                                "2. Add the second planning requirement; deny-write: locked.txt",
+                                "Source request: planning-second",
+                            ],
+                            "{guidance}"
+                        );
                         let server = &servers[&sid];
                         let proposal = contract_defaults(
                             json!({"name":"plan_submit","arguments":{
@@ -2223,6 +2486,12 @@ pub async fn main() {
                 } else {
                     String::new()
                 };
+                let record_command_wait_phase = |phase: &str| {
+                    if scenario.starts_with("command-wait-") {
+                        std::fs::write(".git/command-wait-fixture-phase", phase).unwrap();
+                    }
+                };
+                record_command_wait_phase("received the worker prompt");
                 if mode == "desktop-reviewer" && scenario.trim() == "review-hold" {
                     std::fs::write("review-entered", "ready").unwrap();
                     held.insert(sid, id);
@@ -2303,6 +2572,26 @@ pub async fn main() {
                         json!({"name":"synthesis_submit","arguments":{"text":summary,
                             "not_verified":[{"item":"Live behavior","description":description,"blocker":blocker}]},
                             "__fixture_expect":{"/result/structuredContent/recorded":true}})
+                    } else if mode == "desktop-coordinator" && dependency_fixture
+                        && raw.contains("Resolve the execution dependency in this runtime snapshot")
+                    {
+                        let snapshot = raw.lines()
+                            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                            .find(|value| value["wait_id"].is_string() && value["expected_plan"].is_string())
+                            .expect("exact dependency snapshot");
+                        json!({"name":"dependency_handoff_resolve","arguments":{
+                            "request_key":"dependency-resolution","wait_id":snapshot["wait_id"],
+                            "expected_plan":snapshot["expected_plan"],"producer":"producer",
+                            "new_step":{"id":"producer","role":"general","objective":"Supply the independent producer report",
+                                "scope":["producer.txt"],"dependencies":[],"competencies":["testing"],"delivers":["goal"]}},
+                            "__fixture_expect":{"/result/structuredContent/status":"linked"}})
+                    } else if mode == "desktop-coordinator" && dependency_fixture
+                        && context["state"] == "PLANNING"
+                    {
+                        json!({"name":"plan_submit","arguments":{"request_key":"dependency-plan","plan":{"tasks":[
+                            {"id":"consumer","role":"general","objective":"Consume the producer report",
+                                "dependencies":[],"scope":["consumer.txt"],"model":"auto"}],
+                            "verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}})
                     } else if mode == "desktop-coordinator" && handoff_fixture
                         && raw.contains("A failed worker needs a scoped handoff.")
                     {
@@ -2870,6 +3159,21 @@ pub async fn main() {
                             .unwrap();
                     let mut stdin = relay.stdin.take().unwrap();
                     let mut stdout = BufReader::new(relay.stdout.take().unwrap());
+                    let drop_cortex_relay = params["name"] == "__fixture_drop_cortex_relay";
+                    if drop_cortex_relay {
+                        wire::write_frame(
+                            &mut stdin,
+                            &json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                                "protocolVersion":"2024-11-05","capabilities":{},
+                                "clientInfo":{"name":"fixture","version":"1"}
+                            }}),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(wire::read_frame(&mut stdout).await.unwrap().unwrap()["result"]
+                            ["protocolVersion"].is_string());
+                    }
+                    record_command_wait_phase("listing tools");
                     wire::write_frame(
                         &mut stdin,
                         &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
@@ -2877,6 +3181,20 @@ pub async fn main() {
                     .await
                     .unwrap();
                     let listing = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                    if scenario.starts_with("command-wait-") {
+                        let names: Vec<_> = listing["result"]["tools"].as_array().into_iter()
+                            .flatten().filter_map(|tool| tool["name"].as_str()).collect();
+                        record_command_wait_phase(&format!("checking the tool list {names:?} (error {})",
+                            listing["error"]["message"]));
+                    }
+                    if drop_cortex_relay {
+                        assert!(listing["result"]["tools"].is_array());
+                        relay.kill().await.unwrap();
+                        relay.wait().await.unwrap();
+                        // Leave the ACP turn open. The service must distinguish
+                        // loss of the MCP connection from a silent ACP prompt.
+                        std::future::pending::<()>().await;
+                    }
                     let tools = listing["result"]["tools"].as_array().unwrap();
                     for tool in tools {
                         let name = tool["name"].as_str().expect("tool name");
@@ -2923,6 +3241,13 @@ pub async fn main() {
                                 "command_status",
                                 "command_wait",
                                 "external_job_wait",
+                                cortex_core::lifecycle::waits::dependency::REQUEST,
+                                cortex_core::lifecycle::waits::dependency::CHECKPOINT,
+                                cortex_core::lifecycle::waits::dependency::RESOLVE,
+                                cortex_core::workspace::worktrees::assignments::READ_DEPENDENCY_FILE,
+                                cortex_core::lifecycle::shared_conflict::ASSIGN,
+                                cortex_core::lifecycle::shared_conflict::READ,
+                                cortex_core::lifecycle::shared_conflict::SUBMIT,
                                 "read_large_output",
                                 "access_request",
                                 "shared_file_coordination",
@@ -2999,14 +3324,29 @@ pub async fn main() {
                                 );
                             }
                         }
-                        while !pending.is_empty() {
-                            check_reply(
-                                &mut pending,
-                                wire::read_frame(&mut stdout).await.unwrap().unwrap(),
-                            );
+                        if params["arguments"]["disconnect_during_admission"] == true {
+                            // The test observes the real service's wait before allowing
+                            // this peer to disappear. No MCP cancellation is sent.
+                            assert_eq!(pending.len(), 2);
+                            let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                            assert_eq!(reply["id"], "read-during-admission");
+                            check_reply(&mut pending, reply);
+                            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                                while !std::path::Path::new("admission-disconnect-now").is_file() {
+                                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                                }
+                            }).await.unwrap();
+                            relay.kill().await.unwrap();
+                        } else {
+                            while !pending.is_empty() {
+                                check_reply(
+                                    &mut pending,
+                                    wire::read_frame(&mut stdout).await.unwrap().unwrap(),
+                                );
+                            }
+                            drop(stdin);
+                            assert!(relay.wait().await.unwrap().success());
                         }
-                        drop(stdin);
-                        assert!(relay.wait().await.unwrap().success());
                         wire::write_frame(
                             &mut output,
                             &json!({"jsonrpc":"2.0","id":id,
@@ -3278,15 +3618,98 @@ pub async fn main() {
                             "{receipt}"
                         );
                     }
+                    if scenario.starts_with("command-wait-retry-limit-")
+                        && mode == "desktop-worker"
+                        && params["name"] == "result_submit"
+                    {
+                        let attempt = (1..=3).find(|n| {
+                            std::fs::OpenOptions::new().write(true).create_new(true)
+                                .open(format!(".git/retry-limit-worker-{n}")).is_ok()
+                        }).expect("unexpected replacement after retry exhaustion");
+                        if attempt == 3 {
+                            std::fs::write(".git/retry-limit-hold-route", "").unwrap();
+                            let argv = ["/bin/sh", "-ec",
+                                "echo started >> .git/retry-command-starts; while [ ! -f .git/retry-limit-release ]; do sleep 0.1; done; exit 7"];
+                            wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":51,"method":"tools/call",
+                                "params":{"name":"outside_command","arguments":{"argv":argv,"timeout_seconds":20,
+                                    "request_key":"retry-limit-launch","allow_wait":true}}})).await.unwrap();
+                            let pending = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                            let receipt = &pending["result"]["structuredContent"];
+                            assert_eq!(receipt["settled"], false, "{pending}");
+                            let reference = receipt["tool_call_ref"].as_str().unwrap();
+                            wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":52,"method":"tools/call",
+                                "params":{"name":"command_wait","arguments":{"tool_call_ref":reference,
+                                    "request_key":"retry-limit-wait"}}})).await.unwrap();
+                            let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                            assert_eq!(reply["result"]["structuredContent"]["state"], "waiting", "{reply}");
+                            while !std::path::Path::new(".git/retry-limit-fail-turn").exists() {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            }
+                        }
+                        // Genuine ACP repetition (not a provider refusal) trips the
+                        // normal degenerate-turn policy and consumes an ordinary retry.
+                        wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","method":"session/update",
+                            "params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk",
+                            "content":{"type":"text","text":"Repeat this sentence. ".repeat(80)}}}})).await.unwrap();
+                        wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","id":id,
+                            "result":{"stopReason":"end_turn"}})).await.unwrap();
+                        relay.kill().await.unwrap();
+                        relay.wait().await.unwrap();
+                        continue;
+                    }
                     let restart_wait = scenario == "command-restart-wait";
                     if (scenario.starts_with("command-wait-") || restart_wait)
                         && params["name"] == "result_submit"
                     {
                         assert!(tools.iter().any(|tool| tool["name"] == "command_wait"));
                         let outside = scenario == "command-wait-outside";
-                        let code = if outside { 7 } else { 0 };
+                        let auto = scenario == "command-wait-auto";
+                        let codex = scenario == "command-wait-codex";
+                        let code = if outside || auto { 7 } else { 0 };
                         if *n == 1 {
                             assert!(!raw.contains("Cortex continued this assignment"));
+                            if codex {
+                                for (index, exit) in [0, 7].into_iter().enumerate() {
+                                    let call_id = 60 + (index as u64) * 4;
+                                    let fixture = format!("fixture-settled-{exit}");
+                                    wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":call_id,"method":"tools/call",
+                                        "params":{"name":"command_run","arguments":{
+                                            "argv":["/bin/sh","-c","printf '%s\\n' \"$1\"; exit \"$2\"","sh",fixture,exit.to_string(),
+                                                "API_TOKEN=fixture0123456789abcdefghijk"],
+                                            "request_key":fixture}}})).await.unwrap();
+                                    let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                                    assert_eq!(reply["id"], call_id);
+                                    let initial = &reply["result"]["structuredContent"];
+                                    assert_eq!(initial["settled"], true, "{reply}");
+                                    assert_eq!(initial["exit_code"], exit, "{reply}");
+                                    assert!(!reply.to_string().contains("fixture0123456789abcdefghijk"), "{reply}");
+                                    let page = &initial["large_output_id"];
+                                    let mut reference = initial["tool_call_ref"].clone();
+                                    for (id, name, args) in [
+                                        (call_id + 1, "command_status", json!({"tool_call_ref":reference})),
+                                        (call_id + 2, "read_large_output", json!({"large_output_id":page})),
+                                    ] {
+                                        wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                                            "params":{"name":name,"arguments":args}})).await.unwrap();
+                                        let received = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                                        assert_eq!(received["id"], id);
+                                        assert_eq!(received["result"]["isError"], false, "{received}");
+                                        let data = &received["result"]["structuredContent"];
+                                        assert_eq!(data["tool_call_ref"], reference, "{received}");
+                                        if name == "command_status" {
+                                            assert_eq!(data["exit_code"], exit, "{received}");
+                                            assert_eq!(data["large_output_id"], *page, "{received}");
+                                        } else {
+                                            reference = data["tool_call_ref"].clone();
+                                        }
+                                    }
+                                    wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":call_id + 3,"method":"tools/call",
+                                        "params":{"name":"command_status","arguments":{"tool_call_ref":reference}}})).await.unwrap();
+                                    let status = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                                    assert_eq!(status["result"]["structuredContent"]["exit_code"], exit, "{status}");
+                                    assert_eq!(status["result"]["structuredContent"]["large_output_id"], *page, "{status}");
+                                }
+                            }
                             let operation = if outside {
                                 "outside_command"
                             } else {
@@ -3295,7 +3718,7 @@ pub async fn main() {
                             let argv = [
                                 "/bin/sh",
                                 "-ec",
-                                if outside {
+                                if outside || auto {
                                     "echo launch >> ../outside-launch-count; while [ ! -f release-command ]; do sleep 0.1; done; echo terminal-outside; exit 7"
                                 } else if restart_wait {
                                     "printf 'launch\\n' >> command-launches; printf 'before\\n'; head -c 70000 /dev/zero; touch command-entered; while [ ! -f command-release ]; do sleep 0.1; done; printf 'after\\n'; exit 7"
@@ -3303,18 +3726,41 @@ pub async fn main() {
                                     "while [ ! -f release-command ]; do sleep 0.1; done; echo terminal-project"
                                 },
                             ];
+                            let launch = json!({"name":operation,"arguments":{"argv":argv,
+                                "timeout_seconds":if restart_wait { 60 } else { 25 },
+                                "request_key":"wait-launch","allow_wait":true}});
+                            record_command_wait_phase("waiting for the initial command reply");
                             wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":41,"method":"tools/call",
-                                "params":{"name":operation,"arguments":{"argv":argv,"timeout_seconds":if restart_wait { 60 } else { 25 },
-                                    "request_key":"wait-launch","allow_wait":true}}})).await.unwrap();
+                                "params":launch})).await.unwrap();
                             let pending = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                            record_command_wait_phase("checking the initial command reply");
                             let receipt = &pending["result"]["structuredContent"];
                             assert_eq!(receipt["settled"], false, "{pending}");
                             let reference = receipt["tool_call_ref"]
                                 .as_str()
                                 .expect("running command reference");
+                            let text: Value = serde_json::from_str(
+                                pending["result"]["content"][0]["text"].as_str().unwrap()
+                            ).unwrap();
+                            assert_eq!(text["tool_call_ref"], reference, "{pending}");
+                            assert!(receipt["message"].as_str().unwrap().contains(reference), "{pending}");
+                            if auto {
+                                assert!(receipt["rerouted"].is_object(), "{pending}");
+                            }
+                            if auto || codex {
+                                wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":46,"method":"tools/call",
+                                    "params":launch})).await.unwrap();
+                                let replay = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                                assert_eq!(replay["id"], 46);
+                                assert_eq!(replay["result"]["structuredContent"]["tool_call_ref"], reference, "{replay}");
+                                assert_eq!(replay["result"]["structuredContent"]["settled"], false, "{replay}");
+                                assert!(replay["result"]["structuredContent"]["message"]
+                                    .as_str().unwrap().contains(reference), "{replay}");
+                            }
                             wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":42,"method":"tools/call",
                                 "params":{"name":"command_wait","arguments":{"tool_call_ref":reference,"request_key":"wait-register"}}})).await.unwrap();
                             let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                            record_command_wait_phase("checking the wait reply");
                             assert_eq!(
                                 reply["result"]["structuredContent"]["state"], "waiting",
                                 "{reply}"
@@ -3347,6 +3793,28 @@ pub async fn main() {
                                     && raw.contains("\"state\":\"exited\""),
                                 "{raw}"
                             );
+                            let (_, retained) = raw.split_once(
+                                "Cortex continued this assignment after the command you selected. Retained outcome: "
+                            ).unwrap();
+                            let outcome = serde_json::Deserializer::from_str(retained)
+                                .into_iter::<Value>().next().unwrap().unwrap();
+                            let reference = &outcome["tool_call_ref"];
+                            for (id, name, arguments) in [
+                                (44, "command_wait", json!({
+                                    "tool_call_ref":reference,"request_key":"wait-after-terminal"
+                                })),
+                                (45, "command_status", json!({"tool_call_ref":reference})),
+                            ] {
+                                wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                                    "params":{"name":name,"arguments":arguments}})).await.unwrap();
+                                let reply = wire::read_frame(&mut stdout).await.unwrap().unwrap();
+                                let selected = &reply["result"]["structuredContent"];
+                                assert_eq!(reply["result"]["isError"], false, "{reply}");
+                                assert_eq!(selected["tool_call_ref"], *reference, "{reply}");
+                                assert_eq!(selected["settled"], true, "{reply}");
+                                assert_eq!(selected["exit_code"], code, "{reply}");
+                                assert!(selected["wait_id"].is_null(), "{reply}");
+                            }
                         }
                     }
                     let plain_pending_turn = scenario.trim() == "pending-end-turn"
@@ -3702,6 +4170,15 @@ pub async fn main() {
                         relay.kill().await.unwrap();
                         relay.wait().await.unwrap();
                         return; // No ACP response for this already accepted result.
+                    }
+                    if dependency_fixture && assignment["node"] == "producer"
+                        && params["name"] == "result_submit"
+                        && std::path::Path::new(".git/dependency-fixture-producer-block").exists()
+                    {
+                        assert!(accepted, "{reply}");
+                        std::fs::write(".git/dependency-fixture-producer", std::process::id().to_string()).unwrap();
+                        held.insert(sid, id);
+                        continue;
                     }
                     if params["name"] == "user_question_request" && accepted {
                         wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update",

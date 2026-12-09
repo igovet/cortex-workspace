@@ -288,9 +288,12 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
                 if window_only {
                     n.name == "Sidebar"
                 } else {
-                    n.name
-                        .split_whitespace()
-                        .eq(machine_label.split_whitespace())
+                    n.role == "button"
+                        && n.w > 0
+                        && n.h > 0
+                        && n.name
+                            .split_whitespace()
+                            .eq(machine_label.split_whitespace())
                 }
             }))
         };
@@ -469,9 +472,7 @@ pub fn run(channel: &Channel, backend: &str, phase: &str, close_cycles: u32) -> 
             input.closing.set(false);
             run_inherit(&["gio", "launch", &desktop_entry], Duration::from_secs(120))?;
             wait_secs("reopened desktop window", 60, || input.has("Sidebar", &[]))?;
-            wait("reopened connected machine", || {
-                input.has(machine_label, &[])
-            })?;
+            wait("reopened connected machine", || startup_ready(false))?;
             if backend == "wayland" {
                 // Establish global hit-test geometry again: Wayland exposes no window position.
                 input.key("super+Up")?;

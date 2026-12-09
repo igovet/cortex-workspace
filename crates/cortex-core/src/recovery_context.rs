@@ -536,6 +536,10 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
     // Outcomes the independent review of the plan in force approved as delivered: a
     // replacement plan may carry each forward (`plan.carried_outcomes`) instead of
     // listing it in a task's delivers, and needs a delivering task only for new work.
+    let ready_actions = crate::lifecycle::outcome_readiness::retained_summary(db,task)?;
+    if !ready_actions.is_empty() {
+        summary["outcome_actions"] = json!(ready_actions);
+    }
     let carryable = crate::lifecycle::plan::carry_forward_candidates(db, task)?;
     if !carryable.is_empty() {
         summary["carry_forward_available"] = json!(carryable
@@ -549,6 +553,14 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
         .filter(|c| c.as_array().is_some_and(|a| !a.is_empty()))
     {
         summary["carried_outcomes"] = carried.clone();
+    }
+    if let Some(scope) = crate::lifecycle::scope_reduction::summary(db, task)? {
+        summary["confirmed_scope_reduction"] = scope;
+        summary["scope_reduction_note"] = json!("Omit the confirmed excluded outcomes and their exclusively bound commands. Remove the work that delivers only those outcomes and recalculate dependencies. Keep applicable results, independent review and verification of the remaining action.");
+    }
+    let exclusions = crate::lifecycle::scope_reduction::review_exclusions(db, task)?;
+    if !exclusions.is_empty() {
+        summary["owner_scope_exclusions"] = json!(exclusions);
     }
     // The verification commands the next plan owes, verbatim (never clipped): a plan that
     // leaves one out gets it appended by the runtime, so reading them is never required.
@@ -629,53 +641,7 @@ pub fn snapshot_for(
     decisions_f.newest_first = decisions_f.newest_first.into_iter().map(decision).collect();
     let decisions = clip("retained_decisions", decisions_f, DECISION_BUDGET,
         "state, plan, nodes, questions and constraints in this capsule are current; older event rows are not restated; an event id is a correlation id, read evidence only through an entry's evidence references", n);
-    // Owner constraints: the native runtime records each owner message to a working
-    // task as a USER_STEERING event (with its deny-write/allow-write paths); stores of
-    // the former runtime carry them as task_events rows. Both are listed, newest first.
-    let cf = "FROM (SELECT json_object('id',id,'type',event_type,'payload',json(payload_json),'superseded',superseded,
-        'consumed_by',consumed_by,'delivered_at',delivered_at) AS item,created_at AS at,id AS n FROM task_events WHERE task_id=?1
-        AND event_type IN ('user_message','coordinator_clarification','coordinator_decision')
-        UNION ALL SELECT json_object('id','steering:'||id,'type','owner_steering','payload',json_object('text',json_extract(payload_json,'$.text'),
-        'deny_write',json(coalesce(json_extract(payload_json,'$.deny_write'),'[]')),'allow_write',json(coalesce(json_extract(payload_json,'$.allow_write'),'[]')),
-        'delivery',json_extract(payload_json,'$.delivery')),'recorded_at',created_at),created_at,id FROM runtime_events WHERE task_id=?1 AND type='USER_STEERING')";
-    let mut constraints_f = fetch(
-        db,
-        &format!("SELECT item {cf} ORDER BY at DESC,n DESC"),
-        task,
-        CONSTRAINT_ROWS,
-    )?;
-    for row in &mut constraints_f.newest_first {
-        row["payload"] = bounded_payload(&row["payload"].clone(), &goal);
-    }
-    let constraint_ids: Vec<Value> = constraints_f
-        .newest_first
-        .iter()
-        .map(|r| r["id"].clone())
-        .collect();
-    let mut constraints = clip(
-        "constraints",
-        constraints_f,
-        CONSTRAINT_BUDGET,
-        CONSTRAINT_READ,
-        n,
-    );
-    // Dropped constraints stay recoverable: their ids are listed (bounded) and each is
-    // readable in full with read_source `<id>:constraint`.
-    if let Some(notice) = n.iter_mut().find(|x| x["section"] == "constraints") {
-        let omitted = &constraint_ids[..constraint_ids.len() - constraints.len()];
-        let mut listed = Vec::new();
-        let mut used = 0;
-        for id in omitted {
-            used += id.to_string().len() + 1;
-            if used > CONSTRAINT_INDEX_BUDGET {
-                break;
-            }
-            listed.push(id.clone());
-        }
-        notice["index_complete"] =
-            json!(listed.len() == omitted.len() && notice.get("total_is_lower_bound").is_none());
-        notice["omitted_event_ids"] = json!(listed);
-    }
+    let mut constraints = owner_constraints(db, task, &goal, n)?;
     // A long text repeated across sections is carried once; later copies are sha256 references.
     let mut seen = std::collections::BTreeSet::new();
     for row in messages.iter_mut().chain(constraints.iter_mut()) {
@@ -687,12 +653,7 @@ pub fn snapshot_for(
         &format!("SELECT json_object('id',id,'question',text,'description',{description},'options',json(options_json),'status',status,'answer',answer_text,
         'answer_source',answer_source) {qf} ORDER BY created_at DESC,id DESC"), task, rows_for(QUESTION_BUDGET))?, QUESTION_BUDGET, "Find older answers with list_sources starting at answered_after 0, then read_source with the exact source_ref.", n);
     let nodes = nodes(db, task, own_assignment, n)?;
-    let sf =
-        "FROM source_blocks b JOIN source_revisions r ON r.report_id=b.report_id WHERE b.task_id=?";
-    let sources = clip("sources", fetch(db,
-        &format!("SELECT json_object('report',b.report_id,'revision',r.revision,'block',b.block_index,'kind',b.kind,'name',substr(b.name,1,200),'uri',substr(b.uri,1,300),'mime',substr(b.mime,1,100),
-        'availability',b.availability,'sha256',b.sha256,'size_bytes',b.size_bytes,'trust_label',b.trust_label)
-        {sf} ORDER BY r.revision DESC,b.block_index DESC"), task, rows_for(SOURCE_BUDGET))?, SOURCE_BUDGET, "list_sources / read_source", n);
+    let sources = source_descriptors(db, task, n)?;
     let af = "FROM delegation_provisioning WHERE task_id=?";
     let attempts = clip("attempts", fetch(db,
         &format!("SELECT json_object('attempt',attempt_id,'role',role_id,'assignment',idempotency_key,
@@ -760,19 +721,7 @@ pub fn snapshot_for(
             |r| r.get(0),
         )
         .optional()?;
-    // The owner's `deny-write:` paths, enforced by the runtime at every write; listed
-    // so plans avoid them. Bounded; `complete` says whether every path is listed.
-    let all_denials = crate::lifecycle::steering::denials(db, task)?;
-    let mut denials = Vec::new();
-    let mut used = 0;
-    for path in &all_denials {
-        used += path.chars().count() + 4;
-        if used > CONSTRAINT_INDEX_BUDGET {
-            break;
-        }
-        denials.push(path.clone());
-    }
-    let denials = json!({"paths":denials,"complete":denials.len()==all_denials.len(),"total":all_denials.len()});
+    let denials = owner_denials(db, task)?;
     // Default protections of the project's own agent/rule files (a fixed, short list).
     let rule_files = json!({"paths":crate::lifecycle::steering::rule_file_protections(db, task)?,
         "note":RULE_FILE_NOTE});
@@ -843,6 +792,191 @@ pub fn snapshot_for(
     }
     Ok(context)
 }
+fn owner_constraints(db: &Connection, task: &str, goal: &str, n: &mut Vec<Value>) -> CoreResult<Vec<Value>> {
+    // Owner constraints: the native runtime records each owner message to a working
+    // task as a USER_STEERING event (with its deny-write/allow-write paths); stores of
+    // the former runtime carry them as task_events rows. Both are listed, newest first.
+    let cf = "FROM (SELECT json_object('id',id,'type',event_type,'payload',json(payload_json),'superseded',superseded,
+        'consumed_by',consumed_by,'delivered_at',delivered_at) AS item,created_at AS at,id AS n FROM task_events WHERE task_id=?1
+        AND event_type IN ('user_message','coordinator_clarification','coordinator_decision')
+        UNION ALL SELECT json_object('id','steering:'||id,'type','owner_steering','payload',json_object('text',json_extract(payload_json,'$.text'),
+        'deny_write',json(coalesce(json_extract(payload_json,'$.deny_write'),'[]')),'allow_write',json(coalesce(json_extract(payload_json,'$.allow_write'),'[]')),
+        'delivery',json_extract(payload_json,'$.delivery')),'recorded_at',created_at),created_at,id FROM runtime_events WHERE task_id=?1 AND type='USER_STEERING')";
+    let mut constraints_f = fetch(
+        db,
+        &format!("SELECT item {cf} ORDER BY at DESC,n DESC"),
+        task,
+        CONSTRAINT_ROWS,
+    )?;
+    for row in &mut constraints_f.newest_first {
+        row["payload"] = bounded_payload(&row["payload"].clone(), goal);
+    }
+    let constraint_ids: Vec<Value> = constraints_f
+        .newest_first
+        .iter()
+        .map(|r| r["id"].clone())
+        .collect();
+    let constraints = clip(
+        "constraints",
+        constraints_f,
+        CONSTRAINT_BUDGET,
+        CONSTRAINT_READ,
+        n,
+    );
+    // Dropped constraints stay recoverable: their ids are listed (bounded) and each is
+    // readable in full with read_source `<id>:constraint`.
+    if let Some(notice) = n.iter_mut().find(|x| x["section"] == "constraints") {
+        let omitted = &constraint_ids[..constraint_ids.len() - constraints.len()];
+        let mut listed = Vec::new();
+        let mut used = 0;
+        for id in omitted {
+            used += id.to_string().len() + 1;
+            if used > CONSTRAINT_INDEX_BUDGET {
+                break;
+            }
+            listed.push(id.clone());
+        }
+        notice["index_complete"] =
+            json!(listed.len() == omitted.len() && notice.get("total_is_lower_bound").is_none());
+        notice["omitted_event_ids"] = json!(listed);
+    }
+    Ok(constraints)
+}
+
+fn owner_denials(db: &Connection, task: &str) -> CoreResult<Value> {
+    // The owner's `deny-write:` paths, enforced by the runtime at every write; listed
+    // so plans avoid them. Bounded; `complete` says whether every path is listed.
+    let all_denials = crate::lifecycle::steering::denials(db, task)?;
+    let mut denials = Vec::new();
+    let mut used = 0;
+    for path in &all_denials {
+        used += path.chars().count() + 4;
+        if used > CONSTRAINT_INDEX_BUDGET {
+            break;
+        }
+        denials.push(path.clone());
+    }
+    Ok(json!({"paths":denials,"complete":denials.len()==all_denials.len(),"total":all_denials.len()}))
+}
+
+fn source_descriptors(db: &Connection, task: &str, n: &mut Vec<Value>) -> CoreResult<Vec<Value>> {
+    let sf =
+        "FROM source_blocks b JOIN source_revisions r ON r.report_id=b.report_id WHERE b.task_id=?";
+    Ok(clip("sources", fetch(db,
+        &format!("SELECT json_object('report',b.report_id,'revision',r.revision,'block',b.block_index,'kind',b.kind,'name',substr(b.name,1,200),'uri',substr(b.uri,1,300),'mime',substr(b.mime,1,100),
+        'availability',b.availability,'sha256',b.sha256,'size_bytes',b.size_bytes,'trust_label',b.trust_label)
+        {sf} ORDER BY r.revision DESC,b.block_index DESC"), task, rows_for(SOURCE_BUDGET))?, SOURCE_BUDGET, "list_sources / read_source", n))
+}
+
+/// Build the native review projection from the authenticated identity, never
+/// from tool arguments. Only a tool read includes the full packet.
+pub fn reviewer_snapshot(
+    db: &Connection,
+    i: &channels::Identity,
+    full: bool,
+) -> CoreResult<Option<Value>> {
+    if i.role != "worker" || i.stage.as_deref() != Some("review") {
+        return Ok(None);
+    }
+    let assignment = i
+        .assignment
+        .as_deref()
+        .ok_or(CoreError::Refused("capsule_unavailable"))?;
+    // The tool may have authenticated before entering this read snapshot.
+    let (revision, goal, plan, node, scope, objective): (i64, String, Option<String>, String, String, String) = db
+        .query_row(
+            "SELECT t.revision,t.goal,t.plan_json,n.node_id,n.scope_json,n.objective
+             FROM runtime_tasks t JOIN runtime_nodes n ON n.task_id=t.task_id AND n.revision=t.revision
+             JOIN task_owners o ON o.task_id=t.task_id
+             JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
+             JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.task_id=t.task_id
+             WHERE t.task_id=?1 AND n.assignment_ref=?2 AND p.attempt_id=?3 AND o.epoch=?4
+               AND t.state='REVIEWING' AND n.stage='review' AND n.status='running' AND n.result_json IS NULL
+               AND p.step='ready' AND p.status='ready' AND p.owner_epoch=o.epoch AND p.role_id=n.role
+               AND c.attempt_id=p.attempt_id AND c.owner_epoch=o.epoch AND c.assignment_id=n.assignment_ref
+               AND c.role='worker' AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>?5)
+               AND NOT EXISTS(SELECT 1 FROM task_stopped WHERE task_id=t.task_id)",
+            (&i.task, assignment, &i.attempt, i.epoch, crate::now()),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()?
+        .ok_or(CoreError::Refused("channel_authority_refused"))?;
+    let latest = |kind: &str| -> CoreResult<Option<(i64, Value)>> {
+        let row: Option<(i64, String)> = db
+            .query_row(
+                "SELECT id,payload_json FROM runtime_events WHERE task_id=? AND type=?
+                 AND json_extract(payload_json,'$.assignment_ref')=? ORDER BY id DESC LIMIT 1",
+                (&i.task, kind, assignment),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(id, raw)| Ok((id, serde_json::from_str(&raw)?))).transpose()
+    };
+    let mut packet = match (latest("REVIEW_PACKET")?, latest("REVIEW_STARTED")?) {
+        (None, _) | (_, None) => json!({"status":"missing"}),
+        (Some((edition, mut event)), Some((bound, binding)))
+            if event["node"].as_str() == Some(node.as_str())
+                && event["packet"].is_object()
+                && binding.get("revision").is_none_or(|r| r.as_i64() == Some(revision))
+                && binding.get("node").is_none_or(|n| n.as_str() == Some(node.as_str()))
+                && (if binding["rebind"].is_number() {
+                    edition > bound && event["refreshed_from"].is_number()
+                } else {
+                    edition < bound && event.get("refreshed_from").is_none()
+                }) =>
+        {
+            let body = event["packet"].take();
+            let hash = crate::digest(body.to_string().as_bytes());
+            let mut view = json!({"status":"current","edition_event":edition,
+                "binding_event":bound,"sha256":hash});
+            if full {
+                view["packet"] = body;
+            } else {
+                let report_refs = json!(body["predecessor_reports"].as_array().into_iter()
+                    .flatten().map(|r| json!({"node":r["node"],"report_id":r["report_id"]}))
+                    .collect::<Vec<_>>());
+                view["predecessor_reports"] = clipped_value(&report_refs, 6_000);
+                view["previous_review_report"] = body["previous_review"]["report_id"].clone();
+                view["changed_file_counts"] = json!({"total":body["changed_files"]["total"],
+                    "required":body["changed_files"]["required"],"complete":body["changed_files"]["complete"]});
+                view["read_scope_covers_change"] = body["read_scope_covers_change"].clone();
+            }
+            view
+        }
+        _ => json!({"status":"stale"}),
+    };
+    packet["how_to_read"] = json!(if packet["status"] == "current" {
+        "Use read_capsule for the exact current packet and read_large_output if deferred. Read referenced reports with read_report; use read_capsule with review_coverage for current file coverage."
+    } else {
+        "No current packet is available. Do not rely on an earlier packet or claim missing evidence as covered."
+    });
+    let mut clipping = Vec::new();
+    let mut constraints = owner_constraints(db, &i.task, &goal, &mut clipping)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for row in &mut constraints {
+        dedupe(row, &mut seen);
+    }
+    let scope: Value = serde_json::from_str(&scope)?;
+    let mut original_goal = clipped_text(&goal, 4_000);
+    if original_goal.is_object() {
+        original_goal["how_to_read"] = json!("list_sources, then read_source for the complete original request");
+    }
+    let plan = plan_summary(db, &i.task, plan.as_deref())?;
+    let sources = source_descriptors(db, &i.task, &mut clipping)?;
+    let mut value = json!({"task":i.task,"owner_epoch":i.epoch,"state":"REVIEWING","revision":revision,
+        "review_node":node,"review_objective":if full { json!(objective) } else { clipped_text(&objective, 2_000) },
+        "review_packet":packet,"read_scope":if full { scope } else { clipped_value(&scope, 3_000) },
+        "original_goal":original_goal,"constraints":constraints,"clipping":clipping,"sources":sources,
+        "owner_decisions_so_far":owner_answers_so_far(db, &i.task)?,
+        "owner_write_denials":owner_denials(db, &i.task)?,
+        "access_mode":crate::access::current(db, &i.task)?,
+        "plan_summary":if full { plan } else { clipped_value(&plan, 5_000) }});
+    if full {
+        value["verification_failure"] = verification_failure(db, &i.task)?;
+    }
+    Ok(Some(value))
+}
+
 pub fn generation_tx(
     db: &Transaction<'_>,
     c: &Credential,
@@ -917,7 +1051,10 @@ pub fn delivery_tx(db: &Transaction<'_>, c: &Credential) -> CoreResult<(String, 
     );
     let generation:String=db.query_row("SELECT id FROM context_generations WHERE engine_session_ref=? ORDER BY sequence DESC LIMIT 1",
         [&session],|r|r.get(0))?;
-    let mut context = snapshot_for(db, &i.task, i.assignment.as_deref())?;
+    let mut context = match reviewer_snapshot(db, &i, false)? {
+        Some(review) => review,
+        None => snapshot_for(db, &i.task, i.assignment.as_deref())?,
+    };
     context["recipient"] = json!({"role":i.role,"assignment":i.assignment,"attempt":i.attempt,"context_generation":generation});
     let body = context.to_string();
     let revision = crate::digest(body.as_bytes());

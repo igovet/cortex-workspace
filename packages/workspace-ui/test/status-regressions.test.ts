@@ -10,9 +10,26 @@ describe("sidebar task row", () => {
   it("a paused task reads Paused, a stopping one Stopping, a running one Working", () => {
     for (const [status, word] of [["paused", "Paused"], ["stopping", "Stopping"], ["working", "Working"]] as const) {
       const s = withTask(emptyWorkspace(), "Work"); s.tasks[0].status = status;
+      if (status === "working") {
+        s.machines[0].connection = "connected";
+        s.tasks[0].process = "live";
+        s.tasks[0].executionId = "e";
+      }
       expect(sideWord(buildIndex(s, Date.now()).views[0])).toBe(word);
     }
   });
+});
+
+it("shows the worker wait that holds retry recovery", () => {
+  const s = withTask(emptyWorkspace(), "Work");
+  s.machines[0].connection = "connected";
+  Object.assign(s.tasks[0], {
+    status: "working", process: "live", executionId: "e", observedPhase: "execution",
+    issue: "worker_retry_limit_waiting_for_delivery",
+  });
+  const task = buildIndex(s, Date.now()).views[0];
+  expect(task.fact.text).toBe("Worker retries are exhausted. Recovery is waiting for an active worker step");
+  expect(task.fact.icon).toBe("hourglass");
 });
 
 describe("worker counts", () => {

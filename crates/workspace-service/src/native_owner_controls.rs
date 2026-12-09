@@ -269,6 +269,10 @@ impl Runtime {
                                 driver.guidance_delivery(message, reached, true).await?;
                             }
                             settled?;
+                            if driver.worker_refused() {
+                                driver.guidance_delivery(text, false, false).await?;
+                                return Ok(());
+                            }
                             input = TurnInput::Prompt(guidance_prompt(&text).into());
                             delivery = Some(text);
                             continue;
@@ -286,11 +290,17 @@ impl Runtime {
                                     CoreError::Refused("native_turn_outcome_unknown")
                                 } else { error });
                             }
+                            if driver.worker_refused() {
+                                return Ok(());
+                            }
                             return driver.forward_coordinator_guidance(next).await;
                         }
                     }
                 }
             };
+            if driver.worker_refused() {
+                return Ok(());
+            }
             if execution_worker {
                 driver
                     .forward_coordinator_guidance(driver.coordinator_guidance(false).await?)
@@ -1268,14 +1278,15 @@ fn external_job_displays(
     db: &rusqlite::Connection,
     task: &str,
 ) -> CoreResult<std::collections::HashMap<(String, String), Value>> {
-    let mut query = db.prepare("SELECT payload_json FROM runtime_events WHERE id IN (
+    let mut query = db.prepare("SELECT id,payload_json FROM runtime_events WHERE id IN (
         SELECT max(id) FROM runtime_events WHERE task_id=? AND type='WORKER_WAIT_CHANGED'
         AND json_extract(payload_json,'$.kind')='external_job'
         GROUP BY json_extract(payload_json,'$.assignment_ref'),json_extract(payload_json,'$.attempt_id'))")?;
     let mut rows = query.query([task])?;
     let mut displays = std::collections::HashMap::new();
     while let Some(row) = rows.next()? {
-        let wait: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let mut wait: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        cortex_core::lifecycle::waits::restore_external_job_poll(db, row.get(0)?, &mut wait)?;
         let (Some(assignment), Some(attempt), Some(run)) = (
             wait["assignment_ref"].as_str(),
             wait["attempt_id"].as_str(),
@@ -2432,6 +2443,14 @@ mod tests {
         let rows = super::external_job_displays(&db, "t").unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[&("w".into(), "old".into())]["nextCheck"], 456);
+        db.execute_batch("CREATE TABLE external_job_poll_checkpoints(event_id INTEGER PRIMARY KEY,
+            generation INTEGER, observed_at_ms INTEGER, next_probe_ms INTEGER);
+            INSERT INTO external_job_poll_checkpoints VALUES (1,1,321,654);").unwrap();
+        let rows = super::external_job_displays(&db, "t").unwrap();
+        assert_eq!(
+            rows[&("w".into(), "old".into())],
+            serde_json::json!({"runId":"ci-42","open":true,"state":"running","observedAt":321,"nextCheck":654,"deadline":789})
+        );
         assert_eq!(
             rows[&("w".into(), "a".into())],
             serde_json::json!({"runId":"ci-42","open":false,"state":"success","observedAt":123,"nextCheck":null,"deadline":789})

@@ -157,18 +157,21 @@ fn own_writes_unchanged(
     task: &str,
     root: &std::path::Path,
     before: i64,
+    allow_ordinary: bool,
 ) -> CoreResult<bool> {
     let mut q = db.prepare(
-        "SELECT payload_json FROM runtime_events WHERE task_id=? AND type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_RECONCILED') AND id<? ORDER BY id LIMIT 1001",
+        "SELECT payload_json,id FROM runtime_events WHERE task_id=? AND type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_RECONCILED') AND id<? ORDER BY id LIMIT 1001",
     )?;
     let rows = q
-        .query_map((task, before), |r| r.get::<_, String>(0))?
+        .query_map((task, before), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    if rows.is_empty() || rows.len() > 1000 {
+    if rows.len() > 1000 {
         return Ok(false);
     }
     let mut written = std::collections::BTreeMap::new();
-    for raw in rows {
+    for (raw, id) in rows {
         let Ok(value) = serde_json::from_str::<Value>(&raw) else {
             return Ok(false);
         };
@@ -176,11 +179,55 @@ fn own_writes_unchanged(
             return Ok(false);
         };
         // The latest record of a path says what the file holds; it must name a content digest.
-        written.insert(path.to_owned(), value["sha256"].clone());
+        written.insert(path.to_owned(), (value["sha256"].clone(), id));
+    }
+    let Some(integrated) = super::task_facts_git::integrated_sprint_paths(db, task, before)? else {
+        return Ok(false);
+    };
+    if integrated.is_empty() && !allow_ordinary {
+        return Ok(false);
+    }
+    if !integrated.is_empty() {
+        let verified: Option<String> = db.query_row(
+            "SELECT json_extract(e.payload_json,'$.reviewed_task_files')
+             FROM runtime_events e JOIN runtime_tasks t ON t.task_id=e.task_id
+             WHERE e.task_id=? AND e.id<=? AND e.type='VERIFICATION_PASSED' AND e.actor='runtime'
+             AND json_extract(e.payload_json,'$.revision')=t.revision
+             AND json_type(e.payload_json,'$.reviewed_task_files')='object' ORDER BY e.id DESC LIMIT 1",
+            (task, before), |row| row.get(0),
+        ).optional()?;
+        let verified: Value = verified
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?
+            .unwrap_or(Value::Null);
+        let mut budget = 256 * 1024 * 1024;
+        for (path, (expected, id, _)) in integrated {
+            let Some(state) = verified[&path].as_str() else {
+                return Ok(false);
+            };
+            let Some(sha) = state
+                .strip_prefix("file:")
+                .and_then(|state| state.split_once(':').map(|(_, sha)| sha))
+            else {
+                return Ok(false);
+            };
+            if crate::native_work_set::state(root, &path, &mut budget).as_deref() != Some(state) {
+                return Ok(false);
+            }
+            if written.get(&path).is_none_or(|(_, last)| *last < id) {
+                if sha != expected {
+                    return Ok(false);
+                }
+                written.insert(path, (json!(sha), id));
+            }
+        }
+    }
+    if written.is_empty() {
+        return Ok(false);
     }
     let Some(written) = written
         .into_iter()
-        .map(|(path, sha)| {
+        .map(|(path, (sha, _))| {
             valid_digest(&sha).then(|| (path, sha.as_str().unwrap_or_default().to_owned()))
         })
         .collect::<Option<Vec<_>>>()
@@ -212,6 +259,7 @@ pub(super) fn own_files_intact(
     project: &str,
     task: &str,
     root: &std::path::Path,
+    allow_ordinary: bool,
 ) -> CoreResult<bool> {
     store.read(|db| {
         let runtime: Option<String> = db
@@ -222,7 +270,7 @@ pub(super) fn own_files_intact(
             )
             .ok();
         match runtime {
-            Some(runtime) => own_writes_unchanged(db, &runtime, root, i64::MAX),
+            Some(runtime) => own_writes_unchanged(db, &runtime, root, i64::MAX, allow_ordinary),
             None => Ok(false),
         }
     })
@@ -866,10 +914,9 @@ fn evaluate_exact(
             if actual.as_deref() == checkout.as_str() {
                 observed = actual;
             } else if native_task
-                && own_writes
                 && native.is_some()
                 && verified
-                && own_writes_unchanged(db, task, std::path::Path::new(&root), *id)?
+                && own_writes_unchanged(db, task, std::path::Path::new(&root), *id, own_writes)?
             {
                 // A project-folder sprint task shares the folder with the tasks after
                 // it: their writes leave this result as verified while every file it
@@ -1225,4 +1272,86 @@ fn evaluate_exact(
         blocking,
         not_run_checks,
     })
+}
+
+#[cfg(test)]
+mod sprint_integration_tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{DirBuilderExt, PermissionsExt},
+    };
+
+    #[test]
+    fn sprint_integration_retains_only_the_verified_combined_file_state() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cortex-sprint-readback-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let outcome = check_verified_sprint_file(&root);
+        fs::remove_dir_all(&root).unwrap();
+        outcome.unwrap();
+    }
+
+    fn check_verified_sprint_file(root: &std::path::Path) -> CoreResult<()> {
+        let root = root.canonicalize()?;
+        let path = root.join("combined.txt");
+        fs::write(&path, "both edits\n")?;
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE runtime_tasks (task_id TEXT, revision INTEGER);
+             CREATE TABLE runtime_events (id INTEGER PRIMARY KEY, task_id TEXT, type TEXT,
+                actor TEXT, payload_json TEXT, created_at TEXT);
+             INSERT INTO runtime_tasks VALUES ('member',1);",
+        )?;
+        let integrated = json!({"sprint_cohort":"batch","sprint_target":"target","base":"checkout-head","path_hashes":{
+            "combined.txt":format!("{:x}", Sha256::digest(b"first edit\n"))
+        }});
+        let event = |task, kind, payload: &Value| {
+            db.execute(
+                "INSERT INTO runtime_events(task_id,type,actor,payload_json)
+                VALUES (?,?,'runtime',?)",
+                (task, kind, payload.to_string()),
+            )
+        };
+        event("member", "ASSIGNMENT_WORKTREE_INTEGRATED", &integrated)?;
+        assert!(!own_writes_unchanged(
+            &db,
+            "member",
+            &root,
+            i64::MAX,
+            false
+        )?);
+        let combined = crate::native_work_set::state(&root, "combined.txt", &mut 1024).unwrap();
+        let verified = json!({"revision":1,"reviewed_task_files":{"combined.txt":combined}});
+        event("member", "VERIFICATION_PASSED", &verified)?;
+        // Verification of arbitrary bytes cannot substitute for a matching transfer.
+        assert!(!own_writes_unchanged(
+            &db,
+            "member",
+            &root,
+            i64::MAX,
+            false
+        )?);
+        let mut merged = integrated;
+        merged["path_hashes"]["combined.txt"] =
+            json!(format!("{:x}", Sha256::digest(b"both edits\n")));
+        event("peer", "ASSIGNMENT_WORKTREE_INTEGRATED", &merged)?;
+        event("member", "VERIFICATION_PASSED", &verified)?;
+        assert!(own_writes_unchanged(&db, "member", &root, i64::MAX, false)?);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        assert!(!own_writes_unchanged(
+            &db,
+            "member",
+            &root,
+            i64::MAX,
+            false
+        )?);
+        Ok(())
+    }
 }

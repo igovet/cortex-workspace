@@ -301,6 +301,17 @@ fn blank(v: &Value, max: usize) -> bool {
     v.as_str()
         .is_none_or(|s| s.trim().is_empty() || s.chars().count() > max)
 }
+pub fn check_outcome_limit(existing: usize, proposed: usize) -> CoreResult<()> {
+    if proposed > MAX_OUTCOMES {
+        return Err(CoreError::PlanOutcomeLimit {
+            existing,
+            proposed,
+            maximum: MAX_OUTCOMES,
+        });
+    }
+    Ok(())
+}
+
 /// The required results of the goal a plan names (`plan.outcomes`), each delivered
 /// by a node (`delivers`) or explicitly deferred with its reason. A deferred
 /// outcome stays part of the goal: completion still needs it done.
@@ -310,8 +321,9 @@ fn validate_outcomes(
 ) -> CoreResult<BTreeSet<String>> {
     let outcomes = plan["outcomes"]
         .as_array()
-        .filter(|a| !a.is_empty() && a.len() <= MAX_OUTCOMES)
+        .filter(|a| !a.is_empty())
         .ok_or(CoreError::Refused("plan_outcomes_required"))?;
+    check_outcome_limit(0, outcomes.len())?;
     let mut ids = BTreeSet::new();
     let mut deferred = BTreeSet::new();
     for outcome in outcomes {
@@ -325,6 +337,7 @@ fn validate_outcomes(
                 "deferred",
                 "deferred_by",
                 "after_verification",
+                "ready_action",
             ]
             .contains(&k.as_str())
         }) {
@@ -675,6 +688,16 @@ pub fn require_kept_outcomes(previous: &Value, next: &Value) -> CoreResult<()> {
         refuse("plan_outcome_dropped")
     }
 }
+/// Current outcome retention baseline after an explicit scope selection.
+pub fn outcome_retention_baseline(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
+    let Some(previous) = plan_in_force(db, task)? else {
+        return Ok(None);
+    };
+    Ok(Some(match super::scope_reduction::current(db, task)? {
+        Some(scope) => super::scope_reduction::without_excluded(&previous, &scope),
+        None => previous,
+    }))
+}
 /// The outcomes of the plan in force (`previous`) that `next` does not keep with the
 /// same id and statement, verbatim (id, statement, deferred), so a refusal can name
 /// exactly what the replacement must carry. An id-only entry of `next` keeps its
@@ -708,6 +731,9 @@ pub fn verbatim(outcome: &Value) -> Value {
     }
     if outcome["after_verification"] == true {
         v["after_verification"] = json!(true);
+    }
+    if let Some(action) = outcome.get("ready_action") {
+        v["ready_action"] = action.clone();
     }
     v
 }
@@ -941,6 +967,12 @@ pub fn carry_outcomes(previous: Option<&Value>, plan: &Value) -> CoreResult<Valu
                 fields.insert("statement".into(), prior["statement"].clone());
             }
         }
+        if let Some(action) = prior.and_then(|outcome| outcome.get("ready_action")) {
+            if fields.get("ready_action").is_some_and(|present| present != action) {
+                return refuse("outcome_ready_action_target_changed");
+            }
+            fields.insert("ready_action".into(), action.clone());
+        }
         // An outcome the runtime kept stays marked while a plan still defers it.
         if fields.get("deferred").is_some_and(|d| !d.is_null())
             && prior.is_some_and(|p| p["deferred_by"] == RUNTIME_DEFERRED)
@@ -997,7 +1029,7 @@ pub fn refused_outcomes_tx(
     key: &str,
     plan: &Value,
 ) -> CoreResult<Option<Value>> {
-    let Some(previous) = plan_in_force(db, task)? else {
+    let Some(previous) = outcome_retention_baseline(db, task)? else {
         return Ok(None);
     };
     let plan = carry_outcomes(Some(&previous), plan)?;
@@ -1103,6 +1135,7 @@ pub fn required_verification(
     task: &str,
 ) -> CoreResult<Vec<(Value, &'static str)>> {
     let mut out: Vec<(Value, &'static str)> = Vec::new();
+    let scope = super::scope_reduction::current(db, task)?;
     let sets = [
         (
             super::peer_verification::outstanding(db, task)?,
@@ -1123,6 +1156,13 @@ pub fn required_verification(
     ];
     for (commands, why) in sets {
         for argv in commands {
+            if why != OWED_PEER_CHECK
+                && scope
+                    .as_ref()
+                    .is_some_and(|scope| super::scope_reduction::retire_check(scope, &argv))
+            {
+                continue;
+            }
             if !out.iter().any(|(a, _)| *a == argv) {
                 out.push((argv, why));
             }
@@ -1210,6 +1250,7 @@ fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<V
                 "verification",
                 "outcomes",
                 "verification_requires_outcomes",
+                super::scope_reduction::CHECK_BINDINGS,
                 "private_handoff_review",
                 CARRIED,
             ]
@@ -1356,7 +1397,7 @@ fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<V
         if deps.iter().collect::<BTreeSet<_>>().len() != deps.len() {
             return refuse("invalid_dependencies");
         }
-        crate::required_reports::validate(n)?;
+        crate::required_reports::validate(n, index)?;
         crate::visual_evidence::validate(n)?;
         normalized["tasks"][index]["scope"] = json!(canonical);
         normalized["tasks"][index]["role"] = json!(role);
@@ -1381,7 +1422,9 @@ fn validate_inner(plan: &Value, allow_legacy_verification: bool) -> CoreResult<V
         });
     }
     scheduler::dependency_ready(&graph, "execution")?;
-    validate_outcomes(plan, allow_legacy_verification)?;
+    let ids = validate_outcomes(plan, allow_legacy_verification)?;
+    super::scope_reduction::validate_bindings(plan, &ids)?;
+    super::outcome_readiness::validate_plan(plan)?;
     // Prerequisites form a set. Reordering their IDs preserves the plan digest
     // and the locked verification contract during a later amendment.
     if let Some(inputs) = normalized
@@ -1444,6 +1487,9 @@ pub fn steerable_plan(stored: &Value) -> CoreResult<Value> {
     let mut editable = json!({"tasks":tasks,"verification":stored["verification"]});
     if let Some(required) = stored.get("verification_requires_outcomes") {
         editable["verification_requires_outcomes"] = required.clone();
+    }
+    if let Some(bindings) = stored.get(super::scope_reduction::CHECK_BINDINGS) {
+        editable[super::scope_reduction::CHECK_BINDINGS] = bindings.clone();
     }
     if let Some(check) = stored.get("private_handoff_review") {
         editable["private_handoff_review"] = check.clone();
@@ -1540,6 +1586,7 @@ fn validate_amended_graph(
             dependencies: serde_json::from_value(n["dependencies"].clone())?,
         });
     }
+    super::waits::dependency::apply_edges(db, task, revision, &mut graph)?;
     scheduler::dependency_ready(&graph, "execution")?;
     Ok(())
 }
@@ -1649,6 +1696,15 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
         return refuse("active_plan_changed");
     }
     let mut old: Value = serde_json::from_str(&raw)?;
+    let scope = if args["plan"].is_object() {
+        super::scope_reduction::current(db, task)?.filter(|scope| {
+            scope["confirmation"] == "direct_owner_message"
+                && scope["source_request"] == args["source_request"]
+        })
+    } else {
+        None
+    };
+    let original_plan = old.clone();
     let mut proposal = if let Some(changes) = args.get("changes") {
         overlay_active_changes(&old, changes)?
     } else {
@@ -1658,9 +1714,25 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
     // plan in force; an explicit empty list (or a task now delivering one) releases them.
     if proposal.is_object() && proposal.get(CARRIED).is_none() {
         if let Some(kept) = old.get(CARRIED) {
-            proposal[CARRIED] = kept.clone();
+            let entries = kept
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|entry| {
+                    scope
+                        .as_ref()
+                        .is_none_or(|scope| !super::scope_reduction::excludes(scope, &entry["id"]))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            proposal[CARRIED] = json!(entries);
         }
     }
+    check_outcome_limit(
+        old["outcomes"].as_array().map_or(0, Vec::len),
+        proposal["outcomes"].as_array().map_or(0, Vec::len),
+    )?;
+    super::scope_reduction::keep_exclusions(db, task, &old, &proposal)?;
     let carried = carry_outcomes(Some(&old), &proposal)?;
     // Only a targeted amendment of an existing legacy plan may retain an
     // undeclared relationship, and only while outcomes and checks are identical.
@@ -1680,18 +1752,36 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
     }
     crate::deliverables::bind_plan_outputs(db, task, &mut next)?;
     crate::required_reports::validate_existing(db, task, &next)?;
-    if old["verification"] != next["verification"] {
+    let reduced;
+    let baseline = if let Some(scope) = &scope {
+        super::scope_reduction::apply_replacement(&old, scope, &mut next)?;
+        reduced = super::scope_reduction::active_baseline(&old, scope);
+        // Bindings that remain are runtime-owned. A full amendment can omit
+        // the redundant field but must preserve it when supplying it.
+        if next.get(super::scope_reduction::CHECK_BINDINGS).is_none() {
+            if let Some(bindings) = reduced.get(super::scope_reduction::CHECK_BINDINGS) {
+                next[super::scope_reduction::CHECK_BINDINGS] = bindings.clone();
+            }
+        }
+        &reduced
+    } else {
+        &old
+    };
+    if baseline["verification"] != next["verification"]
+        || baseline[super::scope_reduction::CHECK_BINDINGS]
+            != next[super::scope_reduction::CHECK_BINDINGS]
+    {
         return refuse("active_plan_verification_locked");
     }
-    // Existing declarations remain bound to the locked commands. A legacy plan
-    // may add its first declaration, but an amendment cannot erase or change it.
-    if let Some(previous) = old.get("verification_requires_outcomes") {
+    // Existing declarations remain bound to the checks in scope. A legacy plan
+    // may add its first declaration, but an amendment cannot erase it.
+    if let Some(previous) = baseline.get("verification_requires_outcomes") {
         if next.get("verification_requires_outcomes") != Some(previous) {
             return refuse("active_plan_verification_outcomes_locked");
         }
     }
-    require_kept_outcomes(&old, &next)?;
-    require_verification_order(db, task, &old, &next)?;
+    require_kept_outcomes(baseline, &next)?;
+    require_verification_order(db, task, baseline, &next)?;
     super::sprint_planning::require_read_only_plan(db, task, &next)?;
     // An amendment may keep or release a carried outcome, never add one: the binding to
     // the approving review is made only at acceptance of a plan. The stored entries stay
@@ -1826,6 +1916,12 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
             )?;
         }
     }
+    if scope.is_some() {
+        old["verification"] = next["verification"].take();
+        if let Some(bindings) = next.get(super::scope_reduction::CHECK_BINDINGS) {
+            old[super::scope_reduction::CHECK_BINDINGS] = bindings.clone();
+        }
+    }
     old["tasks"] = next["tasks"].take();
     old["outcomes"] = next["outcomes"].take();
     if kept_carried.is_empty() {
@@ -1855,7 +1951,15 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
             amendment["outcome_order_contract"] = json!(1);
         }
         event_tx(db, task, "PLAN_AMENDED", amendment)?;
+        if let Some(mut scope) = scope {
+            scope["applied_revision"] = json!(revision);
+            event_tx(db, task, super::scope_reduction::APPLIED, scope)?;
+        }
     }
+    super::outcome_readiness::invalidate_tx(
+        db, task, &original_plan, args["source_request"].as_str().unwrap_or_default(),
+        &args["invalidate_outcomes"],
+    )?;
     let warnings = policy::plan_scope_warnings(db, task, &old)?;
     Ok(
         json!({"accepted":true,"revision":revision,"plan_digest":digest,"changed":updated!=raw,"nodes":changes,"scope_warnings":warnings}),
@@ -2065,15 +2169,21 @@ pub fn accept_routed_tx(
         // Bind them to one execution node before the graph is persisted so a
         // multi-node plan cannot publish an ambiguous artifact.
         crate::deliverables::bind_plan_outputs(db, task, &mut canonical)?;
+        let scope = super::scope_reduction::current(db, task)?;
+        let previous = plan_in_force(db, task)?;
+        if let (Some(scope), Some(previous)) = (&scope, &previous) {
+            super::scope_reduction::apply_replacement(previous, scope, &mut canonical)?;
+        }
         let kept_verification = keep_required_verification(db, task, &mut canonical)?;
+        super::scope_reduction::retain_bindings(db, task, &mut canonical)?;
         // The goal outcomes of the plan in force survive the replan, and a plan whose
         // approved work missed the goal keeps that plan's verification commands.
-        let previous: Option<String> = db.query_row(
-            "SELECT plan_json FROM runtime_tasks WHERE task_id=?",
-            [task],
-            |r| r.get(0),
-        )?;
-        if let Some(previous) = previous.and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
+        if let Some(previous) = previous {
+            super::scope_reduction::keep_exclusions(db, task, &previous, &canonical)?;
+            let previous = match &scope {
+                Some(scope) => super::scope_reduction::without_excluded(&previous, scope),
+                None => previous,
+            };
             require_kept_outcomes(&previous, &canonical)?;
             require_verification_order(db, task, &previous, &canonical)?;
         }
@@ -2205,6 +2315,10 @@ pub fn accept_routed_tx(
             accepted["scope_warnings"] = json!(warnings);
         }
         event_tx(db, task, "PLAN_ACCEPTED", accepted)?;
+        if let Some(mut scope) = scope {
+            scope["applied_revision"] = json!(revision);
+            event_tx(db, task, super::scope_reduction::APPLIED, scope)?;
+        }
         if let Some(open) = &diagnosis {
             event_tx(
                 db,
@@ -2223,7 +2337,8 @@ pub fn accept_routed_tx(
             )?;
         }
         domain::state_tx(db, task, TaskState::PlanReady, None)?;
-        let mut reply = json!({"revision":revision,"state":"PLAN_READY","model_hints":model_hints});
+        let mut reply = json!({"revision":revision,"state":"PLAN_READY","model_hints":model_hints,
+            "question_guidance":"Ask unresolved owner decisions before submitting the plan, while PLANNING, or when the runtime returns the task to RECONCILING."});
         if !warnings.is_empty() {
             reply["scope_warnings"] = json!(warnings);
         }

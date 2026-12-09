@@ -8,11 +8,20 @@ cd "$root"
 . "$root/scripts/project-tmp.sh"
 case ${1:-} in
   run) shift ;;
-  *) echo "Usage: bash scripts/web-dev.sh run [--seed] [-- DRIVER [ARG ...]]" >&2; exit 2 ;;
+  *) echo "Usage: bash scripts/web-dev.sh run [--seed [--native-no-engine]] [-- DRIVER [ARG ...]]" >&2; exit 2 ;;
 esac
 seed=0
 if [[ ${1:-} == --seed ]]; then seed=1; shift; fi
+service_args=()
+if [[ ${1:-} == --native-no-engine ]]; then
+  ((seed)) || { echo '--native-no-engine requires --seed' >&2; exit 2; }
+  service_args+=(--seeded-native-no-engine)
+  shift
+fi
 if (($#)); then [[ $1 == -- ]] || { echo "Expected -- before driver" >&2; exit 2; }; shift; (($#)) || exit 2; fi
+if ((${#service_args[@]} && !$#)); then
+  echo '--native-no-engine requires a driver' >&2; exit 2
+fi
 # Use the same bounded shared Cargo cache as other checkout builds.
 CORTEX_WORKSPACE_CHANNEL=dev CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2} timeout --kill-after=5 600 \
   "$root/scripts/with-build-storage.sh" "$HOME/.cargo/bin/cargo" build --locked --offline -p workspace-service --bin workspace-service
@@ -46,7 +55,7 @@ export HOME="$scratch/home" XDG_RUNTIME_DIR="$scratch/run" XDG_CONFIG_HOME="$scr
 export WEBDEV_SCRATCH="$scratch" WEBDEV_SOCKET="$scratch/run/cortex-workspace-dev/service.sock" TMPDIR="$scratch"
 unset CORTEX_ROUTING CORTEX_WORKSPACE_DEV_EXTRACTED_PREFIX DBUS_SESSION_BUS_ADDRESS
 start_service() {
-  start_owned_test "$service_slot" "$scratch/service.out" "$scratch/service.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" "$service" "$scratch/projects" "$root"
+  start_owned_test "$service_slot" "$scratch/service.out" "$scratch/service.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" "$service" "$scratch/projects" "$root" "${service_args[@]}"
   service_pid=${owned_test_pid[$service_slot]}
   for ((i=0;i<600;i++)); do
     [[ -S $WEBDEV_SOCKET ]] && break
@@ -64,6 +73,11 @@ if ((seed)); then
   rm -f -- "$WEBDEV_SOCKET"
   node "$root/scripts/web-dev-seed.mjs" store
   start_service
+fi
+if ((${#service_args[@]})); then
+  echo "Private run: $scratch"
+  env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" WEBDEV_SCRATCH="$WEBDEV_SCRATCH" WEBDEV_SOCKET="$WEBDEV_SOCKET" "$@"
+  exit
 fi
 start_owned_test web "$scratch/web.out" "$scratch/web.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" WEBDEV_SCRATCH="$WEBDEV_SCRATCH" WEBDEV_SOCKET="$WEBDEV_SOCKET" node "$root/scripts/web-dev-server.mjs"
 web_pid=${owned_test_pid[web]}

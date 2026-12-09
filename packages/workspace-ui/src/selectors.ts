@@ -8,12 +8,12 @@ export const sprintModeLabel: Record<SprintRunMode, string> = { manual: "Manual"
 
 export const sprintModeDescription: Record<SprintRunMode, string> = {
   manual: "You start each ready task. Starting one never starts its neighbours.",
-  hybrid: "The queue runs one task at a time in dependency order. You confirm each merge.",
+  hybrid: "Independent tasks can run together. You confirm each merge.",
   automatic: "Tasks go to Done on their own in the current branch. You answer work questions and permission requests, and review blocked results.",
 };
 
 export function describeSprintMode(mode: SprintRunMode, hasGit?: boolean): string {
-  if (hasGit === false && mode === "hybrid") return "The queue runs one task at a time in dependency order. You confirm each task’s result.";
+  if (hasGit === false && mode === "hybrid") return "Independent tasks can plan together. Writes take turns, and you confirm each task’s result.";
   if (hasGit === false && mode === "automatic") return "Tasks finish automatically in the project folder. You answer work questions and permission requests, and review blocked results.";
   return sprintModeDescription[mode];
 }
@@ -370,6 +370,8 @@ export function sprintOutputWait(sprint: Sprint | null, taskId: string, pending?
   return pending?.taskId === taskId && pending.rank === null ? deliverableWaitText(pending.reason) : null;
 }
 
+/** Observed phases of a working task that are not running work. */
+const QUIET_PHASES = new Set(["waiting", "recovery", "unknown"]);
 function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target: string; running: number; title: (id: string) => string; sprint: Sprint | null; ready: (id: string) => boolean; pending?: SprintOrderPending | null; held?: boolean }): Fact {
   if (task.status === "closed_unverified") return { text: "Closed by you · Not verified", tone: "st-idle", icon: "alert" };
   const handoff = task.merge?.handoff?.state;
@@ -389,7 +391,13 @@ function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target:
     return { text: filesWait.text, tone: "st-warn", icon: "hourglass" };
   }
   if (task.observedPhase === "recovery" && task.process === "live") return { text: interruptedTurn(task.issue) ? "Turn interrupted; waiting for your message" : "Stopped; waiting for your message", tone: "st-warn", icon: "pause" };
-  if (task.observedPhase && task.observedPhase !== "not_started") return task.status === "paused" || task.observedPhase === "paused" ? {text:plainPhase(task.observedPhase),tone:"st-idle",icon:"pause"} : {text:plainPhase(task.observedPhase),tone:"st-idle"};
+  if (task.observedPhase && task.observedPhase !== "not_started") {
+    const text = plainPhase(task.observedPhase);
+    if (task.status === "paused" || task.observedPhase === "paused") return { text, tone: "st-idle", icon: "pause" };
+    // Working keeps its colour through every active phase (planning, executing, review, verification, finishing); the phase
+    // stays the words. A wait, a recovery or an unknown phase is not shown as running.
+    return { text, tone: task.status === "working" && !QUIET_PHASES.has(task.observedPhase) ? "st-run" : "st-idle" };
+  }
   if (task.conflict === "conflict") return { text: `Conflict with ${ctx.target}`, tone: "st-bad", icon: "alert" };
   if (task.conflict === "resolving") return { text: "Resolving the conflict", tone: "st-run", icon: "loader", spin: true };
   if (task.conflict === "failed") return { text: "Automatic resolution failed", tone: "st-bad", icon: "alert" };
@@ -559,6 +567,8 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
     const waitFact: Fact | undefined = waitingFact && running > 0 && task.status === "working"
       ? { ...waitingFact, text: `Work continues; ${waitingFact.text.charAt(0).toLowerCase()}${waitingFact.text.slice(1)}` }
       : waitingFact;
+    const retryRecoveryFact: Fact | undefined = task.process === "live" && task.issue === "worker_retry_limit_waiting_for_delivery"
+      ? { text: humanStatus(task.issue), tone: "st-warn", icon: "hourglass" } : undefined;
     const queue = automaticQueueOf(sprint);
     const ownerIntegration = !unknown && phase !== "archive" && task.status === "ready_to_merge" && queue?.kind === "owner_integration" && queue.taskId === task.id ? queue : undefined;
     // Only a real pending question or permission is actionable, not a recovery's text or coarse native "waiting" phase.
@@ -574,7 +584,7 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
       : STATUS_COLUMN[phase === "unknown" ? task.status : phase];
     const fact: Fact = !unknown ? ownerDecision ? { text: ownerDecision.text, tone: "st-warn", icon: ownerDecision.kind === "permission" ? "shield" : "question" }
       : ownerIntegration ? { text: humanStatus(ownerIntegration.reason), tone: "st-warn", icon: "merge" }
-      : waitFact ?? automaticFact ?? statusFact(task, filesWait, { target, running, title, sprint, ready: id => ready(id, sprint?.runMode), pending: sprint ? pendingOf.get(task.id) ?? null : null, held: held.has(task.id) })
+      : retryRecoveryFact ?? waitFact ?? automaticFact ?? statusFact(task, filesWait, { target, running, title, sprint, ready: id => ready(id, sprint?.runMode), pending: sprint ? pendingOf.get(task.id) ?? null : null, held: held.has(task.id) })
       : machine.connection !== "connected" ? { text: `Last known: ${STATUS_WORD[task.status]}`, tone: "st-idle", icon: "help" }
       : task.status === "stopping" ? { text: "Stop not confirmed", tone: "st-warn", icon: "hourglass" }
       : replanStopping(task) ? { text: replanStopping(task)!.replace(/\..*$/, ""), tone: "st-warn", icon: "hourglass" }
@@ -658,16 +668,22 @@ export function sideWord(view: TaskView): string {
   if (view.automaticFact) {
     if (view.task.status === "review") return "Checking";
     if (view.task.status === "ready_to_merge") return "Finishing";
-    return STATUS_WORD[view.task.status];
+    if (view.task.status !== "working") return STATUS_WORD[view.task.status];
   }
   if (view.task.status === "paused") return "Paused";
   if (view.column === "needs") return "Needs you";
   // A finished task is listed only while its finish is new to the owner.
   if (view.column === "done") return "Done";
   if (view.column === "closed_unverified") return "Closed";
-  // A task in recovery is not working: a replan waiting for a cancelled worker says so, any other recovery is unconfirmed.
-  if (view.column === "work") return view.task.status === "stopping" ? "Stopping" : replanStopping(view.task) ? "Changing plan"
-    : view.unknown && view.task.warnings?.some(w => w.startsWith("process_exit_")) ? "Not confirmed" : "Working";
+  if (view.column === "work") {
+    if (view.task.status === "stopping") return "Stopping";
+    if (replanStopping(view.task)) return "Changing plan";
+    if (view.unknown) return "Not confirmed";
+    if (view.fact.tone === "st-run") return "Working";
+    if (view.task.observedPhase === "recovery") return interruptedTurn(view.task.issue) ? "Interrupted" : "Not confirmed";
+    if (view.task.observedPhase === "waiting" && view.fact.tone === "st-idle" && !view.automaticFact) return "Waiting";
+    return view.fact.text;
+  }
   if (view.column === "review") return "Review";
   return view.project.hasGit === false || sameBranch(view.task, view.target) ? "Finish" : "Merge";
 }

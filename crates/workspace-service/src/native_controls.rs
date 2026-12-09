@@ -877,6 +877,209 @@ mod resume_tests {
         close(root, runtime).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_limit_follows_live_wait_and_owner_resume_in_same_service() {
+        let (root, runtime, execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        let t = task.clone();
+        let owner = runtime.host.executor.write(move |db| {
+            lifecycle::event_tx(db, &t, "AUTOMATIC_POLICY_BOUND",
+                json!({"policy":lifecycle::automatic::POLICY}))?;
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id=?", [&t])?;
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES
+                 (?,1,'work','worker-general','Run checks','[]','[]','execution','running','exhausted',NULL),
+                 (?,1,'other','worker-general','Observe results','[]','[]','execution','running','other-assignment',NULL),
+                 (?,1,'done','worker-general','Finished work','[]','[]','execution','completed','done-assignment','{}')",
+                (&t, &t, &t),
+            )?;
+            for _ in 0..2 {
+                lifecycle::event_tx(db, &t, "ASSIGNMENT_RETRIED", json!({"node":"work","revision":1}))?;
+            }
+            db.execute(
+                "INSERT INTO trusted_channels
+                 (channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
+                 VALUES ('old-channel','hash',?,'thread','worker','exhausted','old-attempt',1,'now','now'),
+                        ('other-channel','other-hash',?,'other-thread','worker','other-assignment','other-attempt',1,'now',NULL)",
+                (&t, &t),
+            )?;
+            db.execute(
+                "INSERT INTO delegation_provisioning
+                 (idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
+                 VALUES ('exhausted',?,'old-attempt','worker-general','ready','terminated','old-channel','old-session',1,'now','now'),
+                        ('other-assignment',?,'other-attempt','worker-general','ready','ready','other-channel','other-session',1,'now','now')",
+                (&t, &t),
+            )?;
+            db.execute(
+                "INSERT INTO capacity_reservations
+                 (reservation_id,connection_id,task_id,assignment_ref,attempt_id,kind,state,reserved_at,updated_at,release_observation)
+                 VALUES ('old-reservation','fixture',?,'exhausted','old-attempt','worker','released','now','now','process_exited'),
+                        ('other-reservation','fixture',?,'other-assignment','other-attempt','worker','reserved','now','now',NULL)",
+                (&t, &t),
+            )?;
+            cortex_core::scheduler::retry::record_attempt_ending_tx(
+                db, &t, "exhausted", "old-attempt", "native_turn_degenerate", "degenerate_turn",
+                &json!({"cause":"native_turn_degenerate","transport":"closed"}),
+            )?;
+            for (id, node, assignment, attempt, channel, session) in [
+                ("old-wait", "work", "exhausted", "old-attempt", "old-channel", "old-session"),
+                ("other-wait", "other", "other-assignment", "other-attempt", "other-channel", "other-session"),
+            ] {
+                lifecycle::waits::change_tx(db, &mut json!({
+                    "task_id":t,"wait_id":id,"kind":"command","status":"open","node_id":node,
+                    "revision":1,"assignment_ref":assignment,"attempt_id":attempt,
+                    "channel_id":channel,"engine_session_ref":session,"owner_epoch":1,
+                    "tool_call_ref":format!("native-command:{id}"),"operation":"outside_command"
+                }))?;
+            }
+            db.execute(
+                "INSERT INTO runtime_requests VALUES (?,'cmd','old-channel','outside_command','-',?)",
+                (&t, json!({"complete":false,"tool_call_ref":"native-command:old-wait"}).to_string()),
+            )?;
+            Ok(db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&t],
+                |r| Ok(OwnerEpoch { owner:r.get(0)?, epoch:r.get(1)? }))?)
+        }).unwrap().await.unwrap().unwrap();
+
+        runtime.resume_task(task.clone(), owner).await.unwrap();
+        eventually(
+            &runtime,
+            "retry exhaustion did not surface a wait",
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_DRIVER_STOPPED')",
+        )
+        .await;
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT json_extract(payload_json,'$.reason') FROM runtime_events
+                WHERE type='NATIVE_DRIVER_STOPPED' ORDER BY id DESC LIMIT 1"
+            )
+            .await,
+            "worker_retry_limit",
+        );
+        assert_eq!(
+            sql(&runtime, "SELECT state FROM runtime_tasks").await,
+            "EXECUTING"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='AUTOMATIC_CONTINUATION'"
+            )
+            .await,
+            "0"
+        );
+
+        let projection = runtime
+            .host
+            .executor
+            .read_store({
+                let task = task.clone();
+                move |store| {
+                    store.read(|db| {
+                        let workspace_task: String = db.query_row(
+                            "SELECT task_id FROM workspace_executions WHERE runtime_task_id=?",
+                            [&task],
+                            |row| row.get(0),
+                        )?;
+                        cortex_core::projections::task_detail(
+                            db,
+                            "project",
+                            &store.key().checkout_root().to_string_lossy(),
+                            &workspace_task,
+                        )
+                    })
+                }
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            projection.wait_reason.as_deref(),
+            Some(lifecycle::automatic::RETRY_LIMIT_WAIT),
+        );
+
+        exec(&runtime, "UPDATE delegation_provisioning SET status='terminated' WHERE idempotency_key='other-assignment';
+            UPDATE trusted_channels SET revoked_at='now' WHERE channel_id='other-channel';
+            UPDATE capacity_reservations SET state='released',release_observation='process_exited'
+                WHERE reservation_id='other-reservation';").await;
+        runtime.host.capacity_changed.notify_waiters();
+        eventually(
+            &runtime,
+            "the running service did not follow the stopped driver",
+            "SELECT state='RECOVERING' FROM runtime_tasks",
+        )
+        .await;
+
+        pause(&runtime, &execution).await;
+        resume(&runtime, &execution, "resume-retry-limit")
+            .await
+            .unwrap();
+        assert_eq!(
+            sql(&runtime, "SELECT state FROM runtime_tasks").await,
+            "RECOVERING"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='AUTOMATIC_RESUMED'"
+            )
+            .await,
+            "0"
+        );
+
+        assert!(runtime
+            .host
+            .executor
+            .write(move |db| {
+                crate::native_commands::settle_unrecorded_tx(
+                    db,
+                    &task,
+                    "old-channel",
+                    "cmd",
+                    Some("native-command:old-wait"),
+                    "authority_changed",
+                    None,
+                    "fixture_process_exit",
+                    None,
+                    &Value::Null,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap());
+        eventually(
+            &runtime,
+            "the settled command did not release recovery",
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='AUTOMATIC_RESUMED')",
+        )
+        .await;
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='NATIVE_DRIVER_STOPPED'
+            AND json_extract(payload_json,'$.reason')='worker_retry_limit'"
+            )
+            .await,
+            "1"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT status FROM runtime_nodes WHERE node_id='done'"
+            )
+            .await,
+            "completed"
+        );
+        assert_eq!(sql(&runtime, "SELECT json_extract(result_json,'$.failure') FROM runtime_requests WHERE request_key='cmd'").await, "authority_changed");
+        close(root, runtime).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn resume_never_erases_an_outcome_unknown_barrier() {
         let (root, runtime, execution, task) = seeded(Routes {
@@ -1658,7 +1861,14 @@ mod resume_tests {
         .await;
         // One pass, against a process table in which no engine works in the project.
         assert!(!runtime.resettle_fixture().await.unwrap());
-        assert_eq!(sql(&runtime, "SELECT status FROM delegation_provisioning WHERE idempotency_key='gone-assignment'").await, "terminated");
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT status FROM delegation_provisioning WHERE idempotency_key='gone-assignment'"
+            )
+            .await,
+            "terminated"
+        );
         assert_eq!(sql(&runtime, "SELECT state||':'||release_observation FROM capacity_reservations WHERE reservation_id='gone-reservation'").await,
             "released:no_engine_process");
         assert_eq!(sql(&runtime, "SELECT json_extract(payload_json,'$.evidence')||':'||json_extract(payload_json,'$.delegations[0].attempt') FROM runtime_events WHERE type='NATIVE_PROCESS_SETTLED'").await,
@@ -1839,7 +2049,14 @@ mod resume_tests {
         std::fs::write(&registry, "4000000602 801\n").unwrap();
         // The registered peer works in the project: held, and the card is as it was.
         assert!(runtime.resettle_fixture().await.unwrap());
-        assert_eq!(sql(&runtime, "SELECT state FROM capacity_reservations WHERE reservation_id='alive-reservation'").await, "ambiguous");
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT state FROM capacity_reservations WHERE reservation_id='alive-reservation'"
+            )
+            .await,
+            "ambiguous"
+        );
         // Its pid is reused by another process (another start identity): it is gone, and
         // the unreadable neighbor nobody registered still does not hold the next look.
         std::fs::write(&registry, "4000000602 802\n").unwrap();
@@ -2065,24 +2282,51 @@ done
             "RECOVERING:native_session_outcome_unknown"
         );
         let latest_wait = "SELECT json_extract(payload_json,'$.status')||':'||json_extract(payload_json,'$.reason') FROM runtime_events WHERE type='WORKER_WAIT_CHANGED' ORDER BY id DESC LIMIT 1";
-        assert_eq!(sql(&runtime, latest_wait).await, "orphaned:native_session_lost");
+        assert_eq!(
+            sql(&runtime, latest_wait).await,
+            "orphaned:native_session_lost"
+        );
         // The owner answers the held question; the answer is durable and undelivered.
-        let owner = runtime.host.executor.read({
-            let t = task.clone();
-            move |db| {
-                Ok(db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&t], |r| {
-                    Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
-                })?)
-            }
-        }).unwrap().await.unwrap().unwrap();
+        let owner = runtime
+            .host
+            .executor
+            .read({
+                let t = task.clone();
+                move |db| {
+                    Ok(db.query_row(
+                        "SELECT owner_ref,epoch FROM task_owners WHERE task_id=?",
+                        [&t],
+                        |r| {
+                            Ok(cortex_core::ownership::OwnerEpoch {
+                                owner: r.get(0)?,
+                                epoch: r.get(1)?,
+                            })
+                        },
+                    )?)
+                }
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
         let answered = runtime
             .host
-            .answer(task.clone(), owner, "owner-answer".into(), question.clone(), RESTART_ANSWER.into())
+            .answer(
+                task.clone(),
+                owner,
+                "owner-answer".into(),
+                question.clone(),
+                RESTART_ANSWER.into(),
+            )
             .await
             .unwrap();
         assert_eq!(answered["recorded"], true);
-        assert_eq!(sql(&runtime, latest_wait).await, "ready:native_session_lost");
-        let claimed = "SELECT count(*) FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'";
+        assert_eq!(
+            sql(&runtime, latest_wait).await,
+            "ready:native_session_lost"
+        );
+        let claimed =
+            "SELECT count(*) FROM runtime_events WHERE type='WORKER_CONTINUATION_STARTED'";
         let restart_resumed = "SELECT count(*) FROM runtime_events WHERE type='NATIVE_RECOVERY_RESUMED' AND json_extract(payload_json,'$.restart_resume')=1 AND json_extract(payload_json,'$.restart_reason')='native_session_outcome_unknown'";
         let generic = "SELECT count(*) FROM runtime_events WHERE type IN ('AUTOMATIC_RESUMED','AUTOMATIC_CONTINUATION')";
         assert_eq!(sql(&runtime, claimed).await, "0");
@@ -2093,7 +2337,10 @@ done
         let t0 = tokio::time::Instant::now();
         assert_eq!(schedule.due(t0), vec!["project".to_owned()]);
         let pending = runtime.resettle_fixture().await.unwrap();
-        assert!(pending, "the first check is inconclusive: the old peer is visible");
+        assert!(
+            pending,
+            "the first check is inconclusive: the old peer is visible"
+        );
         finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, t0);
         let owed = schedule.next().expect("the re-check is owed");
         assert!(owed < t0 + SAFETY_TICK);
@@ -2101,7 +2348,10 @@ done
         // A task event starts a pass just before the owed deadline. The pass is held at a
         // barrier after its recovery step, which did not scan.
         schedule.task_event("project");
-        assert_eq!(schedule.due(owed - Duration::from_millis(1)), vec!["project".to_owned()]);
+        assert_eq!(
+            schedule.due(owed - Duration::from_millis(1)),
+            vec!["project".to_owned()]
+        );
         let (skipped_tx, skipped_rx) = tokio::sync::oneshot::channel();
         let (crossed_tx, crossed_rx) = tokio::sync::oneshot::channel::<()>();
         let pass = tokio::spawn({
@@ -2113,20 +2363,50 @@ done
                 CoreResult::Ok(pending)
             }
         });
-        assert!(skipped_rx.await.unwrap(), "recovery did not scan: the deadline is ahead");
-        assert!(engine.exists(), "the old peer is still observable in that pass");
-        assert_eq!(sql(&runtime, "SELECT status FROM delegation_provisioning WHERE idempotency_key='old-assignment'").await, "ambiguous");
-        assert_eq!(sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='NATIVE_PROCESS_SETTLED'").await, "0");
+        assert!(
+            skipped_rx.await.unwrap(),
+            "recovery did not scan: the deadline is ahead"
+        );
+        assert!(
+            engine.exists(),
+            "the old peer is still observable in that pass"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT status FROM delegation_provisioning WHERE idempotency_key='old-assignment'"
+            )
+            .await,
+            "ambiguous"
+        );
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT count(*) FROM runtime_events WHERE type='NATIVE_PROCESS_SETTLED'"
+            )
+            .await,
+            "0"
+        );
         assert_eq!(sql(&runtime, restart_resumed).await, "0");
         // The old peer exits and the deadline expires while the rest of the pass runs.
         std::fs::remove_dir_all(&engine).unwrap();
         assert!(!engine.exists(), "the exact old peer exited");
         runtime.elapse_exit_recheck(RECHECK_FIRST + Duration::from_secs(1));
-        assert!(runtime.exit_recheck_due().unwrap() < std::time::Instant::now(), "the deadline expired inside the pass");
+        assert!(
+            runtime.exit_recheck_due().unwrap() < std::time::Instant::now(),
+            "the deadline expired inside the pass"
+        );
         crossed_tx.send(()).unwrap();
         let pending = pass.await.unwrap().unwrap();
-        assert!(pending, "the pass that did not scan still reports the exit as owed");
-        assert_eq!(sql(&runtime, restart_resumed).await, "0", "nothing settled in that pass");
+        assert!(
+            pending,
+            "the pass that did not scan still reports the exit as owed"
+        );
+        assert_eq!(
+            sql(&runtime, restart_resumed).await,
+            "0",
+            "nothing settled in that pass"
+        );
         let ended = owed + Duration::from_millis(500);
 
         // A failed pass in the same timing waits a safety tick, as before.
@@ -2143,7 +2423,14 @@ done
         );
         assert_eq!(failed.next(), Some(ended + SAFETY_TICK));
         // The successful pass keeps the re-check owed at the pass floor.
-        finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, ended);
+        finish_pass(
+            &mut schedule,
+            "project",
+            &runtime,
+            Ok(pending),
+            false,
+            ended,
+        );
         assert_eq!(
             schedule.next(),
             Some(ended + PASS_FLOOR),
@@ -2157,12 +2444,34 @@ done
         // That pass scans, settles the old attempt and takes the settled-question branch.
         let pending = runtime.resettle_fixture().await.unwrap();
         assert!(!pending, "the exit settled on the floor pass");
-        finish_pass(&mut schedule, "project", &runtime, Ok(pending), false, ended + PASS_FLOOR);
+        finish_pass(
+            &mut schedule,
+            "project",
+            &runtime,
+            Ok(pending),
+            false,
+            ended + PASS_FLOOR,
+        );
         assert_eq!(schedule.next(), None, "settled: nothing is owed any more");
         assert_eq!(sql(&runtime, "SELECT state||':'||release_observation FROM capacity_reservations WHERE reservation_id='old-slot'").await, "released:no_engine_process");
-        assert_eq!(sql(&runtime, "SELECT status FROM delegation_provisioning WHERE idempotency_key='old-assignment'").await, "terminated");
-        assert_eq!(sql(&runtime, restart_resumed).await, "1", "the restart-question resume branch ran once");
-        assert_eq!(sql(&runtime, generic).await, "0", "not the generic automatic continuation");
+        assert_eq!(
+            sql(
+                &runtime,
+                "SELECT status FROM delegation_provisioning WHERE idempotency_key='old-assignment'"
+            )
+            .await,
+            "terminated"
+        );
+        assert_eq!(
+            sql(&runtime, restart_resumed).await,
+            "1",
+            "the restart-question resume branch ran once"
+        );
+        assert_eq!(
+            sql(&runtime, generic).await,
+            "0",
+            "not the generic automatic continuation"
+        );
 
         // The replacement worker is dispatched, receives its assignment, and asks the same
         // question again (the production ask_question of its own channel).
@@ -2173,7 +2482,10 @@ done
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(entered.exists(), "the replacement worker never received its prompt");
+        assert!(
+            entered.exists(),
+            "the replacement worker never received its prompt"
+        );
         let (replacement_channel, replacement_attempt, replacement_session): (String, String, String) =
             runtime.host.executor.read(|db| {
                 Ok(db.query_row(
@@ -2185,10 +2497,27 @@ done
         assert_ne!(replacement_attempt, "old-attempt");
         assert_ne!(replacement_session, "old-wire-session");
         let (channel, t) = (replacement_channel.clone(), task.clone());
-        let again = runtime.host.executor.write(move |db| {
-            lifecycle::waits::request_tx_bound(db, &t, &channel, "replacement-ask", &restart_question())
-        }).unwrap().await.unwrap().unwrap();
-        assert_eq!(again["question_id"], json!(question), "the replacement was bound to the exact question");
+        let again = runtime
+            .host
+            .executor
+            .write(move |db| {
+                lifecycle::waits::request_tx_bound(
+                    db,
+                    &t,
+                    &channel,
+                    "replacement-ask",
+                    &restart_question(),
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            again["question_id"],
+            json!(question),
+            "the replacement was bound to the exact question"
+        );
         std::fs::write(root.join("release"), "").unwrap();
 
         // One exact delivery: the replacement's sink, the claim and the settled delivery.
@@ -2197,9 +2526,20 @@ done
         // The answer also appears inside the replacement's assignment capsule (retained
         // owner decisions); only a prompt whose own text ends with it is the delivery.
         let delivery = format!("{RESTART_ANSWER}\",\"type\":\"text\"");
-        let received: Vec<&str> = sink.lines().filter(|line| line.contains(&delivery)).collect();
-        assert_eq!(received.len(), 1, "expected one delivery of the exact answer: {sink}");
-        assert!(received[0].contains("\"sessionId\":\"replacement-wire-session\""), "{}", received[0]);
+        let received: Vec<&str> = sink
+            .lines()
+            .filter(|line| line.contains(&delivery))
+            .collect();
+        assert_eq!(
+            received.len(),
+            1,
+            "expected one delivery of the exact answer: {sink}"
+        );
+        assert!(
+            received[0].contains("\"sessionId\":\"replacement-wire-session\""),
+            "{}",
+            received[0]
+        );
         assert_eq!(sql(&runtime, claimed).await, "1");
         let t = task.clone();
         let (claim, resumed): (Value, Value) = runtime.host.executor.read(move |db| {
@@ -2215,7 +2555,11 @@ done
         assert_eq!(resumed["question_id"], json!(question));
         assert_eq!(resumed["attempt_id"], json!(replacement_attempt));
         assert_eq!(sql(&runtime, "SELECT count(*) FROM pending_questions WHERE status='answered' AND answer_text='Brief output, restart delivery proof 7c1e'").await, "1");
-        assert_eq!(sql(&runtime, "SELECT count(*) FROM pending_questions").await, "1", "no replacement card was published");
+        assert_eq!(
+            sql(&runtime, "SELECT count(*) FROM pending_questions").await,
+            "1",
+            "no replacement card was published"
+        );
         // A later pass delivers nothing again.
         assert!(!runtime.resettle_fixture().await.unwrap());
         runtime.continue_automatic_tasks().await.unwrap();
@@ -2223,7 +2567,10 @@ done
         assert_eq!(sql(&runtime, restart_resumed).await, "1");
         assert_eq!(sql(&runtime, generic).await, "0");
         let sink = std::fs::read_to_string(root.join("prompt-sink")).unwrap();
-        assert_eq!(sink.lines().filter(|line| line.contains(&delivery)).count(), 1);
+        assert_eq!(
+            sink.lines().filter(|line| line.contains(&delivery)).count(),
+            1
+        );
         close(root, runtime).await;
     }
 
@@ -3183,10 +3530,9 @@ impl Runtime {
                     settle.await?;
                 }
             }
-            // Continue on a task held for recovery (a restart left an outcome unknown
-            // while it was paused) has nothing to resume: no driver would run it. Every
-            // owned process is already confirmed gone (Resume refuses otherwise), so it
-            // continues like an owner message, never silently doing nothing.
+            // A legacy recovery hold may need the old coordinator relaunch.
+            // A retry-limit continuation must instead keep its command
+            // settlement fence in resume_task.
             let route = match route {
                 _ if boundary => None,
                 Some(route) => Some(route),
@@ -3657,20 +4003,30 @@ impl Runtime {
         }
     }
 
-    /// RECOVERING with a recorded reason: no driver continues it on its own.
+    /// A recovery hold that requires the legacy owner-initiated relaunch.
     async fn held_for_recovery(&self, task: &str) -> CoreResult<bool> {
         let task = task.to_owned();
         self.host
             .executor
             .read(move |db| {
-                Ok(db
+                let recovering = db
                     .query_row(
                         "SELECT state='RECOVERING' AND coalesce(blocker,'')!='' FROM runtime_tasks WHERE task_id=?",
                         [&task],
                         |r| r.get::<_, bool>(0),
                     )
                     .optional()?
-                    .unwrap_or(false))
+                    .unwrap_or(false);
+                if !recovering {
+                    return Ok(false);
+                }
+                // Retry exhaustion already recorded its continuation. A route
+                // pause preserves the worker stop as the originating reason.
+                let retry_limit = lifecycle::automatic::owed(db, &task)?.is_some_and(|owed| {
+                    owed.evidence["reason"] == "worker_retry_limit"
+                        || owed.evidence["process_reason"] == "worker_retry_limit"
+                });
+                Ok(!retry_limit)
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?
@@ -3984,7 +4340,7 @@ impl Runtime {
             let mut active = false;
             let mut tasks = Vec::new();
             for (task, bound) in rows {
-                if automatic::owed(db, &task)?.is_some() {
+                if automatic::owed(db, &task)?.is_some() || automatic::retry_limit_waiting(db, &task)? {
                     active |= bound;
                     tasks.push(task);
                 } else if bound && !automatic::held(db, &task)? {
@@ -4124,7 +4480,7 @@ impl Runtime {
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
         Ok(())
     }
-    /// Start a follower for every task the no-stop policy owes a continuation.
+    /// Start a follower for each open retry stop or owed continuation.
     pub(crate) async fn follow_owed_continuations(self: &Arc<Self>) -> CoreResult<()> {
         let tasks = self
             .host
@@ -4132,13 +4488,15 @@ impl Runtime {
             .read(|db| {
                 let rows = db
                     .prepare(
-                        "SELECT task_id FROM runtime_tasks WHERE state='RECOVERING' ORDER BY rowid",
+                        "SELECT task_id FROM runtime_tasks WHERE state='RECOVERING' OR blocker=? ORDER BY rowid",
                     )?
-                    .query_map([], |r| r.get::<_, String>(0))?
+                    .query_map([lifecycle::automatic::RETRY_LIMIT_WAIT], |r| r.get::<_, String>(0))?
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut owed = Vec::new();
                 for task in rows {
-                    if lifecycle::automatic::owed(db, &task)?.is_some() {
+                    if lifecycle::automatic::owed(db, &task)?.is_some()
+                        || lifecycle::automatic::retry_limit_waiting(db, &task)?
+                    {
                         owed.push(task);
                     }
                 }
@@ -4151,11 +4509,10 @@ impl Runtime {
         }
         Ok(())
     }
-    /// Keep continuing `task` until its owed continuation has launched or is no longer
-    /// owed: the runtime's own wait (a session or command whose end the host has not
-    /// yet confirmed, a route that does not qualify yet) is retried with backoff
-    /// (0.2 s doubling to 30 s), never handed to the owner. The follower ends with the
-    /// service.
+    /// Follow the retry stop and its continuation until recovery launches or is no
+    /// longer owed. The runtime rechecks unsettled sessions, commands and routes on
+    /// wake events, with a timed fallback (0.2 s doubling to 30 s). The follower ends
+    /// with the service.
     pub(crate) fn follow_continuation(
         self: &Arc<Self>,
         task: String,
@@ -4190,12 +4547,18 @@ impl Runtime {
                 if *runtime.stop.borrow() {
                     return;
                 }
+                let wake = runtime.wake.notified();
+                let capacity = runtime.host.capacity_changed.notified();
+                let dependency = runtime.host.dependency_changed.notified();
                 match runtime.continue_one(&task).await {
                     Ok(Continuation::Done) => return,
                     Ok(Continuation::Later) | Err(_) => {}
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {},
+                    _ = wake => {},
+                    _ = capacity => {},
+                    _ = dependency => {},
                     _ = stop.wait_for(|stopping| *stopping) => return,
                 }
                 delay = (delay * 2).min(std::time::Duration::from_secs(30));
@@ -4281,14 +4644,45 @@ impl Runtime {
                         },
                     )
                     .optional()?;
-                Ok(match owner {
-                    Some(owner) => automatic::owed(db, &t)?.map(|owed| (owner, owed)),
-                    None => None,
-                })
+                let owed = automatic::owed(db, &t)?;
+                let waiting = automatic::retry_limit_waiting(db, &t)?;
+                Ok(owner.map(|owner| (owner, owed, waiting)))
             })?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        let Some((owner, owed)) = found else {
+        let Some((owner, owed, retry_wait)) = found else {
+            return Ok(Continuation::Done);
+        };
+        let owed = if retry_wait {
+            let Ok(_serial) = self.controls.try_lock() else {
+                return Ok(Continuation::Later);
+            };
+            let (t, o) = (task.to_owned(), owner.clone());
+            let (owed, waiting) = self
+                .host
+                .executor
+                .write(move |db| {
+                    cortex_core::ownership::check_tx(db, &t, &o)?;
+                    if automatic::retry_limit_waiting(db, &t)? {
+                        domain::stop_tx(db, &t, "worker_retry_limit")?;
+                    }
+                    Ok((
+                        automatic::owed(db, &t)?,
+                        automatic::retry_limit_waiting(db, &t)?,
+                    ))
+                })?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
+            if waiting {
+                drop(_serial);
+                let _ = self.resettle_unconfirmed_exits().await;
+                return Ok(Continuation::Later);
+            }
+            owed
+        } else {
+            owed
+        };
+        let Some(owed) = owed else {
             return Ok(Continuation::Done);
         };
         // A task parked behind missing access or an outage is the runtime's own wait:
@@ -4327,7 +4721,12 @@ impl Runtime {
         if owed.evidence["pause_kind"] == automatic::OBSTACLE_PAUSE
             && matches!(
                 owed.evidence["resume_state"].as_str(),
-                Some("EXECUTING") | Some("PLAN_READY") | Some("ANSWER_READY") | Some("REVIEWING") | Some("VERIFYING") | Some("RECONCILING")
+                Some("EXECUTING")
+                    | Some("PLAN_READY")
+                    | Some("ANSWER_READY")
+                    | Some("REVIEWING")
+                    | Some("VERIFYING")
+                    | Some("RECONCILING")
             )
         {
             // The owner authorized the Git setup for a path-limit stop: the runtime runs
@@ -4356,7 +4755,12 @@ impl Runtime {
                     // continues with the retry instruction instead.
                     let route = if matches!(
                         evidence["resume"].as_str(),
-                        Some("execution") | Some("plan_ready") | Some("answer_ready") | Some("reviewing") | Some("verifying") | Some("reconciling")
+                        Some("execution")
+                            | Some("plan_ready")
+                            | Some("answer_ready")
+                            | Some("reviewing")
+                            | Some("verifying")
+                            | Some("reconciling")
                     ) {
                         None
                     } else {
@@ -4705,15 +5109,21 @@ pub(crate) fn continuation_prompt(evidence: &Value) -> String {
         "revision":evidence["revision"],"events":evidence["events"],"reports":evidence["reports"],
         "continuation":evidence["count"],"strategy":strategy});
     let mut prompt = if evidence["initial_planning"] == true {
-        format!("Continue the original request from the retained-state capsule. {instruction} Submit an evidence-backed informational answer, a plan, or a structured question as appropriate. Do not present missing evidence as a result.")
+        format!(
+            "Continue the original request from the retained-state capsule. {instruction} Submit an evidence-backed informational answer, a plan, or a structured question as appropriate. Do not present missing evidence as a result."
+        )
     } else if strategy == "ask_owner" {
         // An owner decision: the turn asks; it does not plan the blocked work (a plan
         // is refused with owner_question_required until the question is asked).
-        format!("Ask the owner before planning the blocked work. {instruction} Read the current capsule (obstacles.owner_decisions) and the cited reports. Runtime evidence: {}",
+        format!(
+            "Ask the owner before planning the blocked work. {instruction} Read the current capsule (obstacles.owner_decisions) and the cited reports. Runtime evidence: {}",
             json!({"reason":evidence["reason"],"revision":evidence["revision"],"reports":evidence["reports"],
-                "decisions":evidence["decisions"],"classification":evidence["classification"],"strategy":strategy}))
+                "decisions":evidence["decisions"],"classification":evidence["classification"],"strategy":strategy})
+        )
     } else {
-        format!("Continue the task with a fresh plan and finish it. {instruction} Retain all mandatory checks. Read the current capsule and cited reports. Runtime evidence: {refs}")
+        format!(
+            "Continue the task with a fresh plan and finish it. {instruction} Retain all mandatory checks. Read the current capsule and cited reports. Runtime evidence: {refs}"
+        )
     };
     let uncertain = evidence["uncertainty"]
         .as_array()

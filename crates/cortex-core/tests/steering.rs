@@ -157,6 +157,352 @@ fn assert_amend_refused(s: &Store, task: &str, args: &Value, code: &str) {
 }
 
 #[test]
+fn owner_scope_selection_recalculates_actions_and_exclusively_bound_checks() {
+    use cortex_core::lifecycle::{scope_reduction, skill_proposals, waits};
+    let (project, s) = setup();
+    let (task, execution) = started(&s, 302);
+    let mut retained = node("keep", "general", &["exclude"]);
+    retained["delivers"] = json!(["keep"]);
+    let mut excluded = node("exclude", "general", &[]);
+    excluded["delivers"] = json!(["exclude"]);
+    let keep_check = json!(["test", "-f", "src/kept"]);
+    let old_check = json!(["test", "-f", "src/excluded"]);
+    let shared_check = json!(["cargo", "check"]);
+    let independently_owed = json!(["cargo", "test"]);
+    begin_plan(
+        &s,
+        &task,
+        &json!({
+            "tasks":[excluded, retained],
+            "outcomes":[{"id":"keep","statement":"Perform and verify the kept action."},
+                        {"id":"exclude","statement":"Perform the excluded action."}],
+            "verification":[keep_check, old_check, shared_check],
+            "verification_requires_outcomes":["keep","exclude"],
+            "verification_outcomes_by_command":[
+                {"argv":keep_check,"outcomes":["keep"]},
+                {"argv":old_check,"outcomes":["exclude"]},
+                {"argv":shared_check,"outcomes":["keep","exclude"]}
+            ]
+        }),
+    );
+    say(
+        &s,
+        &execution,
+        "narrow",
+        "Skip the excluded action. Perform and verify the kept action.",
+    )
+    .unwrap();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+            [&task],
+        )?;
+        assert!(steering::apply_pending_tx(db, &task)?);
+        cortex_core::lifecycle::event_tx(
+            db,
+            &task,
+            "VERIFICATION_FAILED",
+            json!({"revision":1,"unresolved_commands":[keep_check,old_check,shared_check]}),
+        )?;
+        cortex_core::lifecycle::event_tx(
+            db,
+            &task,
+            "VERIFICATION_REVISED",
+            json!({"revision":1,"dropped_failed":[independently_owed]}),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let mut keep = node("keep", "general", &[]);
+    keep["delivers"] = json!(["keep"]);
+    let next = json!({"tasks":[keep],"outcomes":[{"id":"keep"}],
+        "verification":[keep_check],"verification_requires_outcomes":["keep"]});
+    assert_eq!(
+        s.write(|db| plan::accept_tx(db, &task, "coordinator", "unapproved", &next))
+            .unwrap_err()
+            .code(),
+        "plan_outcome_dropped",
+    );
+
+    let form =
+        json!({"scope_reduction":{"source_request":"narrow","exclude_outcomes":["exclude"]}});
+    for (key, selected) in [("decline", 1), ("confirm", 0)] {
+        let q = s
+            .write(|db| skill_proposals::request(db, &project.0, &task, "coordinator", key, &form))
+            .unwrap();
+        let id = q["question_id"].as_str().unwrap();
+        s.write(|db| {
+            let label = if selected == 0 {
+                "Confirm scope reduction"
+            } else {
+                "Keep the current scope"
+            };
+            assert!(waits::answer_selected_tx(
+                db,
+                &task,
+                id,
+                label,
+                "text",
+                Some("owner"),
+                Some(selected)
+            )?);
+            assert_eq!(
+                scope_reduction::summary(db, &task)?.is_some(),
+                selected == 0
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+    let accepted = s
+        .write(|db| plan::accept_tx(db, &task, "coordinator", "narrowed", &next))
+        .unwrap();
+    assert_eq!(accepted["state"], "PLAN_READY");
+    let stored = active_plan_args(&s)["plan"].clone();
+    assert_eq!(
+        stored["outcomes"],
+        json!([{"id":"keep","statement":"Perform and verify the kept action."}])
+    );
+    assert_eq!(stored["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(stored["tasks"][0]["id"], "keep");
+    assert_eq!(stored["tasks"][0]["dependencies"], json!([]));
+    assert_eq!(
+        stored["verification"],
+        json!([keep_check, shared_check, independently_owed])
+    );
+    assert_eq!(
+        stored["verification_outcomes_by_command"],
+        json!([
+            {"argv":keep_check,"outcomes":["keep"]},
+            {"argv":shared_check,"outcomes":["keep"]}
+        ])
+    );
+    assert_eq!(count(&s, scope_reduction::APPLIED), 1);
+    let owed = s
+        .read(|db| plan::required_verification_view(db, &task))
+        .unwrap();
+    assert!(owed.iter().any(|entry| entry["argv"] == keep_check));
+    assert!(owed.iter().any(|entry| entry["argv"] == independently_owed));
+    assert!(owed.iter().all(|entry| entry["argv"] != old_check));
+}
+
+#[test]
+fn exact_owner_scope_directive_applies_once_and_does_not_waive_a_later_failure() {
+    let (_project, s) = setup();
+    let (task, execution) = started(&s, 303);
+    let mut work = node("work", "general", &[]);
+    work["delivers"] = json!(["main", "optional"]);
+    let general = json!(["cargo", "check"]);
+    let retired = json!(["test", "-f", "src/optional"]);
+    begin_plan(
+        &s,
+        &task,
+        &json!({"tasks":[work],
+            "outcomes":[{"id":"main","statement":"Complete the required work."},
+                        {"id":"optional","statement":"Complete the extra work."}],
+            "verification":[general,retired],
+            "verification_outcomes_by_command":[{"argv":retired,"outcomes":["optional"]}]
+        }),
+    );
+    say(
+        &s,
+        &execution,
+        "example",
+        "For example, you can type:\nexclude-outcome: optional",
+    )
+    .unwrap();
+    assert!(s
+        .read(|db| cortex_core::lifecycle::scope_reduction::summary(db, &task))
+        .unwrap()
+        .is_none());
+    say(
+        &s,
+        &execution,
+        "named",
+        "Исключаю «Complete the extra work.»",
+    )
+    .unwrap();
+    assert!(s
+        .read(|db| cortex_core::lifecycle::scope_reduction::summary(db, &task))
+        .unwrap()
+        .is_some());
+    s.write(|db| {
+        cortex_core::lifecycle::event_tx(db, &task, "PLAN_AMENDED", json!({"revision":1}))?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(s
+        .read(|db| cortex_core::lifecycle::scope_reduction::summary(db, &task))
+        .unwrap()
+        .is_none());
+    say(&s, &execution, "direct", "exclude-outcome: optional").unwrap();
+    let mut work = node("work", "general", &[]);
+    work["delivers"] = json!(["main"]);
+    let next = json!({"tasks":[work],"outcomes":[{"id":"main"}],"verification":[general]});
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+            [&task],
+        )?;
+        assert!(steering::apply_pending_tx(db, &task)?);
+        cortex_core::lifecycle::event_tx(
+            db,
+            &task,
+            "VERIFICATION_FAILED",
+            json!({"revision":1,"unresolved_commands":[retired]}),
+        )?;
+        plan::accept_tx(db, &task, "coordinator", "direct-plan", &next)?;
+        assert!(cortex_core::lifecycle::scope_reduction::summary(db, &task)?.is_none());
+        assert!(plan::required_verification_view(db, &task)?
+            .iter()
+            .all(|e| e["argv"] != retired));
+        cortex_core::lifecycle::event_tx(
+            db,
+            &task,
+            "VERIFICATION_FAILED",
+            json!({"revision":2,"unresolved_commands":[retired]}),
+        )?;
+        assert!(plan::required_verification_view(db, &task)?
+            .iter()
+            .any(|e| e["argv"] == retired));
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+            [&task],
+        )?;
+        let mut reintroduced = next.clone();
+        reintroduced["tasks"][0]["delivers"] = json!(["main", "optional"]);
+        reintroduced["outcomes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"optional","statement":"Complete the extra work."}));
+        assert_eq!(
+            plan::accept_tx(db, &task, "coordinator", "stale-scope", &reintroduced)
+                .unwrap_err()
+                .code(),
+            "scope_reduction_outcome_reintroduced",
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn direct_live_scope_reduction_retains_an_independent_completed_result() {
+    let (_project, s) = setup();
+    let (task, execution) = started(&s, 304);
+    let mut keep = node("keep", "general", &[]);
+    keep["delivers"] = json!(["keep"]);
+    let mut exclude = node("exclude", "general", &[]);
+    exclude["delivers"] = json!(["exclude"]);
+    let keep_check = json!(["test", "-f", "src/kept"]);
+    let drop_check = json!(["test", "-f", "src/excluded"]);
+    begin_plan(
+        &s,
+        &task,
+        &json!({
+            "tasks":[keep,exclude],
+            "outcomes":[{"id":"keep","statement":"Complete the independent action."},
+                        {"id":"exclude","statement":"Complete the other action."}],
+            "verification":[keep_check,drop_check],
+            "verification_outcomes_by_command":[{"argv":drop_check,"outcomes":["exclude"]}]
+        }),
+    );
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_nodes SET status='completed',assignment_ref='independent-assignment',
+               result_json=json_object('report_ref','retained-fixture')
+             WHERE task_id=? AND node_id='keep'",
+            [&task],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    say(&s, &execution, "owner-narrow", "exclude-outcome: exclude").unwrap();
+    let mut args = active_plan_args(&s);
+    args["plan"]["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|n| n["id"] == "keep");
+    args["plan"]["outcomes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|o| o["id"] == "keep");
+    args["plan"]["verification"] = json!([keep_check]);
+    args["plan"]
+        .as_object_mut()
+        .unwrap()
+        .remove("verification_outcomes_by_command");
+    assert_amend_refused(&s, &task, &args, "active_plan_verification_locked");
+    args["source_request"] = json!("owner-narrow");
+    let accepted = s
+        .write(|db| plan::amend_active_tx(db, &task, &args))
+        .unwrap();
+    assert_eq!(accepted["revision"], 1);
+    assert_eq!(accepted["nodes"]["cancelled"], json!(["exclude"]));
+    assert_eq!(
+        one(
+            &s,
+            "SELECT assignment_ref FROM runtime_nodes WHERE node_id='keep'"
+        ),
+        "independent-assignment"
+    );
+    assert_eq!(one(&s, "SELECT json_extract(result_json,'$.report_ref') FROM runtime_nodes WHERE node_id='keep'"), "retained-fixture");
+    let plan = active_plan_args(&s)["plan"].clone();
+    assert_eq!(plan["verification"], json!([keep_check]));
+    assert_eq!(
+        s.read(|db| completion::verification_commands(db, &task, &plan))
+            .unwrap(),
+        vec![vec!["test", "-f", "src/kept"]]
+    );
+}
+
+#[test]
+fn targeted_and_full_steering_report_the_same_outcome_overflow() {
+    let (_project, s) = setup();
+    let (task, _execution) = started(&s, 301);
+    let mut work = node("work", "general", &[]);
+    work["delivers"] = json!(["work"]);
+    let mut outcomes = vec![json!({"id":"work","statement":"Complete work."})];
+    outcomes.extend((1..31).map(|i| {
+        json!({"id":format!("later{i}"),
+        "statement":format!("Deliver deferred result {i}."),"deferred":"Later work."})
+    }));
+    begin_plan(
+        &s,
+        &task,
+        &json!({"tasks":[work],"verification":[["cargo","test"]],
+        "verification_requires_outcomes":[],"outcomes":outcomes}),
+    );
+    let active = active_plan_args(&s);
+    let at_limit = json!({"expected_plan":active["expected_plan"],"changes":{
+        "add_outcomes":[{"id":"last","statement":"Deliver the last result.","deferred":"Later work."}]
+    }});
+    s.write(|db| plan::amend_active_tx(db, &task, &at_limit))
+        .unwrap();
+
+    let mut full = active_plan_args(&s);
+    let extra =
+        json!({"id":"excess","statement":"Deliver another result.","deferred":"Later work."});
+    full["plan"]["outcomes"]
+        .as_array_mut()
+        .unwrap()
+        .push(extra.clone());
+    let targeted =
+        json!({"expected_plan":full["expected_plan"],"changes":{"add_outcomes":[extra]}});
+    for request in [targeted, full] {
+        assert!(matches!(
+            s.write(|db| plan::amend_active_tx(db, &task, &request)),
+            Err(cortex_core::CoreError::PlanOutcomeLimit {
+                existing: 32,
+                proposed: 33,
+                maximum: 32
+            })
+        ));
+    }
+}
+
+#[test]
 fn active_plan_replaces_only_unclaimed_work_and_locks_verification_routing_and_scope() {
     let (_p, s) = setup();
     let (task, execution) = started(&s, 1);

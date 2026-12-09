@@ -2,7 +2,10 @@
 //! `read_capsule` (every channel) and `check_preflight` (every role that runs
 //! checks). The recipient is always the authenticated channel itself; no
 //! argument selects another task, role or assignment.
-use cortex_core::{channels::Identity, recovery_context, CoreError, CoreResult, Store};
+use cortex_core::{
+    channels::{Credential, Identity},
+    recovery_context, CoreError, CoreResult, Store,
+};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -97,6 +100,7 @@ pub(super) fn task_context(
 /// `sources` section; every other section is current durable state.
 pub(super) fn capsule(
     store: &Store,
+    credential: &Credential,
     i: &Identity,
     args: &Value,
     batched: bool,
@@ -104,8 +108,18 @@ pub(super) fn capsule(
     if i.role == "worker" && i.assignment.is_none() {
         return Err(CoreError::Refused("capsule_unavailable"));
     }
-    let mut value =
-        store.read(|db| recovery_context::snapshot_for(db, &i.task, i.assignment.as_deref()))?;
+    let (mut value, review) = store.read(|db| {
+        match recovery_context::reviewer_snapshot(db, i, true)? {
+            Some(review) => Ok((review, true)),
+            None => Ok((recovery_context::snapshot_for(db, &i.task, i.assignment.as_deref())?, false)),
+        }
+    })?;
+    if i.role == "worker" && i.stage.as_deref() == Some("execution") {
+        let reports = store.read(|db| {
+            crate::native_results::required_report_preflight(store, db, &credential.channel_id, i)
+        })?;
+        value["result_preflight"] = json!({"required_reports":reports});
+    }
     if let Some(bound) = args["at_revision"].as_i64() {
         let current: i64 = store.read(|db| {
             Ok(db.query_row(
@@ -127,6 +141,8 @@ pub(super) fn capsule(
     value["role_and_tool_access"] = json!({"tools":served_tools(i)});
     if batched {
         Ok(value)
+    } else if review {
+        crate::native_commands::defer_json(store, i, value)
     } else {
         defer_keeping_outcomes(store, i, value)
     }
@@ -166,6 +182,28 @@ pub(super) fn review_coverage(
         allowed,
         |path| crate::native_project::review_file_version(root, path, &mut budget),
     )
+}
+
+pub(super) fn review_report_preflight(
+    store: &Store,
+    credential: &Credential,
+    identity: &Identity,
+    value: &mut Value,
+) -> CoreResult<()> {
+    let (unread, unavailable) = crate::native_results::predecessor_reading(
+        store, credential, identity, &Value::Null,
+    )?;
+    // The coverage page is assembled outside the writer lane. Recheck the
+    // recipient after the report probe before exposing its private references.
+    let current = store.read(|db| {
+        cortex_core::channels::authenticate(db, &credential.channel_id, credential.secret(), true)
+    })?;
+    if current != *identity {
+        return Err(CoreError::Refused("channel_identity_changed"));
+    }
+    value["unread_predecessor_reports"] = json!(unread);
+    value["unavailable_predecessor_reports"] = json!(unavailable);
+    Ok(())
 }
 
 const PROGRAM_MISSING: &str = "The check program is unavailable in its execution environment. Install the required tool in an isolated project-private tools directory (for example .venv), without sudo or system changes, or choose another executable check. Probe again before depending on it. If neither is possible, ask the owner now through ask_question (workers) or user_question_request (coordinator); do not defer the decision until the result.";
@@ -346,9 +384,12 @@ pub(super) fn plan_outcomes(value: &Value) -> Value {
     }
     compact
 }
-/// `defer_json` that keeps [`plan_outcomes`] inline when the reply is deferred.
+/// Keep small actionable projections inline when the capsule is deferred.
 fn defer_keeping_outcomes(store: &Store, i: &Identity, value: Value) -> CoreResult<Value> {
-    let compact = plan_outcomes(&value);
+    let mut compact = plan_outcomes(&value);
+    if let Some(preflight) = value.get("result_preflight") {
+        compact["result_preflight"] = preflight.clone();
+    }
     let mut reply = crate::native_commands::defer_json(store, i, value)?;
     if reply["deferred"] == true {
         merge(&mut reply, compact);

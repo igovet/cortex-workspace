@@ -9,6 +9,27 @@ fn proposal() -> Value {
 }
 
 #[test]
+fn required_report_refuses_an_indirect_dependency_at_its_index() {
+    let mut plan = proposal();
+    let mut source = plan["tasks"][0].clone();
+    source["id"] = json!("source");
+    let mut middle = source.clone();
+    middle["id"] = json!("middle");
+    middle["dependencies"] = json!(["source"]);
+    let mut consumer = source.clone();
+    consumer["id"] = json!("consumer");
+    consumer["dependencies"] = json!(["middle"]);
+    consumer["required_reports"] = json!([{"from_node":"middle"}, {"from_node":"source"}]);
+    plan["tasks"] = json!([source, middle, consumer]);
+    assert!(matches!(
+        plan::validate(&plan),
+        Err(cortex_core::CoreError::IndirectRequiredReport { node: 2, entry: 1 })
+    ));
+    plan["tasks"][2]["dependencies"] = json!(["middle", "source"]);
+    assert!(plan::validate(&plan).is_ok());
+}
+
+#[test]
 fn sixty_four_external_steps_are_admitted_but_sixty_five_are_refused() {
     let mut plan = proposal();
     let tasks = (0..64)
@@ -817,7 +838,13 @@ fn owed_verification_is_visible_and_appended_by_the_runtime_never_refused() {
 }
 
 /// A published, approved independent review of `revision` with the given goal coverage.
-fn approved_review(s: &cortex_core::Store, node: &str, revision: i64, verdict: &str, coverage: Value) {
+fn approved_review(
+    s: &cortex_core::Store,
+    node: &str,
+    revision: i64,
+    verdict: &str,
+    coverage: Value,
+) {
     let digest = "d".repeat(64);
     s.write(|db| {
         db.execute(
@@ -886,9 +913,12 @@ fn a_repair_plan_carries_forward_only_outcomes_an_approved_review_delivered() {
         "plan_outcome_uncovered"
     );
     assert_eq!(
-        plan::validate(&repair(json!([entry("ghost", "r_aaaaaaaaaaaa")]), json!(["b"])))
-            .unwrap_err()
-            .code(),
+        plan::validate(&repair(
+            json!([entry("ghost", "r_aaaaaaaaaaaa")]),
+            json!(["b"])
+        ))
+        .unwrap_err()
+        .code(),
         "plan_outcome_unknown"
     );
     for bad in [
@@ -929,7 +959,10 @@ fn a_repair_plan_carries_forward_only_outcomes_an_approved_review_delivered() {
     // Another report, an outcome the review did not deliver, and a task that also
     // delivers (or defers) the carried outcome are all refused.
     assert_eq!(
-        code(&repair(json!([entry("a", "r_bbbbbbbbbbbb")]), json!(["b"])), "k5"),
+        code(
+            &repair(json!([entry("a", "r_bbbbbbbbbbbb")]), json!(["b"])),
+            "k5"
+        ),
         "plan_carry_forward_unbound"
     );
     assert_eq!(
@@ -950,7 +983,8 @@ fn a_repair_plan_carries_forward_only_outcomes_an_approved_review_delivered() {
         "plan_carry_forward_conflict"
     );
     // The diagnosis of an uncovered plan does not list a carried outcome as uncovered.
-    let diagnosis = plan::outcome_diagnosis(&repair(json!([entry("a", "r_aaaaaaaaaaaa")]), json!([])));
+    let diagnosis =
+        plan::outcome_diagnosis(&repair(json!([entry("a", "r_aaaaaaaaaaaa")]), json!([])));
     assert_eq!(diagnosis["uncovered"], json!(["b"]));
     // The exact approved outcome is carried: only the new work delivers.
     assert_eq!(code(&carry_a, "k8"), "accepted");

@@ -62,6 +62,7 @@ fn engine_connection_registration_matches_captured_bytes_and_reuses_unchanged() 
         let mut expected: Value = serde_json::from_str(&content).unwrap();
         let r = &mut expected["connections"]["cn_000000000001"];
         r["auth_observed_at_ms"] = json!(1794614400000_i64);
+        r["max_concurrent_sessions"] = json!(64);
         // The captured fingerprint is bound to normalized root/architecture argv.
         let adapter = r["launch_command"].clone();
         let args: Vec<_> = adapter
@@ -127,6 +128,7 @@ fn engine_connection_registration_matches_captured_bytes_and_reuses_unchanged() 
         // Python reuses the first raw record, not the lexicographically first ID.
         let mut other = expected["connections"]["cn_000000000001"].clone();
         other["id"] = json!("cn_000000000002");
+        other["max_concurrent_sessions"] = json!(4);
         let raw = format!("{{\"schema_version\":1,\"connections\":{{\"cn_000000000002\":{},\"cn_000000000001\":{}}},\"override_history\":{{}}}}",
             serde_json::to_string(&other).unwrap(),
             serde_json::to_string(&expected["connections"]["cn_000000000001"]).unwrap());

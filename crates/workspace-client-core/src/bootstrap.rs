@@ -47,7 +47,9 @@ pub enum Event {
     Machines(ChangeSet<MachineId, Machine>),
     Projects(ChangeSet<ProjectKey, Project>),
     Store(Box<StoreChanges>),
-    MachineReadsFinished,
+    MachineReadsStarted { new_connection: bool },
+    /// The batch drained; only an accepted project registry confirms whether it is empty.
+    MachineReadsFinished { registry_read: bool },
     HistoryReady(SubscriptionId),
     HistoryEnded(SubscriptionId, Option<ClientError>),
     RequestFailed(ClientError),
@@ -323,6 +325,10 @@ async fn run(
     let mut generation = None;
     let mut connected = false;
     let mut pending = HashSet::new();
+    let mut registry_read = false;
+    // Keep at most one board outside the bounded command queue while the
+    // transport is full. Continue draining replies and honour shutdown.
+    let mut pending_board = None;
     loop {
         tokio::select! {
             biased;
@@ -351,16 +357,21 @@ async fn run(
                     }
                     if !connected || !was_connected {
                         pending.clear();
+                        registry_read = false;
                     }
                     if connected && !was_connected {
-                        pending = read_machine(&session, &mut dispatch);
+                        pending = read_machine(&session, true, &mut dispatch);
                     }
                 }
                 Some(ClientEvent::Reply { request, read, result }) if generation == Some(read.connection_generation) => {
                     match result {
                         Ok(ClientReply::Projects(rows)) => match store.apply_registry(&read, rows) {
-                            Ok(changes) if !changes.is_empty() => dispatch(Event::Projects(changes)),
-                            Ok(_) => {}
+                            Ok(changes) => {
+                                registry_read |= pending.contains(&request);
+                                if !changes.is_empty() {
+                                    dispatch(Event::Projects(changes));
+                                }
+                            }
                             Err(_) => dispatch(Event::StoreRejected),
                         },
                         Ok(ClientReply::Capabilities(caps)) => match store.apply_capabilities(&read, caps) {
@@ -377,7 +388,7 @@ async fn run(
                         Err(error) => dispatch(Event::RequestFailed(error)),
                     }
                     if pending.remove(&request) && pending.is_empty() {
-                        dispatch(Event::MachineReadsFinished);
+                        dispatch(Event::MachineReadsFinished { registry_read: std::mem::take(&mut registry_read) });
                     }
                 }
                 Some(ClientEvent::Subscription { input, .. }) => apply_input(&mut store, *input, &mut dispatch),
@@ -390,10 +401,23 @@ async fn run(
                     break;
                 }
             },
-            command = commands.recv() => match command {
-                Some(Command::Refresh) if connected && pending.is_empty() => pending = read_machine(&session, &mut dispatch),
+            result = async {
+                session.client.submit_board_when_ready(pending_board.as_ref().unwrap()).await
+            }, if pending_board.is_some() => {
+                pending_board = None;
+                if result.is_err() {
+                    dispatch(Event::RequestFailed(ClientError::Unavailable {
+                        reason: "Workspace client is no longer accepting requests".into(),
+                    }));
+                }
+            },
+            command = commands.recv(), if pending_board.is_none() => match command {
+                Some(Command::Refresh) if connected && pending.is_empty() => pending = read_machine(&session, false, &mut dispatch),
                 Some(Command::Refresh) if !connected => dispatch(Event::RequestFailed(ClientError::Disconnected)),
                 Some(Command::Refresh) => {} // A refresh is already pending.
+                Some(Command::Read(ClientRequest::Board { project })) => {
+                    pending_board = Some(project);
+                }
                 Some(Command::Read(request)) => {
                     if let Err(error) = session.client.try_submit(request) {
                         dispatch(Event::SubmitFailed(error));
@@ -415,7 +439,12 @@ async fn run(
     }
 }
 
-fn read_machine(session: &Session, dispatch: &mut impl FnMut(Event)) -> HashSet<RequestId> {
+fn read_machine(
+    session: &Session,
+    new_connection: bool,
+    dispatch: &mut impl FnMut(Event),
+) -> HashSet<RequestId> {
+    dispatch(Event::MachineReadsStarted { new_connection });
     let machine = &session.machine;
     let mut pending = HashSet::new();
     for request in [
@@ -437,7 +466,7 @@ fn read_machine(session: &Session, dispatch: &mut impl FnMut(Event)) -> HashSet<
         }
     }
     if pending.is_empty() {
-        dispatch(Event::MachineReadsFinished);
+        dispatch(Event::MachineReadsFinished { registry_read: false });
     }
     pending
 }
@@ -452,7 +481,8 @@ fn apply_input(store: &mut WorkspaceStore, input: StoreInput, dispatch: &mut imp
     match store.apply(input) {
         Ok(mut changes) => {
             machine_rows(std::mem::take(&mut changes.machines), dispatch);
-            if changes.rows_changed() || !changes.effects.is_empty() {
+            // An accepted board is also a read completion, even with no row changes.
+            if changes.board.is_some() || changes.rows_changed() || !changes.effects.is_empty() {
                 dispatch(Event::Store(Box::new(changes)));
             }
         }

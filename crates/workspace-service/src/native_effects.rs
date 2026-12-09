@@ -270,8 +270,8 @@ pub(super) async fn capture_limited(
         }
     })?;
     let pid = child.id().ok_or_else(refused)?;
-    // A runtime-run command shares the service's cgroup: when memory runs out the kernel
-    // takes it before the service (and `OOMPolicy=continue` keeps the unit up).
+    // Prefer this runtime-run command as an OOM victim, best effort; the kernel's
+    // actual choice is not guaranteed. Failure does not prevent launch.
     let _ = crate::native_command_scope::prefer_as_oom_victim(pid);
     #[cfg(test)]
     let _ = PROCESS_SPAWN_OBSERVER.try_with(|observe| observe(cmd.as_std()));
@@ -1118,6 +1118,32 @@ async fn git_head(root: &Path) -> CoreResult<CheckoutHead> {
         commit,
         digest_input,
     })
+}
+
+/// Git recognizes its empty tree even when it has never been written to the
+/// object database. Compute its ID in the checkout's own object format.
+pub(super) async fn unborn_diff_base(root: &Path) -> CoreResult<Option<String>> {
+    if git_ref(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .await?
+        .code
+        == Some(0)
+    {
+        return Ok(None);
+    }
+    if git_head(root).await?.commit.is_some() {
+        return Ok(None);
+    }
+    let tree = git_ref(root, &["hash-object", "-t", "tree", "--stdin"]).await?;
+    let oid = std::str::from_utf8(&tree.stdout)
+        .map_err(|_| refused())?
+        .trim_end_matches('\n');
+    if tree.code != Some(0)
+        || !matches!(oid.len(), 40 | 64)
+        || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(refused());
+    }
+    Ok(Some(oid.to_owned()))
 }
 /// How completely one observation covers the project. A waiver of review is never
 /// granted while any entry stands in by metadata only or the observation is incomplete.
@@ -3610,6 +3636,47 @@ mod tests {
         .await
         .unwrap();
     }
+    /// Exercise a real compiler through the same sandbox used by automatic verification.
+    #[tokio::test]
+    #[ignore = "requires TypeScript on the host verification PATH and the real verifier namespace"]
+    async fn verifier_typescript_emits_to_invocation_scratch() {
+        let project = Fixture::new();
+        let source = project.0.join("input.ts");
+        let original = "export const compiled: number = 42;\n";
+        std::fs::write(&source, original).unwrap();
+        let environment = crate::tool_path::environment();
+        let argv = ["tsc", "--pretty", "false", "--skipLibCheck", "input.ts", "--outDir", "dist"]
+            .map(str::to_owned);
+        verification_preflight_in(project.0.clone(), &json!([argv]), environment.clone())
+            .await
+            .expect("TypeScript and the real verifier namespace are required");
+        let (_stop, cancel) = tokio::sync::watch::channel(false);
+        let denied = verify_in(project.0.clone(), &argv, cancel.clone(), Some(environment.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            cortex_core::lifecycle::completion::verifier_environment(&denied["observation"], false),
+            Some("verification_output_write_denied"),
+            "{denied}"
+        );
+        let argv = ["/bin/sh", "-ec",
+            r#"exec tsc --pretty false --skipLibCheck input.ts --listEmittedFiles --outDir "$TMPDIR/dist""#]
+            .map(str::to_owned);
+        verification_preflight_in(project.0.clone(), &json!([argv]), environment.clone())
+            .await
+            .unwrap();
+        let emitted = verify_in(project.0.clone(), &argv, cancel, Some(environment))
+            .await
+            .unwrap();
+        let stdout = emitted["observation"]["stdout"].as_str().unwrap();
+        assert!(clean_verifier_receipt(&emitted, stdout), "{emitted}");
+        let artifact = Path::new(stdout.trim().strip_prefix("TSFILE: ").expect(stdout));
+        assert!(artifact.is_absolute() && artifact.ends_with("dist/input.js"), "{emitted}");
+        assert!(!artifact.exists(), "verifier scratch was not removed");
+        assert!(!project.0.join("dist").exists(), "verifier wrote in reviewed source");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), original);
+    }
+
     /// No-paid host check: run the unchanged UI stage through the production
     /// verifier. Supply the observed toolchain HOME without changing test HOME.
     #[tokio::test]

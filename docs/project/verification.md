@@ -141,6 +141,11 @@ umask 022 && timeout 900 ~/.cargo/bin/cargo build --locked --offline -p workspac
 umask 022 && timeout 900 ~/.cargo/bin/cargo test --locked --offline -p workspace-slint-ui -p cortex-workspace-slint-desktop -p cortex-workspace-slint-android
 ```
 
+The desktop crate also carries the screen-check harness (the `native_screen_check`
+example, run through `scripts/native-screen-check.sh`; see the
+[native Workspace dev loop](#native-workspace-dev-loop)). The `cargo test` command above
+does not run it.
+
 The design-system kit alone is checked with
 `umask 022 && timeout --kill-after=5 1140 ~/.cargo/bin/cargo test --locked --offline -p workspace-slint-ui`;
 its gallery captures run on a private Xvfb through
@@ -1095,6 +1100,65 @@ Record browser, viewport, workload, counts and timings. Programmatic paste is
 not OS clipboard evidence; use a separately qualified native real-input check
 for that boundary. Do not copy credentials or use owner projects or stores.
 
+### Native Workspace dev loop
+
+The native Slint desktop app (`apps/cortex-workspace-slint-desktop`) has its own
+no-paid loop, next to the web loop above. The web loop is removed later together
+with the old stack; until then the native loop reuses its disposable service.
+
+```bash
+umask 022
+# Seeded service plus the app on a private authenticated Xvfb (X11 backend):
+bash scripts/native-dev.sh --xvfb -- --log-events --measure 15
+# The app on the developer's own display; the backend follows the session
+# (Wayland when WAYLAND_DISPLAY is set, otherwise X11) unless forced:
+bash scripts/native-dev.sh [--backend x11|wayland]
+```
+
+`scripts/native-dev.sh [--xvfb] [--backend x11|wayland] [-- APP_ARGS...]` builds
+`cortex-workspace-slint-desktop` with `--locked --offline` (Dev channel, shared
+build storage), then runs `scripts/web-dev.sh run --seed --native-no-engine`
+with the app as its driver. The isolated Dev service uses private HOME and XDG
+roots, a disposable Git project and the seeded synthetic history described above.
+The native-only opt-in selects a refusing route provider on startup and restart;
+browsing works, but new task starts and independent engine-capable helper operations
+are refused. This boundary is not a sandbox for arbitrary developer commands.
+The native path does not start Vite or require `node_modules`; Node is used for seeding. Everything after `--` goes to
+the app, for example `--log-events` (event categories only), `--measure SECONDS` or
+`--snapshot PATH`. `--xvfb` starts an Xvfb with a private authority file, checks
+that an unauthenticated client is refused and always selects X11 (`--xvfb` with
+`--backend wayland` is refused). No headless Wayland compositor is a prerequisite:
+without one, a Wayland run uses the developer's live session for a bounded time and
+changes no setting. The script never writes the system temporary directories. It
+removes its Xvfb and scratch on exit, failure and interruption; the web loop removes
+the service and the fixture. It does not touch the release package or
+service, production stores or the owner's projects.
+
+The Slint executable is not part of the Dev `.deb` composition (the package copies
+`cortex-workspace-desktop` and `workspace-service`), so this loop does not by itself
+trigger the desktop archive gate.
+
+A connected event alone does not establish board delivery. With `--log-events`,
+look for the connected, project-change and board-change events. On a fresh
+seeded run the first board adds three task rows. Check for request, submission
+or store update errors before treating the run as successful. To capture the
+loaded shell, pass `--snapshot PATH --snapshot-at-ms 4500` and check that the board
+event precedes the snapshot. The delay is measured from the first frame; it
+does not wait for service replies.
+
+The screen-check harness captures the shell without a service, through the Slint
+testing backend and a private authenticated Xvfb that it starts itself (it needs
+`Xvfb`, `xauth`, `mcookie` and `xdpyinfo`):
+
+```bash
+umask 022
+bash scripts/native-screen-check.sh <fresh-task-key>      # writes .design-evidence/<key>/
+bash scripts/native-screen-check.sh --verify <task-key>   # re-checks files and hashes, no display
+```
+
+See [native screen acceptance](../cortex-workspace/testing-and-acceptance.md#native-screen-acceptance)
+for what each ported screen must provide.
+
 ### Standalone Cortex Workspace desktop
 
 In the installed desktop window, **Ctrl+Shift+F12** opens the local WebKit inspector through GTK, including in the Release package. Check that the inspector displays the current document and that closing it returns to the same Workspace window. Plain F12 in the code editor remains Go to definition.
@@ -1539,6 +1603,18 @@ The harness checks the project-side anchor and the matching format-12 database
 under the disposable user's channel state root before using store rows as
 evidence. Removal and upgrade checks compare the retained anchor and database
 hashes.
+
+The installed gate also checks the bundled `codebase-memory-mcp` daemon in a
+checkout whose original runtime path fits the former directory limit but exceeds
+the pinned daemon's socket budget. The packaged service uses the same no-paid
+peer to exercise the OpenCode ACP handoff and the Codex launcher handoff. In
+each route, the peer discovers `list_projects` and calls it, then the harness
+pauses the worker, restarts the installed service and resumes the same task.
+The replacement worker must discover and call the tool again. Each result is
+bound to its own worker channel and assignment. Evidence includes the installed
+service and daemon hashes and observed distinct service processes. The
+`--only-phase bundled-mcp` option runs this protocol scenario for diagnostics.
+The full gate is required for archive acceptance.
 
 The build-integrated equivalent is
 `scripts/cortex-xtask.sh build-deb --check-installed --prior-archive /absolute/path/to/previous-owner.deb` (the `scripts/build-dev-deb.sh` and `scripts/build-prod-deb.sh` wrappers pass the same options).

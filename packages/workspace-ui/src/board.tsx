@@ -1,5 +1,6 @@
 import { TaskBranch } from "./task-branch";
 import { capabilityOf, type Sprint, FEATURES, sprintRouteLabel } from "@cortex/workspace-domain";
+import { autoOf, autoText } from "./auto-route";
 import { createEffect, createMemo, createSignal, createUniqueId, For, mapArray, on, onCleanup, Show } from "solid-js";
 import { CodeView } from "./code";
 import { useWs } from "./ctx";
@@ -59,6 +60,8 @@ function Card(props: { view: TaskView; named: boolean; showProject?: boolean }) 
   const descriptor = () => actions().find(a => a.id === action()?.kind);
   const routeLine = () => {
     const { sprintRoute, settings } = v().task;
+    const auto = autoOf(settings);
+    if (v().sprint && auto) return autoText(auto);
     if (!sprintRoute) return null;
     // The sprint route records the plan. A later model or effort change belongs to the task.
     if (settings.model && (settings.model !== sprintRoute.routeId && settings.model !== sprintRoute.model

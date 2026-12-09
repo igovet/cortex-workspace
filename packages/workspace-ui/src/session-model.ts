@@ -255,8 +255,13 @@ export function stopTaskBlocked(view: TaskView): string | undefined {
 }
 export const stopLabel = (resumable: boolean) => resumable ? "Stop" : "End run";
 /** A task with no route of its own runs on what its machine sets for every task. */
-export const usesMachineRoute = (m: SessionModel) => !m.view.task.settings.model;
-export const taskSettings = (m: SessionModel): TaskSettings => usesMachineRoute(m) ? machineDefaults(m.view.machine).settings : m.view.task.settings;
+export const usesMachineRoute = (m: SessionModel) => !m.view.task.settings.model && m.view.task.settings.coordinator?.mode !== "auto";
+export const taskSettings = (m: SessionModel): TaskSettings => {
+  const saved = m.view.task.settings, defaults = machineDefaults(m.view.machine).settings;
+  if (usesMachineRoute(m)) return defaults;
+  if (saved.model) return saved;
+  return { ...saved, model: defaults.model, effort: defaults.effort };
+};
 export const elapsedOf = (w: { elapsedMs: number | null; runningSince?: number | null }, now: number) =>
   w.elapsedMs === null && w.runningSince == null ? null : (w.elapsedMs ?? 0) + (w.runningSince == null ? 0 : Math.max(0, now - w.runningSince));
 export function duration(ms: number | null) {

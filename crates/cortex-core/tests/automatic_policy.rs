@@ -785,6 +785,63 @@ fn an_unknown_effect_continues_with_recorded_uncertainty_and_no_owner_hold() {
 }
 
 #[test]
+fn worker_retry_limit_recovers_past_terminated_command_delivery() {
+    let (_project, store, task, _) = start(true);
+    store.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id=?",
+            (test_plan().to_string(), &task),
+        )?;
+        db.execute(
+            "INSERT INTO runtime_nodes VALUES
+                (?,1,'work','worker-general','Run checks','[]','[]','execution','running','assignment',NULL),
+                (?,1,'done','worker-general','Completed work','[]','[]','execution','completed','done-assignment','{}')",
+            (&task, &task),
+        )?;
+        db.execute(
+            "INSERT INTO trusted_channels
+                (channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
+             VALUES ('channel','hash',?,'thread','worker','assignment','attempt',1,'now','now')",
+            [&task],
+        )?;
+        db.execute(
+            "INSERT INTO delegation_provisioning
+                (idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
+             VALUES ('assignment',?,'attempt','worker-general','ready','ambiguous','channel','session',1,'now','now')",
+            [&task],
+        )?;
+        let mut wait = json!({"task_id":task,"wait_id":"wait","kind":"command","status":"open",
+            "node_id":"work","revision":1,"assignment_ref":"assignment","attempt_id":"attempt",
+            "channel_id":"channel","engine_session_ref":"session","owner_epoch":1,
+            "tool_call_ref":"native-command:pending","operation":"outside_command"});
+        lifecycle::waits::change_tx(db, &mut wait)?;
+        assert_eq!(domain::stop_tx(db, &task, "worker_retry_limit")?, TaskState::Executing);
+        assert!(automatic::retry_limit_waiting(db, &task)?);
+        assert_eq!(lifecycle::waits::projection_tx(db, &task)?[0]["status"], "open");
+
+        db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE task_id=?", [&task])?;
+        let pending = json!({"complete":false,"tool_call_ref":"native-command:pending"}).to_string();
+        db.execute(
+            "INSERT INTO runtime_requests VALUES (?,'cmd','channel','outside_command','-',?)",
+            (&task, &pending),
+        )?;
+        assert_eq!(domain::stop_tx(db, &task, "worker_retry_limit")?, TaskState::Recovering);
+        assert!(!automatic::retry_limit_waiting(db, &task)?);
+        assert_eq!(lifecycle::waits::projection_tx(db, &task)?[0]["status"], "orphaned");
+        let owed = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(automatic::resume_tx(db, &task, owed.event).unwrap_err().code(),
+            "native_command_outcome_pending");
+        assert_eq!(db.query_row(
+            "SELECT result_json FROM runtime_requests WHERE task_id=? AND request_key='cmd'",
+            [&task], |row| row.get::<_, String>(0))?, pending);
+        assert_eq!(db.query_row(
+            "SELECT status FROM runtime_nodes WHERE task_id=? AND node_id='done'",
+            [&task], |row| row.get::<_, String>(0))?, "completed");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn a_settled_exit_continues_a_task_that_the_exit_held() {
     // Held only for an unconfirmed exit: continued once the host settled it.
     for enabled in [false, true] {

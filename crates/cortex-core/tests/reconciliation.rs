@@ -153,16 +153,15 @@ fn synthesis_disclosures_conflicts_and_certified_completion() {
     verify(&s, &o, &e, "pass", 0);
     s.write(|db|{db.execute("UPDATE runtime_nodes SET result_json=? WHERE task_id='t'",
         [json!({"report_ref":"r","report_digest":"f".repeat(64),"checks":[{"name":"Live check","outcome":"not_run","blocker":"No owner approval"}]}).to_string()])?;Ok(())}).unwrap();
-    assert_eq!(
-        s.write(|db| submit_synthesis_tx(
+    let refusal = s.write(|db| submit_synthesis_tx(
             db,
             "t",
-            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"})
-        ))
-        .unwrap_err()
-        .code(),
-        "synthesis_gaps_undisclosed"
-    );
+            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done",
+                "not_verified":[{"item":"Unrecognized item","blocker":"Fixture blocker"}]})
+        )).unwrap_err();
+    assert!(matches!(refusal, cortex_core::CoreError::SynthesisCheckNames {
+        code: "synthesis_gaps_undisclosed", missing, unknown,
+    } if missing == ["Live check"] && unknown == ["Unrecognized item"]));
     let args = json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done","not_verified":[{"item":"Live check","description":"Live behavior","blocker":"Paid call not authorized"}]});
     s.write(|db| {
         let first = submit_synthesis_tx(db, "t", &args)?;

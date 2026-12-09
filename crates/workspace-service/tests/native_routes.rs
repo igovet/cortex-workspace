@@ -454,6 +454,33 @@ fn explicit_override_precedes_user_policy_and_project_precedes_override() {
     assert!(load().unwrap().coordinator().is_ok());
 }
 #[test]
+fn refusing_provider_ignores_configured_project_and_auxiliary_routes() {
+    use workspace_service::native_runtime::{NativeRoutes, UnqualifiedRoutes};
+
+    let f = Fixture::new();
+    f.write("project/.cortex-dev/routing.json", &f.rules());
+    assert!(f.load().unwrap().coordinator().is_ok());
+    let root = f.base.join("project");
+    let routes = UnqualifiedRoutes;
+    assert_eq!(
+        code(routes.task_route(&root, &json!({"model":"fixture-model"}))),
+        "native_route_authorization_unavailable"
+    );
+    assert_eq!(
+        code(routes.pinned_route(&root, &json!({}), None)),
+        "native_route_authorization_unavailable"
+    );
+    assert_eq!(
+        code(routes.classification_route(&root)),
+        "no_auxiliary_route"
+    );
+    assert_eq!(
+        code(routes.question_translation_route(&root)),
+        "no_auxiliary_route"
+    );
+}
+
+#[test]
 fn missing_policy_version_and_invalid_automatic_tiers_fail_closed() {
     let f = Fixture::new();
     f.write("config/cortex/routing.json", &json!({}));

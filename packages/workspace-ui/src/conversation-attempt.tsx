@@ -8,6 +8,7 @@ import { ResultText } from "./result-text";
 import type { Route } from "./router";
 import { duration, elapsedOf, workerFace, workerLabel, workerState } from "./session-model";
 import { clock } from "./selectors";
+import { plainReason } from "./status-text";
 import { useTaskRoutes } from "./task-place";
 import { editDiff, isHiddenActivity, oneRowPerCall, stepFailed, viewOfActivity } from "./tool-names";
 
@@ -97,8 +98,9 @@ export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; mac
   const face = () => {
     const worker = w();
     const terminal = props.row.terminalStatus;
+    if (terminal === "interrupted") return { label: "Interrupted", tone: "st-idle" };
     if (terminal && (worker?.stale || terminal !== worker?.status)) return workerFace(terminal);
-    if (!worker || worker.stale) return workerFace("unknown");
+    if (!worker || worker.stale) return { label: "Status unavailable", tone: "st-idle" };
     if (worker.result?.objectiveStatus === "partial") return { label: "Partially delivered", tone: "st-warn" };
     return workerState(worker);
   };
@@ -112,7 +114,8 @@ export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; mac
   return <ActivityDisclosure class="conversation-attempt" workerId={props.row.workerId} label={name() + " attempt"}
     name={name() + suffix()} to={w() ? routes.workers(props.row.workerId) : undefined} route={route()} status={face().label} tone={face().tone}
     time={timing()} open={open()} toggle={toggle}>
-    <Show when={w()} fallback={<p class="attempt-empty">This attempt’s details are unavailable.</p>}>
+    <Show when={props.row.terminalReason}>{reason => <p class="attempt-empty">{props.row.terminalStatus === "interrupted" && reason() === "native_task_interrupted" ? "The owner paused the task" : plainReason(reason())}</p>}</Show>
+    <Show when={w()} fallback={<p class="attempt-empty">This attempt’s details are unavailable in the current worker list.</p>}>
       {worker => <AttemptEvidence w={worker()} state={props.state} scope={props.row.id} />}
     </Show>
   </ActivityDisclosure>;

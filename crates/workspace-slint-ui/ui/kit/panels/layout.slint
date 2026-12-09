@@ -32,21 +32,15 @@ export global KitPanelRules {
     // conversation's reading width, so a narrowing window takes them away in the
     // reverse order: detail first, then inspector, then sidebar.
     public pure function sidebar-docks(window-width: length, sidebar: bool) -> bool {
-        return sidebar && !self.is-phone(window-width)
-            && window-width >= Metrics.sidebar-width + Metrics.reading-min-width;
+        return self.effective-docks(KitPane.sidebar, window-width, sidebar, false, false, Metrics.sidebar-width, Metrics.inspector-width, Metrics.detail-width);
     }
 
     public pure function inspector-docks(window-width: length, sidebar: bool, inspector: bool) -> bool {
-        return inspector && !self.is-phone(window-width)
-            && window-width >= (self.sidebar-docks(window-width, sidebar) ? Metrics.sidebar-width : 0px)
-                + Metrics.inspector-width + Metrics.reading-min-width;
+        return self.effective-docks(KitPane.inspector, window-width, sidebar, inspector, false, Metrics.sidebar-width, Metrics.inspector-width, Metrics.detail-width);
     }
 
     public pure function detail-docks(window-width: length, sidebar: bool, inspector: bool, detail: bool) -> bool {
-        return detail && !self.is-phone(window-width)
-            && window-width >= (self.sidebar-docks(window-width, sidebar) ? Metrics.sidebar-width : 0px)
-                + (self.inspector-docks(window-width, sidebar, inspector) ? Metrics.inspector-width : 0px)
-                + Metrics.detail-width + Metrics.reading-min-width;
+        return self.effective-docks(KitPane.detail, window-width, sidebar, inspector, detail, Metrics.sidebar-width, Metrics.inspector-width, Metrics.detail-width);
     }
 
     public pure function docks(pane: KitPane, window-width: length, sidebar: bool, inspector: bool, detail: bool) -> bool {
@@ -54,6 +48,22 @@ export global KitPanelRules {
             : pane == KitPane.inspector ? self.inspector-docks(window-width, sidebar, inspector)
             : pane == KitPane.detail ? self.detail-docks(window-width, sidebar, inspector, detail)
             : false;
+    }
+
+    public pure function effective-pane-width(pane: KitPane, sidebar-width: length, inspector-width: length, detail-width: length) -> length {
+        return pane == KitPane.sidebar ? sidebar-width : pane == KitPane.inspector ? inspector-width
+            : pane == KitPane.detail ? detail-width : 0px;
+    }
+
+    public pure function effective-docks(pane: KitPane, window-width: length, sidebar: bool, inspector: bool, detail: bool, sidebar-width: length, inspector-width: length, detail-width: length) -> bool {
+        if (self.is-phone(window-width)) { return false; }
+        let side = sidebar && window-width >= sidebar-width + Metrics.reading-min-width;
+        // Requested panes reserve their priority even when they cannot dock.
+        let side-width = sidebar ? sidebar-width : 0px;
+        let insp-width = inspector ? inspector-width : 0px;
+        let insp = inspector && window-width >= side-width + inspector-width + Metrics.reading-min-width;
+        return pane == KitPane.sidebar ? side : pane == KitPane.inspector ? insp
+            : pane == KitPane.detail ? detail && window-width >= side-width + insp-width + detail-width + Metrics.reading-min-width : false;
     }
 
     // A slide-over sheet keeps its panel width but never covers more than the window
@@ -72,6 +82,9 @@ export global KitPanelRules {
 // control that opened the pane after its sheet or page closes.
 export component KitPanelHost {
     in property <length> window-width;
+    in property <length> sidebar-width: Metrics.sidebar-width;
+    in property <length> inspector-width: Metrics.inspector-width;
+    in property <length> detail-width: Metrics.detail-width;
     in-out property <bool> sidebar-open: true;
     in-out property <bool> inspector-open: false;
     in-out property <bool> detail-open: false;
@@ -83,20 +96,20 @@ export component KitPanelHost {
     in-out property <bool> detail-page: false;
 
     out property <bool> phone: KitPanelRules.is-phone(window-width);
-    out property <bool> sidebar-docked: KitPanelRules.sidebar-docks(window-width, sidebar-open);
-    out property <bool> inspector-docked: KitPanelRules.inspector-docks(window-width, sidebar-open, inspector-open);
-    out property <bool> detail-docked: KitPanelRules.detail-docks(window-width, sidebar-open, inspector-open, detail-open);
+    out property <bool> sidebar-docked: KitPanelRules.effective-docks(KitPane.sidebar, window-width, sidebar-open, inspector-open, detail-open, sidebar-width, inspector-width, detail-width);
+    out property <bool> inspector-docked: KitPanelRules.effective-docks(KitPane.inspector, window-width, sidebar-open, inspector-open, detail-open, sidebar-width, inspector-width, detail-width);
+    out property <bool> detail-docked: KitPanelRules.effective-docks(KitPane.detail, window-width, sidebar-open, inspector-open, detail-open, sidebar-width, inspector-width, detail-width);
     // The conversation's settled width (docked panels at their full width).
     out property <length> conversation-width: phone ? window-width
-        : max(0px, window-width - (sidebar-docked ? Metrics.sidebar-width : 0px)
-            - (inspector-docked ? Metrics.inspector-width : 0px)
-            - (detail-docked ? Metrics.detail-width : 0px));
+        : max(0px, window-width - (sidebar-docked ? sidebar-width : 0px)
+            - (inspector-docked ? inspector-width : 0px)
+            - (detail-docked ? detail-width : 0px));
     out property <bool> sheet-open: !phone && sheet-pane != KitPane.conversation;
     // Bind sheet content and geometry to this pane, not to the open request.
     out property <KitPane> displayed-sheet-pane: sheet-pane != KitPane.conversation ? sheet-pane : closing-pane;
     // The sidebar slides from the start edge, inspector and detail from the end edge.
     out property <bool> sheet-end-side: displayed-sheet-pane != KitPane.sidebar;
-    out property <length> sheet-width: KitPanelRules.sheet-width(window-width, displayed-sheet-pane);
+    out property <length> sheet-width: max(0px, min(KitPanelRules.effective-pane-width(displayed-sheet-pane, sidebar-width, inspector-width, detail-width), window-width - Metrics.sheet-edge-gap));
     out property <KitPane> top-page: !phone ? KitPane.conversation
         : detail-page ? KitPane.detail
         : inspector-page ? KitPane.inspector
@@ -134,8 +147,8 @@ export component KitPanelHost {
     }
 
     function fits(pane: KitPane) -> bool {
-        return KitPanelRules.docks(pane, window-width, pane == KitPane.sidebar || sidebar-open,
-            pane == KitPane.inspector || inspector-open, pane == KitPane.detail || detail-open);
+        return KitPanelRules.effective-docks(pane, window-width, pane == KitPane.sidebar || sidebar-open,
+            pane == KitPane.inspector || inspector-open, pane == KitPane.detail || detail-open, sidebar-width, inspector-width, detail-width);
     }
 
     function push-page(pane: KitPane) {

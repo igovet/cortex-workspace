@@ -4,7 +4,7 @@ Every product feature has one page below. Each page names its source area; proje
 
 | Feature | Owner | Mechanism |
 | --- | --- | --- |
-| Task lifecycle and scheduling | Runtime | Transactional state machine and DAG; observed critical-path durations with a chain-length fallback, a configurable ceiling of up to four workers per task and capacity limits per engine connection |
+| Task lifecycle and scheduling | Runtime | Transactional state machine and DAG; observed critical-path durations with a chain-length fallback, memory-aware worker launches, an optional per-task ceiling and capacity limits per engine connection |
 | Worker questions and access waits | Runtime | Assignment-local waits; same healthy worker session continues after an answer or validated access decision |
 | Project actions | Runtime gateway | Channel authority, scoped files, contained commands and external MCP |
 | Reports and pipeline | Runtime store | Immutable reports, runtime-owned newest-first pipeline |

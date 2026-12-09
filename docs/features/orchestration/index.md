@@ -78,6 +78,16 @@ depth. Changed results normally require independent review and final
 verification. [Closing after verification](#closing-after-verification) is an
 explicit owner decision, not a way to approve new work.
 
+## Review a completed outcome independently
+
+An explicitly bound GitHub issue action can become ready while unrelated execution
+continues. Cortex schedules an independent reviewer after the outcome’s producer
+settles and the runtime can attribute its changed files. The scoped verdict binds
+those exact files, the accepted outcome statement and the producer’s retained
+result. An overlapping writer prevents the action. If integration changes a
+reviewed byte, Cortex schedules a replacement scoped review before authorizing the
+action. Final release review still covers the full result.
+
 ## Risk-based review
 
 A coordinator plan can contain up to 64 steps. Scheduling counts these steps
@@ -391,22 +401,14 @@ verification commands. Verification commands run as literal argv without a shell
 
 The native host drives planning, execution, independent review,
 verification and synthesis. Only dependency-ready nodes are reserved for execution.
-Reservations commit before provisioning. A single chat session (the ACP session
-and task it drives) can run at most four workers at once across all engines,
-roles and connections. The scheduler claims only as many dependency-ready nodes
-as that session has free slots; remaining nodes stay `pending`. See
+Reservations commit before provisioning. The scheduler claims dependency-ready
+nodes within any configured per-task ceiling. Ready workers queue for memory
+headroom and the selected connection's available capacity. See
 [worker scheduling](../task-lifecycle/index.md#worker-scheduling) for the host
-ceiling setting and ranking from retained duration measurements. Atomic capacity
-reservation enforces the same session-wide ceiling. A connection's validated
-`max_concurrent_sessions` (default 4, configurable from 1 through 64) can only
-lower that session's worker share on that connection; it neither raises the
-four-worker session cap nor pools unused slots across chat sessions.
-Coordinator reservations do not consume worker slots and retain their own
-per-connection limit. Two different waits exist; neither fails the worker.
-The scheduler claims only as many ready nodes as the session has free worker
-slots, so excess nodes stay `pending`. A claimed worker whose engine connection
-has no free slot (other holders, other chats, or an ambiguous unconfirmed exit)
-is not refused: it waits locally. The task view shows the warning
+setting and ranking from retained duration measurements. A connection's
+validated `max_concurrent_sessions` setting ranges from 1 through 64.
+Coordinator reservations do not consume worker slots. A claimed worker whose
+engine connection has no free slot waits locally. The task view shows the warning
 `waiting_for_engine_capacity` with the reason "Waiting for an engine connection
 slot" (`NATIVE_WORKER_CAPACITY_WAITING`, closed by
 `NATIVE_WORKER_CAPACITY_WAIT_ENDED`). The worker wakes when a slot's release is
@@ -444,8 +446,8 @@ node, so the stored plan always lists exactly the nodes the runtime holds.
 When a worker settles and releases its confirmed session and capacity reservation,
 the runtime immediately makes another bounded claim pass. Newly dependency-ready
 nodes can therefore start while slower siblings from the previous batch continue.
-The pass uses the current plan revision and the same four-worker, connection,
-scope-overlap and retry-deadline checks. It never reuses a previously provisioned
+The pass uses the current plan revision and the same task ceiling, connection
+capacity, scope-overlap and retry-deadline checks. It never reuses a previously provisioned
 assignment, and a stale plan or cancellation still settles outstanding siblings
 through the normal batch path.
 
@@ -657,7 +659,8 @@ in its current bytes (`review_file_coverage_required`; a line longer than one
 `project_read` segment counts once its segments were followed with `next_column`
 to its end, and a file's `review_lines` ranges end at its last line as
 `project_read` counts lines, so a final line break adds no unreadable line), a required predecessor report
-(its packet's `predecessor_reports`) not read to its last page
+(its packet's `predecessor_reports`) without a linked chain of direct reads
+from the beginning of its exact immutable edition through the last page
 (`review_predecessor_reports_required`) and a BLOCK without
 findings (`review_block_findings_required`); the review stays the one running
 assignment and the same session continues. A later review round reads only what
@@ -1206,8 +1209,8 @@ Once the capacity-checked reviewer is running and `REVIEW_STARTED` binds its
 assignment to a project digest, the controller may run the plan's verification
 commands concurrently. There is at most one speculative command sequence at a
 time per task turn; it creates no engine session or extra worker reservation. Reviewer
-capacity and the four-worker/per-connection limits are unchanged; a pending,
-capacity-queued reviewer does not start speculation. Commands use the same
+capacity follows the ordinary worker admission rules. Speculation requires a
+reviewer that has already started. Commands use the same
 verification sandbox and retained-output path as ordinary verification: only
 git-ignored project directories and private scratch are writable, and the real
 runtime store remains inaccessible.
@@ -1781,9 +1784,21 @@ Through `shared_file_coordination`, the waiting worker can ask the exact holder
 whether the file interface will change or when to recheck. The holder can pull
 its inbox and select a structured reply, which the waiter can read from its own
 inbox. Cortex binds both sides to their current attempts and keeps the exchange
-with the waiting task. The tool carries no arbitrary text, starts no model turn
-and never releases a reservation. The existing access decision still controls
+with the waiting task. Clarifications use fixed questions and answers. They start
+no model turn and leave the reservation in place. The existing access decision still controls
 when the worker can write.
+
+When independent assignments cannot use separate checkouts for an overlapping
+file, Cortex can appoint a single writer and give the other assignment a
+proposal scope for that file. That worker can keep working on its independent
+paths and submit a concrete proposed edit through `shared_file_coordination`.
+The writer can discover an incoming proposal on the first direct text read of
+the file, read it during the active turn, and take responsibility for the
+change. The receipt records responsibility only. The writer must still make
+and verify the change under its own authority. Cortex retains an outstanding
+proposal for the coordinator if either original attempt is no longer available,
+or if the writer can no longer edit that path. The coordinator can retrieve
+the original proposal and its assignment identities during its next normal turn.
 Private/non-canonical/unsafe paths, owner deny-write policy and read-only roles
 return runtime denials immediately, without retries. Authority loss cancels or
 orphans the continuation.
@@ -1928,11 +1943,13 @@ coordinator can retrieve the exact declaration through `sprint_task_result`.
 
 An evidence review finding can use an explicit `republish` array when collecting
 observations also requires a corrected typed artifact. The named execution node
-must already own every listed output. Cortex keeps the evidence collector
-report-only, then schedules a separate publisher that reads both the collector
-report and the current producer report and receives ownership only for those
-exact outputs. An evidence finding without `republish` creates no typed
-publisher, and a repair finding cannot use `republish`.
+must already own every listed output. Cortex sends the exact observation back
+to the execution node that produced the result. The original result and its
+receipts remain available alongside the new evidence. Cortex schedules a
+separate publisher for the explicitly requested typed replacements. That
+publisher reads both reports and receives ownership only for the listed outputs.
+The evidence continuation publishes observations under its own attempt identity.
+A repair finding cannot use `republish`.
 
 A reviewer who asks for a document repair need not repeat the typed output claim. A runtime-created review repair (`_fix_<cycle>_<producer>` scheduled by a recorded `REVIEW_CHANGES_REQUESTED`) that publishes exactly an output the plan still binds to its completed original producer, or to one of that producer's earlier repairs, receives that authority from this lineage when it calls `write_report`: the binding moves to the repair and `TYPED_OUTPUT_AUTHORITY_RESOLVED` records the source and the outputs, so the corrected report is the authoritative deliverable and no stale-publication review cycle follows. Any other claim keeps the `deliverable_output_wrong_node` refusal: an output bound to an unrelated node, an undeclared output, a sibling or evidence collector, a repair of another producer, and an output that another repair of the same producer still has open (a concurrent replacement). A replay finds the output already owned.
 
@@ -1956,3 +1973,30 @@ At a planning continuation, the coordinator can deliver an evidenced Direct answ
 For an ordinary task awaiting its first plan, the first coordinator turn that ends without recording a plan, answer or question gets one corrective continuation. If the second turn also ends without a result, the runtime opens a single question. Reconnecting to the conversation and automatic session replacement preserve the count. New owner input can resume the same task.
 
 During final reconciliation the coordinator submits its result through the synthesis tool. The native session withholds its ordinary draft chat text while keeping tool activity, owner questions and replies to active steering visible. The runtime publishes the accepted result once. Recorded check names retain their original wording, and the coordinator supplies the explanation in the selected chat language.
+
+## Early execution dependencies
+
+A worker can signal a dependency while it still has independent work to do.
+The signal records completed work, what the worker needs, the evidence for the
+blocker, how to verify the result and the exact next action. The coordinator
+uses a scoped turn to link an existing execution step, reuse its published
+result or add one producer through active-plan validation. The runtime binds
+the decision to the exact wait and validates the combined graph, including
+earlier dependency signals. The plan revision and the issued worker brief
+stay in force.
+
+A worker that reaches the blocker can record a checkpoint. The runtime
+reconciles command receipts and observes the worker process exit before
+releasing the slot. This lets the producer run even with a one-worker limit.
+The parked node can resume when the producer's accepted result is available
+and its checkout effects are settled. The runtime delivers the result to a
+healthy live session or restores the checkpoint in a fresh attempt of the same
+node. The worker receives the exact producer report reference and the retained
+verification criteria. A restored isolated checkout keeps the observed
+checkpoint. Scoped producer file reads verify canonical content before
+returning it to the worker.
+
+Idempotent requests record the signal, checkpoint and decision transactionally.
+A missing decision keeps the node parked and a failed producer follows the
+existing recovery path. During recovery the runtime reuses the recorded
+checkpoint and decision after process settlement.

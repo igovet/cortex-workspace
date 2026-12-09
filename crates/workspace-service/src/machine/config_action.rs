@@ -421,7 +421,7 @@ pub(super) fn management_onboard(
                         engine, provider, None, Some(launch.as_slice())),
                     "state": crate::config_read_model::native_login_marker(engine, &native),
                     "qualified": true, "created_at": now, "updated_at": now,
-                    "max_concurrent_sessions": 4,
+                    "max_concurrent_sessions": if engine == "opencode" { 4 } else { 64 },
                 });
                 let body = input.bytes(&registry);
                 if body.len() > FRAME_BUDGET {

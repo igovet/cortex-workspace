@@ -497,7 +497,7 @@ pub fn run(
     chown_tree(&home, "1001:1001")?;
     ctl(&["daemon-reload"])?;
     ctl(&["start", &unit])?;
-    if only != Some("native-journey") {
+    if only.is_none() || only == Some("journey") {
         let outcome = phase("journey");
         let journal = save_journal();
         outcome?;
@@ -506,8 +506,119 @@ pub fn run(
         prepare_fixture_start(&unit)?;
         ctl(&["start", &unit])?;
     }
-    if only != Some("journey") {
+    if only.is_none() || only == Some("native-journey") {
         phase("native-journey")?;
+    }
+    if only.is_none() || only == Some("bundled-mcp") {
+        let installed = Path::new("/usr/bin").join(&channel.service);
+        let engines = Path::new("/usr/lib").join(&channel.package).join("engines");
+        let codex_entry = engines.join("node_modules/@agentclientprotocol/codex-acp/dist/index.js");
+        let cbm = engines.join("mcp/codebase-memory-mcp");
+        require(
+            codex_entry.is_file() && cbm.is_file(),
+            "installed MCP fixture needs the bundled executables",
+        )?;
+        for adapter in ["codex-acp", "opencode"] {
+            ctl(&["stop", &unit])?;
+            prepare_fixture_start(&unit)?;
+            // 71 bytes fit the old generic 72-byte directory budget, but
+            // leave too little room for the pinned CBM socket name at uid 1001.
+            let prefix = format!("bundled-mcp-{adapter}-");
+            let length = home
+                .join(&prefix)
+                .join(".tmp/cbm-0123456789ab")
+                .as_os_str()
+                .len();
+            let name = format!(
+                "{prefix}{}",
+                "x".repeat(
+                    71usize
+                        .checked_sub(length)
+                        .ok_or("cannot construct installed CBM path-boundary fixture")?
+                )
+            );
+            let scenario = format!("installed-cbm-{adapter}-hold");
+            let entry = if adapter == "codex-acp" {
+                codex_entry
+                    .to_str()
+                    .ok_or("invalid installed Codex entry path")?
+            } else {
+                "desktop-auto"
+            };
+            let root = native::prepare_route(
+                &home,
+                channel,
+                &name,
+                &scenario,
+                "/harness/native-fake-engine",
+                adapter,
+                entry,
+            )?;
+            git_commit(&root, "Disposable bundled MCP fixture", &["work.txt"])?;
+            chown_tree(&home, "1001:1001")?;
+            let service_pid = || -> Res<String> {
+                let pid = ctl(&["show", &unit, "-p", "MainPID", "--value"])?;
+                require(
+                    pid.parse::<u32>().is_ok_and(|pid| pid != 0),
+                    "installed MCP service has no PID",
+                )?;
+                let exe =
+                    std::fs::read_link(format!("/proc/{pid}/exe")).map_err(|e| e.to_string())?;
+                require(
+                    exe == installed,
+                    "MCP fixture did not run the installed service",
+                )?;
+                Ok(pid)
+            };
+            ctl(&["start", &unit])?;
+            let first = service_pid()?;
+            let run_phase = |stage| -> Res<()> {
+                let root = root.to_str().ok_or("invalid MCP fixture checkout")?;
+                let argv = user_command(&[
+                    &me,
+                    "installed-mcp-worker",
+                    "--channel",
+                    &channel.name,
+                    root,
+                    adapter,
+                    stage,
+                ]);
+                crate::proc::run(
+                    std::process::Command::new(&argv[0]).args(&argv[1..]),
+                    Duration::from_secs(235),
+                )?;
+                Ok(())
+            };
+            run_phase("start")?;
+            require(
+                service_pid()? == first,
+                "installed service changed during fresh MCP verification",
+            )?;
+            ctl(&["stop", &unit])?;
+            require(
+                !Path::new(&format!("/proc/{first}")).exists(),
+                "old installed MCP service process survived",
+            )?;
+            prepare_fixture_start(&unit)?;
+            ctl(&["start", &unit])?;
+            let resumed = service_pid()?;
+            require(first != resumed, "installed service PID did not change")?;
+            run_phase("resume")?;
+            require(
+                service_pid()? == resumed,
+                "installed service changed during MCP verification",
+            )?;
+            emit(
+                "installed_bundled_mcp_service_restart",
+                vec![
+                    ("adapter", s(adapter)),
+                    ("first_pid", s(first)),
+                    ("resumed_pid", s(resumed)),
+                    ("service_sha256", s(sha_file(&installed)?)),
+                    ("cbm_sha256", s(sha_file(&cbm)?)),
+                ],
+            );
+        }
     }
     // Compare directly: these archives do not carry a DEBIAN/md5sums file.
     let verified = payload::verify(Path::new("/archives/candidate.deb"), Path::new("/"))?;

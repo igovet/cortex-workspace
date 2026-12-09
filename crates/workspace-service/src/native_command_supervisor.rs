@@ -67,6 +67,9 @@ pub(crate) struct Spec {
     pub stop: PathBuf,
     pub reference: String,
     pub timeout: u64,
+    /// Absolute Linux boot-time launch deadline; never renew on preparation or retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_deadline_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside: Option<OutsideSpec>,
 }
@@ -200,6 +203,15 @@ fn drain(
         }
     })
 }
+/// Called just before exec, after the last launch gate and sandbox preparation.
+pub(super) fn check_launch_deadline(deadline: Option<u64>) -> io::Result<()> {
+    if cortex_engine::broker::launch_deadline_expired(deadline) {
+        Err(io::Error::from_raw_os_error(libc::ETIME))
+    } else {
+        Ok(())
+    }
+}
+
 /// Trusted binary entry, not an MCP/API operation. Configuration and each
 /// preparation mutation require the live inherited authority pipe.
 pub fn run() -> io::Result<()> {
@@ -295,10 +307,19 @@ pub fn run() -> io::Result<()> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let deadline = spec.launch_deadline_ns;
+    // The parent can be scheduled out after authorizing go. Recheck in the
+    // forked child after the sandbox's own pre-exec preparation.
+    unsafe { command.pre_exec(move || check_launch_deadline(deadline)); }
     let mut failure = None;
     let mut code = None;
     let mut signal = None;
+    let mut expired = false;
     match command.spawn() {
+        Err(e) if e.raw_os_error() == Some(libc::ETIME) => {
+            failure = Some("command_not_started");
+            expired = true;
+        }
         // The program itself is missing or not executable: report it like a shell does.
         Err(e)
             if matches!(
@@ -425,11 +446,13 @@ pub fn run() -> io::Result<()> {
     drop(output);
     let (hash, count) = crate::native_commands::fingerprint(&mut private(&spec.output)?)
         .map_err(|_| io::Error::other("command_output_unavailable"))?;
-    publish(
-        &spec.status,
-        &json!({"ref":spec.reference,"supervisor":own,"state":"finished",
+    let mut status = json!({"ref":spec.reference,"supervisor":own,"state":"finished",
         "exit_code":code,"signal":signal,"failure":failure,"hash":hash,"byte_count":count,
-        "process_ms":launched_at.elapsed().as_millis() as u64}),
-    )?;
+        "process_ms":launched_at.elapsed().as_millis() as u64});
+    if expired {
+        status["launched"] = json!(false);
+        status["cause"] = json!("command_request_expired_before_start");
+    }
+    publish(&spec.status, &status)?;
     Ok(())
 }

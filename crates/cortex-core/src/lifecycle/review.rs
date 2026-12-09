@@ -26,6 +26,13 @@ pub fn validate_replacement_decisions_tx(
     revision: i64,
     result: &mut Value,
 ) -> CoreResult<()> {
+    if super::outcome_review::scoped_assignment(db, task, assignment)? {
+        return if result.get("replacement_decisions").is_some() {
+            refuse("invalid_replacement_decision")
+        } else {
+            Ok(())
+        };
+    }
     let (node, role): (String, String) = db.query_row(
         "SELECT node_id,role FROM runtime_nodes WHERE task_id=? AND assignment_ref=? AND revision=? AND stage='review'",
         (task, assignment, revision),
@@ -134,9 +141,16 @@ pub fn pending_replacement_reviews(
 ) -> CoreResult<Vec<Value>> {
     let mut out = Vec::new();
     let mut stmt = db.prepare(
-        "SELECT assignment_ref,result_json FROM runtime_nodes
-         WHERE task_id=? AND revision=? AND stage='execution'
-         AND EXISTS (SELECT 1 FROM json_each(result_json,'$.checks') c
+        "WITH results AS (
+           SELECT assignment_ref,result_json FROM runtime_nodes
+           WHERE task_id=?1 AND revision=?2 AND stage='execution'
+           UNION ALL
+           SELECT json_extract(payload_json,'$.previous_assignment'),json_extract(payload_json,'$.previous_result')
+           FROM runtime_events WHERE task_id=?1 AND type='REVIEW_EVIDENCE_RETURNED' AND actor='runtime'
+             AND json_extract(payload_json,'$.revision')=?2
+             AND json_type(payload_json,'$.previous_assignment')='text'
+         ) SELECT assignment_ref,result_json FROM results
+         WHERE EXISTS (SELECT 1 FROM json_each(result_json,'$.checks') c
              WHERE json_extract(c.value,'$.replacement_review.status')='pending')",
     )?;
     let mut candidates = stmt.query((task, revision))?;
@@ -274,13 +288,14 @@ pub fn preflight_result_tx(
             |r| r.get(0),
         )
         .optional()?;
-    if stage.as_deref() != Some("review") {
+    if !matches!(stage.as_deref(), Some("review" | "outcome_review")) {
         return Ok(None);
     }
     let current: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
         WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision AND n.status='running'
-        AND n.result_json IS NULL AND t.state='REVIEWING')",
+        AND n.result_json IS NULL AND ((t.state='REVIEWING' AND n.stage='review')
+            OR (t.state='EXECUTING' AND n.stage='outcome_review')))",
         (task, assignment),
         |r| r.get(0),
     )?;
@@ -478,6 +493,97 @@ fn evidence_requests(findings: &[&Value]) -> String {
     text
 }
 
+/// A completed worker's channel is revoked when its result is accepted. A
+/// follow-up therefore uses a fresh channel for the same execution node.
+pub fn evidence_continuation(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
+) -> CoreResult<Option<Value>> {
+    db.query_row(
+        "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='REVIEW_EVIDENCE_RETURNED'
+         AND actor='runtime' AND json_extract(payload_json,'$.revision')=?
+         AND json_extract(payload_json,'$.node')=? ORDER BY id DESC LIMIT 1",
+        (task, revision, node),
+        |row| row.get::<_, String>(0),
+    )
+    .optional()?
+    .map(|raw| Ok(serde_json::from_str(&raw)?))
+    .transpose()
+}
+
+fn return_evidence_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    destination: &str,
+    review: &str,
+    review_result: &Value,
+    findings: &[&Value],
+) -> CoreResult<()> {
+    let (assignment, result, status): (Option<String>, String, String) = db.query_row(
+        "SELECT assignment_ref,result_json,status FROM runtime_nodes
+         WHERE task_id=? AND revision=? AND node_id=? AND stage='execution'
+           AND status IN ('completed','failed') AND result_json IS NOT NULL",
+        (task, revision, destination),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let result: Value = serde_json::from_str(&result)?;
+    let changed = db.execute(
+        "UPDATE runtime_nodes SET status='pending',assignment_ref=NULL,result_json=NULL
+         WHERE task_id=? AND revision=? AND node_id=? AND stage='execution'
+           AND status IN ('completed','failed') AND assignment_ref IS ?",
+        (task, revision, destination, &assignment),
+    )?;
+    if changed != 1 {
+        return refuse("review_findings_reference");
+    }
+    event_tx(
+        db,
+        task,
+        "REVIEW_EVIDENCE_RETURNED",
+        json!({
+            "revision":revision,"node":destination,"review":review,"review_report":review_result["report_ref"],
+            "previous_assignment":assignment,"previous_status":status,"previous_report":result["report_ref"],"previous_result":result,
+            "findings":findings,"action":evidence_requests(findings)
+        }),
+    )?;
+    Ok(())
+}
+
+/// Older stores can have collectors generated for other collectors. Follow only
+/// recorded runtime repairs to a concrete execution node in this revision.
+fn evidence_producer(
+    db: &rusqlite::Connection,
+    task: &str,
+    revision: i64,
+    source: &str,
+) -> CoreResult<String> {
+    let mut node = source;
+    while let Some(parent) = node
+        .strip_prefix("_evidence_")
+        .and_then(|rest| rest.split_once('_'))
+        .filter(|(cycle, _)| cycle.parse::<i64>().is_ok())
+        .map(|(_, parent)| parent)
+    {
+        let recorded: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events e, json_each(e.payload_json,'$.fixes') f
+             JOIN runtime_nodes n ON n.task_id=e.task_id AND n.node_id=?4
+              AND n.revision=?2 AND n.stage='execution' AND n.result_json IS NOT NULL
+             WHERE e.task_id=?1 AND e.actor='runtime' AND e.type='REVIEW_CHANGES_REQUESTED'
+               AND json_extract(e.payload_json,'$.revision')=?2 AND f.value=?3)",
+            (task, revision, node, parent),
+            |row| row.get(0),
+        )?;
+        if !recorded {
+            break;
+        }
+        node = parent;
+    }
+    Ok(node.to_owned())
+}
+
 /// Current execution results that can bind an evidence finding. Repair references
 /// may include earlier revisions and are a separate part of the review packet.
 pub(super) fn evidence_finding_targets(
@@ -540,7 +646,7 @@ pub fn finding_scope_errors(
 ) -> CoreResult<FindingScopeErrors> {
     let (revision, review): (i64, String) = db.query_row(
         "SELECT n.revision,n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
-         WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision AND n.stage='review'",
+         WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision AND n.stage IN ('review','outcome_review')",
         (task, assignment),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -1322,6 +1428,9 @@ pub fn resolve_repair_output_authority(
     let Some((revision, node)) = node else {
         return Ok(false);
     };
+    if evidence_continuation(db, task, revision, &node)?.is_some() {
+        return Ok(false);
+    }
     let Some(base) = repair_output_binding_target(&node)
         .filter(|_| node.starts_with("_fix_"))
         .map(str::to_owned)
@@ -1569,6 +1678,58 @@ pub const DRIFT_REFUSALS: &[&str] = &[
     "review_project_revision_unstable",
     "review_resubmit_required",
 ];
+
+pub const UNSTABLE_HANDOFF: &str = "unstable_checkout_handoff";
+pub const UNSTABLE_CHECKOUT: &str = "review_project_revision_unstable";
+
+/// This submission reports only a dead end. An earlier runtime observation
+/// must establish instability on the current ordinary review assignment.
+pub fn unstable_handoff_observation(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+    key: &str,
+    result: &Value,
+) -> CoreResult<Option<i64>> {
+    let nonblank = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    if !result["verdict"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("INCOMPLETE"))
+        || !result["not_covered"].as_array().is_some_and(|gaps| !gaps.is_empty()
+            && gaps.iter().all(|gap| valid_blocker(&gap["blocker"])
+                && nonblank(&gap["item"]) && nonblank(&gap["reason"])
+                && gap.get("check_id").is_none()))
+        || !result["checks"].as_array().is_some_and(Vec::is_empty)
+        || ["findings", "replacement_decisions", "goal_coverage"].iter().any(|field|
+            result.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty)))
+        || result.get("assignment_outcome").is_some()
+        || result.get("objective_status").is_some()
+    {
+        return Ok(None);
+    }
+    let node: Option<String> = db.query_row(
+        "SELECT n.node_id FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+         WHERE n.task_id=? AND n.assignment_ref=? AND n.revision=t.revision
+           AND n.stage='review' AND n.role='worker-code-reviewer'
+           AND n.status='running' AND n.result_json IS NULL AND t.state='REVIEWING'",
+        (task, assignment), |r| r.get(0),
+    ).optional()?;
+    let Some(node) = node else { return Ok(None) };
+    if super::sprint_planning::is_plan_review(&node) {
+        return Ok(None);
+    }
+    Ok(db.query_row(
+        "SELECT id FROM runtime_events
+         WHERE task_id=?1 AND type='REVIEW_REVISION_UNSTABLE' AND actor='runtime'
+           AND json_extract(payload_json,'$.assignment_ref')=?2
+           AND id>(SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='REVIEW_STARTED'
+                   AND actor='runtime' AND json_extract(payload_json,'$.assignment_ref')=?2)
+           AND NOT EXISTS(SELECT 1 FROM runtime_events AS prior WHERE prior.task_id=?1
+                 AND prior.type IN ('REVIEW_REVISION_UNSTABLE','REVIEW_STARTED') AND prior.actor='runtime'
+                 AND json_extract(prior.payload_json,'$.assignment_ref')=?2
+                 AND json_extract(prior.payload_json,'$.refused_request_key')=?3)
+         ORDER BY id DESC LIMIT 1",
+        (task, assignment, key), |r| r.get(0),
+    ).optional()?)
+}
 /// Whether a writer of this task changed project files after event `after`: a
 /// gateway file write, a command whose run changed paths, or a writing turn that
 /// changed paths.
@@ -2455,6 +2616,12 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     }
     let result: Value =
         serde_json::from_str(&result.ok_or(CoreError::Refused("review_incomplete"))?)?;
+    if result["review_binding"] == UNSTABLE_HANDOFF {
+        if !domain::return_to_coordinator_tx(db, task, UNSTABLE_CHECKOUT)? {
+            domain::stop_tx(db, task, UNSTABLE_CHECKOUT)?;
+        }
+        return Ok(());
+    }
     // The review of a proposed sprint revision settles only that revision.
     if super::sprint_impact::is_revision_review(&review) {
         return super::sprint_impact::review_done_tx(db, task, &review, &result);
@@ -3012,7 +3179,7 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         Ok(files)
     };
     let mut fixes = Vec::new();
-    let mut evidence_groups: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    let mut evidence_groups: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     let mut evidence_destinations: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for finding in findings
         .into_iter()
@@ -3022,12 +3189,13 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         let source = finding["node"]
             .as_str()
             .ok_or(CoreError::Refused("review_findings_reference"))?;
-        let base = base_node(source);
+        let producer = evidence_producer(db, task, revision, source)?;
+        let base = base_node(&producer);
         let destination =
             if grouped.contains_key(base) || (fallback.is_some() && scopes.contains_key(base)) {
-                base
+                base.to_owned()
             } else {
-                source
+                producer
             };
         evidence_groups
             .entry(destination)
@@ -3035,55 +3203,49 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             .push(finding);
     }
     for (destination, items) in &evidence_groups {
-        let writing = grouped.contains_key(*destination)
-            || (fallback.is_some() && scopes.contains_key(*destination));
+        let writing = grouped.contains_key(destination)
+            || (fallback.is_some() && scopes.contains_key(destination));
         let id = if writing {
             format!("_fix_{cycle}_{destination}")
         } else {
-            format!("_evidence_{cycle}_{destination}")
+            destination.clone()
         };
-        let republish = items
-            .iter()
-            .filter_map(|finding| finding["republish"].as_array())
-            .flatten()
-            .collect::<Vec<_>>();
         for finding in items {
             let source = finding["node"].as_str().unwrap();
             let destinations = evidence_destinations.entry(source).or_default();
-            destinations.push(id.clone());
+            if !destinations.contains(&id) {
+                destinations.push(id.clone());
+            }
         }
         if writing {
             continue;
         }
-        let scope: String = db.query_row(
-            "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=? AND stage='execution'",
-            (task, revision, destination), |row| row.get(0),
-        )?;
-        let objective = if republish.is_empty() {
-            format!("Collect the missing execution evidence and publish the observations in your report.\n{}", evidence_requests(items))
-        } else {
-            format!("Collect the missing execution evidence and publish only the observations in your report. A separate authorized publisher will republish the explicitly requested typed output after reading this report; do not publish that artifact from this collector.\n{}", evidence_requests(items))
-        };
-        db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
-            VALUES (?,?,?,'worker-explorer',?,?,?,'execution','pending')",
-            (task, revision, &id, objective, json!([review, destination]).to_string(), scope.clone()))?;
+        return_evidence_tx(db, task, revision, destination, &review, &result, items)?;
         fixes.push(id.clone());
-        if !republish.is_empty() {
+        if items
+            .iter()
+            .any(|finding| !finding_outputs(finding).is_empty())
+        {
             let publisher = format!("_fix_{cycle}_{destination}");
+            let scope: String = db.query_row(
+                "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
+                (task, revision, destination),
+                |row| row.get(0),
+            )?;
             let publisher_objective = format!(
-                "Republish only the explicitly requested typed output after reading the evidence collector report. Read the prior producer report and the collector report, then publish the corrected artifact through the normal typed-output contract. Do not publish any other output.\n{}",
+                "Republish only the explicitly requested typed output after reading the prior producer report and the new evidence report. Use the normal typed-output contract.\n{}",
                 evidence_requests(items)
             );
             db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
                 VALUES (?,?,?,'worker-general',?,?,?,'execution','pending')",
                 (task, revision, &publisher, publisher_objective,
-                 json!([review, destination, id]).to_string(), scope))?;
+                 json!([review, id]).to_string(), scope))?;
             for finding in items {
                 let source = finding["node"].as_str().unwrap();
-                evidence_destinations
-                    .entry(source)
-                    .or_default()
-                    .push(publisher.clone());
+                let destinations = evidence_destinations.entry(source).or_default();
+                if !destinations.contains(&publisher) {
+                    destinations.push(publisher.clone());
+                }
             }
             fixes.push(publisher);
         }
@@ -3263,9 +3425,8 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             if !selected_outputs(&original, binding) {
                 continue;
             }
-            // Evidence collectors only publish their observation report. They
-            // do not become the producer of a typed artifact unless a writing
-            // repair node was explicitly scheduled for that producer.
+            // Continuing the original node preserves ownership. Only a
+            // separate, explicitly scheduled publisher can receive the binding.
             let replacement = fixes
                 .iter()
                 .find(|candidate| repair_rebinds_output(candidate, &original));

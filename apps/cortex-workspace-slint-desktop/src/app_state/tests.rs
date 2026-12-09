@@ -55,7 +55,7 @@ async fn event(inbox: &mut mpsc::UnboundedReceiver<Event>) -> Event {
 async fn refresh_finished(inbox: &mut mpsc::UnboundedReceiver<Event>, ui: &mut WindowModels) {
     loop {
         match event(inbox).await {
-            Event::MachineReadsFinished => return,
+            Event::MachineReadsFinished { registry_read: true } => return,
             Event::SubmitFailed(error) => panic!("unexpected submit failure: {error:?}"),
             Event::RequestFailed(error) => panic!("unexpected read failure: {error:?}"),
             Event::StoreRejected | Event::PersistenceUnavailable => {
@@ -233,6 +233,263 @@ async fn local_bootstrap_delivers_incremental_rows_without_selecting_and_closes_
     assert!(server.await.unwrap_err().is_cancelled());
 }
 
+/// The shell's UI-thread index follows the real bootstrap's events: the machine, the
+/// project list and a board read through the same row changes the producer applied.
+#[tokio::test]
+async fn the_shell_client_index_mirrors_the_real_bootstrap_rows() {
+    use crate::shell::client::ClientIndex;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("service.sock");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let parent = fs::File::open(dir.path()).unwrap();
+    let listener =
+        UnixListener::bind(format!("/proc/self/fd/{}/service.sock", parent.as_raw_fd())).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let peer = fixture::Peer::new();
+    let server = {
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            let mut peers = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.unwrap();
+                        let peer = peer.clone();
+                        peers.spawn(async move { peer.run(stream).await });
+                    }
+                    completed = peers.join_next(), if !peers.is_empty() => {
+                        completed.unwrap().unwrap();
+                    }
+                }
+            }
+        })
+    };
+    peer.refuse_projects(true);
+    let (dispatch, mut inbox) = mpsc::unbounded_channel();
+    let client = start_in(
+        dir.path().join("data"),
+        LocalConfig::socket_only(socket),
+        move |event| dispatch.send(event).unwrap(),
+    )
+    .unwrap();
+    let mut index = ClientIndex::new("local", None);
+    loop {
+        let event = event(&mut inbox).await;
+        let finished = matches!(event, Event::MachineReadsFinished { .. });
+        index.accept(&event);
+        if finished {
+            break;
+        }
+    }
+    assert!(index.connected());
+    assert!(index.has_read_issue());
+    assert!(!index.loaded(), "a refused registry is not a successful empty read");
+    peer.refuse_projects(false);
+    client.refresh().unwrap();
+    loop {
+        let event = event(&mut inbox).await;
+        let finished = matches!(event, Event::MachineReadsFinished { .. });
+        index.accept(&event);
+        if finished {
+            break;
+        }
+    }
+    assert!(index.connected() && index.loaded());
+    assert_eq!(index.project_count(), 2);
+    assert!(!index.settled(), "no board was read yet");
+    let wanted = index.take_wanted_boards();
+    assert_eq!(wanted.len(), 2, "the shell asks for every board");
+    // The first board is populated and the other registered board is empty.
+    let first = wanted
+        .iter()
+        .find(|key| key.project_id.as_str() == "fixture-project")
+        .unwrap()
+        .clone();
+    let empty = wanted.into_iter().find(|key| key != &first).unwrap();
+    client.open_project(first.clone()).unwrap();
+    let first_board = event(&mut inbox).await;
+    let Event::Store(changes) = &first_board else {
+        panic!("no board changes for the requested project");
+    };
+    let sent: Vec<String> = changes
+        .board
+        .as_ref()
+        .unwrap()
+        .tasks
+        .operations()
+        .iter()
+        .filter_map(|op| match op {
+            workspace_client_core::diff::RowOp::Insert { key, .. } => Some(key.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert!(!sent.is_empty());
+    index.accept(&first_board);
+    assert!(!index.out_of_step());
+    let summary = index
+        .projects()
+        .into_iter()
+        .find(|summary| summary.project.id == first.project_id)
+        .unwrap();
+    assert!(!summary.views.is_empty(), "the board's tasks reach the index");
+    assert!(
+        summary.views.iter().all(|view| sent.contains(&view.key.task_id.to_string())),
+        "every mirrored task is one the producer sent"
+    );
+    assert!(index.task(summary.views[0].key.task_id.as_str()).is_some());
+    assert!(!index.has_read_issue());
+    assert!(!index.settled(), "the populated board does not complete the empty board");
+    client.open_project(empty.clone()).unwrap();
+    let update = event(&mut inbox).await;
+    assert!(matches!(&update, Event::Store(changes)
+        if changes.board.as_ref().is_some_and(|board| board.project == empty)
+            && !changes.rows_changed() && changes.effects.is_empty()));
+    index.accept(&update);
+    assert!(index.settled(), "the empty board completes its first read");
+
+    peer.disconnect();
+    loop {
+        let update = event(&mut inbox).await;
+        index.accept(&update);
+        if matches!(update, Event::MachineReadsFinished { registry_read: true }) {
+            break;
+        }
+    }
+    assert!(index.connected());
+    assert_eq!(
+        peer.calls()
+            .iter()
+            .filter(|call| call["method"] == "service.subscribe.code")
+            .count(),
+        2,
+        "the transport established a new subscription"
+    );
+    assert!(!index.settled(), "cached rows are not new board reads");
+    let wanted = index.take_wanted_boards();
+    assert_eq!(wanted.len(), 2);
+    for project in wanted {
+        client.open_project(project.clone()).unwrap();
+        let update = event(&mut inbox).await;
+        assert!(matches!(&update, Event::Store(changes)
+            if changes.board.as_ref().is_some_and(|board| board.project == project)
+                && !changes.rows_changed() && changes.effects.is_empty()));
+        index.accept(&update);
+    }
+    assert!(index.settled(), "identical boards complete the reconnect reads");
+    assert!(index.task(summary.views[0].key.task_id.as_str()).is_some());
+    client.shutdown().unwrap();
+    timeout(WAIT, peer.wait_for_close()).await.unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn the_sidebar_settles_after_transport_board_admission_saturation() {
+    use crate::shell::client::ClientIndex;
+
+    const CAPACITY: usize = 48;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("service.sock");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let parent = fs::File::open(dir.path()).unwrap();
+    let listener =
+        UnixListener::bind(format!("/proc/self/fd/{}/service.sock", parent.as_raw_fd())).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut peer = fixture::Peer::new();
+    let release = peer.hold_boards(CAPACITY + 1);
+    let server = {
+        let peer = peer.clone();
+        tokio::spawn(async move {
+            let mut peers = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.unwrap();
+                        let peer = peer.clone();
+                        peers.spawn(async move { peer.run(stream).await });
+                    }
+                    completed = peers.join_next(), if !peers.is_empty() => {
+                        completed.unwrap().unwrap();
+                    }
+                }
+            }
+        })
+    };
+    let (dispatch, mut inbox) = mpsc::unbounded_channel();
+    let client = start_in(
+        dir.path().join("data"),
+        LocalConfig::socket_only(socket),
+        move |event| dispatch.send(event).unwrap(),
+    )
+    .unwrap();
+    let mut index = ClientIndex::new("local", None);
+    loop {
+        let update = event(&mut inbox).await;
+        index.accept(&update);
+        if matches!(update, Event::MachineReadsFinished { registry_read: true }) {
+            break;
+        }
+    }
+    let wanted = index.take_wanted_boards();
+    assert_eq!(wanted.len(), CAPACITY + 1);
+    let (last, admitted) = wanted.split_last().unwrap();
+    for (n, key) in admitted.iter().enumerate() {
+        client.open_project(key.clone()).unwrap();
+        timeout(WAIT, peer.wait_for_boards(n + 1)).await.unwrap();
+    }
+    assert!(!index.settled());
+    client.open_project(last.clone()).unwrap();
+    assert!(
+        timeout(Duration::from_millis(200), peer.wait_for_boards(CAPACITY + 1))
+            .await
+            .is_err(),
+        "the extra board cannot reach the peer while all replies are held"
+    );
+    let mut completed = std::collections::BTreeSet::new();
+    release.add_permits(1);
+    tokio::select! {
+        result = timeout(WAIT, peer.wait_for_boards(CAPACITY + 1)) => result.unwrap(),
+        update = async {
+            loop {
+                let update = event(&mut inbox).await;
+                let Event::Store(changes) = &update else {
+                    break update;
+                };
+                assert!(completed.insert(changes.board.as_ref().unwrap().project.clone()));
+                index.accept(&update);
+            }
+        } => match update {
+            Event::SubmitFailed(error) => panic!("queued board was dropped: {error:?}"),
+            _ => panic!("unexpected event while waiting for board admission"),
+        }
+    }
+    assert!(!index.settled());
+    release.add_permits(CAPACITY);
+    while !index.settled() {
+        let update = event(&mut inbox).await;
+        let Event::Store(changes) = &update else {
+            panic!("expected a board read completion");
+        };
+        let key = changes.board.as_ref().unwrap().project.clone();
+        assert!(completed.insert(key), "duplicate board completion");
+        index.accept(&update);
+    }
+    assert_eq!(completed.len(), CAPACITY + 1);
+    assert!(completed.contains(last) && completed.contains(&admitted[CAPACITY - 1]));
+    assert!(!index.has_read_issue() && !index.out_of_step());
+    assert_eq!(
+        peer.calls()
+            .iter()
+            .filter(|call| call["method"] == "native.board.snapshot")
+            .count(),
+        CAPACITY + 1
+    );
+    client.shutdown().unwrap();
+    timeout(WAIT, peer.wait_for_close()).await.unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test]
 async fn missing_local_socket_reports_disconnected_and_joins() {
     let dir = tempfile::tempdir().unwrap();
@@ -243,13 +500,24 @@ async fn missing_local_socket_reports_disconnected_and_joins() {
         send.send(event).unwrap();
     })
     .unwrap();
+    let mut index = crate::shell::client::ClientIndex::new("local", None);
     loop {
-        if matches!(event(&mut inbox).await, Event::State(StartupState::Connection(info))
-            if info.state == ConnectionState::Disconnected || info.state == ConnectionState::Unavailable)
-        {
-            break;
-        }
+        let update = event(&mut inbox).await;
+        let offline = matches!(&update, Event::State(StartupState::Connection(info))
+            if info.state == ConnectionState::Disconnected || info.state == ConnectionState::Unavailable);
+        index.accept(&update);
+        if offline { break; }
     }
+    assert!(index.unreachable());
+    client.refresh().unwrap();
+    loop {
+        let update = event(&mut inbox).await;
+        let failed = matches!(&update, Event::RequestFailed(workspace_client_core::client::ClientError::Disconnected));
+        index.accept(&update);
+        if failed { break; }
+    }
+    assert!(index.unreachable());
+    assert_eq!(index.read_issue(), None);
     client.shutdown().unwrap();
     while inbox.try_recv().is_ok() {}
     assert!(matches!(

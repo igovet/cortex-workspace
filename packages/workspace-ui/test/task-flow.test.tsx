@@ -530,6 +530,19 @@ describe("the runtime's feed as a conversation", () => {
     expect(out).toEqual([{ id: "history:h1:1", kind: "cortex", text: "Заново проверяю готовые документы.", at: Date.parse("2026-11-05T10:00:01Z") }]);
   });
 
+  it("shows a runtime worker refusal inline, separate from a worker result or tool group", () => {
+    const warning = "Codex displayed a safety warning. Cortex stopped automatic attempts for this step; the provider's reason was not confirmed.";
+    expect(entries([
+      row(1, "assistant", "Checking the available evidence."),
+      row(2, "system", warning, { reason: "worker_refusal" }),
+      row(3, "assistant", "Here is what remains."),
+    ])).toMatchObject([
+      { kind: "cortex", text: "Checking the available evidence." },
+      { kind: "line", text: warning, rule: false },
+      { kind: "cortex", text: "Here is what remains." },
+    ]);
+  });
+
   it("never shows a display update or a machine identifier", () => {
     const text = JSON.stringify(entries([
       row(1, "tool", "mcp__cortex__project_read · pending", { toolStatus: "pending" }),

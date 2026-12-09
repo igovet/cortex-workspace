@@ -1,6 +1,10 @@
 //! Actual service command entry with real no-paid ACP processes and disposable storage.
 #[path = "support/hermetic.rs"]
 mod hermetic;
+#[path = "support/dependency_pump.rs"]
+mod dependency_pump;
+#[path = "support/outcome_provider.rs"]
+mod outcome_provider;
 // harness = false keeps cfg(test) but strips #[test], so the reused sandbox's unit-test helpers look unused.
 #[path = "support/external_job_wait.rs"]
 mod external_job_wait;
@@ -60,6 +64,13 @@ impl NativeRoutes for Routes {
         }
     }
 
+    fn automatic_coordinator_health(&self, root: &Path, _: &SessionRoute) -> CoreResult<()> {
+        if root.join(".git/retry-limit-hold-route").exists() {
+            return Err(cortex_core::CoreError::Refused("native_task_route_unavailable"));
+        }
+        Ok(())
+    }
+
     fn task_route(&self, root: &Path, settings: &Value) -> CoreResult<SessionRoute> {
         let mut route = self.route(root, "orchestrator")?;
         let model = settings["model"].as_str().unwrap();
@@ -97,7 +108,8 @@ impl NativeRoutes for Routes {
                     || scenario == "mcp-terminal-claude"
                     || (role != "orchestrator"
                         && (matches!(scenario.trim(), "pending-result" | "pending-end-turn")
-                            || scenario.starts_with("command-wait-")))
+                            || (scenario.starts_with("command-wait-")
+                                && scenario != "command-wait-codex")))
                 {
                     EngineKind::Claude
                 } else {
@@ -134,6 +146,7 @@ impl NativeRoutes for Routes {
                 "active-steering-stop" | "peer-yield" | "peer-owner-wait" => 30,
                 "active-steering-hold" => 12,
                 "active-steering-regression-hold" => 8,
+                scenario if scenario.starts_with("dependency-fixture-") => 30,
                 _ => 3,
             }),
         })
@@ -1624,11 +1637,7 @@ async fn active_steering_regressions() {
     println!(
         "9 active-steering regression cases passed: two limited stops, empty, blank, ignored, persistence failure, valid, silent, delayed settlement"
     );
-    planning_steering_journey(false).await;
-    planning_steering_journey(true).await;
-    println!(
-        "Planning burst delivered in order both normally and after cancellation, restart, and resume"
-    );
+    planning_steering_regressions().await;
 }
 
 /// The fake coordinator calls through the real broker while a command wait is open.
@@ -2127,6 +2136,14 @@ async fn active_steering_journey() {
 
 /// Exercise the Workspace entry and actual coordinator prompt on both sides
 /// of a cancelled planning turn, without starting an external model.
+async fn planning_steering_regressions() {
+    planning_steering_journey(false).await;
+    planning_steering_journey(true).await;
+    println!(
+        "Planning burst delivered in order both normally and after cancellation, restart, and resume"
+    );
+}
+
 async fn planning_steering_journey(restart: bool) {
     let f = Fixture::new();
     let project = f.0.join("project");
@@ -2255,9 +2272,26 @@ async fn planning_steering_journey(restart: bool) {
             .unwrap();
         panic!("planning inputs did not settle (restart={restart}): {events:?}");
     });
+    let delivery_order = store
+        .read(|db| {
+            Ok(db
+                .prepare(
+                    "SELECT type,json_extract(payload_json,'$.request')
+                     FROM runtime_events WHERE type IN ('STEERING_HANDED','STEERING_DELIVERED')
+                     ORDER BY id",
+                )?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
     assert_eq!(
-        count("SELECT count(*) FROM runtime_events WHERE type='STEERING_HANDED'"),
-        2
+        delivery_order,
+        [
+            ("STEERING_HANDED".to_owned(), "planning-first".to_owned()),
+            ("STEERING_HANDED".to_owned(), "planning-second".to_owned()),
+            ("STEERING_DELIVERED".to_owned(), "planning-first".to_owned()),
+            ("STEERING_DELIVERED".to_owned(), "planning-second".to_owned()),
+        ]
     );
     assert_eq!(
         count(
@@ -2675,14 +2709,16 @@ async fn compacted_wait_qualification(store: &Store, kind: &str) {
 }
 
 async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) {
-    let outside = scenario == "command-wait-outside";
+    let auto = scenario == "command-wait-auto";
+    let outside = scenario == "command-wait-outside" || auto;
     let operation = if outside {
         "outside_command"
     } else {
         "command_run"
     };
+    let request_key = if auto { "wait-launch.host" } else { "wait-launch" };
     let (reference, actor): (String, String) =
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(Duration::from_secs(25), async {
             loop {
                 let wait: Vec<(String, String)> = store
                     .read(|db| {
@@ -2726,14 +2762,16 @@ async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) 
                     Ok(rows)
                 })
                 .unwrap();
-            panic!("{scenario}: the fake worker did not hand off its live command: {events:?}");
+            let phase = std::fs::read_to_string(f.0.join("project/.git/command-wait-fixture-phase"))
+                .unwrap_or_else(|_| "before the first worker prompt".into());
+            panic!("{scenario}: the fake worker did not hand off its live command ({phase}): {events:?}");
         });
     let event_count = |kind: &str| -> i64 {
         store
             .read(|db| {
                 Ok(db.query_row(
                     "SELECT count(*) FROM runtime_events WHERE type=? AND (
-             json_extract(payload_json,'$.channel_id')=? OR json_extract(payload_json,'$.ref')=? OR
+             (type='NATIVE_TURN_SETTLED' AND json_extract(payload_json,'$.channel_id')=?) OR json_extract(payload_json,'$.ref')=? OR
              json_extract(payload_json,'$.receipt.tool_call_ref')=?)",
                     (kind, &actor, &reference, &reference),
                     |row| row.get(0),
@@ -2773,8 +2811,8 @@ async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) 
     assert_eq!(event_count("NATIVE_COMMAND_FINISHED"), 1);
     let receipt: Value = store.read(|db| {
         let raw: String = db.query_row(
-            "SELECT result_json FROM runtime_requests WHERE actor=? AND operation=? AND request_key='wait-launch'",
-            (&actor, operation), |row| row.get(0),
+            "SELECT result_json FROM runtime_requests WHERE actor=? AND operation=? AND request_key=?",
+            (&actor, operation, request_key), |row| row.get(0),
         )?;
         Ok(serde_json::from_str(&raw)?)
     }).unwrap();
@@ -2810,8 +2848,8 @@ async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) 
             .read(|db| {
                 let decision: String = db.query_row(
                     "SELECT payload_json FROM runtime_events WHERE type='NATIVE_OUTSIDE_SETTLED'
-                 AND json_extract(payload_json,'$.request_key')='wait-launch'",
-                    [],
+                 AND json_extract(payload_json,'$.request_key')=?",
+                    [request_key],
                     |row| row.get(0),
                 )?;
                 let decision: Value = serde_json::from_str(&decision)?;
@@ -2821,6 +2859,84 @@ async fn command_wait_qualification(f: &Fixture, store: &Store, scenario: &str) 
             })
             .unwrap();
     }
+}
+
+async fn retry_limit_command(
+    service: &Service,
+    project: &str,
+    execution: &str,
+    fixture: &Fixture,
+    store: &Store,
+    scenario: &str,
+) {
+    let root = fixture.0.join("project");
+    let known_exit = scenario.ends_with("-exit");
+    let count = |kind: &str| -> i64 {
+        store.read(|db| {
+            Ok(db.query_row("SELECT count(*) FROM runtime_events WHERE type=?", [kind], |r| r.get(0))?)
+        }).unwrap()
+    };
+    restart_signal(store, "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE
+        operation='command_wait' AND request_key='retry-limit-wait'
+        AND json_extract(result_json,'$.state')='waiting')").await;
+    restart_signal(store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_PROCESS')").await;
+    assert_eq!(count("NATIVE_COMMAND_STARTED"), 1);
+    assert_eq!(count("NATIVE_COMMAND_FINISHED"), 0);
+    assert_eq!(count("AUTOMATIC_RESUMED"), 0);
+    assert_eq!(count("ASSIGNMENT_RETRIED"), 2);
+    if known_exit {
+        std::fs::write(root.join(".git/retry-limit-release"), "").unwrap();
+        restart_signal(store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_FINISHED')").await;
+    }
+    std::fs::write(root.join(".git/retry-limit-fail-turn"), "").unwrap();
+    restart_signal(store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_DRIVER_STOPPED'
+        AND json_extract(payload_json,'$.reason')='worker_retry_limit')").await;
+
+    let (task, state): (String, String) = store.read(|db| {
+        Ok(db.query_row("SELECT task_id,state FROM runtime_tasks", [], |r| Ok((r.get(0)?,r.get(1)?)))?)
+    }).unwrap();
+    assert_eq!(state, "RECOVERING", "{scenario}: retry limit left the driverless task in {state}");
+    assert_eq!(count("ASSIGNMENT_RETRIED"), 2);
+    let read = || store.read(|db| {
+        Ok(cortex_core::lifecycle::waits::command_wait_history(db, &task, None)?.pop().unwrap())
+    }).unwrap();
+    assert_eq!(read()["wait_state"], "orphaned");
+    assert_eq!(count("WORKER_CONTINUATION_STARTED"), 0);
+
+    service.control_execution(json!({"projectId":project,"executionId":execution,
+        "requestId":"pause-before-recovery","action":"pause"})).await.unwrap();
+    restart_signal(store, "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE type='NATIVE_COMMAND_FINISHED')").await;
+    let retained = read();
+    assert_eq!(retained["outcome"]["settled"], true);
+    if known_exit {
+        assert_eq!(retained["outcome"]["state"], "exited");
+        assert_eq!(retained["outcome"]["exit_code"], 7);
+    } else {
+        assert_eq!(retained["outcome"]["state"], "incomplete");
+        assert!(retained["outcome"]["exit_code"].is_null());
+    }
+    assert_eq!(count("AUTOMATIC_RESUMED"), 0);
+    let version: String = store.read(|db| Ok(db.query_row(
+        "SELECT CAST(version AS TEXT) FROM workspace_tasks", [], |r| r.get(0))?)).unwrap();
+    std::fs::remove_file(root.join(".git/retry-limit-hold-route")).unwrap();
+    service.control_execution(json!({"projectId":project,"executionId":execution,
+        "requestId":"resume-recovery","action":"resume","expectedVersion":version})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !root.join(".git/retry-limit-coordinator-recovered").is_file() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("same-service owner resume did not reach a coordinator turn");
+    assert_eq!(read(), retained);
+    assert_eq!(count("NATIVE_COMMAND_STARTED"), 1);
+    assert_eq!(count("NATIVE_COMMAND_FINISHED"), 1);
+    assert_eq!(count("WORKER_CONTINUATION_STARTED"), 0);
+    assert_eq!(count("ASSIGNMENT_RETRIED"), 2);
+    assert_eq!(count("AUTOMATIC_RESUMED"), 1);
+    assert_eq!(count("PLAN_ACCEPTED"), 1);
+    assert_eq!(count("TURN_INTERRUPTED"), 0, "Resume must not take the legacy replan path");
+    assert_eq!(std::fs::read_to_string(root.join(".git/retry-command-starts")).unwrap(), "started\n");
+    println!("{scenario}: one command, two retries, retained {kind} receipt and one same-service owner resume",
+        kind=retained["outcome"]["state"]);
 }
 
 async fn controls(scenario: &str, action: &str) {
@@ -2851,9 +2967,13 @@ async fn controls(scenario: &str, action: &str) {
             "create",
             // The fake coordinator's reconcile journeys check that the retained goal
             // keeps the owner's constraint, so those journeys state one.
-            if scenario == "command-wait-outside" {
+            if matches!(scenario, "command-wait-outside" | "command-wait-auto") || scenario.starts_with("command-wait-retry-limit-") {
                 json!({"description":"Command wait on the host",
                     "settings":{"model":"fixture-model","effort":"","mode":"auto","language":"auto"},
+                    "checkout":{"kind":"main"}})
+            } else if scenario == "command-wait-codex" {
+                json!({"description":"Read command receipts from the worker channel",
+                    "settings":{"model":"fixture-model","effort":"","mode":"guarded","language":"auto"},
                     "checkout":{"kind":"main"}})
             } else {
                 json!({"description":if scenario.starts_with("reconcile-") {"Control fixture. Never lose constraint α."} else {"Control fixture"},
@@ -2884,6 +3004,12 @@ async fn controls(scenario: &str, action: &str) {
         .await
         .unwrap();
     let execution = started["target"].as_str().unwrap();
+    if action == "retry-limit-command" {
+        retry_limit_command(&service, id, execution, &f, &store, scenario).await;
+        service.stop().await.unwrap();
+        runner.await.unwrap().unwrap();
+        return;
+    }
     if action == "external-job-wait" {
         if scenario == "external-job-wait-stop" {
             let wait = external_job_wait::wait_open(&store).await;
@@ -6872,6 +6998,7 @@ async fn binary_journey(scenario: &str) {
     let store = open_store();
     if scenario == "external-job-wait-restart" {
         let wait = external_job_wait::wait_open(&store).await;
+        let wait = external_job_wait::running_checkpoint(&store, &wait).await;
         child.kill().await.unwrap();
         assert!(!child.wait().await.unwrap().success());
         std::fs::write(
@@ -9096,6 +9223,10 @@ fn main() {
         );
     }
     let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode == "outcome-provider-probe" {
+        outcome_provider::run();
+        return;
+    }
     if mode.is_empty()
         && !cfg!(feature = "restart-census")
         && std::env::var_os("CORTEX_REQUIRE_RESTART_JOURNEYS").is_some()
@@ -9162,6 +9293,27 @@ fn main() {
             .await
             .expect("typed deliverables timed out")
             .expect("typed deliverables refused");
+        });
+        return;
+    }
+    if matches!(
+        mode.as_str(),
+        "dependency-pump-live-probe"
+            | "dependency-pump-checkpoint-probe"
+            | "dependency-pump-restart-probe"
+    ) {
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "the dependency pump journey needs the real plan-admission namespace"
+        );
+        let restart = mode.contains("restart");
+        let checkpoint = restart || mode.contains("checkpoint");
+        std::env::set_var("CORTEX_WORKER_LIMIT", if checkpoint { "1" } else { "2" });
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(110), dependency_pump::run(checkpoint, restart))
+                .await
+                .expect("dependency pump journey timed out")
+                .expect("dependency pump journey refused");
         });
         return;
     }
@@ -9566,6 +9718,19 @@ fn main() {
         });
         return;
     }
+    if mode == "retry-limit-command-probe" {
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "retry-limit recovery needs the real command namespace"
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for scenario in ["command-wait-retry-limit-exit", "command-wait-retry-limit-interrupted"] {
+                tokio::time::timeout(Duration::from_secs(45), controls(scenario, "retry-limit-command"))
+                    .await.unwrap_or_else(|_| panic!("{scenario}: retry-limit recovery timed out"));
+            }
+        });
+        return;
+    }
     if mode == "command-wait-probe" || mode == "command-wait-restart-probe" {
         assert!(
             !namespace_host::assert_unavailable_view(),
@@ -9576,7 +9741,7 @@ fn main() {
                 tokio::time::timeout(Duration::from_secs(40), binary_journey("command-restart-wait"))
                     .await.expect("command wait restart qualification timed out");
             } else {
-                for scenario in ["command-wait-project", "command-wait-outside"] {
+                for scenario in ["command-wait-auto", "command-wait-codex", "command-wait-project", "command-wait-outside"] {
                     tokio::time::timeout(Duration::from_secs(35), controls(scenario, "command-wait"))
                         .await.unwrap_or_else(|_| panic!("{scenario}: command wait qualification timed out"));
                     println!("{scenario}: one launch, idle wait, denied unrelated mutation and exact terminal continuation passed");
@@ -9642,6 +9807,19 @@ fn main() {
             tokio::time::timeout(Duration::from_secs(60), stage_steering_restart::run())
                 .await
                 .expect("stage steering restart journey timed out");
+        });
+        return;
+    }
+
+    if mode == "planning-steering-probe" {
+        assert!(
+            !namespace_host::assert_unavailable_view(),
+            "the explicit planning steering probe needs the real plan-admission namespace"
+        );
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(60), planning_steering_regressions())
+                .await
+                .expect("planning steering regressions timed out");
         });
         return;
     }
@@ -10059,6 +10237,8 @@ fn main() {
             ("pending-end-turn", "pending-end-turn"),
             ("command-wait-project", "command-wait"),
             ("command-wait-outside", "command-wait"),
+            ("command-wait-auto", "command-wait"),
+            ("command-wait-codex", "command-wait"),
             ("command-wait-compaction", "command-wait"),
             ("external-job-wait-success", "external-job-wait"),
             ("hold", "pause"),

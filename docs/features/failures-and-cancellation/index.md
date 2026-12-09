@@ -15,6 +15,38 @@ launch or restart anything. A nonzero exit is a recorded exit; a timeout, stop
 or signal is an incomplete command outcome. Both can be returned by a successful
 wait. A live host command still requires supervised waiting to park a worker.
 
+When retries are exhausted or the owner resumes, recovery can retire a delivery
+to a confirmed exited worker whose channel has been revoked. Recovery still
+requires evidence of the original command's settlement.
+
+Unstarted `command_run` and `outside_command` calls have one 240-second
+launch budget from receipt of the complete MCP frame, before the call waits
+for the serial lane. Permission, admission and preparation do not renew it.
+Cortex checks this budget at payload release and again immediately before
+executing the payload. This is separate from the requested post-launch
+execution timeout and from the shorter host admission wait.
+
+An exact MCP cancellation or closure of the relay's request stream revokes
+an uncommitted launch. The broker reads these signals even while it must
+defer delivery of a later mutation. When the input queue fills, the broker
+fences outstanding uncommitted command launches before pausing intake. The
+refusal identifies the queue limit as `command_ingress_overloaded_before_start`.
+The connection remains available for unrelated calls. A
+client-local timeout that leaves the relay open and sends no cancellation is
+not observable; the launch budget still applies. An expired request that
+reached command settlement is recorded as not started, with cause
+`command_request_expired_before_start`. A process already authorized for
+release keeps its own execution deadline and receipt; transport loss is not
+evidence that it had no effects. A delivered pending reply still refers to
+the same supervised request and does not reset either deadline.
+
+Loss of the initialized Cortex MCP connection during a Codex prompt is
+recorded as `cortex_mcp_transport_closed` in the attempt's `prompt_failure`.
+The bounded `mcp_transport_close` field identifies how the broker connection
+ended, separately from the later ACP process shutdown.
+Worker recovery uses the existing transport-failure retry and waits for
+settlement and reconciliation of uncertain effects.
+
 Host command receipts distinguish a deadline (`timeout`) from a process-wait
 error (`wait_failed`). When the broker observes a signal ending the command,
 it records `process_signalled` and the signal number. None of these outcomes
@@ -42,8 +74,8 @@ short, already-captured string — never a scan of raw engine stdout/stderr,
 never a regex with backtracking risk. Unknown/ambiguous input is always
 `indeterminate`, never guessed as `engine_failure`.
 
-`_process_new_events`'s
-worker-prompt-failure path calls `classify()` before considering a
+In the former runtime, `_process_new_events`'s
+worker-prompt-failure path called `classify()` before considering a
 fallback attempt; only `engine_failure` is
 `is_fallback_eligible()`. `authorize_fallback`
 independently refuses any class outside
@@ -215,7 +247,36 @@ Replacement requires evidence that superseded work has settled. The Rust recover
   scheduler wait reason `retry_backoff`. The chat shows that wait as a card
   titled `Retry N: <node> — the worker's engine failed`.
 
+### When an engine declines a worker turn
+
+For an execution worker, a settled ACP `refusal` stops automatic attempts
+for that step. Codex ACP v1 can also send a safety warning as a standalone
+text update and return `end_turn`. Cortex recognizes only exact enrolled
+notices in the pinned adapter's anonymous warning format, on the active
+request's session during its first prompt. On a later prompt the legacy
+update has no turn ID: Cortex shows a possible warning without changing the
+ordinary continuation decision. Tool output, ordinary assistant items, quoted
+examples, split text and cancelled prompts do not qualify.
+
+Workspace shows the runtime's fixed notice in the main conversation. The
+text-only case does not confirm why the provider returned the warning.
+Cortex does not send its completion nudge, retry the held step or switch
+models to repeat it. Already running commands retain their receipts, and
+unknown effects still need reconciliation. Unrelated ready steps may continue;
+the coordinator receives the held step and the already recorded partial
+evidence. The observation does not submit a worker result or pass any check.
+
 ### Why a worker attempt ended
+
+The current Rust prompt boundary in `crates/workspace-service/src/native_sessions.rs`
+retains a fixed initiating category for an unknown prompt outcome. Before managed
+shutdown, `native_runtime/turns.rs` captures it as optional `ending.prompt_failure`:
+`deadline`, `protocol`, `interrupted`, `rpc`, `provider_limit`, `io`, or `other`.
+This is separate from the observed exit or signal and transport close; `interrupted`
+can include an unanswered runtime cancellation, not just an observed close. The
+category is diagnostic only: it neither establishes effects nor changes retry
+eligibility. A partial writer change listing remains incomplete when the turn
+outcome is unknown; reconcile uncertain effects before retrying.
 
 When a worker attempt ends without an accepted result, the runtime records why
 (`ATTEMPT_ENDED`, and the attempt's `assignment_failed` event that `retry_lost`
@@ -232,7 +293,7 @@ stderr tail. No credential, argument or output text is kept.
 | `result_refused` | the model ended its turn after refused results and no accepted one | quality |
 | `degenerate_turn` | the turn tripped the degenerate-turn watchdog | quality |
 | `indeterminate` | the model ended its turn without submitting anything | quality |
-| `worker_lost` | the process vanished without the model ending its turn, or the only refusals were for a checkout that kept changing | infrastructure |
+| `worker_lost` | the process vanished without the model ending its turn, the only refusals were for checkout changes, or the last submission was refused because the checkout kept changing | infrastructure |
 | `sandbox_unavailable` | the attempt's last command could not get a sandbox (`native_command_sandbox_unavailable`, `git_context_unavailable`) | infrastructure |
 | `owner_paused` | the owner stopped the worker or paused the task | infrastructure |
 | `runtime_restart` | the service stopped or restarted, or the driver was cancelled | infrastructure |
@@ -253,6 +314,13 @@ is classified, no continuation is recorded and the task does not go back to
 planning.
 
 ### Repeated refusals inside one attempt
+
+After an ordinary review encounters a recorded unstable revision, it can send
+a blocker-only `INCOMPLETE` submission with a fresh request key and named
+`not_covered` entries. The runtime keeps the report and the original instability
+observation and returns control to the coordinator. Verification and completion
+still need independently reviewed inputs. Findings, check claims and replacement
+decisions continue through the ordinary revision guard.
 
 A worker may correct a refused `result_submit` and submit again in the same
 turn. When the same correctable refusal (the same code and the same named items)
@@ -560,9 +628,23 @@ the strategy ladder, without a continuation or a new plan revision
   the retry carries those effects (`reverify`) and the fresh attempt is told to
   re-verify them from the files, Git state and receipts before redoing anything.
 
+Once orderly shutdown signals the runtime to stop, it claims no new wait
+deliveries. A claim already made belongs to the old session and is not replayed.
+Restart retires a claimed command wait as `command_continuation_interrupted`,
+not as an unconfirmed answer. An unclaimed command wait also loses its old
+delivery session, but is not marked as a claim. Both keep the exact command
+reference and use the matching receipt to describe the outcome. A recorded exit
+(including nonzero) stays an exit; incomplete or missing evidence does not
+establish an exit or what changed.
+If the command might still be running, recovery still waits for the existing
+command reconciliation. Replacement work can inspect the retained outcome for
+the same node and revision; it must verify uncertain effects before repeating
+anything. An actual interrupted answer delivery retains its separate
+[recovery protection](../recovery-and-replacement/index.md#worker-answer-deliveries-during-restart-recovery).
+
 A command receipt that is still unsettled, a process that is not confirmed gone,
 an open question or wait, an answer being delivered, a legacy start, a
-verification or a desktop control keep the recovery rules above. When restarts
+verification or a desktop control keep their own recovery rules. When restarts
 find the task at the same plan revision a fourth time without progress
 (`boot_recovery` loop key; `LOOP_OBSERVED` from the second), the task pauses
 instead (`AUTOMATIC_PAUSED`, `pause_kind: infrastructure`, `LOOP_BROKEN` with
@@ -627,9 +709,9 @@ Rendered behavior after a plugin reload remains unverified on the current client
 
 ## 5. Session worker capacity and stale-slot reclamation
 
-One chat session (the ACP session and task it drives) runs at most four workers
-across engines and connections. The scheduler leaves excess dependency-ready
-nodes pending. Confirmed worker termination releases a reservation exactly
+A configured per-task worker ceiling applies across engines and connections.
+The scheduler leaves dependency-ready nodes over that ceiling pending. Claimed
+workers wait for memory headroom and an available slot on the chosen connection. Confirmed worker termination releases a reservation exactly
 once; conditional reservation transitions prevent a late ambiguous-state update
 from resurrecting a released slot. A slot is reclaimed only with evidence that
 the worker is gone: the owning adapter observed its process exit, the durable

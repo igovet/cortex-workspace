@@ -6,8 +6,8 @@ Linked worktrees share the logical project's [private home store](../../project/
 
 
 Worker changes normally target the canonical project root for incoming ACP or project-folder execution. The Workspace service can also select an [assignment-level worktree](#assignment-level-worktree-custody) for eligible work. In Workspace's [separate worktree mode](../../cortex-workspace/local-task-execution.md#separate-worktrees), they target the verified linked checkout instead. File and command evidence cannot cross checkout roots, even when the file bytes match.
-There are no hidden candidate copies or model-controlled integration operations.
-Workspace can dispatch a writer in its own linked checkout while another task's
+The runtime owns checkout provisioning and integration. Workspace can dispatch
+a writer in its own linked checkout while another task's
 independent review reserves the project folder. The runtime requires disjoint,
 literal scopes on existing files, a clean committed project checkout, a supported
 engine route and retained duration estimates. The predicted overlap must exceed
@@ -15,15 +15,64 @@ the conservative checkout cost derived from observed worktree provisioning and
 completed worktree verification. Small nodes and cases without enough evidence
 use the selected execution checkout when its reservation allows.
 
+Two dependency-ready writers in the same Workspace task can use separate
+assignment worktrees when their literal scopes share tracked text files and
+the host can provide both checkouts. Timing history is optional for this decision.
+Each worker sees the shared paths and receives guidance to make precise edits. The project gateway requires targeted edits on those paths.
+The host checks that the committed checkout and its installed Git support the
+merge before provisioning. When isolation is unavailable, one worker keeps write
+authority for each shared file. Its peer can edit its other assigned files and
+send precise proposals for the shared paths to their writer.
+
+Automatic and Hybrid sprints can start independent ready members together in the
+project folder or a shared sprint worktree.
+The runtime binds the admitted executions to their sprint, the exact draft
+roster and, when available, the clean local target branch and commit. Eligible
+writers use their own assignment worktrees against that common base. The
+selected checkout receives the combined changes before independent review and
+verification. Each transfer checks the selected branch and base commit and
+matches the destination's patch digest to the last recorded integration for
+that sprint batch. An unexpected destination edit leaves the files in both
+checkouts intact. Commits that include other members’ edits to these files wait
+for those members’ current verified results to be accepted. Without an isolated
+route, read-only work can continue while writers use the shared destination in
+queue order.
+
 The assignment worktree journal stays in the logical project's existing channel
 store. It
 records an intent before Git provisioning and retains the verified checkout
 identity. Its bounded integration operation applies modifications of tracked
-regular files to the canonical checkout only after the engine exit is confirmed.
+regular files to the selected destination only after the engine exit is confirmed.
 It rechecks the write scope, target state and file leases, and records success
-only after reading back the resulting files. Conflicts keep both checkouts intact.
-Unresolved effects block dependents, review, verification and completion. Final
-review and verification run on the canonical checkout with the integrated changes.
+only after reading back the resulting files. For an overlapping file, it merges the
+common base, the target version from the task's recorded integration history and
+the later worker's version. A merge conflict or unexpected target version leaves
+both versions in their checkouts. For a confirmed text conflict, the coordinator
+requests one resolver for the exact conflict. That worker can read the preserved
+base, target and incoming versions and submit the resolved text for the affected
+paths. Larger resolutions can be submitted as contiguous UTF-8 pages and sealed
+after every affected file is complete. The runtime checks the original inputs
+again and applies the resolution
+after confirming the resolver exited. Unresolved effects block dependents, review,
+verification and completion. Final review and verification run on the canonical
+checkout with the integrated changes. The runtime records provisioning,
+integration and successful verification durations for future scheduling.
+
+An isolated execution step can park at a dependency checkpoint. After the
+runtime observes the worker process exit and settles its effects, it records a
+digest of the supported tracked changes. The next assignment for that exact
+step and revision reuses the same checkout only when the recorded Git identity,
+index and patch still match. A changed checkout or unconfirmed process exit
+keeps the work parked for reconciliation. The worker can use the producer's
+published report and read bounded canonical text through
+`dependency_result_read` when the current bytes match the exact producer's
+integrated file or recorded gateway write. The original checkout keeps its local
+bytes. A missing file digest, inaccessible path or changed canonical file is
+reported as unavailable, and a dependency read grants no write coverage.
+Final integration accepts intervening canonical writes when they match
+the linked producer's gateway receipts. Unattributed canonical changes
+leave both checkouts available for reconciliation.
+
 In Workspace, [closing a sprint](../../cortex-workspace/local-task-execution.md#editing-saved-tasks-and-closing-sprints) archives the sprint and its tasks without changing checkout files or branches. Incomplete started work, disputed completion and an ongoing merge or pull-request operation block closure. Drafts can be archived without starting, and existing purge safeguards still protect unmerged work.
 
 The manual **New task** control in a sprint first saves the draft, then links that same task to the
@@ -40,13 +89,11 @@ to add a sprint member saves the draft and its roster entry together. If the
 service stops during publication, the retained receipt selects either both
 changes or neither.
 
-The runtime reserves dependency-ready scopes and runs at most four workers in
-one chat session across all engines, roles and connections. Excess dependency-
-ready nodes remain pending until a worker slot is free. A connection's
-`max_concurrent_sessions` limit (default 4, configurable from 1 through 64) can
-further lower the session's worker capacity on that connection; coordinators
-are never limited and never take a worker slot. Overlapping write scopes are
-serialized. When a project-change review has a complete authoritative path
+The runtime reserves dependency-ready scopes and starts workers as host memory
+and connection capacity allow. Nodes over a configured per-task ceiling remain
+pending. A connection's `max_concurrent_sessions` setting ranges from 1 through
+64. Coordinators never take a worker slot. One writer holds an overlapping
+scope on each checkout. When a project-change review has a complete authoritative path
 binding, its lease covers those literal checkout-relative paths from review
 admission through verdict; disjoint writers may proceed, while overlapping
 workers and owner Code edits wait. Incomplete attribution, unsafe or excessive

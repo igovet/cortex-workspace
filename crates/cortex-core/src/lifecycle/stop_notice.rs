@@ -513,10 +513,19 @@ pub fn explain_tx(db: &Transaction<'_>, task: &str, blocker: &str, ru: bool) -> 
         b if b.starts_with("assignment_worktree_") => {
             recommended = None;
             if b == "assignment_worktree_conflict" {
-                l(
-                    "The project checkout no longer matches the isolated step's starting state. The integration stopped and the isolated changes are retained.",
-                    "Состояние папки проекта больше не совпадает с исходным состоянием изолированного шага. Объединение остановлено, изолированные изменения сохранены.",
-                )
+                let conflict = crate::workspace::worktrees::assignments::active_conflict(db, task)?;
+                if let Some(paths) = conflict.as_ref().and_then(|value| value["paths"].as_array()) {
+                    let paths = paths.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
+                    l(
+                        &format!("The workers changed overlapping regions in {paths}. Integration stopped and retained all three inputs for a single resolver."),
+                        &format!("Воркеры изменили пересекающиеся участки в файлах {paths}. Объединение остановлено, все три версии сохранены для одного исполнителя."),
+                    )
+                } else {
+                    l(
+                        "The project checkout no longer matches the observed integration inputs. The integration stopped and the isolated changes are retained.",
+                        "Папка проекта больше не совпадает с состоянием, зафиксированным перед объединением. Объединение остановлено, изолированные изменения сохранены.",
+                    )
+                }
             } else {
                 l(
                     "The runtime could not confirm the operation in the separate worktree. Review and verification need the integrated project files.",

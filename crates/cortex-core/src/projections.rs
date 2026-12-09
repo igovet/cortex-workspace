@@ -193,7 +193,7 @@ fn read_orchestration_waits(
          FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id
           AND n.revision=?2 AND n.node_id=json_extract(e.payload_json,'$.node')
          WHERE e.task_id=?1 AND e.type='NATIVE_WRITE_CONFLICT_WAITING' AND n.status='pending'
-         AND (json_extract(e.payload_json,'$.holder_task') IS NULL OR EXISTS (SELECT 1 FROM runtime_tasks h
+         AND (json_extract(e.payload_json,'$.holder_task') IS NULL OR json_extract(e.payload_json,'$.sprint_settlement')=1 OR EXISTS (SELECT 1 FROM runtime_tasks h
            WHERE h.task_id=json_extract(e.payload_json,'$.holder_task') AND h.state NOT IN ('COMPLETED','FAILED','CANCELLED')))
          AND e.id>coalesce((SELECT max(p.id) FROM runtime_events p WHERE p.task_id=e.task_id
            AND ((p.type='PLAN_ACCEPTED' AND json_extract(p.payload_json,'$.revision')=?2)
@@ -244,13 +244,13 @@ fn read_orchestration_waits(
             None,
         );
     }
-    for (node, assignment, reason) in resource_waits(db, task)? {
+    for (node, assignment, reason, detail) in resource_waits(db, task)? {
         let resume = if reason.starts_with("memory_") {
             "memory_recovers"
         } else {
             "resource_slot_released"
         };
-        add(node, assignment, revision, &reason, "runtime", resume, None);
+        add(node, assignment, revision, detail.as_deref().unwrap_or(&reason), "runtime", resume, None);
     }
     // A pending node whose predecessor is not complete is a real graph wait.
     // Keep the predecessor id in the reason so the detail view names the branch
@@ -278,6 +278,15 @@ fn read_orchestration_waits(
             "dependency_completed",
             None,
         );
+    }
+    for wait in crate::lifecycle::waits::dependency::parked_waits(db, task, revision)? {
+        let node = wait["node_id"].as_str().map(str::to_owned);
+        let assignment = wait["assignment_ref"].as_str().map(str::to_owned);
+        if let Some(producer) = wait["producer"].as_str() {
+            add(node, assignment, revision, &format!("dependency:{producer}"), "task", "dependency_completed", None);
+        } else {
+            add(node, assignment, revision, "handoff", "runtime", "coordinator_handoff", None);
+        }
     }
     // A handoff is an open, node-local runtime decision. It disappears after
     // the exact assignment is retried or after the task reaches a terminal state.
@@ -616,6 +625,11 @@ fn task_card(
                     {
                         reason = Some(pause.to_owned());
                     }
+                    if matches!(raw, "EXECUTING" | "REVIEWING")
+                        && field(r, "blocker") == Some(crate::lifecycle::automatic::RETRY_LIMIT_WAIT)
+                    {
+                        reason = Some(crate::lifecycle::automatic::RETRY_LIMIT_WAIT.into());
+                    }
                     if reason.is_none() && raw == "RECOVERING" {
                         reason = native_recovery_reason(db, runtime, r)?;
                         if reason.is_none() {
@@ -671,12 +685,12 @@ fn task_card(
                             "PLANNING" | "EXECUTING" | "REVIEWING" | "VERIFYING" | "RECONCILING"
                         )
                     {
-                        if let Some((_, _, code)) = resource_waits(db, runtime)?.into_iter().next()
+                        if let Some((_, _, code, detail)) = resource_waits(db, runtime)?.into_iter().next()
                         {
                             let (warning, message) = resource_notice(db, runtime, &code)?;
                             warnings.push(warning.into());
                             if reason.is_none() {
-                                reason = Some(message.into());
+                                reason = Some(detail.unwrap_or_else(|| message.into()));
                             }
                         }
                     }
@@ -855,11 +869,16 @@ pub fn owner_closed_scoped(
 }
 /// Resource waits are observational. Reject old owners, replaced claims and
 /// stopped tasks even if a process died before recording the end of its wait.
-type ResourceWait = (Option<String>, Option<String>, String);
+type ResourceWait = (Option<String>, Option<String>, String, Option<String>);
 
 fn resource_waits(db: &Connection, task: &str) -> CoreResult<Vec<ResourceWait>> {
     let mut statement = db.prepare(
-        "SELECT n.node_id, n.assignment_ref, json_extract(e.payload_json,'$.reason') AS reason
+        "SELECT n.node_id, n.assignment_ref, json_extract(e.payload_json,'$.reason') AS reason,
+           CASE WHEN json_extract(e.payload_json,'$.reason') IN
+               ('memory_reserve','memory_psi','memory_hard_limit','memory_recovering','command_launch_cycle')
+             AND json_type(e.payload_json,'$.detail')='text'
+             AND length(json_extract(e.payload_json,'$.detail'))<=256
+             THEN json_extract(e.payload_json,'$.detail') END AS detail
          FROM runtime_events e JOIN runtime_tasks t USING(task_id)
          JOIN task_owners o ON o.task_id=t.task_id AND o.epoch=json_extract(e.payload_json,'$.owner_epoch')
          LEFT JOIN runtime_nodes n ON n.task_id=e.task_id AND n.revision=t.revision
@@ -872,10 +891,13 @@ fn resource_waits(db: &Connection, task: &str) -> CoreResult<Vec<ResourceWait>> 
            AND NOT EXISTS(SELECT 1 FROM runtime_events x WHERE x.task_id=e.task_id AND x.id>e.id
                AND x.type='NATIVE_RESOURCE_WAIT_ENDED'
                AND json_extract(x.payload_json,'$.wait_id')=json_extract(e.payload_json,'$.wait_id'))
-           AND reason IN ('memory_critical','memory_headroom','heavy_command_slot','engine_start_slot')
+           AND reason IN ('memory_critical','memory_headroom','heavy_command_slot','engine_start_slot',
+               'memory_reserve','memory_psi','memory_hard_limit','memory_recovering','command_launch_cycle')
          ORDER BY reason LIKE 'memory_%' DESC, e.id DESC LIMIT 32",
     )?;
-    let rows = statement.query_map([task], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    let rows = statement.query_map([task], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?,row.get(3)?))
+    })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -893,6 +915,14 @@ fn resource_notice(
         ("heavy_command_slot", true) => (
             "waiting_for_heavy_command_slot",
             "Ожидаем завершения другой ресурсоёмкой команды",
+        ),
+        ("command_launch_cycle", false) => (
+            "waiting_for_command_launch",
+            "Waiting for a fresh memory sample",
+        ),
+        ("command_launch_cycle", true) => (
+            "waiting_for_command_launch",
+            "Ожидаем свежих показателей памяти",
         ),
         ("engine_start_slot", false) => (
             "waiting_for_engine_start_slot",
@@ -1027,6 +1057,7 @@ fn files_wait(
     let Some(w) = row(
         db,
         "SELECT json_extract(e.payload_json,'$.paths') AS paths,
+            json_extract(e.payload_json,'$.sprint_settlement') AS sprint_settlement,
             json_extract(e.payload_json,'$.holder_node') AS holder_node,
             json_extract(e.payload_json,'$.holder_assignment') AS holder_assignment,
             h.task_id AS runtime_holder,
@@ -1034,7 +1065,7 @@ fn files_wait(
              WHERE x.runtime_task_id=h.task_id AND d.project_id=?2 AND d.execution_id=x.execution_id) AS workspace_holder,
             coalesce((SELECT d.description FROM workspace_tasks d JOIN workspace_executions x USING(task_id) WHERE x.runtime_task_id=h.task_id),h.goal) AS title
          FROM runtime_events e JOIN runtime_tasks h ON h.task_id=json_extract(e.payload_json,'$.holder_task')
-         WHERE e.task_id=?1 AND e.type='NATIVE_WRITE_CONFLICT_WAITING' AND h.state NOT IN ('COMPLETED','CANCELLED','FAILED')
+         WHERE e.task_id=?1 AND e.type='NATIVE_WRITE_CONFLICT_WAITING' AND (h.state NOT IN ('COMPLETED','CANCELLED','FAILED') OR json_extract(e.payload_json,'$.sprint_settlement')=1)
          AND (?3 IS NULL OR (h.task_id=?3 AND json_extract(e.payload_json,'$.node')='review'))
          AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type IN
             ('PLAN_ACCEPTED','USER_STEERING','USER_ANSWER_RECEIVED','ASSIGNMENT_CREATED','NATIVE_WRITE_CONFLICT_WAIT_ENDED')),0)
@@ -1044,13 +1075,14 @@ fn files_wait(
     else {
         return Ok(None);
     };
-    if let Some(node) = field(&w, "holder_node") {
+    let holder_node = field(&w, "holder_node");
+    if holder_node.is_some() || !w["sprint_settlement"].is_null() {
         // New events name the reservation, so an open record cannot keep
         // naming a departed worker until the next driver poll.
         let current = crate::scheduler::policy::write_conflict(db, runtime)?;
         if current.as_ref().is_none_or(|current| {
             current["holder_task"].as_str() != field(&w, "runtime_holder")
-                || current["holder_node"].as_str() != Some(node)
+                || current["holder_node"].as_str() != holder_node
                 || current["holder_assignment"].as_str() != field(&w, "holder_assignment")
         }) {
             return Ok(None);
@@ -2486,9 +2518,21 @@ mod orchestration_wait_tests {
             [(
                 Some("compile".into()),
                 Some("a".into()),
-                "memory_critical".into()
+                "memory_critical".into(),
+                None,
             )]
         );
+        let detail = "Memory at destination cgroup: 900.0 MiB available, 1536.0 MiB reserve";
+        let wait = serde_json::json!({"wait_id":"measured","revision":2,"owner_epoch":7,
+            "assignment_ref":"a","reason":"memory_reserve","detail":detail});
+        db.execute(
+            "INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_RESOURCE_WAITING',?)",
+            [wait.to_string()],
+        ).unwrap();
+        let waits = resource_waits(&db, "t").unwrap();
+        assert_eq!(waits[0].2, "memory_reserve");
+        assert_eq!(waits[0].3.as_deref(), Some(detail));
+        db.execute("DELETE FROM runtime_events WHERE json_extract(payload_json,'$.wait_id')='measured'", []).unwrap();
         db.execute("INSERT INTO task_stopped VALUES ('t')", [])
             .unwrap();
         assert!(resource_waits(&db, "t").unwrap().is_empty());

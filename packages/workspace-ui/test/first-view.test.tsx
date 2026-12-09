@@ -31,7 +31,8 @@ function machine(count = 1, options: { open?: boolean; beforeQuestion?: string }
     ? wireDecision({ decisionId: `d-${exec}`, executionId: exec, prompt: `Which branch for ${exec}?`, createdAt: at(2), conversationSequence: position(1), conversationTieBreaker: "01" } as Partial<WireDecision>)
     : wireDecision({ decisionId: `d-${exec}`, executionId: exec, prompt: `Which branch for ${exec}?`, status: "answered", answerText: "main",
       createdAt: at(2), answeredAt: at(2), conversationSequence: position(1), conversationTieBreaker: "01", allowedOperations: [] } as Partial<WireDecision>);
-  const holds: { history?: Promise<void>; decisions?: Promise<void>; facts?: Promise<void>; board?: Promise<void> } = {};
+  const holds: { history?: Promise<void>; byTask?: Record<string, Promise<void>>; decisions?: Promise<void>; facts?: Promise<void>; board?: Promise<void> } = {};
+  const historyCalls: string[] = [];
   const snapshot = { history: baseline as string | undefined, decisions: baseline };
   const decisionCalls: string[] = [];
   const envelope = (data: unknown) => ({ protocol: { major: 2, mapping: 2 }, projectId: "p", generation: "g", version: "2", highWatermark: "3", data });
@@ -43,6 +44,8 @@ function machine(count = 1, options: { open?: boolean; beforeQuestion?: string }
     "native.query": async raw => {
       const { operation, payload } = raw as { operation: string; payload: { target: string; cursor: string | null } };
       if (operation === "history.earlier") {
+        historyCalls.push(payload.target);
+        await holds.byTask?.[payload.target];
         await holds.history;
         return envelope({ type: "history", value: { items: rows(payload.target), nextCursor: null, highWatermark: "2", tailCursor: "nt1.1", ...(snapshot.history === undefined ? {} : { decisionRevision: snapshot.history }) } });
       }
@@ -64,7 +67,7 @@ function machine(count = 1, options: { open?: boolean; beforeQuestion?: string }
       return { ok: true, result: op === "repo.snapshot" ? null : { tasks: {}, sprints: [] } };
     },
   });
-  return { s, holds, decisionCalls, snapshot, tasks, question };
+  return { s, holds, historyCalls, decisionCalls, snapshot, tasks, question };
 }
 
 let dispose: (() => void) | undefined;
@@ -311,6 +314,36 @@ it("keeps the conversation skeleton, with no error, for as long as a slow read t
   await waitForCoordinatorReply();
   expect(feed()!.textContent).toContain("Which branch for exec-1?");
   expect(root.querySelector(".ws-first-notice")).toBeNull();
+});
+
+it("keeps a rapid A to B to A switch bound to A when B finishes late", async () => {
+  const svc = machine(2), a = hold(), b = hold();
+  svc.holds.byTask = { "task-1": a.done, "task-2": b.done };
+  const { stop } = open(svc);
+  const route = (task: string) => {
+    history.pushState(null, "", `/m/${LOCAL_MACHINE_ID}/t/${task}`);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  };
+  try {
+    await vi.waitFor(() => expect(svc.historyCalls).toContain("task-1"), { timeout: 4000 });
+    route("task-2");
+    await vi.waitFor(() => expect(svc.historyCalls).toContain("task-2"), { timeout: 4000 });
+    route("task-1");
+    await settle();
+    expect(feed()?.textContent).not.toContain("Coordinator reply for task-2.");
+    b.release();
+    await settle();
+    expect(feed()?.textContent).not.toContain("Coordinator reply for task-2.");
+    a.release();
+    await waitForCoordinatorReply("task-1");
+    expect(feed()?.textContent).not.toContain("Coordinator reply for task-2.");
+    route("task-2");
+    await waitForCoordinatorReply("task-2");
+    expect(feed()?.textContent).not.toContain("Coordinator reply for task-1.");
+    route("task-1");
+    await waitForCoordinatorReply("task-1");
+    expect(feed()?.textContent).not.toContain("Coordinator reply for task-2.");
+  } finally { a.release(); b.release(); stop(); }
 });
 
 it("reads the questions of the task on screen first, before the board's other tasks", async () => {

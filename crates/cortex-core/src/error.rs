@@ -1,10 +1,57 @@
 use thiserror::Error;
 pub type CoreResult<T> = Result<T, CoreError>;
+
+/// Redacted initiating evidence, not a decision about prompt effects or retry.
+#[derive(Clone, Copy, Debug)]
+pub enum PromptFailure {
+    McpTransportClosed(&'static str),
+    Deadline,
+    Protocol,
+    Interrupted,
+    Rpc,
+    ProviderLimit,
+    Io,
+    Other,
+}
+
+impl PromptFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::McpTransportClosed(_) => "cortex_mcp_transport_closed",
+            Self::Deadline => "deadline",
+            Self::Protocol => "protocol",
+            Self::Interrupted => "interrupted",
+            Self::Rpc => "rpc",
+            Self::ProviderLimit => "provider_limit",
+            Self::Io => "io",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Public codes are value-free. Underlying SQL/IO details stay inside the owner.
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error("{0}")]
     Refused(&'static str),
+    #[error("{code}")]
+    SynthesisCheckNames {
+        code: &'static str,
+        missing: Vec<String>,
+        unknown: Vec<String>,
+    },
+    #[error("question_state")]
+    QuestionState { current: crate::TaskState },
+    #[error("invalid_required_reports")]
+    IndirectRequiredReport { node: usize, entry: usize },
+    #[error("plan_outcome_limit")]
+    PlanOutcomeLimit {
+        existing: usize,
+        proposed: usize,
+        maximum: usize,
+    },
+    #[error("native_turn_outcome_unknown")]
+    PromptOutcomeUnknown(PromptFailure),
     #[error("external_stop_pending")]
     ExternalStopPending {
         role: String,
@@ -29,6 +76,11 @@ impl CoreError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Refused(code) => code,
+            Self::QuestionState { .. } => "question_state",
+            Self::IndirectRequiredReport { .. } => "invalid_required_reports",
+            Self::PlanOutcomeLimit { .. } => "plan_outcome_limit",
+            Self::SynthesisCheckNames { code, .. } => code,
+            Self::PromptOutcomeUnknown(_) => "native_turn_outcome_unknown",
             Self::ExternalStopPending { .. } => "external_stop_pending",
             Self::OwnerFileLeaseHeld { .. } => "owner_file_lease_held",
             Self::TaskFileLeaseHeld { .. } => "task_file_lease_held",

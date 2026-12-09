@@ -608,6 +608,139 @@ fn final_gate_rejects_artifact_digest_liveness_and_latest_failure() {
         "completion_verification_missing"
     );
 }
+#[test]
+fn ordinary_owner_scope_reduction_executes_and_verifies_only_the_second_action() {
+    let p = Project::new();
+    let s = p.open();
+    let o = TaskMachine::new(&s)
+        .create("t", "Create both files", "owner")
+        .unwrap();
+    let first_check = json!(["test", "-f", "first.txt"]);
+    let second_check = json!(["test", "-f", "second.txt"]);
+    let node = |id: &str, dependencies: &[&str]| {
+        json!({
+            "id":id,"objective":format!("Create {id}.txt"),"role":"backend-dev",
+            "scope":[format!("{id}.txt")],"dependencies":dependencies,
+            "delivers":[id],"competencies":["backend"]
+        })
+    };
+    let old = json!({
+        "tasks":[node("first", &[]),node("second", &["first"])],
+        "outcomes":[{"id":"second","statement":"Create second.txt."},
+                    {"id":"first","statement":"Create first.txt."}],
+        "verification":[first_check,second_check],
+        "verification_outcomes_by_command":[
+            {"argv":first_check,"outcomes":["first"]},{"argv":second_check,"outcomes":["second"]}
+        ]
+    });
+    let mut remaining = node("second", &[]);
+    remaining["id"] = json!("second_after_scope");
+    let new = json!({"tasks":[remaining],"outcomes":[{"id":"second"}],
+        "verification":[second_check]});
+    let source = "owner-narrowed";
+    let argv: Vec<Vec<String>> = s
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                [],
+            )?;
+            plan::accept_tx(db, "t", "coordinator", "initial", &old)?;
+            event_tx(
+                db,
+                "t",
+                "USER_STEERING",
+                json!({
+                    "request":source,"delivery":"boundary",
+                    "text":"первое действие исключаю, выполнить только второе"
+                }),
+            )?;
+            assert!(steering::apply_pending_tx(db, "t")?);
+            event_tx(db, "t", "STEERING_DELIVERED", json!({"request":source}))?;
+            plan::accept_tx(db, "t", "coordinator", "narrowed", &new)?;
+            let stored: Value = serde_json::from_str(&db.query_row(
+                "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)?;
+            assert_eq!(stored["tasks"].as_array().unwrap().len(), 1);
+            assert_eq!(stored["tasks"][0]["id"], "second_after_scope");
+            assert_eq!(stored["tasks"][0]["dependencies"], json!([]));
+            assert_eq!(stored["verification"], json!([second_check]));
+            execution_baseline_tx(db, "t", &evidence('a'))?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'",
+                [],
+            )?;
+            bind(db, "second_after_scope", "a", "xa", "c")?;
+            verification_commands(db, "t", &stored)
+        })
+        .unwrap();
+
+    std::fs::write(p.0.join("second.txt"), "second action complete").unwrap();
+    let mut e = evidence('b');
+    finish_execution(&s, &mut e);
+    s.write(|db| add_review_tx(db, "t", &e)).unwrap();
+    assert_eq!(state(&s), "REVIEWING");
+    e.artifacts.insert("review".into(), "e".repeat(64));
+    s.write(|db| {
+        bind(db, "_review_1", "ar", "xr", "cr")?;
+        start_review_tx(db, "t", "ar", &e)?;
+        publish(db, "ar", "review")?;
+        record_result_tx(
+            db,
+            "t",
+            "ar",
+            &json!({"report_ref":"review","summary":"Approved",
+            "checks":[],"verdict":"APPROVE","goal_coverage":[{"id":"second","delivered":true}]}),
+            &e,
+        )?;
+        review::advance_tx(db, "t")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(state(&s), "VERIFYING");
+    assert_eq!(argv.len(), 1);
+    let status = std::process::Command::new(&argv[0][0])
+        .args(&argv[0][1..])
+        .current_dir(&p.0)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!p.0.join("first.txt").exists());
+    e.workers
+        .insert("xa".into(), ProcessObservation::ConfirmedExited);
+    e.workers
+        .insert("xr".into(), ProcessObservation::ConfirmedExited);
+    s.write(|db| {
+        retain_check_tx(
+            db,
+            "t",
+            &o,
+            "check",
+            &argv[0],
+            &CommandObservation {
+                complete: true,
+                exit_code: status.code(),
+                receipt_ref: "second-action-check".into(),
+            },
+            &e,
+        )?;
+        assert!(record_verification_tx(db, "t", &["check".into()], &e)?);
+        reconciliation::submit_synthesis_tx(
+            db,
+            "t",
+            &json!({
+                "text":"Создан и проверен второй файл.",
+                "outcomes":[{"id":"second","status":"done","evidence":"r"}]
+            }),
+        )?;
+        complete_tx(db, "t", &e)?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(state(&s), "COMPLETED");
+}
+
 // Mirrors tests/test_reviewer_verification_dedupe.py::test_reused_source_cannot_verify_two_checks.
 #[test]
 fn duplicate_or_consumed_verification_receipts_never_pass() {
@@ -667,6 +800,93 @@ fn ask(s: &Store) -> Value {
     })
     .unwrap()
 }
+#[test]
+fn failed_worker_question_keeps_one_exact_pending_decision() {
+    use cortex_core::lifecycle::waits::{mediation, question_replay_tx, QuestionPresentation};
+    let (_p, store, _) = setup();
+    let identity = cortex_core::channels::Identity {
+        task: "t".into(),
+        attempt: "xa".into(),
+        principal: "worker".into(),
+        epoch: 1,
+        role: "worker".into(),
+        profile: Some("worker-backend-dev".into()),
+        stage: Some("execution".into()),
+        read_only: false,
+        assignment: Some("a".into()),
+        session: Some("es-xa".into()),
+    };
+    let mut forms = vec![QuestionForm {
+        question: "Which output?".into(),
+        description: Some("Compare `./a.txt` and `./b.txt`.".into()),
+        options: vec![
+            json!({"label":"Detailed","detail":"Keep all notes","recommended":true}),
+            json!("Brief"),
+        ],
+    }];
+    let topics = [Some("Output".into())];
+    let code = "worker_question_mediation_session_failed";
+    let receipt = store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'",
+                [],
+            )?;
+            mediation::record_failure(
+                db,
+                &identity,
+                "c",
+                "first",
+                QuestionPresentation {
+                    forms: &forms,
+                    topics: &topics,
+                },
+                code,
+            )
+        })
+        .unwrap();
+    assert_eq!(receipt["error"], code);
+    store.write(|db| {
+        assert_eq!(
+            question_replay_tx(db, "t", "c", "first", &forms, &topics)?,
+            Some(receipt.clone()),
+        );
+        assert_eq!(
+            mediation::failure_replay(
+                db, &identity, "c", "new-key",
+                QuestionPresentation { forms: &forms, topics: &topics },
+            )?,
+            Some(receipt.clone()),
+        );
+        forms[0].options.swap(0, 1);
+        assert!(question_replay_tx(db, "t", "c", "first", &forms, &topics).is_err());
+        assert_eq!(
+            mediation::failure_replay(
+                db, &identity, "c", "changed",
+                QuestionPresentation { forms: &forms, topics: &topics },
+            )?,
+            None,
+        );
+        let pending = mediation::coordinator_pending(db, "t")?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["mediation_ref"], receipt["mediation_ref"]);
+        assert_eq!(pending[0]["original_questions"], json!([{
+            "topic":"Output",
+            "question":"Which output?",
+            "description":"Compare `./a.txt` and `./b.txt`.",
+            "options":[{"label":"Detailed","detail":"Keep all notes","recommended":true},"Brief"]
+        }]));
+        assert!(pending[0].get("channel_id").is_none());
+        assert_eq!(db.query_row("SELECT count(*) FROM pending_questions", [], |row| row.get::<_, i64>(0))?, 0);
+        db.execute("UPDATE runtime_nodes SET status='failed' WHERE task_id='t' AND node_id='n'", [])?;
+        cortex_core::lifecycle::obstacles::classify_failed_tx(db, "t")?;
+        let trigger = cortex_core::lifecycle::obstacles::decision_trigger(db, "t", None)?.unwrap();
+        assert_eq!(trigger.assignment, "a");
+        assert_eq!(trigger.mediation.unwrap()["original_questions"], pending[0]["original_questions"]);
+        Ok(())
+    }).unwrap();
+}
+
 #[test]
 fn mediated_question_preserves_worker_identity_and_replays_one_owner_card() {
     use cortex_core::lifecycle::waits::{
@@ -2992,23 +3212,31 @@ fn reviewed_outside_plan_decision(answer_during_repair: bool) {
         Ok(())
     }).unwrap();
     assert_eq!(state(&store), "RECOVERING");
-    store.write(|db| {
-        settle_recovery_tx(db, "t", TaskState::Planning)?;
-        let next = support::with_goal(&json!({
-            "tasks":[{"id":"status","role":"general","objective":"Document the selected window",
-                "scope":["docs"],"dependencies":[],"delivers":["window"]}],
-            "verification":[["cargo","test"]],"verification_requires_outcomes":[],
-            "outcomes":[{"id":"window","statement":"Record the selected window"},
-                {"id":"local","deferred":"Already repaired in the previous revision"},
-                {"id":"remote","deferred":"Owner kept the searches pending"},
-                {"id":"publish","deferred":"After verification","after_verification":true}]
-        }));
-        let receipt = plan::accept_tx(db,"t","coordinator","next-plan",&next)?;
-        assert_eq!(plan::accept_tx(db,"t","coordinator","next-plan",&next)?, receipt);
-        assert!(review::outside_plan_decision(db,"t")?.is_none());
-        let nodes: String = db.query_row("SELECT group_concat(node_id) FROM runtime_nodes WHERE task_id='t' AND revision=2",
-            [],|row|row.get(0))?;
-        assert_eq!(nodes,"status");
-        Ok(())
-    }).unwrap();
+    store
+        .write(|db| {
+            settle_recovery_tx(db, "t", TaskState::Planning)?;
+            let next = support::with_goal(&json!({
+                "tasks":[{"id":"status","role":"general","objective":"Document the selected window",
+                    "scope":["docs"],"dependencies":[],"delivers":["window"]}],
+                "verification":[["cargo","test"]],"verification_requires_outcomes":[],
+                "outcomes":[{"id":"window","statement":"Record the selected window"},
+                    {"id":"local","deferred":"Already repaired in the previous revision"},
+                    {"id":"remote","deferred":"Owner kept the searches pending"},
+                    {"id":"publish","deferred":"After verification","after_verification":true}]
+            }));
+            let receipt = plan::accept_tx(db, "t", "coordinator", "next-plan", &next)?;
+            assert_eq!(
+                plan::accept_tx(db, "t", "coordinator", "next-plan", &next)?,
+                receipt
+            );
+            assert!(review::outside_plan_decision(db, "t")?.is_none());
+            let nodes: String = db.query_row(
+                "SELECT group_concat(node_id) FROM runtime_nodes WHERE task_id='t' AND revision=2",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(nodes, "status");
+            Ok(())
+        })
+        .unwrap();
 }

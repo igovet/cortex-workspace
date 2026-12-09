@@ -522,17 +522,29 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
   border-block-start: 1px solid transparent;
 }
 
-.task-conversation .dock > .ws-team {
+/* The worker status, Plan and the team are the head of the composer surface: one line of fixed height, so a longer summary
+   or a larger count shortens its own text and never moves the field or the bar under it. */
+.task-conversation .dock .dock-surface .ws-team {
   height: auto;
   min-height: 32px;
-  flex-wrap: wrap;
-  margin-bottom: 0;
-  padding: 0 4px 4px;
-  gap: 2px 10px;
+  flex-wrap: nowrap;
+  margin: 0 0 4px -6px;
+  padding: 0 0 4px;
+  gap: 8px;
   border: 0;
+  border-block-end: 1px solid var(--line);
+  border-radius: 0;
   background: transparent;
   box-shadow: none;
 }
+.task-conversation .dock .dock-surface .ws-team:last-child { margin-block-end: 0; padding-block-end: 0; border-block-end: 0; }
+.task-conversation .dock .dock-surface.mc-fold-surface {
+  padding: 8px 8px 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--bg-raised);
+}
+.task-conversation .dock .dock-surface.mc-fold-surface > .mc-fold { padding: 4px 0 0; margin-inline-start: -6px; }
 
 .task-conversation .dock > .ws-waiting {
   margin: 0;
@@ -541,12 +553,12 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
 }
 
 .task-conversation .dock .ws-team-all {
-  max-width: 100%;
+  max-width: 40%;
+  min-width: 0;
   margin-inline-start: auto;
   height: auto;
   min-height: 28px;
-  white-space: normal;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
   background: transparent;
 }
 
@@ -631,27 +643,33 @@ html[data-shell="phone"] .ws-plan-pop-step { min-height: 44px; }
 .composer.mc.mc-chat .mc-field > textarea:not(:disabled) { min-height: 53px; }
 .composer.mc.mc-chat .c-bar { --ctl-h: 32px; padding: 0; margin-inline-start: -6px; gap: 2px; }
 .composer.mc.mc-chat .mc-tools, .composer.mc.mc-chat .c-end { gap: 2px; }
-.task-conversation .dock .queue { margin: 0 0 6px -6px; padding: 0 0 6px 6px; border-block-end: 1px solid var(--line); gap: 4px; }
+/* Queued messages head the surface and scroll within a bounded height: a long queue grows upward to that bound, then scrolls. */
+.task-conversation .dock .queue { margin: 0 0 6px -6px; padding: 0 0 6px 6px; border-block-end: 1px solid var(--line); gap: 4px; max-height: 148px; overflow: hidden auto; overscroll-behavior: contain; }
+.task-conversation .dock .queue > .queue-h { position: sticky; top: 0; z-index: 1; background: var(--bg-raised); }
 .task-conversation .dock .queue :is(.queue-h, .qrow) { border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 .task-conversation .dock .queue .qrow { --ctl-h: 24px; padding: 2px 0; min-height: 28px; gap: 10px; }
 .task-conversation .dock .qrow-t { color: var(--fg-2); }
 .task-conversation .ws-working, .task-conversation .dock :is(.ws-team-lead, .ws-team-lead .st, .ws-team-now, .ws-team-all, .ws-team-more, .qrow, .c-route .sel) { font: 400 13px/1.5 var(--font); }
 .task-conversation .dock .ws-team-lead {
-  flex: 1 1 max-content;
+  flex: 1 1 auto;
+  min-width: 0;
   max-width: 100%;
-  flex-wrap: wrap;
-  height: auto;
-  min-height: 28px;
-  padding: 4px 8px;
-  gap: 2px 10px;
+  flex-wrap: nowrap;
+  height: 28px;
+  padding: 0 8px;
+  gap: 10px;
 }
-.task-conversation .dock .ws-team-role,
-.task-conversation .dock .ws-team-lead > .st {
-  max-width: 100%;
-  white-space: normal;
-  overflow-wrap: anywhere;
+.task-conversation .dock .ws-team-role {
+  flex: 0 1 auto;
+  min-width: 4ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.task-conversation .dock .ws-team-now { flex-basis: 8ch; }
+/* Resource waits may contain a full measured diagnostic. Let it shrink inside the lead button;
+   the button keeps the complete label and opens the worker's activity. */
+.task-conversation .dock .ws-team-lead > .st { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-conversation .dock .ws-team-now { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-conversation .ws-team-live { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--run); }
 @media (prefers-reduced-motion: no-preference) { .task-conversation .ws-team-live { animation: ws-pulse .8s ease-in-out infinite alternate; } }
 .task-conversation .dock .ws-team-role,
@@ -775,7 +793,8 @@ html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text)::befor
 }
 html[data-shell="phone"] .composer.mc.mc-chat .mc-send[aria-disabled="true"]::before { background: var(--bg-input); }
 html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text) > .i { transform: translateX(6px); }
-.task-conversation .dock .ws-team-all > .tnum { display: block; }
+.task-conversation .dock .ws-team-all > .tnum { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+html[data-shell="phone"] .task-conversation .dock :is(.ws-team-lead, .ws-team-all) { height: 40px; min-height: 40px; }
 .task-conversation [data-question-form] .opt .sub { line-height: 1.5; }
 
 .conversation-attempt, .conversation-verification { min-width: 0; color: var(--fg-2); }

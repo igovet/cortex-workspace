@@ -46,6 +46,7 @@ slint::slint! {
         width: 1800px;
         height: 700px;
         in-out property <length> frame-width: 1280px;
+        in-out property <length> sidebar-width: 272px;
         in-out property <length> frame-x: 0px;
         in-out property <length> frame-y: 0px;
         in-out property <bool> sidebar-open <=> host.sidebar-open;
@@ -83,6 +84,7 @@ slint::slint! {
 
         host := KitPanelHost {
             window-width: root.frame-width;
+            sidebar-width: root.sidebar-width;
             restore-focus(pane) => {
                 root.restored = pane == KitPane.inspector ? "inspector"
                     : pane == KitPane.detail ? "detail"
@@ -103,7 +105,7 @@ slint::slint! {
                 HorizontalLayout {
                     KitPanelDock {
                         docked: host.sidebar-docked;
-                        panel-width: Metrics.sidebar-width;
+                        panel-width: root.sidebar-width;
                         kind: host.dock-kind;
                     }
                     conv := Rectangle {
@@ -140,7 +142,7 @@ slint::slint! {
                     height: parent.height;
                     open: host.sheet-open;
                     end-side: host.sheet-end-side;
-                    panel-width: KitPanelRules.pane-width(host.displayed-sheet-pane);
+                    panel-width: host.sheet-width;
                     title: "Inspector";
                     close-label: "Close inspector";
                     close-requested => { host.dismiss-sheet(); }
@@ -328,6 +330,56 @@ fn rules_match_the_host_at_every_boundary() {
     // Without the sidebar the inspector keeps the same 560 px reading width.
     assert!(!rules.invoke_inspector_docks(899., false, true));
     assert!(rules.invoke_inspector_docks(900., false, true));
+}
+
+#[test]
+fn saved_sidebar_width_changes_inspector_threshold_and_sheet() {
+    let ui = fixture(1260.);
+    ui.set_sidebar_width(360.);
+    ui.set_inspector_open(true);
+    advance(0);
+    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Docked));
+    assert_eq!(ui.get_conversation_width(), 560.);
+    set_width(&ui, 1259.);
+    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Hidden));
+    assert_eq!(ui.get_conversation_width(), 899.);
+    set_width(&ui, 1172.);
+    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Hidden));
+    assert_eq!(ui.get_conversation_width(), 812.);
+    set_width(&ui, 920.);
+    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Hidden));
+    assert_eq!(ui.get_conversation_width(), 560.);
+    set_width(&ui, 919.);
+    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Hidden, P::Hidden));
+    ui.set_sidebar_open(false);
+    advance(0);
+    assert_eq!(ui.get_inspector(), P::Docked, "an explicitly closed sidebar claims no width");
+    ui.set_sidebar_open(true);
+    advance(0);
+    set_width(&ui, 920.);
+    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Hidden));
+    set_width(&ui, 1259.);
+    assert_eq!(ui.get_inspector(), P::Hidden);
+    set_width(&ui, 1172.);
+    ui.invoke_open(KitPane::Inspector);
+    advance(0);
+    assert_eq!(ui.get_inspector(), P::Sheet);
+    assert_eq!(ui.get_sidebar(), P::Docked);
+    set_width(&ui, 1260.);
+    assert_eq!((ui.get_sidebar(), ui.get_inspector()), (P::Docked, P::Docked));
+
+    let sidebar = fixture(700.);
+    sidebar.set_sidebar_width(360.);
+    sidebar.invoke_open(KitPane::Sidebar);
+    advance(0);
+    advance(200);
+    assert_eq!(sidebar.get_sidebar(), P::Sheet);
+    assert!(sidebar.get_sheet_presented());
+    assert_eq!(sidebar.get_sheet_width(), 360.);
+    assert_eq!(sidebar.get_sheet_x(), 0.);
+    set_width(&sidebar, 920.);
+    assert_eq!(sidebar.get_sidebar(), P::Docked);
+    assert_eq!(sidebar.get_conversation_width(), 560.);
 }
 
 #[test]

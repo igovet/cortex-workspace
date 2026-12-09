@@ -92,7 +92,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         for tool in &mut tools {
             let note = match tool["name"].as_str() {
                 Some("access_request") => "A pending writer conflict can return shared_file_holders with eligible peer assignments and the requested paths they currently hold. The normal access wait still applies.",
-                Some("project_read") => "The first direct text page may include shared_file_waiters for this exact file. Finish the assigned change under your current scope so those reservations can be rechecked when yours ends.",
+                Some("project_read") => "The first direct text page may include shared_file_waiters or shared_file_proposal_ids for this exact file. Use shared_file_coordination to inspect proposals while you hold the write reservation.",
                 _ => continue,
             };
             tool["description"] = json!(format!(
@@ -103,31 +103,182 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         if stage == Some("execution") && tools.iter().any(|tool| tool["name"] == "access_request") {
             tools.push(json!({
                 "name":"shared_file_coordination",
-                "title":"Clarify a shared-file change",
-                "description":"Ask the exact peer from shared_file_holders whether a file interface will change or when to recheck. Pull your inbox to see requests and responses, or respond to an incoming exchange. This records a bounded signal without interrupting peers or granting file access. When access_request says pending, ask before ending this turn. After submitting a response continue your existing assignment.",
+                "title":"Coordinate a shared-file change",
+                "description":"Ask the exact peer from shared_file_holders about an interface or when to recheck, or propose an edit for a file assigned to a single writer in the current assignment. Use proposals to read pending edits and receipts during an active turn. The holder may take responsibility for an incoming proposal and then make and verify any agreed edit using its own write scope. These calls record coordination only. A receipt does not apply the proposed edit or change either worker's file access.",
                 "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],
                     "properties":{
-                        "action":{"type":"string","enum":["ask","inbox","respond"],"description":"Ask a verified holder, pull your inbox, or respond to an incoming exchange."},
-                        "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Stable idempotency key for ask or respond."},
-                        "path":{"type":"string","minLength":1,"maxLength":512,"description":"Exact project-relative file from your open access request."},
+                        "action":{"type":"string","enum":["ask","inbox","respond","propose_edit","proposals","take_responsibility"],"description":"Exchange a clarification about an open file wait, submit an edit proposal to the assigned writer, read proposals, or take responsibility for one."},
+                        "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Stable idempotency key for ask, respond, propose_edit or take_responsibility."},
+                        "path":{"type":"string","minLength":1,"maxLength":512,"description":"Exact project-relative file from your open access request (ask) or assigned shared-file proposal scope (propose_edit)."},
                         "peer_task_id":{"type":"string","minLength":1,"maxLength":128,"description":"Exact holder_task from shared_file_holders."},
                         "peer_assignment_ref":{"type":"string","minLength":1,"maxLength":256,"description":"Exact holder_assignment from shared_file_holders."},
                         "question":{"type":"string","enum":["interface_change","release_timing"],"description":"Ask whether the shared file interface will change or when to recheck the reservation."},
                         "exchange_id":{"type":"string","minLength":1,"maxLength":64,"description":"Exact incoming exchange_id from the inbox."},
                         "before_exchange_id":{"type":"string","minLength":1,"maxLength":64,"description":"Inbox only. Pass next_before_exchange_id from the previous page."},
-                        "response":{"type":"string","enum":["unchanged","changing","still_working","ready_to_recheck","needs_coordinator"],"description":"For interface_change use unchanged, changing or needs_coordinator. For release_timing use still_working, ready_to_recheck or needs_coordinator. A response never releases the reservation."}
+                        "response":{"type":"string","enum":["unchanged","changing","still_working","ready_to_recheck","needs_coordinator"],"description":"For interface_change use unchanged, changing or needs_coordinator. For release_timing use still_working, ready_to_recheck or needs_coordinator. A response never releases the reservation."},
+                        "edit":{"type":"string","minLength":1,"maxLength":4000,"description":"Concrete proposed change or small diff for the specified file, at most 4000 UTF-8 bytes. The holder reviews this text as part of its own assignment."},
+                        "proposal_id":{"type":"string","minLength":1,"maxLength":64,"description":"Exact incoming ID from proposals. Only the bound current holder can take responsibility."},
+                        "before_proposal_id":{"type":"string","minLength":1,"maxLength":64,"description":"Proposals only. Pass next_before_proposal_id from the previous page."}
                     },
                     "anyOf":[
                         {"required":["request_key","path","peer_task_id","peer_assignment_ref","question"],"additionalProperties":false,
                          "properties":{"action":{"enum":["ask"]},"request_key":{},"path":{},"peer_task_id":{},"peer_assignment_ref":{},"question":{}}},
                         {"additionalProperties":false,"properties":{"action":{"enum":["inbox"]},"before_exchange_id":{}}},
                         {"required":["request_key","exchange_id","response"],"additionalProperties":false,
-                         "properties":{"action":{"enum":["respond"]},"request_key":{},"exchange_id":{},"response":{}}}
+                         "properties":{"action":{"enum":["respond"]},"request_key":{},"exchange_id":{},"response":{}}},
+                        {"required":["request_key","path","edit"],"additionalProperties":false,
+                         "properties":{"action":{"enum":["propose_edit"]},"request_key":{},"path":{},"edit":{}}},
+                        {"additionalProperties":false,"properties":{"action":{"enum":["proposals"]},"before_proposal_id":{}}},
+                        {"required":["request_key","proposal_id"],"additionalProperties":false,
+                         "properties":{"action":{"enum":["take_responsibility"]},"request_key":{},"proposal_id":{}}}
                     ]
                 }
             }));
         }
+    }
+    if role == "coordinator" && stage.is_none() {
+        tools.push(json!({
+            "name":"shared_file_coordination",
+            "title":"Read pending shared-file proposals",
+            "description":"Read proposals retained in this task when an original assignment attempt could not take responsibility for an edit. Consider the proposal with the current plan and file evidence. Arrange any remaining work through the existing planning and execution flow. Reading does not apply or approve an edit.",
+            "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
+            "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],
+                "properties":{
+                    "action":{"type":"string","enum":["proposals"],"description":"Read pending proposals for the current task."},
+                    "before_proposal_id":{"type":"string","minLength":1,"maxLength":64,"description":"Pass next_before_proposal_id from the previous page."}
+                }
+            }
+        }));
+    }
+    use cortex_core::lifecycle::shared_conflict as conflict;
+    let conflict_id = json!({"type":"string","minLength":1,"maxLength":128,"description":"Exact conflict_id from the current runtime brief."});
+    let key = json!({"type":"string","minLength":1,"maxLength":128,"description":"Stable idempotency key for this exact submission."});
+    if role == "coordinator" && stage == Some(conflict::STAGE) {
+        tools.push(json!({
+            "name":conflict::ASSIGN,
+            "description":"Assign one resolver to the current preserved shared-file conflict. Original completed work and verification requirements remain bound. End the turn after acceptance.",
+            "annotations":{"readOnlyHint":false,"idempotentHint":true},
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "required":["request_key","conflict_id"],
+                "properties":{"request_key":key,"conflict_id":conflict_id}}
+        }));
+    }
+    if role == "worker" && stage == Some("execution") && profile == Some("worker-backend-dev") {
+        tools.extend([
+            json!({
+                "name":conflict::READ,
+                "description":"Read one verified version of an exact conflicted file. Only the assigned resolver can use this tool. Follow next_offset to the end of each version.",
+                "annotations":{"readOnlyHint":true,"idempotentHint":true},
+                "inputSchema":{"type":"object","additionalProperties":false,
+                    "required":["conflict_id","path","side"],
+                    "properties":{
+                        "conflict_id":conflict_id,
+                        "path":{"type":"string","minLength":1,"maxLength":512,"description":"Exact path from this conflict's runtime brief."},
+                        "side":{"type":"string","enum":["base","target","source"],"description":"Common base, current canonical version, or incoming worker version."},
+                        "offset":{"type":"integer","minimum":0,"maximum":conflict::FILE_BYTES,"description":"Unicode scalar offset. Start at zero and pass next_offset from the preceding response."},
+                        "byte_limit":{"type":"integer","minimum":4,"maximum":conflict::PAGE_BYTES,
+                            "description":"Maximum UTF-8 bytes in this page, default 6000. Use a larger page for a large file when the caller can consume it."}
+                    }}
+            }),
+            json!({
+                "name":conflict::SUBMIT,
+                "description":"Submit exact UTF-8 resolutions for the conflicted paths. Use files for up to 192000 combined bytes, or append pages and then seal for larger files. The runtime applies only a complete submission after the resolver's result and confirmed exit.",
+                "annotations":{"readOnlyHint":false,"idempotentHint":true},
+                "inputSchema":{"type":"object","additionalProperties":false,
+                    "required":["request_key","conflict_id"],
+                    "anyOf":[{"required":["files"]},{"required":["page"]},{"required":["seal"]},{"required":["reset_path"]}],
+                    "not":{"anyOf":[{"required":["files","page"]},{"required":["files","seal"]},{"required":["page","seal"]},
+                        {"required":["files","reset_path"]},{"required":["page","reset_path"]},{"required":["seal","reset_path"]}]},
+                    "properties":{
+                        "request_key":key,
+                        "conflict_id":conflict_id,
+                        "files":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object",
+                            "additionalProperties":false,"required":["path","text"],"properties":{
+                                "path":{"type":"string","minLength":1,"maxLength":512,"description":"One exact conflicted path."},
+                                "text":{"type":"string","maxLength":2 * conflict::PAGE_BYTES,"description":"Full resolved file contents, including final newline when required."}
+                            }}},
+                        "page":{"type":"object","additionalProperties":false,"required":["path","offset","text","complete"],"properties":{
+                            "path":{"type":"string","minLength":1,"maxLength":512,"description":"One exact conflicted path."},
+                            "offset":{"type":"integer","minimum":0,"maximum":conflict::FILE_BYTES,
+                                "description":"UTF-8 byte offset in the resolved file. Begin at zero and pass next_offset from the preceding submission for this path."},
+                            "text":{"type":"string","maxLength":conflict::PAGE_BYTES,
+                                "description":"Next contiguous UTF-8 text, at most 96000 bytes per page and 4 MiB per file."},
+                            "complete":{"type":"boolean","description":"Set true only when this page finishes the file."}
+                        }},
+                        "seal":{"type":"boolean","enum":[true],"description":"Accept the complete assembled pages for all exact conflicted paths."},
+                        "reset_path":{"type":"string","minLength":1,"maxLength":512,"description":"Clear the unsealed pages for this exact path. To upload again from zero, use fresh page request keys."}
+                    }}
+            })
+        ]);
+    }
+    use cortex_core::lifecycle::waits::dependency;
+    if role == "worker" && stage == Some("execution") {
+        tools.push(json!({
+            "name":cortex_core::workspace::worktrees::assignments::READ_DEPENDENCY_FILE,
+            "description":"Read a canonical producer file from your exact isolated dependency continuation. Returns text only when its current bytes match the producer's recorded file digest. This does not modify your checkout or authorize writes. For files without a recorded digest or unsupported contents, use the producer report and record any missing evidence.",
+            "annotations":{"readOnlyHint":true,"idempotentHint":true,"openWorldHint":false},
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "required":["wait_id","path"],"properties":{
+                    "wait_id":{"type":"string","minLength":1,"maxLength":128,"description":"Exact wait_id from your dependency continuation."},
+                    "path":{"type":"string","minLength":1,"maxLength":512,"description":"Exact project-relative producer file path."},
+                    "offset":{"type":"integer","minimum":0,"maximum":1048576,"description":"Zero-based byte offset. Start at zero and pass next_offset from the prior result to get the next text segment."}
+                }}
+        }));
+        tools.push(json!({
+            "name":dependency::REQUEST,
+            "description":"Signal a dependency as soon as this execution node needs another step's result. Retain the completed work, exact blocker and verification criteria. Continue independent work. If the dependency blocks all remaining work, explicitly checkpoint the node to release its worker slot.",
+            "annotations":{"readOnlyHint":false,"idempotentHint":true},
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "required":["request_key","completed_work","needed_result","blocker_evidence","verification","next_action"],
+                "properties":{
+                    "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Stable key for this exact checkpoint."},
+                    "completed_work":{"type":"string","minLength":1,"maxLength":1000,"description":"Completed work to preserve, with exact paths or report references as applicable."},
+                    "needed_result":{"type":"string","minLength":1,"maxLength":1000,"description":"Specific result another execution step must deliver."},
+                    "blocker_evidence":{"type":"string","minLength":1,"maxLength":1000,"description":"Observed evidence that the node cannot proceed without this result."},
+                    "verification":{"type":"string","minLength":1,"maxLength":1000,"description":"What can verify that the result satisfies the dependency."},
+                    "next_action":{"type":"string","minLength":1,"maxLength":1000,"description":"Exact next action after the needed result arrives."}
+                }}
+        }));
+    }
+    if role == "worker" && stage == Some("execution") {
+        tools.push(json!({
+            "name":dependency::CHECKPOINT,
+            "description":"Checkpoint this exact dependency after doing all work possible with current inputs. Record the latest completed work and next action. The runtime verifies earlier command outcomes and releases the slot after observed process settlement. End the turn after acceptance.",
+            "annotations":{"readOnlyHint":false,"idempotentHint":true},
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "required":["request_key","wait_id","completed_work","next_action"],
+                "properties":{
+                    "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Stable key for this exact checkpoint."},
+                    "wait_id":{"type":"string","minLength":1,"maxLength":128,"description":"Exact dependency wait id returned to this worker."},
+                    "completed_work":{"type":"string","minLength":1,"maxLength":1000,"description":"Latest completed work to preserve, with paths or report references as applicable."},
+                    "next_action":{"type":"string","minLength":1,"maxLength":1000,"description":"Exact action that resumes the blocked work."}
+                }}
+        }));
+    }
+    if role == "coordinator" && stage == Some(dependency::STAGE) {
+        let steering = catalogue(role, profile, Some("active_steering"))?;
+        let amendment = steering
+            .iter()
+            .find(|t| t["name"] == "steer_plan")
+            .ok_or(Error::Forbidden)?;
+        let new_step = &amendment["inputSchema"]["properties"]["changes"]["properties"]
+            ["upsert_tasks"]["items"];
+        tools.retain(|t| active_steering_read(t["name"].as_str().unwrap_or_default()));
+        tools.push(json!({
+            "name":dependency::RESOLVE,
+            "description":"Resolve the handed checkpoint by reusing a matching completed execution step, linking a current step, or proposing exactly one new execution step through the active-plan validator. Check completed evidence with the advertised report tools before linking it. Keep prior scope and owner constraints. End the turn after acceptance.",
+            "annotations":{"readOnlyHint":false,"idempotentHint":true},
+            "inputSchema":{"type":"object","additionalProperties":false,
+                "required":["request_key","wait_id","expected_plan","producer"],
+                "properties":{
+                    "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Stable key for this exact decision."},
+                    "wait_id":{"type":"string","minLength":1,"maxLength":128,"description":"Exact checkpoint handed to this channel."},
+                    "expected_plan":{"type":"string","minLength":64,"maxLength":64,"description":"Plan digest from this turn's runtime snapshot."},
+                    "producer":{"type":"string","minLength":1,"maxLength":128,"description":"Exact execution step delivering the requested result."},
+                    "new_step":new_step
+                }}
+        }));
     }
     if role == "coordinator" || (role == "worker" && stage == Some("execution")) {
         tools.extend(workspace_task_proposals());
@@ -215,6 +366,22 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         });
     }
     if let Some(plan) = tools.iter_mut().find(|t| t["name"] == "plan_submit") {
+        let verification =
+            &mut plan["inputSchema"]["properties"]["plan"]["properties"]["verification"];
+        let description = verification["description"].as_str().unwrap_or_default();
+        verification["description"] = json!(format!("{description} Verification protects reviewed source from writes. If the check generates output, explicitly direct it to the verifier's invocation scratch (TMPDIR, expanded by an explicit shell when needed), or use an isolated verification command with a writable output directory. For example, use tsc --noEmit for a type check or tsc --outDir under TMPDIR for an emit check."));
+        verification["items"]["items"]["description"] = json!("Literal verification argument. Use the project's documented command, interpreter included. The runtime does not expand environment variables in argv. Use a single-check script for expansion when needed, for example [\"sh\",\"-ec\",\"tsc --outDir \\\"$TMPDIR/dist\\\"\"] for a TypeScript emit check.");
+        let properties = &mut plan["inputSchema"]["properties"]["plan"]["properties"];
+        properties["verification_outcomes_by_command"] = json!({
+            "type":"array","maxItems":16,
+            "description":"Declare outcome-specific checks. Each entry repeats one exact verification argv and lists all outcomes that check serves. Omit general checks and commands with unknown applicability. A check can be excluded later only if the owner confirms the removal of all its bound outcomes.",
+            "items":{"type":"object","additionalProperties":false,"required":["argv","outcomes"],
+                "properties":{
+                    "argv":properties["verification"]["items"].clone(),
+                    "outcomes":{"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,
+                        "items":{"type":"string","minLength":1,"maxLength":64}}
+                }}
+        });
         plan["inputSchema"]["properties"]["plan"]["properties"]["private_handoff_review"] = json!({
             "type":"object","additionalProperties":false,"required":["audio","transcript"],
             "description":"For a private handoff only, register the word-for-word comparison of this recording and transcript. This does not exclude the check or authorize publication. When the review cannot run the check, the runtime can ask the owner whether to continue this private handoff without it.",
@@ -223,6 +390,39 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                 "transcript":{"type":"string","minLength":1,"maxLength":512,"description":"Exact project-relative transcript file path, different from audio."}
             }
         });
+    }
+    if role == "coordinator"
+        && !matches!(
+            stage,
+            Some("owner_decision" | "active_steering" | "handoff")
+        )
+    {
+        if let Some(question) = tools
+            .iter_mut()
+            .find(|t| t["name"] == "user_question_request")
+        {
+            let schema = &mut question["inputSchema"];
+            schema["properties"]["scope_reduction"] = json!({
+                "type":"object","additionalProperties":false,"required":["source_request","exclude_outcomes"],
+                "description":"When the owner explicitly narrowed the task in its latest steering message, name that exact source and which existing outcomes it excludes. Send only this field and request_key. The runtime shows the exact outcomes and exclusively bound checks to the owner, records their selection, and returns to planning. A proposal alone changes no scope.",
+                "properties":{
+                    "source_request":{"type":"string","minLength":1,"maxLength":128},
+                    "exclude_outcomes":{"type":"array","minItems":1,"maxItems":31,"uniqueItems":true,
+                        "items":{"type":"string","minLength":1,"maxLength":64}}
+                }
+            });
+            let normal = json!({"if":schema["if"],"then":schema["then"],"else":schema["else"]});
+            for key in ["if", "then", "else"] {
+                schema.as_object_mut().unwrap().remove(key);
+            }
+            schema["if"] = json!({"required":["scope_reduction"]});
+            schema["then"] = json!({"not":{"anyOf":[
+                {"required":["question"]},{"required":["options"]},{"required":["description"]},
+                {"required":["recommended"]},{"required":["questions"]},
+                {"required":["skill_proposal"]},{"required":["owner_action"]}
+            ]}});
+            schema["else"] = normal;
+        }
     }
     if stage == Some("review") {
         if let Some(result) = tools.iter_mut().find(|t| t["name"] == "result_submit") {
@@ -268,6 +468,18 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             )
         });
     }
+    if role == "coordinator" {
+        if let Some(plan_tool) = tools.iter_mut().find(|t| t["name"] == "plan_submit") {
+            plan_tool["inputSchema"]["properties"]["plan"]["properties"]["outcomes"]["items"]["properties"]["ready_action"] = json!({
+                "type":"object","additionalProperties":false,"required":["repository","issue"],
+                "description":"Close one exact GitHub issue when its single repair node, independent scoped review and every verification command bound to this outcome have current evidence. Only use for an owner-requested early close. Use one repair node whose delivers contains this outcome. The repository must match the checkout's GitHub origin. This declaration grants no authorization.",
+                "properties":{
+                    "repository":{"type":"string","maxLength":140,"pattern":"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$","description":"Exact GitHub owner/repository for this issue."},
+                    "issue":{"type":"integer","minimum":1,"maximum":2147483647,"description":"Exact GitHub issue number."}
+                }
+            });
+        }
+    }
     if role == "coordinator" && stage == Some("active_steering") {
         let mut plan = tools
             .iter()
@@ -302,7 +514,13 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         // schema so the advertised shape matches what the runtime accepts.
         let mut upsert_node = node.clone();
         {
-            let forbidden = ["complexity", "work_kind", "provider", "model", "model_reason"];
+            let forbidden = [
+                "complexity",
+                "work_kind",
+                "provider",
+                "model",
+                "model_reason",
+            ];
             upsert_node["required"]
                 .as_array_mut()
                 .ok_or(Error::Forbidden)?
@@ -315,7 +533,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             }
             upsert_node["additionalProperties"] = json!(false);
         }
-        plan["properties"]["outcomes"]["description"] = json!("Keep every previous outcome with its original id and statement. You can omit the statement for a known id. A dropped or rewritten outcome refuses the whole amendment; repeating a refused amendment does not apply it. Prefer targeted changes to carry prior outcomes automatically.");
+        plan["properties"]["outcomes"]["description"] = json!("Keep every previous outcome with its original id and statement. You can omit the statement for a known id. A dropped or rewritten outcome refuses the whole amendment; repeating a refused amendment does not apply it. Prefer targeted changes to carry prior outcomes automatically. A confirmed owner exclusion in the steering snapshot allows a full amendment to remove the named outcomes and checks bound exclusively to them.");
         let mut outcome = plan["properties"]["outcomes"]["items"].clone();
         outcome["required"] = json!(["id", "statement"]);
         outcome["properties"]
@@ -323,7 +541,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             .ok_or(Error::Forbidden)?
             .remove("deferred_by");
         tools.push(json!({"name":"steer_plan",
-            "description":"Amend never-claimed work in the executing plan. Prefer changes for a targeted amendment: the runtime carries all other tasks, outcomes, and verification unchanged. Steering cannot change routing or claimed work; use the task's ordinary planning flow if those must change. Use plan only for a full editable replacement. Submit the proposal before telling the owner the plan changed. Independent review and verification still run normally.",
+            "description":"Amend never-claimed work in the executing plan. Prefer changes for a targeted amendment: the runtime carries all other tasks, outcomes, and verification unchanged. Steering cannot change routing or claimed work; use the task's ordinary planning flow if those must change. Use plan for a full editable replacement, including confirmed outcome exclusions from the live snapshot. Preserve the remaining tasks, dependencies, and verification inputs. Submit the proposal before telling the owner the plan changed. Independent review and verification still run normally.",
             "inputSchema":{"type":"object","additionalProperties":false,
                 "required":["source_request","request_key","expected_plan"],
                 "anyOf":[{"required":["changes"]},{"required":["plan"]}],
@@ -331,6 +549,11 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                 "properties":{"source_request":source,"request_key":key,
                     "expected_plan":{"type":"string","minLength":64,"maxLength":64,
                         "description":"Current plan digest from the steering snapshot or the last amendment receipt."},
+                    "invalidate_outcomes":{"type":"array","minItems":1,"maxItems":32,"description":"When this exact owner message changes the requirement or invalidates evidence for an existing ready-action outcome, list only those affected outcomes. Keep independent evidence for every other outcome.",
+                        "items":{"type":"object","additionalProperties":false,"required":["outcome","reason"],"properties":{
+                            "outcome":{"type":"string","minLength":1,"maxLength":64,"description":"Exact plan outcome ID."},
+                            "reason":{"type":"string","minLength":1,"maxLength":1000,"description":"What changed in this owner message and why the prior evidence no longer applies."}
+                        }}},
                     "changes":{"type":"object","additionalProperties":false,
                         "description":"Change only the named tasks and add only new outcomes. Unmentioned tasks, outcomes and checks remain in the plan.",
                         "not":{"enum":[{}]},
@@ -424,6 +647,12 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             *outcome = json!(format!("{description} {rule}"));
         }
     }
+    if role == "worker" && stage == Some("execution") {
+        if let Some(tool) = tools.iter_mut().find(|t| t["name"] == "read_capsule") {
+            let description = tool["description"].as_str().unwrap_or_default();
+            tool["description"] = json!(format!("{description} The execution capsule shows outstanding required report reads in result_preflight.required_reports. Follow next_cursor with a direct read_report call or read the listed character ranges."));
+        }
+    }
     if role == "worker" && stage == Some("review") {
         for tool in &mut tools {
             if tool["name"] == "read_capsule" {
@@ -431,12 +660,24 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                     "description":"True returns one bounded page of the latest review packet's coverage against current checkout bytes. Use next_cursor until null. Counts and all_page_versions_read describe this page. Only a single page containing the full packet can report all_current_versions_read. Status is advisory. Omit for the normal capsule."});
                 tool["inputSchema"]["properties"]["coverage_cursor"] = json!({
                     "type":"string","minLength":1,"maxLength":80,
-                    "description":"Exact next_cursor from review_coverage on this assignment and packet. Requires review_coverage=true. If the packet changes, start again without a cursor."
+                    "description":"Exact next_cursor from review_coverage on this assignment and packet. Requires review_coverage=true. After a checkout or packet change, start again without a cursor."
                 });
+            } else if tool["name"] == "read_report" {
+                let description = tool["description"].as_str().unwrap_or_default();
+                tool["description"] = json!(format!("{description} Required predecessor reports need direct reads. Begin with report_id or continue with the exact next_cursor shown in the first review_coverage page; follow the linked pages through the final page."));
             } else if tool["name"] == "result_submit" {
                 let description = tool["description"].as_str().unwrap_or("");
                 tool["description"] = json!(format!("{description} Use the review packet's coverage guidance. Read bounded coverage pages with read_capsule and follow next_cursor for outstanding paths. Use project_read for read_required, one file at a time in bounded pages. Use current_read to avoid rereading an already inspected version. The runtime will require any necessary rebind at submission."));
             }
+        }
+    }
+    for tool in &mut tools {
+        if matches!(
+            tool["name"].as_str(),
+            Some("command_run" | "outside_command")
+        ) {
+            let description = tool["description"].as_str().unwrap_or_default();
+            tool["description"] = json!(format!("{description} On a host command TMPDIR and CORTEX_COMMAND_TMPDIR point to the same invocation-scoped scratch, which is removed when the command ends. For a generate-then-read workflow, write the artifact to an authorized path in the current checkout and give project_read that project-relative path in a later call."));
         }
     }
     if role == "worker"
@@ -454,10 +695,10 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                 Some("command_run" | "outside_command")
             ) {
                 tool["inputSchema"]["properties"]["allow_wait"] = json!({"type":"boolean",
-                    "description":"True for a potentially long foreground command. If the reply is running, use command_wait with its returned tool_call_ref, then end the turn. This keeps the actual command under Cortex supervision and leaves permission checks in force. Do not launch a detached shell wrapper or poll for a result."});
+                    "description":"True for a potentially long foreground command. If the reply is running, copy its tool_call_ref into command_wait and choose a fresh request_key for that wait. End the turn if command_wait replies waiting. This keeps the actual command under Cortex supervision and leaves permission checks in force. Do not launch a detached shell wrapper or poll for a result."});
                 let desc = tool["description"].as_str().unwrap_or_default().replace(
                     "Use command_status on this channel until settled.",
-                    "Use command_wait for a live command you need to finish, then end the turn.",
+                    "Use command_wait for a live command you need to finish. End the turn if the reply is waiting.",
                 );
                 tool["description"] = json!(format!("{desc} For long commands, select allow_wait and hand the returned running reference to command_wait."));
             }
@@ -466,7 +707,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             "description":"Select one command already started on this assignment's channel. A waiting reply means end the turn now; Cortex will resume this assignment once with the outcome. A terminal reply can be used immediately; it reports the command outcome, not whether the command passed. An outside command without allow_wait can only be observed after it settles. No command is started or restarted by this call.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["tool_call_ref","request_key"],
                 "properties":{"tool_call_ref":{"type":"string","minLength":1,"maxLength":128,"description":"Exact reference returned by command_run or outside_command on this channel."},
-                    "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Unique request key, retained for retrying the identical call."}}}}));
+                    "request_key":{"type":"string","minLength":1,"maxLength":128,"description":"Choose a fresh request_key for the first wait call. Copy only tool_call_ref from the launch; the launch request_key identifies a different operation. Reuse the wait key only when retrying the identical wait."}}}}));
     }
     if role == "coordinator" {
         for tool in &mut tools {
@@ -482,8 +723,27 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
     if role != "worker" || !matches!(stage, Some("execution" | "review")) {
         tools.retain(|tool| tool["name"] != "external_job_wait");
     }
+    for tool in &mut tools {
+        if tool["name"] == "read_large_output" {
+            let description = tool["description"].as_str().unwrap_or_default();
+            tool["description"] = json!(format!("{description} Use a raw output ID only within your authorized output scope. A citation in a published report does not transfer access. Read the report with read_report for its bounded command summary or other authorized evidence references. When publishing a report, include that summary and any evidence readers can access. For command_status, copy only the structured tool_call_ref supplied for a bound receipt on this channel. When command_reference_available is false, there is no callable reference on the page."));
+        }
+        if tool["name"] == "result_submit" {
+            let blocker = &mut tool["inputSchema"]["properties"]["blocker"];
+            if blocker["properties"]["capability"].is_object() {
+                blocker["if"] = json!({"required":["kind"],"properties":{"kind":{"enum":["tool_unavailable"]}}});
+                blocker["then"] = json!({"required":["capability"]});
+                let kind = &mut blocker["properties"]["kind"]["description"];
+                *kind = json!(format!("{} For tool_unavailable, blocker.capability is required and must identify the exact missing capability.", kind.as_str().unwrap_or_default()));
+            }
+        }
+    }
     describe_batch_members(&mut tools);
     tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    if role == "coordinator" && stage == Some(conflict::STAGE) {
+        tools.retain(|t| t["name"] == conflict::ASSIGN
+            || active_steering_read(t["name"].as_str().unwrap_or_default()));
+    }
     Ok(tools)
 }
 /// Derive the discriminated member schemas after role and stage narrowing.
@@ -824,7 +1084,11 @@ fn the_coordinator_requests_a_stronger_route_and_the_runtime_decides() {
         &json!({"request_key":"k","target":"tier","target_tier":"light","reason":"x"})
     )
     .is_err());
-    assert!(validate(schema, &json!({"request_key":"k","target":"max","reason":"x"})).is_err());
+    assert!(validate(
+        schema,
+        &json!({"request_key":"k","target":"max","reason":"x"})
+    )
+    .is_err());
     assert!(validate(schema, &json!({"request_key":"k","target":"model"})).is_err());
     assert!(validate(
         schema,
@@ -837,15 +1101,23 @@ fn the_coordinator_requests_a_stronger_route_and_the_runtime_decides() {
     )
     .is_err());
     // The tool is the coordinator's alone, and never part of a narrowed stage.
-    for stage in [Some("active_steering"), Some("handoff"), Some("peer_coordination")] {
+    for stage in [
+        Some("active_steering"),
+        Some("handoff"),
+        Some("peer_coordination"),
+    ] {
         let narrowed = catalogue("coordinator", None, stage).unwrap();
         assert!(
-            !narrowed.iter().any(|t| t["name"] == "coordinator_route_request"),
+            !narrowed
+                .iter()
+                .any(|t| t["name"] == "coordinator_route_request"),
             "{stage:?}"
         );
     }
     let worker = catalogue("worker", Some("worker-general"), None).unwrap();
-    assert!(!worker.iter().any(|t| t["name"] == "coordinator_route_request"));
+    assert!(!worker
+        .iter()
+        .any(|t| t["name"] == "coordinator_route_request"));
 }
 
 /// First-attempt success: the plan tool ships a complete valid call whose outcome is
@@ -859,9 +1131,13 @@ fn plan_submit_advertises_a_valid_example_that_covers_its_outcomes() {
     let plan = &example["plan"];
     for outcome in plan["outcomes"].as_array().unwrap() {
         assert!(
-            plan["tasks"].as_array().unwrap().iter().any(|task| task["delivers"]
+            plan["tasks"]
                 .as_array()
-                .is_some_and(|ids| ids.contains(&outcome["id"]))),
+                .unwrap()
+                .iter()
+                .any(|task| task["delivers"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&outcome["id"]))),
             "example outcome {} is not delivered",
             outcome["id"]
         );
@@ -876,6 +1152,25 @@ fn plan_submit_advertises_a_valid_example_that_covers_its_outcomes() {
         .as_str()
         .unwrap()
         .contains("Every outcome of the plan must be named by at least one task here"));
+}
+
+#[test]
+fn worker_tools_explain_cross_call_artifacts_and_wait_request_keys() {
+    let tools = catalogue("worker", Some("worker-general"), Some("execution")).unwrap();
+    for name in ["command_run", "outside_command"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("TMPDIR and CORTEX_COMMAND_TMPDIR"));
+        assert!(description.contains("removed when the command ends"));
+        assert!(description.contains("authorized path in the current checkout"));
+        assert!(description.contains("project_read"));
+    }
+    let wait = tools.iter().find(|t| t["name"] == "command_wait").unwrap();
+    let key = wait["inputSchema"]["properties"]["request_key"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(key.contains("fresh request_key") && key.contains("Copy only tool_call_ref"));
+    assert!(key.contains("retrying the identical wait"));
 }
 
 #[test]
@@ -917,10 +1212,23 @@ fn live_steering_advertises_targeted_changes_without_promising_replan_fallback()
     // each one the runtime refuses is also rejected before the call is sent.
     let item = &schema["properties"]["changes"]["properties"]["upsert_tasks"]["items"];
     assert_eq!(item["additionalProperties"], false);
-    for field in ["complexity", "work_kind", "provider", "model", "model_reason"] {
-        assert!(item["properties"].get(field).is_none(), "{field} advertised");
+    for field in [
+        "complexity",
+        "work_kind",
+        "provider",
+        "model",
+        "model_reason",
+    ] {
         assert!(
-            !item["required"].as_array().unwrap().iter().any(|f| f == field),
+            item["properties"].get(field).is_none(),
+            "{field} advertised"
+        );
+        assert!(
+            !item["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == field),
             "{field} required"
         );
         let mut routed = args.clone();
@@ -985,6 +1293,14 @@ fn shared_file_coordination_advertises_exact_execution_worker_actions() {
     )
     .is_err());
     assert!(validate(schema, &json!({"action":"inbox","path":"scripts/check.sh"})).is_err());
+    assert!(validate(schema, &json!({"action":"propose_edit","path":"scripts/check.sh","edit":"Add the new check to this file.","request_key":"ref"})).is_ok());
+    assert!(validate(schema, &json!({"action":"proposals","before_proposal_id":"some-id"})).is_ok());
+    assert!(validate(schema, &json!({"action":"take_responsibility","proposal_id":"id","request_key":"ref"})).is_ok());
+    assert!(validate(schema, &json!({"action":"propose_edit","path":"scripts/check.sh","edit":"Fix it","request_key":"ref","peer_task_id":"untrusted"})).is_err());
+    let coordinator = catalogue("coordinator", None, None).unwrap();
+    let reader = coordinator.iter().find(|t| t["name"] == "shared_file_coordination").unwrap();
+    assert!(validate(&reader["inputSchema"], &json!({"action":"proposals"})).is_ok());
+    assert!(validate(&reader["inputSchema"], &json!({"action":"take_responsibility","proposal_id":"id","request_key":"ref"})).is_err());
     assert!(validate(
         schema,
         &json!({"action":"ask","request_key":"ref","path":"scripts/check.sh"})
@@ -1139,6 +1455,111 @@ pub fn validate(schema: &Value, v: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn result_blocker_requires_exact_tool_capability() {
+        let tools = catalogue("worker", Some("worker-general"), Some("execution")).unwrap();
+        let schema = &tools.iter().find(|t| t["name"] == "result_submit").unwrap()["inputSchema"];
+        let mut args = json!({"request_key":"blocked","report":"Fixture","summary":"Fixture","checks":[],
+            "assignment_outcome":"failed","objective_status":"partial","remaining":["Inspect the image"],
+            "blocker":{"kind":"tool_unavailable","detail":"The required tool was not advertised."}});
+        let blocker = &schema["properties"]["blocker"];
+        assert!(validate(schema, &args).is_err());
+        assert!(validate(blocker, &args["blocker"]).is_err());
+        args["blocker"]["capability"] = json!(" ");
+        assert!(validate(blocker, &args["blocker"]).is_err());
+        args["blocker"]["capability"] = json!("project_read image rendering");
+        assert!(validate(blocker, &args["blocker"]).is_ok());
+        assert!(
+            validate(schema, &args).is_ok(),
+            "{:?}",
+            validate(schema, &args)
+        );
+        assert!(validate(
+            blocker,
+            &json!({"kind":"missing_access","detail":"The read was refused."})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn retained_output_scope_is_advertised_to_report_readers() {
+        for (role, profile) in [
+            ("coordinator", None),
+            ("worker", Some("worker-senior-consultant")),
+        ] {
+            let tools = catalogue(role, profile, Some("execution")).unwrap();
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == "read_large_output")
+                .unwrap();
+            let description = tool["description"].as_str().unwrap();
+            assert!(description.contains("authorized output scope"));
+            assert!(description.contains("citation in a published report"));
+            assert!(description.contains("read_report"));
+        }
+    }
+    #[test]
+    fn exact_scope_question_is_distinct_from_free_form_questions() {
+        let tools = catalogue("coordinator", None, None).unwrap();
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "user_question_request")
+            .unwrap();
+        let schema = &tool["inputSchema"];
+        let mut args = json!({"request_key":"scope","scope_reduction":{
+            "source_request":"owner","exclude_outcomes":["optional"]}});
+        assert!(validate(schema, &args).is_ok());
+        args["question"] = json!("Mislabel the owner action");
+        assert!(validate(schema, &args).is_err());
+        assert!(validate(
+            schema,
+            &json!({"request_key":"normal","question":"Which option?",
+            "options":["First","Second"],"recommended":1})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn recovery_skill_starts_with_an_offered_stage_tool() {
+        let skill = include_str!("../../../skills/context-compaction/SKILL.md");
+        for (role, profile, stage, tool) in [
+            ("coordinator", None, Some("active_steering"), "read_capsule"),
+            ("coordinator", None, Some("owner_decision"), "read_capsule"),
+            ("coordinator", None, Some("handoff"), "read_capsule"),
+            ("coordinator", None, None, "task_get_context"),
+            (
+                "worker",
+                Some("worker-general"),
+                Some("execution"),
+                "read_capsule",
+            ),
+            (
+                "worker",
+                Some("worker-code-reviewer"),
+                Some("review"),
+                "read_capsule",
+            ),
+        ] {
+            assert!(skill.contains(&format!("`{tool}`")));
+            assert!(
+                catalogue(role, profile, stage)
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["name"] == tool),
+                "{role} {stage:?} does not offer {tool}"
+            );
+        }
+        let active = skill
+            .split("## Coordinator on an active steering turn")
+            .nth(1)
+            .unwrap()
+            .split("## Coordinator on other turns")
+            .next()
+            .unwrap();
+        assert!(active.contains("`read_capsule`"));
+        assert!(!active.contains("`task_get_context`"));
+    }
+
     #[test]
     fn stop_worker_requires_exact_identity_and_live_coordinator_stage() {
         for (role, profile, stage, offered) in [
@@ -1303,4 +1724,38 @@ mod tests {
         assert!(validate(&schema, &json!(false)).is_err());
         assert!(validate(&json!({"type":[]}), &Value::Null).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn shared_conflict_tools_follow_the_dedicated_channel_contract() {
+    use cortex_core::lifecycle::shared_conflict as conflict;
+    let coordinator = catalogue("coordinator", None, Some(conflict::STAGE)).unwrap();
+    let assign = coordinator.iter().find(|t| t["name"] == conflict::ASSIGN).unwrap();
+    assert!(coordinator.iter().all(|t| t["name"] == conflict::ASSIGN
+        || active_steering_read(t["name"].as_str().unwrap())));
+    assert!(validate(&assign["inputSchema"], &json!({
+        "request_key":"resolve", "conflict_id":"conflict:example"
+    })).is_ok());
+    assert!(catalogue("coordinator", None, None).unwrap().iter().all(|t| t["name"] != conflict::ASSIGN));
+    let worker = catalogue("worker", Some("worker-backend-dev"), Some("execution")).unwrap();
+    let submit = worker.iter().find(|t| t["name"] == conflict::SUBMIT).unwrap();
+    assert!(validate(&submit["inputSchema"], &json!({
+        "request_key":"bytes", "conflict_id":"conflict:example",
+        "files":[{"path":"alpha.txt","text":"resolved\n"}]
+    })).is_ok());
+    assert!(validate(&submit["inputSchema"], &json!({
+        "request_key":"bytes", "conflict_id":"conflict:example", "files":[]
+    })).is_err());
+    let mut page = json!({"request_key":"page", "conflict_id":"conflict:example",
+        "page":{"path":"alpha.txt","offset":0,"text":"resolved","complete":true}});
+    assert!(validate(&submit["inputSchema"], &page).is_ok());
+    page["seal"] = json!(true);
+    assert!(validate(&submit["inputSchema"], &page).is_err());
+    page.as_object_mut().unwrap().remove("page");
+    assert!(validate(&submit["inputSchema"], &page).is_ok());
+    page["seal"] = json!(false);
+    assert!(validate(&submit["inputSchema"], &page).is_err());
+    let reviewer = catalogue("worker", Some("worker-code-reviewer"), Some("review")).unwrap();
+    assert!(reviewer.iter().all(|t| t["name"] != conflict::READ && t["name"] != conflict::SUBMIT));
 }

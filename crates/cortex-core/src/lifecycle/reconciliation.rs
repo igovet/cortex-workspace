@@ -14,8 +14,13 @@ fn normalized(s: &str) -> String {
 fn results(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
     Ok(db
         .prepare(
-            "SELECT result_json FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
-        WHERE n.task_id=? AND n.revision=t.revision AND n.result_json IS NOT NULL ORDER BY n.rowid",
+            "SELECT n.result_json FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
+             WHERE n.task_id=?1 AND n.revision=t.revision AND n.result_json IS NOT NULL
+             UNION ALL
+             SELECT json_extract(e.payload_json,'$.previous_result') FROM runtime_events e
+             JOIN runtime_tasks t USING(task_id)
+             WHERE e.task_id=?1 AND e.type='REVIEW_EVIDENCE_RETURNED' AND e.actor='runtime'
+               AND json_extract(e.payload_json,'$.revision')=t.revision",
         )?
         .query_map([task], |r| r.get::<_, String>(0))?
         .map(|r| Ok(serde_json::from_str(&r?)?))
@@ -251,9 +256,14 @@ fn check_names(
 ) -> CoreResult<BTreeSet<String>> {
     let rows = db
         .prepare(
-            "SELECT n.revision,json_extract(n.result_json,'$.project_digest'),c.value
-             FROM runtime_nodes n, json_each(n.result_json,'$.checks') c
-             WHERE n.task_id=?1 AND n.result_json IS NOT NULL AND json_valid(n.result_json)
+            "WITH results AS (
+               SELECT revision,result_json FROM runtime_nodes WHERE task_id=?1
+               UNION ALL
+               SELECT json_extract(payload_json,'$.revision'),json_extract(payload_json,'$.previous_result')
+               FROM runtime_events WHERE task_id=?1 AND type='REVIEW_EVIDENCE_RETURNED' AND actor='runtime'
+             ) SELECT n.revision,json_extract(n.result_json,'$.project_digest'),c.value
+             FROM results n, json_each(n.result_json,'$.checks') c
+             WHERE n.result_json IS NOT NULL AND json_valid(n.result_json)
              AND n.revision>=coalesce((SELECT json_extract(payload_json,'$.revision')+1 FROM runtime_events
                WHERE task_id=?1 AND type='TASK_REOPENED' ORDER BY id DESC LIMIT 1),0)",
         )?
@@ -496,7 +506,7 @@ fn disclosed_with_reviewed_pass(
             .as_array()
             .ok_or(CoreError::Refused("invalid_not_verified"))?
     };
-    let mut listed = BTreeSet::new();
+    let mut listed = BTreeMap::new();
     let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
     for item in entries {
         let blocker = item["blocker"]
@@ -507,7 +517,7 @@ fn disclosed_with_reviewed_pass(
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or(CoreError::Refused("invalid_not_verified"))?;
-        listed.insert(normalized(name));
+        listed.insert(normalized(name), name);
         let label = item["description"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -526,14 +536,19 @@ fn disclosed_with_reviewed_pass(
         None
     };
     let required = gaps_with_verification(db, task, verified.as_ref())?;
-    if required.keys().any(|s| !listed.contains(s)) {
-        return refuse("synthesis_gaps_undisclosed");
-    }
+    let missing: Vec<_> = required.iter().filter(|(key, _)| !listed.contains_key(*key))
+        .map(|(_, name)| name.clone()).collect();
+    let mut unknown = Vec::new();
     if !listed.is_empty() {
         let known = check_names(db, task, verified.as_ref(), required.into_keys().collect())?;
-        if listed.iter().any(|s| !known.contains(s)) {
-            return refuse("not_verified_not_a_check");
-        }
+        unknown.extend(listed.into_iter().filter(|(key, _)| !known.contains(key)).map(|(_, name)| name.to_owned()));
+    }
+    if !missing.is_empty() || !unknown.is_empty() {
+        return Err(CoreError::SynthesisCheckNames {
+            code: if missing.is_empty() { "not_verified_not_a_check" } else { "synthesis_gaps_undisclosed" },
+            missing,
+            unknown,
+        });
     }
     if entries.is_empty() {
         return Ok(text.into());
@@ -573,6 +588,7 @@ pub fn submit_synthesis_tx(db: &Transaction<'_>, task: &str, args: &Value) -> Co
     if !super::sprint_planning::completion_ready(db, task)? {
         return refuse("sprint_plan_completion_required");
     }
+    super::outcome_readiness::require_provider_confirmation(db,task)?;
     let text = disclosed(
         db,
         task,
@@ -852,15 +868,20 @@ fn recorded_changes(
     db: &Connection,
     task: &str,
     since: Option<i64>,
+    assignment: Option<&str>,
 ) -> CoreResult<(BTreeMap<String, BTreeSet<String>>, Result<(), String>)> {
     let mut statement = db.prepare(
-        "SELECT e.id,e.type,e.payload_json,n.node_id,n.stage FROM runtime_events e
+        "SELECT e.id,e.type,e.payload_json,coalesce(n.node_id,json_extract(returned.payload_json,'$.node')),
+                coalesce(n.stage,CASE WHEN returned.id IS NOT NULL THEN 'execution' END)
+         FROM runtime_events e
          LEFT JOIN trusted_channels c ON c.task_id=e.task_id AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
          LEFT JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
-         WHERE e.task_id=? AND e.type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED',
+         LEFT JOIN runtime_events returned ON returned.task_id=e.task_id AND returned.type='REVIEW_EVIDENCE_RETURNED'
+           AND returned.actor='runtime' AND json_extract(returned.payload_json,'$.previous_assignment')=c.assignment_id
+         WHERE e.task_id=?1 AND (?2 IS NULL OR c.assignment_id=?2) AND e.type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED',
            'NATIVE_WRITER_TURN_STARTED','NATIVE_WRITER_TURN_CHANGES','NATIVE_TURN_SETTLED') ORDER BY e.id",
     )?;
-    let mut rows = statement.query([task])?;
+    let mut rows = statement.query((task, assignment))?;
     let since = since.unwrap_or(0);
     // A record's plan node comes from its start event, which names the channel.
     let mut started: BTreeMap<(bool, String), (i64, Option<String>)> = BTreeMap::new();
@@ -975,7 +996,7 @@ pub(super) fn handoff_changes(
     let Some(changes) = changed_files(db, task, Some(manifest), None)? else {
         return Ok(None);
     };
-    let (observed, complete) = recorded_changes(db, task, Some(baseline))?;
+    let (observed, complete) = recorded_changes(db, task, Some(baseline), None)?;
     if complete.is_err() {
         return Ok(None);
     }
@@ -996,27 +1017,67 @@ pub(super) fn handoff_changes(
     }))
 }
 
-const REVIEW_WRITES: &str = "SELECT e.id, json_extract(e.payload_json,'$.path'), coalesce(json_extract(e.payload_json,'$.operation'),'written'),
+const REVIEW_WRITES: &str = "WITH assignments AS (
+            SELECT task_id,assignment_ref,node_id,revision FROM runtime_nodes WHERE task_id=?1
+            UNION ALL
+            SELECT task_id,json_extract(payload_json,'$.previous_assignment'),
+                json_extract(payload_json,'$.node'),json_extract(payload_json,'$.revision')
+            FROM runtime_events WHERE task_id=?1 AND type='REVIEW_EVIDENCE_RETURNED' AND actor='runtime'
+         )
+         SELECT e.id, json_extract(e.payload_json,'$.path'), coalesce(json_extract(e.payload_json,'$.operation'),'written'),
                 json_extract(e.payload_json,'$.sha256'), n.node_id, n.revision
          FROM runtime_events e LEFT JOIN trusted_channels c ON c.task_id=e.task_id
            AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
-         LEFT JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
+         LEFT JOIN assignments n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
          WHERE e.task_id=?1 AND e.type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_CHANGED')
            AND length(json_extract(e.payload_json,'$.path'))>0
          UNION ALL
          SELECT e.id, p.value, 'modified', NULL, n.node_id, n.revision
          FROM runtime_events e JOIN json_each(e.payload_json,'$.paths') p
-         JOIN runtime_nodes n ON n.task_id=e.task_id
+         JOIN assignments n ON n.task_id=e.task_id
            AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref')
          WHERE e.task_id=?1 AND e.type='ASSIGNMENT_WORKTREE_INTEGRATED' AND p.type='text'
          ORDER BY 1";
+
+/// Exact file paths whose effects the runtime observed for this assignment.
+pub(super) fn outcome_changes(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<Option<Vec<String>>> {
+    let (observed, complete) = recorded_changes(db, task, None, Some(assignment))?;
+    if complete.is_err() {
+        return Ok(None);
+    }
+    let mut paths: BTreeSet<_> = observed.into_keys().collect();
+    let mut writes = db.prepare(
+        "SELECT json_extract(e.payload_json,'$.path') FROM runtime_events e
+         JOIN trusted_channels c ON c.task_id=e.task_id AND c.channel_id=json_extract(e.payload_json,'$.channel_id')
+         WHERE e.task_id=?1 AND c.assignment_id=?2
+           AND e.type IN ('NATIVE_PROJECT_WRITTEN','NATIVE_PROJECT_CHANGED')
+           AND json_type(e.payload_json,'$.path')='text'
+         UNION
+         SELECT file.value FROM runtime_events e, json_each(e.payload_json,'$.paths') file
+         WHERE e.task_id=?1 AND e.actor='runtime' AND e.type='ASSIGNMENT_WORKTREE_INTEGRATED'
+           AND json_extract(e.payload_json,'$.assignment_ref')=?2 AND file.type='text'",
+    )?;
+    for path in writes.query_map((task, assignment), |row| row.get::<_, String>(0))? {
+        paths.insert(path?);
+    }
+    if paths.len() > REVIEW_PACKET_FILES
+        || paths.iter().any(|path| crate::store::owner_file_leases::RelativePath::new(path).is_err())
+    {
+        return Ok(None);
+    }
+    Ok(Some(paths.into_iter().collect()))
+}
 
 fn review_attribution(
     db: &Connection,
     task: &str,
     baseline: Option<i64>,
 ) -> CoreResult<(BTreeMap<String, BTreeSet<String>>, Result<(), String>)> {
-    let (paths, mut attribution) = recorded_changes(db, task, baseline)?;
+    let (paths, mut attribution) = recorded_changes(db, task, baseline, None)?;
     if attribution.is_ok()
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND id>?
@@ -1485,6 +1546,11 @@ fn review_goal(db: &Connection, task: &str) -> CoreResult<Value> {
     let mut out = json!({"original":clip(&goal, GOAL_CHARS),"owner_messages":messages,
         "outcomes":plan::task_outcomes(db, task)?,
         "guidance":"Judge the work against the original goal, the owner's later messages and every plan outcome, not only against the objectives of this plan's tasks. A stage the plan narrowed or deferred is not the goal: report each outcome's delivery in your result. An approval that leaves an outcome undelivered sends the task back to its coordinator instead of to verification."});
+    let exclusions = super::scope_reduction::review_exclusions(db, task)?;
+    if !exclusions.is_empty() {
+        out["owner_scope_exclusions"] = json!(exclusions);
+        out["scope_guidance"] = json!("Judge the current outcomes in light of the confirmed owner exclusions. Check every remaining required action against evidence of its actual result.");
+    }
     if out["outcomes"].is_null() {
         out["outcomes_note"] = json!("This plan was accepted before plans named goal outcomes; judge against the original goal and the owner's messages.");
     }
@@ -2316,6 +2382,9 @@ pub fn submit_verification_tx(
         if state != TaskState::Planning || kind != "VERIFICATION_FAILED" || !ready {
             return refuse("verification_repair_not_expected");
         }
+        if super::scope_reduction::current(db, task)?.is_some() {
+            return refuse("scope_reduction_plan_required");
+        }
         if super::automatic::consultation(db, task, revision)?.is_some() {
             return refuse("automatic_consultation_plan_required");
         }
@@ -2392,6 +2461,7 @@ pub fn submit_verification_tx(
             }
         }
         plan["verification"] = args["verification"].clone();
+        super::scope_reduction::prune_bindings(&mut plan);
         db.execute(
             "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
             (plan.to_string(), task),
@@ -2437,6 +2507,7 @@ fn accept_all_unverified_tx(db: &Transaction<'_>, task: &str, revision: i64) -> 
         return refuse("verification_required");
     }
     plan["verification"] = json!([]);
+    super::scope_reduction::prune_bindings(&mut plan);
     db.execute(
         "UPDATE runtime_tasks SET plan_json=? WHERE task_id=?",
         (plan.to_string(), task),

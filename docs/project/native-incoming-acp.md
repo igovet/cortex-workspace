@@ -833,6 +833,12 @@ Busy sessions).
   (with the recovered request id where one can be found) while the connection
   continues. Every request id is tracked, but only a resent `session/prompt`
   refuses with `duplicate_request_id`.
+- Outgoing worker turns: a settled ACP `refusal` for an execution worker holds
+  that step. The pinned Codex ACP v1 adapter can carry a safety warning as
+  text before `end_turn`; Cortex recognizes only enrolled standalone notices
+  correlated to the first prompt of the new session. This is a conservative
+  stop, not authenticated provider metadata or evidence of any effect. See
+  [worker refusals](../features/failures-and-cancellation/index.md#when-an-engine-declines-a-worker-turn).
 - Notifications: Rust journeys pin the native contract. Rust shows each engine
   tool call as `<attempt>:<toolCallId>` titled `<role>: <title>`, created
   `in_progress` once and updated to `completed`, without inputs, outputs or
@@ -947,13 +953,16 @@ not installed-client or hostile-code-isolation evidence.
 
 Native session prompts include current role instructions, the schema-derived
 served-tool supplement for Codex, and a fresh retained-state capsule from
-`cortex-core::recovery_context`. It includes original goal, all recorded user
-messages/constraints, answered and pending questions, current plan/nodes/results,
-source descriptors, access, owner epoch and attempt/capacity state. Attachment
-bytes retain their existing separate hash-checked prompt path. The capsule is
-data, never authority. Each collection is limited to 1,000 records and the JSON
-snapshot to 100,000 characters; overflow refuses rather than silently dropping
-constraints. It is not a compression policy.
+`cortex-core::recovery_context`. The general capsule includes the original goal,
+retained owner messages and constraints, questions, plan and node results,
+source descriptors, access, owner epoch and attempt state. It has per-section
+budgets with explicit clipping notices and a 120,000-character snapshot ceiling.
+A reviewer gets a separate bounded projection of its active review, including
+the current packet edition, read scope, evidence pointers and owner constraints.
+The complete current packet is available from `read_capsule` (with
+`read_large_output` when deferred); neither prompt delivery nor packet readback
+is evidence of file or report coverage. Attachment bytes retain their separate
+hash-checked prompt path. The capsule is data, never authority.
 
 Only a completed tool-call signal with `_meta.contextCompaction`, or Claude's
 explicit `_meta.claudeCode.toolName=compact`, opens an observed generation.
@@ -1109,6 +1118,26 @@ language rule are described in
 [roles and delegation](../features/roles-and-delegation/index.md) and the
 [unified system prompt](../features/unified-system-prompt/index.md).
 
+The worker result schema requires `blocker.capability` when `blocker.kind` is
+`tool_unavailable`. A verified work-set receipt can be cited as its own check.
+A replacement proposal requires whole-checkout evidence, and a work-set
+candidate returns its actual and required binding and the indexed field to fix.
+Synthesis and answer submissions report missing and unrecognized verification
+disclosure names together.
+
+An active review that reaches its tool-call budget can continue after a confirmed
+ACP reply if it advanced coverage of required file versions in the same packet.
+The next turn can find arguments for the first required unread line in
+`resume_project_read` on
+outstanding file entries returned by `read_capsule` with `review_coverage=true`.
+The assignment prompt includes the first live coverage page. Refresh coverage
+after a checkout change by starting again without a coverage cursor. The page
+shows stale packet bytes separately from remaining reads and credits exact
+matching evidence. The first page also identifies unread and unavailable
+required predecessor reports, with the exact continuation cursor for each
+linked read in progress. These observations guide the independent
+reviewer, who supplies the verdict.
+
 Tool failures are reported by their stable code. Once the channel is
 authenticated, a handler failure is an `isError` result whose structured content
 holds `code`, the offending `field` when one is known and a short `hint` (for
@@ -1199,6 +1228,11 @@ Command/Git output is spooled whole to private channel-owned files, with
 prefix does not mean that retained bytes were lost. Exact retries return the
 same observation; key conflicts refuse. Output read authority follows the
 coordinator/assignment scope across channel replacement, not arbitrary channels.
+The wait instruction and structured response use the same runtime command
+reference. A retained command page supplies `tool_call_ref` when one settled
+receipt on the reading channel matches the output ID. This includes earlier
+unsegmented references. A page with `command_reference_available: false`
+does not supply a callable reference, even if its text contains a placeholder.
 Legacy-format output bodies retain encoding/status but explicitly lack native
 hash certification. Exit, timeout, output integrity and settlement are distinct. Running handles join the existing owner-stop registry;
 models receive no stop tool. Brokered command_run launches use an independent
@@ -1455,9 +1489,15 @@ launch or relay, or a server process that exits before `session/new` fail closed
 for that server only: the session starts without it and the runtime records
 `NATIVE_EXTERNAL_MCP_WITHHELD` (`channel_id`, `server`, `reason`) plus a failed
 timeline note naming the server and reason. Reason codes are
-`executable_unavailable`, `runtime_directory_unavailable`, `grant_path_refused`,
-`worker_scope_refused`, `protected_path_refused`, `containment_unavailable`,
-`launch_failed`, `relay_unavailable` and `server_exited_before_session`. The exit
+`executable_unavailable`, `runtime_directory_unavailable`,
+`runtime_endpoint_path_too_long` (no eligible runtime directory leaves the
+built-in codebase server's Unix socket path within the platform limit; checked
+before launch and distinct from `runtime_directory_unavailable`),
+`grant_path_refused`, `worker_scope_refused`, `protected_path_refused`,
+`containment_unavailable`, `launch_failed`, `relay_unavailable`,
+`code_index_unavailable`, `code_index_timeout` (the runtime-owned checkout
+index the built-in codebase server prepares for a cold read-only channel failed
+or exceeded its 30-second bound) and `server_exited_before_session`. The exit
 check is a single observation just before `session/new`; a server that dies later
 is reported by the engine itself, not by this event. There is no uncontained
 fallback: a contained server is never relaunched without containment. The

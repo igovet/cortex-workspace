@@ -73,6 +73,19 @@ it.each([1440, 390])("keeps actionable questions in conversation without a futur
   } finally { Object.defineProperty(window, "innerWidth", { configurable: true, value: previous }); }
 });
 
+it("shows a measured command wait only on the assigned worker", async () => {
+  const reason = "Memory at cgroup ancestor 1: 900.0 MiB available, 1536.0 MiB reserve";
+  const state = world({
+    phase: "execution", runtimeState: "EXECUTING", executionState: "running",
+    orchestrationWaits: [{ node: "a", assignmentRef: "w", revision: "3", reason, nextActor: "runtime", resumeWhen: "memory_recovers" }],
+  }, { workers: [worker({ status: "working" }), worker({ id: "sibling", status: "working" })] });
+  await mount(state, "/m/local/t/t/workers");
+  expect(workerState(model(state).workers.find(w => w.id === "w")!).label).toBe(reason);
+  expect(model(state).running.map(w => w.id)).toEqual(["sibling"]);
+  expect(document.body.textContent).toContain(reason);
+  expect(workerState(worker({ status: "working", resourceWait: reason + " /untrusted/path" })).label).not.toContain("untrusted");
+});
+
 it("shows host memory waits without asking the owner or labelling another worker as waiting", async () => {
   const running: Wire = { phase: "execution", runtimeState: "EXECUTING", executionState: "running" };
   const pending: Wire = {

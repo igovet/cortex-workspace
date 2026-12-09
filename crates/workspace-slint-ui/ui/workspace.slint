@@ -8,3 +8,7 @@ export { MarkdownBridge, MarkdownDocument, MarkdownRow, MarkdownCell, MarkdownHi
 // Native-only narrow-window panel rules, callable from Rust through the window's
 // KitPanelRules global (e.g. invoke_inspector_docks).
 export { KitPane, KitPanePresentation, KitPanelRules } from "kit/panels/index.slint";
+// The desktop shell frame and the data types its host fills in.
+export { ShellWindow, ShellPage, ShellBand, ShellNavItem, ShellFact, ShellKv, ShellSideKind,
+         ShellSideRow, ShellStartupState } from "shell/shell.slint";
+export { KitTab } from "kit/overlays/index.slint";

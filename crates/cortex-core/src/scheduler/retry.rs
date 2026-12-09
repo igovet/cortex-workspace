@@ -211,7 +211,52 @@ pub fn retry_lost_tx(
     if published {
         return refuse("lost_worker_result_changed");
     }
+    if let Some(attempt) = observed.attempt {
+        if worker_refusal_observed(db, task, assignment, attempt)? {
+            if status == "running" {
+                // This is a terminal observation, not a result or a successful
+                // command receipt. Preserve all prior evidence as recorded.
+                db.execute(
+                    "UPDATE runtime_nodes SET status='failed' WHERE task_id=? AND assignment_ref=?",
+                    (task, assignment),
+                )?;
+                domain::graph_attempt_tx(db, task, assignment, "failed", Some("worker_refusal"))?;
+                let mut refs = db.prepare(
+                    "SELECT DISTINCT p.id FROM runtime_requests r JOIN trusted_channels c
+                        ON c.channel_id=r.actor AND c.task_id=r.task_id
+                     JOIN reports p ON p.task_id=r.task_id AND p.id=json_extract(r.result_json,'$.result.report_id')
+                     WHERE r.task_id=? AND c.assignment_id=? AND c.attempt_id=?
+                       AND r.operation='write_report' AND json_extract(r.result_json,'$.complete')=1
+                     ORDER BY p.created_at DESC,p.id LIMIT 9",
+                )?.query_map((task, assignment, attempt), |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let more_reports = refs.len() > 8;
+                refs.truncate(8);
+                let mut commands = db.prepare(
+                    "SELECT DISTINCT coalesce(json_extract(r.result_json,'$.tool_call_ref'),
+                        json_extract(r.result_json,'$.reply.structuredContent.tool_call_ref')) AS ref
+                     FROM runtime_requests r JOIN trusted_channels c ON c.channel_id=r.actor AND c.task_id=r.task_id
+                     WHERE r.task_id=? AND c.assignment_id=? AND c.attempt_id=?
+                       AND r.operation IN ('command_run','outside_command') AND ref IS NOT NULL
+                     ORDER BY r.rowid DESC LIMIT 9",
+                )?.query_map((task, assignment, attempt), |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let more_commands = commands.len() > 8;
+                commands.truncate(8);
+                event_tx(db, task, "WORKER_FAILED", json!({
+                    "assignment_ref":assignment,"attempt_id":attempt,"reason":"worker_refusal",
+                    "partial_reports":refs,"more_partial_reports":more_reports,
+                    "command_receipts":commands,"more_command_receipts":more_commands
+                }))?;
+                crate::workspace::record_worker_conversation_outcome_tx(db, task, assignment, attempt)?;
+            }
+            return Ok(());
+        }
+    }
     let mut wait = waits::current_tx(db, task, assignment)?;
+    if wait.as_ref().is_some_and(|wait| wait["kind"] == "dependency" && wait["status"] == "checkpoint") {
+        return refuse("worker_wait_not_ready");
+    }
     let preserved = match wait.as_ref() {
         Some(w) => waits::preserved_tx(db, w)?,
         None => false,
@@ -292,6 +337,7 @@ pub fn retry_lost_tx(
                 && r["auth_retry"] != true
                 && r["owner_wait_continuation"] != true
                 && r["obstacle_retry"] != true
+                && r["reason"] != "dependency_checkpoint"
         })
         .count();
     let mut retry = json!({"node":node,"revision":revision,"retry":retries.len()+1,"previous_assignment":assignment,
@@ -483,6 +529,84 @@ fn loop_broken_tx(
     )?;
     Ok(())
 }
+/// A fixed observation, not an engine message or an authority decision.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WorkerRefusal {
+    AcpRefusal,
+    CodexWarning,
+    UnboundCodexWarning,
+}
+
+impl WorkerRefusal {
+    fn code(self) -> &'static str {
+        match self {
+            Self::AcpRefusal => "acp_refusal",
+            Self::CodexWarning => "codex_warning",
+            Self::UnboundCodexWarning => "codex_warning_unbound",
+        }
+    }
+
+    pub fn holds(self) -> bool {
+        self != Self::UnboundCodexWarning
+    }
+}
+
+/// Persist the observation with the prompt settlement. A committed result, a
+/// stopped worker, and a replaced channel/epoch each win over a late notice.
+pub fn record_worker_refusal_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    channel: &str,
+    observation: WorkerRefusal,
+) -> CoreResult<bool> {
+    let identity: Option<(String, String)> = db.query_row(
+        "SELECT c.assignment_id,c.attempt_id FROM trusted_channels c
+           JOIN runtime_nodes n ON n.task_id=c.task_id AND n.assignment_ref=c.assignment_id
+           JOIN runtime_tasks t ON t.task_id=n.task_id AND t.revision=n.revision
+           JOIN task_owners o ON o.task_id=c.task_id AND o.epoch=c.owner_epoch
+           JOIN delegation_provisioning p ON p.task_id=c.task_id AND p.idempotency_key=c.assignment_id
+             AND p.attempt_id=c.attempt_id AND p.channel_id=c.channel_id
+         WHERE c.task_id=? AND c.channel_id=? AND c.role='worker' AND c.revoked_at IS NULL
+           AND t.state='EXECUTING' AND n.stage='execution' AND n.status='running'
+           AND n.result_json IS NULL",
+        (task, channel),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((assignment, attempt)) = identity else {
+        return Ok(false);
+    };
+    let code = observation.code();
+    let seen: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='WORKER_REFUSAL_OBSERVED'
+         AND json_extract(payload_json,'$.attempt')=? AND json_extract(payload_json,'$.observation')=?)",
+        (task, &attempt, code), |row| row.get(0),
+    )?;
+    if !seen {
+        event_tx(db, task, "WORKER_REFUSAL_OBSERVED", json!({
+            "assignment_ref":assignment,"attempt":attempt,"channel_id":channel,"observation":code
+        }))?;
+        crate::workspace::record_conversation_update_tx(
+            db, task, &json!({"sessionUpdate":"workspace_worker_refusal","observation":code}),
+            &crate::now(),
+        )?;
+    }
+    Ok(observation.holds())
+}
+
+fn worker_refusal_observed(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    attempt: &str,
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='WORKER_REFUSAL_OBSERVED'
+         AND json_extract(payload_json,'$.assignment_ref')=? AND json_extract(payload_json,'$.attempt')=?
+         AND json_extract(payload_json,'$.observation') IN ('acp_refusal','codex_warning'))",
+        (task, assignment, attempt), |r| r.get(0),
+    )?)
+}
+
 /// Record why an attempt of `assignment` ended without an accepted result, as the
 /// `assignment_failed` event [`retry_lost_tx`] classifies its retry by: `cause` (what
 /// the runtime observed), its failure `class` (see [`INFRASTRUCTURE_CLASSES`]; the
@@ -548,6 +672,7 @@ pub fn record_attempt_ending_tx(
             "ATTEMPT_ENDED",
             json!({"assignment_ref":assignment,"attempt":attempt,"cause":cause,"failure_class":class,"ending":ending}),
         )?;
+        crate::workspace::record_worker_conversation_outcome_tx(db, task, assignment, attempt)?;
     }
     Ok(changed == 1)
 }

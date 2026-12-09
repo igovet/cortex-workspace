@@ -8,8 +8,9 @@
 //! cancel-and-grace path as every degenerate turn. The turn then counts as one with
 //! no progress: the coordinator driver's `coordinator_no_progress_limit` and the
 //! strategy ladder take over from there. Further calls of a tripped turn are refused
-//! with `turn_tool_loop_limit`. Nothing here reads model text or needs a host API
-//! beyond the calls the runtime already receives and the ACP `session/cancel`.
+//! with `turn_tool_loop_limit`. The review call ceiling has its own refusal.
+//! The session driver checks the acknowledged turn and persisted file reads
+//! before deciding whether that review can continue. The guard reads no model text.
 use crate::native_sessions::degenerate::Trip;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -37,6 +38,7 @@ pub(crate) const WORKER_CALL_CEILING: usize = 2_000;
 pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(20 * 60);
 /// The refusal code of every call after a trip.
 pub(crate) const REFUSED: &str = "turn_tool_loop_limit";
+pub(crate) const REVIEW_BUDGET: &str = "review_read_budget";
 
 const PATIENT: &[&str] = &[
     "command_not_settled",
@@ -84,6 +86,7 @@ struct State {
     results: HashMap<(u64, u64), usize>,
     trip: Option<Trip>,
     reported: bool,
+    review: bool,
 }
 
 impl State {
@@ -99,6 +102,7 @@ impl State {
             results: HashMap::new(),
             trip: None,
             reported: false,
+            review: false,
         }
     }
 }
@@ -164,8 +168,13 @@ impl TurnGuard {
 
     /// A new prompt of the session starts a new turn: every count starts again.
     pub(crate) fn begin_turn(&self) {
+        self.begin_review_turn(false);
+    }
+
+    pub(crate) fn begin_review_turn(&self, review: bool) {
         let mut state = self.state.lock().unwrap();
         *state = State::fresh(state.generation.wrapping_add(1));
+        state.review = review;
     }
 
     pub(crate) fn question_published(&self) -> bool {
@@ -195,8 +204,8 @@ impl TurnGuard {
     /// exceeds the turn's call ceiling).
     pub(crate) fn enter(&self, name: &str) -> Result<InFlight<'_>, &'static str> {
         let mut state = self.state.lock().unwrap();
-        if state.trip.is_some() {
-            return Err(REFUSED);
+        if let Some(trip) = &state.trip {
+            return Err(if trip.rule == REVIEW_BUDGET { REVIEW_BUDGET } else { REFUSED });
         }
         state.calls += 1;
         let ceiling = if self.worker {
@@ -206,8 +215,9 @@ impl TurnGuard {
         };
         if state.calls > ceiling {
             let calls = state.calls;
-            self.trip(&mut state, "tool_calls", name, calls);
-            return Err(REFUSED);
+            let rule = if state.review { REVIEW_BUDGET } else { "tool_calls" };
+            self.trip(&mut state, rule, name, calls);
+            return Err(if rule == REVIEW_BUDGET { REVIEW_BUDGET } else { REFUSED });
         }
         state.in_flight += 1;
         state.last_activity = Instant::now();
@@ -467,6 +477,26 @@ mod tests {
         for _ in 0..COORDINATOR_CALL_CEILING + 1 {
             drop(w.enter("project_read").unwrap());
         }
+    }
+
+    #[test]
+    fn review_call_ceiling_is_distinct_from_repeated_call_abort() {
+        let g = TurnGuard::new(
+            TurnLimits { worker_calls: REPEATED_REFUSAL_LIMIT, ..TurnLimits::default() },
+            true,
+        );
+        g.begin_review_turn(true);
+        for _ in 0..REPEATED_REFUSAL_LIMIT {
+            drop(g.enter("project_read").unwrap());
+        }
+        assert_eq!(g.enter("project_read").err(), Some(REVIEW_BUDGET));
+        assert_eq!(g.take_trip().unwrap().rule, REVIEW_BUDGET);
+        g.begin_review_turn(true);
+        for _ in 0..REPEATED_REFUSAL_LIMIT {
+            refuse(&g, "project_read", &json!({"path":"same"}), "invalid_arguments");
+        }
+        assert_eq!(g.enter("project_read").err(), Some(REFUSED));
+        assert_eq!(g.take_trip().unwrap().rule, "tool_loop");
     }
 
     #[tokio::test(start_paused = true)]

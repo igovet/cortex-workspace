@@ -1,6 +1,8 @@
 //! Custom harness: this executable is also the disposable ACP peer and relay.
 #[path = "support/command_acceptance.rs"]
 mod command_acceptance;
+#[path = "support/bundled_mcp_restart.rs"]
+mod bundled_mcp_restart;
 #[path = "support/hermetic.rs"]
 mod hermetic;
 #[path = "support/orch_metrics.rs"]
@@ -1500,6 +1502,86 @@ async fn document_tools_through_engine_and_relay() {
     drop(s);
     close(h).await;
 }
+async fn project_git_diff_before_first_commit() {
+    let p = Project::new_temp("cw-unborn-git");
+    let git = |args: &[&str]| {
+        assert!(std::process::Command::new("/usr/bin/git")
+            .args(args)
+            .current_dir(&p.0)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status().unwrap().success());
+    };
+    git(&["init", "-q"]);
+    std::fs::write(p.0.join("staged.txt"), "staged contents\n").unwrap();
+    std::fs::write(p.0.join("edited.txt"), "index contents\n").unwrap();
+    git(&["add", "staged.txt", "edited.txt"]);
+    std::fs::write(p.0.join("edited.txt"), "worktree contents\n").unwrap();
+    let h = p.host().await;
+    let owner = h.create("t".into(), "First commit fixture".into(), "owner".into()).await.unwrap();
+    let coordinator = h.dispatch("t".into(), owner, SessionRole::Coordinator, p.route()).await.unwrap();
+    coordinator.prompt(&call("project_git", json!({"kind":"diff","request_key":"unborn"}))).await.unwrap();
+    let store = p.store();
+    let receipt: Value = store.read(|db| {
+        let body: String = db.query_row(
+            "SELECT result_json FROM runtime_requests WHERE request_key='unborn'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&body)?)
+    }).unwrap();
+    assert_eq!(receipt["exit_code"], 0, "{receipt}");
+    let output = receipt["output"].as_str().unwrap();
+    assert!(output.contains("+staged contents") && output.contains("+worktree contents"), "{output}");
+    assert!(!output.contains("index contents"), "{output}");
+    coordinator.shutdown().await.unwrap();
+    drop(store);
+    close(h).await;
+}
+
+async fn initialized_cortex_transport_loss_ends_the_turn() {
+    let p = Project::new_temp("cw-mcp-transport-loss");
+    let h = p.host().await;
+    let owner = h.create("t".into(), "Cortex transport fixture".into(), "owner".into()).await.unwrap();
+    let mut route = p.route();
+    route.deadline = Duration::from_secs(10);
+    let coordinator = h.dispatch("t".into(), owner, SessionRole::Coordinator, route).await.unwrap();
+    let error = coordinator
+        .prompt(&call("__fixture_drop_cortex_relay", json!({})))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, cortex_core::CoreError::PromptOutcomeUnknown(
+        cortex_core::error::PromptFailure::McpTransportClosed("peer_eof")
+    )), "{error:?}");
+    coordinator.shutdown().await.unwrap();
+    close(h).await;
+}
+
+async fn project_read_accepts_both_returned_continuation_columns() {
+    let p = Project::new_temp("cw-read-continuations");
+    std::fs::write(p.0.join("ordinary.txt"), "first\nsecond\n").unwrap();
+    std::fs::write(p.0.join("split.txt"), format!("{}tail\n", "a".repeat(2000))).unwrap();
+    let h = p.host().await;
+    let owner = h.create("t".into(), "Project pagination fixture".into(), "owner".into()).await.unwrap();
+    let coordinator = h.dispatch("t".into(), owner, SessionRole::Coordinator, p.route()).await.unwrap();
+    for (arguments, expected) in [
+        (json!({"path":"ordinary.txt","limit":1}), json!({
+            "/result/structuredContent/next_offset":2,"/result/structuredContent/next_column":null})),
+        (json!({"path":"ordinary.txt","offset":2,"column":null,"line_numbers":false}), json!({
+            "/result/structuredContent/content":"second\n"})),
+        (json!({"path":"split.txt","line_numbers":false}), json!({
+            "/result/structuredContent/next_offset":1,"/result/structuredContent/next_column":2001})),
+        (json!({"path":"split.txt","offset":1,"column":2001,"line_numbers":false}), json!({
+            "/result/structuredContent/content":"tail\n"})),
+    ] {
+        let prompt = format!("call:{}", json!({"name":"project_read","arguments":arguments,
+            "__fixture_expect":expected}));
+        coordinator.prompt(&prompt).await.unwrap();
+    }
+    coordinator.shutdown().await.unwrap();
+    close(h).await;
+}
+
 async fn channel_source_project_and_commands() {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -2151,13 +2233,14 @@ async fn channel_source_project_and_commands() {
         &w,
         "project_read",
         json!({"path":"src/paged","limit":1}),
-        json!({"/result/structuredContent/read_coverage_complete":false}),
+        json!({"/result/structuredContent/read_coverage_complete":false,
+            "/result/structuredContent/next_offset":2,"/result/structuredContent/next_column":null}),
     )
     .await;
     check(
         &w,
         "project_read",
-        json!({"path":"src/paged","offset":2,"limit":1}),
+        json!({"path":"src/paged","offset":2,"column":null,"limit":1}),
         json!({"/result/structuredContent/read_coverage_complete":true}),
     )
     .await;
@@ -6903,6 +6986,167 @@ async fn prompt_usage_follows_real_native_dispatches() {
     close(h).await;
 }
 
+async fn review_read_budget_continues_on_the_same_channel() {
+    use cortex_core::lifecycle::{completion, event_tx};
+    use sha2::{Digest, Sha256};
+
+    let p = Project::new();
+    let bytes = "Review line.\n".repeat(2002);
+    std::fs::write(p.0.join("review-budget.txt"), &bytes).unwrap();
+    let host = p.host().await;
+    let owner = host.create("review".into(), "Review retained source".into(), "owner".into()).await.unwrap();
+    let store = p.store();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=1 WHERE task_id='review'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('review',1,'review','worker-code-reviewer','Review','[]','[\"review-budget.txt\"]','review','running','review-a',NULL)", [])?;
+        event_tx(db, "review", "REVIEW_PACKET", json!({"assignment_ref":"review-a","node":"review",
+            "packet":{"changed_files":{"files":[{"path":"review-budget.txt","change":"written",
+                "current_sha256":format!("{:x}", Sha256::digest(bytes.as_bytes()))}],"complete":true,"total":1},
+                "read_scope_covers_change":true,"outside_read_scope":[]}}))?;
+        event_tx(db, "review", "REVIEW_STARTED", json!({"assignment_ref":"review-a","revision":1,"node":"review"}))?;
+        Ok(())
+    }).unwrap();
+    let mut route = p.route();
+    route.deadline = Duration::from_secs(75);
+    let driver = host.dispatch("review".into(), owner, SessionRole::Worker { assignment:"review-a".into() }, route).await.unwrap();
+    assert_eq!(driver.prompt("fixture-review-read-budget").await.unwrap().stop_reason, "end_turn");
+    store.read(|db| {
+        assert!(completion::review_coverage_missing_tx(db, "review", "review-a", &json!({"verdict":"APPROVE"}))?.is_empty());
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='review' AND type='NATIVE_REVIEW_READ_BUDGET_YIELDED'", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='review' AND type='NATIVE_TURN_DEGENERATE'", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }).unwrap();
+    driver.shutdown().await.unwrap();
+    close(host).await;
+}
+
+/// Exercise the normal recovery-prompt producer after a real ACP compaction
+/// signal. The durable journal is seeded to control edition/order edge cases.
+async fn reviewer_capsule_recovery(baseline: bool) {
+    use cortex_core::lifecycle::event_tx;
+    use sha2::{Digest, Sha256};
+
+    let p = Project::new();
+    let host = p.host().await;
+    let owner = host.create("review".into(), "Review retained source".into(), "owner".into()).await.unwrap();
+    let other = host.create("other".into(), "Separate task".into(), "owner".into()).await.unwrap();
+    let store = p.store();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='REVIEWING',revision=1 WHERE task_id='review'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('review',1,'_sprint_revision_review_1','worker-code-reviewer','Review','[]','[\"docs\"]','review','running','review-a',NULL)", [])?;
+        for n in 0..800 {
+            event_tx(db, "review", "LEGACY_DECISION", json!({"row":n,"text":"older activity ".repeat(100)}))?;
+        }
+        for n in 0..80 {
+            event_tx(db, "review", "USER_STEERING", json!({"text":format!("Constraint {n}: {}", "old ".repeat(150))}))?;
+        }
+        event_tx(db, "review", "USER_STEERING", json!({"text":"Keep the current approval rule."}))?;
+        // A packet for another assignment of the same task cannot fill this gap.
+        event_tx(db, "review", "REVIEW_PACKET", json!({"assignment_ref":"prior-a","node":"_sprint_revision_review_1","packet":{"marker":"prior"}}))?;
+        Ok(())
+    }).unwrap();
+    let driver = host.dispatch("review".into(), owner, SessionRole::Worker { assignment:"review-a".into() }, p.route()).await.unwrap();
+    let attempt: String = store.read(|db| Ok(db.query_row(
+        "SELECT attempt_id FROM delegation_provisioning WHERE task_id='review' AND idempotency_key='review-a' AND engine_session_ref=? AND status='ready'", [driver.session_id()], |r| r.get(0),
+    )?)).unwrap();
+    if baseline {
+        let prompt = format!("fixture-review-capsule:{}", json!({"limit":120_000,"fields":{
+            "/task":"review","/revision":1,"/review_packet":null,"/current_nodes/0/node":"_sprint_revision_review_1",
+            "/recipient/attempt":attempt,"/recipient/assignment":"review-a"}}));
+        assert_eq!(driver.prompt(&prompt).await.unwrap().stop_reason, "end_turn");
+        driver.shutdown().await.unwrap();
+        close(host).await;
+        println!("Sealed baseline still sent generic event history and no reviewer packet projection");
+        return;
+    }
+    let common = json!({"/task":"review","/revision":1,"/review_node":"_sprint_revision_review_1","/review_objective":"Review","/read_scope":["docs"],
+        "/recipient/attempt":attempt,"/recipient/assignment":"review-a",
+        "/retained_decisions":null,"/retained_user_messages":null,"/current_nodes":null,
+        "/clipping/0/section":"constraints"});
+    let probe = |status: &str, compact: Option<&str>, fields: Value| {
+        let mut common = common.clone();
+        let map = common.as_object_mut().unwrap();
+        map.insert("/review_packet/status".into(), json!(status));
+        map.extend(fields.as_object().unwrap().clone());
+        format!("fixture-review-capsule:{}", json!({"fields":common,"limit":20_000,"compact":compact,"contains":"Keep the current approval rule."}))
+    };
+    eprintln!("Reviewer capsule fixture: initial missing packet and compaction");
+    // This first no-packet prompt is also the trigger that opens a new generation.
+    assert_eq!(driver.prompt(&probe("missing", Some("compact-initial"), json!({}))).await.unwrap().stop_reason, "end_turn");
+    eprintln!("Reviewer capsule fixture: seed the current packet edition");
+    let packet = json!({"read_scope":["docs"],"read_scope_covers_change":true,
+        "changed_files":{"complete":true,"total":1,"required":1},
+        "predecessor_reports":[{"report_id":"r_123456789abc","node":"delivery","title":"Exact predecessor"}]});
+    let (edition, binding) = store.write(|db| {
+        let edition = event_tx(db, "review", "REVIEW_PACKET", json!({"assignment_ref":"review-a","node":"_sprint_revision_review_1","packet":packet}))?;
+        let binding = event_tx(db, "review", "REVIEW_STARTED", json!({"assignment_ref":"review-a","revision":1,"node":"_sprint_revision_review_1"}))?;
+        event_tx(db, "other", "REVIEW_PACKET", json!({"assignment_ref":"review-a","node":"_sprint_revision_review_1","packet":{"marker":"foreign"}}))?;
+        Ok((edition,binding))
+    }).unwrap();
+    let digest = format!("{:x}", Sha256::digest(packet.to_string().as_bytes()));
+    let fields = json!({"/review_packet/edition_event":edition,"/review_packet/binding_event":binding,
+        "/review_packet/sha256":digest,"/review_packet/predecessor_reports/0/report_id":"r_123456789abc",
+        "/review_packet/packet":null});
+    eprintln!("Reviewer capsule fixture: current edition following compaction");
+    assert_eq!(driver.prompt(&probe("current", Some("compact-current"), fields)).await.unwrap().stop_reason, "end_turn");
+    eprintln!("Reviewer capsule fixture: full packet through the tool");
+    let full = format!("call:{}", json!({"name":"read_capsule","arguments":{},"__fixture_expect":{
+        "/result/isError":false,"/result/structuredContent/review_packet/edition_event":edition,
+        "/result/structuredContent/review_packet/packet":packet,
+        "/result/structuredContent/review_packet/sha256":digest,
+        "/result/structuredContent/recipient/attempt":attempt}}));
+    // The full read also confirms the delivery in this generation.
+    assert_eq!(driver.prompt(&full).await.unwrap().stop_reason, "end_turn");
+    // Open another generation on the same live attempt. A newer binding without
+    // its refreshed packet must not recover the old edition.
+    eprintln!("Reviewer capsule fixture: seed a rebind without its packet");
+    let rebound = store.write(|db| {
+        let rebound = event_tx(db, "review", "REVIEW_STARTED", json!({"assignment_ref":"review-a","rebind":1}))?;
+        Ok(rebound)
+    }).unwrap();
+    eprintln!("Reviewer capsule fixture: observe compaction before stale packet");
+    assert_eq!(driver.prompt("fixture-review-compact:compact-rebound").await.unwrap().stop_reason, "end_turn");
+    assert_eq!(driver.prompt(&probe("stale", Some("compact-stale"),
+        json!({"/review_packet/edition_event":null,"/review_packet/predecessor_reports":null}))).await.unwrap().stop_reason, "end_turn");
+    eprintln!("Reviewer capsule fixture: seed the next edition");
+    let refreshed = store.write(|db| {
+        let big = json!({"read_scope":["docs"],"read_scope_covers_change":true,
+            "changed_files":{"complete":true,"total":1,"required":1},"detail":"evidence ".repeat(5000)});
+        Ok(event_tx(db, "review", "REVIEW_PACKET", json!({"assignment_ref":"review-a","node":"_sprint_revision_review_1",
+            "packet":big,"refreshed_from":edition}))?)
+    }).unwrap();
+    assert_eq!(driver.prompt(&probe("current", None, json!({"/review_packet/edition_event":refreshed,
+        "/review_packet/binding_event":rebound,"/review_packet/packet":null}))).await.unwrap().stop_reason, "end_turn");
+    eprintln!("Reviewer capsule fixture: large packet readback");
+    let deferred = format!("call:{}", json!({"name":"read_capsule","arguments":{},"__fixture_expect":{
+        "/result/isError":false,"/result/structuredContent/deferred":true,
+        "/result/structuredContent/complete":false}}));
+    assert_eq!(driver.prompt(&deferred).await.unwrap().stop_reason, "end_turn");
+    driver.shutdown().await.unwrap();
+
+    eprintln!("Reviewer capsule fixture: coordinator role isolation");
+    let coordinator = host.dispatch("other".into(), other.clone(), SessionRole::Coordinator, p.route()).await.unwrap();
+    eprintln!("Reviewer capsule fixture: coordinator connected");
+    let ordinary = format!("fixture-review-capsule:{}", json!({"limit":120_000,"fields":{
+        "/task":"other","/review_packet":null,"/current_nodes":[],"/recipient/role":"coordinator"}}));
+    assert_eq!(coordinator.prompt(&ordinary).await.unwrap().stop_reason, "end_turn");
+    coordinator.shutdown().await.unwrap();
+
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='other'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('other',1,'work','worker-general','Work','[]','[]','execution','running','worker-a',NULL)", [])?;
+        Ok(())
+    }).unwrap();
+    eprintln!("Reviewer capsule fixture: execution role isolation");
+    let worker = host.dispatch("other".into(), other, SessionRole::Worker { assignment:"worker-a".into() }, p.route()).await.unwrap();
+    let ordinary = format!("fixture-review-capsule:{}", json!({"limit":120_000,"fields":{
+        "/task":"other","/review_packet":null,"/current_nodes/0/node":"work","/recipient/assignment":"worker-a"}}));
+    assert_eq!(worker.prompt(&ordinary).await.unwrap().stop_reason, "end_turn");
+    worker.shutdown().await.unwrap();
+    close(host).await;
+    println!("Reviewer recovery after ACP compaction passed: exact task, attempt and packet editions, clipping, missing/stale controls, deferred full read and role isolation");
+}
+
 async fn result_failure_and_review_refusal_are_not_acceptance() {
     use sha2::{Digest, Sha256};
     for stage in ["execution", "review"] {
@@ -8985,8 +9229,10 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
     if !release_journey_verification_available(&p.0) {
         return false;
     }
+    std::fs::write(p.0.join("expected-a.txt"), "first").unwrap();
     let h = p.host().await;
     let task = "missing-evidence";
+    let check_argv = json!(["/usr/bin/cmp", "a.txt", "expected-a.txt"]);
     let (owner, finished, first, reviewer) = xbranch_to_first_review(
         &p,
         &h,
@@ -9003,7 +9249,7 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
         "summary":"Supply the observations.", "checks":[], "verdict":"REQUEST_CHANGES",
         "request_key":key, "findings":[{
             "type":"evidence", "node":"a", "report_ref":report_ref, "files":[], "cross_cutting":false,
-            "fix":"Provide each sent message, its full reply and the individual verdict."
+            "fix":"Run /usr/bin/cmp a.txt expected-a.txt and provide the full reply and the individual verdict."
         }]
     });
     async fn reject_unavailable(
@@ -9061,21 +9307,23 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
     let jobs = next["assignments"].as_array().unwrap();
     assert_eq!(jobs.len(), 1, "{next}");
     let assignment = jobs[0]["assignment_ref"].as_str().unwrap();
-    let (role, objective): (String, String) = p
-        .store()
-        .read(|db| {
-            Ok(db.query_row(
-                "SELECT role,objective FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
-                (task, assignment),
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
-        .unwrap();
-    assert!(
-        cortex_core::scheduler::policy::read_only(&role, "execution"),
-        "{role}"
-    );
-    assert!(objective.contains("full reply"), "{objective}");
+    assert_eq!(jobs[0]["node"], "a");
+    assert_ne!(assignment, &finished["a"]);
+    assert!(jobs[0]["objective"].as_str().unwrap().contains("full reply"), "{next}");
+    assert_eq!(jobs[0]["review_evidence_continuation"]["previous_report"], report);
+    assert_eq!(jobs[0]["review_evidence_continuation"]["previous_assignment"], finished["a"]);
+    p.store().read(|db| {
+        let nodes = db.prepare("SELECT node_id,assignment_ref FROM runtime_nodes
+            WHERE task_id=? AND stage='execution' ORDER BY node_id")?
+            .query_map([task], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(nodes, [
+            ("a".into(), assignment.into()),
+            ("b".into(), finished["b"].clone()),
+            ("c".into(), finished["c"].clone()),
+        ]);
+        Ok(())
+    }).unwrap();
     let collector = h
         .dispatch(
             task.into(),
@@ -9091,9 +9339,22 @@ async fn native_review_requests_missing_execution_evidence() -> bool {
         "name":"project_read","arguments":{"path":"a.txt","line_numbers":false},
         "__fixture_expect":{"/result/isError":false,"/result/structuredContent/content":"first"}
     }))).await.unwrap();
+    collector.prompt(&format!("call:{}", json!({
+        "name":"command_run","arguments":{"argv":check_argv,"request_key":"missing-fixture-check"},
+        "__fixture_expect":{"/result/structuredContent/exit_code":0,
+            "/result/structuredContent/complete":true,"/result/structuredContent/profile":"read_only"}
+    }))).await.unwrap();
+    let reference: String = p.store().read(|db| Ok(db.query_row(
+        "SELECT json_extract(r.result_json,'$.tool_call_ref') FROM runtime_requests r
+         JOIN trusted_channels c ON c.task_id=r.task_id AND c.channel_id=r.actor
+         WHERE r.task_id=? AND c.assignment_id=? AND r.operation='command_run'
+           AND r.request_key='missing-fixture-check'",
+        (task,assignment), |row| row.get(0),
+    )?)).unwrap();
     submit_result(&h, &collector, task, &owner, assignment, json!({
-        "report":"# Fixture transcript\n\n## Evidence and work\n\nRead a.txt. Full fixture reply: first. Expected: first. PASS.",
-        "summary":"Attached the fixture exchange.", "checks":[], "request_key":"reply-observations"
+        "report":"# Fixture transcript\n\n## Evidence and work\n\nCompared a.txt with expected-a.txt. The command exited 0 with no output.",
+        "summary":"Attached the fixture comparison.", "request_key":"reply-observations",
+        "checks":[{"name":"Fixture reply comparison","outcome":"passed","command":check_argv,"tool_call_ref":reference}]
     })).await;
     collector.shutdown().await.unwrap();
     let next_review = h.advance(task.into(), owner.clone()).await.unwrap();
@@ -10834,6 +11095,13 @@ async fn external_server_added_after_host_open_is_attached_and_called() {
 /// refused for a protected descendant and one that exits during its own startup
 /// checks: the session starts with only the usable server and records the rest.
 async fn optional_external_failures_withhold_only_that_server() {
+    for engine in [EngineKind::Claude, EngineKind::Codex, EngineKind::OpenCode] {
+        optional_external_failures_on(engine).await;
+    }
+}
+
+async fn optional_external_failures_on(engine: EngineKind) {
+    const PRIVATE_DETAIL: &str = "private-endpoint-fixture-value";
     let p = Project::new();
     let config = Project::new(); // Separate from the project; never owner configuration.
     let registry_dir = config.0.join("cortex");
@@ -10856,7 +11124,7 @@ async fn optional_external_failures_withhold_only_that_server() {
                 "read_only_tools":["lookup"],"read_paths":[config.0.join("guarded")],"roles":["worker"]},
             "exits":{"command":exe,"args":["external-exit"],"allowed_tools":["lookup"],
                 "read_only_tools":["lookup"],"read_paths":[exe],"write_paths":[config.0.join("exit-grant")],
-                "env":{"EXIT_MARKER":marker},"roles":["worker"]}
+                "env":{"EXIT_MARKER":marker,"EXIT_PRIVATE_DETAIL":PRIVATE_DETAIL},"roles":["worker"]}
         }})
         .to_string(),
     )
@@ -10893,7 +11161,11 @@ async fn optional_external_failures_withhold_only_that_server() {
         db.execute("INSERT INTO acp_host_sessions VALUES ('host',?,'t','{\"name\":\"cortex-native\"}','{}','[]','2026-11-17T00:00:00Z',NULL)", [&root])?;
         Ok(())
     }).unwrap();
-    let mut route = p.legacy_route();
+    let mut route = match engine {
+        EngineKind::Claude => p.legacy_route(),
+        EngineKind::OpenCode => p.native_writer_route(),
+        _ => p.route(),
+    };
     route.launch.args = vec!["mcp-host".into()];
     let d = h
         .dispatch(
@@ -10932,14 +11204,22 @@ async fn optional_external_failures_withhold_only_that_server() {
         ]);
         let failed:i64 = db.query_row("SELECT count(*) FROM runtime_events WHERE type='NATIVE_SESSION_START_FAILED'",[],|r|r.get(0))?;
         assert_eq!(failed, 0);
+        let offered: String = db.query_row("SELECT payload_json FROM runtime_events
+            WHERE task_id='t' AND type='NATIVE_EXTERNAL_MCP_OFFERED'",[], |r|r.get(0))?;
+        assert_eq!(serde_json::from_str::<Value>(&offered).unwrap()["servers"],
+            json!([{"server":"fixture","tools":2}]));
         let notes = db.prepare("SELECT update_json FROM host_updates WHERE session_id='host' ORDER BY seq")?
             .query_map([],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-        for server in ["guarded","exits"] {
+        assert!(notes.iter().all(|note| !note.contains(PRIVATE_DETAIL)));
+        for (server, reason) in [
+            ("guarded", "protected_path_refused"),
+            ("exits", "server_exited_before_session: <redacted>"),
+        ] {
             assert!(notes.iter().any(|n| {
                 let v:Value = serde_json::from_str(n).unwrap();
                 v["status"]=="failed" && v["title"].as_str().is_some_and(|t|
-                    t.contains(&format!("External MCP server {server} was not attached")))
-            }), "{server}: {notes:?}");
+                    t.contains(&format!("External MCP server {server} was not attached ({reason})")))
+            }), "missing {server} withholding note on {engine:?}");
         }
         Ok(())
     }).unwrap();
@@ -10952,6 +11232,7 @@ async fn optional_external_failures_withhold_only_that_server() {
             .to_string_lossy()
             .starts_with("external-runtime-")));
     close(h).await;
+    println!("{engine:?}: retained offer; peer connected and listed the surviving server; refusal was redacted");
 }
 
 /// `"containment": "none"` as the registry default: the owner-configured server
@@ -11465,9 +11746,9 @@ async fn reopened_synthesis_feedback() -> bool {
                         cortex_core::lifecycle::reconciliation::submit_synthesis_tx(
                             db, "retry", &stale
                         ),
-                        Err(cortex_core::CoreError::Refused(
-                            "synthesis_gaps_undisclosed"
-                        ))
+                        Err(cortex_core::CoreError::SynthesisCheckNames {
+                            code: "synthesis_gaps_undisclosed", missing, unknown,
+                        }) if missing == [current] && unknown == [old]
                     ));
                     Ok(())
                 })
@@ -11484,6 +11765,7 @@ async fn reopened_synthesis_feedback() -> bool {
                             "__fixture_expect":{"/result/isError":true,
                                 "/result/structuredContent/code":"synthesis_gaps_undisclosed",
                                 "/result/structuredContent/required_not_verified":[current],
+                                "/result/structuredContent/unrecognized_not_verified":[old],
                                 "/result/structuredContent/recorded":false}
                         })
                     ))
@@ -12099,6 +12381,104 @@ async fn verification_drift_blocks_the_pass() {
     close(h).await;
 }
 
+async fn shared_file_proposals_reach_the_active_writer_over_mcp() {
+    use sha2::{Digest, Sha256};
+    let p = Project::new();
+    let host = p.host().await;
+    let owner = host.create("t".into(), "Shared file fixture".into(), "owner".into()).await.unwrap();
+    let store = p.store();
+    std::fs::write(p.0.join("shared.txt"), "shared original\n").unwrap();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        for (node, assignment, scope) in [
+            ("writer", "holder", json!(["shared.txt"])),
+            ("proposer", "sender", json!(["shared.txt", "independent.txt"])),
+        ] {
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,?,'worker-backend-dev','Edit fixture','[]',?,'execution','running',?,NULL)",
+                (node, scope.to_string(), assignment))?;
+        }
+        cortex_core::lifecycle::event_tx(db, "t", "SHARED_FILE_PROPOSAL_SCOPE", json!({
+            "revision":1,"node":"proposer","assignment_ref":"sender",
+            "files":[{"path":"shared.txt","holder_assignment":"holder"}]
+        }))?;
+        cortex_core::access::switch_tx(db,"t","development","fixture","acp_set_mode")?;
+        Ok(())
+    }).unwrap();
+    let mut route = p.legacy_route();
+    let account = p.0.join("fixture-account");
+    std::fs::create_dir(&account).unwrap();
+    route.launch.credential_directory = account;
+    route.deadline = Duration::from_secs(8);
+    let holder = host.dispatch("t".into(), owner.clone(), SessionRole::Worker { assignment:"holder".into() }, route.clone()).await.unwrap();
+    let sender = host.dispatch("t".into(), owner.clone(), SessionRole::Worker { assignment:"sender".into() }, route.clone()).await.unwrap();
+
+    async fn check(driver: &workspace_service::native_sessions::SessionDriver, tool: &str, arguments: Value, expect: Value) {
+        let prompt = format!("call:{}", json!({"name":tool,"arguments":arguments,"__fixture_expect":expect}));
+        let turn = tokio::time::timeout(Duration::from_secs(12), driver.prompt(&prompt)).await
+            .unwrap_or_else(|_| panic!("{tool} did not settle"))
+            .unwrap_or_else(|e| panic!("{tool}: {e:?}"));
+        assert_eq!(turn.stop_reason, "end_turn");
+    }
+
+    let edit = "Replace the first line with 'shared changed'.";
+    check(&sender, "shared_file_coordination",
+        json!({"action":"propose_edit","path":"shared.txt","edit":edit,"request_key":"propose"}),
+        json!({"/result/structuredContent/status":"proposed"})).await;
+    let proposal_id = store.read(|db| Ok(db.query_row(
+        "SELECT json_extract(payload_json,'$.proposal_id') FROM runtime_events WHERE task_id='t' AND type='SHARED_FILE_EDIT_PROPOSED'",
+        [], |row| row.get::<_, String>(0))?)).unwrap();
+    check(&holder, "project_read", json!({"path":"shared.txt","line_numbers":false}),
+        json!({"/result/structuredContent/shared_file_proposal_ids/0":proposal_id})).await;
+    check(&holder, "shared_file_coordination", json!({"action":"proposals"}),
+        json!({"/result/structuredContent/proposals/0/proposal_id":proposal_id,"/result/structuredContent/proposals/0/edit":edit})).await;
+    check(&holder, "shared_file_coordination", json!({"action":"take_responsibility","proposal_id":proposal_id,"request_key":"take"}),
+        json!({"/result/structuredContent/status":"responsibility_taken"})).await;
+    check(&sender, "shared_file_coordination", json!({"action":"proposals"}),
+        json!({"/result/structuredContent/proposals/0/status":"responsibility_taken"})).await;
+    check(&sender, "project_write",
+        json!({"path":"shared.txt","content":"unauthorized","expected_sha256":format!("{:x}", Sha256::digest(b"shared original\n")),"request_key":"shared-write"}),
+        json!({"/result/structuredContent/code":"shared_file_proposal_only"})).await;
+    check(&sender, "project_write",
+        json!({"path":"independent.txt","content":"independent edit\n","expected_sha256":"absent","request_key":"independent-write"}),
+        json!({"/result/structuredContent/outcome":"written"})).await;
+    assert_eq!(std::fs::read_to_string(p.0.join("independent.txt")).unwrap(), "independent edit\n");
+    assert_eq!(std::fs::read_to_string(p.0.join("shared.txt")).unwrap(), "shared original\n");
+    check(&holder, "project_write",
+        json!({"path":"shared.txt","content":"shared changed\n","expected_sha256":format!("{:x}", Sha256::digest(b"shared original\n")),"request_key":"holder-write"}),
+        json!({"/result/structuredContent/outcome":"written"})).await;
+    assert_eq!(std::fs::read_to_string(p.0.join("shared.txt")).unwrap(), "shared changed\n");
+    holder.shutdown().await.unwrap();
+    check(&sender, "shared_file_coordination",
+        json!({"action":"propose_edit","path":"shared.txt","edit":"Retain this pending change.","request_key":"after-holder"}),
+        json!({"/result/structuredContent/status":"coordinator_pending"})).await;
+    sender.shutdown().await.unwrap();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='RECONCILING' WHERE task_id='t'", [])?;
+        Ok(())
+    }).unwrap();
+    drop(store);
+    println!("Both workers settled after observing exact proposal delivery and scoped writes.");
+    let coord = tokio::time::timeout(Duration::from_secs(12),
+        host.dispatch("t".into(), owner, SessionRole::Coordinator, route))
+        .await.expect("coordinator launch did not settle").unwrap();
+    let prompt = format!("call:{}", json!({"name":"shared_file_coordination",
+        "arguments":{"action":"proposals"},"__fixture_capture_reply":true}));
+    let captured = p.0.join(".cortex-dev/fixture-tool-reply.json");
+    let turn = tokio::time::timeout(Duration::from_secs(12), coord.prompt(&prompt)).await;
+    let reply: Value = serde_json::from_slice(
+        &std::fs::read(captured).unwrap_or_else(|e| panic!("no coordinator relay reply ({e}); turn: {turn:?}")),
+    ).unwrap();
+    assert_eq!(turn.unwrap().unwrap().stop_reason, "end_turn", "{reply}");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let pending = &reply["result"]["structuredContent"]["proposals"][0];
+    assert_eq!(pending["edit"], "Retain this pending change.", "{reply}");
+    assert_eq!(pending["holder_assignment_ref"], "holder", "{reply}");
+    tokio::time::timeout(Duration::from_secs(12), coord.shutdown())
+        .await.expect("coordinator shutdown did not settle").unwrap();
+    tokio::time::timeout(Duration::from_secs(12), close(host))
+        .await.expect("host teardown did not settle");
+}
+
 #[cfg(feature = "test-observations")]
 async fn native_read_overlap_timing() {
     use std::sync::{Arc, Condvar, Mutex};
@@ -12429,6 +12809,152 @@ async fn pipelined_native_read_calls() {
     println!("native fake ACP worker: five separate MCP IDs, ordered batch, denied private reads and preflight isolation ({} ms)", started.elapsed().as_millis());
     worker.shutdown().await.unwrap();
     close(host).await;
+}
+
+/// A real socket disconnect while a service command is held by launch admission.
+async fn admission_caller_loss() {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+    use workspace_service::native_sessions::SessionDriver;
+    async fn checked(driver: &SessionDriver, name: &str, args: Value, expect: Value) {
+        let prompt = format!("call:{}", json!({"name":name,"arguments":args,
+            "__fixture_expect":expect}));
+        assert_eq!(driver.prompt(&prompt).await.unwrap().stop_reason, "end_turn");
+    }
+    let p = Project::new();
+    let host = p.host().await;
+    let owner = host.create("t".into(), "Command caller loss".into(), "owner".into()).await.unwrap();
+    let store = p.store();
+    store.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Run fixture','[]','[\"**\"]','execution','running','a',NULL)", [])?;
+        cortex_core::access::switch_tx(db, "t", "auto", "fixture-auto", "acp_set_mode")
+    }).unwrap();
+    let mut route = p.legacy_route();
+    route.deadline = Duration::from_secs(30);
+    let worker = host.dispatch("t".into(), owner,
+        SessionRole::Worker { assignment: "a".into() }, route).await.unwrap();
+    std::fs::write(p.0.join("fixture.sh"), "echo fixture\n").unwrap();
+    let private = format!("admission.{}", std::process::id());
+    assert_eq!(std::env::var("CORTEX_RESOURCE_NAMESPACE").unwrap(), private);
+    let lock = SocketAddr::from_abstract_name(format!(
+        "cortex.resource.v1.{}.{private}.command.launch", unsafe { libc::geteuid() }
+    )).unwrap();
+    let hold = UnixDatagram::bind_addr(&lock).unwrap();
+
+    // A genuine direct search of a shell file still starts with the startup cycle occupied.
+    checked(&worker, "command_run",
+        json!({"argv":["rg","-n","fixture","fixture.sh"],"request_key":"light-rg"}),
+        json!({"/result/structuredContent/exit_code":0,
+            "/result/structuredContent/output":"1:echo fixture\n"})).await;
+    let processes = || store.read(|db| Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_COMMAND_PROCESS'",
+        [], |row| row.get::<_, i64>(0),
+    )?)).unwrap();
+    let after_rg = processes();
+    assert_eq!(after_rg, 1);
+    println!("Direct rg completed while the isolated startup cycle was occupied");
+
+    let lost = call("__fixture_pipelined_calls", json!({
+        "disconnect_during_admission":true,
+        "calls":[
+            {"id":"admitted","tool":"command_run","arguments":{
+                "argv":["/usr/bin/touch","abandoned-effect"],"request_key":"abandoned"},
+                "expect":{}},
+            {"id":"read-during-admission","tool":"project_read","arguments":{
+                "path":"fixture.sh","line_numbers":false},
+                "expect":{"/result/structuredContent/content":"echo fixture\n"}}
+        ]
+    }));
+    let ready = async {
+        loop {
+            let waiting = store.read(|db| Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id='t'
+                 AND type='NATIVE_RESOURCE_WAITING' AND json_extract(payload_json,'$.reason')='command_launch_cycle')",
+                [], |row| row.get::<_, bool>(0),
+            )?)).unwrap();
+            if waiting { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!p.0.join("abandoned-effect").exists());
+        std::fs::write(p.0.join("admission-disconnect-now"), "close").unwrap();
+    };
+    {
+        let prompt = worker.prompt(&lost);
+        tokio::pin!(prompt);
+        tokio::select! {
+            result = &mut prompt => panic!("peer ended before the admission wait: {:?}",
+                result.as_ref().map(|turn| turn.stop_reason.as_str()).map_err(|error| error.code())),
+            result = tokio::time::timeout(Duration::from_secs(8), ready) => {
+                result.expect("no command_launch_cycle event for the queued request");
+            }
+        }
+        assert_eq!(prompt.await.unwrap().stop_reason, "end_turn");
+    }
+    drop(hold);
+
+    let receipt = |key: &str| store.read(|db| {
+        let raw: String = db.query_row(
+            "SELECT result_json FROM runtime_requests WHERE request_key=? AND operation='outside_command'",
+            [format!("{key}.host")], |row| row.get(0),
+        )?;
+        let saved: Value = serde_json::from_str(&raw)?;
+        Ok(saved["reply"].get("structuredContent").cloned().unwrap_or(saved))
+    }).unwrap();
+    let abandoned = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let value = receipt("abandoned");
+            if value["settled"] == true { break value; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(!p.0.join("abandoned-effect").exists(), "caller disappeared but payload ran");
+    assert_eq!(processes(), after_rg);
+    assert_eq!(abandoned["launched"], false);
+    assert_eq!(abandoned["failure"], "command_not_started");
+    assert_eq!(abandoned["cause"], "command_cancelled_before_start");
+    println!("Wire disconnect: genuine admission wait and independent read, not-started receipt, no process or payload effect after pressure cleared");
+
+    let live = json!({"argv":["/bin/sh","-ec",
+        "printf x >> running-count; while [ ! -f release-live ]; do sleep 0.05; done"],
+        "request_key":"live","timeout_seconds":20,"allow_wait":true});
+    checked(&worker, "command_run", live.clone(), json!({
+        "/result/structuredContent/state":"running","/result/structuredContent/wait_supported":true
+    })).await;
+    let pending = receipt("live");
+    let reference = pending["tool_call_ref"].as_str().unwrap();
+    assert_eq!(pending["handle"]["reference"], reference);
+    assert_eq!(std::fs::read_to_string(p.0.join("running-count")).unwrap(), "x");
+    checked(&worker, "command_run", live, json!({
+        "/result/structuredContent/state":"running","/result/structuredContent/tool_call_ref":reference
+    })).await;
+    std::fs::write(p.0.join("release-live"), "finish").unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while receipt("live")["settled"] != true {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    checked(&worker, "command_wait", json!({"tool_call_ref":reference,"request_key":"observe-live"}),
+        json!({"/result/structuredContent/tool_call_ref":reference,
+            "/result/structuredContent/state":"exited","/result/structuredContent/exit_code":0})).await;
+    checked(&worker, "command_status", json!({"tool_call_ref":reference}),
+        json!({"/result/structuredContent/tool_call_ref":reference,
+            "/result/structuredContent/settled":true,"/result/structuredContent/exit_code":0})).await;
+    let wait_events: i64 = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='WORKER_WAIT_CHANGED'
+             AND json_extract(payload_json,'$.tool_call_ref')=?",
+            [reference],
+            |row| row.get(0),
+        )?)
+    }).unwrap();
+    assert_eq!(wait_events, 0, "an already settled command does not create a wait");
+    assert_eq!(processes(), after_rg + 1);
+    assert_eq!(std::fs::read_to_string(p.0.join("running-count")).unwrap(), "x");
+    assert!(!p.0.join("abandoned-effect").exists());
+    worker.shutdown().await.unwrap();
+    close(host).await;
+    println!("Healthy admission: direct rg on a shell file, one live payload with its exact pending and terminal receipt after relay close and repeated key");
 }
 
 /// Recovery reads, preflight, directory/delete/skill-link effects and the
@@ -14141,6 +14667,10 @@ fn main() {
     }
     // A contained server that refuses to start after its own startup checks.
     if std::env::args().nth(1).as_deref() == Some("external-exit") {
+        eprintln!(
+            "endpoint refused: {}",
+            std::env::var("EXIT_PRIVATE_DETAIL").unwrap()
+        );
         std::fs::write(std::env::var("EXIT_MARKER").unwrap(), "exited").unwrap();
         std::process::exit(3);
     }
@@ -14150,6 +14680,13 @@ fn main() {
     {
         peer::main();
         return;
+    }
+    if mode == "bundled-mcp-restart" {
+        bundled_mcp_restart::run();
+        return;
+    }
+    if mode == "admission-caller-loss" {
+        std::env::set_var("CORTEX_RESOURCE_NAMESPACE", format!("admission.{}", std::process::id()));
     }
     let _askpass_runtime = short_askpass_runtime();
     let containment = matches!(
@@ -14311,6 +14848,11 @@ fn main() {
                 .expect("outside command consent acceptance exceeded deadline");
             return;
         }
+        if mode == "admission-caller-loss" {
+            tokio::time::timeout(Duration::from_secs(40), admission_caller_loss())
+                .await.expect("admission caller-loss scenario exceeded deadline");
+            return;
+        }
         if mode == "pipelined-native-reads" {
             tokio::time::timeout(Duration::from_secs(20), pipelined_native_read_calls())
                 .await.expect("pipelined native reads exceeded deadline");
@@ -14470,6 +15012,15 @@ fn main() {
             println!("uncontained external MCP offered identically to Codex and Claude passed");
             return;
         }
+        if mode == "external-mcp-handoff" {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                optional_external_failures_withhold_only_that_server(),
+            )
+            .await
+            .expect("external MCP handoff exceeded deadline");
+            return;
+        }
         if mode == "external-worker-grants" {
             tokio::time::timeout(Duration::from_secs(90), configured_external_worker_grants())
                 .await
@@ -14515,11 +15066,40 @@ fn main() {
             println!("engine mode and native permission scenarios passed");
             return;
         }
+        if mode == "mcp-transport-and-git-context" {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                project_git_diff_before_first_commit().await;
+                println!("project_git diff before first commit passed");
+                initialized_cortex_transport_loss_ends_the_turn().await;
+                println!("initialized Cortex transport loss classification passed");
+                project_read_accepts_both_returned_continuation_columns().await;
+                println!("ordinary and split-line project_read continuation passed");
+            })
+            .await.expect("focused MCP regression scenarios exceeded deadline");
+            return;
+        }
+        if mode == "shared-file-proposals" {
+            tokio::time::timeout(Duration::from_secs(100), shared_file_proposals_reach_the_active_writer_over_mcp())
+                .await.expect("shared-file proposal regression exceeded deadline");
+            println!("Shared-file proposals reached the active scoped writer and unresolved input reached the coordinator.");
+            return;
+        }
         if mode == "project-command-tools" {
             tokio::time::timeout(Duration::from_secs(90), channel_source_project_and_commands())
                 .await
                 .expect("project and command tool scenarios exceeded deadline");
             println!("project and command tool scenarios passed");
+            return;
+        }
+        if matches!(mode.as_str(), "reviewer-capsule" | "reviewer-capsule-baseline") {
+            tokio::time::timeout(Duration::from_secs(60), reviewer_capsule_recovery(mode == "reviewer-capsule-baseline"))
+                .await.expect("reviewer capsule recovery exceeded deadline");
+            return;
+        }
+        if mode == "review-read-budget" {
+            tokio::time::timeout(Duration::from_secs(90), review_read_budget_continues_on_the_same_channel())
+                .await.expect("review read budget exceeded deadline");
+            println!("Review read budget preserved coverage across 2,002 file pages on one channel");
             return;
         }
         if mode == "review-coverage" {
@@ -14583,6 +15163,9 @@ fn main() {
         let mut not_passed: Vec<&'static str> = Vec::new();
         tokio::time::timeout(Duration::from_secs(900), async {
             run_group!("project-basics", {
+            run_case!(project_git_diff_before_first_commit(), 30);
+            run_case!(initialized_cortex_transport_loss_ends_the_turn(), 30);
+            run_case!(project_read_accepts_both_returned_continuation_columns(), 30);
             run_case!(channel_source_project_and_commands(), 90);
             run_case!(attachments_reach_the_engine_as_readable_blocks());
             run_case!(host_access_requires_owner_only_when_mode_requires_it());
@@ -14612,6 +15195,7 @@ fn main() {
             run_case!(project_skills_read_through_the_channel());
             run_case!(skill_delivery_receipts_bind_exact_responses_and_attempts());
             run_case!(recovery_project_operations_and_structured_tool_errors());
+            run_case!(reviewer_capsule_recovery(false));
             run_case!(read_batch_original_size_and_image_delivery());
             });
             run_group!("lifecycle-controls", {
@@ -14671,6 +15255,7 @@ fn main() {
         "sudo-host-route",
         "real-sudo-prompt-cancel",
         "project-command-tools",
+        "admission-caller-loss",
         "outside-command-consent",
         "broker-command-acceptance",
         "managed-command-acceptance",

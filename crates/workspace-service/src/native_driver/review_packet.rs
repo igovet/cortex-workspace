@@ -21,6 +21,26 @@ struct Observation {
 
 impl Observation {
     fn draft(&self, db: &Connection, task: &str, node: &str) -> CoreResult<Value> {
+        if let Some(mut packet) = lifecycle::outcome_review::packet(db, task, node, &self.hashes)? {
+            if let Some(files) = packet["changed_files"]["files"].as_array_mut() {
+                for file in files {
+                    if file["path"].as_str().and_then(|path| self.evidence.task_files.get(path))
+                        .is_some_and(|state| state == "absent")
+                    {
+                        file["change"] = json!("deleted");
+                    }
+                }
+            }
+            let excluded: Vec<_> = packet["read_scope"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str)
+                .filter(|path| native_project::safe(path).is_err() || native_project::protected(&self.root, path).is_some())
+                .map(str::to_owned)
+                .collect();
+            packet["read_scope_covers_change"] = json!(excluded.is_empty());
+            packet["outside_read_scope"] = json!(excluded);
+            review_reading(db, task, node, &mut packet)?;
+            return Ok(packet);
+        }
         let mut packet = lifecycle::reconciliation::review_packet_tx(
             db,
             task,
@@ -143,7 +163,8 @@ fn active(
     let running: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_nodes n JOIN runtime_tasks t USING(task_id)
          WHERE n.task_id=? AND t.revision=? AND n.revision=t.revision AND n.node_id=?
-           AND n.assignment_ref=? AND n.stage='review' AND n.status='running' AND t.state='REVIEWING'
+           AND n.assignment_ref=? AND n.status='running'
+           AND ((n.stage='review' AND t.state='REVIEWING') OR (n.stage='outcome_review' AND t.state='EXECUTING'))
            AND NOT EXISTS(SELECT 1 FROM delegation_provisioning p
                WHERE p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref))",
         (task, revision, node, assignment),
@@ -151,7 +172,8 @@ fn active(
     )?;
     Ok(running
         && !lifecycle::automatic::held(db, task)?
-        && scheduler::policy::review_writer_tx(db, task)?.is_none())
+        && (lifecycle::outcome_review::scoped_assignment(db, task, assignment)?
+            || scheduler::policy::review_writer_tx(db, task)?.is_none()))
 }
 
 fn recorded(db: &Connection, task: &str, assignment: &str) -> CoreResult<Option<Value>> {
@@ -184,11 +206,11 @@ impl NativeHost {
             node.to_owned(),
             assignment.to_owned(),
         );
-        let Some(existing) = recv(self.executor.read(move |db| {
+        let Some((existing, scoped)) = recv(self.executor.read(move |db| {
             if !active(db, &t, &o, revision, &n, &a)? {
                 return Ok(None);
             }
-            Ok(Some(recorded(db, &t, &a)?))
+            Ok(Some((recorded(db, &t, &a)?, lifecycle::outcome_review::queued(db, &t, &n)?)))
         })?)
         .await?
         else {
@@ -201,13 +223,24 @@ impl NativeHost {
 
         let checkout = self.execution_checkout(task, owner).await?;
         let root = checkout.path().to_owned();
-        let (mut evidence, manifest, hashes) =
+        let (mut evidence, manifest, hashes) = if let Some(scoped) = scoped {
+            let paths = serde_json::from_value(scoped["paths"].clone())?;
+            let root = root.clone();
+            let states = tokio::task::spawn_blocking(move || native_change_set::identify(&root, paths))
+                .await.map_err(|_| CoreError::Refused("native_effect_unavailable"))?;
+            let hashes = states.iter().filter_map(|(path, state)| {
+                let (_, digest) = state.strip_prefix("file:")?.split_once(':')?;
+                Some((path.clone(), digest.to_owned()))
+            }).collect();
+            (completion::EvidenceSnapshot { task_files:states, ..Default::default() }, None, hashes)
+        } else {
             match native_effects::observe_review_manifest(root.clone()).await {
                 Err(error) if error.code() == "project_unobservable_changed_while_reading" => {
                     return Ok(None)
                 }
                 observation => observation?,
-            };
+            }
+        };
         evidence.checkout_evidence = checkout.evidence(owner.epoch);
         let observation = Observation {
             root,
@@ -298,7 +331,10 @@ impl NativeHost {
                     .unwrap_or(Value::Null);
                 let risk =
                     cortex_core::strategy::review_strategy(db, &t, &mut packet, required_bytes)?;
-                completion::mark_reviewed_before(db, &t, &a, &mut packet)?;
+                let scoped = lifecycle::outcome_review::scoped_assignment(db, &t, &a)?;
+                if !scoped {
+                    completion::mark_reviewed_before(db, &t, &a, &mut packet)?;
+                }
                 // Read only inode metadata here. Any changed path invalidates the
                 // draft, and the next advance iteration samples current content.
                 if !scope.iter().all(|(path, version)| {
@@ -310,7 +346,9 @@ impl NativeHost {
                 let event = json!({"assignment_ref":a,"node":n,"packet":packet,"binding":binding});
                 guard.check(&event)?;
                 lifecycle::event_tx(db, &t, "REVIEW_PACKET", event)?;
-                review::escalate_for_observed_risk_tx(db, &t, risk)?;
+                if !scoped {
+                    review::escalate_for_observed_risk_tx(db, &t, risk)?;
+                }
                 completion::start_review_tx(db, &t, &a, &observation.evidence)?;
                 Ok(Some(packet))
             })

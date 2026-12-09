@@ -1743,7 +1743,7 @@ fn recover_task_tx(
             release_observation='termination_unconfirmed',updated_at=? WHERE task_id=? AND state!='released'",
             (cortex_core::now(),&task))?;
     let delivery_unknown = waits::active_delivery_unknown_tx(db, task)?;
-    waits::recover_deliveries_tx(db, &task)?;
+    waits::recover_session_waits_tx(db, &task)?;
     for mut w in waits::projection_tx(db, &task)? {
         // A wait an earlier restart already marked lost is not re-recorded.
         if matches!(w["status"].as_str(), Some("open" | "ready"))
@@ -3099,6 +3099,174 @@ done
     #[tokio::test(flavor = "multi_thread")]
     async fn restart_unregistered_worker_ignores_an_excluded_unreadable_neighbor() {
         restart_unregistered_worker(false, true).await;
+    }
+
+    // Exercise the runtime stop and a fresh startup against one disposable store.
+    // The snapshots model the durable writer commit immediately before delivery;
+    // no adapter, owner store or host command is needed to reproduce this window.
+    #[tokio::test]
+    async fn restart_recovers_claimed_command_waits_without_answer_replan() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("command-wait-restart-{}", crate::identity().unwrap()));
+        std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let _scratch = Scratch(path.clone());
+        let open = || {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                Arc::new(Runtime::open(&path, "project", Arc::new(UnqualifiedRoutes)).unwrap())
+            })
+        };
+        let runtime = open().await.unwrap();
+        runtime
+            .host
+            .executor
+            .publication(|store| {
+                for task in ["unknown", "exited", "ready", "open", "answer", "ordinary"] {
+                    cortex_core::lifecycle::TaskMachine::new(store)
+                        .create(task, "Restart fixture", "owner")?;
+                    store.write(|db| {
+                        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id=?", [task])?;
+                        lifecycle::event_tx(db, task, "NATIVE_TASK_ADOPTED", json!({"execution_host":"rust"}))?;
+                        let (assignment, attempt, channel) =
+                            (format!("{task}-assignment"), format!("{task}-attempt"), format!("{task}-channel"));
+                        db.execute("INSERT INTO runtime_nodes VALUES (?,1,'work','worker-backend-dev','Work','[]','[]','execution','running',?,NULL)",
+                            (task, &assignment))?;
+                        db.execute("INSERT INTO delegation_provisioning
+                            (idempotency_key,task_id,attempt_id,role_id,step,status,channel_id,engine_session_ref,owner_epoch,created_at,updated_at)
+                            VALUES (?,?,?,'worker-backend-dev','ready','ready',?,'wire',1,'now','now')",
+                            (&assignment, task, &attempt, &channel))?;
+                        db.execute("INSERT INTO trusted_channels
+                            (channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
+                            VALUES (?,'fixture',?,'thread','worker',?,?,1,'now')",
+                            (&channel, task, &assignment, &attempt))?;
+                        if task == "ordinary" {
+                            return Ok(());
+                        }
+                        if task == "answer" {
+                            let form = waits::QuestionForm {
+                                question: "Which output?".into(), description: None,
+                                options: vec![json!("Short"), json!("Long")],
+                            };
+                            let question = waits::request_tx_bound(db, task, &channel, "ask", &[form])?;
+                            assert!(waits::answer_tx(db, task, question["question_id"].as_str().unwrap(), "Short", "text", Some("wire"))?);
+                        } else {
+                            let reference = format!("{task}-command");
+                            db.execute("INSERT INTO runtime_requests VALUES (?,'launch',?,'command_run','fixture',?)",
+                                (task, &channel, json!({"tool_call_ref":reference,"complete":false,"settled":false}).to_string()))?;
+                            let identity = cortex_core::channels::Identity {
+                                task: task.into(), attempt: attempt.clone(), principal: "thread".into(),
+                                epoch: 1, role: "worker".into(), profile: Some("worker-backend-dev".into()),
+                                stage: Some("execution".into()), read_only: false,
+                                assignment: Some(assignment.clone()), session: Some("wire".into()),
+                            };
+                            assert_eq!(waits::request_command_tx(db, &identity, &channel, "wire", &reference, "wait")?["state"], "waiting");
+                            if matches!(task, "exited" | "ready") {
+                                db.execute("UPDATE runtime_requests SET result_json=? WHERE task_id=? AND request_key='launch'",
+                                    (json!({"tool_call_ref":reference,"complete":true,"settled":true,"exit_code":7}).to_string(), task))?;
+                            } else {
+                                // Process absence is provable after boot changes, not its exit or effects.
+                                lifecycle::event_tx(db, task, "NATIVE_COMMAND_PROCESS",
+                                    json!({"ref":reference,"process_identity":{
+                                        "boot_id":"00000000-0000-0000-0000-000000000001","pid":4242,
+                                        "group":4242,"start_ticks":12345
+                                    }}))?;
+                            }
+                            if task == "open" {
+                                return Ok(());
+                            }
+                            let mut wait = waits::current_tx(db, task, &assignment)?.unwrap();
+                            waits::refresh_command_tx(db, &mut wait, true)?;
+                            if task == "ready" {
+                                assert_eq!(wait["status"], "ready");
+                                return Ok(());
+                            }
+                        }
+                        let claimed = waits::claim_tx(db, task, &assignment, "wire")?.expect(task);
+                        assert_eq!(claimed["wait"]["status"], "resuming");
+                        assert_eq!(claimed["wait"]["question_id"].is_null(), task != "answer");
+                        assert_eq!(claimed["wait"]["answer_ref"].is_null(), task != "answer");
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap().await.unwrap().unwrap();
+        runtime.shutdown().await;
+        drop(runtime);
+
+        let replacement = open().await.unwrap();
+        replacement.recover_fixture().await.unwrap();
+        replacement.shutdown().await;
+        replacement.host.executor.read(|db| {
+            for task in ["unknown", "exited", "ready", "open", "answer", "ordinary"] {
+                let waits = waits::projection_tx(db, task)?;
+                let answer_barrier: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='NATIVE_RECOVERY_REQUIRED'
+                        AND json_extract(payload_json,'$.reason')='native_answer_delivery_outcome_unknown')",
+                    [task], |row| row.get(0))?;
+                assert_eq!(answer_barrier, task == "answer", "{task}");
+                let revision = domain::task_tx(db, task)?.1;
+                assert_eq!(revision, 1, "{task}");
+                if task == "ordinary" {
+                    assert!(waits.is_empty());
+                } else {
+                    assert_eq!(waits.len(), 1);
+                    assert_eq!(waits[0]["status"], "orphaned");
+                    let claims: i64 = db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='WORKER_CONTINUATION_STARTED'",
+                        [task], |row| row.get(0))?;
+                    assert_eq!(claims, i64::from(!matches!(task, "open" | "ready")), "{task}: must not replay old delivery");
+                }
+                if task != "answer" {
+                    let resumed: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='NATIVE_RECOVERY_RESUMED'
+                            AND json_extract(payload_json,'$.restart_resume')=1
+                            AND json_extract(payload_json,'$.state')='EXECUTING'
+                            AND json_extract(payload_json,'$.revision')=1)",
+                        [task], |row| row.get(0))?;
+                    assert!(resumed, "{task}");
+                } else {
+                    assert_eq!(waits[0]["reason"], "answer_continuation_unconfirmed");
+                }
+                if matches!(task, "unknown" | "exited" | "ready" | "open") {
+                    let reference = format!("{task}-command");
+                    let reason = if matches!(task, "ready" | "open") {
+                        assert!(waits[0]["delivery_id"].is_null());
+                        "native_session_lost"
+                    } else {
+                        "command_continuation_interrupted"
+                    };
+                    assert_eq!(waits[0]["reason"], reason);
+                    assert_eq!(waits[0]["tool_call_ref"], reference);
+                    assert_eq!(waits[0]["command_outcome"]["tool_call_ref"], reference);
+                    let history = waits::command_wait_history(db, task, None)?;
+                    assert_eq!(history[0]["tool_call_ref"], reference);
+                    let observation = &history[0]["outcome"];
+                    if matches!(task, "unknown" | "open") {
+                        assert_eq!(observation["state"], "incomplete");
+                        assert_eq!(observation["complete"], false);
+                        assert!(observation["exit_code"].is_null());
+                        assert_eq!(observation["failure"], "outcome_not_recorded");
+                    } else {
+                        assert_eq!(observation["state"], "exited");
+                        assert_eq!(observation["exit_code"], 7);
+                    }
+                    assert_eq!(waits[0]["command_outcome"], *observation);
+                    let runs: i64 = db.query_row(
+                        "SELECT count(*) FROM runtime_requests WHERE task_id=? AND operation='command_run'",
+                        [task], |row| row.get(0))?;
+                    assert_eq!(runs, 1, "{task}: must not rerun command");
+                }
+            }
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
     }
 
     #[tokio::test]
