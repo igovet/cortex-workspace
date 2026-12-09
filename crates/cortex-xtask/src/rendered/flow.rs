@@ -419,7 +419,7 @@ impl J {
         let ok = needed.iter().all(|k| flag(&engine, k))
             && num(&engine, "scrollbar") == 11.0
             && flag(&engine, "fonts.bundledValid")
-            && ["sansCyrillic", "serifCyrillic", "monoCyrillic"]
+            && ["sansCyrillic", "monoCyrillic"]
                 .iter()
                 .all(|key| flag(&engine, &format!("fonts.{key}.valid")))
             && flag(&engine, "pageMenu")
@@ -561,8 +561,6 @@ pub(super) fn drive(j: &mut J) -> Res<()> {
         let observed = [
             "sansLatin",
             "sansCyrillic",
-            "serifLatin",
-            "serifCyrillic",
             "monoLatin",
             "monoCyrillic",
         ];

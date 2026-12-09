@@ -360,7 +360,7 @@ impl J {
                 && text(&facts, "font")
                     .split(',')
                     .next()
-                    .is_some_and(|face| face.trim_matches('"') == "JetBrains Mono")
+                    .is_some_and(|face| face.trim_matches('"') == "Workspace JetBrains Mono")
                 && num(&facts, "width") > 0.0
                 && num(&facts, "height") > 0.0
                 && text(&facts, "bg") == text(&facts, "renderer");

@@ -201,7 +201,7 @@ it("ships no remote capabilities, generic plugin or network escape", () => {
 it("bundles the design faces as files the closed CSP can load", async () => {
   const result: any = await build({root:fileURLToPath(new URL("..", import.meta.url)),build:{write:false},logLevel:"silent"});
   const names = result.output.filter((o: any) => o.type === "asset").map((o: any) => o.fileName as string);
-  for (const face of ["inter-latin-wght","inter-cyrillic-wght","charter_regular","noto-serif-cyrillic-wght","jetbrains-mono-latin-wght","jetbrains-mono-cyrillic-wght"])
+  for (const face of ["inter-latin-wght","inter-cyrillic-wght","jetbrains-mono-latin-wght","jetbrains-mono-cyrillic-wght"])
     expect(names.some((n: string) => n.includes(face) && n.endsWith(".woff2")), face).toBe(true);
   const css = result.output.find((o: any) => String(o.fileName).endsWith(".css")).source as string;
   expect(css).not.toMatch(/url\(["']?data:font|data:application\/font/);

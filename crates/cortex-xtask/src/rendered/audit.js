@@ -38,7 +38,7 @@ for (let n; (n = walker.nextNode());) {
   if (!t || !p || !seen(p) || ["SCRIPT", "STYLE"].includes(p.tagName)) continue;
   const first = css(p).fontFamily.split(",")[0].replace(/["']/g, "").trim();
   const prose = p.closest(".task-conversation :is(.ai, .rcard-b, .rcard-title, .dc-q)");
-  const group = prose && first !== "JetBrains Mono" ? proseFaces : faces;
+  const group = prose && first !== "Workspace JetBrains Mono" ? proseFaces : faces;
   group[first] = (group[first] ?? 0) + 1;
   if (/^[-‒–—―]{1,3}$/.test(t)) dashes.push(name(p));
 }

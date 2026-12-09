@@ -2,13 +2,10 @@
 async function measureWorkspaceType() {
   const designs = [
     { key: "sans", token: "--font", generic: "sans-serif",
-      system: ["Inter", "Segoe UI", "Noto Sans", "Helvetica Neue", "Arial"],
+      stack: ["Workspace Inter", "Workspace Noto Sans", "Inter", "Segoe UI", "Helvetica Neue", "Arial"],
       offline: ["Workspace Inter", "Workspace Noto Sans"] },
-    { key: "serif", token: "--serif", generic: "serif",
-      system: ["Charter", "Bitstream Charter", "Iowan Old Style", "Georgia", "Noto Serif"],
-      offline: ["Workspace Charter", "Workspace Noto Serif"] },
     { key: "mono", token: "--mono", generic: "monospace",
-      system: ["JetBrains Mono", "SFMono-Regular", "Menlo", "DejaVu Sans Mono"],
+      stack: ["Workspace JetBrains Mono", "JetBrains Mono", "SFMono-Regular", "Menlo", "DejaVu Sans Mono"],
       offline: ["Workspace JetBrains Mono"] },
   ];
   const samples = { Latin: "Cortex Workspace Rg", Cyrillic: "ПриветЖФДЩ" };
@@ -33,8 +30,6 @@ async function measureWorkspaceType() {
   const bundled = [
     ["Workspace Inter", "Latin", "Cyrillic"],
     ["Workspace Noto Sans", "Latin", "Cyrillic"],
-    ["Workspace Charter", "Latin"],
-    ["Workspace Noto Serif", "Latin", "Cyrillic"],
     ["Workspace JetBrains Mono", "Latin", "Cyrillic"],
   ];
   metrics.bundled = await Promise.all(bundled.map(async ([name, ...scripts]) => ({
@@ -50,30 +45,30 @@ async function measureWorkspaceType() {
   metrics.bundledValid = metrics.bundled.every(face =>
     face.scripts.every(script => script.loaded && script.distinguishable));
 
-  for (const { key, token, generic, system, offline } of designs) {
+  for (const { key, token, generic, stack, offline } of designs) {
     const actualStack = style.getPropertyValue(token).trim();
-    const expectedOrder = [...system, ...offline, generic];
+    const expectedOrder = [...stack, generic];
     const stackOrder = JSON.stringify(readStack(actualStack)) === JSON.stringify(expectedOrder);
-    const systemOnly = joined(system), offlineOnly = joined(offline);
+    const offlineOnly = joined(offline), systemOnly = joined(stack.filter(name => !offline.includes(name)));
     for (const [script, sample] of Object.entries(samples)) {
       const actual = measure(actualStack, sample);
-      const expected = measure(`${systemOnly}, ${offlineOnly}, ${generic}`, sample);
+      const expected = measure(`${joined(stack)}, ${generic}`, sample);
       const reference = measure(`${systemOnly}, ${generic}`, sample);
       let systemGlyphs = 0, bundledGlyphs = 0, indistinguishableGlyphs = 0;
       let selectionValid = true;
       for (const glyph of new Set([...sample].filter(c => !/\s/.test(c)))) {
-        // If both distinct sentinels paint the same metrics after the system
-        // prefix, a named system font supplied the glyph before fallback.
+        // Bundled faces lead the stack. If both distinct sentinels paint the
+        // same metrics after the bundled prefix, a bundled face supplied the glyph.
         const sentinels = [family("Workspace Inter"), family("Workspace JetBrains Mono"), "serif"];
         const bare = sentinels.map(s => measure(s, glyph));
         if (bare.every(m => same(m, bare[0]))) {
           indistinguishableGlyphs++;
           continue;
         }
-        const probes = sentinels.map(s => measure(`${systemOnly}, ${s}`, glyph));
-        const hasNamed = probes.every(m => same(m, probes[0]));
-        const expectedGlyph = hasNamed ? probes[0] : measure(`${offlineOnly}, ${generic}`, glyph);
-        if (hasNamed) systemGlyphs++; else bundledGlyphs++;
+        const probes = sentinels.map(s => measure(`${offlineOnly}, ${s}`, glyph));
+        const hasBundled = probes.every(m => same(m, probes[0]));
+        const expectedGlyph = hasBundled ? probes[0] : measure(`${systemOnly}, ${generic}`, glyph);
+        if (hasBundled) bundledGlyphs++; else systemGlyphs++;
         selectionValid &&= same(measure(actualStack, glyph), expectedGlyph);
       }
       const valid = stackOrder && same(actual, expected) && selectionValid && systemGlyphs + bundledGlyphs > 0;

@@ -18,7 +18,7 @@ pub(super) const WAYLAND_NAME: &str = "cw-full-wayland";
 const TITLEBAR_H: f64 = 44.0;
 const CHEVRON_MAX: f64 = 34.0;
 /// The first system face in the interface stack of Concept E.
-pub const DESIGN_FONT: &str = "Inter";
+pub const DESIGN_FONT: &str = "Workspace Inter";
 // What a dying process leaves on stderr, counted by name. Message bodies are never retained.
 const STDERR_MARKERS: [&str; 15] = [
     "panic",
@@ -189,8 +189,6 @@ pub fn judge(report: &Value) -> Vec<String> {
     for key in [
         "sansLatin",
         "sansCyrillic",
-        "serifLatin",
-        "serifCyrillic",
         "monoLatin",
         "monoCyrillic",
     ] {
@@ -200,13 +198,13 @@ pub fn judge(report: &Value) -> Vec<String> {
     }
     if faces
         .iter()
-        .any(|f| *f != DESIGN_FONT && *f != "JetBrains Mono")
+        .any(|f| *f != DESIGN_FONT && *f != "Workspace JetBrains Mono")
     {
         wrong.push("text_in_a_fallback_face".into());
     }
     if at(report, "fonts.proseFaces")
         .and_then(Value::as_obj)
-        .is_some_and(|faces| faces.iter().any(|(face, _)| face != "Charter"))
+        .is_some_and(|faces| faces.iter().any(|(face, _)| face != DESIGN_FONT))
     {
         wrong.push("conversation_prose_font_is_not_first".into());
     }
@@ -1598,7 +1596,7 @@ mod tests {
         parse(&format!(
             r#"{{"page":{{"theme":"dark","surface":"{theme_surface}","viewport":[1440,900],"html":"{theme_surface}","body":"{theme_surface}","root":"{theme_surface}","rootBox":{{"x":0,"y":0,"w":1440,"h":900}},"htmlBox":{{"x":0,"y":0,"w":1440,"h":900}},"bodyBox":{{"x":0,"y":0,"w":1440,"h":900}},"bodyMargin":"0px","scroll":[1440,900]}},
             "chrome":{{"barBox":{{"x":0,"y":0,"w":1440,"h":44}},"outside":[],"overlaps":[],"controls":8,"winGroups":1,"winButtons":3,"winHidden":false,"split":null}},
-            "fonts":{{"stack":"{font}","faces":{{"{font}":12}},"metrics":{{"bundledValid":true,"sansLatin":{{"valid":true}},"sansCyrillic":{{"valid":true}},"serifLatin":{{"valid":true}},"serifCyrillic":{{"valid":true}},"monoLatin":{{"valid":true}},"monoCyrillic":{{"valid":true}}}}}},
+            "fonts":{{"stack":"{font}","faces":{{"{font}":12}},"metrics":{{"bundledValid":true,"sansLatin":{{"valid":true}},"sansCyrillic":{{"valid":true}},"monoLatin":{{"valid":true}},"monoCyrillic":{{"valid":true}}}}}},
             "ui":{{"plainIcons":0,"userSelect":"text"}},"light":[],"native":[],"dashes":[],"clipped":[],"shadows":[]}}"#
         ))
         .unwrap()
@@ -1606,13 +1604,13 @@ mod tests {
 
     #[test]
     fn a_sound_screen_passes_and_every_broken_rule_is_named() {
-        assert!(judge(&report("Inter", "rgb(27, 26, 24)")).is_empty());
+        assert!(judge(&report(DESIGN_FONT, "rgb(27, 26, 24)")).is_empty());
         let wrong = judge(&report("Roboto Variable", "rgb(27, 26, 24)"));
         assert!(
             wrong.contains(&"design_font_not_first".to_string())
                 && wrong.contains(&"text_in_a_fallback_face".to_string())
         );
-        let mut broken = report("Inter", "rgb(27, 26, 24)");
+        let mut broken = report(DESIGN_FONT, "rgb(27, 26, 24)");
         broken.set("shadows", arr(vec![s("button")]));
         broken.set("dashes", arr(vec![s("span.x")]));
         let wrong = judge(&broken);
