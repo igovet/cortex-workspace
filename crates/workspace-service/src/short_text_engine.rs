@@ -340,6 +340,23 @@ async fn turn(
             .and_then(|mut f| f.write_all(if opencode { system.trim() } else { system }.as_bytes()))
             .map_err(|_| "no_private_directory")?;
     }
+    // Owner-set provider/model slots and request rate: a short text is a session too.
+    // It waits inside its own budget, then reports the busy reason like a start slot.
+    let slot_identity = (launch.engine.name(), model);
+    let _session_slot = tokio::time::timeout(
+        budget / 2,
+        crate::native_slots::admit_session(slot_identity.0, slot_identity.1, || None, |_| {}),
+    )
+    .await
+    .map_err(|_| "engine_start_busy")?
+    .map_err(|_| "resource_admission_unavailable")?;
+    tokio::time::timeout(
+        budget / 2,
+        crate::native_slots::admit_request(slot_identity.0, slot_identity.1),
+    )
+    .await
+    .map_err(|_| "engine_start_busy")?
+    .map_err(|_| "resource_admission_unavailable")?;
     let startup = engine_start_slot(budget).await?;
     let engine = Engine::launch_with_model_instructions(
         launch,

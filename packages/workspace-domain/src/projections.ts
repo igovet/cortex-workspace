@@ -21,9 +21,10 @@ const percent = (n: number | null) => n !== null && Number.isFinite(n) && n >= 0
 /** Only connected Codex and Claude rows; a percentage outside 0 to 100 is unknown, never clamped. Claude keeps each weekly window by itself. */
 export function weeklyUsage(rows: EngineUsageInput[]): EngineWeeklyUsage[] {
   return rows.flatMap(row => {
-    if (!row.connected || (row.engine !== "codex" && row.engine !== "claude")) return [];
-    const windows = row.windows?.filter(w => /^seven_day(_[a-z0-9]+)*$/.test(w.name)).map(w => ({ ...w, usedPercent: percent(w.usedPercent) }));
-    return [{ ...row, engine: row.engine, usedPercent: percent(row.usedPercent), window: "weekly" as const, ...(windows ? { windows } : {}) }];
+    if (!row.connected || (row.engine !== "codex" && row.engine !== "claude" && row.engine !== "openkodo")) return [];
+    if (row.engine === "openkodo" && !row.providerId) return [];
+    const windows = row.windows?.filter(w => row.engine === "openkodo" ? ["monthly", "five_hour", "seven_day"].includes(w.name) : /^seven_day(_[a-z0-9]+)*$/.test(w.name)).map(w => ({ ...w, usedPercent: percent(w.usedPercent) }));
+    return [{ ...row, engine: row.engine, usedPercent: percent(row.usedPercent), window: row.engine === "openkodo" ? "monthly" as const : "weekly" as const, ...(windows ? { windows } : {}) }];
   });
 }
 /** A short label for a description, for a place that needs one before a title exists. It is not a generated title. */

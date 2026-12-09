@@ -2,7 +2,7 @@ import { render } from "solid-js/web";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptyWorkspace, LOCAL_MACHINE_ID, type MachineConfig, type ModelAvailability, type WorkspaceCommand, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
-import { availabilityProblems, crossesMidnight, validTime, windowProblem, withRule } from "../src/availability-rules";
+import { availabilityProblems, crossesMidnight, parseLimit, validTime, windowProblem, withRule } from "../src/availability-rules";
 import { flush, projection, scriptedPort } from "./support";
 
 let dispose: (() => void) | undefined;
@@ -74,6 +74,43 @@ describe("availability rules", () => {
     doc = withRule(doc, "provider", "opencode/nexum", { window: null });
     expect(doc.rules).toEqual([{ scope: "model", target: "codex-acp/sol", window: { start: "22:00", end: "06:00" } }]);
     expect(availabilityProblems(withRule(doc, "model", "codex-acp/sol", { window: { start: "10:00", end: "10:00" } }))).toHaveLength(1);
+  });
+});
+
+describe("slot and request limits", () => {
+  it("default to unlimited, and a cleared limit leaves no rule behind", () => {
+    let doc: ModelAvailability = { rules: [] };
+    doc = withRule(doc, "provider", "opencode/openkodo", { maxSlots: 20 });
+    expect(doc.rules).toEqual([{ scope: "provider", target: "opencode/openkodo", maxSlots: 20 }]);
+    doc = withRule(doc, "provider", "opencode/openkodo", { rpm: 60, unlimited: true });
+    expect(doc.rules[0]).toEqual({ scope: "provider", target: "opencode/openkodo", unlimited: true, maxSlots: 20, rpm: 60 });
+    doc = withRule(doc, "provider", "opencode/openkodo", { maxSlots: null, rpm: null, unlimited: false });
+    expect(doc.rules).toEqual([]);
+  });
+  it("parses whole numbers from 1 and treats empty as unlimited", () => {
+    expect(parseLimit("", 100)).toEqual({ value: null });
+    expect(parseLimit(" 20 ", 100)).toEqual({ value: 20 });
+    for (const bad of ["0", "-1", "1.5", "abc", "101"]) expect(parseLimit(bad, 100).problem, bad).toBeTruthy();
+    expect(availabilityProblems({ rules: [{ scope: "provider", target: "codex-acp", maxSlots: 0 }] })).toHaveLength(1);
+  });
+  it("saves max slots and requests per minute from the provider and model rows and shows live use", async () => {
+    const s = await open(`${M}/orchestration/availability`, world(c => {
+      c.modelAvailability!.slots = [{ key: "provider:opencode/nexum", active: 20, waiting: 3, maxSlots: 20, rpm: null, requestsLastMinute: 0 }];
+      c.surfaces.model_availability = { rules: [{ scope: "provider", target: "opencode/nexum", maxSlots: 20 }] };
+    }));
+    expect(control<HTMLInputElement>("OpenCode · nexum: max slots")!.value).toBe("20");
+    expect(document.body.textContent).toContain("In use now: 20 of 20, 3 waiting.");
+    expect(control<HTMLInputElement>("Claude: max slots")!.value).toBe("");
+    const rpm = control<HTMLInputElement>("Claude: requests per minute")!;
+    rpm.value = "45";
+    rpm.dispatchEvent(new Event("change", { bubbles: true }));
+    await settled();
+    control("Save model availability on This machine")!.click();
+    await settled();
+    expect(last(s).value).toEqual({ rules: [
+      { scope: "provider", target: "claude-agent-acp", rpm: 45 },
+      { scope: "provider", target: "opencode/nexum", maxSlots: 20 },
+    ] });
   });
 });
 

@@ -332,6 +332,21 @@ describe("engine availability", () => {
   const bars = () => all(".sb-usage .um").map(b => b.textContent?.replace(/\s+/g, " ").trim());
   const limitRows = () => all(".urow").filter(r => !r.classList.contains("th")).map(r => r.textContent ?? "");
 
+  it("shows OpenKodo provider windows and unknown values alongside Codex", async () => {
+    const at = new Date().toISOString();
+    const s = reporting({ value: [{ engine: "openkodo", providerId: "kodo", connected: true, usedPercent: null, resetAt: null, observedAt: null, windows: [
+      { name: "five_hour", usedPercent: 30, resetAt: RESET, observedAt: at },
+      { name: "seven_day", usedPercent: 45, resetAt: RESET, observedAt: at },
+    ] }, codex(33, at)] });
+    await open(s, `/settings/machine/${LOCAL_MACHINE_ID}/connections`);
+    const rows = limitRows();
+    expect(rows.some(r => r.includes("OpenKodo (kodo)") && r.includes("Monthly plan") && r.includes("Not reported"))).toBe(true);
+    expect(rows.some(r => r.includes("5 hours") && r.includes("30% used"))).toBe(true);
+    expect(rows.some(r => r.includes("7 days") && r.includes("45% used"))).toBe(true);
+    expect(rows.some(r => r.includes("Codex") && r.includes("33% used"))).toBe(true);
+    expect($(".sb-usage")?.getAttribute("aria-label")).not.toContain("used this week");
+  });
+
   it("shows Claude's general weekly window and its Fable window separately everywhere", async () => {
     const at = new Date().toISOString();
     const s = reporting({ value: [claude(at, [{ name: "seven_day", usedPercent: 67 }, { name: "seven_day_fable", usedPercent: 2 }]), codex(33, at)] });

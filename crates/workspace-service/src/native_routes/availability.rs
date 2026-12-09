@@ -97,6 +97,22 @@ impl Window {
 pub(crate) struct Rule {
     pub unlimited: bool,
     pub window: Option<Window>,
+    /// Most concurrent model sessions on the target (`None`: unlimited).
+    pub max_slots: Option<u32>,
+    /// Most model requests a minute on the target (`None`: unlimited).
+    pub rpm: Option<u32>,
+}
+
+/// The concurrency and request-rate limits one target carries. `None` is unlimited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub max_slots: Option<u32>,
+    pub rpm: Option<u32>,
+}
+impl Limits {
+    pub(crate) fn is_unlimited(self) -> bool {
+        self.max_slots.is_none() && self.rpm.is_none()
+    }
 }
 
 /// The settings that apply to one exact model.
@@ -175,7 +191,18 @@ impl Availability {
                 ),
             };
             let unlimited = rule["unlimited"].as_bool().unwrap_or(false);
-            if !unlimited && window.is_none() {
+            let count = |name: &str, max: u64| -> CoreResult<Option<u32>> {
+                match &rule[name] {
+                    Value::Null => Ok(None),
+                    v => v
+                        .as_u64()
+                        .filter(|n| (1..=max).contains(n))
+                        .map(|n| Some(n as u32))
+                        .ok_or_else(invalid),
+                }
+            };
+            let (max_slots, rpm) = (count("maxSlots", 10_000)?, count("rpm", 100_000)?);
+            if !unlimited && window.is_none() && max_slots.is_none() && rpm.is_none() {
                 return Err(invalid());
             }
             let map = if scope == "provider" {
@@ -184,7 +211,15 @@ impl Availability {
                 &mut out.models
             };
             if map
-                .insert(target.to_owned(), Rule { unlimited, window })
+                .insert(
+                    target.to_owned(),
+                    Rule {
+                        unlimited,
+                        window,
+                        max_slots,
+                        rpm,
+                    },
+                )
                 .is_some()
             {
                 return Err(invalid());
@@ -206,6 +241,12 @@ impl Availability {
                     if let Some(w) = r.window {
                         rule["window"] = w.to_json();
                     }
+                    if let Some(n) = r.max_slots {
+                        rule["maxSlots"] = json!(n);
+                    }
+                    if let Some(n) = r.rpm {
+                        rule["rpm"] = json!(n);
+                    }
                     rule
                 })
                 .collect()
@@ -220,6 +261,33 @@ impl Availability {
             .values()
             .chain(self.models.values())
             .any(|r| r.unlimited)
+    }
+
+    /// Every limit that applies to one exact model, each under the key its sessions
+    /// are counted by: the engine rule, the provider rule (OpenCode) and the model
+    /// rule. A session counts once against each key that carries a limit, so the
+    /// provider cap bounds all its models together and a model cap only that model.
+    pub(crate) fn limits(&self, engine: &str, model: &str) -> Vec<(String, Limits)> {
+        let key = provider_key(engine, model);
+        let mut out = Vec::new();
+        let mut add = |scope: &str, target: &str, rule: Option<&Rule>| {
+            if let Some(rule) = rule {
+                let limits = Limits {
+                    max_slots: rule.max_slots,
+                    rpm: rule.rpm,
+                };
+                if !limits.is_unlimited() {
+                    out.push((format!("{scope}:{target}"), limits));
+                }
+            }
+        };
+        add("provider", engine, self.providers.get(engine));
+        if key != engine {
+            add("provider", &key, self.providers.get(&key));
+        }
+        let target = format!("{engine}/{model}");
+        add("model", &target, self.models.get(&target));
+        out
     }
 
     /// The settings of one exact model: unlimited when its provider or the model
@@ -680,6 +748,42 @@ mod tests {
             Effective::default()
         );
         assert!(a.any_unlimited());
+    }
+
+    #[test]
+    fn slot_and_rate_limits_default_to_unlimited_and_apply_per_provider_and_model() {
+        let a = Availability::from_value(&doc(json!([
+            {"scope":"provider","target":"opencode/openkodo","maxSlots":20},
+            {"scope":"model","target":"opencode/openkodo/kimi","rpm":30,"maxSlots":3},
+            {"scope":"provider","target":"codex-acp","unlimited":true},
+        ])))
+        .unwrap();
+        assert!(a.limits("codex-acp", "gpt").is_empty());
+        assert!(a.limits("opencode", "other/m").is_empty());
+        assert_eq!(
+            a.limits("opencode", "openkodo/glm"),
+            vec![(
+                "provider:opencode/openkodo".to_owned(),
+                Limits { max_slots: Some(20), rpm: None }
+            )]
+        );
+        let both = a.limits("opencode", "openkodo/kimi");
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[1].0, "model:opencode/openkodo/kimi");
+        assert_eq!(both[1].1, Limits { max_slots: Some(3), rpm: Some(30) });
+        // A limit alone is a rule in force, and the document round-trips.
+        assert_eq!(Availability::from_value(&a.document()).unwrap(), a);
+        for bad in [
+            json!({"scope":"provider","target":"codex-acp","maxSlots":0}),
+            json!({"scope":"provider","target":"codex-acp","rpm":-1}),
+            json!({"scope":"provider","target":"codex-acp","rpm":1.5}),
+            json!({"scope":"provider","target":"codex-acp","maxSlots":"20"}),
+        ] {
+            assert_eq!(
+                Availability::from_value(&doc(json!([bad]))).unwrap_err().code(),
+                CODE
+            );
+        }
     }
 
     #[test]

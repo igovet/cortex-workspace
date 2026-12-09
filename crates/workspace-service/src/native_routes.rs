@@ -561,6 +561,8 @@ impl SelectedRoute {
     pub fn session_launch(&self, root: &Path) -> CoreResult<LaunchSpec> {
         use crate::machine::config_action::catalog_refresh as catalog;
         let mut launch = self.launch(root)?;
+        // Slot and request-rate limits read the owner's settings from this machine.
+        crate::native_slots::register(&self.environment);
         // The engine starts now: its project-local scratch must exist (private and
         // ignored by Git locally). A folder that cannot hold it refuses the launch.
         cortex_core::project_tmp::ensure(root)

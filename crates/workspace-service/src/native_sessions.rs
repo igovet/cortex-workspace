@@ -836,6 +836,51 @@ impl NativeHost {
                 managed.as_ref().map(|(attempt, _)| attempt.key()),
             );
         }
+        // Owner-set provider/model session slots: wait here (holding nothing else)
+        // until one is free. The slot lives as long as the session driver.
+        let slot_identity = (engine_kind.name(), route.model.clone());
+        let slot_wait_event = std::sync::atomic::AtomicBool::new(false);
+        let session_slot = crate::native_slots::admit_session(
+            slot_identity.0,
+            &slot_identity.1,
+            || {
+                managed
+                    .as_ref()
+                    .and_then(|(_, watches)| watches.interruption())
+                    .or_else(|| wait.as_ref().and_then(WorkerLaunch::interruption))
+            },
+            |reason| {
+                slot_wait_event.store(true, std::sync::atomic::Ordering::SeqCst);
+                let Some(assignment) = assignment.clone() else {
+                    return;
+                };
+                let (task, connection, model) =
+                    (task.clone(), route.connection.clone(), route.model.clone());
+                // Visible as the worker's existing "waiting for engine capacity" state.
+                let _ = self.executor.write(move |db| {
+                    if !capacity_wait_open(db, &task, &assignment)? {
+                        lifecycle::event_tx(db, &task, "NATIVE_WORKER_CAPACITY_WAITING", json!({
+                            "assignment_ref":assignment,"reason":reason,"connection_id":connection,"model":model
+                        }))?;
+                    }
+                    Ok(())
+                });
+            },
+        )
+        .await?;
+        if slot_wait_event.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(assignment) = assignment.clone() {
+                let task = task.clone();
+                let _ = self.executor.write(move |db| {
+                    if capacity_wait_open(db, &task, &assignment)? {
+                        lifecycle::event_tx(db, &task, "NATIVE_WORKER_CAPACITY_WAIT_ENDED", json!({
+                            "assignment_ref":assignment,"outcome":"slot_available"
+                        }))?;
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut queued = false;
         let mut slot_wait = Duration::ZERO;
         let mut provider_wait: Option<String> = None;
@@ -2004,6 +2049,7 @@ impl NativeHost {
                 &route.model,
                 route.parameters.get("thought_level").map(String::as_str),
             ),
+            session_slot: Some((session_slot, slot_identity.0, slot_identity.1)),
         })
     }
 
@@ -2411,6 +2457,9 @@ pub struct SessionDriver {
     provider_refusal: std::sync::Mutex<Option<cortex_engine::ProviderLimit>>,
     /// The route this session runs on, for the observed-cost journal.
     ledger: Option<crate::native_routes::cost::Subject>,
+    /// The owner-set provider/model session slot, held until the driver is dropped,
+    /// and the engine and model its requests are rate-counted against.
+    session_slot: Option<(crate::native_slots::SessionSlot, &'static str, String)>,
 }
 
 /// A dispatched prompt is banked once, even when an outer runtime select drops
@@ -2609,6 +2658,10 @@ impl SessionDriver {
     ) -> CoreResult<Turn> {
         if self.worker_refused() {
             return Err(CoreError::Refused("worker_refusal"));
+        }
+        if let Some((_, engine, model)) = &self.session_slot {
+            // Owner-set requests per minute: a full minute waits, it never fails.
+            crate::native_slots::admit_request(engine, model).await?;
         }
         if self.active_steering != steering.is_some() {
             return Err(CoreError::Refused("active_steering_prompt_mismatch"));

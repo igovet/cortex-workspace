@@ -571,3 +571,5 @@ also takes the reviewed `expectedRevision` and an optional
 `policyVersion`. The paired phone cannot approve, inspect or opt into the
 local policy controls. See [verification](../project/verification.md#discovering-project-release-checks)
 for the owner flow and CLI.
+
+Wire 1.29 adds the optional `maxSlots` (concurrent model sessions) and `rpm` (requests per minute) integers to a model-availability rule; absent means unlimited. A rule that sets only one of them is valid.

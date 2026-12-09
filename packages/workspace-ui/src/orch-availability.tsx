@@ -1,8 +1,8 @@
 import { For, Show } from "solid-js";
-import { engineLabel, SURFACE_LABELS, type AvailabilityProvider, type AvailabilityWindow, type ModelAvailability, type PaceRow } from "@cortex/workspace-domain";
+import { engineLabel, SURFACE_LABELS, type AvailabilityProvider, type AvailabilityWindow, type ModelAvailability, type PaceRow, type SlotUse } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { LazyDetails } from "./kit";
-import { availabilityProblems, crossesMidnight, ruleOf, windowProblem, withRule, type RulePatch, type RuleScope } from "./availability-rules";
+import { availabilityProblems, crossesMidnight, MAX_RPM, MAX_SLOTS, parseLimit, ruleOf, windowProblem, withRule, type RulePatch, type RuleScope } from "./availability-rules";
 import { Bar, Shell, useReadOnly } from "./orch-shared";
 import { Err, SetH, Srow, Sw } from "./settings-kit";
 import { useDraft } from "./settings-state";
@@ -12,6 +12,11 @@ const DEFAULT_WINDOW: AvailabilityWindow = { start: "09:00", end: "18:00" };
 const providerName = (p: AvailabilityProvider) => p.provider.startsWith("opencode/") ? `OpenCode · ${p.provider.slice("opencode/".length)}` : engineLabel(p.engine);
 const percent = (n: number) => `${Math.round(n * 10) / 10}%`;
 const resets = (epoch: number) => new Date(epoch * 1000).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+
+/** A slot is one concurrent model session (chat, coordinator, worker, any request-making session). A full target queues new work. */
+const slotNote = (use: SlotUse | undefined, kind: "slots" | "rpm") => kind === "slots"
+  ? <>One slot is one open model session of any kind. New sessions wait when all slots are taken. Empty means unlimited.{use?.maxSlots ? ` In use now: ${use.active} of ${use.maxSlots}${use.waiting ? `, ${use.waiting} waiting` : ""}.` : ""}</>
+  : <>Further requests wait for the next minute once the limit is reached. Empty means unlimited.{use?.rpm ? ` Last minute: ${use.requestsLastMinute} of ${use.rpm}.` : ""}</>;
 
 /**
  * Which providers and models are unlimited, and the daily hours (the owner's local 24-hour time) each may be used. A
@@ -38,10 +43,25 @@ export function Availability() {
     const rule = () => ruleOf(d.value(), props.scope, props.target);
     const window = () => rule()?.window ?? null;
     const id = `${props.scope}-${props.target.replace(/[^a-zA-Z0-9]+/g, "-")}`;
+    const use = () => view()?.slots?.find(u => u.key === `${props.scope}:${props.target}`);
+    const limit = (field: "maxSlots" | "rpm", input: HTMLInputElement, max: number) => {
+      const { value, problem } = parseLimit(input.value, max);
+      if (problem) { input.setCustomValidity(problem); input.reportValidity(); return; }
+      input.setCustomValidity("");
+      set(props.scope, props.target, { [field]: value });
+    };
     const time = (edge: "start" | "end") => <input type="time" class="inp tnum" id={`${id}-${edge}`} aria-label={`${props.label}: ${edge === "start" ? "from" : "until"} (24-hour, local time)`}
       value={window()?.[edge] === "24:00" ? "23:59" : window()?.[edge] ?? ""} disabled={!!off()}
       onChange={e => { const w = window(); if (w && e.currentTarget.value) set(props.scope, props.target, { window: { ...w, [edge]: e.currentTarget.value } }); }} />;
     return <>
+      <Srow t="Max slots" d={slotNote(use(), "slots")}>
+        <input type="number" min="1" max={MAX_SLOTS} step="1" class="inp tnum" id={`${id}-slots`} aria-label={`${props.label}: max slots`} placeholder="Unlimited"
+          value={rule()?.maxSlots ?? ""} disabled={!!off()} onChange={e => limit("maxSlots", e.currentTarget, MAX_SLOTS)} />
+      </Srow>
+      <Srow t="Requests per minute" d={slotNote(use(), "rpm")}>
+        <input type="number" min="1" max={MAX_RPM} step="1" class="inp tnum" id={`${id}-rpm`} aria-label={`${props.label}: requests per minute`} placeholder="Unlimited"
+          value={rule()?.rpm ?? ""} disabled={!!off()} onChange={e => limit("rpm", e.currentTarget, MAX_RPM)} />
+      </Srow>
       <Srow t="Unlimited" d={props.unlimitedNote ?? "No usage limit to ration. Plans with a limit are used first while they can carry the work."}>
         <Sw label={`${props.label}: unlimited`} checked={!!rule()?.unlimited} disabled={off()} onChange={on => set(props.scope, props.target, { unlimited: on })} />
       </Srow>

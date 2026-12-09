@@ -27,6 +27,22 @@ describe("engine weekly usage", () => {
     expect(weeklyUsage([{ engine: "opencode", connected: true, usedPercent: 3, resetAt: null, observedAt: null }])).toEqual([]);
   });
 
+  it("keeps enabled OpenKodo provider windows and replaces removed providers", () => {
+    const input = { engine: "openkodo", providerId: "kodo", connected: true, usedPercent: null, resetAt: null, observedAt: null, windows: [
+      { name: "monthly", usedPercent: 12, resetAt: reset, observedAt: at },
+      { name: "five_hour", usedPercent: 30, resetAt: reset, observedAt: at },
+      { name: "seven_day", usedPercent: 45, resetAt: reset, observedAt: at },
+    ] };
+    const rows = weeklyUsage([input, { ...input, providerId: "disabled", connected: false }]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].windows?.map(w => w.usedPercent)).toEqual([12, 30, 45]);
+    expect(weeklyUsage([{ ...input, windows: [] }])[0].usedPercent).toBeNull();
+    const one = applyMachineFacts(emptyWorkspace(), { machineId: LOCAL_MACHINE_ID, engineUsage: rows, patch: {} });
+    const two = applyMachineFacts(one, { machineId: LOCAL_MACHINE_ID, engineUsage: weeklyUsage([{ ...input, providerId: "other", windows: [] }]), patch: {} });
+    expect(two.engineUsage.map(x => x.providerId)).toEqual(["other"]);
+    expect(applyMachineFacts(two, { machineId: LOCAL_MACHINE_ID, engineUsage: [], patch: {} }).engineUsage).toEqual([]);
+  });
+
   it("replaces the previous usage with a newer machine read", () => {
     const first = weeklyUsage([{ engine: "claude", connected: true, usedPercent: 54, resetAt: reset, observedAt: at, windows: [{ name: "seven_day_fable", usedPercent: 0, resetAt: reset, observedAt: at }] }]);
     const later = weeklyUsage([{ engine: "claude", connected: true, usedPercent: 67, resetAt: reset, observedAt: "2026-11-16T12:05:00Z", windows: [{ name: "seven_day_fable", usedPercent: 2, resetAt: reset, observedAt: "2026-11-16T12:05:00Z" }] }]);

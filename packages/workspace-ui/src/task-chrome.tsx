@@ -184,7 +184,7 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
   const limitRows = () => limits().rows.flatMap(r => r.windows.flatMap((w): [string, string][] => {
     if (w.usedPercent === null) return [];
     const seen = asOf(w.observedAt, ws.store.clock());
-    return [[windowTitle(r, w), `${w.usedPercent}% of this week${w.resetAt ? `, resets ${dayClock(w.resetAt)}` : ""}${seen?.stale ? `, ${seen.text.toLowerCase()}` : ""}`]];
+    return [[windowTitle(r, w), `${w.usedPercent}% used${w.resetAt ? `, resets ${dayClock(w.resetAt)}` : ""}${seen?.stale ? `, ${seen.text.toLowerCase()}` : ""}`]];
   }));
   const chip = (): ReturnType<typeof stateChip> => {
     const decision = m().view.liveDecision;

@@ -2235,3 +2235,30 @@ permission denied. When it fails, times out or returns nothing usable, a
 fallback text is used and no other route is tried.
 The choice and its reason are in the service's `short-text.log`; see
 [short model texts](../../cortex-workspace/local-task-execution.md#short-model-texts).
+
+## Session slots and requests per minute
+
+Settings, Orchestration, Availability gives every provider (an engine, or one
+OpenCode provider such as `opencode/openkodo`) and every model two optional
+limits, both unlimited by default and stored in `model-availability.json` as
+`maxSlots` and `rpm`:
+
+- **Max slots** is the most model sessions open at once. A session is every engine
+  session the service starts: chat and coordinator sessions, workers, hand-off and
+  recovery sessions, side chats and short auxiliary texts. It holds one slot from
+  admission until it ends and counts against the engine rule, the OpenCode
+  provider rule and the model rule that carry a limit, so a provider cap bounds all
+  its models together (for example 20 for a plan with 20 concurrent requests).
+- **Requests per minute** is the most prompts sent to the model in any sliding 60
+  seconds, counted the same way.
+
+A full target never fails the work: a session waits before it takes any other
+capacity, and a request waits for the window to free. A waiting worker shows the
+existing "waiting for engine capacity" state with reason `provider_slot_limit`,
+and Settings shows the live use (in use of max, waiting, requests in the last
+minute). Limits are enforced across all tasks and projects of one service, are
+re-read at each admission and request, and an unreadable settings document
+refuses admission rather than ignoring a limit. The process-wide counts are in
+memory: a service restart starts empty and engine sessions of a previous process
+are not counted. Wire 1.29 adds the optional `maxSlots` and `rpm` fields to the
+availability rule.

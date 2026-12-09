@@ -92,6 +92,7 @@ mod native_results;
 mod native_review_delivery;
 mod native_route_hold;
 mod native_route_request;
+mod native_slots;
 pub mod native_routes;
 pub mod native_runtime;
 mod native_sandbox;

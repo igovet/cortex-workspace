@@ -336,7 +336,7 @@ function SidebarUsage() {
   // Built afresh on every read of the machine: equal limits keep their rows, so a resting pointer and an open list stay put.
   const known = createMemo(() => engineLimits(ws.store.state(), ws.machine()).rows, undefined, { equals: same });
   const stale = () => known().some(r => r.windows.some(w => asOf(w.observedAt, ws.store.clock())?.stale));
-  const label = () => `Engine limits: ${limitsText(known())} used this week${stale() ? ", some values are stale" : ""}`;
+  const label = () => `Engine limits: ${limitsText(known())} used${known().some(r => r.engine === "openkodo") ? "" : " this week"}${stale() ? ", some values are stale" : ""}`;
   return <Show when={known().length > 0}>
     <button class="sb-usage" popovertarget="m-usage" aria-label={label()}><For each={known()}>{r => <For each={r.windows}>{(w, i) => <UsageBar row={r} window={w} first={i() === 0} />}</For>}</For></button>
   </Show>;

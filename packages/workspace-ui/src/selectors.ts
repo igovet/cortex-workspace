@@ -987,7 +987,7 @@ export function activeProject(summary: ProjectSummary): ProjectSummary | null {
   return { ...summary, views, sprints: summary.sprints.filter(s => parents.has(s.id)) };
 }
 
-const ENGINE_LABEL = { claude: "Claude", codex: "Codex", opencode: "OpenCode" } as const;
+const ENGINE_LABEL = { claude: "Claude", codex: "Codex", opencode: "OpenCode", openkodo: "OpenKodo" } as const;
 /** One weekly window as shown: `label` is short (sidebar, inspector), `name` says which window in full. */
 export type LimitWindow = { key: string; label: string; name: string; usedPercent: number | null; resetAt: string | null; observedAt: string | null };
 export type EngineLimit = Omit<EngineWeeklyUsage, "engine" | "windows"> & { engine: keyof typeof ENGINE_LABEL; label: string; windows: LimitWindow[] };
@@ -996,6 +996,10 @@ const titled = (words: string) => words.split("_").map(w => w && w[0].toUpperCas
 /** Claude always shows its general weekly window and its Fable window, each "Not reported" until reported,
  * then any other reported model window. Other engines have one weekly window. */
 function limitWindows(engine: EngineLimit["engine"], row: LimitSource): LimitWindow[] {
+  if (engine === "openkodo") return [["monthly", "Monthly plan"], ["five_hour", "5 hours"], ["seven_day", "7 days"]].map(([key, label]) => {
+    const w = row.windows?.find(x => x.name === key);
+    return { key, label, name: label, usedPercent: w?.usedPercent ?? null, resetAt: w?.resetAt ?? null, observedAt: w?.observedAt ?? null };
+  });
   if (engine !== "claude") return [{ key: "weekly", label: "This week", name: "This week", usedPercent: row.usedPercent, resetAt: row.resetAt, observedAt: row.observedAt }];
   const reported = row.windows ?? [];
   const shown = (key: string, label: string, scope: string): LimitWindow => {
@@ -1018,6 +1022,9 @@ export function engineLimits(state: WorkspaceState, machine: Machine): { rows: E
     const empty = { connected: true, usedPercent: null, resetAt: null, observedAt: null, window: "weekly" as const };
     return [{ ...empty, engine, label: ENGINE_LABEL[engine], windows: limitWindows(engine, empty) }];
   });
+  for (const row of state.engineUsage.filter(u => u.engine === "openkodo" && u.connected && u.providerId)) {
+    rows.push({ ...row, engine: "openkodo", label: `OpenKodo (${row.providerId})`, windows: limitWindows("openkodo", row) });
+  }
   return { rows, note: rows.length ? null : "No engine is connected on this machine." };
 }
 /** A snapshot older than this is marked stale. Limits are read again every few minutes while the app is open. */
@@ -1032,7 +1039,7 @@ export function asOf(observedAt: string | null, now: number): { text: string; st
 /** The newest observation among an engine's windows. */
 export const newestObserved = (row: EngineLimit) => row.windows.map(w => w.observedAt).filter((t): t is string => t !== null).sort().at(-1) ?? null;
 /** Who a window belongs to, in words: "Claude all models", "Claude Fable", "Codex". */
-export const windowTitle = (row: EngineLimit, w: LimitWindow) => row.engine === "claude" ? `${row.label} ${w.key === "seven_day" ? "all models" : w.label}` : row.label;
+export const windowTitle = (row: EngineLimit, w: LimitWindow) => row.engine === "claude" ? `${row.label} ${w.key === "seven_day" ? "all models" : w.label}` : row.engine === "openkodo" ? `${row.label} ${w.label}` : row.label;
 /** "Claude all models 67%, Claude Fable 2%, Codex 33%": every window, an unknown one said as such. */
 export const limitsText = (rows: EngineLimit[]) => rows.flatMap(r => r.windows.map(w => `${windowTitle(r, w)} ${w.usedPercent === null ? "not reported" : `${w.usedPercent}%`}`)).join(", ");
 

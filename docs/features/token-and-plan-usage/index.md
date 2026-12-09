@@ -425,3 +425,22 @@ The figure is a relative share of consumption within one engine. It is not a
 price, is per prompt rather than per completed task, and is affected by usage
 outside Cortex, by percentage quantisation and by the different token reporting
 of Codex (last model request) and Claude (whole turn).
+
+## OpenKodo subscription usage
+
+OpenKodo (`openkodo.ai`) is an OpenCode provider recognised only by the host of
+its configured `baseURL` in the effective OpenCode configuration (`api.openkodo.ai`),
+never by the provider's name. Its public documentation lists no usage or billing
+endpoint; the usage shown in the OpenKodo dashboard is read by the OpenKodo Magpie
+plugin from `GET /api/plugin/usage` with `Authorization: Bearer <key>` (the key is
+the `ok_live_...` key already set for the provider in OpenCode, which is the only
+credential used; it is never copied, logged or shown). The read returns percentages
+and reset times for the plan period and the 5-hour and 7-day windows
+(`plan_used_pct`, `window_5h_used_pct`, `window_7d_used_pct`, `period_end`,
+`resets_5h_at`, `resets_7d_at`). The endpoint is not part of a published API
+reference, so a changed shape shows as an unknown window, never a guessed one.
+
+The read runs only for an explicitly configured, enabled provider (a disabled or
+removed provider shows nothing and keeps no cache), at most once a minute per key,
+without a model turn, and feeds the same plan-window observations that routing and
+Auto use for Codex and Claude. See `crates/workspace-service/src/machine/openkodo_usage.rs`.

@@ -45,7 +45,11 @@ pub(in crate::machine) fn project(environment: &RouteEnvironment, view: &mut Val
     view["tokens"][SURFACE] = json!(revision);
     view["config"]["revisions"][SURFACE] = json!(revision_number);
     view["config"]["surfaces"][SURFACE] = availability.document();
-    view["config"]["modelAvailability"] = json!({"providers":providers,"pace":pace});
+    view["config"]["modelAvailability"] = json!({
+        "providers":providers,"pace":pace,
+        // Live counts of limited targets: sessions in use, waiting, requests this minute.
+        "slots":crate::native_slots::snapshot()
+    });
 }
 
 pub(in crate::machine) fn save(config: &crate::Config, params: &Value) -> Result<Value> {

@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cortex.local/workspace/wire-1.28.schema.json",
+  "$id": "https://cortex.local/workspace/wire-1.29.schema.json",
   "title": "Cortex Workspace wire subset",
   "x-wire-version": {
     "major": 1,
-    "minor": 28
+    "minor": 29
   },
   "x-mapping-version": "1",
   "x-limits": {
@@ -98,7 +98,9 @@
         "scope": { "enum": ["provider", "model"] },
         "target": { "type": "string", "minLength": 1, "maxLength": 320 },
         "unlimited": { "type": "boolean" },
-        "window": { "anyOf": [{ "$ref": "#/$defs/AvailabilityWindow" }, { "type": "null" }] }
+        "window": { "anyOf": [{ "$ref": "#/$defs/AvailabilityWindow" }, { "type": "null" }] },
+        "maxSlots": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "rpm": { "type": "integer", "minimum": 1, "maximum": 100000 }
       },
       "required": ["scope", "target"],
       "additionalProperties": false

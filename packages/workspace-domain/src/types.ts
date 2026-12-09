@@ -2,6 +2,8 @@ import type { AuxiliaryModelChoice, AuxiliaryModelOverrides, AvailabilityRule, A
 
 export type { AuxiliaryModelChoice, AuxiliaryModelOverrides, AvailabilityRule, AvailabilityWindow, CoordinatorSettings, ModelAvailability };
 /** A provider Settings offers availability rules for: an engine, or one OpenCode provider (`opencode/nexum`), with its enabled models. */
+/** Live use of one limited target: `provider:<id>` or `model:<engine>/<model>`. */
+export type SlotUse = { key: string; active: number; waiting: number; maxSlots: number | null; rpm: number | null; requestsLastMinute: number };
 export type AvailabilityProvider = { provider: string; engine: EngineKey; models: { model: string; unlimited: boolean; open: boolean }[] };
 /** One plan-limited connection's weekly limit and what routing makes of it. Percentages are of the weekly limit. */
 export type PaceRow = {
@@ -96,7 +98,7 @@ export type MachineConfig = {
   active: string | null; interrupted: boolean; unavailable: string | null; profiles: Profile[];
   presetReview?: PresetReview;
   auxiliaryModels?: { options: (Pick<AuxiliaryModelChoice, "engine" | "model"> & { efforts: AuxiliaryModelChoice["effort"][] })[]; automatic: AuxiliaryModelChoice | null; problem?: string };
-  modelAvailability?: { providers: AvailabilityProvider[]; pace: PaceRow[]; problem?: string };
+  modelAvailability?: { providers: AvailabilityProvider[]; pace: PaceRow[]; slots?: SlotUse[]; problem?: string };
   catalogue: Record<EngineKey, EngineCatalogue>; quotaObserved: Record<EngineKey, { window: string; percent: number; windowMinutes?: number; connectionId?: string }[]>;
   mcpObserved: Record<string, McpObservation>; setup: Record<EngineKey, EngineSetup>; files: ConfigFiles;
 };
@@ -607,12 +609,12 @@ export type TaskChanges = { taskId: string; sha: string; source?: "checkout"; un
 /** One reported plan window. Claude names its weekly windows `seven_day` (all models) and `seven_day_<model>` (for example `seven_day_fable`). */
 export type UsageWindow = { name: string; usedPercent: number | null; resetAt: string | null; observedAt: string | null };
 export type EngineUsageInput = {
-  engine: string; connected: boolean; usedPercent: number | null;
+  engine: string; providerId?: string; connected: boolean; usedPercent: number | null;
   resetAt: string | null; observedAt: string | null;
   /** Claude only: each reported weekly window by itself. A window that is absent was not reported. */
   windows?: UsageWindow[];
 };
-export type EngineWeeklyUsage = Omit<EngineUsageInput, "engine"> & { engine: "codex" | "claude"; window: "weekly"; mock?: true };
+export type EngineWeeklyUsage = Omit<EngineUsageInput, "engine"> & { engine: "codex" | "claude" | "openkodo"; window: "weekly" | "monthly"; mock?: true };
 /** What the running session offers. A list stays empty until it is reported, and an empty list turns its control off. */
 export type SessionChoice = { id: string; label: string; sub?: string; unavailable?: string };
 export type SessionOptions = { models: (SessionChoice & { engine: string; efforts?: string[]; previousIds?: string[] })[]; efforts: SessionChoice[]; modes: SessionChoice[]; languages: SessionChoice[] };
