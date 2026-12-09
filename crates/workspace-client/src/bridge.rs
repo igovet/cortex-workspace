@@ -1205,6 +1205,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_storage_retention_invalidation_frame_is_forwarded_and_keeps_the_subscription() {
+        use serde_json::json;
+        // Same frame the service's storage-retention loop sends.
+        let (path, server) = fake_service("retention-frame", |ordinal| {
+            assert_eq!(ordinal, 0, "the subscription was not ended");
+            vec![event(json!({"type":"invalidation","projectId":"p"}))]
+        });
+        let bridge = bridge(path.clone());
+        let events = std::sync::Mutex::new(Vec::new());
+        let subscription = bridge.subscribe(|e| events.lock().unwrap().push(e));
+        tokio::select! {
+            _ = subscription => panic!("subscription ended"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => {}
+        }
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "invalidated" && e["projectId"] == "p"));
+        drop(server);
+    }
+
+    #[tokio::test]
     async fn a_delta_the_window_cannot_apply_resyncs_its_project_and_keeps_the_subscription() {
         use serde_json::json;
         let (path, server) = fake_service("refused-delta", |ordinal| {

@@ -424,7 +424,7 @@ mod tests {
     async fn wait_for_invalidation(events: &mut tokio::sync::broadcast::Receiver<Value>, id: &str) {
         loop {
             let event = events.recv().await.unwrap();
-            if event["type"] == "invalidated" && event["projectId"] == id {
+            if event["type"] == "invalidation" && event["projectId"] == id {
                 return;
             }
         }
@@ -712,7 +712,7 @@ impl Service {
                 ) {
                     let _ = self
                         .events
-                        .send(serde_json::json!({"type":"invalidated","projectId":id}));
+                        .send(serde_json::json!({"type":"invalidation","projectId":id}));
                 }
             }
             if visited && !self.stopping.load(Ordering::Acquire) && stop.has_changed().is_ok() {
