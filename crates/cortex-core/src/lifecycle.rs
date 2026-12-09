@@ -13,6 +13,7 @@ pub mod completion;
 pub mod diagnosis;
 pub mod domain;
 pub mod loop_guard;
+pub mod node_review;
 pub mod obstacles;
 pub mod outcome_readiness;
 pub mod outcome_review;

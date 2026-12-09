@@ -88,6 +88,35 @@ result. An overlapping writer prevents the action. If integration changes a
 reviewed byte, Cortex schedules a replacement scoped review before authorizing the
 action. Final release review still covers the full result.
 
+## Pipelined node review
+
+In a plan with several execution nodes, an accepted node whose changed files the
+runtime can attribute is reviewed by an independent reviewer while other nodes are
+still executing (`NODE_REVIEW_QUEUED`). The review uses the node's own changed
+files, its report and its objective, binds the digest of exactly those files, and
+takes a worker slot and the usual write-conflict holds like any other worker. A
+node review is queued only when it can run in parallel: the last node to finish
+and every node of a single-node plan (Fast) are covered by the final review alone,
+so no task is reviewed twice back to back. Review-repair and other runtime-created
+nodes are not node-reviewed.
+
+A node review that requests changes about only that node's own files returns that
+node, and only that node, to a worker with the findings (`NODE_REVIEW_SETTLED`
+with disposition `reexecute`, `ASSIGNMENT_RETRIED`); no replan or review-cycle
+repair is created. At most two such re-executions run per node and plan revision.
+A cross-cutting finding, a finding outside the node's files, an inconclusive
+verdict, a node whose dependents already started and an exhausted limit stay with
+the final review (disposition `deferred`).
+
+The final review remains mandatory and is the integration review. Its packet adds
+`node_reviews`: `retained` lists approved, independent node reviews whose files are
+byte-for-byte unchanged since approval (their files carry `node_review_approved`,
+and the bytes their reviewer read completely count as already read), and
+`review_again` lists nodes whose files changed after approval, nodes run again and
+verdicts that were not approvals. The final review still binds every task file and
+still reads every predecessor report; it re-reads only files without a retained
+approval, and judges the cross-node integration.
+
 ## Risk-based review
 
 A coordinator plan can contain up to 64 steps. Scheduling counts these steps

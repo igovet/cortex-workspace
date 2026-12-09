@@ -131,6 +131,14 @@ pub(crate) fn assignment_brief(
         |row| row.get(0),
     )?;
     if stage == "execution" {
+        // The node's own independent review requested changes: only this node runs again.
+        if let Some(repair) = lifecycle::node_review::repair_context(db, task, revision, node)? {
+            item["objective"] = json!(format!(
+                "{objective}\n\n{}",
+                repair["instruction"].as_str().unwrap_or_default()
+            ));
+            item["node_review_repair"] = repair;
+        }
         if let Some(resume) = lifecycle::review::evidence_continuation(db, task, revision, node)? {
             item["objective"] = json!(format!(
                 "Continue this assignment by supplying the exact evidence the independent reviewer requested. Read the previous result and the review first. If the requested evidence already exists, cite its retained receipt. Otherwise perform the exact requested action and report its observed outcome.\n{}",

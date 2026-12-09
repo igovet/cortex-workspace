@@ -20,7 +20,7 @@ pub fn paths(
     Ok(path_source(db, task, spec, execution_event)?.map(|(_, paths)| paths))
 }
 
-fn settled_producer(
+pub(super) fn settled_producer(
     db: &Connection,
     task: &str,
     assignment: &str,
@@ -187,10 +187,14 @@ pub fn queue_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             &json!({"work_kind":"review","complexity":"normal"}),
         )?;
     }
-    Ok(())
+    // Pipelined review of accepted execution nodes while siblings still run.
+    super::node_review::queue_tx(db, task)
 }
 
 pub fn queued(db: &Connection, task: &str, node: &str) -> CoreResult<Option<Value>> {
+    if super::node_review::is_node_review(node) {
+        return super::node_review::queued(db, task, node);
+    }
     if !node.starts_with("_outcome_review_") {
         return Ok(None);
     }
@@ -313,6 +317,9 @@ pub fn packet(
     node: &str,
     hashes: &std::collections::BTreeMap<String, String>,
 ) -> CoreResult<Option<Value>> {
+    if super::node_review::is_node_review(node) {
+        return super::node_review::packet(db, task, node, hashes);
+    }
     let Some(queued) = queued(db, task, node)? else {
         return Ok(None);
     };

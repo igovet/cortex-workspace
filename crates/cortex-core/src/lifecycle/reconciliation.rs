@@ -1396,6 +1396,7 @@ pub fn review_packet_tx(
     let mut packet = json!({"changed_files":changed,"change_boundary":boundary,"predecessor_reports":reports,"read_scope":scope,
         "read_scope_covers_change":outside.is_empty(),"outside_read_scope":outside,"review_binding":binding,
         "goal":review_goal(db, task)?});
+    super::node_review::annotate_packet(db, task, content_hashes, &mut packet)?;
     if let Some(accepted) = super::plan::plan_in_force(db, task)? {
         if let Some(retained) = accepted[super::plan::recovery_execution::KEY].as_object() {
             packet["retained_execution"] = json!(retained.iter().map(|(node, source)| {

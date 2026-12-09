@@ -4,7 +4,7 @@
 
 ## Execution modes and review risk
 
-See [adaptive orchestration](../orchestration/index.md#adaptive-orchestration) for Direct answers, reopened clarifications and plan depth, and [risk-based review](../orchestration/index.md#risk-based-review) for packet scope and cycle limits. A future Fast review exception remains an open decision. The existing independent-review obligation still applies.
+See [adaptive orchestration](../orchestration/index.md#adaptive-orchestration) for Direct answers, reopened clarifications and plan depth, and [risk-based review](../orchestration/index.md#risk-based-review) for packet scope and cycle limits. A future Fast review exception remains an open decision. The existing independent-review obligation still applies. Node reviews of accepted nodes can run while sibling nodes execute; see [pipelined node review](../orchestration/index.md#pipelined-node-review). They never replace the final review.
 
 ## Worker scheduling
 

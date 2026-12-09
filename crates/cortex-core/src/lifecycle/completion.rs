@@ -2133,12 +2133,12 @@ mod review_coverage_status_tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("
             CREATE TABLE runtime_tasks(task_id TEXT, revision INTEGER, state TEXT);
-            CREATE TABLE runtime_nodes(task_id TEXT, revision INTEGER, node_id TEXT, assignment_ref TEXT, stage TEXT, status TEXT);
+            CREATE TABLE runtime_nodes(task_id TEXT, revision INTEGER, node_id TEXT, assignment_ref TEXT, stage TEXT, status TEXT, result_json TEXT);
             CREATE TABLE trusted_channels(task_id TEXT, assignment_id TEXT, channel_id TEXT, revoked_at TEXT);
             CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, payload_json TEXT);
             CREATE TABLE runtime_requests(task_id TEXT, operation TEXT, actor TEXT, request_key TEXT, result_json TEXT);
             INSERT INTO runtime_tasks VALUES('t',1,'REVIEWING');
-            INSERT INTO runtime_nodes VALUES('t',1,'_review_1','a','review','running');
+            INSERT INTO runtime_nodes VALUES('t',1,'_review_1','a','review','running',NULL);
             INSERT INTO trusted_channels VALUES('t','a','channel',NULL);
         ").unwrap();
         db
@@ -2731,7 +2731,10 @@ pub(super) fn reviewed_before(
              JOIN trusted_channels c ON c.task_id=n.task_id AND c.assignment_id=n.assignment_ref
              JOIN runtime_requests r ON r.task_id=n.task_id AND r.actor=c.channel_id
                AND r.request_key=? AND r.operation='native_file_read'
-             WHERE n.task_id=? AND n.stage='review' AND n.status='completed'
+             WHERE n.task_id=? AND n.status='completed'
+               AND (n.stage='review' OR (n.stage='outcome_review'
+                    AND substr(n.node_id,1,13)='_node_review_'
+                    AND json_extract(n.result_json,'$.verdict')='APPROVE'))
                AND n.assignment_ref IS NOT NULL AND n.assignment_ref<>?
                AND (?4 IS NULL OR n.assignment_ref=?4)",
         )?
@@ -2893,7 +2896,7 @@ fn review_lines_read(ranges: &Value, lines: &Value) -> bool {
             })
 }
 /// The latest review packet the host recorded for `assignment`.
-fn review_packet_of(
+pub(super) fn review_packet_of(
     db: &rusqlite::Connection,
     task: &str,
     assignment: &str,
@@ -3276,7 +3279,10 @@ pub fn outstanding_tx(
             let packet = review_packet_of(db, task, assignment)?.unwrap_or(Value::Null);
             let id = &packet["outcome_review"]["id"];
             let coverage = result["goal_coverage"].as_array();
-            if id.is_string()
+            // A node review judges one execution node, not a goal outcome.
+            if packet["outcome_review"]["node_review"] == true {
+                Vec::new()
+            } else if id.is_string()
                 && coverage.is_some_and(|coverage| {
                     coverage.len() == 1
                         && coverage[0]["id"] == *id
@@ -3434,7 +3440,7 @@ fn review_independence_tx(
     let producer: Option<String> = db.query_row(
         "SELECT json_extract(e.payload_json,'$.producer_node') FROM runtime_events e
          JOIN runtime_nodes n ON n.task_id=e.task_id AND n.node_id=json_extract(e.payload_json,'$.node')
-         WHERE e.task_id=? AND e.type='OUTCOME_REVIEW_QUEUED' AND n.assignment_ref=? AND n.revision=?
+         WHERE e.task_id=? AND e.type IN ('OUTCOME_REVIEW_QUEUED','NODE_REVIEW_QUEUED') AND n.assignment_ref=? AND n.revision=?
          ORDER BY e.id DESC LIMIT 1",
         (task, assignment, revision), |row| row.get(0),
     ).optional()?;
