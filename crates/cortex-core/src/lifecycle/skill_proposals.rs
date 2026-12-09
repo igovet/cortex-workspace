@@ -393,6 +393,47 @@ pub fn request(
                     )?,
                 });
             }
+            // A purely technical member that carries the coordinator's own
+            // recommendation is decided by the runtime and recorded for the owner;
+            // only the remaining members are asked, together as one batch.
+            let mut decided = Vec::new();
+            let (forms, asked) = if proposal.is_none() && scope.is_none() && owner_action.is_none() {
+                let mut kept_forms = Vec::new();
+                let mut kept_asked = Vec::new();
+                for (f, form) in forms.into_iter().zip(asked) {
+                    match technical_default(&f, &form) {
+                        Some((position, label)) => {
+                            let automatic = super::automatic::enabled(db, task)?;
+                            let reason = "technical_decision_recommended_option";
+                            event_tx(
+                                db,
+                                task,
+                                TECHNICAL_DECIDED,
+                                json!({"question":form.question,"topic":f["topic"],
+                                    "options":form.options.iter().filter_map(super::waits::option_label).collect::<Vec<_>>(),
+                                    "chosen":label,"chosen_position":position,"decision_kind":"technical",
+                                    "reason":reason,"automatic":automatic,"revision":revision,
+                                    "request_key":key,"decided_by":"runtime"}),
+                            )?;
+                            decided.push(json!({"question":form.question,"answer":label,
+                                "decided_by":"runtime","reason":reason}));
+                        }
+                        None => {
+                            kept_forms.push(f);
+                            kept_asked.push(form);
+                        }
+                    }
+                }
+                (kept_forms, kept_asked)
+            } else {
+                (forms, asked)
+            };
+            if forms.is_empty() {
+                return Ok(json!({"outcome":"decided_by_runtime","recorded":true,"state":state,
+                    "decisions":decided,
+                    "next":"These technical decisions were applied with your recommended options and recorded for the owner. Continue the work from them; do not ask the owner again."}));
+            }
+            let mut asked = asked;
             if owner_action == Some("close_as_is") {
                 let close = if domain::task_language_tx(db, task)? == "ru" {
                     "Закрыть задачу как есть"
@@ -562,9 +603,45 @@ pub fn request(
             if !reused.is_empty() {
                 receipt["answers"] = json!(reused.values().collect::<Vec<_>>());
             }
+            if !decided.is_empty() {
+                receipt["decided_by_runtime"] = json!(decided);
+            }
             Ok(receipt)
         },
     )
+}
+/// The runtime's own record of a technical question it decided from the
+/// coordinator's recommendation, instead of asking the owner.
+pub const TECHNICAL_DECIDED: &str = "OWNER_QUESTION_DECIDED_BY_RUNTIME";
+
+/// Wording of a consent or product decision: such a question is never decided
+/// for the owner, whatever the coordinator declared.
+const SAFETY_WORDS: &[&str] = &[
+    "sudo", "password", "credential", "secret", "token", "api key", "private key", "delet",
+    "erase", "wipe", "destroy", "force-push", "force push", "production", "deploy", "release",
+    "paid", "billing", "payment", "purchase", "consent", "permission", "authoriz", ".cortex",
+    "парол", "учётн", "учетн", "секрет", "токен", "удал", "платн", "продакш", "выкат", "согласи", "разрешени",
+];
+
+fn technical_default(form: &Value, asked: &super::waits::QuestionForm) -> Option<(usize, String)> {
+    if form["decision_kind"] != "technical" {
+        return None;
+    }
+    let mut text = asked.question.to_lowercase();
+    if let Some(description) = &asked.description {
+        text.push(' ');
+        text.push_str(&description.to_lowercase());
+    }
+    for option in &asked.options {
+        text.push(' ');
+        text.push_str(&option.to_string().to_lowercase());
+    }
+    if SAFETY_WORDS.iter().any(|word| text.contains(word)) {
+        return None;
+    }
+    let position = super::waits::recommended_position(&asked.options)?;
+    let label = super::waits::option_label(asked.options.get(position - 1)?)?;
+    Some((position, label.to_owned()))
 }
 pub fn record_decision(
     db: &Transaction<'_>,

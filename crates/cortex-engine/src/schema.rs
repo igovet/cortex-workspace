@@ -411,6 +411,14 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
                         "items":{"type":"string","minLength":1,"maxLength":64}}
                 }
             });
+            let kind = json!({
+                "type":"string","enum":["technical"],
+                "description":"Optional. Set technical only for a purely technical or process choice (for example whether to run a full test suite, retry, keep both versions of a conflicting file or re-route work) that the runtime may decide for you. Give a recommended option: the runtime applies it without asking the owner, records the decision and its reason as an event the owner sees, and returns it to you; only the other questions of a batch are asked, together. Omit it for product or scope decisions, and never set it for credentials, deletion, sudo, paid or production actions, Cortex private state or any owner consent: such a question is always asked."
+            });
+            schema["properties"]["decision_kind"] = kind.clone();
+            if let Some(items) = schema["properties"]["questions"]["items"]["properties"].as_object_mut() {
+                items.insert("decision_kind".to_owned(), kind);
+            }
             let normal = json!({"if":schema["if"],"then":schema["then"],"else":schema["else"]});
             for key in ["if", "then", "else"] {
                 schema.as_object_mut().unwrap().remove(key);
