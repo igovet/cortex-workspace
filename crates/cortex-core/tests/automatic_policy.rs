@@ -528,6 +528,72 @@ fn the_strategy_ladder_continues_without_a_cap_and_consults_on_its_rung() {
     );
 }
 
+/// The owner's answer to the loop question settles that question for good, even while
+/// a worker of the task is still live: the resume waits (no refusal that loses the
+/// answer, no second question), and applies the same answer once the worker settled.
+#[test]
+fn an_answered_loop_question_survives_live_workers_and_is_never_asked_again() {
+    let (_p, s, task, _) = start(true);
+    for _ in 0..4 {
+        s.write(|db| {
+            domain::stop_tx(db, &task, "worker_failed")?;
+            let owed = automatic::owed(db, &task)?.unwrap();
+            automatic::resume_tx(db, &task, owed.event)?.unwrap();
+            plan::accept_tx(db, &task, "coordinator", "p", &support::with_goal(&test_plan()))?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let question = s
+        .write(|db| {
+            domain::stop_tx(db, &task, "worker_failed")?;
+            support::coordinator_asks_for_recovery(db, &task)?;
+            Ok(db.query_row(
+                "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
+                [&task],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    let asked = support::count(&s, "pending_questions");
+    s.write(|db| {
+        assert!(lifecycle::waits::answer_tx(
+            db, &task, &question, "Retry now: start a new round of every strategy", "text", None
+        )?);
+        // A worker of the task is still live.
+        db.execute("INSERT INTO capacity_reservations VALUES ('r','c',?,NULL,'a','worker','reserved','0','0',NULL)", [&task])?;
+        Ok(())
+    })
+    .unwrap();
+    let owed = s.read(|db| automatic::owed(db, &task)).unwrap().unwrap();
+    // Deferred, not refused for good and not dropped: the answer stays applicable.
+    let refused = s.write(|db| automatic::resume_tx(db, &task, owed.event));
+    assert_eq!(refused.unwrap_err().code(), "lost_worker_termination_unconfirmed");
+    s.read(|db| {
+        assert!(automatic::held(db, &task)?);
+        let open: i64 = db.query_row(
+            "SELECT count(*) FROM pending_questions WHERE task_id=? AND status='open'",
+            [&task],
+            |r| r.get(0),
+        )?;
+        assert_eq!(open, 0, "the answered question is never listed as open again");
+        Ok(())
+    })
+    .unwrap();
+    s.write(|db| {
+        db.execute("UPDATE capacity_reservations SET state='released' WHERE task_id=?", [&task])?;
+        let again = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(again.event, owed.event);
+        assert_eq!(again.evidence["owner_choice"], "retry_now");
+        automatic::resume_tx(db, &task, owed.event)?.unwrap();
+        assert!(automatic::owed(db, &task)?.is_none());
+        Ok(())
+    })
+    .unwrap();
+    // No new question under another id for the unchanged input.
+    assert_eq!(support::count(&s, "pending_questions"), asked);
+}
+
 /// A degenerate model turn never runs on the same model again: its continuation is at
 /// least an escalated rung and moves the coordinator to another model.
 /// A coordinator that keeps ending turns without a plan, a result or a question has
