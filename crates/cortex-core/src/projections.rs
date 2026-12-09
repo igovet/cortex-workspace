@@ -2810,16 +2810,18 @@ mod orchestration_wait_tests {
     fn assignment_waits_keep_node_scope_and_external_recheck_after_restart() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT);
-             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,dependencies_json TEXT DEFAULT '[]');
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT);
+             CREATE TABLE assignment_worktrees(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,owner_epoch INTEGER,state TEXT,plan_json TEXT);
+             CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,channel_id TEXT);
+             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,stage TEXT,scope_json TEXT,result_json TEXT,dependencies_json TEXT DEFAULT '[]');
              CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT);
              CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
              CREATE TABLE task_stopped(task_id TEXT);
              CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
              CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
              INSERT INTO runtime_tasks VALUES ('t',2,'EXECUTING');
-             INSERT INTO runtime_nodes VALUES ('t',2,'a','asg-a','running','[]');
-             INSERT INTO runtime_nodes VALUES ('t',2,'b','asg-b','running','[]');
+             INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',2,'a','asg-a','running','[]');
+             INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',2,'b','asg-b','running','[]');
              INSERT INTO runtime_events(task_id,type,payload_json) VALUES
                ('t','PLAN_ACCEPTED','{\"revision\":2}'),
                ('t','NATIVE_WORKER_CAPACITY_WAITING','{\"node\":\"a\",\"assignment_ref\":\"asg-a\"}'),
@@ -2841,14 +2843,16 @@ mod orchestration_wait_tests {
     fn host_memory_admission_waits_match_the_current_owner_and_assignment() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT);
-             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT);
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT);
+             CREATE TABLE assignment_worktrees(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,owner_epoch INTEGER,state TEXT,plan_json TEXT);
+             CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,channel_id TEXT);
+             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,stage TEXT,scope_json TEXT,result_json TEXT);
              CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT);
              CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
              CREATE TABLE task_stopped(task_id TEXT);
              INSERT INTO runtime_tasks VALUES ('t',2,'EXECUTING');
              INSERT INTO task_owners VALUES ('t',7);
-             INSERT INTO runtime_nodes VALUES ('t',2,'compile','a','running');
+             INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status) VALUES ('t',2,'compile','a','running');
              INSERT INTO runtime_events(task_id,type,payload_json) VALUES
               ('t','NATIVE_RESOURCE_WAITING','{\"wait_id\":\"w\",\"revision\":2,\"owner_epoch\":7,\"assignment_ref\":\"a\",\"reason\":\"memory_critical\"}'),
               ('t','NATIVE_RESOURCE_WAITING','{\"wait_id\":\"other\",\"revision\":2,\"owner_epoch\":6,\"assignment_ref\":null,\"reason\":\"memory_headroom\"}');",
@@ -2897,8 +2901,10 @@ mod orchestration_wait_tests {
     fn a_task_before_its_first_plan_revision_lists_no_waits() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT);
-             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,dependencies_json TEXT DEFAULT '[]');
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT);
+             CREATE TABLE assignment_worktrees(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,owner_epoch INTEGER,state TEXT,plan_json TEXT);
+             CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,channel_id TEXT);
+             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,stage TEXT,scope_json TEXT,result_json TEXT,dependencies_json TEXT DEFAULT '[]');
              CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT);
              CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
              CREATE TABLE task_stopped(task_id TEXT);
@@ -2923,15 +2929,17 @@ mod orchestration_wait_tests {
     fn unscheduled_waits_have_no_recheck_time_and_disappear_when_resolved() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT);
-             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,dependencies_json TEXT DEFAULT '[]');
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT);
+             CREATE TABLE assignment_worktrees(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,owner_epoch INTEGER,state TEXT,plan_json TEXT);
+             CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,channel_id TEXT);
+             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,stage TEXT,scope_json TEXT,result_json TEXT,dependencies_json TEXT DEFAULT '[]');
              CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT);
              CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
              CREATE TABLE task_stopped(task_id TEXT);
              CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
              CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
              INSERT INTO runtime_tasks VALUES ('t',2,'EXECUTING');
-             INSERT INTO runtime_nodes VALUES ('t',2,'a','asg-a','running','[]');
+             INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',2,'a','asg-a','running','[]');
              INSERT INTO runtime_events(task_id,type,payload_json) VALUES
                ('t','NATIVE_WORKER_CAPACITY_WAITING','{\"node\":\"a\",\"assignment_ref\":\"asg-a\"}');",
         ).unwrap();
@@ -3093,17 +3101,19 @@ mod orchestration_wait_tests {
     fn dependency_and_handoff_waits_name_blocked_branches_but_omit_ready_sibling() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT);
-             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,dependencies_json TEXT);
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT);
+             CREATE TABLE assignment_worktrees(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,owner_epoch INTEGER,state TEXT,plan_json TEXT);
+             CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,channel_id TEXT);
+             CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,stage TEXT,scope_json TEXT,result_json TEXT,dependencies_json TEXT);
              CREATE TABLE runtime_tasks(task_id TEXT,revision INTEGER,state TEXT);
              CREATE TABLE task_owners(task_id TEXT,epoch INTEGER);
              CREATE TABLE task_stopped(task_id TEXT);
              CREATE TABLE pending_questions(id TEXT,task_id TEXT,assignment_ref TEXT,dedup_key TEXT,status TEXT);
              CREATE TABLE runtime_requests(task_id TEXT,request_key TEXT,operation TEXT,result_json TEXT);
              INSERT INTO runtime_tasks VALUES ('t',3,'EXECUTING');
-             INSERT INTO runtime_nodes VALUES ('t',3,'a','asg-a','failed','[]');
-             INSERT INTO runtime_nodes VALUES ('t',3,'b',NULL,'pending','[\"a\"]');
-             INSERT INTO runtime_nodes VALUES ('t',3,'c','asg-c','running','[]');
+             INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',3,'a','asg-a','failed','[]');
+             INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',3,'b',NULL,'pending','[\"a\"]');
+             INSERT INTO runtime_nodes(task_id,revision,node_id,assignment_ref,status,dependencies_json) VALUES ('t',3,'c','asg-c','running','[]');
              INSERT INTO runtime_events(task_id,type,payload_json) VALUES
                ('t','HANDOFF_COORDINATOR_REQUIRED','{\"revision\":3,\"node\":\"a\",\"assignment_ref\":\"asg-a\"}');",
         ).unwrap();

@@ -7296,7 +7296,7 @@ async fn an_unknown_effect_hold_offers_only_a_close_the_service_accepts() {
         .await
         .unwrap()
         .unwrap();
-    let child = live_command(&runtime, &task, "pending-check").await;
+    let _child = live_command(&runtime, &task, "pending-check").await;
     for _ in 0..2 {
         service
             .sprint_pass(&project, &runtime, &mut jobs, false)

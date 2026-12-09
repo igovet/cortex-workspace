@@ -242,20 +242,18 @@ pub(super) async fn planning_no_progress() {
     let execution = start(&service, &project).await;
     let store = f.store();
 
-    // Observe the old failure immediately if a third prompt was dispatched.
-    until(
-        "one runtime question or a redundant third dispatch",
-        || async {
-            (state(&store, &execution).0 == "WAITING_USER" || engine_prompts(&f).len() >= 3)
-                .then_some(())
-        },
-    )
+    // Two distinct planning prompts end without progress. The runtime then
+    // consults the coordinator once about its own stop; that consultation is the
+    // third prompt, and the owner question follows from the coordinator's decision.
+    until("one runtime question", || async {
+        (state(&store, &execution).0 == "WAITING_USER").then_some(())
+    })
     .await;
     let prompts = engine_prompts(&f);
     assert_eq!(
         (state(&store, &execution).0.as_str(), prompts.len()),
-        ("WAITING_USER", 2),
-        "distinct fake ACP prompts, not conversation replay"
+        ("WAITING_USER", 3),
+        "two distinct planning prompts and one technical consultation, not conversation replay"
     );
     let questions = open_questions(&service, &project, &execution, 1).await;
     assert!(questions[0]["prompt"]
@@ -269,7 +267,7 @@ pub(super) async fn planning_no_progress() {
         json!(["retry_now", "other_approach", "retry_later"])
     );
     assert_eq!(events(&store, &execution, "PLAN_ACCEPTED").len(), 0);
-    assert_eq!(events(&store, &execution, "NATIVE_TURN_SETTLED").len(), 2);
+    assert_eq!(events(&store, &execution, "NATIVE_TURN_SETTLED").len(), 3);
     assert!(events(&store, &execution, "NATIVE_DRIVER_STOPPED").is_empty());
 
     let (draft,): (String,) = store
@@ -324,7 +322,7 @@ pub(super) async fn planning_no_progress() {
     }
     tokio::time::sleep(Duration::from_millis(650)).await;
     assert_eq!(history().await, before);
-    assert_eq!(engine_prompts(&f).len(), 2);
+    assert_eq!(engine_prompts(&f).len(), 3);
     assert_eq!(
         events(&store, &execution, "USER_QUESTION_REQUESTED").len(),
         1
@@ -343,7 +341,7 @@ pub(super) async fn planning_no_progress() {
     let runner = tokio::spawn(service.clone().serve());
     let restored = open_questions(&service, &project, &execution, 1).await;
     assert_eq!(restored[0]["questionId"], questions[0]["questionId"]);
-    assert_eq!(engine_prompts(&f).len(), 2);
+    assert_eq!(engine_prompts(&f).len(), 3);
     assert_eq!(
         events(&store, &execution, "USER_QUESTION_REQUESTED").len(),
         1
@@ -360,7 +358,7 @@ pub(super) async fn planning_no_progress() {
     )
     .await;
     completed(&store, &execution).await;
-    assert_eq!(engine_prompts(&f).len(), 3);
+    assert_eq!(engine_prompts(&f).len(), 4);
     assert_eq!(events(&store, &execution, "USER_ANSWER_RECEIVED").len(), 1);
     assert_eq!(events(&store, &execution, "ANSWER_SUBMITTED").len(), 1);
     service.stop().await.unwrap();
@@ -658,7 +656,10 @@ pub(super) async fn peer() {
                 }
                 let recovered = body.contains(NEW_EVIDENCE)
                     || (scenario == CORRECTION && body.contains("Do not repeat its prose."));
-                if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION) && !recovered {
+                if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION)
+                    && !recovered
+                    && !body.contains("Resolve this exact technical stop in the current task")
+                {
                     let count = std::fs::read_to_string("prompt-log.jsonl")
                         .unwrap()
                         .lines()
@@ -685,7 +686,40 @@ pub(super) async fn peer() {
                     .unwrap();
                     continue;
                 }
-                let call = if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION) {
+                let call = if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION)
+                    && body.contains("Resolve this exact technical stop in the current task")
+                {
+                    // The runtime consults the coordinator about its own stop. Only
+                    // the owner can supply the missing measurement, so the fixture
+                    // asks with the exact action IDs the runtime offered.
+                    let packet = prompt
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|block| block["text"].as_str())
+                        .flat_map(str::lines)
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .find(|value| value["owner_question_actions"].is_array())
+                        .expect("the consultation packet");
+                    let options = packet["owner_question_actions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|action| {
+                            let action = action.as_str().unwrap();
+                            let label = match action {
+                                "retry_now" => "Retry now: continue on the current approach".to_owned(),
+                                other => format!("Choose {other}"),
+                            };
+                            json!({"action":action,"label":label})
+                        })
+                        .collect::<Vec<_>>();
+                    json!({"name":"runtime_recovery_decide","arguments":{
+                        "decision":"ask_owner",
+                        "reason":"Only the owner can supply the missing measurement.",
+                        "question":{"text":"The planning answer is still incomplete without the measurement. How should it continue?",
+                            "options":options}}})
+                } else if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION) {
                     json!({"name":"answer_submit","arguments":{"request_key":"new-evidence-answer",
                         "text":"The disposable measurement was received."}})
                 } else if scenario == VERIFY {

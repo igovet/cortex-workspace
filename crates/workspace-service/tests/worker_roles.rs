@@ -18,7 +18,6 @@ mod hermetic;
 #[path = "support/namespace_host.rs"]
 mod namespace_host;
 
-use namespace_host::native_effects;
 #[allow(unused_imports)]
 use workspace_service::tool_path;
 

@@ -275,6 +275,72 @@ async fn a_persisting_environmental_failure_waits_and_is_rechecked_without_a_rep
     close(h).await;
 }
 
+/// The runtime's technical consultation of the coordinator, played by the
+/// fixture: it records the coordinator's decision to ask the owner with the
+/// question the runtime allows for this request, then finishes the consultation.
+fn coordinator_asks_owner(s: &Store) {
+    use cortex_core::{
+        channels::{self, Principal},
+        lifecycle::automatic::{self, ConsultationAdmission, ConsultationDecision},
+    };
+    s.write(|db| {
+        let owed = automatic::owed(db, "t")?.expect("a consultation is owed");
+        assert_eq!(owed.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+        db.execute(
+            "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.not_before',0)
+             WHERE task_id='t' AND type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'
+               AND json_extract(payload_json,'$.continuation_event')=?",
+            [owed.event],
+        )?;
+        let ConsultationAdmission::Run(admission) =
+            automatic::admit_consultation_tx(db, "t", owed.event)?
+        else {
+            panic!("the consultation was not admitted");
+        };
+        let owner = db.query_row(
+            "SELECT owner_ref,epoch FROM task_owners WHERE task_id='t'",
+            [],
+            |r| {
+                Ok(OwnerEpoch {
+                    owner: r.get(0)?,
+                    epoch: r.get(1)?,
+                })
+            },
+        )?;
+        let request = format!("stop:{}:{admission}", owed.event);
+        let credential = channels::issue_tx(
+            db,
+            "t",
+            &owner,
+            Principal::TechnicalRecovery {
+                request: &request,
+                action: "retry",
+            },
+        )?;
+        channels::bind_session_tx(db, &credential, "fixture-coordinator")?;
+        let identity =
+            channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+        channels::record_technical_recovery_tx(
+            db,
+            &identity,
+            &credential.channel_id,
+            &json!({"decision":"ask_owner","reason":"Only the owner can decide about the verifier environment.",
+                "question":{"text":"The final check cannot run in the verifier environment. `/bin/sh check.sh missing`: the program is not found there. How should it continue?",
+                "description":"The verifier could not start the check.",
+                "options":automatic::consultation_question_actions(db, "t", &request)?
+                    .into_iter().map(|action| json!({"action":action,"label":format!("Choose {action}")}))
+                    .collect::<Vec<_>>()}}),
+        )?;
+        channels::revoke_tx(db, &credential.channel_id)?;
+        db.execute(
+            "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+            [&credential.channel_id],
+        )?;
+        automatic::finish_consultation_tx(db, "t", owed.event, ConsultationDecision::AskOwner)
+    })
+    .unwrap();
+}
+
 /// Past the 10-minute recheck the runtime stops waiting and asks the owner one
 /// question (no model call) naming the command and the reason; nothing is recorded
 /// as failed or passed.
@@ -291,6 +357,12 @@ async fn after_the_ten_minute_recheck_the_owner_is_asked_once() {
             Ok(())
         })
         .unwrap();
+        // The runtime holds the task for its technical consultation of the
+        // coordinator before any owner question exists.
+        let step = h.advance("t".into(), o.clone()).await.unwrap();
+        assert_eq!(step["state"], "RECOVERING", "{step}");
+        assert_eq!(count(&s, "USER_QUESTION_REQUESTED"), 0);
+        coordinator_asks_owner(&s);
         let step = h.advance("t".into(), o.clone()).await.unwrap();
         assert_eq!(step["state"], "WAITING_USER", "{step}");
         assert_eq!(state(&s), "WAITING_USER");

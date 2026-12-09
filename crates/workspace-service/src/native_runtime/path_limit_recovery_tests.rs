@@ -17,12 +17,18 @@ async fn fixture_coordinator_asks_at_path_limit(runtime: &Runtime) {
         };
         let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task],
             |r| Ok(OwnerEpoch { owner:r.get(0)?, epoch:r.get(1)? }))?;
+        let asked: i64 = db.query_row("SELECT count(*) FROM pending_questions", [], |r| r.get(0))?;
         let request = format!("stop:{}:{admission}", owed.event);
         let credential = channels::issue_tx(db, &task, &owner, Principal::TechnicalRecovery { request:&request, action:"retry" })?;
         channels::bind_session_tx(db, &credential, "fixture-path-coordinator")?;
         let identity = channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
         channels::record_technical_recovery_tx(db, &identity, &credential.channel_id,
-            &json!({"decision":"ask_owner","reason":"The retained path limit still prevents a complete observation."}))?;
+            &json!({"decision":"ask_owner","reason":"The retained path limit still prevents a complete observation.",
+                "question":{"text":format!("May the path limit be re-checked? Confirmed driver stops: {}.", asked + 1),
+                "description":"The retained path limit still prevents a complete observation.",
+                "options":automatic::consultation_question_actions(db, &task, &request)?
+                    .into_iter().map(|action| json!({"action":action,"label":if action == "retry_now" { "Retry now and re-check the path limit".to_owned() } else { format!("Choose {action}") }}))
+                    .collect::<Vec<_>>()}}))?;
         channels::revoke_tx(db, &credential.channel_id)?;
         db.execute("UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?", [&credential.channel_id])?;
         automatic::finish_consultation_tx(db, &task, owed.event, ConsultationDecision::AskOwner)

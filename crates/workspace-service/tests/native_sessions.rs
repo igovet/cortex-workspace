@@ -4156,7 +4156,16 @@ async fn claude_permission_requests_follow_runtime_policy() {
                 native("read", json!({"file_path":file}), Some(file.clone())),
                 &allow,
             ),
-            (native("search", json!({"pattern":"x"}), None), &allow),
+            (
+                {
+                    // Claude names its search tools; a project search is
+                    // allowed by the name, so the fixture carries it.
+                    let mut search = native("search", json!({"pattern":"x"}), None);
+                    search["toolCall"]["_meta"] = json!({"claudeCode":{"toolName":"Grep"}});
+                    search
+                },
+                &allow,
+            ),
             (
                 native("edit", json!({"file_path":file}), Some(file.clone())),
                 &reject,
@@ -12910,6 +12919,14 @@ async fn verification_drift_blocks_the_pass() {
                 |r| r.get(0),
             )?;
             assert_eq!(changed, 1);
+            // The event names what the review bound and why, for the owner.
+            let (kind, why): (Option<String>, Option<String>) = db.query_row(
+                "SELECT json_extract(payload_json,'$.binding.kind'),json_extract(payload_json,'$.why')
+                 FROM runtime_events WHERE type='VERIFICATION_REVISION_CHANGED'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert!(kind.is_some() && why.is_some_and(|w| !w.is_empty()));
             let approved: i64 = db.query_row(
                 "SELECT count(*) FROM runtime_nodes WHERE stage='review' AND status='completed'
                     AND json_extract(result_json,'$.verdict')='APPROVE'",

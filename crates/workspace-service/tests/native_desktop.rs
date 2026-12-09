@@ -2254,7 +2254,7 @@ async fn opencode_web_service_probe() {
     let root = f.0.join("project");
     std::fs::write(&root.join("scenario.txt"), "opencode-web\n").unwrap();
     std::fs::write(&root.join("actual.txt"), "cortex-observed-0123456789abcdef0123456789abcdef\n").unwrap();
-    let online = std::env::var_os("CORTEX_OPENCODE_ONLINE").is_some();
+    let _online = std::env::var_os("CORTEX_OPENCODE_ONLINE").is_some();
     let home = root.join(".opencode-home");
     let config = home.join(".config/opencode");
     let credentials = home.join(".local/share/opencode");
@@ -2392,9 +2392,10 @@ async fn native_acp_web_service_probe(engine: &str) {
             let mut statement = db.prepare(
                 "SELECT type FROM runtime_events WHERE task_id=? ORDER BY id DESC LIMIT 12",
             )?;
-            Ok(statement
+            let rows = statement
                 .query_map([&task], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
         .unwrap();
     println!(
@@ -10039,6 +10040,7 @@ fn main() {
         native_baseline::run();
         #[cfg(not(feature = "test-observations"))]
         panic!("native-baseline-probe requires --features test-observations");
+        #[cfg(feature = "test-observations")]
         return;
     }
     // `worker-question-restart-probe` runs every restart journey; the `=<scenario>` form
