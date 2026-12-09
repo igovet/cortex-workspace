@@ -425,11 +425,28 @@ function NewBranch(props: { d: Of<"branch">; onClose: () => void }) {
   </>;
 }
 
-const Confirm = (props: { title: string; note: JSX.Element; action: string; danger?: boolean; pending?: () => string | undefined; onClose: () => void; onGo: () => void }) => <>
-  <Head title={props.title} close="Cancel" onClose={props.onClose} />
-  <div class="dlg-b"><div class="cap muted">{props.note}</div><Show when={props.pending}><RequestStatus text={props.pending?.()} /></Show></div>
-  <ActionBar place="dialog"><button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Cancel</button><button class={`btn ${props.danger ? "btn-danger" : "btn-primary"} btn-lg`} onClick={() => props.onGo()}>{props.action}</button></ActionBar>
-</>;
+/** Runs a press's work at once (never a tick later) and turns a throw into a rejection. */
+const settle = <T,>(work: () => T | Promise<T>): Promise<T> => { try { return Promise.resolve(work()); } catch (error) { return Promise.reject(error); } };
+
+/**
+ * A confirmation. The press runs once while its work is under way (the button reads busy), a failure stays on the dialog as
+ * a message with the button usable again, and the dialog closes only through `onGo`'s own success, never on a timer.
+ */
+const Confirm = (props: { title: string; note: JSX.Element; action: string; danger?: boolean; pending?: () => string | undefined; onClose: () => void; onGo: () => void | Promise<unknown> }) => {
+  const [busy, setBusy] = createSignal(false);
+  const [problem, setProblem] = createSignal<string | null>(null);
+  const go = () => {
+    if (busy()) return;
+    setBusy(true); setProblem(null);
+    void settle(() => props.onGo()).catch(error => setProblem(error instanceof Error && error.message ? error.message : "The action did not finish. Try again.")).finally(() => setBusy(false));
+  };
+  return <>
+    <Head title={props.title} close="Cancel" onClose={props.onClose} />
+    <div class="dlg-b"><div class="cap muted">{props.note}</div><Show when={props.pending}><RequestStatus text={props.pending?.()} /></Show>
+      <Show when={problem()}>{why => <div class="cap st-warn" role="alert">{why()}</div>}</Show></div>
+    <ActionBar place="dialog"><button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Cancel</button><button class={`btn ${props.danger ? "btn-danger" : "btn-primary"} btn-lg`} aria-busy={busy() ? "true" : undefined} aria-disabled={busy() ? "true" : undefined} data-why={busy() ? "Working on it" : undefined} onClick={go}>{props.action}</button></ActionBar>
+  </>;
+};
 
 /** The service keeps a confirmed Push summary whole up to this many UTF-8 bytes and refuses a longer one. */
 export const PUSH_SUMMARY_MAX_BYTES = 8000;
@@ -497,14 +514,21 @@ function Push(props: { d: Of<"push">; onClose: () => void }) {
 function Prompt(props: { d: Of<"prompt">; onClose: () => void }) {
   const [text, setText] = createSignal(props.d.value ?? "");
   const ready = () => props.d.optional || !!text().trim();
-  const go = () => { if (ready()) void Promise.resolve(props.d.go(text())).then(done => { if (done) props.onClose(); }); };
+  const [busy, setBusy] = createSignal(false);
+  const [problem, setProblem] = createSignal<string | null>(null);
+  const go = () => {
+    if (!ready() || busy()) return;
+    setBusy(true); setProblem(null);
+    void settle(() => props.d.go(text())).then(done => { if (done) props.onClose(); }, error => setProblem(error instanceof Error && error.message ? error.message : "The action did not finish. Try again.")).finally(() => setBusy(false));
+  };
   return <>
     <Head title={props.d.title} close="Cancel" onClose={props.onClose} />
     <div class="dlg-b">
+      <Show when={problem()}>{why => <div class="cap st-warn" role="alert">{why()}</div>}</Show>
       <label class="fld"><span class="lab">{props.d.label}</span><input class="inp" data-autofocus aria-label={props.d.label} value={text()} onInput={e => setText(e.currentTarget.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); go(); } }} /></label>
       <Show when={props.d.hint}><div class="cap muted">{props.d.hint}</div></Show>
     </div>
-    <ActionBar place="dialog"><button class="btn btn-line btn-lg" onClick={() => props.onClose()}>Cancel</button><button class="btn btn-primary btn-lg" aria-disabled={ready() ? undefined : "true"} data-why={ready() ? undefined : "Fill in the field first"} onClick={go}>{props.d.action}</button></ActionBar>
+    <ActionBar place="dialog"><button class="btn btn-line btn-lg" onClick={() => props.onClose()}>Cancel</button><button class="btn btn-primary btn-lg" aria-busy={busy() ? "true" : undefined} aria-disabled={ready() && !busy() ? undefined : "true"} data-why={busy() ? "Working on it" : ready() ? undefined : "Fill in the field first"} onClick={go}>{props.d.action}</button></ActionBar>
   </>;
 }
 
@@ -516,7 +540,7 @@ function Describe(props: { d: Of<"describe">; onClose: () => void }) {
   const [title, setTitle] = createSignal("");
   const files = createAttachments(), mic = createDictation();
   const why = () => busy() ? "Creating the task" : props.d.optional || text().trim() ? undefined : "Describe it first";
-  const go = () => { if (why()) return; setBusy(true); void Promise.resolve(props.d.go(text(), request.run, title().trim())).then(done => { setBusy(false); if (done) props.onClose(); }); };
+  const go = () => { if (why()) return; setBusy(true); void settle(() => props.d.go(text(), request.run, title().trim())).then(done => { if (done) props.onClose(); }, () => {}).finally(() => setBusy(false)); };
   return <>
     <Head title={props.d.title} close="Cancel" onClose={props.onClose} />
     <div class="dlg-b">
@@ -568,10 +592,10 @@ export function ReviewDialogs() {
   const close = () => ws.closeDialog();
   const of = <K extends WsDialog["kind"]>(kind: K) => { const x = d(); return x?.kind === kind ? x as Of<K> : null; };
   const open = (name: string) => d()?.kind === name;
-  const run = (command: Parameters<typeof ws.run>[0]) => { ws.ok(command, () => { close(); }); };
+  const run = (command: Parameters<typeof ws.run>[0]) => ws.run(command).then(receipt => { if (receipt.ok) close(); });
   const running = (id: string) => { for (const r of ws.store.state().repos) { const c = r.checkouts.find(x => x.id === id); if (c?.taskId) return ws.store.state().tasks.find(t => t.id === c.taskId)?.process === "live"; } return false; };
   return <>
-    <Modal open={open("confirm")} onClose={close} label="Confirm"><Show when={of("confirm")} keyed>{x => <Confirm title={x.title} note={x.note} action={x.action} danger={x.danger} pending={x.pending} onClose={close} onGo={() => { void Promise.resolve(x.go()).then(done => { if (done) close(); }); }} />}</Show></Modal>
+    <Modal open={open("confirm")} onClose={close} label="Confirm"><Show when={of("confirm")} keyed>{x => <Confirm title={x.title} note={x.note} action={x.action} danger={x.danger} pending={x.pending} onClose={close} onGo={() => Promise.resolve(x.go()).then(done => { if (done && ws.dialog() === x) close(); })} />}</Show></Modal>
     <Modal open={open("clear-legacy-merge")} onClose={close} label="Clear saved merge record"><Show when={of("clear-legacy-merge")} keyed>{x => <ClearLegacyMerge d={x} onClose={close} />}</Show></Modal>
     <Modal open={open("prompt")} onClose={close} label="Name"><Show when={of("prompt")} keyed>{x => <Prompt d={x} onClose={close} />}</Show></Modal>
     <Modal open={open("describe")} onClose={close} label={of("describe")?.title ?? "Describe"}><Show when={of("describe")} keyed>{x => <Describe d={x} onClose={close} />}</Show></Modal>

@@ -9,6 +9,8 @@ import "./owner-actions.css";
 
 /** How often the machine's open owner actions are read again. An action waits until the owner acts, so this is quick enough. */
 export const OWNER_ACTIONS_POLL_MS = 5000;
+/** How long a card the owner settled stays closed against reads that still list it. */
+export const OWNER_ACTION_SETTLED_HOLD_MS = 60_000;
 /** Where this app keeps the actions it has already announced, so a relaunch does not announce them again. */
 export const SEEN_OWNER_ACTIONS_KEY = "cw.notified-owner-actions";
 const SEEN_LIMIT = 200;
@@ -37,17 +39,24 @@ function createOwnerActions(): OwnerActionsFeed {
   const [actions, setActions] = createSignal<OwnerAction[]>([]);
   const [phoneTokens, setPhoneTokens] = createSignal(true);
   let reading = false;
+  // Cards the owner just settled. A read that began before the settling (or a late delivery of the same list) still lists
+  // them; they stay closed until the service stops listing them, or for a bounded time.
+  const settledAt = new Map<string, number>();
   const read = () => {
     if (reading || ws.store.connection().state !== "connected") return;
     reading = true;
     void ws.store.ownerActions().then(next => {
-      if (next) { setActions(next.actions); setPhoneTokens(next.phoneTokens); } else setActions([]);
+      if (next) {
+        const listed = new Set(next.actions.map(keyOf)), now = Date.now();
+        for (const [key, at] of settledAt) if (!listed.has(key) || now - at > OWNER_ACTION_SETTLED_HOLD_MS) settledAt.delete(key);
+        setActions(next.actions.filter(a => !settledAt.has(keyOf(a)))); setPhoneTokens(next.phoneTokens);
+      } else setActions([]);
     }, () => {}).finally(() => { reading = false; });
   };
   read();
   const timer = setInterval(read, OWNER_ACTIONS_POLL_MS);
   onCleanup(() => clearInterval(timer));
-  const closed = (key: string) => { setActions(list => list.filter(x => keyOf(x) !== key)); read(); };
+  const closed = (key: string) => { settledAt.set(key, Date.now()); setActions(list => list.filter(x => keyOf(x) !== key)); read(); };
   return { actions, phoneTokens, read, closed };
 }
 // The window's one feed, published by the floating stack (mounted once per window). Task pages read it, so ten

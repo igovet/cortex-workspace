@@ -162,6 +162,19 @@ function Question(props: Shared & { ask: Accessor<Ask>; n: number; of: number; h
   </div>;
 }
 
+/** Answers the service acknowledged from this window, by question and per store, so a form mounted again (another tab) still reads them as given when a projection lists the same question open. */
+const ACKNOWLEDGED_HOLD_MS = 60_000;
+type Given = Record<string, { text: string; files?: AttachmentInput[] }>;
+const acknowledged = new WeakMap<object, Map<string, { text: string; files?: AttachmentInput[]; at: number }>>();
+const ledger = (store: object) => { let m = acknowledged.get(store); if (!m) acknowledged.set(store, m = new Map()); return m; };
+const remember = (store: object, given: Given) => { const at = Date.now(), m = ledger(store); for (const [key, a] of Object.entries(given)) m.set(key, { ...a, at }); };
+function recalled(store: object, asks: Ask[]): Given {
+  const now = Date.now(), m = ledger(store), out: Given = {};
+  for (const [key, a] of m) if (now - a.at > ACKNOWLEDGED_HOLD_MS) m.delete(key);
+  for (const ask of asks) { const a = m.get(answerKey(ask)); if (a) out[answerKey(ask)] = { text: a.text, files: a.files }; }
+  return out;
+}
+
 /**
  * The open questions of one run, as one form. Every question asked together is on view at once with its own answer, and
  * one button sends them all as one answer. Once sent, the form reads as answered until the machine's record catches up;
@@ -172,7 +185,7 @@ export function QuestionForm(props: Shared & { asks: Ask[]; waiting: (ask: Ask) 
   const [fields, setFields] = createSignal<Record<string, Field>>({});
   const register = (id: string, field: Field | null) => setFields(all => { const next = { ...all }; if (field) next[id] = field; else delete next[id]; return next; });
   /** The answers the machine recorded from this form, by question. */
-  const [sent, setSent] = createSignal<Record<string, { text: string; files?: AttachmentInput[] }>>({});
+  const [sent, setSent] = createSignal<Record<string, { text: string; files?: AttachmentInput[] }>>(recalled(ws.store, props.asks));
   /** The answers on their way, shown as answered from the press. Their fields stay behind them, so a refusal loses nothing. */
   const [inFlight, setInFlight] = createSignal<Record<string, { text: string; files?: AttachmentInput[] }>>({});
   const [sending, setSending] = createSignal(false);
@@ -214,7 +227,7 @@ export function QuestionForm(props: Shared & { asks: Ask[]; waiting: (ask: Ask) 
     const given = Object.fromEntries(list.map(a => [answerKey(a.ask), { text: a.text, files: a.attachments }]));
     setFailure(null); setSending(true); setInFlight(given);
     void work.then(r => {
-      if (r.ok) { for (const confirmed of confirmations) confirmed?.(); setSent(prior => ({ ...prior, ...given })); }
+      if (r.ok) { for (const confirmed of confirmations) confirmed?.(); remember(ws.store, given); setSent(prior => ({ ...prior, ...given })); }
       else setFailure(r.message || copy().failure);
     }, () => setFailure(copy().failure)).finally(() => { setInFlight({}); setSending(false); });
   };

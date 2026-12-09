@@ -269,6 +269,33 @@ it.each(["confirm", "prompt"] as const)("%s callbacks keep a refusal open and cl
   expect(document.activeElement).toBe(h.trigger());
 });
 
+it.each(["confirm", "prompt"] as const)("%s runs once per press, shows a failed action and stays usable", async kind => {
+  const h = mount();
+  let calls = 0, fail = true;
+  const go = () => { calls++; return fail ? Promise.reject(new Error("The service is unreachable.")) : Promise.resolve(true); };
+  h.open(kind === "confirm" ? { kind, title: "Stop worker?", note: "One worker", action: "Confirm", go } : { kind, title: "Stop command?", label: "Reason", action: "Confirm", go });
+  if (kind === "prompt") type("input", "Keep the reason");
+  const press = button("Confirm");
+  press.click(); press.click(); await settle();
+  expect(calls).toBe(1);
+  expect(active()?.querySelector('[role="alert"]')?.textContent).toBe("The service is unreachable.");
+  expect(button("Confirm").getAttribute("aria-busy")).toBeNull();
+  fail = false;
+  button("Confirm").click(); await settle();
+  expect(calls).toBe(2);
+  expect(active()).toBeNull();
+});
+
+it("a confirmation that finishes after the owner moved to another dialog does not close that dialog", async () => {
+  const h = mount();
+  let finish!: (done: boolean) => void;
+  h.open({ kind: "confirm", title: "Stop worker?", note: "One worker", action: "Confirm", go: () => new Promise<boolean>(resolve => { finish = resolve; }) });
+  button("Confirm").click(); await settle();
+  h.open({ kind: "branch", projectId: "p" }); await settle();
+  finish(true); await settle();
+  expect(active()?.textContent).toContain("Create branch");
+});
+
 it("unsaved settings keep the dialog, destination and draft after a save refusal", async () => {
   const h = mount(), key = h.state.machines[0].id + ":routing";
   h.ws.settings.setDraft(key, { kept: true });
