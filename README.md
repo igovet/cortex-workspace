@@ -1112,7 +1112,9 @@ Automatic, a result that passes the manual Accept rules is marked as automatical
 result card and conversation. Automatic also finishes it on the current branch before releasing
 dependents. Independent tasks can start together in the project folder or a shared sprint
 worktree. Eligible writers use temporary assignment worktrees based on the same recorded
-commit. Cortex integrates their changes before independent review and verification. A commit
+commit. An independent Workspace writer can start in an isolated checkout while another task
+reviews or verifies the project. Its checkout includes supported dirty project inputs, and Cortex
+preserves the canonical index when applying its scoped changes. A commit
 that includes edits from multiple members waits for their verified results to be accepted. An isolated
 step that parks on a dependency can resume in the same checkout after Cortex confirms
 the previous process exited and verifies the retained changes. Where temporary
@@ -1148,7 +1150,7 @@ Automatic workers, including reviewers, can switch to another configured engine 
 
 Timed worker retries leave ready siblings eligible to run. The idle driver wakes for the earliest eligible retry, owner input, a scheduling change or cancellation. [Worker recovery](docs/features/recovery-and-replacement/index.md).
 
-Workspace coordinates shared-checkout work with scheduler leases. A change review leases its exact, authoritatively recorded review paths when attribution is complete, allowing disjoint reviews to proceed in parallel. Incomplete attribution and older review bindings conservatively lease the checkout root; runtime verification and reconciliation still hold the whole checkout. Sprint plan and revision reviews judge proposals and do not lease project files. Review binds the task's own changes, while other uncommitted files remain context; an edit to a bound file still requires a fresh review. See [review bindings and scheduling leases](docs/features/orchestration/index.md#review-of-the-tasks-own-changes).
+Workspace coordinates shared-checkout work with scheduler leases. A change review leases its exact, authoritatively recorded review paths when attribution is complete, allowing disjoint reviews to proceed in parallel. When a review needs the whole checkout, another ordinary Workspace task can start an eligible writer in a temporary Git worktree. The writer sees the captured working files, including supported uncommitted changes. Applying its result to the shared checkout waits until the review or verification releases the destination. Sprint plan and revision reviews judge proposals and do not lease project files. Review binds the task's own changes, while other uncommitted files remain context; an edit to a bound file still requires a fresh review. See [review bindings and scheduling leases](docs/features/orchestration/index.md#review-of-the-tasks-own-changes).
 
 The review packet lists the current execution nodes with a recorded result and identifies each report. A reviewer can ask for missing execution evidence on the assignment that produced it, or report an unfinished goal with its verification limit. For example, a device test can require the messages sent, the actual replies and a result for each case. A local finding about a source file sends the affected worker a scoped repair. The reviewer can cite files from other assignments as evidence. The review packet lists the paths each current assignment can repair. The worker
 checks nearby files for the same defect and reports the paths it changed. The

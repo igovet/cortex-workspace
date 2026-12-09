@@ -150,7 +150,13 @@ while paused and retains the same hold while the observable blocker persists.
 Core's assignment worktree journal binds the exact runtime node, plan revision,
 owner epoch and verified Git checkout in the logical project's existing channel
 store. The host authenticates that record before launch and each gateway effect.
-An unresolved selection cannot silently fall through to the project folder.
+An independent task can isolate writes during a canonical review or verifier run.
+The runtime witnesses the Git base and bounded dirty project inputs before launch
+and copies them into the isolated checkout. The worker's original scope still
+controls effects. Integration rechecks affected file versions and applicable
+reservations, preserves unrelated canonical changes, and checks the index before
+and after writing. The canonical checkout is never used as an effect fallback for
+an unresolved isolated assignment.
 If a same-task pair cannot use separate checkouts, only the designated writer
 can change the shared path. The other worker's effective scope excludes that
 path, and native write routes are closed for that worker. It can edit its other
@@ -162,7 +168,7 @@ exit, scope, leases and exact target state. It accepts bounded modifications of 
 regular files and checks the applied bytes and executable modes before recording
 an integrated result. Recovery retains unresolved intents and blocks acceptance
 instead of replaying Git mutations or treating the isolated checkout as reviewed
-evidence. A dependency checkpoint can transfer checkout custody to a successor
+evidence. A checkout-wide review can run alongside an eligible writer from another ordinary task in a separate assignment worktree. Its isolation authorizes work on the captured baseline. Applying the result still requires a destination lease and a fresh check of the target files. A dependency checkpoint can transfer checkout custody to a successor
 assignment for the same node and revision after the predecessor process exit and
 channel revocation are confirmed. The runtime compares the retained checkout
 identity, clean index and patch before dispatch. The successor can read canonical

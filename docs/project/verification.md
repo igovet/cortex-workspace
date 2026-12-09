@@ -1111,8 +1111,10 @@ umask 022
 # Seeded service plus the app on a private authenticated Xvfb (X11 backend):
 bash scripts/native-dev.sh --xvfb -- --log-events --measure 15
 # The app on the developer's own display; the backend follows the session
-# (Wayland when WAYLAND_DISPLAY is set, otherwise X11) unless forced:
-bash scripts/native-dev.sh [--backend x11|wayland]
+# (Wayland when WAYLAND_DISPLAY is set, otherwise X11):
+bash scripts/native-dev.sh
+# Or explicitly select Wayland:
+bash scripts/native-dev.sh --backend wayland
 ```
 
 `scripts/native-dev.sh [--xvfb] [--backend x11|wayland] [-- APP_ARGS...]` builds

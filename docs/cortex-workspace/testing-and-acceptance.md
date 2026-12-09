@@ -1,6 +1,6 @@
 # Testing and acceptance
 
-**Status: the no-paid checks below run and pass for the implemented desktop. Not verified live: paid model runs, a real Ubuntu desktop session and GPU, a real microphone and a published GitHub release. No release qualification is implied.**
+**Status: the no-paid checks below run and pass for the implemented desktop except where explicitly noted. Not verified live: paid model runs, a real Ubuntu desktop session and GPU, a real microphone and a published GitHub release. No release qualification is implied.**
 
 Gate D passed on 2026-11-05 for the clickable browser prototype, recorded in [desktop approval](design/desktop-approval.md). Desktop implementation proceeds through the local vertical slice in the [roadmap](roadmap.md), and no desktop item waits for mobile. Gate M follows Gate D and requires mobile concepts, owner selection and recorded accessibility and offline scenarios. It gates only mobile and Android implementation. Mock evidence and the browser prototype are not production qualification.
 
@@ -64,7 +64,7 @@ the address handoff, not browser navigation, PR creation or a rendered click by 
 
 ## Native screen acceptance
 
-Every screen ported to the native Slint app (`apps/cortex-workspace-slint-desktop`, kit in `crates/workspace-slint-ui`) meets this standard. Mock and fixture evidence is not release qualification, and nothing here is a paid run.
+Every screen ported to the native Slint app (`apps/cortex-workspace-slint-desktop`, kit in `crates/workspace-slint-ui`) must meet this standard. Mock and fixture evidence is not release qualification, and nothing here is a paid run.
 
 1. **View-model unit tests** for the screen's state and ordering rules, on the shared client core where the logic lives.
 2. **Slint testing-backend interaction tests** for each action path (select, open, close, Back, Escape, retry and so on), using `i-slint-backend-testing` and accessible-label queries. Pointer dispatch exercises Slint hit-testing, not OS-level input.
@@ -81,7 +81,7 @@ bash scripts/native-screen-check.sh --verify <task-key>
 
 The launcher starts a private authenticated Xvfb (never the developer's display), isolates XDG and the session bus, runs every case first on the testing backend with mock time and again in a mapped winit/X11 window at scale 1, publishes the set only after validating it, and removes its Xvfb and scratch on exit. `--verify` re-checks the file list, PNG dimensions and hashes without a display. A later screen registers a `Scenario` (screen, state, sizes, setup and check callbacks, optional idle size) in `SCENARIOS` in `apps/cortex-workspace-slint-desktop/examples/native_screen_check/scenarios.rs`, adding real state fixtures rather than empty placeholders.
 
-Limits: capture is private X11 with software rendering, so Wayland, GPU presentation, physical phones and real OS input are not covered; they need their own recorded checks. A state the harness has no fixture for is reported as not run. The seeded dev loop is described in [verification](../project/verification.md#native-workspace-dev-loop).
+Limits: capture is private X11 with software rendering, so Wayland, GPU presentation, physical phones and real OS input are not covered; they need their own recorded checks. Applicable states without captures are reported as not run, not as unsupported. In the current `s04` evidence, startup loading, startup read error and first-run empty Home captures are not run; seeded Home, Not found and offline captures do not substitute for them. States not implemented by a screen are not applicable, rather than untested applicable states. The seeded dev loop is described in [verification](../project/verification.md#native-workspace-dev-loop).
 
 ## Result acceptance when workspace observation fails
 
