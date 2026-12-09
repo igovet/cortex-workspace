@@ -4067,7 +4067,9 @@ containment or account behavior.
   request before granting one-shot approval. The supported forms include
   discovery, local result bindings and batches of explicit session tools.
   Each named Cortex tool must be available to the current role and stage.
-  The gateway checks each operation again on dispatch.
+  The gateway checks each operation again on dispatch. A relative search is
+  checked against the bound checkout, including parent traversal and symlink
+  prefixes.
 
   Session MCP servers are reached
   only through OpenCode's `execute` (Code Mode) tool. One `execute` call is one
