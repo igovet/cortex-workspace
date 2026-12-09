@@ -2,9 +2,10 @@
 
 /* ---------- Tokens ---------- */
 :root {
-  --font: Inter, "Segoe UI", "Noto Sans", "Helvetica Neue", Arial, "Workspace Inter", "Workspace Noto Sans", sans-serif;
-  --serif: Charter, "Bitstream Charter", "Iowan Old Style", Georgia, "Noto Serif", "Workspace Charter", "Workspace Noto Serif", serif;
-  --mono: "JetBrains Mono", "SFMono-Regular", Menlo, "DejaVu Sans Mono", "Workspace JetBrains Mono", monospace;
+  /* Bundled faces first, so every client renders the same type regardless of what the host has installed. */
+  --font: "Workspace Inter", "Workspace Noto Sans", Inter, "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --serif: "Workspace Literata", Literata, "Workspace Noto Serif", Georgia, serif;
+  --mono: "Workspace JetBrains Mono", "JetBrains Mono", "SFMono-Regular", Menlo, "DejaVu Sans Mono", monospace;
   --t-cap: 12px; --t-sec: 13px; --t-ui: 14px; --t-content: 15px;
   --t-reading: 16px; --t-row-title: 15px; --t-detail: 14px; --t-subheading: 19px; --t-page-title: 21px;
   --r-ctl: 6px; --r-menu: 8px; --r-card: 10px; --r-composer: 16px;
