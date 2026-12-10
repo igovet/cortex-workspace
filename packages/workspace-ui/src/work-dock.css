@@ -296,7 +296,7 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
 .ws-app[data-shell="phone"] .ws-right-backdrop { opacity: 0; visibility: hidden; pointer-events: none; }
 .ws-app[data-shell="phone"] .ws-right-backdrop[data-open] { opacity: 1; visibility: visible; pointer-events: auto; }
 .ws-app[data-shell="phone"] [data-dock-dragging] > .ws-right-backdrop { opacity: var(--dp); visibility: visible; }
-.ws-app[data-shell="phone"] aside.work-dock { box-shadow: var(--elev-3); border-start-start-radius: 16px; border-end-start-radius: 16px; }
+.ws-app[data-shell="phone"] aside.work-dock.work-dock.work-dock { box-shadow: var(--elev-3); border-start-start-radius: 16px; border-end-start-radius: 16px; }
 .ws-app[data-shell="phone"] .work-dock[hidden] { display: none; transform: translateX(100%); box-shadow: none; }
 .ws-app[data-shell="phone"] [data-dock-dragging] > .work-dock { display: flex; transform: translateX(calc((1 - var(--dp)) * 100%)); }
 @media (prefers-reduced-motion: no-preference) {
