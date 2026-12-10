@@ -1,5 +1,5 @@
 /* The external-job wait card: the conversation's card language, in a state color. */
-.xjob { --xjob: var(--run); display: flex; flex-direction: column; gap: 6px; margin: 8px 0 8px 24px; padding: 10px 12px; min-width: 0; overflow: hidden;
+.xjob { --xjob: var(--run); display: flex; flex-direction: column; gap: 6px; margin: 8px 0; padding: 10px 12px; min-width: 0; overflow: hidden;
   border: 1px solid var(--line); border-radius: 10px; background: var(--bg-raised); }
 .xjob[data-tone="ok"] { --xjob: var(--ok); }
 .xjob[data-tone="warn"] { --xjob: var(--warn); }
@@ -21,7 +21,7 @@
 .xjob-bar[data-over] > i { background: var(--danger); }
 @media (prefers-reduced-motion: reduce) { .xjob-bar > i { transition: none; } }
 @media (max-width: 520px) {
-  .xjob { margin-left: 0; padding: 10px; }
+  .xjob { padding: 10px; }
   .xjob-head { flex-wrap: wrap; row-gap: 4px; }
   .xjob-run { margin-left: 24px; max-width: 100%; flex-basis: 100%; }
   .xjob-meta, .xjob-bar { padding-left: 0; margin-left: 0; }
