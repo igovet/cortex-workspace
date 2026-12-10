@@ -3,6 +3,7 @@ import { createContext, createEffect, createMemo, createSignal, For, on, onClean
 import type { WorkspaceCommand } from "@cortex/workspace-domain";
 import { useWs, WsContext } from "./ctx";
 import { ScreenActive } from "./freshness";
+import { turnLoader } from "./loader-clock";
 import { hrefOf, type Route } from "./router";
 import { suppressSelectionClick } from "./link-selection";
 import type { Fact } from "./selectors";
@@ -11,7 +12,7 @@ import { LoadingBar, Skeleton } from "./skeleton";
 export const I = (props: { n: string; s?: 12 | 14; class?: string }) => {
   const iconClass = () => `i ${props.s ? `s${props.s} ` : ""}i-${props.n}${props.class ? ` ${props.class}` : ""}`;
   return <Show when={props.n === "loader"} fallback={<i class={iconClass()} aria-hidden="true" />}>
-    <svg class={`${iconClass()} ws-loader`} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <svg class={`${iconClass()} ws-loader`} viewBox="0 0 24 24" fill="none" aria-hidden="true" ref={el => onCleanup(turnLoader(el))}>
       <circle cx="12" cy="12" r="9" pathLength="12" stroke="currentColor" stroke-width="1.6"
         stroke-linecap="round" stroke-dasharray="9.5 2.5" />
     </svg>

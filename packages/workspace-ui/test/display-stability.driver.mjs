@@ -205,7 +205,16 @@ async function chromium(port) {
   const frames = [];
   for (let time = 0; time < 2400; time += 200) {
     await evaluate(windows[1], `(async () => {
-      const animation = document.querySelector(${JSON.stringify(selector)}).getAnimations()[0];
+      // The arc is stepped by the loader clock; parking it (a hidden window) lets the probe place each position itself.
+      const icon = document.querySelector(${JSON.stringify(selector)});
+      if (icon.localName === "svg") {
+        document.documentElement.setAttribute("data-hidden", "");
+        await new Promise(resolve => setTimeout(resolve, 50));
+        icon.firstElementChild.style.strokeDashoffset = String(-${time / 200});
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        return;
+      }
+      const animation = icon.getAnimations()[0];
       animation.pause(); await animation.ready; animation.currentTime = ${time + 10};
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     })()`);
@@ -234,7 +243,7 @@ async function chromium(port) {
   console.log(JSON.stringify(log));
   if (!legacy) {
     assert.equal(spinner.tag, "svg");
-    assert.equal(spinner.animation, "ws-loader-turn");
+    assert.equal(spinner.animation, "none", "the arc is stepped by the loader clock, not a CSS animation");
     assert.equal(spinner.willChange, "auto");
     assert.equal(spinner.mask, "none");
     assert.deepEqual(spinner.size, [12, 12]);

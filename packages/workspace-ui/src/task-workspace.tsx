@@ -2,6 +2,7 @@ import { TaskBranch } from "./task-branch";
 import { createContext, createMemo, For, Show, type Accessor, type JSX } from "solid-js";
 import type { ProjectRepo, TaskOverlay } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
+import { Keyed } from "./kit";
 import type { ProjectSummary } from "./selectors";
 import "./task-workspace.css";
 
@@ -76,13 +77,14 @@ export function TaskWorkspacePanel(props: {
     <div class="task-workspace__section">
       <h3>{ws.t("taskWorkspaceOtherTasks")}</h3>
       <Show when={tasks().length > 0} fallback={<p class="task-workspace__muted">{ws.t(tasksConfirmed() ? "taskWorkspaceNoConfirmedTasks" : "taskWorkspaceTasksUnknown")}</p>}>
-        <ul class="task-workspace__tasks"><For each={tasks().slice(0, 4)}>{view => {
-          const unknown = () => view.unknown || view.task.process === "unknown";
-          return <li><span class="task-workspace__task-title">{view.task.title}</span>
-            <span>{ws.t(unknown() ? "taskWorkspaceUnknown" : view.task.status === "needs_you" ? "taskWorkspaceWaiting" : "taskWorkspaceActive")}</span>
-            <small>{location(project() ? ws.store.taskWorkspaceOverlay(project()!.id, view.id) : undefined)} <TaskBranch view={view} /></small>
+        <ul class="task-workspace__tasks"><Keyed each={tasks().slice(0, 4)} by={view => view.id}>{viewOf => {
+          const view = () => viewOf();
+          const unknown = () => view().unknown || view().task.process === "unknown";
+          return <li><span class="task-workspace__task-title">{view().task.title}</span>
+            <span>{ws.t(unknown() ? "taskWorkspaceUnknown" : view().task.status === "needs_you" ? "taskWorkspaceWaiting" : "taskWorkspaceActive")}</span>
+            <small>{location(project() ? ws.store.taskWorkspaceOverlay(project()!.id, view().id) : undefined)} <TaskBranch view={view()} /></small>
           </li>;
-        }}</For></ul>
+        }}</Keyed></ul>
         <Show when={tasks().length > 4}><p class="task-workspace__muted">{ws.t("taskWorkspaceMoreTasks").replace("{count}", String(tasks().length - 4))}</p></Show>
       </Show>
     </div>

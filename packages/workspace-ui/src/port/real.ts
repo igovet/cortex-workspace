@@ -755,8 +755,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   }
 
   type RepoRead = ProjectRepo & { openBranch: string; defaultBranch: string; taskDiffs?: Record<string,{files:FileDiff[];reason?:string}> };
-  type RepoEntry = { at: number; pending: Promise<void>; running: boolean; value: RepoRead | null; read: RepositoryReadState };
+  type RepoEntry = { at: number; pending: Promise<void>; running: boolean; value: RepoRead | null; read: RepositoryReadState; digest?: string };
   const repoReads = new Map<string, RepoEntry>();
+  /** The read state each project's observers last heard. An unchanged read is not announced again. */
+  const repoAnnounced = new Map<string, RepositoryReadState>();
   const repoRetries = new Map<string, { timer?: ReturnType<typeof setTimeout>; failures: number }>();
   // Only service codes select copy. Neither raw Git output nor arbitrary transport messages reach the Git tab.
   function repositoryError(error: unknown): string {
@@ -779,7 +781,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   }
   function publishRepository(id: string, entry: RepoEntry) {
     if (repoReads.get(id) !== entry || !projects.some(p => p.projectId === id)) return;
-    for (const notify of observers) notify({ kind: "repository", projectId: id, read: entry.read });
+    if (repoAnnounced.get(id) !== entry.read) {
+      repoAnnounced.set(id, entry.read);
+      for (const notify of observers) notify({ kind: "repository", projectId: id, read: entry.read });
+    }
     if (entry.read.status === "loaded") {
       planBackgroundFetch();
       if (!fetchAttempts.has(id)) void fetchOpenProject(id);
@@ -788,6 +793,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   function forgetRepository(id: string) {
     fetchAttempts.delete(id);
     repoReads.delete(id);
+    repoAnnounced.delete(id);
     clearTimeout(repoRetries.get(id)?.timer);
     repoRetries.delete(id);
   }
@@ -812,8 +818,9 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     const previous = entry?.value ?? null;
     const current: RepoEntry = {
       at: Date.now(), pending: Promise.resolve(), running: true, value: previous,
-      // Keep the failure visible during automatic retries, without flashing to a loading page.
-      read: !manual && entry?.read.status === "error" ? entry.read : { status: "loading" },
+      // Keep the last read (or the failure) visible during an automatic refresh, without flashing to a loading state.
+      read: !manual && entry && entry.read.status !== "loading" ? entry.read : { status: "loading" },
+      digest: entry?.digest,
     };
     repoReads.set(id, current);
     publishRepository(id, current);
@@ -821,9 +828,17 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     current.pending = machine<RepoRead | null>("repo.snapshot", id).then(value => {
       if (!value || value.projectId !== id || !Array.isArray(value.checkouts) ||
           (value.hasGit !== false && !value.checkouts.length)) throw new Error("Missing repository facts");
-      current.value = value;
-      current.read = { status: value.hasGit === false ? "not-a-repository" : "loaded", repo: value,
-        openBranch: value.openBranch, defaultBranch: value.defaultBranch };
+      // An unchanged answer keeps the very objects the screens already show, so nothing downstream updates.
+      const digest = JSON.stringify(value);
+      if (previous && entry?.read.status !== "error" && entry?.read.status !== "loading" && entry?.digest === digest) {
+        current.value = previous;
+        current.read = entry.read;
+      } else {
+        current.value = value;
+        current.read = { status: value.hasGit === false ? "not-a-repository" : "loaded", repo: value,
+          openBranch: value.openBranch, defaultBranch: value.defaultBranch };
+      }
+      current.digest = digest;
       if (repoReads.get(id) !== current) return;
       clearTimeout(repoRetries.get(id)?.timer);
       repoRetries.delete(id);

@@ -67,7 +67,14 @@ async function measure(legacy) {
   const frames = [], styles = [];
   for (let time = 0; time < 2400; time += 200) {
     await evaluate(`(() => {
-      const animation = document.querySelector(${selector}).getAnimations()[0];
+      const icon = document.querySelector(${selector});
+      if (icon.localName === "svg") {
+        // The arc is stepped by the loader clock; a hidden window parks it so the probe can place each position.
+        document.documentElement.setAttribute("data-hidden", "");
+        icon.firstElementChild.style.strokeDashoffset = String(-${time / 200});
+        return true;
+      }
+      const animation = icon.getAnimations()[0];
       animation.pause(); animation.currentTime = ${time + 10};
       return true;
     })()`);
@@ -108,7 +115,7 @@ async function inspect() {
     webkit: [WebKit2.get_major_version(), WebKit2.get_minor_version(), WebKit2.get_micro_version()].join("."),
     hardwarePolicy: view.get_settings().get_hardware_acceleration_policy(), current, legacy,
   }));
-  if (current.tag !== "svg" || current.animation !== "ws-loader-turn" || current.willChange !== "auto"
+  if (current.tag !== "svg" || current.animation !== "none" || current.willChange !== "auto"
       || current.masked || current.size.join(",") !== "12,12"
       || current.distinct < 9 || !current.stationary || current.outsideChanged !== 0
       || !legacy.masked || legacy.distinct < 9 || !legacy.stationary) {

@@ -5,7 +5,7 @@ import { emptyWorkspace } from "@cortex/workspace-domain";
 import type { CommandEnvelope, MachineFacts, PortUpdate, ProjectionUpdate, WorkspaceCommand } from "@cortex/workspace-domain";
 import { createRealPort, MACHINE_POLL_MS, machineReadDelay, planFrom, unavailableTransport, usageObserved, USAGE_GRACE_MS, USAGE_LATE_MS, USAGE_REFRESH_MS, USAGE_RETRY_MS, type ProjectLocator } from "../src/port/real";
 import { capabilitiesWire, flush, scriptedTransport, snapshot, wireDecision, wireTask } from "./support";
-import { MACHINE_OPS, REPO_RETRY_MS } from "../src/port/real";
+import { MACHINE_OPS, REPO_RETRY_MS, GIT_VISIBLE_REFRESH_MS } from "../src/port/real";
 
 const projects: ProjectLocator[] = [{ projectId: "p", name: "Project", repository: "/p", openBranch: "main", defaultBranch: "main" }];
 const ALL = ["capabilities.get", "project.snapshot", "tasks.create", "tasks.start", "decisions.list", "decisions.answer", "results.get"];
@@ -659,6 +659,41 @@ describe("real port", () => {
         finish({ok:true,result:fresh});
         await vi.advanceTimersByTimeAsync(0);
         expect(updates).toContainEqual(expect.objectContaining({kind:"repository",projectId:"p",read:expect.objectContaining({status:"loaded",repo:fresh})}));
+      } finally { stop(); vi.useRealTimers(); }
+    });
+
+    it("refreshes a loaded repository without a loading flash and announces an unchanged answer once", async () => {
+      vi.useFakeTimers();
+      let stop = () => {};
+      try {
+        const {s,p,ready} = helper({hasGit:true});
+        await ready();
+        const first = s.answers["machine.call"]!;
+        let snapshots = 0;
+        s.answers["machine.call"] = message => { if ((message as {op:string}).op === "repo.snapshot") snapshots++; return first(message); };
+        const updates: PortUpdate[] = [];
+        stop = p.subscribe(update => updates.push(update));
+        p.interest!("p", "git");
+        await p.query("project.facts", {});
+        await vi.advanceTimersByTimeAsync(0);
+        const reads = () => updates.filter(u => u.kind === "repository").map(u => (u as {read:{status:string}}).read);
+        const announced = reads().length;
+        expect(reads().at(-1)?.status).toBe("loaded");
+        // The periodic refresh reads the same repository again.
+        const before = snapshots;
+        await vi.advanceTimersByTimeAsync(GIT_VISIBLE_REFRESH_MS + 1);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(snapshots).toBeGreaterThan(before);
+        expect(reads().slice(announced).map(r => r.status)).not.toContain("loading");
+        // Nothing changed, so the screens are told nothing.
+        expect(reads().length).toBe(announced);
+        // A changed answer is announced, again without passing through loading.
+        s.answers["machine.call"] = message => (message as {op:string}).op === "repo.snapshot" ? {ok:true,result:{...repo,openBranch:"next"}} : first(message);
+        await vi.advanceTimersByTimeAsync(GIT_VISIBLE_REFRESH_MS + 1);
+        await vi.advanceTimersByTimeAsync(0);
+        const later = reads().slice(announced);
+        expect(later.map(r => r.status)).toEqual(["loaded"]);
+        expect(later[0]).toEqual(expect.objectContaining({openBranch:"next"}));
       } finally { stop(); vi.useRealTimers(); }
     });
 
