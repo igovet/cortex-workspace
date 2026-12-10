@@ -700,3 +700,17 @@ it("copies a routing location and an environment variable name without including
     expect(written).toEqual(["~/.config/cortex/routing.json", "CORTEX_OPENCODE_BINARY"]);
   } finally { Reflect.deleteProperty(navigator, "clipboard"); }
 });
+
+it("shows every saved profile's name control, the active one included, with a short Active mark that fits its cell", async () => {
+  const names = ["claude-codex", "claude-codex-opencode", "default", "default-custom", "experiment", "test"];
+  const state = world(c => {
+    c.profiles = names.map((name, i) => ({ id: name, name, description: `Fixture ${name}`, updatedAt: Date.UTC(2026, 11, 1, i), sections: {} }));
+    c.active = "default";
+  });
+  await open(`${M}/orchestration/profiles`, state);
+  const rows = all(".ofrow:not(.th)");
+  expect(rows.map(r => r.querySelector("button.ws-edit")?.getAttribute("aria-label"))).toEqual(names.map(n => `Profile name: ${n}`));
+  const activeRow = rows[2];
+  expect(activeRow.querySelector(".sub")?.textContent).toBe("Active");
+  expect(rows.filter(r => [...r.querySelectorAll("button")].some(b => b.textContent === "Activate…")).length).toBe(5);
+});

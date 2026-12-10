@@ -35,7 +35,7 @@ export function Profiles() {
       <Keyed each={c().profiles} by={p => p.id}>{p => {
         const isActive = () => p().id === c().active, matches = () => matchesProfile(c(), p(), sessions()), missing = () => missingSections(p());
         return <div class="gr ofrow">
-          <span class="trunc"><NameEdit class="w500 mono" label="Profile name" hint="Lowercase letters, digits and dashes." value={p().name} disabled={off()} onSave={name => ws.run({ type: "rename_profile", machineId: m().id, profileId: p().id, name })} /><Show when={isActive()}><span class="sub st-ok">Active, the global default</span></Show></span>
+          <span class="trunc"><NameEdit class="w500 mono" label="Profile name" hint="Lowercase letters, digits and dashes." value={p().name} disabled={off()} onSave={name => ws.run({ type: "rename_profile", machineId: m().id, profileId: p().id, name })} /><Show when={isActive()}><span class="sub st-ok">Active</span></Show></span>
           <span class="cap muted trunc">{p().description}<Show when={usedText(p().id)}><span class="sub">{usedText(p().id)}</span></Show></span>
           <span class="cap muted ws-wrap">{stored(p())}<Show when={missing().length > 0}><span class="sub st-warn">Stores only {stored(p())}. Save to store every section.</span></Show></span>
           <span class="cap muted tnum">{dayOf(p().updatedAt)}</span>
