@@ -103,7 +103,7 @@ export function CopySource(props: { menu?: boolean; text: string | null | undefi
   const { state, copy, manual, dismiss } = createCopy(() => props.text);
   const label = () => props.label ?? "Copy message as Markdown";
   return <span class="ws-copy-src">
-    <button ref={button} type="button" class="ws-copy-btn" role={props.menu ? "menuitem" : undefined} aria-label={label()} onClick={() => void copy()}>
+    <button ref={button} type="button" class="ws-copy-btn" role={props.menu ? "menuitem" : undefined} aria-label={label()} data-tooltip="" onClick={() => void copy()}>
       <I n={state() === "copied" ? "check" : "copy"} s={12} /><span>Copy</span>
     </button>
     <CopyNote state={state()} />
@@ -118,7 +118,7 @@ export function CopyCode(props: { text: string; lang?: string; label?: string })
   return <span class="ws-code-tools">
     <CopyNote state={state()} />
     <Show when={manual() !== null}><ManualCopy value={manual()!} dismiss={dismiss} trigger={() => button} /></Show>
-    <button ref={button} type="button" class="ws-code-copy" aria-label={props.label ?? (props.lang ? `Copy ${props.lang} code` : "Copy code")} onClick={() => void copy()}>
+    <button ref={button} type="button" class="ws-code-copy" data-tooltip="" aria-label={props.label ?? (props.lang ? `Copy ${props.lang} code` : "Copy code")} onClick={() => void copy()}>
       <I n={state() === "copied" ? "check" : "copy"} s={12} /><span>Copy</span>
     </button>
   </span>;

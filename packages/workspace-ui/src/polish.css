@@ -1,0 +1,182 @@
+/* Motion, press feedback, elevation and type polish. Loaded after every other sheet, so a rule here wins over an equal one above it.
+   Tokens (--motion-*, --ease-*, --elev-*, --focus-ring-soft, --press-fill, the type scale) are defined in mockup-styles.css, where
+   the phone sheet (phone.css) reads them too. Rules of this file:
+   - Motion is transform and opacity only, never the layout of a large feed, and never a shadow animated across a big area.
+   - Every entrance runs under `prefers-reduced-motion: no-preference`; under reduce, mockup-styles.css switches every animation
+     and transition off, so a reduced-motion reader gets the final state at once.
+   - An exit that needs `display`/`overlay` to be transitioned is behind a feature test, and an engine without it simply closes at once.
+   - The phone sheet (html[data-shell="phone"]) is not styled here: popovers and dialogs there are sheets owned by phone.css. */
+
+/* ---------- Type ---------- */
+:is(h1, h2, h3, h4, .dlg-h h2, .launch h1, .ph-body h1, .d-title, .rcard-h, .plan-h) { letter-spacing: var(--track-tight); }
+:is(time, .tnum, .count, .n, .kbd, .age, .el, .sig, .mine-meta, .conversation-author time, .u-win .v, .mic-time) { font-variant-numeric: tabular-nums; }
+code, .mono, pre, kbd { font-variant-ligatures: none; }
+::selection { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+
+/* ---------- Transitions on the controls ---------- */
+/* Colour, border and opacity only: paint on a small box, never layout. The theme swap switches them off for one frame (workspace.css). */
+:is(.btn, .ib, .chip, .sel, .ctx, .pick, .scope-btn, .nav, .proj, .proj-wrap, .task-row, .tab, .ptab, .mi, .seg > *, .opt, .rc, .card, .wrow, .wcard,
+  .need, .item, .lrow, .tr, .term-tab, .machine, .fold, .step-row, .sb-usage, .quick, .lnk, .crumbs a, .queue-h, .win button, summary,
+  .ws-copy-btn, .ws-code-copy, .inp, .composer, .col.archive, .mock-chip, .ws-pal-o) {
+  transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out),
+    opacity var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
+}
+.btn-line:hover:not([disabled], [aria-disabled="true"]), .scope-btn:hover, .pick:hover { border-color: var(--fg-3); }
+.inp:hover:not(:focus, :disabled) { border-color: color-mix(in srgb, var(--fg-3) 55%, var(--line-ctl)); }
+.btn { font-weight: var(--w-medium); }
+.chip { border-radius: var(--r-pill); padding-inline: 9px; }
+.seg { border-radius: 8px; }
+.seg > * { border-radius: 6px; }
+.seg > [aria-selected="true"], .seg > [aria-current="true"] { box-shadow: var(--elev-1); }
+
+/* A field takes a soft ring and a firmer edge as it takes focus; a text field has always shown its caret, this only marks the box. */
+.inp:focus, .inp:focus-visible { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-ctl)); box-shadow: var(--focus-ring-soft); }
+.inp { transition: background-color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-base) var(--ease-out); }
+
+/* ---------- Press feedback ---------- */
+/* A pressed control sinks a little and, on a touch screen, takes the press fill: a finger has no hover, so the press is the only
+   answer it gets. Geometry stays untouched: a transform moves the paint, never the box. */
+:is(.btn, .ib, .chip, .sel, .ctx, .pick, .scope-btn, .ptab, .tab, .seg > *, .opt, .mi, .nav, .proj, .task-row, .queue-h):not([disabled], [aria-disabled="true"]):active { transform: scale(.975); transition-duration: 60ms; }
+:is(.mi, .nav, .proj, .task-row, .ptab, .tab, .seg > *, .opt, .ib, .sel, .btn:not(.btn-primary, .btn-danger)):not([disabled], [aria-disabled="true"]):active { background-color: var(--press-fill); }
+.btn-primary:not([disabled], [aria-disabled="true"]):active, .btn-danger:not([disabled], [aria-disabled="true"]):active { opacity: .82; }
+@media (hover: none) {
+  :is(.wrow, .wcard, .need, .item, .lrow, .tr, .machine, .sb-usage, .step-row, .fold, summary, .card, .rc, .term-tab, .pick, .scope-btn, .ctx, .ws-pal-o):not([disabled], [aria-disabled="true"]):active { background-color: var(--press-fill); }
+  :is(.card, .rc, .wrow, .wcard, .need, .item, .lrow, .tr, .machine, .sb-usage, .step-row, .fold, summary):active { transform: none; }
+}
+html[data-shell="phone"] :is(.wrow, .wcard, .need, .item, .lrow, .tr, .machine, .sb-usage, .step-row, .fold, summary, .card, .rc, .term-tab, .pick, .scope-btn, .ctx, .ws-pal-o):not([disabled], [aria-disabled="true"]):active { background-color: var(--press-fill); }
+
+/* Phone: a 48 px target for what is drawn smaller. The box keeps its size; a transparent pseudo-element reaches past it, up and down
+   only (a row of buttons would otherwise overlap its neighbours). `:where` keeps the positioning rule at zero weight, so a control
+   that is already absolute or fixed keeps its own. */
+:where(html[data-shell="phone"]) :where(.btn, .chip, .sel, .ctx, .pick, .scope-btn, .ptab, .tab, .seg > *, .term-tab, .ws-copy-btn, .ws-code-copy) { position: relative; }
+html[data-shell="phone"] :is(.btn, .chip, .sel, .ctx, .pick, .scope-btn, .ptab, .tab, .seg > *, .term-tab, .ws-copy-btn, .ws-code-copy)::before {
+  content: ""; position: absolute; inset-inline: 0; inset-block: min(0px, calc((100% - 48px) / 2));
+}
+html[data-shell="phone"] .task-row { height: 48px; }
+
+/* ---------- Elevation ---------- */
+html:not([data-shell="phone"]) [popover]:not(.ws-tooltip) { box-shadow: var(--elev-2); }
+html:not([data-shell="phone"]) dialog.dlg { box-shadow: var(--elev-3); border-radius: var(--r-dialog); }
+.ws-tooltip[popover] { box-shadow: var(--elev-1); border: 1px solid var(--line-strong); }
+.composer { box-shadow: var(--elev-1); transition: border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-base) var(--ease-out); }
+.task-conversation .composer, .composer.mc.mc-chat { box-shadow: var(--elev-1); }
+.task-conversation .composer:focus-within, .composer.mc.mc-chat:focus-within, .composer:focus-within { border-color: color-mix(in srgb, var(--accent) 50%, var(--line-strong)); box-shadow: var(--focus-ring-soft), var(--elev-1); }
+.d-dock .composer { box-shadow: var(--elev-1); }
+
+/* ---------- Toggles, checks, scrollbars, empty states ---------- */
+.sw i { transition: background-color var(--motion-base) var(--ease-out); }
+.sw i::after { transition: transform var(--motion-base) var(--ease-spring); box-shadow: 0 1px 2px rgba(0, 0, 0, .28); }
+.ck input, .chk, .ws-ck, .rc input { transition: background-color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), border-width var(--motion-fast) var(--ease-out); }
+*:hover::-webkit-scrollbar-thumb { background-color: var(--scroll-hover); }
+.note-panel { font-size: var(--t-ui); line-height: var(--lh-ui); gap: 6px; }
+.note-panel > :first-child:not(:only-child) { color: var(--fg); font-weight: var(--w-medium); }
+
+/* ---------- Message actions: an icon, not a word ---------- */
+/* The label stays in the DOM and is the accessible name; the glyph is what is seen. Hover or focus reveals it on a desktop, and a
+   touch screen shows it always (workspace.css, conversation.css). */
+.ws-copy-btn, .ws-code-copy { justify-content: center; gap: 0; }
+.ws-copy-btn { width: 28px; padding: 0; }
+.ws-code-copy { width: 24px; padding: 0; }
+.ws-copy-btn > span, .ws-code-copy > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.ws-copy-btn > .i, .ws-code-copy > .i { display: inline-block; }
+.ws-copy-btn > .i.s12, .ws-code-copy > .i.s12 { width: 14px; height: 14px; }
+.ws-copy-btn:hover, .ws-code-copy:hover { background: var(--bg-hover); color: var(--fg); }
+.ws-copy-note { font-size: var(--t-cap); }
+.ws-copy-note > * { animation: ws-fade-in var(--motion-fast) var(--ease-out); }
+
+/* Consecutive messages by one author read as one: the second keeps its name for a screen reader and loses it on screen. Rows are
+   wrapped one per history row, so the sibling test runs on the wrappers. */
+.ws-history-row:has(> .conversation-reply) + .ws-history-row > .conversation-reply > .conversation-author {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); margin: 0; white-space: nowrap;
+}
+.task-conversation .conversation-reply { position: relative; }
+
+/* ---------- Entrances (transform and opacity only) ---------- */
+@keyframes ws-fade-in { from { opacity: 0; } }
+@keyframes ws-reveal { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes ws-arrive { from { opacity: 0; transform: translateY(8px); } }
+@keyframes ws-arrive-fade { from { opacity: 0; } }
+
+@media (prefers-reduced-motion: no-preference) {
+  /* A disclosure's body arrives with a short fade as it opens. The follow controller keeps its reading anchor through a disclosure
+     (follow.ts), and an opacity and a few pixels of transform change no layout, so nothing under the reader moves. */
+  details[open] > :not(summary), .fold-block > .steps, .ws-step-detail, .work-fold[open] > :not(summary) { animation: ws-reveal var(--motion-base) var(--ease-out) backwards; }
+  /* A row that arrives at the end of a live feed (arrival.ts) rises into place; the latest reply's text fades in block by block as it grows. */
+  [data-arrive] { animation: ws-arrive var(--motion-slow) var(--ease-out) backwards; }
+  .conversation-reply-latest .ws-result-copy > * { animation: ws-arrive-fade var(--motion-base) var(--ease-out) backwards; }
+  /* A feed or list that replaces its skeleton fades in once. */
+  [data-reveal] { animation: ws-fade-in var(--motion-base) var(--ease-out); }
+  .typing { animation: ws-fade-in var(--motion-base) var(--ease-out); }
+}
+
+/* A native disclosure outside a feed also opens by height, where the engine can interpolate to `auto`. A feed's disclosures only fade:
+   animating the height of rows inside a long scroller is layout every frame and fights the reading anchor. */
+@media (prefers-reduced-motion: no-preference) {
+  @supports (interpolate-size: allow-keywords) and selector(::details-content) {
+    :root { interpolate-size: allow-keywords; }
+    details:not(:is(.timeline, .stream, .tl-in, .stream-in, .ws-feed) *)::details-content { block-size: 0; overflow: clip; transition: block-size var(--motion-base) var(--ease-out), content-visibility var(--motion-base) allow-discrete; }
+    details[open]:not(:is(.timeline, .stream, .tl-in, .stream-in, .ws-feed) *)::details-content { block-size: auto; }
+  }
+}
+
+/* ---------- Menus, popovers and dialogs ---------- */
+/* Entrance: @starting-style is the open state's start, so the engine runs opacity and transform from it. An engine without it
+   skips the block and opens at once. Exit (leaving after the close) needs `display` and `overlay` transitioned discretely,
+   and is a second, separately tested layer. */
+@media (prefers-reduced-motion: no-preference) {
+  @supports selector(:popover-open) {
+    html:not([data-shell="phone"]) [popover]:popover-open { opacity: 1; transform: none; transition: opacity var(--motion-fast) var(--ease-out), transform var(--motion-base) var(--ease-out); }
+    @starting-style {
+      html:not([data-shell="phone"]) [popover]:popover-open { opacity: 0; transform: translateY(-4px); }
+      html:not([data-shell="phone"]) [popover]:popover-open[style*="bottom:"] { transform: translateY(4px); }
+    }
+  }
+  @supports (transition-behavior: allow-discrete) and (overlay: auto) {
+    html:not([data-shell="phone"]) [popover]:not(:popover-open) { opacity: 0; transform: translateY(-4px); pointer-events: none;
+      transition: opacity var(--motion-fast) var(--ease-in-out), transform var(--motion-fast) var(--ease-in-out), overlay var(--motion-fast) allow-discrete, display var(--motion-fast) allow-discrete; }
+    html:not([data-shell="phone"]) [popover]:not(:popover-open)[style*="bottom:"] { transform: translateY(4px); }
+  }
+
+  html:not([data-shell="phone"]) dialog.dlg[open] { opacity: 1; transform: none; transition: opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out); }
+  html:not([data-shell="phone"]) dialog.dlg[open]::backdrop { opacity: 1; transition: opacity var(--motion-base) var(--ease-out); }
+  @starting-style {
+    html:not([data-shell="phone"]) dialog.dlg[open] { opacity: 0; transform: translateY(8px) scale(.985); }
+    html:not([data-shell="phone"]) dialog.dlg[open]::backdrop { opacity: 0; }
+  }
+  @supports (transition-behavior: allow-discrete) and (overlay: auto) {
+    html:not([data-shell="phone"]) dialog.dlg:not([open]) { opacity: 0; transform: translateY(4px) scale(.99); pointer-events: none;
+      transition: opacity var(--motion-fast) var(--ease-in-out), transform var(--motion-fast) var(--ease-in-out), overlay var(--motion-fast) allow-discrete, display var(--motion-fast) allow-discrete; }
+    html:not([data-shell="phone"]) dialog.dlg:not([open])::backdrop { opacity: 0; transition: opacity var(--motion-fast) var(--ease-in-out), overlay var(--motion-fast) allow-discrete, display var(--motion-fast) allow-discrete; }
+  }
+}
+
+/* ---------- View transitions (document.startViewTransition, view-transition.ts) ---------- */
+@media (prefers-reduced-motion: no-preference) {
+  @supports selector(::view-transition-old(root)) {
+    ::view-transition-old(root), ::view-transition-new(root) { animation-duration: var(--motion-base); animation-timing-function: var(--ease-out); }
+    html[data-vt="forward"][data-shell="phone"]::view-transition-new(root) { animation-name: ws-vt-in-right; }
+    html[data-vt="forward"][data-shell="phone"]::view-transition-old(root) { animation-name: ws-vt-out-left; }
+    html[data-vt="back"][data-shell="phone"]::view-transition-new(root) { animation-name: ws-vt-in-left; }
+    html[data-vt="back"][data-shell="phone"]::view-transition-old(root) { animation-name: ws-vt-out-right; }
+  }
+}
+@keyframes ws-vt-in-right { from { transform: translateX(28px); opacity: 0; } }
+@keyframes ws-vt-out-left { to { transform: translateX(-28px); opacity: 0; } }
+@keyframes ws-vt-in-left { from { transform: translateX(-28px); opacity: 0; } }
+@keyframes ws-vt-out-right { to { transform: translateX(28px); opacity: 0; } }
+
+/* ---------- A fill never touches a rule ---------- */
+/* A row in a divided list or card (a border-top between rows, or a card edge) keeps its hover, selected and pressed fill off the
+   divider and the card edge: the fill is a layer 6 px in from each side and 3 px in from the rule, not the row's own background.
+   The row's box, its divider and its content do not move. A row whose fill is a rounded item of its own (a menu item, a sidebar row,
+   a pill) already stands inside its container and keeps its radius; a separate fill that would reach the rule is an error, and
+   test/interface-rules.test.ts fails on a divided row that paints `background` directly on hover. */
+:is(.need, .item, a.tr, .lrow, .wrow, .node, .ws-rows .l-row, .rv-checks .l-row, .release-checks__gates li, .srow, .mcard, .sb-usage):is(:hover, [aria-current="true"], [aria-selected="true"], :active) {
+  background-color: transparent;
+  background-image: linear-gradient(var(--row-fill, var(--bg-hover)), var(--row-fill, var(--bg-hover)));
+  background-repeat: no-repeat; background-position: center; background-size: calc(100% - 12px) calc(100% - 6px);
+}
+:is(.need, .item, a.tr, .lrow, .wrow, .node, .ws-rows .l-row, .rv-checks .l-row, .srow, .mcard, .sb-usage)[aria-current="true"],
+:is(.need, .item, .lrow, .wrow, .ws-rows .l-row)[aria-selected="true"] { --row-fill: var(--bg-selected); }
+@media (hover: none) { :is(.need, .item, a.tr, .lrow, .wrow, .node, .ws-rows .l-row, .rv-checks .l-row, .srow, .mcard, .sb-usage):active { --row-fill: var(--press-fill); } }
+html[data-shell="phone"] :is(.need, .item, a.tr, .lrow, .wrow, .node, .ws-rows .l-row, .rv-checks .l-row, .srow, .mcard, .sb-usage):active { --row-fill: var(--press-fill); }

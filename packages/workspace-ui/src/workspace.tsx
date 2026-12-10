@@ -66,6 +66,7 @@ import "./layout.css";
 import "./phone.css";
 import "./page-surfaces.css";
 import "./review-surfaces.css";
+import "./polish.css";
 import type { TerminalPort } from "./terminal-client";
 
 const typing = (el: Element | null) => el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement
