@@ -839,6 +839,25 @@ fn other_role_work_is_a_local_handoff_while_independent_nodes_remain_claimable()
 }
 
 #[test]
+fn a_runtime_derived_unfinished_failure_is_never_a_handoff_to_another_role() {
+    let (_p, s, task) = started();
+    plan(
+        &s,
+        &task,
+        json!({"kind":"other_role_work","derived":"turn_not_finished","detail":"the turn ended before the work finished"}),
+    );
+    s.write(|db| {
+        obstacles::classify_failed_tx(db, &task)?;
+        assert!(!obstacles::has_local_handoff_failure(db, &task)?);
+        let signals = obstacles::node_signals(db, &task, "asg-a")?;
+        assert_eq!(signals.blocker_kind, None);
+        assert_eq!(obstacles::classify(&signals).class, "technical");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn scoped_handoff_preserves_independent_nodes_and_replays_without_duplicate_assignment() {
     let (_p, s, task) = started();
     plan(

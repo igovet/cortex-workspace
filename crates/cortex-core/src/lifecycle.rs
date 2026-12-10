@@ -92,8 +92,13 @@ pub fn attempt_allowed(source: AssignmentState, target: AssignmentState) -> bool
     }
 }
 pub fn event_tx(db: &Connection, task: &str, kind: &str, mut payload: Value) -> CoreResult<i64> {
+    // The runtime never words an owner question of its own. The one fixed-option card it
+    // owns is the persistent worker infrastructure failure (`runtime_infra`,
+    // `scheduler::retry`): its options and outcomes are the runtime's, it carries no
+    // model-written claim and it cannot be raised for anything else.
     if kind == "USER_QUESTION_REQUESTED"
         && matches!(payload["asked_by"].as_str(), Some("runtime" | "system"))
+        && !payload["runtime_infra"].is_object()
     {
         return refuse("owner_question_requires_model_author");
     }

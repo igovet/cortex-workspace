@@ -778,11 +778,16 @@ pub fn node_signals(db: &Connection, task: &str, assignment: &str) -> CoreResult
     match &result["blocker"] {
         Value::String(kind) => s.blocker_kind = Some(kind.clone()),
         blocker => {
-            s.blocker_kind = text(&blocker["kind"]);
+            // A blocker the runtime derived (the turn ended without finishing, checks
+            // left unresolved) is not a dead end the worker established: it is a
+            // technical failure of the attempt, never a handoff to another role.
+            if blocker["derived"].is_null() {
+                s.blocker_kind = text(&blocker["kind"]);
+            }
             s.blocker_detail = text(&blocker["detail"]);
         }
     }
-    if s.blocker_kind.is_none() {
+    if s.blocker_kind.is_none() && result["blocker"]["derived"].is_null() {
         // A repair refused the typed output it was scheduled to replace has no worker
         // blocker, but the runtime recorded one when it failed the attempt.
         let refused = crate::deliverables::unresolved_ownership_refusal(db, task, assignment)?;

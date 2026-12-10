@@ -1471,6 +1471,9 @@ pub fn answer_selected_tx(
         if !members.iter().any(|q| q == question) {
             return refuse("runtime_question_mismatch");
         }
+        if saved["runtime_infra"].is_object() {
+            crate::scheduler::retry::infrastructure_answer_tx(db, task, &saved, text, selected)?;
+        }
         for q in &members {
             let answered: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE id=? AND status='answered')",

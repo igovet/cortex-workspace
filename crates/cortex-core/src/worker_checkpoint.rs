@@ -42,11 +42,25 @@ pub fn record_changes_tx(
         Ok(summary) => json!({"available":true,"summary":summary}),
         Err(error) => json!({"available":false,"reason":error.code()}),
     };
+    // The engine session the stopped attempt held, as its configuration recorded it:
+    // what a replacement may continue with `session/load` (the host still requires the
+    // engine's own `loadSession` advertisement and an unchanged route, checkout and
+    // instructions before it does, [`crate::session_resume`]).
+    let session: Option<String> = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.session') FROM runtime_events WHERE task_id=? AND type=?
+             AND json_extract(payload_json,'$.assignment')=? ORDER BY id DESC LIMIT 1",
+            (task, crate::session_resume::CONFIGURED, assignment),
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
     event_tx(
         db,
         task,
         RECORDED,
-        json!({"revision":revision,"node":node,"assignment_ref":assignment,"reason":reason,"changes":changes}),
+        json!({"revision":revision,"node":node,"assignment_ref":assignment,"reason":reason,"changes":changes,
+            "engine_session":session}),
     )?;
     Ok(())
 }

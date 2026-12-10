@@ -261,10 +261,11 @@ pub fn node_escalated(db: &Connection, task: &str, node: &str, revision: i64) ->
            AND json_extract(c.payload_json,'$.assignment_ref')=json_extract(f.payload_json,'$.assignment_ref')
          WHERE f.task_id=?1 AND f.type='WORKER_FAILED'
            AND json_extract(c.payload_json,'$.node') IN (?2,?3)
-           AND coalesce(json_extract(f.payload_json,'$.result.blocker.kind'),'') NOT IN ('other_role_work','owner_decision','missing_access')
+           AND NOT {not_the_models}
            AND NOT {infra_failure}
            AND f.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0))",
-            infra_failure = infrastructure_failure_sql()
+            infra_failure = infrastructure_failure_sql(),
+            not_the_models = dead_end_not_the_models_sql()
         ),
         (task, node, base),
         |r| r.get(0),
@@ -753,6 +754,22 @@ fn attempt_start(db: &Connection, task: &str) -> CoreResult<i64> {
         [task],
         |r| r.get(0),
     )?)
+}
+
+/// SQL predicate on a `WORKER_FAILED` event `f`: the failure names a dead end that is
+/// not the model's own shortfall, so it does not advance the route ladder. A blocker
+/// the runtime derived itself (`blocker.derived`: the turn ended without finishing,
+/// checks left unresolved, the checkout changed) is never one, whatever kind it was
+/// recorded under. `owner_decision` and `missing_access` are the worker's claims the
+/// owner or access route answers; `other_role_work` counts only once the runtime bound
+/// it to a coordinator handoff (`HANDOFF_COORDINATOR_REQUIRED` for the same
+/// assignment), so a claim alone cannot take a failed attempt off the ladder.
+pub(crate) fn dead_end_not_the_models_sql() -> &'static str {
+    "(json_extract(f.payload_json,'$.result.blocker.derived') IS NULL AND (
+        coalesce(json_extract(f.payload_json,'$.result.blocker.kind'),'') IN ('owner_decision','missing_access')
+        OR json_extract(f.payload_json,'$.result.blocker.kind')='other_role_work' AND EXISTS(
+            SELECT 1 FROM runtime_events h WHERE h.task_id=f.task_id AND h.type='HANDOFF_COORDINATOR_REQUIRED'
+              AND json_extract(h.payload_json,'$.assignment_ref')=json_extract(f.payload_json,'$.assignment_ref'))))"
 }
 
 /// SQL predicate on a `WORKER_FAILED` event `f`: the failure is the infrastructure's,

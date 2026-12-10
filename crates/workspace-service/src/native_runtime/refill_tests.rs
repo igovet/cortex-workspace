@@ -2615,7 +2615,7 @@ async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
 
         assert_eq!(failed["ending"], ended["ending"], "{reply}");
         assert_eq!(failed["ending"], retry["ending"], "{reply}");
-        assert_eq!(retry["observed_session"], "absent", "{reply}");
+        assert_eq!(retry["observed_session"], "saved", "{reply}");
         let ending = &failed["ending"];
         assert_eq!(ending["transport_close"], transport, "{reply}: {ending}");
         assert_eq!(ending["exit"], "signal:15", "{reply}: {ending}");

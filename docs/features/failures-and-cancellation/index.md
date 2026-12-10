@@ -251,8 +251,35 @@ Replacement requires evidence that superseded work has settled. The Rust recover
   (`waiting_for_engine_capacity`, `waiting_for_provider_capacity`), is not
   retried or counted, and restarts on the same route; cancellation, pause and stop
   end the wait with nothing launched. Ambiguous, auth, billing and invalid-model
-  errors keep the failure path above. An owner pause (`owner_paused`) or a restart (`runtime_restart`) is
-  retried at once and not counted. A model that lost the same node lineage twice
+  errors keep the failure path above. An owner pause (`owner_paused`) is
+  retried at once and not counted. A restart (`runtime_restart`) is retried at once
+  too and never counts toward the lineage budget, but it has its own bound: the
+  restarts of one node lineage since the task last made progress (`TASK_PROGRESS`),
+  was reopened or the owner chose Retry are counted (`restart_retry` on
+  `ASSIGNMENT_RETRIED`); after 3 the next restart waits like an exhausted lineage
+  (`infrastructure_wait`, one `LOOP_BROKEN`) and the owner is asked. At a service stop
+  the runtime records, once per running worker, what its retained copy changed and
+  the engine session it held (`ASSIGNMENT_CHECKPOINT_RECORDED`, `engine_session`);
+  the retry reports `observed_session: saved` when such a session is on record, and
+  the replacement continues it with `session/load` only when the engine advertised
+  `loadSession` and the route, checkout, role and instructions are unchanged (see
+  `session_resume`), after the recorded command outcomes are reconciled; otherwise it
+  starts fresh from the checkpoint. The service does not wait for a model turn to
+  reach a safe point: a turn cannot be held inside the stop bound, so the stop ends
+  it and the checkpoint carries what was recorded.
+
+  **Owner question after a persistent infrastructure failure.** When a worker node's
+  infrastructure budget is spent (6 ordinary retries of a lineage, 6 route failures, or
+  the restart cap) the runtime opens one owner question (`USER_QUESTION_REQUESTED` with
+  `runtime_infra`, dedup key `runtime:infra:...`) with fixed options it owns, no model
+  call: Retry now (`retry_now`: `OWNER_RETRY_REQUESTED` lifts every pending delay),
+  Pause the task (`pause`, the option's `after: pause`) and Close as is (`close_as_is`,
+  the owner's uncertified close). The task keeps its state, independent nodes run on and
+  the node keeps waiting on its growing delay. No second question opens while one is
+  open; after an answer, a further loss asks again. The answer is recorded as
+  `INFRASTRUCTURE_QUESTION_ANSWERED`. This is the only owner question the runtime words
+  itself (the guard `owner_question_requires_model_author` exempts exactly the payloads
+  that carry `runtime_infra`). A model that lost the same node lineage twice
   is routed away from on the next dispatch (another model when one is usable,
   preferably another engine) without raising the tier. A quality retry
   (`result_refused`, `degenerate_turn`, `indeterminate`) escalates the node, and

@@ -2009,7 +2009,7 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
         let asked_by: Option<String> = match (&assignment,recorded_by) {
             (_,Some(source)) => Some(source.trim_start_matches("worker-").to_owned()),
             (None,None) if saved_batch["coordinator"]==true => Some("coordinator".into()),
-            (None,None) if saved_batch["runtime_stop"]==true || saved_batch["runtime_loop"].is_object()
+            (None,None) if saved_batch["runtime_stop"]==true || saved_batch["runtime_loop"].is_object() || saved_batch["runtime_infra"].is_object()
                 || saved_batch["private_handoff_review"].is_object() => Some("runtime".into()),
             (Some(_),None) if node_question => None,
             (Some(key),None) => db.query_row("SELECT role_id FROM delegation_provisioning WHERE task_id=? AND idempotency_key=? AND role_id LIKE 'worker-%'",
