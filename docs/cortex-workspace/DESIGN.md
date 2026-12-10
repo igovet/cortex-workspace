@@ -190,6 +190,18 @@ Configuration files and variables are shown by friendly names: "Project routing 
 
 Layout is fitted to the measured width of the pane, not the window. The same conversation, decision and result logic runs from the 960 × 540 desktop minimum down to phone width; the viewport rules are in [SCREENS.md](SCREENS.md#conversation-adoption). Below 820 px of window width every page holds the sidebar away without changing the owner's choice, and asking for the sidebar brings it back. This describes the shared UI only. It is not Android availability, a remote-access claim or a Gate M result.
 
+## Phone sheets
+
+In the phone shell and in a narrow browser window (`html[data-shell="phone"]` or `html[data-sheet-ui]`) every menu, picker, dialog and panel that would not fit is one kind of bottom sheet (`packages/workspace-ui/src/phone.css`, `sheet-gesture.ts`, `sheet-motion.ts`).
+
+- **Shape.** Edge to edge along the bottom, 16 px top radius, a 36 × 4 px handle with a 22 px grab zone that stays in view while the content scrolls, an upward shadow, and the safe-area insets. A sheet is as tall as its content up to 70 % of the visible height.
+- **Motion.** The sheet slides in over `--motion-slow` and out over `--motion-base`; the scrim fades with it. Only `transform` and `opacity` move. With reduced motion nothing transitions: the sheet appears and goes at once.
+- **Drag.** The sheet follows the finger (`--sheet-dy`, transform only) after 12 px of slop, and the scrim fades with the drag. On release a flick (0.6 px/ms) or 30 % of the distance below the lowest stop dismisses; otherwise the sheet returns. A scroller inside the sheet keeps its own scroll until it is at the top. A tap on the scrim and Escape slide the sheet out the same way.
+- **Stops.** A tall sheet that asks for it (the worker list, the side chat) also rests half open: a flick down from open stops there, a flick down from half dismisses, a drag up grows it again.
+- **Back.** The phone's Back closes the newest open sheet, menu or dialog first (Tauri's `back-button` event, then the page's own Back). A narrow browser window gets one history entry per open layer, so its Back closes the layer instead of leaving the page.
+- **Keyboard and focus.** A sheet with a field rises above the on-screen keyboard (`--sheet-kb` from the visual viewport). The machines sheet is modal: it traps Tab, closes on Escape and gives focus back to where it came from; dialogs are native modals and a menu returns focus to its opener.
+- **Haptics.** A light vibration on a snap, a dismissal, a switch, a long press and a send, through the phone shell's own port when it has one and `navigator.vibrate` otherwise. It is on by default in the phone shell only, off on a desktop, and the owner can change it in Settings, Appearance (Haptic feedback), which appears only where the device can vibrate.
+
 ## Visual rules kept
 
 No one-sided accent stripes on cards, messages or callouts: use a whole border, a restrained semantic tint and spacing. No decorative dots, bullets or metadata pills, no gradients, glass, sparkle or floating blobs, and no second colour language. A required status uses text plus an icon, never a dot alone.
