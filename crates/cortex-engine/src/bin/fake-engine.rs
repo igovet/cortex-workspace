@@ -2519,7 +2519,7 @@ pub async fn main() {
                 {
                     let server = &servers[&sid];
                     let command = terminal_fixture_call(server, json!({"name":"command_run","arguments":{
-                        "argv":["/bin/sleep","90"],"request_key":"stop-live-command","allow_wait":true,
+                        "argv":["/bin/sleep","50"],"request_key":"stop-live-command","allow_wait":true,
                         "timeout_seconds":100}})).await;
                     let reference = &command["structuredContent"]["tool_call_ref"];
                     assert!(reference.is_string(), "{command}");
