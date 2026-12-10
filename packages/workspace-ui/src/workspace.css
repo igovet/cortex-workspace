@@ -1074,7 +1074,9 @@ html[data-hidden] *, html[data-hidden] *::after { animation-play-state: paused !
    its height; its own gap is taken back, so at no height it adds nothing and can go without moving a row. It paints nothing
    of its own: a reader who reaches it sees one small group of still skeleton shapes that stays at the top of the feed while
    they are in it. A background drawn down its whole height (thousands of pixels) made WebKit paint it again on every page. */
-.ws-reserve { flex: none; height: 0; margin-bottom: -14px; contain: layout style; pointer-events: none; }
+/* Clipped to its own height (overflow: clip keeps the feed as the sticky shapes' scroller): a reserve smaller than its
+   shapes drew them over the rows below it. */
+.ws-reserve { flex: none; height: 0; margin-bottom: -14px; contain: layout style; overflow: clip; pointer-events: none; }
 .ws-reserve > .ws-skel-rows { position: sticky; top: 0; padding: 8px 12px; }
 .ws-skel-bar { display: inline-block; vertical-align: middle; width: 40%; min-width: 48px; height: 12px; border-radius: 4px; background: var(--bg-hover); }
 .ws-skel-rows, .ws-skel-rows.shimmer { display: grid; grid-auto-flow: row; gap: 12px; align-content: start; }
