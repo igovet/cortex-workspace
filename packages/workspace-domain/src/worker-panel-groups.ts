@@ -1,4 +1,4 @@
-import { presentToolSemantics, readableToolName } from "./tool-presentation.ts";
+import { presentToolSemantics, presentScriptCall, readableToolName, scriptCallName, type ScriptCall } from "./tool-presentation.ts";
 import { gatewayPresentation } from "./gateway-presentation.ts";
 import type { TranscriptEntry, WorkerEvent } from "./worker-history.ts";
 
@@ -76,6 +76,29 @@ export function summarizeToolRun(events: WorkerEvent[]): string {
     : parts.length === 2 ? `${parts[0]} and ${parts[1]}`
     : `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
   return text ? text[0].toLocaleUpperCase() + text.slice(1) : text;
+}
+
+/** A script's call as a worker event, so the chat's own classification and counts apply to it. */
+function scriptEvent(call: ScriptCall, id: number): WorkerEvent {
+  const raw_input: Record<string, string> = {};
+  if (call.path) raw_input.path = call.path;
+  if (call.command) raw_input.command = call.command;
+  if (call.query) raw_input.query = call.query;
+  if (call.ref) raw_input.report_id = call.ref;
+  return { id, type: "tool_call", text: "", createdAt: "", title: scriptCallName(call), raw_input };
+}
+
+/** What a collapsed OpenCode Code Mode wrapper row says: nothing for a script that made no Cortex call ("Ran a script"),
+ * the call itself for one call (exactly the row Claude or Codex would show), and the chat's own overview line for
+ * several ("Read 2 files and ran 1 command"). */
+export function scriptRow(calls: ScriptCall[]): { kind: ReturnType<typeof nativeKind>; action: string; target: string } {
+  if (calls.length === 0) return { kind: "other", action: "Ran a script", target: "" };
+  if (calls.length === 1) {
+    const event = scriptEvent(calls[0], 0);
+    const row = nativeRow(event);
+    return { kind: nativeKind(event), action: row.label, target: row.summary ?? presentScriptCall(calls[0]).target ?? "" };
+  }
+  return { kind: "other", action: "Ran a script", target: summarizeToolRun(calls.map((call, i) => scriptEvent(call, i))) };
 }
 
 /** Every run of consecutive tool rows becomes one expandable group, as in

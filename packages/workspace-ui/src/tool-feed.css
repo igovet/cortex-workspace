@@ -21,6 +21,8 @@
 .ws-batch-action { display: inline-flex; gap: 5px; align-items: center; }
 .ws-recorded-data { margin-block-start: 4px; }
 .ws-recorded-data > button { color: var(--fg-3); }
+.ws-script-calls { margin: 0 0 4px; padding: 0; list-style: none; display: grid; gap: 3px; }
+.ws-script-calls > li { display: flex; gap: 6px; align-items: baseline; min-width: 0; overflow-wrap: anywhere; }
 .ws-result-facts { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; }
 .ws-result-facts dt { color: var(--fg-3); }
 .ws-result-facts dd { margin: 0; overflow-wrap: anywhere; }

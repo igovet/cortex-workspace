@@ -308,3 +308,12 @@ For the Nexum Router (`https://dialagram.me/router/v1`, one flat plan, no Cortex
 - Cortex now permits every OpenCode 2.x patch/minor release without a per-release behavior test. This relaxes **release-specific compatibility qualification**, not binary path trust, sandboxed version probing, jail/process isolation, permission-bridge policy or launch-time `agentInfo.version` major checking. The 2.0.19 behavior observations above may differ on a later 2.x release; a session still fails closed when a requested model, effort or mode is not offered or confirmed by its ACP options.
 
 `opencode models` is not Cortex's route catalog. Cortex derives offered routes from an onboarded connection's prompt-free ACP `session/new` `configOptions`, then applies the owner's `models.opencode` selection. A missing model in that host catalogue does not prove a Cortex route is missing; nor does a CLI-only `opencode models` listing prove ACP can select it. Refresh a configured connection and inspect its `route_catalog` before claiming the exact route is usable.
+
+## How a Code Mode step reads in the Workspace feed
+
+The native OpenCode 2.x worker sends one `execute` step (kind `other`, titled with the worker's role) per script, so the feed would show only a generic wrapper. The history projection (`crates/cortex-core/src/projections/code_mode.rs`, used by every client through the service) therefore marks such a step as a script and lists the calls it made:
+
+- **Linked calls.** The commands, report reads, project writes and edits the runtime recorded on the worker's channel between the step's first and last update (open-ended while it runs), in the order they happened.
+- **Script calls.** Calls named with literal arguments in the script (`tools.<server>.<tool>({ path: "..." })`, the `search({ query })` discovery helper) for the tools the runtime does not record per call (reads, searches, listings), or for everything when nothing could be linked. They are labels read from the code, never receipts; a call behind a condition may not have run.
+
+The row shows the one call exactly as the same call made directly would read (Read a file, Edit it, Shell a command); several calls collapse into "Ran a script" with the overview line, and opening the step lists each call and shows the code. A script that made no Cortex call is "Ran a script" with its code. A native shell call (kind `execute`) is unchanged.

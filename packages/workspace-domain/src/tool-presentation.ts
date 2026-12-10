@@ -233,6 +233,9 @@ function targetFor(name: string, input: ToolPresentationInput, action: string): 
   if (path) return compactTarget(path);
   if (command) return compactTarget(command);
   if (value) return compactTarget(value);
+  // A search names what it looks for. Only after every other target, so no existing row changes.
+  const query = stringValue(args, "query", "pattern");
+  if (query && (name === "project_search" || name === "project_glob" || name === "tools_discover")) return compactTarget(query);
   if (action === "Governance" || action === "Set governance") return compactTarget(stringValue(args, "mode"));
   return null;
 }
@@ -303,3 +306,34 @@ export const semanticToolLabel = presentToolSemantics;
 
 // The same operations drive both labels and the public presentation catalogue.
 export const KNOWN_CORTEX_TOOL_NAMES = Object.freeze(Object.keys(ACTIONS));
+
+/** One call made from inside an OpenCode Code Mode script, as the service projected it. `linked` calls were
+ * recorded by the runtime on the worker's channel while the script ran; `script` calls are named, with literal
+ * arguments, in the script's own code. */
+export type ScriptCall = {
+  tool: string;
+  server?: string;
+  path?: string;
+  command?: string;
+  query?: string;
+  ref?: string;
+  source?: "linked" | "script";
+};
+
+export const SCRIPT_ACTION = "Ran a script";
+
+/** The ordinary tool name of a script's call, so its row reads exactly like the same call made directly. */
+export function scriptCallName(call: ScriptCall): string {
+  return `mcp.${call.server && call.server !== "cortex" ? call.server : "cortex"}.${call.tool}`;
+}
+
+/** A script's call presented like the same call made directly by Claude or Codex: Read a file, Edit it, Shell a command. */
+export function presentScriptCall(call: ScriptCall): ToolPresentation {
+  const name = scriptCallName(call);
+  const args: Record<string, string> = {};
+  if (call.path) args.path = call.path;
+  if (call.command) args.command = call.command;
+  if (call.query) args.query = call.query;
+  if (call.ref) args.report_id = call.ref;
+  return presentToolSemantics({ name, title: name, rawInput: args });
+}

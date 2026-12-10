@@ -10,7 +10,7 @@ import { I } from "./kit";
 import { taskCheckout } from "./review-model";
 import { FileContext, goToCode } from "./result-links";
 import { normalizeRoots, relativePath, relativeText, truncatePath } from "./project-paths";
-import { detailFailed, displayStep, editDiff, isToolName, isProjectRoot, PROJECT_ROOT, hasRecordedDetail, stepHasContent, type DisplayStep, type StepView } from "./tool-names";
+import { detailFailed, displayStep, editDiff, isToolName, isProjectRoot, PROJECT_ROOT, hasRecordedDetail, scriptCallViews, stepHasContent, type DisplayStep, type StepView } from "./tool-names";
 
 /** Which folds and steps the owner opened. It lives above the rows, so no live update or redraw of a row can close one. */
 export type OpenState = { is: (key: string) => boolean; toggle: (key: string) => void; clear: () => void };
@@ -338,6 +338,7 @@ function ToolDetail(props: { view: StepView; taskId: string; args?: string; outp
   const parsedInput = createMemo(() => structuredText(rawInput()));
   const script = () => { const v = parsedInput()?.value as Record<string, unknown> | undefined; return typeof v?.code === "string" ? v.code : typeof v?.script === "string" ? v.script : undefined; };
   const report = () => reportArgument(step());
+  const scriptCalls = () => { const d = step(); return d?.script ? scriptCallViews(d) : []; };
   const plainInput = () => command() ?? (!parsedInput() ? rawInput() : undefined)
     ?? (!report() && !step()?.path ? props.view.target || undefined : undefined);
   const inputSummary = createMemo(() => inputFacts(parsedInput()?.value).filter(([, value]) => value !== plainInput()?.slice(0, 200)));
@@ -346,6 +347,9 @@ function ToolDetail(props: { view: StepView; taskId: string; args?: string; outp
     <Show when={!batch() && step()}>{d => <StepDetail step={d()} taskId={props.taskId} metadataOnly />}</Show>
     <Show when={request()} keyed fallback={<Show when={batch()} fallback={<div class="ws-step-detail">
       <Show when={report()}>{id => <span><ToolReport id={id()} taskId={props.taskId} /></span>}</Show>
+      <Show when={scriptCalls().length > 1}><ul class="ws-script-calls" aria-label="Calls made by this script"><For each={scriptCalls()}>{v =>
+        <li><I n={v.icon} s={12} class="faint" /><span class="step-l">{v.label}</span><Show when={v.target}><span class="step-t"> {v.target}</span></Show></li>
+      }</For></ul></Show>
       <Show when={!command() && script()}>{code => <RecordedText label="Code" text={maskSecrets(code())} missing="" />}</Show>
       <Show when={inputSummary().length && !batch()}><dl class="ws-result-facts"><For each={inputSummary()}>{pair => <><dt>{pair[0]}</dt><dd><Show when={pair[0] === "Report"} fallback={<ToolWords text={pair[1]} taskId={props.taskId} />}><ToolReport id={pair[1]} taskId={props.taskId} /></Show></dd></>}</For></dl></Show>
       <Show when={plainInput() !== undefined}><RecordedText raw full label="Input" text={maskSecrets(plainInput()!)} missing="" /></Show>

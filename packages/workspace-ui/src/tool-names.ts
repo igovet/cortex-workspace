@@ -6,7 +6,8 @@
 import type { CommandOutputRef } from "@cortex/workspace-domain";
 import { presentToolSemantics, readableToolName } from "@cortex/workspace-domain/tool-presentation";
 import { isBatch, requestedReads, toolTarget } from "./tool-details";
-import { chatToolIcon, nativeRow, summarizeToolRun } from "@cortex/workspace-domain/worker-panel-groups";
+import { chatToolIcon, nativeRow, scriptRow, summarizeToolRun } from "@cortex/workspace-domain/worker-panel-groups";
+import type { ScriptCall } from "@cortex/workspace-domain/tool-presentation";
 import { isHiddenOperation, isPlumbingOperation } from "@cortex/workspace-domain/timeline-visibility";
 // Framework-free domain presentation keeps both clients' rows consistent without importing a host plugin.
 const MCP = /^(?:mcp__(.+?)__|mcp\.([^.\s]+)\.)([A-Za-z0-9_-]+)\s*(.*)$/s;
@@ -47,7 +48,7 @@ export function isPlumbingStep(text: string): boolean {
  * Edit a.ts"). The row is the call's, so its name and kind come from the title after it. */
 const ROLE = /^(?:orchestrator|worker-[a-z0-9]+(?:-[a-z0-9]+)*):\s+(?=\S)/;
 export const bareTitle = (title: string) => title.replace(ROLE, "");
-export type DisplayStep = { title?: string; callId?: string; kind?: string; status?: string; path?: string; command?: string; query?: string; ref?: string; input?: string; oldText?: string; newText?: string; output?: string; notice?: string; batchNotice?: string; batchResults?: { id: string; tool: string; status: string }[]; failure?: string; commandOutputRef?: CommandOutputRef;
+export type DisplayStep = { /** An OpenCode Code Mode wrapper (`execute`, kind other): a script whose real actions are `calls`. */ script?: boolean; calls?: ScriptCall[]; title?: string; callId?: string; kind?: string; status?: string; path?: string; command?: string; query?: string; ref?: string; input?: string; oldText?: string; newText?: string; output?: string; notice?: string; batchNotice?: string; batchResults?: { id: string; tool: string; status: string }[]; failure?: string; commandOutputRef?: CommandOutputRef;
   /** A step read compact: its input, output, edit text and a long command are left out of the conversation read; `rowSeq` (the row's wire sequence) reads them whole on demand (`history.step`). `editAdd`/`editDel` are the changed lines an edit's collapsed row counts. */
   lazy?: boolean; rowSeq?: number; editAdd?: number; editDel?: number };
 export const STEP_PREFIX = "Workspace step: ";
@@ -90,6 +91,16 @@ function readStep(text: string): DisplayStep | null {
       if (typeof value[key] === "string") out[key] = key === "title" ? bareTitle(value[key]) : value[key];
     if (value.lazy === true && Number.isSafeInteger(value.rowSeq) && value.rowSeq > 0) { out.lazy = true; out.rowSeq = value.rowSeq; }
     for (const key of ["editAdd", "editDel"] as const) if (Number.isSafeInteger(value[key]) && value[key] >= 0) out[key] = value[key];
+    if (value.script === true) out.script = true;
+    if (Array.isArray(value.calls)) {
+      const calls = value.calls.slice(0, 12).filter((c: any) => c && typeof c.tool === "string" && c.tool).map((c: any): ScriptCall => {
+        const call: ScriptCall = { tool: c.tool };
+        for (const key of ["server", "path", "command", "query", "ref"] as const) if (typeof c[key] === "string" && c[key]) call[key] = c[key];
+        if (c.source === "linked" || c.source === "script") call.source = c.source;
+        return call;
+      });
+      if (calls.length) out.calls = calls;
+    }
     if (Array.isArray(value.batchResults)) out.batchResults = value.batchResults.slice(0, 8).filter((r: any) => r && typeof r.id === "string" && typeof r.tool === "string" && typeof r.status === "string");
     const ref = value.commandOutputRef;
     if (ref && typeof ref.attemptId === "string" && typeof ref.toolCallRef === "string" && ref.toolCallRef.startsWith("native-command:") &&
@@ -140,7 +151,20 @@ export function stepWords(v: Pick<StepView, "label" | "target">): string {
   return v.target.trim() || v.label.trim() || "Tool";
 }
 
+/** The rows an OpenCode Code Mode script made, each exactly as the same call made directly would read. */
+export function scriptCallViews(d: DisplayStep): StepView[] {
+  return (d.calls ?? []).map(call => {
+    const row = scriptRow([call]);
+    return { kind: row.kind, icon: ICONS[row.kind], label: row.action, target: row.target, detail: null };
+  });
+}
+
 export function viewOfDetail(d: DisplayStep): StepView {
+  if (d.script) {
+    // The wrapper collapses into what the script did; its code and result stay in the opened detail.
+    const row = scriptRow(d.calls ?? []);
+    return { ...view(row.kind, row.action, row.kind === "read" && isProjectRoot(row.target) ? PROJECT_ROOT : row.target, d), source: d.title };
+  }
   // Adapt only the service's selected display fields, never raw protocol payloads.
   const event: PresentedEvent = { id: 0, type: "tool_call", text: "", createdAt: "",
     title: d.title ?? (d.command ? "Shell" : d.kind ?? "Tool activity"),

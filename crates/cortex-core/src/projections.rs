@@ -2315,6 +2315,7 @@ pub(super) fn parse_cursor(cursor: Option<&str>, prefix: &str, binding: &str) ->
     }
     Ok(value)
 }
+mod code_mode;
 mod history;
 pub use history::{
     is_legacy_language_notice, retained_command_text, tool_step, tool_step_from,

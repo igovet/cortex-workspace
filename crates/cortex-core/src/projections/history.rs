@@ -56,7 +56,7 @@ fn merge(old: &mut Value, new: &Value) {
         }
     }
 }
-fn shell_word(s: &str) -> String {
+pub(super) fn shell_word(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b))
@@ -341,7 +341,11 @@ fn display(
     seq: i64,
     raw: &str,
 ) -> CoreResult<Option<(String, String, Option<String>)>> {
-    display_with(raw, |call| prior_updates(db, session, seq, call))
+    display_with(
+        raw,
+        |call| prior_updates(db, session, seq, call),
+        |u| super::code_mode::calls(db, session, u),
+    )
 }
 /// A call's newest retained updates up to a row, and its first one. Both are served by the
 /// `host_updates_by_call` index: through the session index alone, every tool row walked all
@@ -375,6 +379,7 @@ fn prior_updates(
 fn display_with(
     raw: &str,
     prior: impl FnOnce(&str) -> CoreResult<(Vec<String>, Option<String>)>,
+    script_calls: impl FnOnce(&Value) -> Vec<Value>,
 ) -> CoreResult<Option<(String, String, Option<String>)>> {
     let mut u: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
@@ -430,6 +435,14 @@ fn display_with(
         return Ok(Some(("system".into(), format!("Plan\n{entries}"), None)));
     }
     let mut d = detail(&u);
+    // OpenCode Code Mode: the step is a script wrapper; name the calls it made.
+    if super::code_mode::is_script(&u) {
+        d["script"] = json!(true);
+        let calls = script_calls(&u);
+        if !calls.is_empty() {
+            d["calls"] = json!(calls);
+        }
+    }
     let title = field(&u, "title").unwrap_or("Tool activity");
     let text = if title.starts_with("Worker")
         || (!["path", "command", "query", "newText"]
@@ -601,7 +614,7 @@ pub fn tool_step_from(
             .then(|| updates.first().cloned())
             .flatten();
         Ok((prior, initial))
-    })?;
+    }, |u| super::code_mode::calls(db, session, u))?;
     Ok(match read {
         Some((kind, text, status)) if kind == "tool" => Some((text, status)),
         _ => None,
@@ -2089,6 +2102,32 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn an_opencode_code_mode_step_names_its_calls_or_says_it_is_a_script() {
+        let db = fixture();
+        let mut seq = 0;
+        let mut step = |code: &str| {
+            let raw = json!({"sessionUpdate":"tool_call_update","status":"completed","kind":"other",
+                "title":"worker-code-reviewer: execute","toolCallId":format!("xa_w:call-{seq}"),"rawInput":{"code":code}});
+            seq += 1;
+            db.execute("INSERT INTO host_updates VALUES ('s',?,?,'now')", (seq, raw.to_string())).unwrap();
+            let (text, _) = tool_step(&db, "s", seq, &raw.to_string()).unwrap().unwrap();
+            serde_json::from_str::<Value>(text.strip_prefix(STEP_PREFIX).unwrap()).unwrap()
+        };
+        let reads = step("await tools.cortex.project_read({ path: \"src/a.rs\" });");
+        assert_eq!(reads["script"], true);
+        assert_eq!(reads["calls"][0]["tool"], "project_read");
+        assert_eq!(reads["calls"][0]["path"], "src/a.rs");
+        let pure = step("return 1 + 1;");
+        assert_eq!(pure["script"], true);
+        assert!(pure.get("calls").is_none());
+        // Codex and Claude shell calls (kind execute) are not wrappers.
+        let raw = json!({"sessionUpdate":"tool_call","kind":"execute","title":"worker-x: execute","toolCallId":"xa_w:c2","rawInput":{"command":"ls"}});
+        db.execute("INSERT INTO host_updates VALUES ('s',9,?,'now')", [raw.to_string()]).unwrap();
+        let (text, _) = tool_step(&db, "s", 9, &raw.to_string()).unwrap().unwrap();
+        assert!(!text.contains("\"script\""));
     }
 
     #[test]
