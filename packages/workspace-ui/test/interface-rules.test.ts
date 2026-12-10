@@ -91,6 +91,20 @@ describe("interface rules", () => {
     // Nor may a rule grow the control itself, however it gets there.
     expect(rules.filter(r => /\.btn\b|\.ib\b/.test(r.selector) && /height:\s*auto|flex-wrap:\s*wrap|flex-flow:[^;]*\bwrap|white-space:\s*normal/.test(r.body)).map(r => `${r.sheet}: ${r.selector}`)).toEqual([]);
   });
+  it("never lets a row's hover or selected fill touch a divider", () => {
+    const sheets = readdirSync(SRC).filter(name => name.endsWith(".css")).map(name => ({ name, css: readFileSync(join(SRC, name), "utf8").replace(/\/\*[\s\S]*?\*\//g, "") }));
+    const rules = sheets.flatMap(s => [...s.css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(m => ({ sheet: s.name, selector: m[1].trim(), body: m[2] })));
+    const last = (selector: string) => selector.split(",").map(part => [...part.trim().matchAll(/\.([a-z][\w-]*)/g)].map(m => m[1]).at(-1)).filter((c): c is string => !!c);
+    const divided = new Set(rules.filter(r => r.sheet !== "polish.css" && /border-top:\s*1px solid var\(--line/.test(r.body)).flatMap(r => last(r.selector)));
+    const filled = new Set(rules.filter(r => r.sheet !== "polish.css" && r.selector.includes(":hover") && /background(-color)?:\s*var\(--bg-(hover|selected)/.test(r.body))
+      .flatMap(r => r.selector.split(",").map(part => [...part.split(":hover")[0].matchAll(/\.([a-z][\w-]*)/g)].map(m => m[1]).at(-1)).filter((c): c is string => !!c)));
+    const inset = rules.find(r => r.sheet === "polish.css" && /background-size:\s*calc\(100% - 12px\)/.test(r.body))!;
+    // A divided row that fills on hover has its fill drawn inset from the rule (polish.css), never as its own full-width background.
+    expect([...divided].filter(c => filled.has(c) && !inset.selector.includes(`.${c}`))).toEqual([]);
+    // The team card's worker rows draw their fill on an inset toggle, not on the divided row.
+    const toggle = rules.find(r => r.selector === ".attempt-toggle" && /inset:\s*2px 0/.test(r.body));
+    expect(toggle).toBeTruthy();
+  });
   it("keeps the layout primitives in one layer that holds every class they use", () => {
     const css = readFileSync(join(SRC, "layout.css"), "utf8");
     expect(css.replace(/\/\*[\s\S]*?\*\//g, "").trim()).toMatch(/^@layer layout \{[\s\S]*\}$/);

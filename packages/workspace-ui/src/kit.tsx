@@ -6,6 +6,7 @@ import { useWs, WsContext } from "./ctx";
 import { ScreenActive } from "./freshness";
 import { turnLoader } from "./loader-clock";
 import { hrefOf, type Route } from "./router";
+import { directionOf, viewTransition } from "./view-transition";
 import { suppressSelectionClick } from "./link-selection";
 import type { Fact } from "./selectors";
 import { LoadingBar, Skeleton } from "./skeleton";
@@ -90,7 +91,9 @@ export function A(props: { to: Route | string } & JSX.AnchorHTMLAttributes<HTMLA
     if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
     beforeNavigate?.();
-    ws.go(own.to);
+    const from = ws.router?.route?.();
+    const direction = from ? directionOf(from, own.to) : null;
+    if (direction) viewTransition(() => ws.go(own.to), direction); else ws.go(own.to);
   }} />;
 }
 

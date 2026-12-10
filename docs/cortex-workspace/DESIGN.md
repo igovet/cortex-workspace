@@ -2,7 +2,7 @@
 
 The desktop and Android clients share the Concept E presentation. The conversation remains visible while an owner inspects workers, changes, code or side chat. The available actions come from the connected machine and the client’s capabilities.
 
-Quiet, task-first tooling: neutral surfaces, restrained motion, readable state labels alongside color, no focus or press highlight for the pointer, and one quiet focus line for keyboard movement, which a dialog or panel also draws on the control it focuses as it opens, until the next pointer press. Keep at most two primary work areas visible. Never switch a user's active view automatically. Emphasize blocking decisions and concrete evidence rather than false progress percentages. Preserve observed, reported, estimated and unknown distinctions.
+Quiet, task-first tooling that feels finished: neutral surfaces, short purposeful motion, readable state labels alongside color, a visible response to every press, and one quiet focus line for keyboard movement, which a dialog or panel also draws on the control it focuses as it opens, until the next pointer press. Keep at most two primary work areas visible. Never switch a user's active view automatically. Emphasize blocking decisions and concrete evidence rather than false progress percentages. Preserve observed, reported, estimated and unknown distinctions. The owner approved this direction on 2026-12-10 and replaced the earlier principles of restrained motion and no press highlight for the webview; the [web motion, elevation and press feedback](#web-motion-elevation-and-press-feedback) section below is its contract, and the native app keeps its own rules until the owner approves a change there.
 
 **Projects** and **Active work** share the same project tree, sort order, disclosure controls, sprint nesting and row actions. The toggle remembers the selected view. Active work filters the tree to ongoing tasks and outstanding actions. Pinned shortcuts stay above the toggle. See [Sidebar views](SCREENS.md#sidebar-views).
 
@@ -10,11 +10,48 @@ The desktop tab strip is 38 px high. The selected tab meets the conversation can
 
 Gaps are equal on the left and the right of everything, and nothing sticks to the edge of what holds it. WebKitGTK reserves no scrollbar gutter for a scroller with nothing to scroll, so scrollers keep a transparent track at all times and their right padding is the gap minus that track. Tier lists read from Light to Flagship.
 
-Nothing moves or redraws unless what it shows changed. A read of the machine keeps every unchanged record and row as it was, so a row under a resting pointer never blinks. A loader sits inside its control and leaves the control's box alone. Something pending always moves, so the window never looks frozen: after 150 ms a pressed control's lower-edge bar sweeps back and forth, a wait for a reply or a page shows a briskly turning loader beside its words, and a long-running working status turns its loader slowly. Each moves only while its work is pending and pauses in a hidden window or a tab out of view; under reduced motion it pulses slowly instead of travelling. Rows that say nothing, such as a freshness stamp on live data, are left out. The one planned movement is a card crossing the board, which lasts 280 ms and is off under reduced motion. A sprint's dependency graph pans and zooms only under the owner's hand and never animates on its own.
+Nothing redraws unless what it shows changed. A read of the machine keeps every unchanged record and row as it was, so a row under a resting pointer never blinks. A loader sits inside its control and leaves the control's box alone. Something pending always moves, so the window never looks frozen: after 150 ms a pressed control's lower-edge bar sweeps back and forth, a wait for a reply or a page shows a briskly turning loader beside its words, and a long-running working status turns its loader slowly. Each moves only while its work is pending and pauses in a hidden window or a tab out of view; under reduced motion it pulses slowly instead of travelling. Rows that say nothing, such as a freshness stamp on live data, are left out. A card crossing the board lasts 280 ms. A sprint's dependency graph pans and zooms only under the owner's hand and never animates on its own. The rest of the webview's motion (entrances, exits, press feedback, disclosures, arrivals, screen changes) is the next section.
+
+## Web motion, elevation and press feedback
+
+This section is the contract of the webview (`packages/workspace-ui`: desktop window, browser and Android shell). The native Slint app does not adopt it (see [Native app motion](#native-app-motion-slint)). The tokens are custom properties in `packages/workspace-ui/src/mockup-styles.css`, so a phone sheet and any later surface read the same names; the rules that use them are in `packages/workspace-ui/src/polish.css`.
+
+| Token | Value | Used for |
+| --- | --- | --- |
+| `--motion-fast` | 120 ms | colour, border and press changes, exits, chevrons |
+| `--motion-base` | 200 ms | menu, dialog and disclosure entrances, toggles, a feed fading in |
+| `--motion-slow` | 280 ms | a message arriving at the end of a feed |
+| `--ease-out` | `cubic-bezier(.16, 1, .3, 1)` | every entrance and every colour change |
+| `--ease-in-out` | `cubic-bezier(.65, 0, .35, 1)` | exits |
+| `--ease-spring` | `cubic-bezier(.34, 1.36, .64, 1)` | the switch thumb only |
+| `--elev-1`, `--elev-2`, `--elev-3` | a hairline ring and a soft drop, per theme | a control lifted off its surface (selected segment, composer); a menu, popover or tooltip; a dialog or a phone sheet |
+| `--focus-ring-soft` | 3 px accent ring at 20-22 % | the composer and a text field while they hold focus |
+| `--press-fill` | a 6 % wash | a pressed row or control |
+
+Rules:
+
+- **Only transform and opacity move.** Colour and border changes on a small control are allowed; the height of a feed's rows, the width of a panel and a shadow across a large area are never animated. A view with more than a screenful of rows (conversation, worker stream, lists) is never laid out by an animation.
+- **Reduced motion is instant.** Under `prefers-reduced-motion: reduce` every animation and transition ends at its final state at once; the pending loaders keep their slow pulse (above).
+- **Feature-detected.** Entrances use `@starting-style`; exits that must outlive `display: none` use `transition-behavior: allow-discrete` and `overlay`, and a screen change uses `document.startViewTransition`. An engine without one of them skips that layer and shows the final state at once; nothing depends on it.
+- **Menus, popovers and dialogs** fade in and settle 4 px (a dialog 8 px and slightly smaller) in `--motion-base`, and leave in `--motion-fast`. A phone sheet is not styled by this section; it uses the same tokens in `phone.css`.
+- **Press.** A pressed button, icon button, chip, segment or row sinks by `scale(.975)` and takes `--press-fill`; a primary or danger button dims. On a touch screen (`hover: none`, and always in the phone shell) a row also takes the fill on `:active`, because a finger has no hover. A press changes paint only, never a box. In the phone shell a control drawn shorter than 48 px keeps its drawn size and reaches 48 px up and down through a transparent pseudo-element, and sidebar task rows are 48 px tall.
+- **Disclosures.** A native disclosure, a fold, a tool step and a worker attempt body fade in over `--motion-base` with a 4 px settle when they open, and their chevron turns over `--motion-fast`. Outside a scrolling feed, a native `details` also opens by height where the engine can interpolate to `auto`. Inside a feed it does not, so the follow controller's reading anchor (`follow.ts`) is not disturbed.
+- **Arrival.** A row appended at the end of a live conversation rises 8 px while fading in over `--motion-slow`, only when the reader is at the end, the feed has settled (first fills, earlier or later pages and re-mounts never animate) and the window is visible. The latest reply's new blocks fade in as it streams. A conversation that replaces its skeleton fades in once.
+- **Screen changes.** A link that changes screen runs inside `document.startViewTransition`: a cross-fade on a desktop, a 28 px push (deeper) or pop (shallower) with a fade in the phone shell. It is skipped when the engine lacks the API, when motion is reduced, when the window is hidden or when another transition is running. It is used only for a link's click, whose update the engine runs on the next frame, so no code depends on the new screen at once.
+- **Elevation.** A menu, popover and tooltip use `--elev-2` or `--elev-1`, a dialog `--elev-3`, and the composer carries `--elev-1`. Cards, rows and the page stay flat; a shadow never marks selection.
+- **A fill never touches a rule.** The hover, selected and pressed fill of a row in a divided list or card (team card workers, Needs-you and task rows, board list rows, worker lists, settings and review lists, the sidebar usage row) stays off the divider and the card edge: it is inset 6 px from each side and 3 px from the rule, and a fill that is its own rounded item (a menu item, a sidebar row) already stands inside its container with the menu radius. The row's box and divider never move. `test/interface-rules.test.ts` fails when a row that has a `border-top` divider and a hover fill is not in the inset rule of `polish.css`.
+- **Message actions.** A copy action on a message, result or code block is an icon (its text is the accessible name and the tooltip). On a desktop it shows when the pointer or the keyboard reaches the message; on a touch screen it is always visible. Consecutive messages by one author read as one: the second keeps the author's name for assistive technology and omits it on screen.
+
+### Type and elements
+
+- **Faces.** Inter for everything except code, which is JetBrains Mono with ligatures off. The bundled Inter is the latin subset of the Fontsource variable face; it carries `calt`, `kern` and `tnum` but not the `cv11`, `ss01` or `ss03` alternates, so the system relies on size, weight, tracking and tabular figures. Numbers that line up (counts, times, usage, keys) use tabular figures.
+- **Scale.** 11 px (keys), 12 px caption (`--t-cap`), 13 px secondary and control text (`--t-sec`), 14 px interface (`--t-ui`), 15 px content and conversation (`--t-content`), 16 px reading, 19 px subheading, 21 px page title. Prose and message text use line height 1.6 (`--lh-prose`), interface text 1.45 (`--lh-ui`), headings 1.3 (`--lh-tight`). Weights are 400, 500 and 600 (`--w-regular`, `--w-medium`, `--w-strong`); headings use `--track-tight` (-0.012 em) and a selected label never changes weight.
+- **Radii.** Control 6 px, menu 8 px, card 10 px, dialog 14 px, composer 16 px, pill 999 px (chips only): `--r-ctl`, `--r-menu`, `--r-card`, `--r-dialog`, `--r-composer`, `--r-pill`.
+- **Controls.** A button, field, chip, switch, segmented choice, tab, menu item, card and tooltip change colour and border over `--motion-fast` on hover and press. A text field takes a firmer edge and the soft ring on focus. The switch thumb travels over `--motion-base` on `--ease-spring`. Scrollbar thumbs deepen while their scroller is under the pointer. An empty state is one sentence, set at interface size.
 
 ## Native app motion (Slint)
 
-This section applies to the native Rust and Slint app only. It adds to the restrained-motion rule above and removes none of it: the webview keeps its own rules, and everything above holds for the native app too. The values live in `crates/workspace-slint-ui/ui/motion.slint` (`MotionTokens`) and `crates/workspace-slint-ui/ui/tokens.slint` (`Theme.reduced-motion`); [the native design system](native-design-system.md) lists the components that use them.
+This section applies to the native Rust and Slint app only. The webview's motion system above does not apply to the native app: it keeps these tokens, and a change to them is a proposal to the owner like any other native deviation. The values live in `crates/workspace-slint-ui/ui/motion.slint` (`MotionTokens`) and `crates/workspace-slint-ui/ui/tokens.slint` (`Theme.reduced-motion`); [the native design system](native-design-system.md) lists the components that use them.
 
 **Duration tokens.**
 
@@ -66,7 +103,7 @@ The layout is built from nine primitives in `packages/workspace-ui/src/layout.ts
 
 The active light and dark palettes and shared control tokens live in `packages/workspace-ui/src/mockup-styles.css`. The workspace frame, conversation and work panel styles use those tokens.
 
-Home, Inbox, Archive and settings group related rows on the page background with a thin divider. Page and dialog titles use the serif stack at 21 px. Section names, controls and descriptions use the sans-serif stack. A board entry keeps its title, status and actions together. The edge beside an entry marks an owner decision or a conflict, and the status text identifies which one. The search palette uses the raised surface with a filled row for the active keyboard selection.
+Home, Inbox, Archive and settings group related rows on the page background with a thin divider. Page and dialog titles use Inter at 21 px. Section names, controls and descriptions use Inter as well. A board entry keeps its title, status and actions together. The edge beside an entry marks an owner decision or a conflict, and the status text identifies which one. The search palette uses the raised surface with a filled row for the active keyboard selection.
 
 Workspace uses bundled faces first, so every client renders the same type whatever the host has installed. All text — navigation, controls, headings, task titles and authored prose — uses Inter (prose at the content size with 1.6 line height, headings at weight 600); commands, code and recorded output use JetBrains Mono. Installed system faces are only fallbacks. Browser, desktop and Android share the same CSS. Font notices ship in `/usr/share/doc/<package>/fonts.html`.
 
@@ -204,7 +241,7 @@ In the phone shell and in a narrow browser window (`html[data-shell="phone"]` or
 
 ## Visual rules kept
 
-No one-sided accent stripes on cards, messages or callouts: use a whole border, a restrained semantic tint and spacing. No decorative dots, bullets or metadata pills, no gradients, glass, sparkle or floating blobs, and no second colour language. A required status uses text plus an icon, never a dot alone.
+No one-sided accent stripes on cards, messages or callouts: use a whole border, a restrained semantic tint and spacing. No decorative dots, bullets or metadata pills, no gradients, glass, sparkle or floating blobs, and no second colour language. Shadows come only from the elevation tokens and mark layers that float (menus, dialogs, sheets, the composer), never decoration. A required status uses text plus an icon, never a dot alone.
 
 The one functional dot is the sidebar's unseen-change mark: a small `--accent-bright` circle after a row's status word (`CanvasText` in forced colours, a little larger in the phone shell), always paired with a semibold title and a spoken "new update" in the row's name. It never stands alone and never carries the status itself; the status word does.
 

@@ -116,9 +116,8 @@
 .task-conversation .conversation-reply .ai .ws-result-copy > p { margin: 0 0 .65em; }
 .task-conversation .conversation-reply .ai .ws-result-copy :is(ul, ol) { margin: .2em 0 .7em; padding-inline-start: 1.3em; }
 .task-conversation .conversation-reply .ai .ws-result-copy li { margin: .15em 0; }
-.task-conversation .conversation-reply .ws-msg-tools:not(.end) .ws-copy-btn { height: 26px; padding: 0 8px; margin: 0 0 0 -8px; line-height: 1.5; }
+.task-conversation .conversation-reply .ws-msg-tools:not(.end) .ws-copy-btn { height: 28px; padding: 0; margin: 0 0 0 -6px; line-height: 1.5; }
 
-.task-conversation .ws-copy-btn > .i { display: none; }
 .task-conversation .ws-copy-btn:focus-visible,
 .task-conversation .conversation-reply:hover .ws-copy-btn,
 .task-conversation .conversation-reply-latest .ws-copy-btn {
@@ -802,8 +801,8 @@ html[data-shell="phone"] .task-conversation .dock :is(.ws-team-lead, .ws-team-al
 .conversation-attempt, .conversation-verification { min-width: 0; color: var(--fg-2); }
 .attempt-head { position: relative; display: flex; align-items: center; min-height: 34px; }
 .attempt-toggle {
-  position: absolute; inset: 0; width: 100%; display: flex; align-items: center; justify-content: flex-start;
-  padding-inline: 5px; background: transparent; color: var(--fg-2); border: 0; border-radius: 5px; cursor: pointer;
+  position: absolute; inset: 2px 0; width: 100%; display: flex; align-items: center; justify-content: flex-start;
+  padding-inline: 5px; background: transparent; color: var(--fg-2); border: 0; border-radius: 6px; cursor: pointer;
 }
 .attempt-toggle:hover { background: var(--bg-hover); }
 /* One line, one height. Name, engine and model, state and time never wrap or move each other: the state chip keeps its room,
