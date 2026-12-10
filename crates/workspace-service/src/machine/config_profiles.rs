@@ -38,6 +38,26 @@ fn object(fields: Vec<(&str, O)>) -> O {
 fn scalar(v: impl Into<Value>) -> O {
     O::Scalar(v.into())
 }
+/// Clears preferred work and its condition from the models of routing settings that are not
+/// automatic, keeping every other field and the key order. Only routing settings carry such models.
+fn clear_non_automatic_preferred(routing: &mut O) {
+    let targets = crate::machine::project_routing::non_automatic_preferred(&value(routing));
+    for (engine, name) in targets {
+        let O::Object(top) = routing else { return };
+        let Some((_, O::Object(models))) = top.iter_mut().find(|(k, _)| k == "models") else {
+            continue;
+        };
+        let Some((_, O::Object(config))) = models.iter_mut().find(|(k, _)| *k == engine) else {
+            continue;
+        };
+        let Some((_, O::Object(policy))) = config.iter_mut().find(|(k, _)| k == "policy") else {
+            continue;
+        };
+        if let Some((_, O::Object(p))) = policy.iter_mut().find(|(k, _)| *k == name) {
+            p.retain(|(k, _)| k != "preferred_for" && k != "preferred_when");
+        }
+    }
+}
 fn value(o: &O) -> Value {
     serde_json::to_value(o).unwrap()
 }
@@ -261,7 +281,11 @@ fn normalize_settings(raw: &O, normalized: &Value) -> O {
             .filter_map(|s| {
                 normalized.get(*s).map(|v| {
                     let original = get(raw, s);
-                    let out = if *s == "user_defaults" {
+                    let out = if *s == "routing" {
+                        let mut routing = original.clone();
+                        clear_non_automatic_preferred(&mut routing);
+                        routing
+                    } else if *s == "user_defaults" {
                         object(vec![
                             ("defaults", get(original, "defaults").clone()),
                             ("ceiling", O::from_value(&v["ceiling"])),
@@ -640,22 +664,26 @@ fn ordered_capture(section: &str, item: &Section) -> Result<O> {
         )
     };
     Ok(match section {
-        "routing" => keys(
-            &raw,
-            &[
-                "model_policy_version",
-                "pin",
-                "deny",
-                "enabled",
-                "auto_allow",
-                "tiers",
-                "providers",
-                "engine_affinity",
-                "models",
-                "quota_windows",
-                "coordinator_models",
-            ],
-        ),
+        "routing" => {
+            let mut routing = keys(
+                &raw,
+                &[
+                    "model_policy_version",
+                    "pin",
+                    "deny",
+                    "enabled",
+                    "auto_allow",
+                    "tiers",
+                    "providers",
+                    "engine_affinity",
+                    "models",
+                    "quota_windows",
+                    "coordinator_models",
+                ],
+            );
+            clear_non_automatic_preferred(&mut routing);
+            routing
+        }
         "user_defaults" => {
             let mut defaults = O::Object(vec![]);
             for k in [

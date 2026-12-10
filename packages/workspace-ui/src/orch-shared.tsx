@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show, type JSX } from "solid-js";
-import { defaultsProblems, isBuiltInMcp, mcpProblems, missingSections, profileChanges, profileDifferences, profileState, PROFILE_SECTION_LABELS, PROFILE_SECTIONS, projectsWithRouting, routingFor, routingProblems, routingSource, sessionsOf, SURFACE_LABELS, type McpServer, type RoutingRules, type UserDefaults } from "@cortex/workspace-domain";
+import { defaultsProblems, isBuiltInMcp, mcpProblems, missingSections, normalizeRules, profileChanges, profileDifferences, profileState, PROFILE_SECTION_LABELS, PROFILE_SECTIONS, projectsWithRouting, routingFor, routingProblems, routingSource, sessionsOf, SURFACE_LABELS, type McpServer, type RoutingRules, type UserDefaults } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { A, I, MenuItem, Pop } from "./kit";
 import { Page, revealCutIn, StatusLane, Toolbar, type StripItem } from "./layout";
@@ -39,9 +39,9 @@ export function useRouting() {
   const m = () => ws.machine(), scope = () => ws.settings.scope();
   const where = () => name(scope()) ?? m().name;
   return useDraft<RoutingRules>({
-    key: () => `${m().id}:${scope() ?? "machine"}:routing`, saved: () => routingFor(m(), scope()), name: () => SURFACE_LABELS.routing, where,
+    key: () => `${m().id}:${scope() ?? "machine"}:routing`, saved: () => normalizeRules(routingFor(m(), scope())), name: () => SURFACE_LABELS.routing, where,
     revision: () => (scope() ? m().config.projects[scope()!]?.revisions?.routing : m().config.revisions.routing) ?? 0, onConflict: () => ws.demo?.touchConfig(m().id, "routing"),
-    commit: (value, revision) => ws.run({ type: "save_surface", machineId: m().id, projectId: scope(), surface: "routing", value, revision: revision ?? m().config.revisions.routing }),
+    commit: (value, revision) => ws.run({ type: "save_surface", machineId: m().id, projectId: scope(), surface: "routing", value: normalizeRules(value), revision: revision ?? m().config.revisions.routing }),
     problems: v => routingProblems(v, m().config.catalogue), stays: onPages(() => m().id, ["coordinator", "models", "engines", "routing", "effective"]),
     saveNote() {
       const hidden = projectsWithRouting(m()).map(id => name(id));

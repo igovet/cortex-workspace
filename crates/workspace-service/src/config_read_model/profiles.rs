@@ -184,7 +184,11 @@ pub(super) fn normalize(section: &str, v: &Value) -> ModelResult<Value> {
             if !crate::machine::project_routing::valid_profile(v) {
                 return Err("invalid_profiles");
             }
-            Ok(v.clone())
+            // A saved profile may carry preferred work on a model outside automatic routing; the
+            // view shows it cleared, and activation and the next write clear it in the files.
+            let mut v = v.clone();
+            crate::machine::project_routing::normalize_preferred(&mut v);
+            Ok(v)
         }
         "user_defaults" => {
             if !keys(v, &["defaults", "ceiling"])

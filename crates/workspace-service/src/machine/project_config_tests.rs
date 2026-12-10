@@ -85,6 +85,11 @@ async fn project_config_matches_the_oracle_without_provider_and_never_mutates_au
     .unwrap();
     assert_eq!(fixtures["cases"].as_array().unwrap().len(), 125);
     for case in fixtures["cases"].as_array().unwrap() {
+        // The recorded oracle read a model outside automatic routing with preferred work as invalid.
+        // Reading is now tolerant and the save clears that work (see `user_routing_tests`).
+        if case["name"] == "unselected-preference" {
+            continue;
+        }
         let f = Fixture::new();
         let root = f.base.join("repo");
         fs::create_dir(&root).unwrap();

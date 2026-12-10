@@ -284,3 +284,38 @@ fn the_coordinator_list_is_written_in_order_kept_when_omitted_and_refused_when_m
     save(json!({"version":2,"coordinatorModels":null})).unwrap();
     assert!(saved().get("coordinator_models").is_none());
 }
+
+#[test]
+fn a_preferred_model_that_is_not_automatic_is_normalized_on_save_instead_of_refused() {
+    let f = Fixture::new();
+    let save = |engines: Value| {
+        let before = fs::read(f.path()).ok();
+        let mut p = params();
+        p["value"] = json!({"version":2,"engines":engines});
+        p["tokens"]["routing"] = json!(super::token(before.as_deref()));
+        PreparedUserRouting::prepare(&f.config, &p).and_then(|p| p.commit())
+    };
+    let saved = || -> Value { serde_json::from_slice(&fs::read(f.path()).unwrap()).unwrap() };
+    let owner = |auto: Value| {
+        json!({"claude-agent-acp":{"enabled":["claude-opus-5.5"],"auto":auto,
+            "policy":{"claude-opus-5.5":{"preferredFor":["review"],"preferredWhen":"hard bugs","effortFloor":"low"}}}})
+    };
+    for auto in [json!([]), json!(null)] {
+        save(owner(auto)).unwrap();
+        let routing = saved();
+        let policy = &routing["models"]["claude-agent-acp"]["policy"]["claude-opus-5.5"];
+        assert!(
+            policy.get("preferred_for").is_none() && policy.get("preferred_when").is_none(),
+            "{policy}"
+        );
+        assert_eq!(policy["effort_floor"], "low");
+    }
+    // An automatic model keeps its preferred work.
+    save(json!({"claude-agent-acp":{"enabled":["claude-opus-5.5"],"auto":["claude-opus-5.5"],
+        "tiers":{"claude-opus-5.5":["deep"]},"policy":{"claude-opus-5.5":{"preferredFor":["review"]}}}}))
+    .unwrap();
+    assert_eq!(
+        saved()["models"]["claude-agent-acp"]["policy"]["claude-opus-5.5"]["preferred_for"],
+        json!(["review"])
+    );
+}

@@ -39,7 +39,7 @@ export function setProvider(rules: RoutingRules, engine: EngineKey, on: boolean)
   return next;
 }
 const edit = (rules: RoutingRules, engine: EngineKey, fn: (e: EngineRules) => void) => { const next = copy(rules); fn(next.engines[engine]); return next; };
-/** Off reads as out of automatic routing too. The stored `auto` entry stays, because a preferred model must stay listed there and comes back with it. */
+/** Off reads as out of automatic routing too. The stored `auto` entry stays, so turning the model back on brings its automatic place and preferred work back. */
 export const setModelEnabled = (rules: RoutingRules, engine: EngineKey, model: string, on: boolean) => edit(rules, engine, e => {
   e.enabled = on ? (e.enabled.includes(model) ? e.enabled : [...e.enabled, model]) : without(e.enabled, model);
 });
@@ -47,6 +47,9 @@ export const autoOn = (rules: RoutingRules, engine: EngineKey, model: string) =>
 export const setModelAuto = (rules: RoutingRules, engine: EngineKey, model: string, on: boolean) => edit(rules, engine, e => {
   e.auto = on ? (e.auto.includes(model) ? e.auto : [...e.auto, model]) : without(e.auto, model);
   if (on && !e.enabled.includes(model)) e.enabled = [...e.enabled, model];
+  // Preferred work needs Automatic: dropping Automatic drops it (see `normalizeRules`).
+  const p = e.policy[model];
+  if (!on && p && (p.preferredFor?.length || p.preferredWhen)) e.policy[model] = { ...p, preferredFor: null, preferredWhen: null };
 });
 export const setTier = (rules: RoutingRules, engine: EngineKey, model: string, tier: Tier, on: boolean) => edit(rules, engine, e => {
   const now = e.tiers[model] ?? [], next = on ? (now.includes(tier) ? now : TIERS.filter(t => t === tier || now.includes(t))) : without(now, tier);
@@ -100,31 +103,32 @@ export function autoVerdict(rules: RoutingRules, catalogue: Catalogue, engine: E
 }
 
 const rank = (id: string) => (EFFORT_LEVELS as readonly string[]).indexOf(id);
+const normalized = new WeakMap<RoutingRules, RoutingRules>();
 /**
- * What a model that is not Automatic may not carry: preferred work, a preferred-when condition, tiers and the effort ranges
- * that belong to those tiers. `routingProblems` flags the first two ("Turn on Auto first."); the rest only mean something for an
- * automatic model. This clears them for every model outside the automatic list, and touches nothing else.
+ * Preferred work and a preferred-when condition only mean something for an Automatic model, so a model outside the automatic
+ * list carries neither. This clears them, touches nothing else and returns the same object when there is nothing to clear.
+ * Nothing is reported as an error: the editor shows the cleared view and the server clears the same fields on save.
  */
-export function cleanUpRules(rules: RoutingRules): RoutingRules {
-  const next = copy(rules);
+export function normalizeRules(rules: RoutingRules): RoutingRules {
+  const known = normalized.get(rules);
+  if (known) return known;
+  let next: RoutingRules | null = null;
   for (const engine of ENGINE_KEYS) {
-    const e = next.engines[engine];
-    for (const model of new Set([...Object.keys(e.policy), ...Object.keys(e.tiers)])) {
-      if (e.auto.includes(model)) continue;
-      delete e.tiers[model];
-      const p = e.policy[model];
-      if (p && (p.preferredFor || p.preferredWhen !== null || p.tierEfforts)) e.policy[model] = { ...p, preferredFor: null, preferredWhen: null, tierEfforts: null };
+    const e = rules.engines[engine];
+    for (const [model, p] of Object.entries(e.policy)) {
+      if (e.auto.includes(model) || !(p.preferredFor?.length || p.preferredWhen)) continue;
+      next ??= copy(rules);
+      next.engines[engine].policy[model] = { ...p, preferredFor: null, preferredWhen: null };
     }
   }
-  return next;
+  const out = next ?? rules;
+  normalized.set(rules, out);
+  return out;
 }
-/** Whether `cleanUpRules` would change anything: the models it would clear, as `engine/model`. */
-export function cleanUpTargets(rules: RoutingRules): string[] {
-  const after = cleanUpRules(rules);
-  return ENGINE_KEYS.flatMap(engine => {
-    const a = rules.engines[engine], b = after.engines[engine];
-    return [...new Set([...Object.keys(a.policy), ...Object.keys(a.tiers)])].filter(m => JSON.stringify([a.policy[m], a.tiers[m]]) !== JSON.stringify([b.policy[m], b.tiers[m]])).map(m => `${engine}/${m}`);
-  });
+/** The models `normalizeRules` would clear, as `engine/model`. */
+export function normalizeTargets(rules: RoutingRules): string[] {
+  const after = normalizeRules(rules);
+  return ENGINE_KEYS.flatMap(engine => Object.keys(rules.engines[engine].policy).filter(m => JSON.stringify(rules.engines[engine].policy[m]) !== JSON.stringify(after.engines[engine].policy[m])).map(m => `${engine}/${m}`));
 }
 
 /** The field-level rules of routing.json. The save refuses what this reports, so the UI and the command never disagree. */
@@ -139,7 +143,6 @@ export function routingProblems(rules: RoutingRules, catalogue: Catalogue): Prob
       const at = `${where}.policy.${model}`, label = modelLabel(catalogue, engine, model);
       if (p.effortFloor && p.maxEffort && rank(p.effortFloor) > rank(p.maxEffort)) add(`${at}.max_effort`, "Floor must not be above max.");
       if (p.effortLadder && (p.effortLadder.length < 1 || p.effortLadder.length > 3 || p.effortLadder.some((x, i) => i > 0 && rank(x) <= rank(p.effortLadder![i - 1])))) add(`${at}.effort_ladder`, "Up to 3 levels, each higher.");
-      if ((p.preferredFor?.length || p.preferredWhen) && !e.auto.includes(model)) add(`${at}.preferred_for`, "Turn on Auto first.");
       if (p.preferredWhen !== null && !p.preferredWhen.trim()) add(`${at}.preferred_when`, "Write a condition, or leave it empty.");
       if ((p.preferredWhen?.length ?? 0) > 500) add(`${at}.preferred_when`, "Keep it within 500 characters.");
       const seen = new Set<string>();

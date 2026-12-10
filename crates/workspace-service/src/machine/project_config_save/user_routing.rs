@@ -81,7 +81,9 @@ impl PreparedUserRouting {
             .and_then(|b| serde_json::from_slice::<Value>(b).ok())
             .filter(super::super::project_routing::valid)
             .unwrap_or(json!({}));
-        let document = routing::document(&params["value"], &previous)?;
+        let mut document = routing::document(&params["value"], &previous)?;
+        // A model outside automatic routing cannot carry preferred work: clear it instead of refusing.
+        super::super::project_routing::normalize_preferred(&mut document);
         let mut params = params.clone();
         if !super::super::workers::truthy(&params["tokens"]["routing"]) {
             if super::super::workers::truthy(&params["tokens"]) && !params["tokens"].is_object() {

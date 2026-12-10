@@ -249,20 +249,23 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
     expect(value.engines["claude-agent-acp"].tiers.opus).toEqual(["standard"]);
   });
 
-  it("Engines and models: a field to fix inside a model's details opens by itself and Go to the first reaches it", async () => {
-    await open(`${M}/orchestration/engines`, world(c => {
+  it("Engines and models: switching Automatic off clears the model's preferred work, says so and Save goes through", async () => {
+    const s = await open(`${M}/orchestration/engines`, world(c => {
       const e = c.surfaces.routing.engines["claude-agent-acp"];
       e.auto = ["opus"]; e.tiers = { opus: ["standard"] };
-      e.policy = { opus: { effortFloor: null, maxEffort: null, effortLadder: null, alsoStandardFor: null, preferredFor: ["code"], preferredWhen: null, requestNames: null, tierEfforts: null } };
+      e.policy = { opus: { effortFloor: null, maxEffort: null, effortLadder: null, alsoStandardFor: null, preferredFor: ["code"], preferredWhen: "hard bugs", requestNames: null, tierEfforts: null } };
     }));
-    expect($(".ws-mdetail")).toBeNull();
+    expect($("[data-cleared]")).toBeNull();
     $<HTMLInputElement>('input[aria-label="Pick Opus automatically"]')!.click();
     await settled();
-    expect(button("Save routing rules on This machine")!.dataset.why).toBe("Fix 1 field");
-    expect($(".ws-mdetail .ws-err[data-problem]")?.textContent).toBe("Turn on Auto first.");
-    button("Go to the first")!.click();
+    expect($("[data-cleared]")?.textContent).toContain("Preferred work cleared because the model is not automatic");
+    expect(all("[data-problem]")).toHaveLength(0);
+    button("Save routing rules on This machine")!.click();
     await settled();
-    expect($(".ws-mdetail .ws-err[data-problem]")).toBeTruthy();
+    const saved = (last(s).value as RoutingRules).engines["claude-agent-acp"];
+    expect(saved.auto).toEqual([]);
+    expect(saved.policy.opus.preferredFor).toBeNull();
+    expect(saved.policy.opus.preferredWhen).toBeNull();
   });
 
   it("keeps one routing draft across Models, Engines and models and Routing, with no prompt between them", async () => {
@@ -588,26 +591,17 @@ describe("orchestration settings, for assistive technology", () => {
     expect((last(s).value as RoutingRules).engines["claude-agent-acp"].policy.opus.tierEfforts).toEqual({ deep: { min: "medium", max: "high" } });
   });
 
-  it("Engines and models: Clean up clears preferred work and tiers of a model that is not Automatic, and the save goes through", async () => {
+  it("Engines and models: a stored model that is not Automatic but has preferred work shows cleared, with no problem and no Clean up", async () => {
     const s = await open(`${M}/orchestration/engines`, world(c => {
       const e = c.surfaces.routing.engines["claude-agent-acp"];
       e.auto = [];
-      e.tiers = { opus: ["deep"] };
       e.policy = { opus: { effortFloor: null, maxEffort: "high", effortLadder: null, alsoStandardFor: null, preferredFor: ["review"], preferredWhen: null, requestNames: null, tierEfforts: null } };
     }));
-    expect($("[data-cleanup]")?.textContent).toContain("A model is not Automatic");
-    expect($("[data-cleanup]")?.textContent).toContain("Opus");
-    expect(all("[data-problem]").map(e => e.textContent)).toContain("Turn on Auto first.");
-    button("Clean up")!.click();
-    await settled();
     expect($("[data-cleanup]")).toBeNull();
     expect(all("[data-problem]")).toHaveLength(0);
-    button("Save routing rules on This machine")!.click();
-    await settled();
-    const saved = (last(s).value as RoutingRules).engines["claude-agent-acp"];
-    expect(saved.tiers).toEqual({});
-    expect(saved.policy.opus.preferredFor).toBeNull();
-    expect(saved.policy.opus.maxEffort).toBe("high");
+    expect(button("Fix in details")).toBeFalsy();
+    expect(button("Save routing rules on This machine")?.getAttribute("aria-disabled")).not.toBe("true");
+    expect(s).toBeTruthy();
   });
 
   it("Defaults: the coordinator is offered only models with a tier, at the efforts their tiers allow", async () => {
