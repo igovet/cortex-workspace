@@ -292,7 +292,7 @@ async fn turn(
         return Err("codex_hardening_unavailable");
     }
     // OpenCode runs the one `cortex` agent every Cortex launch configures, whose
-    // every tool call asks (`opencode_config_content`): the deny-all policy below
+    // native file and web tools ask (`opencode_config_content`): the deny-all policy below
     // rejects each request, so a tool-using answer is unusable like on the other
     // engines. It has no read-only mode to select and no side-chat file server.
     let opencode = launch.engine == EngineKind::OpenCode;

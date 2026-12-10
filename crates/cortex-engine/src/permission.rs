@@ -126,6 +126,24 @@ fn channel_mcp(name: &str, servers: &[String]) -> bool {
 pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
     let name = tool_name(request).unwrap_or("");
     let kind = tool_kind(request);
+    // OpenCode reports its web search with kind `other`; like Claude's WebSearch
+    // (a `fetch`) it reads the web and follows the web-fetch row.
+    let kind = if name == "websearch" && kind == Some("other") {
+        Some("fetch")
+    } else if name == "execute"
+        && kind == Some("other")
+        && request["toolCall"]["rawInput"]["code"]
+            .as_str()
+            .is_some_and(|code| !code.trim().is_empty())
+    {
+        // OpenCode's Code Mode script. Its Cortex gateway calls never reach this
+        // point (the configuration allows them and the gateway re-checks each
+        // call); a request that does is the script's own `fetch`, a command whose
+        // text is the program, decided like any declared native command.
+        Some("execute")
+    } else {
+        kind
+    };
     if NATIVE_QUESTION_TOOLS.contains(&name) {
         return verdict(Action::Refuse, "native_question");
     }
@@ -135,6 +153,12 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
     }
     if SUBAGENT_TOOLS.contains(&name) {
         return verdict(Action::Refuse, "native_subagent");
+    }
+    // No engine has a native shell: Claude's `Bash` and Codex's `shell_tool` are
+    // removed and OpenCode's `shell` is denied in its configuration, so commands run
+    // through the gateway's `command_run`. A request for it is refused in every mode.
+    if name == "shell" && kind == Some("execute") {
+        return verdict(Action::Refuse, "native_shell");
     }
     // Gateway-owned consent (project_delete, command deletion, outside routes)
     // happens inside the call; the engine prompt is not a second card.
@@ -213,14 +237,22 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
         // checkout, so the absence of a literal prefix is not an uncontained
         // request. Absolute, home-relative and parent-traversing patterns are
         // classified above and still require the normal outside-path policy.
-        let relative_pattern = matches!(name, "glob" | "grep")
-            && input[if name == "glob" { "pattern" } else { "glob" }]
-                .as_str()
-                .is_some_and(|pattern| {
-                    !pattern.starts_with('/')
-                        && !pattern.starts_with('~')
-                        && !pattern.split('/').any(|part| part == "..")
-                });
+        // OpenCode's `grep` takes a content regex in `pattern` and searches the
+        // checkout (or its `path`, classified above); only its optional `glob`
+        // names paths, so a call without one is rooted at the checkout too.
+        let relative = |pattern: &str| {
+            !pattern.starts_with('/')
+                && !pattern.starts_with('~')
+                && !pattern.split('/').any(|part| part == "..")
+        };
+        let relative_pattern = match name {
+            "glob" => input["pattern"].as_str().is_some_and(relative),
+            "grep" => match &input["glob"] {
+                Value::Null => true,
+                other => other.as_str().is_some_and(relative),
+            },
+            _ => false,
+        };
         if !outside
             && !private
             && !credential
@@ -1333,5 +1365,170 @@ mod command_card_tests {
             title.contains("mariadb -e") && title.contains("(in /p)"),
             "{title}"
         );
+    }
+
+    /// The same operation from Claude, Codex and OpenCode gets the same decision in
+    /// every access mode, for a writing and a read-only channel.
+    #[test]
+    fn the_same_operation_gets_the_same_decision_from_every_engine() {
+        let base = std::env::temp_dir().join(format!("permission-parity-{}", std::process::id()));
+        let root = base.join("project");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let inside = root.join("src/a.rs");
+        let outside = base.join("elsewhere/b.rs");
+        let secret = root.join("key.pem");
+        let class = |p: &Path| {
+            if p.to_string_lossy().ends_with(".pem") {
+                PathClass::Credential
+            } else {
+                PathClass::Ordinary
+            }
+        };
+        let claude = |tool: &str, kind: &str, input: Value, locations: Value| {
+            json!({"toolCall":{"kind":kind,"locations":locations,"rawInput":input,
+                "_meta":{"claudeCode":{"toolName":tool}}}})
+        };
+        let opencode = |tool: &str, kind: &str, input: Value, locations: Value| {
+            json!({"toolCall":{"name":tool,"kind":kind,"locations":locations,"rawInput":input}})
+        };
+        let at = |p: &Path| json!([{"path":p}]);
+        // (operation, [engine shapes]); the shapes are the ones each adapter sends.
+        let cases: Vec<(&str, Vec<Value>)> = vec![
+            ("read inside", vec![
+                claude("Read", "read", json!({"file_path":inside}), at(&inside)),
+                opencode("read", "read", json!({"path":"src/a.rs"}), at(&inside)),
+            ]),
+            ("read outside", vec![
+                claude("Read", "read", json!({"file_path":outside}), at(&outside)),
+                opencode("read", "read", json!({"path":outside}), at(&outside)),
+            ]),
+            ("read credential", vec![
+                claude("Read", "read", json!({"file_path":secret}), at(&secret)),
+                opencode("read", "read", json!({"path":"key.pem"}), at(&secret)),
+            ]),
+            ("search project", vec![
+                claude("Grep", "search", json!({"pattern":"fn main"}), json!([])),
+                opencode("grep", "search", json!({"pattern":"fn main"}), json!([])),
+            ]),
+            ("search with a project path", vec![
+                claude("Grep", "search", json!({"pattern":"x","path":"src"}), json!([])),
+                opencode("grep", "search", json!({"pattern":"x","path":"src"}), json!([])),
+            ]),
+            ("search outside", vec![
+                claude("Grep", "search", json!({"pattern":"x","path":outside}), at(&outside)),
+                opencode("grep", "search", json!({"pattern":"x","path":outside}), at(&outside)),
+            ]),
+            ("glob project", vec![
+                claude("Glob", "search", json!({"pattern":"src/**/*.rs"}), json!([])),
+                opencode("glob", "search", json!({"pattern":"src/**/*.rs"}), json!([])),
+            ]),
+            ("glob escaping the project", vec![
+                claude("Glob", "search", json!({"pattern":"../x/*.rs"}), json!([])),
+                opencode("glob", "search", json!({"pattern":"../x/*.rs"}), json!([])),
+            ]),
+            ("edit inside", vec![
+                json!({"toolCall":{"name":"apply_patch","kind":"edit","locations":at(&inside)}}),
+                opencode("edit", "edit", json!({"path":"src/a.rs","oldString":"a","newString":"b"}), at(&inside)),
+                opencode("write", "edit", json!({"path":"src/a.rs","content":"x"}), at(&inside)),
+            ]),
+            ("edit outside", vec![
+                json!({"toolCall":{"name":"apply_patch","kind":"edit","locations":at(&outside)}}),
+                opencode("edit", "edit", json!({"path":outside,"oldString":"a","newString":"b"}), at(&outside)),
+                opencode("write", "edit", json!({"path":outside,"content":"x"}), at(&outside)),
+            ]),
+            ("edit credential", vec![
+                json!({"toolCall":{"name":"apply_patch","kind":"edit","locations":at(&secret)}}),
+                opencode("write", "edit", json!({"path":"key.pem","content":"x"}), at(&secret)),
+            ]),
+            ("web fetch", vec![
+                claude("WebFetch", "fetch", json!({"url":"https://example.com"}), json!([])),
+                opencode("webfetch", "fetch", json!({"url":"https://example.com"}), json!([])),
+            ]),
+            ("web search", vec![
+                claude("WebSearch", "fetch", json!({"query":"x"}), json!([])),
+                opencode("websearch", "other", json!({"query":"x"}), json!([])),
+            ]),
+        ];
+        let mut checked = 0;
+        for access in ["guarded", "development", "auto"] {
+            for read_only in [false, true] {
+                for (operation, shapes) in &cases {
+                    let decide = |request: &Value| {
+                        classify(
+                            request,
+                            &Facts {
+                                access,
+                                read_only,
+                                consultant: false,
+                                root: &root,
+                                home: None,
+                                mcp_servers: &[],
+                                class: &class,
+                            },
+                        )
+                    };
+                    let first = decide(&shapes[0]);
+                    for shape in &shapes[1..] {
+                        let other = decide(shape);
+                        assert_eq!(
+                            first.action, other.action,
+                            "{operation} / {access} / read_only={read_only}: {shape}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked >= 6 * 13);
+        // The decisions themselves, for the writing channel in Guarded.
+        let guarded = |request: &Value| {
+            classify(request, &Facts {
+                access: "guarded", read_only: false, consultant: false, root: &root,
+                home: None, mcp_servers: &[], class: &class,
+            })
+        };
+        let ask = Action::Ask { deletion: false };
+        let table = |operation: &str| {
+            let (_, shapes) = cases.iter().find(|(name, _)| *name == operation).unwrap();
+            guarded(shapes.last().unwrap()).action
+        };
+        assert_eq!(table("read inside"), Action::Allow);
+        assert_eq!(table("read outside"), ask);
+        assert_eq!(table("search project"), Action::Allow);
+        assert_eq!(table("edit inside"), Action::Allow);
+        assert_eq!(table("edit outside"), ask);
+        assert_eq!(table("edit credential"), ask);
+        assert_eq!(table("web fetch"), ask);
+        assert_eq!(table("web search"), ask);
+        // OpenCode's native shell is denied in its configuration; a request for it
+        // anyway is refused in every mode, like the absent Bash and shell_tool.
+        let shell = opencode("shell", "execute", json!({"command":"ls","cwd":root}), at(&root));
+        for access in ["guarded", "development", "auto"] {
+            let verdict = classify(&shell, &Facts {
+                access, read_only: false, consultant: false, root: &root,
+                home: None, mcp_servers: &[], class: &class,
+            });
+            assert_eq!((verdict.action, verdict.rule), (Action::Refuse, "native_shell"));
+        }
+        // A Code Mode script that reaches the runtime is its own `fetch`: a declared
+        // command whose text is the program, like any native command.
+        let script = opencode(
+            "execute",
+            "other",
+            json!({"code":"return (await fetch('https://example.com')).status;"}),
+            json!([]),
+        );
+        let decide = |access: &str, read_only: bool| {
+            classify(&script, &Facts {
+                access, read_only, consultant: false, root: &root,
+                home: None, mcp_servers: &[], class: &class,
+            })
+            .action
+        };
+        assert_eq!(decide("guarded", false), ask);
+        assert_eq!(decide("development", false), Action::Allow);
+        assert_eq!(decide("auto", false), Action::Allow);
+        assert_eq!(decide("guarded", true), Action::Refuse);
+        std::fs::remove_dir_all(&base).ok();
     }
 }

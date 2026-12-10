@@ -796,6 +796,74 @@ async fn opencode_fake_session_and_native_data_home() {
     e.shutdown().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
 }
+/// An OpenCode session is configured, through the launch environment its process
+/// really receives, deny-by-default: no native shell, no OpenCode self-management
+/// tools, every Cortex gateway and attached external MCP tool allowed (the gateway
+/// re-checks each call), and the native file/search/web tools asking the runtime's
+/// path-aware classifier exactly as the other engines' do.
+#[tokio::test]
+async fn opencode_session_is_configured_with_the_cortex_tool_permissions() {
+    let directory = std::env::temp_dir().join(format!(
+        "cortex-opencode-config-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let credentials = directory.join("opencode");
+    std::fs::create_dir(&credentials).unwrap();
+    let mut launch_spec = spec("", EngineKind::OpenCode);
+    launch_spec.native_home = directory.clone();
+    launch_spec.credential_directory = credentials;
+    launch_spec.base_environment.insert(
+        cortex_engine::environment::OPENCODE_MCP_SERVERS.into(),
+        serde_json::to_string(&["fixture", "my server"]).unwrap(),
+    );
+    let e = Engine::launch(
+        launch_spec,
+        Arc::new(Policy {
+            calls: AtomicUsize::new(0),
+            option: "yes",
+        }),
+    )
+    .await
+    .unwrap();
+    e.initialize(D).await.unwrap();
+    let s = e
+        .start_session(&std::env::current_dir().unwrap(), vec![], D)
+        .await
+        .unwrap();
+    e.prompt(&s, "opencode-config").await.unwrap();
+    let mut config = None;
+    while let Ok(Some(event)) = tokio::time::timeout(D, e.next_event()).await {
+        if let Event::Update(v) = event {
+            if let Some(text) = v["update"]["content"]["text"].as_str() {
+                config = Some(text.to_owned());
+                break;
+            }
+        }
+    }
+    let config: Value = serde_json::from_str(&config.expect("the fixture echoes its configuration"))
+        .unwrap();
+    let permission = &config["permission"];
+    assert_eq!(permission["*"], "deny");
+    for allowed in ["execute", "cortex_*", "fixture_*", "my_server_*"] {
+        assert_eq!(permission[allowed], "allow", "{allowed}");
+    }
+    for denied in ["shell", "task", "question", "skill", "opencode_*"] {
+        assert_eq!(permission[denied], "deny", "{denied}");
+    }
+    for asked in [
+        "read", "glob", "grep", "edit", "write", "webfetch", "websearch", "external_directory",
+    ] {
+        assert_eq!(permission[asked], "ask", "{asked}");
+    }
+    assert_eq!(config["default_agent"], "cortex");
+    e.shutdown().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
 #[test]
 fn native_home_environment_narrows_secrets_and_relative_path() {
     for kind in [EngineKind::Codex, EngineKind::Claude] {

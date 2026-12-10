@@ -3539,8 +3539,12 @@ only, not an authorization or an execution receipt; only Cortex tool calls leave
 broker receipts. Details: [Codex shell tool inventory and
 `unified_exec`](docs/features/codex-engine/index.md#codex-shell-tool-inventory-and-unified_exec).
 
-**OpenCode** sessions run in the `cortex` mode, whose permissions ask for every
-tool (see [OpenCode](#opencode-optional-engine)).
+**OpenCode** sessions run in the `cortex` mode with deny-by-default permissions:
+no native shell, `cortex_*` gateway and attached external MCP tools allowed (each
+call re-checked by its gateway or relay), and the native file, search and web
+tools asking the same table below as Claude and Codex (see [OpenCode
+parity](docs/features/permissions-and-containment/index.md#opencode-parity) and
+[OpenCode](#opencode-optional-engine)).
 
 **Decision table.** The runtime answers every native permission request Claude
 and Codex send by this table, for every role allowed the operation kind:
@@ -3905,9 +3909,10 @@ containment or account behavior.
   prefixes.
 
   Session MCP servers are reached
-  only through OpenCode's `execute` (Code Mode) tool. One `execute` call is one
-  permission request, and the calls inside it are not asked individually. Every
-  Cortex MCP call is still checked by the channel-bound gateway. Code Mode can
+  only through OpenCode's `execute` (Code Mode) tool. The configuration allows
+  `cortex_*` and the attached servers' tools, so those calls raise no request;
+  every Cortex MCP call is still checked by the channel-bound gateway. A script's
+  own `fetch` raises one request, decided as a declared native command. Code Mode can
   call no shell or file tool, but it has `fetch` over the shared host network,
   like the engine's shell.
 - **Refusals.** A declared shell `rm` asks the owner in Guarded mode, as for

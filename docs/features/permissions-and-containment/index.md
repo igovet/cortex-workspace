@@ -192,11 +192,13 @@ role instructions also receives the [unified system prompt](../unified-system-pr
 The owner's account configuration and credentials are not rewritten.
 
 The optional OpenCode v2 engine is described on the
-[OpenCode adapter](../opencode-engine/index.md) page; its `cortex` agent asks for
-every tool.
+[OpenCode adapter](../opencode-engine/index.md) page. An OpenCode session is
+decided exactly like a Claude or Codex session (see
+[OpenCode parity](#opencode-parity)).
 
-Cortex supplies its whole configuration: one `cortex` agent with
-`"*": "ask"` and subagents, questions and skills denied, and OpenCode's built-in
+Cortex supplies its whole configuration: one `cortex` agent with deny-by-default
+permissions (native `shell`, OpenCode's session, worktree and automation tools,
+subagents, questions and skills are not offered), and OpenCode's built-in
 `opencode.agent`/`opencode.plan` plugins removed (no plugin is loaded). From the hidden owner
 configuration it carries only provider definitions and the provider on/off
 lists, with configured credentials mounted read-only from memory rather than
@@ -209,9 +211,43 @@ an observation without `cortex` is still rejected, never used to run a
 Project configuration
 and auto-update are off, and the data directory's `bin` is read-only. MCP tools,
 including the Cortex gateway, are reached through its `execute` (Code Mode)
-tool: one permission request per `execute` call, with each Cortex MCP call still
-checked by the gateway. A refused permission ends OpenCode's turn as
-`cancelled`; the runtime continues the session after its own refusal.
+tool; every Cortex MCP call is checked by the gateway. A refused permission ends
+OpenCode's turn as `cancelled`; the runtime continues the session after its own
+refusal.
+
+<a id="opencode-parity"></a>
+### OpenCode parity
+
+OpenCode in any access mode gets the same decisions as Claude and Codex. Checked
+against the installed OpenCode 2.4.5 (`opencode acp` driven over ACP with a local
+mock model endpoint and a private HOME; no paid call): the model sees the tools
+`edit`, `glob`, `grep`, `read`, `shell`, `webfetch`, `websearch`, `write` and
+the Code Mode `execute`, and a `permission` entry set to `deny` removes a tool from
+that list. Cortex's launch configuration therefore sets:
+
+| OpenCode tool | Configuration | Result |
+| --- | --- | --- |
+| `shell` | `deny` | not offered; commands use `command_run`, like Claude (`Bash` removed) and Codex (`shell_tool` off). A `shell` request that still arrives is refused (`native_shell`) in every mode |
+| `cortex_*` and each attached external server's `<server>_*` (reached inside `execute`) | `allow` | no card; the gateway or relay re-checks channel, role, stage and arguments in the call, as for `mcp__cortex__*` in Claude. A consultant gets no external server |
+| `read`, `glob`, `grep`, `edit`, `write`, `webfetch`, `websearch`, `external_directory` | `ask` | the request reaches `classify` with its real kind (`read`, `search`, `edit`, `fetch`; `websearch` is treated as `fetch`) and the declared paths, so the table above applies unchanged (read inside the project allowed, outside the project and credentials asked, writes by read-only roles refused) |
+| `opencode_*` (session move, worktrees), automation, media generation, everything else | default `deny` | not offered |
+
+A Code Mode script that still raises a request is its own `fetch`; it is decided
+as a declared native command whose text is the program (Guarded asks, Development
+and Auto allow, read-only roles are refused). The one OpenCode tool that cannot be
+classified by path, the shell, is the one that is disabled. The parity table of
+`permission.rs` (`the_same_operation_gets_the_same_decision_from_every_engine`)
+checks the same operation from each engine's request shape in every mode for a
+writing and a read-only channel, and the fake-engine fixture
+`opencode_session_is_configured_with_the_cortex_tool_permissions` checks the
+configuration the OpenCode process receives.
+
+Not identical, by the engines themselves: OpenCode's `edit` and `write` are native
+tools (like Codex's `apply_patch`; Claude has none and writes through
+`project_write`), and an allowed gateway call raises no
+`NATIVE_PERMISSION_AUTO_ALLOWED` event because OpenCode answers it from the
+configuration without a request. OpenCode's `patch` tool was not offered to the
+test model and is denied by default.
 
 <a id="access-mode-guarded-and-auto"></a>
 ## Access mode: Development, Guarded and Auto
