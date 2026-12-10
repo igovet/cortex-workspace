@@ -3249,6 +3249,47 @@ mod tests {
     }
 
     #[test]
+    fn private_review_snapshot_survives_a_canonical_change_outside_the_reviewed_scope() {
+        let fixture = Fixture::new();
+        let (store, trees, owner) = setup(&fixture);
+        select_private_review(&store);
+        let root = store.key().checkout_root().to_owned();
+        review::set_after_capture({
+            let root = root.clone();
+            move || {
+                // An independent writer works while the snapshot is being verified.
+                fs::write(root.join("gamma.txt"), "peer output\n").unwrap();
+                git(&root, &["add", "gamma.txt"]);
+                fs::write(root.join(".gitignore"), "/.cortex-dev/\n/peer-cache/\n").unwrap();
+            }
+        });
+        let checkout = provision_review(&store, "fixture", &owner, "review-1", &trees).unwrap();
+        assert_ne!(checkout.path(), root);
+        assert_eq!(fs::read(checkout.path().join("alpha.txt")).unwrap(), b"base alpha\n");
+        assert!(!checkout.path().join("gamma.txt").exists());
+        assert!(store.read(|db| review_bound(db, "fixture", "review-1")).unwrap());
+    }
+
+    #[test]
+    fn private_review_snapshot_refuses_a_canonical_change_inside_the_reviewed_scope() {
+        let fixture = Fixture::new();
+        let (store, trees, owner) = setup(&fixture);
+        select_private_review(&store);
+        let root = store.key().checkout_root().to_owned();
+        review::set_after_capture({
+            let root = root.clone();
+            move || fs::write(root.join("alpha.txt"), "peer rewrote the reviewed file\n").unwrap()
+        });
+        assert_eq!(
+            provision_review(&store, "fixture", &owner, "review-1", &trees)
+                .unwrap_err()
+                .code(),
+            "review_worktree_source_changed"
+        );
+        assert!(!store.read(|db| review_bound(db, "fixture", "review-1")).unwrap());
+    }
+
+    #[test]
     fn private_review_can_defer_an_unsupported_index_before_provisioning() {
         let fixture = Fixture::new();
         let (store, trees, owner) = setup(&fixture);
