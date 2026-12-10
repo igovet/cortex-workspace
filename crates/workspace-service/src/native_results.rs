@@ -738,7 +738,7 @@ pub(super) fn required_report_preflight(
                         .is_some_and(|end| end > total as u64)
                     {
                         format!("required section extends beyond report length {total}")
-                    } else if report.get("section").is_none() {
+                    } else if report.get("section").is_none() && !coverage.digest {
                         let start = coverage.missing.first().map_or(0, |range| range.start);
                         format!("whole report: cursor continuation required from character {start}; resume with next_cursor from the last linked page, or restart at character 0 and follow each next_cursor")
                     } else if coverage.missing.is_empty() {
@@ -765,6 +765,7 @@ pub(super) fn required_report_preflight(
                             .map(|range| json!({"start":range.start,"end":range.end}))
                             .collect::<Vec<_>>(),
                         "more_ranges": coverage.missing.len().saturating_sub(8),
+                        "digest_essential": coverage.digest,
                         "section": report["section"],
                         "detail": format!("{name} ({detail})"),
                     }));
@@ -2202,7 +2203,7 @@ pub(super) fn submission_refusal(
         "review_project_revision_changed" => "The project changed while you reviewed it; the review is now bound to the current state. Re-read what changed, then submit with a fresh request_key.",
         "review_project_revision_unstable" => "The project kept changing during the review. Once it settles, submit with a fresh request_key to rebind the review, then re-read the changed files. An ordinary project review can return the blocker to the coordinator now: use a fresh request_key, verdict INCOMPLETE and not_covered entries with the item, blocker other_role_work and a reason describing the checkout changes. Use empty checks and omit findings, goal coverage and replacement decisions.",
         "review_resubmit_required" => "This request_key belongs to a refused submission of this review. Submit again with a fresh request_key.",
-        "required_reports_unread" => "For each whole report, continue direct read_report calls using next_cursor from the last linked page. If that cursor is lost, read the exact report_id from the beginning and follow each returned next_cursor to the end; a positioned tail does not complete the chain. For each required section, use start for the listed missing character ranges and read through their exclusive ends. Then submit again. If the exact report is unavailable, tell the coordinator what is blocked.",
+        "required_reports_unread" => "The runtime delivers each whole required report as a digest that counts as read, so a whole report is listed only when its digest was not delivered or an essential section it names is unread: for an essential section (digest_essential) use start for the listed missing character ranges and read through their exclusive ends; otherwise (no digest receipt) read the exact report_id from the beginning and follow each returned next_cursor to the end. For each required section, use start for the listed missing character ranges and read through their exclusive ends. Then submit again. If the exact report is unavailable, tell the coordinator what is blocked.",
         "review_predecessor_reports_required" => "The refusal's inline_reads holds the current pages of the required reports the runtime read for you; they count as read, so submit again. For each unfinished predecessor report, continue with next_cursor from the first review_coverage page, or begin a direct read_report call with its report_id. Follow each next_cursor through the final page. A report the runtime cannot read is not required and is retained on your result instead. This review stays active in this session; then submit again.",
         "review_coverage_unfinished" => "The not_covered parts listed in missing name no dead end, so you can still cover them. Review each one now in this session, then submit again; keep in not_covered only parts you cannot reach yourself, each with its blocker.",
         "review_file_coverage_required" => "The refusal's inline_reads holds the current pages of the changed files listed in missing that the runtime read for you on this channel; they count as read, so submit the same review again. For a file still listed in missing and not fully delivered (its entry has next_offset), or not delivered at all, read it yourself: the changed files listed in missing were not read completely in their current state. Read them with project_read in this session, up to 8 files per read_batch call as inline project_read items, and submit again (for a file with review_lines in the review packet, reading those line ranges of its current bytes is enough); a part you genuinely cannot reach goes in not_covered with its blocker under verdict INCOMPLETE. After repeated refusals an approval that still leaves required files unread is recorded as INCOMPLETE naming them, never as an approval: a follow-up review reads those files, and the owner decides about any that stay unread.",

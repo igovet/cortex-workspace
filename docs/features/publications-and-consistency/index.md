@@ -10,9 +10,18 @@ publishes generated pipeline editions, binding the durable file installation to
 its SQLite edition and receipt. Worker reports are immutable independent Markdown
 files, selected using bounded catalogue and content cursors.
 
+A whole required report is delivered at dispatch as a runtime digest (at most
+1 500 characters, built from the report edition, the producing node's recorded result
+and the report's headings), and the runtime records a receipt for the worker's own
+channel, attempt and exact edition. That receipt satisfies the requirement except for
+the essential sections the digest names (the open-items sections, when the recorded
+result left something open): their pages are delivered inline and recorded as reads.
+A section requirement set by the plan is never replaced by a digest.
+
 For required reading, a `required_reports_unread` submission refusal identifies
 whole reports needing a cursor continuation separately from missing character ranges
-in bounded sections. Read a whole report from its exact `report_id` at the beginning
+in bounded sections (an essential section of a digest is listed as missing character
+ranges, marked `digest_essential`). Read a whole report from its exact `report_id` at the beginning
 and follow each `next_cursor` to the final page. The complete chain counts even if
 a continuation was recorded before its linking page. A positioned tail or a
 disconnected chain still does not count. If the last linked cursor was lost,

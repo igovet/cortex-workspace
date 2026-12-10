@@ -738,8 +738,267 @@ pub fn snapshot(db: &Connection, task: &str) -> CoreResult<Value> {
     snapshot_for(db, task, None)
 }
 /// Build the bounded capsule. `own_assignment` names the worker whose own node must
-/// keep its complete objective.
+/// keep its complete objective. A worker's capsule is further reduced to what its
+/// role needs ([`trim_for_worker`]): owner messages and the goal are delivered once,
+/// in its brief, and history is carried as ids with one-line summaries.
 pub fn snapshot_for(
+    db: &Connection,
+    task: &str,
+    own_assignment: Option<&str>,
+) -> CoreResult<Value> {
+    let mut context = snapshot_untrimmed_for(db, task, own_assignment)?;
+    if let Some(own) = own_assignment {
+        trim_for_worker(&mut context, own);
+    }
+    Ok(context)
+}
+
+/// Typical size of a worker capsule: anything above is reduced further, section by
+/// section, and carries a `capsule_budget` marker with the original size.
+pub const WORKER_CAPSULE_CHARS: usize = 15_000;
+const INDEX_ROWS: usize = 12;
+const INDEX_SUMMARY_CHARS: usize = 90;
+const WORKER_GOAL_CHARS: usize = 1_200;
+
+fn one_line(value: &Value, cap: usize) -> String {
+    let text = match value {
+        Value::String(t) => t.clone(),
+        Value::Object(o) => o
+            .get("preview")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| value.to_string()),
+        other => other.to_string(),
+    };
+    let flat: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= cap {
+        flat
+    } else {
+        let mut cut: String = flat.chars().take(cap.saturating_sub(1)).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+/// Newest `INDEX_ROWS` rows of a section as `{id, summary}` with the original count.
+fn index_of(
+    rows: &Value,
+    id: impl Fn(&Value) -> Value,
+    summary: impl Fn(&Value) -> Value,
+    read_with: &str,
+) -> Value {
+    let list = rows.as_array().cloned().unwrap_or_default();
+    let shown: Vec<Value> = list
+        .iter()
+        .rev()
+        .take(INDEX_ROWS)
+        .map(|r| json!({"id":id(r),"summary":one_line(&summary(r), INDEX_SUMMARY_CHARS)}))
+        .collect();
+    json!({"representation":"ids with one-line summaries, newest first","total":list.len(),
+        "omitted":list.len().saturating_sub(shown.len()),"index":shown,"read_with":read_with})
+}
+
+/// Reduce a worker capsule to the facts its role needs. The brief carries the
+/// owner's messages and constraints, so the capsule lists them by id; the goal is a
+/// preview; history (events, answered questions, other attempts) becomes ids with
+/// one-line summaries readable through the existing source and report tools; plans
+/// other than the one in force and nodes the worker does not build on lose their
+/// prose. A capsule still above [`WORKER_CAPSULE_CHARS`] drops further sections to
+/// counts, and says so in `capsule_budget` (`truncated: true`, the original size and
+/// the dropped sections).
+pub fn trim_for_worker(context: &mut Value, own_assignment: &str) {
+    let original = context.to_string().chars().count();
+    // Rows the capsule had already clipped still count in an index's total.
+    let totals: Vec<(String, i64)> = context["clipping"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| Some((n["section"].as_str()?.to_owned(), n["total"].as_i64()?)))
+        .collect();
+    let with_total = |mut index: Value, section: &str| {
+        if let Some((_, total)) = totals.iter().find(|(s, _)| s == section) {
+            let shown = index["index"].as_array().map_or(0, Vec::len) as i64;
+            index["total"] = json!(total);
+            index["omitted"] = json!((total - shown).max(0));
+        }
+        index
+    };
+    let mut trimmed: Vec<&str> = Vec::new();
+    // Owner messages and constraints: delivered once, in the brief's constraints.
+    if let Some(rows) = context.get("retained_user_messages").cloned() {
+        context["retained_user_messages"] = with_total(index_of(
+            &rows,
+            |r| r["message_id"].clone(),
+            |r| r["text"].clone(),
+            "the exact text is in the brief's constraints; older ones: list_sources, then read_source",
+        ), "retained_user_messages");
+        trimmed.push("retained_user_messages");
+    }
+    if let Some(rows) = context.get("constraints").cloned() {
+        let omitted = context["clipping"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|n| n["section"] == "constraints")
+            .map(|n| n["omitted_event_ids"].clone());
+        let mut index = with_total(index_of(
+            &rows,
+            |r| r["id"].clone(),
+            |r| {
+                if r["payload"]["text"].is_null() {
+                    r["payload"].clone()
+                } else {
+                    r["payload"]["text"].clone()
+                }
+            },
+            "the exact text is in the brief's constraints; read_source with the id followed by :constraint",
+        ), "constraints");
+        if let Some(omitted) = omitted.filter(|o| !o.is_null()) {
+            index["older_ids"] = omitted;
+        }
+        context["constraints"] = index;
+        trimmed.push("constraints");
+    }
+    if let Some(goal) = context["original_goal"].as_str().map(str::to_owned) {
+        if goal.chars().count() > WORKER_GOAL_CHARS {
+            let mut preview = clipped_text(&goal, WORKER_GOAL_CHARS);
+            preview["how_to_read"] = json!(
+                "the complete original request is an owner source: list_sources, then read_source"
+            );
+            context["original_goal"] = preview;
+            trimmed.push("original_goal");
+        }
+    }
+    if let Some(rows) = context.get("retained_decisions").cloned() {
+        context["retained_decisions"] = with_total(index_of(
+            &rows,
+            |r| r["id"].clone(),
+            |r| json!(format!("{}: {}", r["type"].as_str().unwrap_or("event"), one_line(&r["payload"], 70))),
+            "event ids are correlation ids; read evidence only through the reports and sources the capsule and your brief name",
+        ), "retained_decisions");
+        if let Some(map) = context.as_object_mut() {
+            map.remove("event_reference_guide");
+        }
+        trimmed.push("retained_decisions");
+    }
+    if let Some(rows) = context.get("questions").and_then(Value::as_array).cloned() {
+        let (open, answered): (Vec<Value>, Vec<Value>) =
+            rows.into_iter().partition(|q| q["status"] != "answered");
+        let mut shown = open;
+        if !answered.is_empty() {
+            shown.push(index_of(
+                &json!(answered),
+                |r| r["id"].clone(),
+                |r| r["question"].clone(),
+                "list_sources starting at answered_after 0, then read_source with the exact source_ref",
+            ));
+            trimmed.push("questions");
+        }
+        context["questions"] = json!(shown);
+    }
+    if let Some(rows) = context.get("attempts").and_then(Value::as_array).cloned() {
+        let (own, others): (Vec<Value>, Vec<Value>) = rows
+            .into_iter()
+            .partition(|a| a["assignment"] == own_assignment);
+        if !others.is_empty() {
+            let mut shown = own;
+            shown.push(json!({"other_attempts":others.len(),
+                "note":"current_nodes carries each node's assignment and status"}));
+            context["attempts"] = json!(shown);
+            trimmed.push("attempts");
+        }
+    }
+    // Nodes: the worker's own node and the nodes it depends on keep their detail; the
+    // rest are identifiers with status, the report to read and nothing else.
+    let own_deps: Vec<Value> = context["current_nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|n| n["assignment"] == own_assignment)
+        .and_then(|n| n["dependencies"].as_array().cloned())
+        .unwrap_or_default();
+    if let Some(nodes) = context["current_nodes"].as_array_mut() {
+        for node in nodes.iter_mut() {
+            if node["assignment"] == own_assignment || own_deps.contains(&node["node"]) {
+                continue;
+            }
+            let mut slim = json!({"node":node["node"],"role":node["role"],"status":node["status"],
+                "stage":node["stage"],"assignment":node["assignment"]});
+            for key in ["report_ref", "verdict", "assignment_outcome"] {
+                if !node[key].is_null() {
+                    slim[key] = node[key].clone();
+                }
+            }
+            *node = slim;
+        }
+        trimmed.push("current_nodes (other nodes)");
+    }
+    // The plan in force only: its verification and node ids; outcome statements are
+    // short previews (the full statements belong to the coordinator).
+    if let Some(summary) = context["plan_summary"].as_object().cloned() {
+        let mut slim = serde_json::Map::new();
+        for key in ["node_ids", "verification", "verification_requires_outcomes"] {
+            if let Some(v) = summary.get(key) {
+                slim.insert(key.to_owned(), v.clone());
+            }
+        }
+        if let Some(outcomes) = summary.get("outcomes").and_then(Value::as_array) {
+            slim.insert(
+                "outcomes".into(),
+                json!(outcomes
+                    .iter()
+                    .map(|o| json!({"id":o["id"],"statement":one_line(&o["statement"], 120)}))
+                    .collect::<Vec<_>>()),
+            );
+        }
+        slim.insert("representation".into(), json!("the plan in force only; superseded plans and coordinator planning state are not part of a worker capsule"));
+        context["plan_summary"] = Value::Object(slim);
+        trimmed.push("plan_summary");
+    }
+    // Clipping notices of sections now carried as indexes no longer apply.
+    if let Some(notices) = context["clipping"].as_array_mut() {
+        notices.retain(|n| {
+            !matches!(
+                n["section"].as_str(),
+                Some("constraints" | "retained_user_messages" | "retained_decisions" | "questions" | "attempts")
+            )
+        });
+    }
+    let mut dropped: Vec<&str> = Vec::new();
+    // Still above the typical size: shed the sections a worker least needs, in order.
+    for section in [
+        "owner_decisions_so_far",
+        "environment",
+        "sources",
+        "command_wait_history",
+        "external_job_wait_history",
+    ] {
+        if context.to_string().chars().count() <= WORKER_CAPSULE_CHARS {
+            break;
+        }
+        if let Some(value) = context.get(section).cloned().filter(|v| !v.is_null()) {
+            let total = value.as_array().map(Vec::len);
+            context[section] = json!({"omitted_for_size":true,"count":total,
+                "read_with":"read_capsule again after finishing, or list_sources / read_source for sources and owner answers"});
+            dropped.push(section);
+        }
+    }
+    let now = context.to_string().chars().count();
+    context["worker_capsule"] = json!({"role_trimmed":trimmed,"typical_limit":WORKER_CAPSULE_CHARS,
+        "owner_messages_and_goal":"delivered once, in the brief; this capsule lists their ids"});
+    if original > WORKER_CAPSULE_CHARS || !dropped.is_empty() {
+        context["capsule_budget"] = json!({"truncated":!dropped.is_empty(),
+            "original_characters":original,"characters":now,"limit":WORKER_CAPSULE_CHARS,
+            "dropped":dropped,"source":"the task's reports, sources and constraints through read_report, list_sources and read_source"});
+    }
+}
+
+/// The capsule before any role-specific reduction (the reduction's input).
+pub fn snapshot_untrimmed_for(
     db: &Connection,
     task: &str,
     own_assignment: Option<&str>,
