@@ -3426,7 +3426,7 @@ paths: the bound ACP `cortex_stop_command` configuration input (including the
 former `cortex_commands` utility (removed), or the local Workspace execution control. No model-facing MCP stop tool is exposed;
 model-originated tool dispatch cannot claim the owner origin. Requests are bound
 to an exact brokered gateway command and require a reason. This is not a hostile
-same-user-code boundary: native Codex `apply_patch` and OpenCode `execute` actions
+same-user-code boundary: native Codex `apply_patch` (when the launch catalogue override fell back) and OpenCode `execute` actions
 are not controlled by this command-stop feature, and local processes outside the
 gateway are not claimed to be isolated by it. A request acknowledgement means
 only that the durable request was accepted, not that the process has exited.
@@ -3504,12 +3504,14 @@ sent. Claude has no native write tool: its writes are the gateway's
 Codex's `shell_tool` and `view_image` features off, with subagents, plugins, hooks
 and apps, and verifies that with `codex features list` before App Server starts;
 codex-acp's thread config carries the same switches. Codex then runs commands and
-reads images only through Cortex tools, and has no native read tool. Native
-`apply_patch` stays on (Codex CLI 0.172.0 has no supported switch for it: no feature
-flag or tool key; only a replacement model catalogue removes it, and that replaces the
-whole model list). A read-only channel
+reads images only through Cortex tools, and has no native read tool. Native `apply_patch` is removed at launch: the launcher passes `-c model_catalog_json=` naming a
+private copy (mode 0600, named by content hash) of the bundled Codex's own `codex debug models`
+catalogue with every model's `apply_patch_tool_type` null, so all model ids stay and Codex writes only
+through Cortex `project_write`/`project_edit`. If that catalogue cannot be read or written, the launcher
+logs a diagnostic and starts Codex unchanged, and the path-classified `apply_patch` below applies.
+A read-only channel
 runs in codex-acp's `read-only` mode (read-only sandbox, approval on request), so
-every `apply_patch` asks and is refused. A writing worker runs in the Cortex
+in that fallback every `apply_patch` asks and is refused. A writing worker runs in the Cortex
 worker permission profile `permission-profile:cortex-workspace` in every access
 mode when its App Server offers it (the native Codex launcher defines it for every
 session), else in `workspace-write`. The profile is Codex's built-in `:workspace`
@@ -3726,7 +3728,7 @@ no runtime decision and no receipt:
 | Read/search outside the project | asks. The broker refuses declared native skill discovery | no native read tool | no native read tool | no native read tool |
 | Credential read inside the project | asks through the `ask` rules | no native read tool | no native read tool | no native read tool |
 | Cortex private state read inside the project | asks through the four `Read` rules or via classification of a declared private search target | no native read tool | no native read tool | no native read tool |
-| Write inside the project | no native write tool | `apply_patch` writes without asking | `apply_patch` writes without asking | asks; refused |
+| Write inside the project | no native write tool | no native write tool (fallback: `apply_patch` writes without asking) | `apply_patch` writes without asking | asks; refused |
 | Write outside the project | no native write tool | asks | asks | asks; refused |
 | Cortex private state write inside the project | no native write tool | asks (observed) | written without asking | asks; refused |
 | Git control write inside the project (`.git`, `.codex`, `.agents`) | no native write tool | asks (observed) | asks (observed) | asks; refused |

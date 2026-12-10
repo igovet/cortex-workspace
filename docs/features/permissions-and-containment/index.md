@@ -112,14 +112,19 @@ Claude has no native write tool; its writes are the gateway's `project_write` an
 with subagents, plugins, hooks and apps, verified with `codex features list`
 before App Server starts, and codex-acp's thread config carries the same
 switches, so Codex runs commands and reads images only through Cortex tools.
-Native `apply_patch` stays on: Codex CLI 0.172.0 has no feature flag, `tools` key or
-`include_apply_patch_tool`-style switch for it (`codex features list` shows
-`apply_patch_freeform` as removed; an unknown `-c` key is silently ignored). The only
-observed lever is a per-model `apply_patch_tool_type` in a replacement model catalogue
-(`-c model_catalog_json=`, rendered offline with `codex debug prompt-input`), which
-removes the nested `apply_patch` declaration but replaces the whole model list, so
-Cortex does not use it; Codex writes stay path-classified native `apply_patch`. Codex has
-no native read tool. In `read-only` every `apply_patch` asks and is refused. A
+Native `apply_patch` is removed at launch: Codex has no feature flag or `tools` key for it, but a per-model
+`apply_patch_tool_type` of null in a model catalogue removes the nested `apply_patch` declaration, and the
+native Codex launcher passes `-c model_catalog_json=<file>` for it. The file is the bundled Codex's own
+current catalogue (`codex debug models`, which includes the signed-in account's models) with only
+`apply_patch_tool_type` set to null on every model, written privately (mode 0600) under the runtime's
+temporary directory and named by the SHA-256 of its content, so every model id is preserved. Codex then
+writes only through Cortex (`project_write`, `project_edit`), like Claude and OpenCode. If the catalogue
+cannot be read, parsed or written, the launcher records a diagnostic line on its stderr and starts Codex
+unchanged, never blocking it; then the path-classified `apply_patch` described below remains. Models added
+to the account after a session starts appear in the next session. (Observed offline with bundled Codex
+0.154.0 against a local request-capturing endpoint: the `apply_patch` tool is present without the file and
+absent with it, and `codex debug models` lists the same ids.) Codex has no native read tool. In the fallback,
+in `read-only` every `apply_patch` asks and is refused. A
 writing worker runs in the Cortex worker permission profile
 (`permission-profile:cortex-workspace`), which the native Codex launcher defines
 for every session as non-persistent `-c` layers: Codex's built-in `:workspace`
@@ -255,7 +260,8 @@ writing and a read-only channel, and the fake-engine fixture
 configuration the OpenCode process receives.
 
 Not identical, by the engines themselves: Codex's `apply_patch` is a native write
-tool that the installed Codex CLI offers no supported switch to remove (see
+tool that Codex has no switch for; Cortex removes it through the launch model
+catalogue and keeps it (path-classified) only as the fallback if that fails (see
 [Codex](#native-engines)); an allowed gateway call raises no
 `NATIVE_PERMISSION_AUTO_ALLOWED` event because OpenCode answers it from the
 configuration without a request. OpenCode's `patch` tool is not offered by 2.4.5
