@@ -368,6 +368,40 @@ fn discard_fixture_with(
 }
 
 #[test]
+fn a_bound_copy_the_owner_removed_by_hand_is_closed_by_the_runtime_when_nothing_was_accepted_from_it() {
+    let fixture = Fixture::new();
+    let (store, trees, owner) = setup(&fixture);
+    let a = provision(&store, "fixture", &owner, "a1", &trees).unwrap();
+    let plan = a.worktree.clone().unwrap();
+    let root = store.key().checkout_root().to_owned();
+    fs::remove_dir_all(&plan.path).unwrap();
+    assert!(registered(&root, &plan.path));
+    let report = cleanup::reconcile(&store, Some(&trees)).unwrap();
+    assert_eq!(report.pruned, 1, "{:?}", report.retained);
+    assert!(!registered(&root, &plan.path));
+    assert!(!branch_exists(&root, &plan.branch));
+    let done = removal_events(&store, "ASSIGNMENT_WORKTREE_REMOVED");
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["reason"], "bound_worktree_removed_outside_cortex_no_unique_work");
+}
+
+#[test]
+fn a_bound_copy_removed_by_hand_after_its_result_was_accepted_is_not_closed_silently() {
+    let fixture = Fixture::new();
+    let (store, trees, owner) = setup(&fixture);
+    let a = provision(&store, "fixture", &owner, "a1", &trees).unwrap();
+    let _peer = provision(&store, "fixture", &owner, "a2", &trees).unwrap();
+    settle(&store, "a2");
+    let plan = a.worktree.clone().unwrap();
+    fs::write(a.path().join("alpha.txt"), "changed alpha\n").unwrap();
+    settle(&store, "a1");
+    fs::remove_dir_all(&plan.path).unwrap();
+    let report = cleanup::reconcile(&store, Some(&trees)).unwrap();
+    assert_eq!(report.pruned, 0);
+    assert!(removal_events(&store, "ASSIGNMENT_WORKTREE_REMOVED").is_empty());
+}
+
+#[test]
 fn a_copy_whose_content_already_landed_is_retired_by_the_runtime_without_asking() {
     let fixture = Fixture::new();
     let (store, trees, _owner, question, plan) = discard_fixture_with(&fixture, true);
