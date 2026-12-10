@@ -260,7 +260,7 @@ button.chip:hover, a.chip:hover { background: var(--bg-hover); color: var(--fg);
 .um > .na { grid-column: 2 / -1; white-space: nowrap; }
 .um .tnum { color: var(--fg); text-align: right; white-space: nowrap; }
 .um.stale .tnum { color: var(--fg-3); }
-.pop-usage { position: fixed; inset: auto auto 78px 8px; width: 356px; }
+.pop-usage { position: fixed; inset: auto auto 96px 8px; width: 356px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 120px); overflow-y: auto; }
 .u-eng { display: grid; gap: 3px; min-width: 0; padding: 8px; }
 .u-h { display: flex; align-items: center; gap: 8px; min-height: 20px; font-size: var(--t-sec); }
 .u-h .st { margin-left: auto; }

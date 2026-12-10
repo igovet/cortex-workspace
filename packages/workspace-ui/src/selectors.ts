@@ -1065,3 +1065,13 @@ export function age(at: number | null, now: number) {
   if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
   return `${Math.floor(seconds / 86400)}d`;
 }
+
+/** How much of an engine's quota is used: its most used window, `null` when no window reports a value (never zero). */
+export const usedOf = (row: EngineLimit): number | null => { const v = row.windows.map(w => w.usedPercent).filter((x): x is number => x !== null); return v.length ? Math.max(...v) : null; };
+/** The sidebar's lines, one per engine: all of them up to `max`, otherwise the most used ones (in the engines' own order, so a
+ *  refresh moves nothing) and how many the popover holds beyond them. A line that has no value yet never outranks a known one. */
+export function usageLines(rows: EngineLimit[], max = 3): { shown: EngineLimit[]; more: number } {
+  if (rows.length <= max) return { shown: rows, more: 0 };
+  const keep = new Set([...rows].sort((a, b) => (usedOf(b) ?? -1) - (usedOf(a) ?? -1)).slice(0, max - 1));
+  return { shown: rows.filter(r => keep.has(r)), more: rows.length - (max - 1) };
+}

@@ -2,7 +2,7 @@ import { viewTransition } from "./view-transition";
 import { SprintBar } from "./board";
 import { PanelWidthGrip } from "./panel-width-grip";
 import { TaskBranch, taskBranch } from "./task-branch";
-import { createMemo, For, Match, Show, Switch, type JSX } from "solid-js";
+import { createMemo, For, Index, Match, Show, Switch, type JSX } from "solid-js";
 import { CopyObjectId, type ObjectId } from "./object-id";
 import { LiveTerminal } from "./terminal";
 import { FEATURES, sprintCloseBlockers, type Sprint } from "@cortex/workspace-domain";
@@ -19,7 +19,7 @@ import { revealCutIn, Strip } from "./layout";
 import { SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN } from "./prefs";
 import { APP_SECTIONS, MACHINE_SECTIONS, ORCHESTRATION_LABELS, ORCHESTRATION_SECTIONS, orchestrationSection, type OrchestrationSection, type Route, type SettingsSection } from "./router";
 import { defaultCheckout, repoOf, taskCheckout, unavailableCheckout } from "./review-model";
-import { asOf, awaitsOwner, humanStatus, checkCounts, clock, dayClock, engineLimits, limitsText, newestObserved, homeView, inboxItems, planningNeedsOwner, projectsOn, rowIcon, sameBranch, hasSideRows, sideRows, sideWord, sprintModeLabel, sprintRoute, sprintTitle, sprintView, activeProject, type EngineLimit, type LimitWindow, type ProjectSummary, type SideRow, type TaskView } from "./selectors";
+import { asOf, awaitsOwner, humanStatus, checkCounts, clock, dayClock, engineLimits, limitsText, newestObserved, usageLines, usedOf, homeView, inboxItems, planningNeedsOwner, projectsOn, rowIcon, sameBranch, hasSideRows, sideRows, sideWord, sprintModeLabel, sprintRoute, sprintTitle, sprintView, activeProject, type EngineLimit, type LimitWindow, type ProjectSummary, type SideRow, type TaskView } from "./selectors";
 import { sessionModel, workerLabel, workerState } from "./session-model";
 import { same } from "./stable";
 import { SprintActions, SprintCrumb } from "./sprint";
@@ -322,27 +322,38 @@ function TaskRow(props: { view: TaskView; nested?: boolean; needsYou?: boolean }
   </A><TaskMenuButton view={props.view} /></div>;
 }
 
-/** One line per weekly window: Claude's general window under its engine name, its Fable window as "Fable".
- *  The lines share three columns (name, bar, value); the button's label and the popover say each window in full. */
-function UsageBar(props: { row: EngineLimit; window: LimitWindow; first: boolean }) {
+/** One line per engine: its name, a thin bar and its most used window's value ("—" when no window reports one).
+ *  The row has a fixed height and three columns, so a long name is cut with an ellipsis and a refresh moves nothing;
+ *  the tooltip says every window and when the most used one resets. */
+function UsageLine(props: { row: EngineLimit }) {  // `props.row` is reactive: a refreshed value rewrites the text in the same line
   const ws = useWs();
-  const stale = () => asOf(props.window.observedAt, ws.store.clock())?.stale ?? false;
-  return <span class={`um${stale() ? " stale" : ""}`}><span>{props.first ? props.row.label : props.window.label}</span>
-    <Show when={props.window.usedPercent !== null} fallback={<span class="na muted">Not reported</span>}><span class="bar"><i style={{ width: `${props.window.usedPercent}%` }}></i></span><span class="tnum">{props.window.usedPercent}%</span></Show>
+  const used = () => usedOf(props.row);
+  const stale = () => props.row.windows.some(w => asOf(w.observedAt, ws.store.clock())?.stale);
+  const detail = () => {
+    const top = props.row.windows.filter(w => w.usedPercent !== null).sort((a, b) => b.usedPercent! - a.usedPercent!)[0];
+    return `${limitsText([props.row])}${top?.resetAt ? `. Resets ${dayClock(top.resetAt)}` : ""}`;
+  };
+  return <span class={`um${stale() ? " stale" : ""}`} data-tooltip={detail()}><span class="un">{props.row.label}</span>
+    <span class="bar"><Show when={used() !== null}><i style={{ width: `${used()}%` }}></i></Show></span>
+    <span class="tnum">{used() === null ? "—" : `${used()}%`}</span>
   </span>;
 }
-/** Every connected engine stays visible; unknown is never drawn as zero. */
+/** Every connected engine is in the list; unknown is never drawn as zero. */
 function SidebarUsage() {
   const ws = useWs();
   // Built afresh on every read of the machine: equal limits keep their rows, so a resting pointer and an open list stay put.
   const known = createMemo(() => engineLimits(ws.store.state(), ws.machine()).rows, undefined, { equals: same });
+  const lines = createMemo(() => usageLines(known()), undefined, { equals: same });
   const stale = () => known().some(r => r.windows.some(w => asOf(w.observedAt, ws.store.clock())?.stale));
   const label = () => `Engine limits: ${limitsText(known())} used${known().some(r => r.engine === "openkodo") ? "" : " this week"}${stale() ? ", some values are stale" : ""}`;
   return <Show when={known().length > 0}>
-    <button class="sb-usage" popovertarget="m-usage" aria-label={label()}><For each={known()}>{r => <For each={r.windows}>{(w, i) => <UsageBar row={r} window={w} first={i() === 0} />}</For>}</For></button>
+    <button class="sb-usage" popovertarget="m-usage" aria-label={label()}>
+      <Index each={lines().shown}>{r => <UsageLine row={r()} />}</Index>
+      <Show when={lines().more > 0}><span class="um more"><span class="un">+{lines().more} more</span></span></Show>
+    </button>
   </Show>;
 }
-/** The foot is one slim line: the engine limits as micro-bars (the button opens the full list) and the help control. */
+/** The foot: the engine limits, one line per engine (the button opens the full list), and the help control. */
 function SidebarFoot() {
   const ws = useWs();
   return <div class="sb-foot">

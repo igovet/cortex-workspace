@@ -140,16 +140,18 @@ html[data-shell="phone"] .ws-drawer .ws-machine-m-t > :last-child { line-height:
 .sidebar-e .proj { height: 32px; }
 .sidebar-e .task-row-actions > .task-row, .sidebar-e .task-row.all { height: 32px; }
 /* The foot is one slim line: the limits as micro-bars, then help. */
-.sidebar-e .sb-foot { flex: none; --ctl-h: 28px; gap: 2px; height: 36px; min-height: 36px; padding: 0 4px 0 0; border-top: 1px solid var(--line); box-sizing: border-box; }
-.sidebar-e .sb-foot > .ib { flex: none; width: 28px; height: 28px; color: var(--fg-3); }
-.sidebar-e .sb-foot > .sb-usage { flex: 1 1 auto; min-width: 0; align-self: stretch; display: flex; align-items: center; gap: 10px; width: auto; padding: 0 10px 0 12px; border: 0; border-radius: var(--r-ctl); color: var(--fg-3); line-height: 14px; }
-.sidebar-e .sb-usage .um { display: grid; flex: 1 1 0; min-width: 0; grid-template-columns: minmax(0, 1fr) auto; column-gap: 4px; row-gap: 2px; align-items: baseline; font-size: 11px; line-height: 14px; }
-.sidebar-e .sb-usage .um > :first-child { grid-column: 1; grid-row: 1; }
-.sidebar-e .sb-usage .um > .tnum { grid-column: 2; grid-row: 1; color: var(--fg-2); }
-.sidebar-e .sb-usage .um > .bar { grid-column: 1 / -1; grid-row: 2; height: 3px; background: var(--limit-track); }
-.sidebar-e .sb-usage .um > .bar > i { background: var(--fg-3); }
-.sidebar-e .sb-usage .um > .na { grid-column: 2; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sidebar-e .sb-foot { flex: none; --ctl-h: 28px; gap: 2px; height: auto; min-height: 36px; padding: 0 4px 0 0; align-items: center; border-top: 1px solid var(--line); box-sizing: border-box; }
+.sidebar-e .sb-foot > .ib { flex: none; align-self: flex-end; margin-bottom: 4px; width: 28px; height: 28px; color: var(--fg-3); }
+/* One 18px line per engine in three columns (name, bar, value): the name is cut, the bar and value never are. */
+.sidebar-e .sb-foot > .sb-usage { flex: 1 1 auto; min-width: 0; overflow: hidden; align-self: stretch; display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: 2px; width: auto; padding: 5px 8px 5px 12px; border: 0; border-radius: var(--r-ctl); color: var(--fg-2); text-align: left; }
+.sidebar-e .sb-usage .um { display: grid; flex: none; min-width: 0; width: 100%; height: 18px; grid-template-columns: minmax(0, 1fr) 36px 34px; column-gap: 8px; align-items: center; font-size: var(--t-cap); line-height: 18px; }
+.sidebar-e .sb-usage .um > .un { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-e .sb-usage .um > .tnum { color: var(--fg-2); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sidebar-e .sb-usage .um > .bar { display: block; height: 3px; background: var(--limit-track); overflow: hidden; }
+.sidebar-e .sb-usage .um > .bar > i { display: block; height: 100%; background: var(--fg-3); }
 .sidebar-e .sb-usage .um.stale > .bar > i { opacity: .5; }
+.sidebar-e .sb-usage .um.stale > .tnum { color: var(--fg-3); }
+.sidebar-e .sb-usage .um.more { grid-template-columns: minmax(0, 1fr); color: var(--fg-3); }
 html[data-shell="phone"] .sidebar-e .nav.sb-tab { height: 48px; font-size: 12px; }
 html[data-shell="phone"] .sidebar-e .sb-newtask, html[data-shell="phone"] .sidebar-e .sb-head > .ib { height: 44px; }
 html[data-shell="phone"] .sidebar-e .sb-head > .ib { width: 44px; }
@@ -159,9 +161,13 @@ html[data-shell="phone"] .sidebar-e .sb-view-head .seg > button { min-height: 32
 html[data-shell="phone"] .sidebar-e .proj, html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row, html[data-shell="phone"] .sidebar-e .task-row.all { height: 48px; }
 html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row { height: auto; min-height: 48px; }
 html[data-shell="phone"] .sidebar-e .task-row-actions > .ib { height: 48px; }
-html[data-shell="phone"] .sidebar-e .sb-foot { height: 48px; min-height: 48px; --ctl-h: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-foot { height: auto; min-height: 48px; --ctl-h: 44px; }
 html[data-shell="phone"] .sidebar-e .sb-foot > .ib { width: 44px; height: 44px; }
 html[data-shell="phone"] .sidebar-e .sb-foot > .ib > .i, html[data-shell="phone"] .sidebar-e .sb-view-head > .ib > .i, html[data-shell="phone"] .sidebar-e .sb-head > .ib > .i { width: 16px; height: 16px; }
 
 /* The archive's size is in its tooltip and page, not a badge: a three-digit count covered the label. */
 .sidebar-e .nav.sb-tab[data-tooltip="Archive"] .count { display: none; }
+
+html[data-shell="phone"] .sidebar-e .sb-foot > .ib { margin-bottom: 2px; }
+html[data-shell="phone"] .sidebar-e .sb-foot > .sb-usage { padding-block: 8px; }
+html[data-shell="phone"] .sidebar-e .sb-usage .um { height: 22px; line-height: 22px; }

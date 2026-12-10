@@ -145,6 +145,13 @@ const allTasks = () => [wireTask({ executionId: "e", phase: "not_started", runti
 // With `scroll`, 30 more projects of six live tasks each, all open in the sidebar.
 const EXTRA = scroll ? Array.from({ length: 30 }, (_, i) => `x${i}`) : [];
 const extraTasks = (projectId: string) => Array.from({ length: 6 }, (_, i) => boardTask(`${projectId}-${i}`, "", i % 3 === 0 ? "execution" : i % 3 === 1 ? "waiting" : "paused", `${bigTitle(i + Number(projectId.slice(1)))} in ${projectId}`));
+// With `usage=N`, the sidebar's engine limits for N engines (Claude with two windows, Codex, then OpenKodo providers with long names).
+const usageRows = Array.from({ length: Number(query.get("usage") ?? 0) }, (_, i) => {
+  const at = new Date().toISOString(), reset = new Date(Date.now() + 86_400_000).toISOString();
+  if (i === 0) return { engine: "claude", connected: true, usedPercent: 52, resetAt: reset, observedAt: at, window: "weekly", windows: [{ name: "seven_day", usedPercent: 52, resetAt: reset, observedAt: at }, { name: "seven_day_fable", usedPercent: 0, resetAt: reset, observedAt: at }] };
+  if (i === 1) return { engine: "codex", connected: true, usedPercent: 100, resetAt: reset, observedAt: at, window: "weekly" };
+  return { engine: "openkodo", providerId: `provider-with-a-long-name-${i}`, connected: true, usedPercent: null, resetAt: null, observedAt: at, windows: i % 2 ? [] : [{ name: "five_hour", usedPercent: 8 * i, resetAt: reset, observedAt: at }] };
+});
 const tasksOf = (projectId?: string) => !projectId || projectId === "p" ? (query.has("sidebarRows") ? boardTasks.filter(t => t.taskId === "auto-cont" || t.taskId === "auto-files") : allTasks()) : extraTasks(projectId);
 if (scroll) localStorage.setItem("cw.ws.expanded", JSON.stringify(Object.fromEntries(["p", ...EXTRA].map(id => [id, true]))));
 if (query.has("sidebarRows")) localStorage.setItem("cw.ws.expanded", JSON.stringify({ p: true }));
@@ -166,7 +173,7 @@ const s = scriptedTransport({
     const live = LIVE && op === "product.sprint" ? graphs.find(x => x.sprint.id === (params as unknown as { sprintId?: string }).sprintId) : undefined;
     if (live) return { ok: true, result: (params as unknown as { action?: string }).action === "live_graph" ? structuredClone(live.live) : { changed: false } };
     if (op === "overview") return { ok: true, result: { name: "Desk", retentionDays: 30, autoArchiveDays: 7, worktreeRoot: "~/t", version: "1", diskMb: 2, storage: [], cleanup: null, diagnostics: null } };
-    if (op === "config.read") return { ok: true, result: { config, connections: [], tokens: {}, usage: [] } };
+    if (op === "config.read") return { ok: true, result: { config, connections: [], tokens: {}, usage: usageRows } };
     if (op === "project.config.read") return { ok: true, result: { value: { revisions: {} }, tokens: {} } };
     if (op === "repo.file") return { ok: true, result: { file: params.file, text: scroll ? LONG_FILE : "{\n  \"singleQuote\": true\n}\n", revision: "r1", readOnly: null, writer: null } };
     return { ok: true, result: {} };

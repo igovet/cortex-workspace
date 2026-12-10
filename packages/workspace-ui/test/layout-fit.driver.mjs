@@ -168,6 +168,9 @@ SCREENS.push(["sidebar-phone-drawer", at("/m/<M>/p/p/board") + "&phoneapp&menu&s
   "document.querySelector('.ws-drawer .sb-work .proj')", [[390, 844]]]);
 SCREENS.push(["sidebar-sprint", board_at("b-run") + "&sidebar=260&sidebarActive",
   "document.querySelector('.sb-work .in-sprint') && document.querySelector('.sb-work [aria-current=page]')", [[1280, 800]]]);
+// The engine limits at the foot of the sidebar: one line per engine at the narrowest and widest sidebar, and in the phone drawer.
+for (const [n, width] of [[1, 220], [3, 220], [6, 220], [6, 272], [6, 360]]) SCREENS.push([`usage-${n}-sidebar-${width}`, board_at("b-run") + `&sidebar=${width}&sidebarActive&usage=${n}`, "document.querySelector('.sb-usage .um')", [[1280, 800]]]);
+SCREENS.push(["usage-6-phone-drawer", at("/m/<M>/p/p/board") + "&phoneapp&menu&sidebarRows=1&sidebarActive&usage=6", "document.querySelector('.ws-drawer .sb-usage .um')", [[390, 844], [320, 640]]]);
 // A working task's steps that recorded output far wider than any column, in Workers and in Conversation; OUTPUT_FLOWS opens them.
 const OUTPUT_SCREENS = [["task-output-workers", review_at("out/workers/w-out"), "document.querySelector('.stream button.fold')"], ["task-output-conversation", review_at("out"), "document.querySelector('.timeline button.fold')"]];
 for (const [name, query, ready] of OUTPUT_SCREENS) SCREENS.push([name, query, ready, [[1280, 800]]]);

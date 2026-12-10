@@ -289,7 +289,7 @@ describe("engine availability", () => {
     expect(all(".urow").some(r => r.textContent?.includes("Claude") && r.textContent.includes("Not reported"))).toBe(true);
     // OpenCode has no weekly usage source: no limits row, never a misleading usage row.
     expect(all(".urow").some(r => r.textContent?.includes("OpenCode"))).toBe(false);
-    expect(document.querySelector(".sb-usage")?.textContent).toContain("Not reported");
+    expect(document.querySelector(".sb-usage")?.textContent).toContain("—");
     expect(document.querySelector(".sb-usage")?.textContent).not.toContain("OpenCode");
   });
 
@@ -350,7 +350,7 @@ describe("engine availability", () => {
     const at = new Date().toISOString();
     const s = reporting({ value: [claude(at, [{ name: "seven_day", usedPercent: 67 }, { name: "seven_day_fable", usedPercent: 2 }]), codex(33, at)] });
     await open(s, `/settings/machine/${LOCAL_MACHINE_ID}/connections`);
-    expect(bars()).toEqual(["Claude67%", "Fable2%", "Codex33%"]);
+    expect(bars()).toEqual(["Claude67%", "Codex33%"]);
     expect($(".sb-usage")?.getAttribute("aria-label")).toBe("Engine limits: Claude all models 67%, Claude Fable 2%, Codex 33% used this week");
     const rows = limitRows();
     expect(rows.some(r => r.includes("This week, all models") && r.includes("67% used"))).toBe(true);
@@ -362,39 +362,47 @@ describe("engine availability", () => {
     expect(card.querySelector(".u-src")?.textContent).toMatch(/^As of \d\d:\d\d, reported by the provider$/);
   });
 
-  it("keeps the sidebar limits on one foot line, so three windows fit the narrowest and the default sidebar without overlap", async () => {
+  it("lists the sidebar limits one line per engine with a fixed height, so a long name and any sidebar width fit", async () => {
     const at = new Date().toISOString();
     const s = reporting({ value: [claude(at, [{ name: "seven_day", usedPercent: 100 }, { name: "seven_day_fable", usedPercent: 2 }]), codex(33, at)] });
     await open(s, `/m/${LOCAL_MACHINE_ID}`);
-    expect(bars()).toEqual(["Claude100%", "Fable2%", "Codex33%"]);
-    // jsdom lays nothing out, so the fit is read from the rules the engine lays the foot line out by.
+    expect(bars()).toEqual(["Claude100%", "Codex33%"]);
+    expect(all(".sb-foot > .sb-usage .um")).toHaveLength(2);
+    // jsdom lays nothing out, so the fit is read from the rules the engine lays the list out by.
     const read = (file: string) => readFileSync(fileURLToPath(import.meta.url).replace(/test\/[^/]*$/, `src/${file}`), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
     const rule = (css: string, selector: string) => [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(m => m[1].trim() === selector)?.[2] ?? "";
-    const base = read("mockup-styles.css"), foot = read("sidebar-e.css");
-    const box = rule(foot, ".sidebar-e .sb-foot > .sb-usage"), line = rule(foot, ".sidebar-e .sb-usage .um"), name = rule(base, ".um > :first-child"), value = rule(base, ".um .tnum");
-    // The windows share one slim line equally, each in its own shrinkable share; a long name is cut with an ellipsis
-    // inside it, and a value is never cut or wrapped.
-    expect(box).toMatch(/display:\s*flex/); expect(box).not.toMatch(/flex-wrap:\s*wrap/);
-    expect(line).toMatch(/flex:\s*1 1 0/); expect(line).toMatch(/min-width:\s*0/);
-    expect(name).toMatch(/min-width:\s*0/); expect(name).toMatch(/overflow:\s*hidden/); expect(name).toMatch(/text-overflow:\s*ellipsis/); expect(name).toMatch(/white-space:\s*nowrap/);
-    expect(value).toMatch(/white-space:\s*nowrap/);
-    expect(all(".sb-foot > .sb-usage .um")).toHaveLength(3);
-    // Unreported, the words stand in the value's cell and are cut with an ellipsis rather than overlapping.
+    const foot = read("sidebar-e.css");
+    const box = rule(foot, ".sidebar-e .sb-foot > .sb-usage"), line = rule(foot, ".sidebar-e .sb-usage .um"), name = rule(foot, ".sidebar-e .sb-usage .um > .un"), value = rule(foot, ".sidebar-e .sb-usage .um > .tnum");
+    expect(box).toMatch(/flex-direction:\s*column/); expect(box).toMatch(/min-width:\s*0/); expect(box).toMatch(/overflow:\s*hidden/);
+    expect(line).toMatch(/height:\s*18px/); expect(line).toMatch(/grid-template-columns:\s*minmax\(0, 1fr\) 36px 34px/);
+    expect(name).toMatch(/min-width:\s*0/); expect(name).toMatch(/text-overflow:\s*ellipsis/); expect(name).toMatch(/white-space:\s*nowrap/);
+    expect(value).toMatch(/white-space:\s*nowrap/); expect(value).toMatch(/text-align:\s*right/);
+    // A value the provider does not report reads "—", with an empty bar, never zero.
     const t = new Date().toISOString();
-    const unreported = reporting({ value: [claude(t, [{ name: "seven_day", usedPercent: 40 }]), codex(33, t)] });
+    const unreported = reporting({ value: [claude(t, [{ name: "seven_day", usedPercent: 40 }]), { engine: "openkodo", providerId: "kodo-with-a-very-long-provider-name", connected: true, usedPercent: null, resetAt: null, observedAt: null, windows: [] }] });
     dispose?.(); document.body.innerHTML = "";
     await open(unreported, `/m/${LOCAL_MACHINE_ID}`);
-    const fable = all(".sb-usage .um").find(u => u.textContent?.startsWith("Fable"))!;
-    expect(fable.querySelector(".na")?.textContent).toBe("Not reported");
-    const missing = rule(foot, ".sidebar-e .sb-usage .um > .na");
-    expect(missing).toMatch(/min-width:\s*0/); expect(missing).toMatch(/text-overflow:\s*ellipsis/);
+    expect(bars()).toEqual(["Claude40%", "OpenKodo (kodo-with-a-very-long-provider-name)—"]);
+    const kodo = all(".sb-usage .um").find(u => u.textContent?.startsWith("OpenKodo"))!;
+    expect(kodo.querySelector(".bar i")).toBeNull();
+    expect(kodo.getAttribute("data-tooltip")).toContain("not reported");
     void SIDEBAR_MIN; void SIDEBAR_DEFAULT;
+  });
+
+  it("shows at most three lines: with more engines, the most used two and a +n more line, in the engines' order", async () => {
+    const at = new Date().toISOString();
+    const kodo = (providerId: string, used: number) => ({ engine: "openkodo", providerId, connected: true, usedPercent: null, resetAt: null, observedAt: at, windows: [{ name: "seven_day", usedPercent: used, resetAt: RESET, observedAt: at }] });
+    const s = reporting({ value: [claude(at, [{ name: "seven_day", usedPercent: 10 }]), codex(90, at), kodo("a", 5), kodo("b", 70), kodo("c", 1)] });
+    await open(s, `/m/${LOCAL_MACHINE_ID}`);
+    expect(bars()).toEqual(["Codex90%", "OpenKodo (b)70%", "+3 more"]);
+    expect($(".sb-usage")?.getAttribute("aria-label")).toContain("OpenKodo (c)");
+    expect(all("#m-usage .u-eng")).toHaveLength(5);
   });
 
   it("says Not reported for a Fable window the provider did not report, never zero", async () => {
     const s = reporting({ value: [claude(new Date().toISOString(), [{ name: "seven_day", usedPercent: 40 }])] });
     await open(s, `/settings/machine/${LOCAL_MACHINE_ID}/connections`);
-    expect(bars()).toEqual(["Claude40%", "FableNot reported"]);
+    expect(bars()).toEqual(["Claude40%"]);
     expect(limitRows().some(r => r.includes("This week, Fable") && r.includes("Not reported"))).toBe(true);
     expect(limitRows().some(r => r.includes("This week, Fable") && /\d+%/.test(r))).toBe(false);
   });
@@ -404,7 +412,7 @@ describe("engine availability", () => {
     const s = reporting({ value: [claude(old, [{ name: "seven_day", usedPercent: 54 }, { name: "seven_day_fable", usedPercent: 0 }])] });
     await open(s, `/settings/machine/${LOCAL_MACHINE_ID}/connections`);
     expect(limitRows().filter(r => /Stale, as of \d\d:\d\d/.test(r))).toHaveLength(2);
-    expect(all(".sb-usage .um.stale")).toHaveLength(2);
+    expect(all(".sb-usage .um.stale")).toHaveLength(1);
     expect($(".sb-usage")?.getAttribute("aria-label")).toContain("some values are stale");
   });
 
@@ -417,14 +425,17 @@ describe("engine availability", () => {
       const root = document.createElement("div"); document.body.append(root);
       dispose = render(() => <Workspace port={createRealPort({ transport: s.transport, actorId: "owner", registry: true })} />, root);
       for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(0);
-      expect(bars()).toEqual(["Claude54%", "Fable0%", "Codex30%"]);
+      expect(bars()).toEqual(["Claude54%", "Codex30%"]);
+      const lines = all(".sb-usage .um");
       const reads = ops(s).filter(op => op === "config.read").length;
       // The service refreshed its limits in the background; the next machine read carries them.
       usage.value = [claude(new Date(Date.now() + 300_000).toISOString(), [{ name: "seven_day", usedPercent: 67 }, { name: "seven_day_fable", usedPercent: 2 }]), codex(33, new Date(Date.now() + 300_000).toISOString())];
       await vi.advanceTimersByTimeAsync(300_000 + 120_000);
       for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(0);
       expect(ops(s).filter(op => op === "config.read").length).toBeGreaterThan(reads);
-      expect(bars()).toEqual(["Claude67%", "Fable2%", "Codex33%"]);
+      expect(bars()).toEqual(["Claude67%", "Codex33%"]);
+      // The same lines took the new values: nothing was rebuilt, so nothing under the pointer moved.
+      expect(all(".sb-usage .um").every((l, i) => l === lines[i])).toBe(true);
     } finally { vi.useRealTimers(); }
   });
 
