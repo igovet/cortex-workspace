@@ -403,6 +403,7 @@ fn workspace_close(window: WebviewWindow, state: State<'_, Native>) -> Result<()
 }
 
 pub fn run() {
+    crate::webkit_env::apply();
     // Reject a bad extraction before GTK/WebKit can use the ordinary profile.
     let extracted = match workspace_service::dev_extraction::DevExtraction::from_env() {
         Ok(extraction) => extraction.is_some(),
