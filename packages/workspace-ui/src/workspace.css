@@ -1429,6 +1429,7 @@ button.step-t { text-align: left; font: inherit; }
 .c-route .c-hint { font-size: 11px; opacity: .7; white-space: nowrap; align-self: center; }
 /* The commit bar sits in a narrow pane: Ctrl+Enter stays the shortcut, and its words give way to why Commit is off. */
 .commit-bar .btn .key { display: none; }
+.commit-bar .l-reason { display: block; white-space: nowrap; text-overflow: ellipsis; line-height: var(--ctl-h, 24px); }
 /* On a compact pane the history gives up its author column first; the commit's own details still name the author. */
 @container page (max-width: 899.98px) {
   .hrow { grid-template-columns: 56px minmax(0, 1fr) 64px 84px; }
@@ -1895,3 +1896,14 @@ html:has(.ws-pane:not([data-parked]) .mobile-sprint-bar) { overscroll-behavior-x
 .ws-crumb > .ws-against { flex: 0 0 auto; min-width: max-content; max-width: none; margin-left: 0; padding-left: 0; overflow: visible; text-overflow: clip; white-space: nowrap; }
 /* Latest hangs above the status capsule, never over it: the capsule is the first line of the composer surface (28 px and its 8 px margin). */
 .dock:has(.mc-status) > .pill-band { bottom: calc(100% + 36px); }
+.ws-keys-h { margin: 14px 0 6px; font-size: var(--t-cap); font-weight: 500; color: var(--fg-3); }
+section:first-child > .ws-keys-h { margin-top: 0; }
+.ws-know-act { min-width: 168px; justify-content: center; }
+/* Phone width and touch: Refresh is its icon alone, New task in the top bar is its plus, and hints that name keys are not shown. */
+@media (max-width: 600px), (pointer: coarse) {
+  .git-sum .git-refresh { flex-direction: row; min-width: 44px; width: 100%; }
+  .git-sum .git-refresh > span { display: none; }
+  .ws-phonebar-a .btn-primary[aria-label="New task"] > span { display: none; }
+  .ws-phonebar-a .btn-primary[aria-label="New task"] { padding-inline: 8px; }
+  .ws-kb-hint { display: none; }
+}

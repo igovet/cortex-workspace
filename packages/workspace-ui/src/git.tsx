@@ -85,7 +85,7 @@ function Status(props: { repo: ProjectRepo; c: RepoCheckout; codeAt: (path: stri
       mid={<span tabindex="0" data-tooltip="Commits ahead of and behind the base branch" id={facts} class="cap muted trunc tnum">{c().ahead} ahead, {c().behind} behind <span class="mono">{c().base}</span><Show when={remote() && noUpstream()}>, no upstream</Show></span>}
       end={<>
         {/* Git is read when this page opens, after the owner's own Git action and when a task's work moves; this reads it now. */}
-        <button data-tooltip="Re-read local checkout status" class="btn git-cmd" aria-label="Refresh Git status" ref={refreshButton} onClick={() => void ws.busy(ws.store.refreshProjectFacts(props.repo.projectId, true), refreshButton)}><I n="refresh" /><span>Refresh</span></button>
+        <button data-tooltip="Re-read local checkout status" class="btn git-cmd git-refresh" aria-label="Refresh Git status" ref={refreshButton} onClick={() => void ws.busy(ws.store.refreshProjectFacts(props.repo.projectId, true), refreshButton)}><I n="refresh" /><span>Refresh</span></button>
         <Show when={remote()}>
         <button data-tooltip="Fetch from remote" class="btn git-cmd" aria-label="Fetch" {...ws.needs("git_fetch")} aria-describedby={describe(ws.gate("git_fetch"))} onClick={() => ws.run({ type: "git_fetch", projectId: props.repo.projectId, now: ws.store.clock() })}><I n="cloud" /><span>Fetch</span></button>
         <button data-tooltip="" class="btn git-cmd" data-why={pullBlocked()} aria-label={confirmPull() ? "Pull…" : "Pull"} {...ws.needs("git_pull")} aria-disabled={pullBlocked() || !ws.can("workspace.git_pull") ? "true" : undefined} aria-describedby={describe(pullBlocked() || !ws.can("workspace.git_pull"))} onClick={pull}><I n="download" /><span>{confirmPull() ? "Pull…" : "Pull"}</span></button>
@@ -125,7 +125,7 @@ function Status(props: { repo: ProjectRepo; c: RepoCheckout; codeAt: (path: stri
       <textarea class="inp" rows="2" aria-label="Commit message" placeholder="Commit message" value={c().draft} aria-describedby={`${facts}-draft`} onInput={e => { generation++; setWriting(false); setNotice(""); void ws.run({ type: "git_draft", checkoutId: c().id, message: e.currentTarget.value }); }} onKeyDown={e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); commit(); } }} />
       <div class="cap muted" id={`${facts}-draft`} role="status">{writing() ? WRITING_CHANGES : notice()}</div>
       {/* Why Commit is off, or what it will take in, is said in the bar's own slot: the box never grows a line for it. */}
-      <ActionBar place="card" class="commit-bar" hint={stagesAll() ? `Nothing is staged, so Commit includes all ${c().files.length} change${c().files.length === 1 ? "" : "s"}.` : undefined} start={<>
+      <ActionBar place="card" class="commit-bar" hint={stagesAll() ? `Nothing staged: Commit takes all ${c().files.length} change${c().files.length === 1 ? "" : "s"}` : undefined} start={<>
         <button class="btn btn-sm" aria-description={ws.t("generateCommit")} {...ws.needs("git_draft")} disabled={writing() || !c().files.length} onClick={generate}><I n="sparkles" s={12} />Generate</button>
         <Show when={last() && c().draft.trim() && !ws.gate("git_commit")}><button data-tooltip="" class="ib ws-ib" popovertarget="m-commit" aria-label="More commit options"><I n="more" s={14} /></button>
         <Pop id="m-commit" class="pop-up" align="up" label="Commit options"><MenuItem label="Amend last commit…" disabled={last() && c().draft.trim() ? undefined : "Write a message first"} needs="git_commit" onSelect={() => ws.open({ kind: "amend", checkoutId: c().id, message: c().draft, pushed: remote() && !!last()?.pushed })} /></Pop></Show>
@@ -148,13 +148,13 @@ function History(props: { repo: ProjectRepo; c: RepoCheckout }) {
   </div>;
   return <>
     {/* Kept by SHA: a fetch that adds a commit on top shifts every row, and each row must keep its node and focus. */}
-    <div class="hist" role="listbox" aria-label="History"><Keyed each={props.repo.commits} by={x => x.sha}>{x => row(x)}</Keyed></div>
+    <div class="hist" role="listbox" aria-label="History"><Keyed each={props.repo.commits} by={x => x.sha}>{x => row(x)}</Keyed><Show when={!props.repo.commits.length}><div class="cap muted ws-pad" role="status">No commits yet</div></Show></div>
     <Show when={selected()}>{x => <div class="cdetail">
       <SectionHead class="cdetail-h" title={x().message}>
         <button class="btn btn-sm" {...ws.needs("revert_commit")} onClick={() => ws.open({ kind: "revert-commit", checkoutId: props.c.id, sha: x().sha, message: x().message })}>Revert commit…</button>
         <button class="btn btn-sm" {...ws.needs("create_branch")} onClick={() => ws.open({ kind: "branch", projectId: props.repo.projectId, at: x().sha })}>Create branch here</button>
         <CopyButton class="btn btn-sm" iconSize={12} label="Copy SHA" text={() => selected().sha} /></SectionHead>
-      <div class="cap muted">{x().author}, {x().when}{title(x().taskId) ? `, in ${title(x().taskId)}` : ""}. {x().files} files, <span class="add">+{x().add}</span> <span class="del">−{x().del}</span>{props.repo.remote && !x().pushed ? ". Not pushed" : ""}</div>
+      <div class="cap muted">{x().author}, {x().when}{title(x().taskId) ? `, in ${title(x().taskId)}` : ""}. {x().files} file{x().files === 1 ? "" : "s"}, <span class="add">+{x().add}</span> <span class="del">−{x().del}</span>{props.repo.remote && !x().pushed ? ". Not pushed" : ""}</div>
     </div>}</Show>
   </>;
 }
@@ -187,14 +187,14 @@ function Worktrees(props: { repo: ProjectRepo | null; summary: ProjectSummary; p
   const gr = (r: () => WorktreeRow) => <div class="gr" style={{ "--cols": COLS }}>
     <span class="trunc"><span class="mono ws-fg">{r().branch}</span><span class="sub">{r().path}</span></span>
     <span class="cap muted trunc"><Show when={r().task} fallback={r().label}>{v => <A class="lnk" to={{ name: "task", machine: v().machine.id, task: v().id }}>{r().label}</A>}</Show></span>
-    <span class="cap tnum">{r().ahead === null ? "" : `${r().ahead} / ${r().behind}`}</span>
+    <span class="cap tnum" data-tooltip="Ahead / behind the base branch">{r().ahead === null ? "" : `${r().ahead} ahead · ${r().behind} behind`}</span>
     <span><span class={`st ${r().state.tone}`}><I n={r().state.icon} s={12} class={r().state.spin ? "spin" : undefined} />{r().state.label}</span></span>
     <button data-tooltip="" class="ib ws-ib" aria-label={`Actions for ${r().branch}`} onClick={e => open(r(), e.currentTarget)}><I n="more" s={14} /></button>
   </div>;
   return <div class="hist git-checkouts" aria-label="Branches and worktrees">
     <Show when={main()}>{m => <>
       <SectionHead class="ws-wg" title="Project folder" />
-      <div class="gt"><div class="gr" style={{ "--cols": COLS }}><span class="trunc"><span class="mono ws-fg">{m().branch}</span><span class="sub">{m().path}</span></span><span class="cap muted trunc">Git default branch</span><span class="cap tnum">{m().ahead} / {m().behind}</span><span><span class="st st-idle"><I n="file" s={12} />{m().files.length ? `${m().files.length} uncommitted` : "Clean"}</span></span>
+      <div class="gt"><div class="gr" style={{ "--cols": COLS }}><span class="trunc"><span class="mono ws-fg">{m().branch}</span><span class="sub">{m().path}</span></span><span class="cap muted trunc">{props.summary.project.defaultBranch ? `Default ${props.summary.project.defaultBranch}` : "No default branch"}</span><span class="cap tnum" data-tooltip="Ahead / behind the upstream">{m().ahead} ahead · {m().behind} behind</span><span><span class="st st-idle"><I n="file" s={12} />{m().files.length ? `${m().files.length} uncommitted` : "Clean"}</span></span>
         <button data-tooltip="" class="ib ws-ib" aria-label="Open the project folder" onClick={() => props.pick(m().id)}><I n="arrow-right" s={14} /></button></div></div>
     </>}</Show>
     <SectionHead class="ws-wg" title="Worktrees" count={rows().length} />
@@ -380,9 +380,9 @@ export function GitPanel(props: { summary: ProjectSummary; repo: ProjectRepo; ch
   const task = () => props.checkout.taskId ? ws.store.index().byId.get(props.checkout.taskId) ?? null : null;
   return <>
     <div class="ins-sec"><div class="ins-h"><span>Repository</span></div>
-      <dl class="kv"><dt>Remote</dt><dd class="mono">{props.repo.remote}</dd><dt>Default</dt><dd class="mono">{props.summary.project.defaultBranch}</dd><dt>Worktrees</dt><dd>{rows().length}{conflicts() ? `, ${conflicts()} with a conflict` : ""}</dd></dl></div>
+      <dl class="kv"><dt>Remote</dt><dd class="mono">{props.repo.remote || "None"}</dd><dt>Default</dt><dd class="mono">{props.summary.project.defaultBranch || "—"}</dd><dt>Worktrees</dt><dd>{rows().length}{conflicts() ? `, ${conflicts()} with a conflict` : ""}</dd></dl></div>
     <div class="ins-sec"><div class="ins-h"><span>This checkout</span></div>
-      <dl class="kv"><Show when={task()}>{v => <><dt>Task</dt><dd>{v().task.title}</dd></>}</Show><dt>Branch</dt><dd class="mono">{props.checkout.branch}</dd><dt>Ahead</dt><dd>{props.checkout.ahead} of {props.checkout.base}</dd><Show when={props.checkout.behind > 0}><dt>Behind</dt><dd>{props.checkout.behind}</dd></Show>
-        <Show when={task()?.task.merge && inConflict(task()!.task)} fallback={<><dt>Uncommitted</dt><dd>{props.checkout.files.length ? `${props.checkout.files.length} files` : "None"}</dd></>}><dt>Merge</dt><dd>In progress, {conflictFacts(task()!.task.merge!).leftFiles} file left</dd></Show></dl></div>
+      <dl class="kv"><Show when={task()}>{v => <><dt>Task</dt><dd>{v().task.title}</dd></>}</Show><dt>Branch</dt><dd class="mono">{props.checkout.branch}</dd><Show when={props.checkout.base}><dt>Ahead</dt><dd>{props.checkout.ahead} of {props.checkout.base}</dd></Show><Show when={props.checkout.behind > 0}><dt>Behind</dt><dd>{props.checkout.behind}</dd></Show>
+        <Show when={task()?.task.merge && inConflict(task()!.task)} fallback={<><dt>Uncommitted</dt><dd>{props.checkout.files.length ? `${props.checkout.files.length} file${props.checkout.files.length === 1 ? "" : "s"}` : "None"}</dd></>}><dt>Merge</dt><dd>In progress, {conflictFacts(task()!.task.merge!).leftFiles} file left</dd></Show></dl></div>
   </>;
 }

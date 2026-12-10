@@ -27,7 +27,7 @@ export function KnowledgePage(props: { summary: ProjectSummary }) {
       const description = ws.store.mode === "real" ? String((await ws.store.machineAction("workflow.describe", {action:prefix, scope})).description) : `${prefix}: ${scope}`;
       return create(description, run, draftTitle);
     } });
-  const button = (text: string, run: () => void) => <button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={() => { if (!off()) run(); }}>{text}</button>;
+  const button = (text: string, run: () => void) => <button class="btn btn-line btn-sm ws-know-act" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={() => { if (!off()) run(); }}>{text}</button>;
   return <div class="page"><div class="page-in">
     <div class="page-h"><div><h1>Knowledge and skills</h1><p>Each of these creates an ordinary task, with the usual review. You start it.</p></div></div>
     <div class="surface">

@@ -129,26 +129,40 @@ export function Palette(props: { open: boolean; onClose: () => void }) {
   </Modal>;
 }
 
-const KEYS: [string, string][] = [
-  ["Ctrl+K", "Search and actions"], ["Ctrl+N", "New task"], ["Ctrl+Shift+N", "New sprint"], ["Ctrl+I", "Inbox"],
-  ["Ctrl+B", "Sidebar"], ["Ctrl+Alt+B", "Inspector"], ["Ctrl+J", "Terminal"], ["Ctrl+\\", "Worker pane"], ["Ctrl+,", "Settings"],
-  ["Enter", "Send, or queue while Queue beside the send button is on"], ["Shift+Enter", "New line in a message"], ["Ctrl+.", "Stop the task"], ["Ctrl+Shift+J", "Open, collapse or expand the task side chat; Esc collapses it"], ["1 to 8", "Choose an answer to the open question; the send button sends it"],
-  ["/", "Filter the board or list"], ["Space", "Preview a card in the Inspector"], ["Enter", "Open"], ["Arrow keys", "Move between cards and columns"],
-  ["Ctrl+P", "Go to file, in Code"], ["Ctrl+Shift+F", "Search in files, in Code"], ["Ctrl+Enter", "Commit, or send diff comments"],
-  ["Ctrl+T", "New tab"], ["Ctrl+W", "Close tab"], ["Ctrl+Tab, Ctrl+Shift+Tab", "Next and previous tab"], ["Ctrl+1 to Ctrl+9", "Go to tab; 9 is the last"],
-  ["Alt+Left, Alt+Right", "Back and Forward"], ["?", "This help"],
-  ["Ctrl+\\, in a sprint", "Switch between the chat and the plan"], ["/ or Ctrl+F, in the graph", "Search tasks"], ["Enter, Shift+Enter", "Next and previous match, in the graph's search"],
-  ["Arrow keys, in the graph", "Move along dependencies, and within a layer"], ["Shift+Left, Shift+Right", "The next dependency or dependent of the same task"],
-  ["Home, End", "First and last task, in the graph"], ["Space, in the graph", "Select a task and light its links"], ["Enter, in the graph", "Open Details, or expand a collapsed layer"],
-  ["C", "Collapse or expand the task's layer"], ["+, -, 0", "Zoom in, zoom out, 100%"], ["F, Shift+F", "Fit the graph, fit the matches"], ["Ctrl+Arrow keys", "Pan the graph"],
-  ["M", "Minimap"], ["T", "Direct links or the whole chain"], ["E", "Full view"], ["Esc, in the graph", "One step back: search, Details, selection, Full view"],
+/** The shortcuts, grouped by where they apply. */
+const KEYS: [string, [string, string][]][] = [
+  ["Global", [
+    ["Ctrl+K", "Search and actions"], ["Ctrl+N", "New task"], ["Ctrl+Shift+N", "New sprint"], ["Ctrl+I", "Inbox"],
+    ["Ctrl+B", "Sidebar"], ["Ctrl+Alt+B", "Inspector"], ["Ctrl+J", "Terminal"], ["Ctrl+\\", "Worker pane"], ["Ctrl+,", "Settings"],
+    ["Ctrl+T", "New tab"], ["Ctrl+W", "Close tab"], ["Ctrl+Tab, Ctrl+Shift+Tab", "Next and previous tab"], ["Ctrl+1 to Ctrl+9", "Go to tab; 9 is the last"],
+    ["Alt+Left, Alt+Right", "Back and Forward"], ["?", "This help"],
+  ]],
+  ["Task", [
+    ["Ctrl+.", "Stop the task"], ["Ctrl+Shift+J", "Open, collapse or expand the task side chat; Esc collapses it"], ["1 to 8", "Choose an answer to the open question; the send button sends it"],
+  ]],
+  ["Composer", [
+    ["Enter", "Send, or queue while Queue beside the send button is on"], ["Shift+Enter", "New line in a message"],
+  ]],
+  ["Board", [
+    ["/", "Filter the board or list"], ["Space", "Preview a card in the Inspector"], ["Enter", "Open"], ["Arrow keys", "Move between cards and columns"],
+  ]],
+  ["Code", [
+    ["Ctrl+P", "Go to file, in Code"], ["Ctrl+Shift+F", "Search in files, in Code"], ["Ctrl+Enter", "Commit, or send diff comments"],
+  ]],
+  ["Graph", [
+    ["Ctrl+\\, in a sprint", "Switch between the chat and the plan"], ["/ or Ctrl+F, in the graph", "Search tasks"], ["Enter, Shift+Enter", "Next and previous match, in the graph's search"],
+    ["Arrow keys, in the graph", "Move along dependencies, and within a layer"], ["Shift+Left, Shift+Right", "The next dependency or dependent of the same task"],
+    ["Home, End", "First and last task, in the graph"], ["Space, in the graph", "Select a task and light its links"], ["Enter, in the graph", "Open Details, or expand a collapsed layer"],
+    ["C", "Collapse or expand the task's layer"], ["+, -, 0", "Zoom in, zoom out, 100%"], ["F, Shift+F", "Fit the graph, fit the matches"], ["Ctrl+Arrow keys", "Pan the graph"],
+    ["M", "Minimap"], ["T", "Direct links or the whole chain"], ["E", "Full view"], ["Esc, in the graph", "One step back: search, Details, selection, Full view"],
+  ]],
 ];
 export function Help(props: { open: boolean; onClose: () => void }) {
   const phone = useWs().shell.kind === "phone";
   const title = phone ? "Help" : "Help and shortcuts";
   return <Modal open={props.open} onClose={props.onClose} label={title}>
     <div class="dlg-h"><h2>{title}</h2><button data-tooltip={phone ? undefined : "Close · Esc"} class="ib" data-autofocus aria-label="Close" onClick={() => props.onClose()}><I n="x" /></button></div>
-    <div class="dlg-b"><Show when={phone} fallback={<dl class="kv ws-keys"><For each={KEYS}>{([keys, what]) => <><dt>{keys}</dt><dd>{what}</dd></>}</For></dl>}>
+    <div class="dlg-b"><Show when={phone} fallback={<For each={KEYS}>{([group, rows]) => <section aria-label={group}><h3 class="ws-keys-h">{group}</h3><dl class="kv ws-keys"><For each={rows}>{([keys, what]) => <><dt>{keys}</dt><dd>{what}</dd></>}</For></dl></section>}</For>}>
       <dl class="kv ws-keys">
         <dt>Find a task</dt><dd>Open Menu and choose a project, or use Search.</dd>
         <dt>Answer a question</dt><dd>Choose an option or write an answer in the question, then tap Send answer.</dd>

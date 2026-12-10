@@ -17,7 +17,7 @@
 .task-workspace__header,
 .task-workspace__section { padding: var(--task-workspace-gap) 14px; }
 .task-workspace__header { border-block-end: 1px solid var(--line); }
-.task-workspace__header h2 { margin: 0; font-size: var(--t-subheading); }
+.task-workspace__header h2 { margin: 0; font-size: var(--t-cap); font-weight: 400; color: var(--fg-3); }
 .task-workspace__section + .task-workspace__section { border-block-start: 1px solid var(--line); }
 .task-workspace__section h3 { margin: 0 0 6px; font-size: var(--t-row-title); }
 .task-workspace__section .two { grid-template-columns: minmax(0, 1fr); gap: 6px; }
@@ -42,7 +42,8 @@
 .task-workspace__tasks li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, auto); gap: 1px 8px; padding: 5px 0; }
 .task-workspace__task-title { font-weight: 550; }
 .task-workspace__tasks small { grid-column: 1 / -1; font-size: inherit; }
-.task-workspace__inline { border: 1px solid var(--line); border-radius: var(--r-ctl); }
+.task-workspace__inline { border: 1px solid var(--line); border-radius: var(--r-ctl); overflow: visible; max-height: none; height: auto; }
+.task-workspace__inline .task-workspace { overflow: visible; max-height: none; }
 .task-workspace__machine > summary { padding: 10px 14px; cursor: pointer; border-block-start: 1px solid var(--line); }
 
 .task-workspace__section .fld.ws-inline { grid-template-columns: minmax(0, 1fr); gap: 5px; }

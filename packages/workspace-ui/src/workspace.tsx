@@ -409,7 +409,7 @@ export function Workspace(props: WorkspaceProps) {
   };
   const t = (key: CopyKey) => demo?.copy[key] ?? workspaceCopy(key);
   const offline = () => { const s = store.connection().state; return s === "unavailable" || s === "disconnected" || (s === "connecting" && store.ready()); };
-  const gate = (type: WorkspaceCommand["type"]) => store.can(capabilityOf(type)) ? undefined : offline() ? OFFLINE_REASON : ["pair_machine", "set_remote_access", "revoke_device"].includes(type) ? "Remote pairing is unavailable until the owner selects a relay server. No connection is attempted." : t("notOffered");
+  const gate = (type: WorkspaceCommand["type"]) => store.can(capabilityOf(type)) ? undefined : offline() ? OFFLINE_REASON : ["pair_machine", "set_remote_access", "revoke_device"].includes(type) ? "Remote pairing isn't set up yet." : t("notOffered");
   const branchCopy = createCopy(() => "");
   const ws: Ws = {
     copyText: text => { void branchCopy.copy(text); },
