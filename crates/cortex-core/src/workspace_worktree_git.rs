@@ -1242,7 +1242,85 @@ impl Loss {
     }
 }
 
+/// What a copy holds that exists nowhere else: the proof the runtime needs to remove it unasked.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unique {
+    /// Changed paths whose content is neither in the target HEAD nor in the project checkout.
+    pub files: Vec<String>,
+    /// Commits whose patch is not already in the target HEAD (`git cherry`).
+    pub commits: Vec<String>,
+}
+
+impl Unique {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.commits.is_empty()
+    }
+}
+
+/// The blob id of a regular file, without filters; `None` when absent. A link or folder
+/// cannot be compared and is reported as an error (treated as unique work by the caller).
+fn blob_of(dir: &Path, path: &str) -> CoreResult<Option<String>> {
+    let full = dir.join(path);
+    match full.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => refuse("worktree_git_failed"),
+        Ok(m) if m.is_file() => {
+            let out = checked(git(dir).args(["hash-object", "--no-filters", "--", path]))?;
+            Ok(Some(String::from_utf8_lossy(&out).trim().to_owned()))
+        }
+        Ok(_) => refuse("worktree_git_failed"),
+    }
+}
+
 impl Worktree {
+    /// True when Git ignores anything present in the copy (build output, caches, local files).
+    /// Its provenance is not judged here, so a copy holding any is never removed unasked.
+    pub(crate) fn has_ignored_entries(&self) -> CoreResult<bool> {
+        let out = checked(
+            git(&self.path)
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .args(["status", "--porcelain", "--ignored=matching", "-z"]),
+        )?;
+        Ok(out.split(|b| *b == 0).any(|e| e.starts_with(b"!! ")))
+    }
+
+    /// Everything in the copy that is not already in `root`'s HEAD or checkout. Read only.
+    pub(crate) fn unique_work(&self, root: &Path) -> CoreResult<Unique> {
+        let loss = self.loss()?;
+        let target = line(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let cherry = checked(git(&self.path).args(["cherry", &target, &loss.head]))?;
+        let commits = String::from_utf8_lossy(&cherry)
+            .lines()
+            .filter_map(|l| l.strip_prefix("+ "))
+            .map(str::to_owned)
+            .collect();
+        let mut files = Vec::new();
+        for (path, _) in &loss.files {
+            let here = blob_of(&self.path, path);
+            let present = match here {
+                Err(_) => false,
+                Ok(here) => {
+                    let in_target = {
+                        let out = run(git(root).args([
+                            "rev-parse",
+                            "--verify",
+                            "-q",
+                            &format!("{target}:{path}"),
+                        ]))?;
+                        out.status
+                            .success()
+                            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                    };
+                    here == in_target || here == blob_of(root, path).unwrap_or(Some("?".into()))
+                }
+            };
+            if !present {
+                files.push(path.clone());
+            }
+        }
+        Ok(Unique { files, commits })
+    }
+
     /// The commit checked out in the copy.
     pub(super) fn head_commit(&self) -> CoreResult<String> {
         line(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"])

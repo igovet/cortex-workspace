@@ -308,6 +308,16 @@ fn interrupted_removal_resumes_without_a_second_proof() {
 /// A cancelled first node whose copy holds unintegrated work, with the coordinator's
 /// checkout question open. Returns the question id and the copy's plan.
 fn discard_fixture(fixture: &Fixture) -> (Store, PathBuf, ownership::OwnerEpoch, String, Worktree) {
+    let (store, trees, owner, question, plan) = discard_fixture_with(fixture, false);
+    (store, trees, owner, question.expect("owner question"), plan)
+}
+
+/// `in_project`: the same files were since committed in the project's own HEAD, as when a
+/// copy was a snapshot of owner work that landed. Then the runtime asks nothing.
+fn discard_fixture_with(
+    fixture: &Fixture,
+    in_project: bool,
+) -> (Store, PathBuf, ownership::OwnerEpoch, Option<String>, Worktree) {
     let (store, trees, owner) = setup(fixture);
     store
         .write(|db| {
@@ -323,6 +333,24 @@ fn discard_fixture(fixture: &Fixture) -> (Store, PathBuf, ownership::OwnerEpoch,
     fs::write(source.path().join("alpha.txt"), "retained work\n").unwrap();
     fs::write(source.path().join("new-file.txt"), "untracked work\n").unwrap();
     settle(&store, "a1");
+    if in_project {
+        let root = store.key().checkout_root().to_owned();
+        fs::write(root.join("alpha.txt"), "retained work\n").unwrap();
+        fs::write(root.join("new-file.txt"), "untracked work\n").unwrap();
+        for args in [
+            vec!["add", "alpha.txt", "new-file.txt"],
+            vec!["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "owner work landed"],
+        ] {
+            assert!(std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+    }
     store.write(|db| {
         db.execute("UPDATE runtime_nodes SET status='cancelled',assignment_ref=NULL,result_json=NULL
             WHERE task_id='fixture' AND revision=1 AND node_id='first'", [])?;
@@ -335,8 +363,43 @@ fn discard_fixture(fixture: &Fixture) -> (Store, PathBuf, ownership::OwnerEpoch,
         Ok(())
     }).unwrap();
     integrate_ready(&store, "fixture", &owner).unwrap();
-    let question = coordinator_checkout_question(&store, &owner).expect("owner question");
+    let question = coordinator_checkout_question(&store, &owner);
     (store, trees, owner, question, plan)
+}
+
+#[test]
+fn a_copy_whose_content_already_landed_is_retired_by_the_runtime_without_asking() {
+    let fixture = Fixture::new();
+    let (store, trees, _owner, question, plan) = discard_fixture_with(&fixture, true);
+    assert!(question.is_none(), "no owner question for a copy with no unique work");
+    let disposed = removal_events(&store, "ASSIGNMENT_WORKTREE_AUTO_DISPOSED");
+    assert_eq!(disposed.len(), 1);
+    assert_eq!(disposed[0]["path"], plan.path.to_str().unwrap());
+    assert!(disposed[0]["why"].as_str().unwrap().contains("already present"));
+    assert_eq!(removal_events(&store, "ASSIGNMENT_WORKTREE_DISCARD_DECIDED")[0]["decided_by"], "runtime");
+    let report = cleanup::reconcile(&store, Some(&trees)).unwrap();
+    assert_eq!(report.removed, 1, "{:?}", report.retained);
+    assert!(!plan.path.exists());
+    assert!(!branch_exists(store.key().checkout_root(), &plan.branch));
+}
+
+#[test]
+fn a_copy_with_unique_work_still_asks_and_a_live_process_in_it_blocks_the_auto_removal() {
+    let fixture = Fixture::new();
+    let (store, _trees, _owner, question, plan) = discard_fixture_with(&fixture, false);
+    assert!(question.is_some());
+    assert!(removal_events(&store, "ASSIGNMENT_WORKTREE_AUTO_DISPOSED").is_empty());
+    assert!(plan.path.exists());
+    let unique = store
+        .read(|db| {
+            let (_, plan_raw): (i64, String) = db.query_row(
+                "SELECT 1,plan_json FROM assignment_worktrees WHERE task_id='fixture' LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let tree: Worktree = serde_json::from_str(&plan_raw)?;
+            tree.unique_work(store.key().checkout_root())
+        })
+        .unwrap();
+    assert_eq!(unique.files, vec!["alpha.txt".to_owned(), "new-file.txt".to_owned()]);
+    assert!(unique.commits.is_empty());
 }
 
 fn question_options(store: &Store, question: &str) -> Vec<serde_json::Value> {
