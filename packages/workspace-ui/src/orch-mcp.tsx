@@ -141,8 +141,12 @@ function SandboxFields(props: { s: McpServer; set: (s: McpServer) => void; off?:
   </>;
 }
 const REDACTED = (a: string) => a === "[redacted]" ? "Keeps its stored value. Replace the whole part to change it." : null;
-function ConnectionFields(props: { s: McpServer; set: (s: McpServer) => void; off?: string; problems: Problem[]; prefix: string; isNew?: boolean }) {
+function ConnectionFields(props: { s: McpServer; set: (s: McpServer) => void; off?: string; problems: Problem[]; prefix: string; isNew?: boolean; attempted?: boolean }) {
   const [line, setLine] = createSignal("");
+  // A new server's empty form is not an error: a field's problem shows once it was left, or once Next was pressed.
+  const [left, setLeft] = createSignal<Record<string, boolean>>({});
+  const leave = (field: string) => setLeft(v => v[field] ? v : { ...v, [field]: true });
+  const shown = (field: string) => !props.isNew || props.attempted || left()[field] ? props.problems : [];
   const [refused, setRefused] = createSignal("");
   const paste = () => {
     const r = parseCommandLine(line());
@@ -151,11 +155,11 @@ function ConnectionFields(props: { s: McpServer; set: (s: McpServer) => void; of
   };
   return <>
     <Show when={props.isNew} fallback={<Srow t="Name" d="Duplicate to make a copy under a new name."><span class="mono">{props.s.name}</span></Srow>}>
-      <Srow t="Name" d="Letters, digits, dot, dash or underscore."><input class="inp mono ws-path" aria-label="Server name" value={props.s.name} disabled={!!props.off} onInput={e => props.set({ ...props.s, name: e.currentTarget.value })} /></Srow>
-      <div class="ws-errline"><Err problems={props.problems} path={`${props.prefix}.name`} /></div>
+      <Srow t="Name" d="Letters, digits, dot, dash or underscore."><input class="inp mono ws-path" aria-label="Server name" placeholder="my-server" value={props.s.name} disabled={!!props.off} onBlur={() => leave("name")} onInput={e => props.set({ ...props.s, name: e.currentTarget.value })} /></Srow>
+      <div class="ws-errline"><Err problems={shown("name")} path={`${props.prefix}.name`} /></div>
     </Show>
-    <Srow t="Command" d="The program that starts the server."><input class="inp mono ws-path" aria-label="Command" value={props.s.command} disabled={!!props.off} onInput={e => props.set({ ...props.s, command: e.currentTarget.value })} /></Srow>
-    <div class="ws-errline"><Err problems={props.problems} path={`${props.prefix}.command`} /></div>
+    <Srow t="Command" d="The program that starts the server."><input class="inp mono ws-path" aria-label="Command" placeholder="npx" value={props.s.command} disabled={!!props.off} onBlur={() => leave("command")} onInput={e => props.set({ ...props.s, command: e.currentTarget.value })} /></Srow>
+    <div class="ws-errline"><Err problems={shown("command")} path={`${props.prefix}.command`} /></div>
     <div class="ws-pad ws-fld"><span class="lab">Arguments</span><Lines label="Argument" add="Add argument" items={props.s.args} disabled={props.off} note={REDACTED} onChange={args => props.set({ ...props.s, args })} />
       <Show when={!props.off}><div class="ws-line-r"><textarea class="inp mono" rows={1} wrap="off" aria-label="Paste a command line" aria-invalid={refused() ? "true" : undefined} placeholder="Paste a command line" value={line()} onInput={e => { setLine(e.currentTarget.value); setRefused(""); }} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); paste(); } }} /><button class="btn btn-line btn-sm" onClick={paste}>Split</button></div><Show when={refused()}><span class="ws-err" role="alert">{refused()}</span></Show></Show>
     </div>
@@ -213,6 +217,7 @@ function AddServer(props: { tab?: string }) {
   const templates = () => ws.demo?.connect.templates() ?? [];
   const [template, setTemplate] = createSignal("blank");
   const [hand, setHand] = createSignal(false);
+  const [attempted, setAttempted] = createSignal(false);
   const problems = createMemo(() => mcpProblems(s(), [...d.value(), ...d.builtIns()], true).map(p => ({ ...p, path: `new.${p.path}` })));
   const defined = () => !problems().some(p => /\.(name|command)$/.test(p.path));
   const tab = () => ADD_TABS.some(t => t.id === props.tab) ? props.tab! : "define";
@@ -240,10 +245,10 @@ function AddServer(props: { tab?: string }) {
       <Match when={tab() === "define"}>
         <div class="surface">
           <Srow t="Start from" d="Fills the fields with a known server."><Pick id="m-add-template" label="Start from" width="200px" value={template()} options={[{ id: "blank", label: "Blank" }, ...templates().map(t => ({ id: t.name, label: t.name }))]} onPick={pick} /></Srow>
-          <ConnectionFields s={s()} set={set} off={off()} problems={problems()} prefix="new" isNew />
+          <ConnectionFields s={s()} set={set} off={off()} problems={problems()} prefix="new" isNew attempted={attempted()} />
         </div>
         <Adv id="add-sandbox" label="Sandbox" force={s().readPaths.length > 0 || s().writePaths.length > 0 || s().network || s().containment === "contained"}><div class="surface"><SandboxFields s={s()} set={set} off={off()} problems={problems()} prefix="new" /></div></Adv>
-        <ActionBar class="ws-form-f"><button class="btn btn-primary" aria-disabled={defined() ? undefined : "true"} data-why={defined() ? undefined : "Name the server and its command first"} onClick={() => { if (defined()) go("connect"); }}>Next: Connect</button></ActionBar>
+        <ActionBar class="ws-form-f"><button class="btn btn-primary" aria-disabled={defined() ? undefined : "true"} data-why={defined() ? undefined : "Name the server and its command first"} onClick={() => { if (defined()) go("connect"); else setAttempted(true); }}>Next: Connect</button></ActionBar>
       </Match>
       <Match when={tab() === "connect"}>
         <div class="surface ws-pad ws-connect">

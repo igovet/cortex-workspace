@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { render } from "solid-js/web";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { emptyWorkspace, LOCAL_MACHINE_ID, type MachineConfig, type Project, type RoutingRules, type UserDefaults, type WorkspaceCommand, type WorkspaceState } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { flush, projection, scriptedPort } from "./support";
@@ -103,17 +103,67 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
     }
   });
 
-  it("keeps the connection state in the context bar at every width, dropping only caption words and the machine name", async () => {
-    // The drawn word may go on a phone; what is read out is its unseen copy, the same at every width.
-    const state = () => { const st = $('[aria-label="Machine and project"] .ws-ctx-state'); return { text: st?.textContent?.trim(), hidden: !!st?.matches(".l-compact-hide, .l-tight-hide"), drawnHidden: st?.querySelector(".ws-ctx-word")?.getAttribute("aria-hidden"), read: st?.nextElementSibling?.matches(".ws-live") ? st.nextElementSibling.textContent : null }; };
+  it("leaves the connection state to the sidebar chip on a desktop and says only when the machine is offline", async () => {
+    const state = () => { const st = $('[aria-label="Machine and project"] .ws-ctx-state'); return { text: st?.textContent?.trim(), drawnHidden: st?.querySelector(".ws-ctx-word")?.getAttribute("aria-hidden"), read: st?.nextElementSibling?.matches(".ws-live") ? st.nextElementSibling.textContent : null }; };
     const s = await open(`${M}/orchestration/models`);
-    expect(state()).toEqual({ text: "Connected", hidden: false, drawnHidden: "true", read: "Connected" });
-    // The words that go first on a narrow bar are the captions and the machine's name, which the sidebar also shows.
-    expect(all('[aria-label="Machine and project"] .l-compact-hide, [aria-label="Machine and project"] .l-tight-hide').map(e => e.textContent?.trim())).toEqual(["This machine", "Project"]);
+    // One machine, connected: the band repeats neither its name nor its state; the sidebar shows both.
+    expect(state().text).toBeUndefined();
+    expect(all('[aria-label="Machine and project"] b').length).toBe(0);
+    expect(all('[aria-label="Machine and project"] .l-compact-hide, [aria-label="Machine and project"] .l-tight-hide').map(e => e.textContent?.trim())).toEqual(["Project"]);
     // This machine is connected exactly when its service is: the port says it went away.
     s.emit({ kind: "connection", connection: { state: "disconnected", reason: null, at: null } });
     await settled();
-    expect(state()).toEqual({ text: "Offline", hidden: false, drawnHidden: "true", read: "Offline" });
+    expect(state()).toEqual({ text: "Offline", drawnHidden: "true", read: "Offline" });
+  });
+
+  it("shows no validation on a pristine Add server form and shows it once a field is left or Next is pressed", async () => {
+    await open(`${M}/orchestration/tools/new`);
+    const name = $<HTMLInputElement>('input[aria-label="Server name"]')!, command = $<HTMLInputElement>('input[aria-label="Command"]')!;
+    expect([name.placeholder, command.placeholder].every(Boolean)).toBe(true);
+    expect(all(".ws-err").length).toBe(0);
+    name.focus(); name.blur(); await settled();
+    expect(all(".ws-err").length).toBe(1);
+    button("Next: Connect")!.click(); await settled();
+    expect(all(".ws-err").length).toBe(2);
+  });
+
+  it("settles after a width change: the size observers write nothing the second time round", async () => {
+    // jsdom has no layout, so stand in for it: every observed box reports a change of size on each round, and the names
+    // in it are all cut. A loop would keep writing to the page forever; a settled page writes only on the first round.
+    const watchers: { cb: () => void }[] = [];
+    class FakeResize { constructor(public cb: () => void) { watchers.push(this); } observe() {} unobserve() {} disconnect() {} }
+    const frames: (() => void)[] = [];
+    vi.stubGlobal("ResizeObserver", FakeResize);
+    vi.stubGlobal("requestAnimationFrame", (f: () => void) => frames.push(f));
+    const wide = vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(() => 500);
+    const narrow = vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(() => 100);
+    try {
+      await open(`${M}/orchestration/defaults`);
+      const writes = new MutationObserver(() => {});
+      writes.observe(document.body, { attributes: true, childList: true, subtree: true, characterData: true });
+      const round = async () => { writes.takeRecords(); watchers.slice().forEach(w => w.cb()); frames.splice(0).forEach(f => f()); await settled(); return writes.takeRecords().length; };
+      const counts: number[] = [];
+      for (let i = 0; i < 4; i++) counts.push(await round());
+      expect(watchers.length).toBeGreaterThan(0);
+      expect(counts.slice(1).every(n => n === 0), `writes per round: ${counts.join(", ")}`).toBe(true);
+      writes.disconnect();
+    } finally { wide.mockRestore(); narrow.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
+  it("keeps the profile actions in one compact row with a menu on a phone", async () => {
+    const s = scriptedPort({ capabilities: { everything: true, operations: [] } });
+    history.replaceState(null, "", `${M}/orchestration/defaults`);
+    const root = document.createElement("div");
+    document.body.append(root);
+    dispose = render(() => <Workspace port={s.port} shell={{ kind: "phone", machine: () => ({ name: "Desktop", state: "connected", path: "direct", lastConnectedAt: null }), openMachines() {}, openSettings() {}, retry() {}, attach() {} }} />, root);
+    await settled();
+    s.emit(projection("1", world()));
+    await settled();
+    expect($(".set-prof-a")).toBeNull();
+    expect($('.set-prof [aria-label="More profile actions"]')).toBeTruthy();
+    expect(all('#m-prof-more [role="menuitem"]').map(i => i.textContent?.trim()).slice(0, 2)).toEqual(expect.arrayContaining(["Save as new…"]));
+    // The phone's band has no sidebar, so it keeps the connection state.
+    expect($('[aria-label="Machine and project"] .ws-ctx-state')?.textContent?.trim()).toBe("Connected");
   });
 
   it("Defaults: shows each recommendation and saves the defaults draft with its own button", async () => {

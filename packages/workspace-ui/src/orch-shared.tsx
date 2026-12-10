@@ -143,8 +143,8 @@ function Context(props: { section: OrchestrationSection; scopeId: string }) {
   return <Toolbar small class="set-ctx" label="Machine and project"
     mid={<>
       <span class="l-tight-only"><Pick id="m-ctx-section" label="Section" width="150px" value={props.section} options={ORCHESTRATION_SECTIONS.map(s => ({ id: s, label: ORCHESTRATION_LABELS[s] }))} onPick={id => ws.go(sectionTo(m().id, id as OrchestrationSection))} /></span>
-      <b class="trunc l-tight-hide">{m().name}</b>
-      <Show when={m().connection === "connected"} fallback={<ContextState tone="st-idle" icon="wifi-off" word="Offline" />}><ContextState tone="st-ok" icon="check-circle" word="Connected" /></Show>
+      <Show when={ws.store.state().machines.length > 1}><b class="trunc l-tight-hide">{m().name}</b></Show>
+      <Show when={m().connection === "connected"} fallback={<ContextState tone="st-idle" icon="wifi-off" word="Offline" />}><Show when={ws.shell.kind === "phone"}><ContextState tone="st-ok" icon="check-circle" word="Connected" /></Show></Show>
     </>}
     end={<Show when={scoped()}>
       <span class="faint l-compact-hide">Project</span>
@@ -172,7 +172,9 @@ function ProfileBar(props: { offId: string }) {
   const pick = (id: string) => { if (off()) return; if (id) switchTo(id); else if (c().active) run({ type: "deactivate_profile", machineId: m().id }); };
   const saveNew = () => ws.open({ kind: "prompt", title: "Save as a new profile", label: "Profile name", action: "Save as new", hint: "Lowercase letters, digits and dashes. Add a description afterwards in Profiles.", go: name => run({ type: "create_profile", machineId: m().id, name, description: "" }) });
   const btn = (label: string, why: string | undefined, go: () => void, needs?: string) => <button class="btn btn-line btn-sm" {...(needs ? ws.needs(needs as Parameters<typeof ws.needs>[0]) : {})} {...(why ? { "aria-disabled": "true", "data-why": why } : {})} onClick={e => { if (!why && e.currentTarget.getAttribute("aria-disabled") !== "true") go(); }}>{label}</button>;
-  return <div class="set-prof" role="group" aria-label="Profile">
+  const phone = () => ws.shell.kind === "phone";
+  const openAuto = () => { if (!off()) ws.panels.setAutoConfig({ ...ws.panels.autoConfig(), open: true, collapsed: false }); };
+  return <div class="set-prof" role="group" aria-label="Profile" data-compact={phone() ? "" : undefined}>
     <div class="set-prof-r">
       <span class="faint l-compact-hide">Profile</span>
       <Pick id="m-ctx-profile" label="Profile" value={c().active ?? ""} empty="No profile" width="140px" disabled={off()} describedBy={off() ? props.offId : undefined}
@@ -186,15 +188,24 @@ function ProfileBar(props: { offId: string }) {
           <MenuItem label="Revert to saved" disabled={off()} needs="revert_profile" onSelect={() => ws.run({ type: "revert_profile", machineId: m().id })} />
         </Pop>
       </Show>
+      <Show when={phone()}>
+        <button class="ib set-prof-more" popovertarget="m-prof-more" aria-haspopup="menu" aria-label="More profile actions"><I n="more" s={14} /></button>
+        <Pop id="m-prof-more" class="pop-anchor" align="right" label="Profile actions">
+          <MenuItem label="Save to profile" disabled={saveWhy()} needs="save_profile" onSelect={() => run({ type: "save_profile", machineId: m().id })} />
+          <Show when={state() === "modified"}><MenuItem label="Revert to saved" disabled={off()} needs="revert_profile" onSelect={() => run({ type: "revert_profile", machineId: m().id })} /></Show>
+          <MenuItem label="Save as new…" disabled={off()} needs="create_profile" onSelect={saveNew} />
+          <Show when={ws.store.settingsAssistant}><MenuItem icon="sliders" label="Auto configuration" disabled={off()} onSelect={openAuto} /></Show>
+        </Pop>
+      </Show>
     </div>
-    <div class="set-prof-r set-prof-a">
+    <Show when={!phone()}><div class="set-prof-r set-prof-a">
       {btn("Save to profile", saveWhy(), () => run({ type: "save_profile", machineId: m().id }), "save_profile")}
       <Show when={state() === "modified"}>{btn("Revert to saved", off(), () => run({ type: "revert_profile", machineId: m().id }), "revert_profile")}</Show>
       {btn("Save as new…", off(), saveNew, "create_profile")}
       <Show when={ws.store.settingsAssistant}>
-        <button class="btn btn-line btn-sm ws-autocfg-open" aria-label="Auto configuration" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={() => { if (!off()) ws.panels.setAutoConfig({ ...ws.panels.autoConfig(), open: true, collapsed: false }); }}><I n="sliders" s={12} />Auto configuration</button>
+        <button class="btn btn-line btn-sm ws-autocfg-open" aria-label="Auto configuration" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={openAuto}><I n="sliders" s={12} />Auto configuration</button>
       </Show>
-    </div>
+    </div></Show>
     <Show when={state() === "interrupted"}><div class="note-box set-prof-note"><I n="alert" s={14} /><span>A switch to {active()?.name} was interrupted, so the files may be a mix.</span><span class="ws-push"></span><span class="row ws-gap4">{btn("Activate again", off(), () => run({ type: "activate_profile", machineId: m().id, profileId: c().active!, keep: "discard" }))}{btn("Save current settings to it", off(), () => run({ type: "save_profile", machineId: m().id }))}{btn("Detach", off(), () => run({ type: "deactivate_profile", machineId: m().id }))}</span></div></Show>
     <Show when={state() === "unavailable"}><div class="note-box bad set-prof-note"><I n="alert" s={14} /><span>{c().unavailable} <Show when={!ws.demo}>The next read of this machine tries again.</Show></span><Show when={ws.demo}><span class="ws-push"></span><button class="btn btn-line btn-sm" onClick={() => ws.demo?.reloadProfiles(m().id)}>Reload</button></Show></div></Show>
     <Show when={partial()}>{sections => <div class="note-box plain set-prof-note"><I n="alert" s={14} /><span>{active()?.name} stores only {sections()}. Save to profile stores every section.</span></div>}</Show>

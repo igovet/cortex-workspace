@@ -183,7 +183,7 @@ export function Catalog(props: { taken: () => string[]; dirty: () => boolean }) 
     <Show when={opened()} fallback={<>
       <div class="ws-mtool">
         <input class="inp ws-filter" aria-label={workspaceCopy("mcpCatalogSearch")} placeholder={workspaceCopy("mcpCatalogSearch")} value={query()} onInput={e => edit(e.currentTarget.value)} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); void search(false); } }} />
-        <button class="btn btn-primary btn-sm" onClick={() => void search(false)}>{workspaceCopy("mcpCatalogFind")}</button>
+        <button class="btn btn-primary" onClick={() => void search(false)}>{workspaceCopy("mcpCatalogFind")}</button>
       </div>
       <Show when={searching() === "first"}><div class="note-box plain" role="status"><I n="refresh" s={14} class="spin ws-wait" /><span>Searching the catalog…</span></div></Show>
       <Show when={searchError()}>{e => <div class="note-box bad" role="alert"><I n="x-circle" s={14} /><span>{e()}</span></div>}</Show>

@@ -50,6 +50,10 @@ html[data-sheet-ui] .set-prof-a { margin-left: 0; }
 html[data-sheet-ui] .set-ctx.l-toolbar { padding-inline: 16px; }
 html[data-sheet-ui] .set-prof-r .pick { flex: 1 1 160px; max-width: 100%; }
 html[data-shell="phone"] .set-prof { --prof-h: 40px; }
+/* On a phone the profile bar is one row: the picker takes the room, its state and a "…" menu of the actions follow. */
+html[data-shell="phone"] .set-prof[data-compact] .set-prof-r { flex-wrap: nowrap; }
+html[data-shell="phone"] .set-prof[data-compact] .set-prof-r .pick { flex: 1 1 0; min-width: 0; }
+html[data-shell="phone"] .set-prof[data-compact] .set-prof-r > :not(.pick, .pop-anchor) { flex: none; }
 html[data-shell="phone"] .set-prof .btn { font-size: 14px; padding-inline: 14px; }
 /* A request that has nothing to report leaves no row, so no empty band stands under the composer. */
 .create-in > .ws-request-status:empty { min-height: 0; height: 0; margin-block: -8px; }
@@ -80,6 +84,27 @@ html[data-shell="phone"] .set-prof { --prof-h: var(--ctl-dense); }
 @media (max-width: 819.98px) {
   .srow:has(> .ctl > .sw:only-child), .srow:has(> .sw) { grid-template-columns: minmax(0, 1fr) auto !important; }
   .srow:has(> .ctl > .sw:only-child) .ctl { justify-content: flex-end; }
+}
+
+/* A row that only opens another page keeps its chevron beside its words, at the end, instead of dropping it onto a line of its own. */
+@media (max-width: 819.98px) {
+  .srow.ws-link-row { grid-template-columns: minmax(0, 1fr) auto !important; align-items: center; }
+  .srow.ws-link-row .ctl { justify-content: flex-end; }
+}
+
+/* A section title with a hint: on a narrow page the hint stands under the title, so the title does not wrap beside it. */
+@container page (max-width: 719.98px) {
+  .set-wrap .set-h .l-sect:has(.l-sect-end > .cap) { flex-wrap: wrap; row-gap: 0; padding-block: 6px; }
+  .set-wrap .set-h .l-sect:has(.l-sect-end > .cap) .l-sect-t { flex: 1 1 auto; }
+  .set-wrap .set-h .l-sect:has(.l-sect-end > .cap) .l-sect-end { flex: 1 1 100%; order: 3; }
+}
+
+/* Route preview: each filter is a label and its control; on a narrow page they share two columns, so every control starts at one x. */
+@container page (max-width: 719.98px) {
+  .set-wrap .ws-pv-in { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px 12px; }
+  .set-wrap .ws-pv-in > .row:not(.ws-ml-auto) { display: contents; }
+  .set-wrap .ws-pv-in > .row.ws-ml-auto { grid-column: 1 / -1; margin-left: 0; }
+  .set-wrap .ws-pv-in .pick, .set-wrap .ws-pv-in .seg { width: 100% !important; max-width: none; }
 }
 
 /* A disabled secondary button reads as unavailable, not as a quieter secondary one. */
