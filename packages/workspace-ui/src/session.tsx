@@ -48,6 +48,7 @@ import { createEdgeApproach, nearEdge, nearEnd } from "./edge-pager";
 /** How long a boundary still unread waits before it is asked for again (doubling up to the cap), and how many times in a row (failed reads, reads that added nothing). */
 const RETRY_MS = 700, RETRY_CAP = 3000, RETRY_MOST = 4, RETRY_IDLE = 40;
 import { createRowSlots, sameItems } from "./row-slots";
+import { watchArrivals } from "./arrival";
 import { createHistoryWindow, historyPosition, saveHistoryPosition, type HistoryPosition } from "./history-window";
 import { SideChat } from "./side-chat";
 import { taskAt, hasTaskPanelDestination, WorkDock, workDockId } from "./work-dock";
@@ -1411,6 +1412,8 @@ export function Conversation(props: {
     };
     document.addEventListener("keydown", find);
     onCleanup(() => document.removeEventListener("keydown", find));
+    // A reply or message that arrives at the end of the feed, for a reader who is at its end, rises into place.
+    if (scroller) onCleanup(watchArrivals(scroller, () => follow.following() && !props.model()?.session.historyLater, () => ids().at(-1)));
   });
   const team = () => <Show when={!props.sprintFeed && runtimeVisible() && factsReady()}><TeamBar m={m()} questionWaiting={questionInDock()} now={props.now} pick={props.pick} onPick={props.onPick} /></Show>;
   const [submittedQuestions, setSubmittedQuestions] = createSignal<ReadonlySet<string>>(new Set());
