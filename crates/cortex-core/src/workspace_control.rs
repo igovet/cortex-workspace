@@ -696,6 +696,7 @@ mod coordinator_card_tests {
             assert_eq!(card["status"],"pending");
             assert_eq!(card["askedBy"],"runtime");
             assert_eq!(card["runtimeStop"],true);
+            assert_eq!(card["blocker"],"review_blocked");
             assert_eq!(card["options"][0]["action"],"continue");
             assert_eq!(card["options"][0]["recommended"],true);
             assert_eq!(card["options"][1]["action"],"finish");
@@ -2116,6 +2117,12 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
                 if stop["targets"].is_array() {value["targets"]=stop["targets"].clone();}
                 if stop["headline"].is_string() {value["headline"]=stop["headline"].clone();}
             }
+            // The runtime's blocker code names why it asked, so a withdrawn question can read as what it was about.
+            let blocker: Option<String> = db.query_row("SELECT json_extract(payload_json,'$.blocker') FROM runtime_events WHERE task_id=?
+                AND type='USER_QUESTION_REQUESTED' AND json_extract(payload_json,'$.question_id')=?
+                AND json_extract(payload_json,'$.asked_by')='runtime' ORDER BY id DESC LIMIT 1",
+                (&b.task,&id),|r|r.get(0)).optional()?.flatten();
+            if let Some(blocker) = blocker {value["blocker"]=json!(blocker);}
             // These decisions act on the selected option itself.
             let proposal: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED'
                 AND json_extract(payload_json,'$.question_id')=?

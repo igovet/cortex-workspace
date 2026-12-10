@@ -103,6 +103,35 @@ fn two_empty_dependency_turns_end_the_loop_and_ask_the_owner() {
 }
 
 #[test]
+fn no_owner_question_while_independent_work_is_still_running() {
+    let (_project, store, owner) = setup();
+    store
+        .write(|db| {
+            node(db, "other_worker")?;
+            db.execute(
+                "UPDATE runtime_nodes SET status='running',assignment_ref='a_other' WHERE node_id='other_worker'",
+                [],
+            )?;
+            two_empty_turns(db, &owner)?;
+            assert!(!dependency::no_progress_tx(db, "t")?, "a sibling worker is still running: no question");
+            let open: i64 = db.query_row(
+                "SELECT count(*) FROM pending_questions WHERE task_id='t' AND status='open'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(open, 0);
+            let recorded: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='DEPENDENCY_NO_PROGRESS'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(recorded, 0, "nothing recorded either, so the later decision stays open");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn resume_with_an_empty_decision_asks_instead_of_restarting_the_loop() {
     let (_project, store, owner) = setup();
     store

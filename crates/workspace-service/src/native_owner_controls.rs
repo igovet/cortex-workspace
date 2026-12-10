@@ -1394,6 +1394,10 @@ pub(super) fn worker_route(
     }
     Ok(route)
 }
+/// A worker whose session ended at a dependency checkpoint waits for the coordinator: it is not an unconfirmed worker.
+fn at_dependency_checkpoint(shown: &str, historical: bool, parked: &std::collections::HashSet<String>, id: &str) -> bool {
+    shown == "unknown" && !historical && parked.contains(id)
+}
 pub(super) fn worker_status(node: &str, process: &str, task_state: &str) -> &'static str {
     match (node, process) {
         ("running", "ready" | "starting") => "working",
@@ -1823,6 +1827,13 @@ impl Runtime {
                 // The plan revisions the workers ran under: a superseded worker names the one that replaced it.
                 let revisions:std::collections::BTreeSet<i64>=nodes.iter().map(|n|n.7).collect();
                 let mut worker_waits = external_job_displays(db, &task)?;
+                // Workers that stopped at a dependency checkpoint: their session ended on purpose and the step waits
+                // for the coordinator to resolve the prerequisite. That is a wait, not an unconfirmed state.
+                let parked: std::collections::HashSet<String> = cortex_core::lifecycle::waits::projection_tx(db, &task)?
+                    .into_iter()
+                    .filter(|w| w["kind"] == "dependency" && w["status"] == "parked")
+                    .filter_map(|w| w["assignment_ref"].as_str().map(str::to_owned))
+                    .collect();
                 for (id,role,goal,status,process,scope,node_result,revision,attempt,node,started,updated,delivery,historical) in nodes {
                     if params["workerId"].as_str().is_some_and(|w|w!=id) {continue;}
                     let superseded=historical || revision<current_revision || reopened.is_some_and(|r|revision<=r);
@@ -2055,9 +2066,13 @@ impl Runtime {
                         started, if live {None} else {updated}, live);
                     let tokens = attempt.as_ref().and_then(|a| usage.get(a)).copied()
                         .and_then(crate::notifier::progress::visible_tokens);
+                    let mut shown = worker_status(&status,&process,&state);
+                    let at_checkpoint = at_dependency_checkpoint(shown, historical, &parked, &id);
+                    if at_checkpoint {shown = "pending";}
                     workers.push(json!({"id":id,"taskId":draft,"executionId":execution,"role":role.trim_start_matches("worker-"),
-                        "status":worker_status(&status,&process,&state),
-                        "lane":if role.contains("review"){"review"}else{"execution"},"goal":goal,"now":null,"waitsFor":null,
+                        "status":shown,
+                        "lane":if role.contains("review"){"review"}else{"execution"},"goal":goal,"now":null,
+                        "waitsFor":if at_checkpoint {json!("a prerequisite step the coordinator is resolving")} else {Value::Null},
                         "scope":serde_json::from_str::<Value>(&scope)?,"route":route,"attempt":null,"elapsedMs":elapsed,"runningSince":running_since,
                         "context":null,"usage":tokens,"activity":activity,"result":worker_result,"review":review_info,"messages":[]}));
                     // Present only when they apply, so a current worker keeps its recorded shape.
@@ -3505,6 +3520,11 @@ mod tests {
         );
         // An unsettled node keeps a non-terminal label until its outcome is recorded.
         assert_eq!(worker_status("running", "terminated", "RUNNING"), "unknown");
+        let parked = std::collections::HashSet::from(["w".to_string()]);
+        assert!(super::at_dependency_checkpoint("unknown", false, &parked, "w"));
+        assert!(!super::at_dependency_checkpoint("unknown", false, &parked, "other"));
+        assert!(!super::at_dependency_checkpoint("unknown", true, &parked, "w"));
+        assert!(!super::at_dependency_checkpoint("failed", false, &parked, "w"));
         assert_eq!(
             worker_status("running", "ambiguous", "EXECUTING"),
             "unknown"

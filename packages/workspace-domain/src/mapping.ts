@@ -130,6 +130,7 @@ export function mapDecision(decision: WireDecision): Decision {
     // A batch member's short subject label, when the asker gave one.
     ...(typeof decision.topic === "string" && decision.topic ? { topic: decision.topic } : {}),
     ...(Array.isArray(decision.targets) ? { targets: decision.targets.flatMap(decisionTarget) } : {}),
+    ...(typeof decision.blocker === "string" && decision.blocker ? { blocker: decision.blocker } : {}),
     ...(typeof decision.replacedBy === "string" && decision.replacedBy ? { replacedBy: decision.replacedBy } : {}),
     ...(permission ? { permission: mapPermission((decision as { permission?: unknown }).permission) } : {}),
   };
