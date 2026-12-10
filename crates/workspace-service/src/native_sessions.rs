@@ -5385,6 +5385,12 @@ fn independent_read_at(root: &std::path::Path, name: &str, arguments: &Value) ->
         // `command_status` (it imports unobserved command outcomes) and `project_git`
         // (a supervised command with receipts) stay ordered barriers.
         || matches!(name, "read_capsule" | "read_large_output")
+        || (matches!(name, "project_read" | "project_search" | "project_glob")
+            && arguments["path"].as_str().is_none_or(|path| path == "."
+                || (!path.starts_with('/')
+                    && crate::native_project::safe(path).is_ok()
+                    && crate::native_project::protected(root, path).is_none()))
+            && name != "project_read")
         || (name == "project_read"
             && arguments["path"].as_str().is_some_and(|path| {
                 !path.starts_with('/')
@@ -7301,7 +7307,7 @@ impl CorePolicy {
             }
             // An absolute host path is read outside the project's own path checks, so
             // the runtime decides it first by the same table every native read gets.
-            if name == "project_read"
+            if matches!(name.as_str(), "project_read" | "project_search" | "project_glob")
                 && arguments["path"]
                     .as_str()
                     .is_some_and(|path| path.starts_with('/'))

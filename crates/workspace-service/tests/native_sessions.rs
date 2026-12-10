@@ -5514,7 +5514,7 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
         "/claudeCode/options/strictMcpConfig":true,"/claudeCode/options/managedSettings/disableAllHooks":true,
         "/claudeCode/options/settings/autoMemoryEnabled":false,"/claudeCode/options/settingSources":["project"],
         "disallowed:Bash":true,"disallowed:Edit":true,"disallowed:Write":true,"disallowed:NotebookEdit":true,
-        "disallowed:Agent":true,"disallowed:Read":true,"disallowed:Grep":false,"disallowed:Glob":false,
+        "disallowed:Agent":true,"disallowed:Read":true,"disallowed:Grep":true,"disallowed:Glob":true,
         "disallowed:WebFetch":false});
     for (engine, restricted) in [
         (EngineKind::Claude, "default"),
@@ -6041,6 +6041,20 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
         std::fs::write(&outside_file, "outside\n").unwrap();
         call(&d, "project_read", json!({"path":outside_file}),
             if access == "guarded" { refused.clone() } else { json!({"/result/isError":false}) }).await;
+        // Search follows the same table: the project is searched without a decision,
+        // a path outside asks in Guarded.
+        std::fs::write(p.0.join("found-here.txt"), "needle-in-project\n").unwrap();
+        call(&d, "project_search", json!({"pattern":"needle-in-project","literal":true}),
+            json!({"/result/isError":false,"/result/structuredContent/count":1})).await;
+        call(&d, "project_glob", json!({"pattern":"found-*.txt"}),
+            json!({"/result/isError":false,"/result/structuredContent/count":1})).await;
+        call(&d, "project_search", json!({"pattern":"outside","path":outside_dir}),
+            if access == "guarded" { refused.clone() } else { json!({"/result/isError":false,"/result/structuredContent/count":1}) }).await;
+        // An image at an absolute path inside the project comes back as an image block.
+        let shot = p.0.join("inside-abs.png");
+        std::fs::write(&shot, [b"\x89PNG\r\n\x1a\n".as_slice(), &[0u8; 16]].concat()).unwrap();
+        call(&d, "project_read", json!({"path":shot}),
+            json!({"/result/isError":false,"/result/content/1/type":"image","/result/content/1/mimeType":"image/png"})).await;
         std::fs::remove_dir_all(&outside_dir).unwrap();
         let host_reads: Vec<(String, bool, String)> = s.read(|db| {
             let mut q = db.prepare("SELECT json_extract(payload_json,'$.rule'),json_extract(payload_json,'$.allowed'),json_extract(payload_json,'$.decider')
@@ -6050,11 +6064,14 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
         }).unwrap();
         assert_eq!(
             host_reads,
-            vec![match access {
-                "guarded" => ("outside_read".to_owned(), false, "no_owner_client".to_owned()),
-                "development" => ("outside_read".to_owned(), true, "mode:development".to_owned()),
-                _ => ("auto_outside_read".to_owned(), true, "mode:auto".to_owned()),
-            }],
+            vec![
+                match access {
+                    "guarded" => ("outside_read".to_owned(), false, "no_owner_client".to_owned()),
+                    "development" => ("outside_read".to_owned(), true, "mode:development".to_owned()),
+                    _ => ("auto_outside_read".to_owned(), true, "mode:auto".to_owned()),
+                };
+                2
+            ],
             "{access}"
         );
         let decided: Vec<(String, bool, String)> = s.read(|db| {
@@ -12027,7 +12044,7 @@ async fn configured_external_worker_grants() {
             assert!(boundary.contains("exact name advertised by the engine"));
             assert!(boundary.contains("use the engine's tool list or search if offered"));
             assert!(boundary.contains(
-                "search the task checkout with rg or grep through command_run where available"
+                "search the task checkout with project_search (file contents) and project_glob (file names) where offered, otherwise with rg or grep through command_run where available"
             ));
             assert!(boundary.contains("use authorized project reads where available"));
             assert!(boundary.contains("Do not guess a tool name"));

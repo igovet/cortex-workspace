@@ -854,11 +854,12 @@ async fn opencode_session_is_configured_with_the_cortex_tool_permissions() {
     }
     // Reads, writes and commands go through Cortex, not OpenCode's native tools.
     for denied in [
-        "read", "edit", "write", "patch", "shell", "task", "question", "skill", "opencode_*",
+        "read", "glob", "grep", "edit", "write", "patch", "shell", "task", "question", "skill",
+        "opencode_*",
     ] {
         assert_eq!(permission[denied], "deny", "{denied}");
     }
-    for asked in ["glob", "grep", "webfetch", "websearch", "external_directory"] {
+    for asked in ["webfetch", "websearch", "external_directory"] {
         assert_eq!(permission[asked], "ask", "{asked}");
     }
     assert_eq!(config["default_agent"], "cortex");

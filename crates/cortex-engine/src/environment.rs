@@ -78,6 +78,8 @@ pub const OPENCODE_AGENT: &str = "cortex";
 /// not offered by OpenCode 2.4.5 and is denied so a later version cannot add it.
 pub const OPENCODE_DENIED_TOOLS: &[&str] = &[
     "read",
+    "glob",
+    "grep",
     "edit",
     "write",
     "patch",
@@ -414,12 +416,12 @@ mod launch_diagnostics {
         assert_eq!(config["permission"]["shell"], "deny");
         assert_eq!(config["permission"]["cortex_*"], "allow");
         assert_eq!(config["permission"]["execute"], "allow");
-        // Reads, writes and commands go through Cortex; only tools without a
-        // Cortex equivalent stay (and ask).
-        for tool in ["glob", "grep", "webfetch", "websearch", "external_directory"] {
+        // Reads, searches, writes and commands go through Cortex; only tools without
+        // a Cortex equivalent stay (and ask).
+        for tool in ["webfetch", "websearch", "external_directory"] {
             assert_eq!(config["permission"][tool], "ask", "{tool}");
         }
-        for tool in ["read", "edit", "write", "patch", "shell"] {
+        for tool in ["read", "glob", "grep", "edit", "write", "patch", "shell"] {
             assert_eq!(config["permission"][tool], "deny", "{tool}");
         }
         assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");

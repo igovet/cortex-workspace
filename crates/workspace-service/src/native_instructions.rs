@@ -246,7 +246,7 @@ pub(crate) fn append_competencies(text: &mut String, ids: &[String]) -> CoreResu
     }
     Ok(assembled)
 }
-const CODE_MODE_SHEET_BUDGET: usize = 7_850;
+const CODE_MODE_SHEET_BUDGET: usize = 8_000;
 
 /// The names Claude can call. A bare Cortex name (`project_edit`) is reported as an
 /// unavailable tool by this engine and cost workers extra calls.
@@ -315,7 +315,7 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
         text.push_str("\nUse only the bundled skill entries available to this role through read_skill. Do not look for other skills in HOME, global engine skill directories, or other projects.\n");
     }
     text.push_str(&format!(
-        "\nUse {discovery} only for the Cortex server's active tools and schemas. For external MCP tools, including code indexes, use the engine's tool list or search if offered. Read the tool's live description and schema and use the exact name advertised by the engine. Do not substitute the Cortex namespace or infer a tool name from a display title. If the code index offers no text search, search the task checkout with rg or grep through command_run where available. For other missing external tools, use authorized project reads where available. Do not guess a tool name.\n\nAfter a JSON parsing error, split a large edit into smaller independent changes.\n"
+        "\nUse {discovery} only for the Cortex server's active tools and schemas. For external MCP tools, including code indexes, use the engine's tool list or search if offered. Read the tool's live description and schema and use the exact name advertised by the engine. Do not substitute the Cortex namespace or infer a tool name from a display title. If the code index offers no text search, search the task checkout with project_search (file contents) and project_glob (file names) where offered, otherwise with rg or grep through command_run where available. For other missing external tools, use authorized project reads where available. Do not guess a tool name.\n\nAfter a JSON parsing error, split a large edit into smaller independent changes.\n"
     ));
     if engine == EngineKind::Claude {
         text.push_str(CLAUDE_TOOL_NAMES);
@@ -324,6 +324,9 @@ pub(crate) fn compose(name: &str, stage: Option<&str>, engine: EngineKind) -> Co
         text.push_str("\nIn OpenCode Code Mode, use the tool's advertised name and argument schema. Use the Cortex tools under `tools.cortex`. If native Shell is declined, continue through the tools advertised for this session.\n");
         if tools.iter().any(|tool| tool["name"] == "project_read") {
             text.push_str("Use `tools.cortex.project_read` for file contents.\n");
+        }
+        if tools.iter().any(|tool| tool["name"] == "project_search") {
+            text.push_str("Use `tools.cortex.project_search` and `tools.cortex.project_glob` to search the project.\n");
         }
         if tools.iter().any(|tool| tool["name"] == "project_git") {
             text.push_str("Use `tools.cortex.project_git` for Git diagnostics.\n");

@@ -29,6 +29,8 @@ pub(super) fn supports(n: &str) -> bool {
             | "project_read"
             | "project_write"
             | "project_edit"
+            | "project_search"
+            | "project_glob"
             | "access_request"
             | "read_large_output"
     )
@@ -1107,6 +1109,100 @@ fn mime(b: &[u8]) -> Option<&'static str> {
         None
     }
 }
+/// Largest image `project_read` delivers (the engines' own per-image limit).
+pub(super) const IMAGE_LIMIT: usize = 5 * 1024 * 1024;
+/// Largest PDF whose text `project_read` extracts.
+const PDF_LIMIT: usize = 20 * 1024 * 1024;
+fn is_pdf(b: &[u8]) -> bool {
+    b.starts_with(b"%PDF-")
+}
+/// Text of a PDF through the host's `pdftotext` (bytes on stdin, no temporary
+/// file). `Err` carries the reason shown to the model.
+fn pdf_text(b: &[u8]) -> Result<String, &'static str> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("pdftotext")
+        .args(["-layout", "-nopgbrk", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "pdftotext is not installed on this host")?;
+    let mut stdin = child.stdin.take().ok_or("pdftotext did not start")?;
+    let data = b.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&data);
+    });
+    let mut stdout = child.stdout.take().ok_or("pdftotext did not start")?;
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = (&mut stdout).take(8 * 1024 * 1024).read_to_end(&mut out);
+        out
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let _ = writer.join();
+    let out = reader.join().unwrap_or_default();
+    match status {
+        Some(s) if s.success() => Ok(String::from_utf8_lossy(&out).into_owned()),
+        Some(_) => Err("pdftotext could not read this PDF (damaged or encrypted)"),
+        None => Err("pdftotext timed out"),
+    }
+}
+/// One page of numbered lines within a byte budget: (text, lines shown, total lines).
+fn page_lines(text: &str, start: usize, limit: usize, budget: usize, numbered: bool) -> (String, usize, usize) {
+    let total = text.lines().count();
+    let mut out = String::new();
+    let mut shown = 0;
+    for (n, line) in text.lines().enumerate().skip(start - 1).take(limit) {
+        let line: String = line.chars().take(2000).collect();
+        let row = if numbered { format!("{}\t{}\n", n + 1, line) } else { format!("{line}\n") };
+        if out.len() + row.len() > budget {
+            break;
+        }
+        out.push_str(&row);
+        shown += 1;
+    }
+    (out, shown, total)
+}
+/// The reply of a PDF read: its extracted text (never the bytes), with a note
+/// that the extraction is not the file and shows no page image.
+fn pdf_reply(args: &Value, mut meta: Value, b: &[u8], budget: usize) -> CoreResult<Value> {
+    if b.len() > PDF_LIMIT {
+        return Err(CoreError::Refused("file_too_large"));
+    }
+    meta["mime"] = json!("application/pdf");
+    let start = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(2000).clamp(1, 2000) as usize;
+    match pdf_text(b) {
+        Ok(t) => {
+            let (out, shown, total) = page_lines(&t, start, limit, budget, args["line_numbers"].as_bool().unwrap_or(true));
+            let next = if start - 1 + shown < total { json!(start + shown) } else { Value::Null };
+            meta["pdf_text"] = json!(true);
+            meta["note"] = json!("This is text extracted from the PDF (pdftotext), not the PDF itself: figures, scans and page layout are not visible to you. Follow next_offset for more.");
+            meta["content"] = json!(out);
+            meta["total_lines"] = json!(total);
+            meta["next_offset"] = next;
+        }
+        Err(reason) => {
+            meta["binary"] = json!(true);
+            meta["pdf_text"] = json!(false);
+            meta["note"] = json!(format!("The PDF text could not be extracted: {reason}. Only its identity is returned."));
+        }
+    }
+    Ok(crate::native_sources::reply(meta))
+}
 /// One regular file read, bracketed by an exact channel and checkout binding.
 pub(super) struct ProjectRead {
     pub(super) authority: Identity,
@@ -1555,7 +1651,8 @@ fn read_streamed(
     if !m.is_file() {
         return Err(CoreError::Refused("regular_unlinked_file_required"));
     }
-    if mime(&stream::head(&file)?).is_some() {
+    let head = stream::head(&file)?;
+    if mime(&head).is_some() || is_pdf(&head) {
         return Ok(None);
     }
     let identity = file_identity(&m);
@@ -1633,7 +1730,7 @@ fn render_file_read(
     let limit = args["limit"].as_u64().unwrap_or(2000) as usize;
     let mut meta = json!({"path":path,"sha256":hash,"size_bytes":b.len()});
     if let Some(mime) = mime(b) {
-        if b.len() > 10 * 1024 * 1024 {
+        if b.len() > IMAGE_LIMIT {
             return Err(CoreError::Refused("file_too_large"));
         }
         meta["mime"] = json!(mime);
@@ -1657,6 +1754,22 @@ fn render_file_read(
         let mut r = crate::native_sources::reply(meta);
         r["content"].as_array_mut().unwrap().push(json!({"type":"image","mimeType":mime,"data":base64::engine::general_purpose::STANDARD.encode(b)}));
         return Ok(r);
+    }
+    if is_pdf(b) {
+        let mut reply = pdf_reply(args, meta, b, page_budget(batched, path))?;
+        // The extraction is not the file: coverage is identity-only, as for any binary.
+        save_verified_coverage(
+            store,
+            i,
+            c,
+            path,
+            &json!({"sha256":hash,"lines":[],"complete":true,"content":"binary","file_identity":identity}),
+            binding,
+            &verify,
+        )?;
+        reply["structuredContent"]["read_coverage_complete"] = json!(true);
+        reply["content"] = json!([{"type":"text","text":reply["structuredContent"].to_string()}]);
+        return Ok(reply);
     }
     // Bytes with no text to show (not UTF-8, or containing NUL) are returned by
     // identity only. That read is hash-bound coverage for a write precondition,
@@ -3082,6 +3195,43 @@ mod long_line_tests {
     /// read recorded nothing), and batched pages over the inline bound were not
     /// recorded although the read claimed coverage, so reviews looped on
     /// `review_file_coverage_required`.
+    /// An image is delivered as an image block from a project path and from an
+    /// absolute host path; one above the limit is refused; a PDF returns text or
+    /// a clear note, never raw bytes.
+    #[test]
+    fn images_and_pdfs_are_delivered_within_the_size_limit() {
+        let (f, store, i, c) = reviewer();
+        let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &[0u8; 64]].concat();
+        let jpeg = [&[255u8, 216, 255][..], &[0u8; 32]].concat();
+        let huge = [b"\x89PNG\r\n\x1a\n".as_slice(), &vec![0u8; IMAGE_LIMIT]].concat();
+        fs::write(f.0.join("shot.png"), &png).unwrap();
+        fs::write(f.0.join("photo.jpg"), &jpeg).unwrap();
+        fs::write(f.0.join("huge.png"), &huge).unwrap();
+        fs::write(f.0.join("doc.pdf"), b"%PDF-1.4\n1 0 obj<<>>endobj\n").unwrap();
+        for name in ["shot.png", "photo.jpg"] {
+            let direct = read(&store, &i, &c, &json!({"path":name}), false).unwrap();
+            let block = direct["content"].as_array().unwrap().iter().find(|b| b["type"] == "image").unwrap().clone();
+            assert!(block["mimeType"].as_str().unwrap().starts_with("image/"));
+            // The absolute host route returns the same block.
+            let host = host_read(&json!({"path":f.0.join(name)})).unwrap();
+            assert!(host["content"].as_array().unwrap().iter().any(|b| b == &block), "{name}");
+            assert_eq!(host["structuredContent"]["host"], true);
+        }
+        let err = read(&store, &i, &c, &json!({"path":"huge.png"}), false).unwrap_err();
+        assert_eq!(err.code(), "file_too_large");
+        let err = host_read(&json!({"path":f.0.join("huge.png")})).unwrap_err();
+        assert_eq!(err.code(), "file_too_large");
+        for reply in [
+            read(&store, &i, &c, &json!({"path":"doc.pdf"}), false).unwrap(),
+            host_read(&json!({"path":f.0.join("doc.pdf")})).unwrap(),
+        ] {
+            let v = &reply["structuredContent"];
+            assert_eq!(v["mime"], "application/pdf");
+            assert!(v["note"].as_str().unwrap().contains("PDF"));
+            assert!(reply["content"].as_array().unwrap().iter().all(|b| b["type"] == "text"));
+        }
+    }
+
     #[test]
     fn binary_image_and_batched_reads_record_only_what_they_returned() {
         let (f, store, i, c) = reviewer();
@@ -3443,29 +3593,32 @@ fn host_read(args: &Value) -> CoreResult<Value> {
     File::open(&real)?
         .take(64 * 1024 * 1024)
         .read_to_end(&mut data)?;
+    let hash = digest(&data);
+    if let Some(mime) = mime(&data) {
+        if data.len() > IMAGE_LIMIT {
+            return Err(CoreError::Refused("file_too_large"));
+        }
+        let mut r = crate::native_sources::reply(
+            json!({"path":path,"host":true,"mime":mime,"sha256":hash,"size_bytes":data.len()}),
+        );
+        r["content"].as_array_mut().unwrap().push(json!({"type":"image","mimeType":mime,"data":base64::engine::general_purpose::STANDARD.encode(&data)}));
+        return Ok(r);
+    }
+    if is_pdf(&data) {
+        return pdf_reply(
+            args,
+            json!({"path":path,"host":true,"sha256":hash,"size_bytes":data.len()}),
+            &data,
+            20000,
+        );
+    }
     let Ok(text_data) = String::from_utf8(data.clone()) else {
         return Ok(crate::native_sources::reply(
-            json!({"path":path,"host":true,"binary":true,"size_bytes":data.len(),"sha256":digest(&data)}),
+            json!({"path":path,"host":true,"binary":true,"size_bytes":data.len(),"sha256":hash}),
         ));
     };
     let numbered = args["line_numbers"].as_bool().unwrap_or(true);
-    let lines: Vec<&str> = text_data.lines().collect();
-    let total = lines.len();
-    let mut out = String::new();
-    let mut shown = 0;
-    for (n, line) in lines.iter().enumerate().skip(start - 1).take(limit) {
-        let line: String = line.chars().take(2000).collect();
-        let row = if numbered {
-            format!("{}\t{}\n", n + 1, line)
-        } else {
-            format!("{line}\n")
-        };
-        if out.len() + row.len() > 20000 {
-            break;
-        }
-        out.push_str(&row);
-        shown += 1;
-    }
+    let (out, shown, total) = page_lines(&text_data, start, limit, 20000, numbered);
     let next = if start - 1 + shown < total {
         json!(start + shown)
     } else {
@@ -3531,6 +3684,9 @@ pub(super) fn execute_bound(
     } else {
         None
     };
+    if crate::native_search::is_search(name) {
+        return crate::native_search::run(root, name, args);
+    }
     if name == "project_read" {
         if args["path"].as_str().is_some_and(|p| p.starts_with('/')) {
             return host_read(args);

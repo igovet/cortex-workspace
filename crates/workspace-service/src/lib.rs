@@ -86,6 +86,7 @@ mod native_check_audit;
 pub mod native_preflight;
 mod native_project;
 mod native_project_ops;
+mod native_search;
 mod native_publication_language;
 mod native_recovery;
 mod native_related;

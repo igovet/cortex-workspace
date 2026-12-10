@@ -96,9 +96,10 @@ task-stop and outward notification tools from the model's context;
 relay and the owner-registered external servers attached to that channel);
 `plugins` and `skills` are empty; hooks and auto-memory are off. A managed task
 session also loses native `Read` (it reads through the gateway's `project_read`);
-side-chat and assistant sessions have no gateway and keep it. Native `Grep`,
-`Glob`, `WebFetch` and `WebSearch` remain (the catalogue has no search or fetch
-tool). Claude Code reads and searches
+side-chat and assistant sessions have no gateway and keep it. It also loses
+native `Grep` and `Glob` (it searches through the gateway's `project_search` and
+`project_glob`; auxiliary sessions keep them). `WebFetch` and `WebSearch`
+remain (the catalogue has no fetch tool). Claude Code reads and searches
 inside the project without asking. Cortex supplies four project-root `ask` rules:
 `Read(./.cortex/**)`, `Read(./.cortex-dev/**)`,
 `Read(./.cortex-dev-owner.json)` and `Read(./.cortex-workspace-dev.json)`, so a
@@ -246,7 +247,8 @@ that list. Cortex's launch configuration therefore sets:
 | `shell` | `deny` | not offered; commands use `command_run`, like Claude (`Bash` removed) and Codex (`shell_tool` off). A `shell` request that still arrives is refused (`native_shell`) in every mode |
 | `cortex_*` and each attached external server's `<server>_*` (reached inside `execute`) | `allow` | no card; the gateway or relay re-checks channel, role, stage and arguments in the call, as for `mcp__cortex__*` in Claude. A consultant gets no external server |
 | `read`, `edit`, `write`, `patch` | `deny` | not offered; file reads and writes go through the gateway's `project_read`, `project_write` and `project_edit` (channel-verified, path-checked and recorded), like Claude's `Edit`/`Write` (and, in a task session, `Read`). Code Mode reaches them as `tools.cortex.project_write(...)` (observed with a stdio MCP server named `cortex`) |
-| `glob`, `grep`, `webfetch`, `websearch`, `external_directory` | `ask` | the Cortex catalogue has no search or fetch tool, so these stay native: the request reaches `classify` with its real kind (`search`, `fetch`; `websearch` is treated as `fetch`) and the declared paths, so the table above applies unchanged (search inside the project allowed, outside the project asked) |
+| `glob`, `grep` | `deny` | not offered; searches go through the gateway's `project_search` and `project_glob` (path-checked by the same table below; Code Mode reaches them as `tools.cortex.project_search(...)`) |
+| `webfetch`, `websearch`, `external_directory` | `ask` | the Cortex catalogue has no fetch tool, so these stay native: the request reaches `classify` with its real kind (`fetch`; `websearch` is treated as `fetch`) and the declared paths, so the table above applies unchanged |
 | `opencode_*` (session move, worktrees), automation, media generation, everything else | default `deny` | not offered |
 
 A Code Mode script that still raises a request is its own `fetch`; it is decided
@@ -431,11 +433,36 @@ all of its segments were returned in order from its first character; a segment
 that starts past what was already returned adds nothing. Only the per-line count
 of characters returned is stored, never text. UTF-8 regular files
 return text and a SHA-256 that identifies the bytes read. A supported image (PNG,
-JPEG, GIF or WEBP, sniffed by content, not extension), up to a 10 MiB cap,
+JPEG, GIF or WEBP, sniffed by content, not extension), up to a 5 MiB cap (the
+engines' own per-image limit; no downscaling),
 returns a real MCP `image` content block plus its SHA-256, byte size, MIME type
-and path as text (`gateway_image_too_large` above the cap). Any other non-UTF-8
+and path as text (`file_too_large` above the cap). The same holds for an image at
+an absolute host path, which the runtime admits by the access-mode table below
+(Guarded asks outside the project) and records like any other host read; such a
+read records no coverage. A PDF (by content, up to 20 MiB) returns its text
+extracted with the host's `pdftotext` and a note that it is an extraction: the
+engines accept no PDF inside an MCP tool result (the Claude adapter forwards
+only text and image blocks), so page images and figures are not delivered. When
+`pdftotext` is missing or the PDF is damaged the note says so and only identity
+is returned. Any other non-UTF-8
 regular file returns only its SHA-256, byte size and `binary: true`. A text file
 above 16 MB is refused (`gateway_file_too_large`).
+
+`project_search` searches file contents (a Rust regular expression or, with
+`literal`, plain text; `glob`, `ignore_case`, `context_lines` up to 5 and
+`max_results` up to 1000 refine it) and `project_glob` lists file names by glob
+(`*`, `**`, `?`, `[abc]`, `{a,b}`). Both are offered to every role that has
+`project_read`, coordinators included, and replace the native search tools of
+every engine (Claude `Grep`/`Glob` and OpenCode `grep`/`glob` are denied; Codex
+has none). They search the files Git reports as tracked or untracked and not
+ignored (outside a Git tree a plain walk skips `.git`, `node_modules` and
+`target`), skip binary files, files above 4 MiB and symbolic links, never search
+Cortex private state, Git control files or credential files, and cap output at
+about 20,000 bytes (`truncated: true`). A `path` inside the project needs no
+decision; an absolute path is decided by the same table as an absolute
+`project_read` (Guarded asks, Development and Auto allow; one
+`NATIVE_PROTECTED_PATH_DECIDED` event each). Neither records read coverage nor
+authorizes a write.
 
 Read coverage is kept per channel. Ranges of completely returned lines accumulate
 across pages only while the file's digest is unchanged. Only digests and line
