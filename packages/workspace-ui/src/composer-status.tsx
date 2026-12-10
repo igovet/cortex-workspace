@@ -48,15 +48,15 @@ export function ComposerStatus(props: ComposerStatusProps) {
   const popId = createUniqueId();
   const objective = () => props.objective ? sentenceCase(props.objective) : undefined;
   const lead = () => <>
-    <span class="mc-status-dot" data-tone={props.tone} aria-hidden="true" />
+    <Show when={props.tone === "paused"} fallback={<span class="mc-status-dot" data-tone={props.tone} aria-hidden="true" />}><I n="pause" s={14} class="mc-status-pause" /></Show>
     {/* Remounted on a change of words, so the new ones fade in. */}
-    <Show when={`${props.who}\u0000${props.what}`} keyed>{_key => <span class="mc-status-words">
+    <Show when={`${props.who}\u0000${props.what}`} keyed>{_key => <span class="mc-status-words" data-tooltip-cut="">
       <span class="mc-status-who">{props.who}</span><span class="mc-status-sep" aria-hidden="true"> · </span><span class="mc-status-what">{props.what}</span>
     </span>}</Show>
     <Show when={props.time}><span class="mc-status-time tnum">{props.time}</span></Show>
   </>;
   const sheet = () => !!props.phone && !!objective();
-  return <div class={`mc-status${props.class ? ` ${props.class}` : ""}`} data-tone={props.tone} role="group" aria-label={props.label ?? "Status"}>
+  return <div class={`mc-status${props.class ? ` ${props.class}` : ""}`} data-tone={props.tone}><div class="mc-status-pill" role="group" aria-label={props.label ?? "Status"}>
     <Show when={props.onLead || sheet()} fallback={<div class="mc-status-lead" role="status" tabindex={objective() ? 0 : undefined} data-tooltip={objective()}>{lead()}</div>}>
       <button type="button" class="mc-status-lead" aria-label={props.leadLabel ?? `${props.who}, ${props.what}`} data-tooltip={sheet() ? undefined : objective()}
         popovertarget={sheet() ? popId : undefined} aria-haspopup={sheet() ? "dialog" : undefined}
@@ -67,5 +67,5 @@ export function ComposerStatus(props: ComposerStatusProps) {
       <Show when={props.onLead}><button type="button" class="btn btn-line btn-sm" onClick={e => { (e.currentTarget.closest("[popover]") as HTMLElement | null)?.hidePopover?.(); props.onLead?.(e.currentTarget); }}>Open activity</button></Show>
     </Pop></Show>
     <Show when={props.counters}><div class="mc-status-counters">{props.counters}</div></Show>
-  </div>;
+  </div></div>;
 }

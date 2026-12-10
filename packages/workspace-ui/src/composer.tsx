@@ -6,7 +6,7 @@ import { capabilityOf, effortLabel, FEATURES, machineDefaults, machineEffort, mo
 import { attachmentBytes, attachmentFile, attachmentName, attachmentPreview, attachmentRef, exceedsTextLimit, keepBytes, PASTE_ATTACH_CHARS, pastedText, pastedTextFile, prepareTextSubmission, readAttachments, sizeLabel, textAttachmentNote, textAtSelection, wireAttachments } from "./attachments";
 import { autoGrow } from "./autogrow";
 import "./composer.css";
-import { answerInputCopy, workspaceCopy } from "./copy";
+import { answerInputCopy, UI_LOCALE, workspaceCopy } from "./copy";
 import { useWs } from "./ctx";
 import { setDragPreview } from "./drag-preview";
 import { REQUESTING, RequestStatus } from "./request-feedback";
@@ -579,7 +579,7 @@ export function MessageComposer(props: MessageComposerProps) {
   // Only an empty, closed writing area shows the reason as its placeholder. A retained draft must remain readable.
   const fieldId = props.inputId ?? createUniqueId();
   const offId = createUniqueId();
-  const answerTools = props.questionTools ? answerInputCopy(navigator.language) : undefined;
+  const answerTools = props.questionTools ? answerInputCopy(UI_LOCALE) : undefined;
   const offWithDraft = () => !!off() && props.text.length > 0;
   const said = () => off() ? (offWithDraft() ? offId : fieldId) : undefined;
   const append = (spoken: string) => props.onText(props.text.trim() ? `${props.text.trimEnd()} ${spoken}` : spoken);
@@ -740,7 +740,7 @@ export function MessageComposer(props: MessageComposerProps) {
     <CBar>
       <Show when={props.send?.text}>{sendControl()}</Show>
       <div class="mc-tools">
-        <AttachButton a={props.files} icon="plus" label={answerTools?.attach} disabled={off() ?? props.attachOff} describedBy={said()} />
+        <AttachButton a={props.files} icon="clip" label={answerTools?.attach} disabled={off() ?? props.attachOff} describedBy={said()} />
         <MicButton mic={props.mic} label={answerTools?.voice} disabled={off() ?? props.voiceOff} describedBy={said()} />
       </div>
       {props.route}

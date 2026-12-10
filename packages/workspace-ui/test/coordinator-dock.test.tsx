@@ -86,7 +86,33 @@ it("bounds the queue and keeps the status to one line in the stylesheet", () => 
   const css = readFileSync(join(__dirname, "..", "src", "conversation.css"), "utf8");
   expect(css).toMatch(/\.task-conversation \.dock \.queue \{[^}]*max-height: 148px;[^}]*overflow: hidden auto;/);
   const status = readFileSync(join(__dirname, "..", "src", "composer-status.css"), "utf8");
-  expect(status).toMatch(/\.mc-status \{[^}]*display: flex;[^}]*align-items: center;/);
+  expect(status).toMatch(/\.mc-status-pill \{[^}]*display: inline-flex;[^}]*align-items: center;[^}]*white-space: nowrap;/);
   expect(status).toMatch(/\.mc-status-words \{[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/);
-  expect(status).toMatch(/\.mc-status-lead \{[^}]*flex: 1 1 auto;[^}]*min-width: 0;/);
+  expect(status).toMatch(/\.mc-status-lead \{[^}]*flex: 0 1 auto;[^}]*min-width: 0;/);
+});
+
+it("draws the approved composer: attach, voice and the model chip on the left, one primary button on the right, nothing between capsule and card", async () => {
+  await mount(world([worker({ now: "Editing the header" })]));
+  const s = surface()!;
+  const bar = s.querySelector(".c-bar")!;
+  const tools = [...bar.querySelectorAll(".mc-tools > .ib")];
+  expect(tools.map(t => t.getAttribute("aria-label"))).toEqual(["Attach files", "Voice input"]);
+  expect(tools.map(t => t.querySelector(".i")?.className)).toEqual([expect.stringContaining("i-clip"), expect.stringContaining("i-mic")]);
+  expect(bar.querySelector(".c-route-combined > .sel")).not.toBeNull();
+  expect(bar.querySelectorAll(".mc-send")).toHaveLength(1);
+  expect(before(bar.querySelector(".mc-tools")!, bar.querySelector(".c-route")!)).toBe(true);
+  expect(before(bar.querySelector(".c-route")!, bar.querySelector(".c-end")!)).toBe(true);
+  // The capsule is a pill inside its wrapper, followed directly by the card: no stray element stands between them.
+  const wrap = s.parentElement!.querySelector(".mc-status")!;
+  expect(wrap.querySelector(":scope > .mc-status-pill")).not.toBeNull();
+  expect(wrap.nextElementSibling).toBe(s);
+  // A strip that has nothing to show is not drawn at all.
+  for (const strip of s.querySelectorAll(".ws-atts, .micbar")) expect(strip.textContent).not.toBe("");
+});
+
+it("keeps the composer's own stylesheet to the approved sizes", () => {
+  const css = readFileSync(join(__dirname, "..", "src", "composer.css"), "utf8");
+  expect(css).toMatch(/\.composer\.mc\.mc-chat \{[^}]*padding: 12px 14px 10px;[^}]*border: 1px solid var\(--line-strong\)/);
+  expect(css).toMatch(/\.mc-send \{[^}]*width: 32px; height: 32px;[^}]*border-radius: 50%/);
+  expect(css).toMatch(/\.mc-tools \.i \{ width: 18px; height: 18px; \}/);
 });

@@ -51,7 +51,7 @@ describe("interface rules", () => {
     expect(hits(/[Ѐ-ӿ]/).filter(line => !allowed.has(line))).toEqual([]);
     expect(JSON.stringify(HELP)).not.toMatch(/[Ѐ-ӿ]/);
     expect(workingBranchCopy("en-US").label).toBe("Working branch");
-    expect(workingBranchCopy("ru-RU").label).toBe("Рабочая ветка");
+    expect(workingBranchCopy("ru-RU").label).toBe("Working branch");
     for (const locale of ["en-US", "ru-RU", "ru"]) {
       expect(workspaceCopy("questionRecommended", locale)).toBe("Recommended");
       expect(workspaceCopy("reviewGoalNotMet", locale)).toBe("Stage approved, goal not met");

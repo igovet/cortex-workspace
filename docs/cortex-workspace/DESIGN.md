@@ -171,11 +171,39 @@ Where delivery is a choice (task messages), it sits beside the plane as one Queu
 
 Owner-approved on 2026-12-10 for the webview; the native app is unchanged. One component draws every chat input (`MessageComposer` in `composer.tsx`, styles in `composer.css`, the capsule in `composer-status.tsx` and `composer-status.css`): the task conversation, the worker side chat, the side chat, Auto configuration and New task.
 
-- **Status capsule above the card.** A detached one-line pill: the shared pulse dot, who, what, elapsed time, and on the right the plan and team counters with icons, each a button. The dot pulses only while something works; waiting, answered, paused and external waits are still, an error is red. Words crossfade over `--motion-base`; reduced motion shows the final state. The objective is never in the row: hover or focus shows it as a tooltip, a tap on a phone opens it in a popover, and an all-capitals objective is shown in sentence case.
-- **One card.** 16 px radius, `--elev-1`, the soft focus ring, 15 px text, attachment chips above the text, a field that grows to a bounded height and then scrolls. Dropping a file on the card shows a dashed drop overlay where attachments are supported.
-- **One primary button.** Running with an empty field: Stop (square). Text present: Send (arrow up, named for its consequence). Paused with an empty field: a labelled Resume (icon and text). Everything else about the buttons, their keys and their rules is unchanged: sending while paused still resumes.
-- **Hints are placeholders.** The line above the field is gone: paused reads "Write what changed — the task continues", a worker chat "Message Frontend dev…". What a button does stays in its description (tooltip and accessible description); consequences that need to be read before sending (reopening a task, clearing an acceptance) keep their line.
-- **Phone.** Controls and the capsule are 48 px high; the capsule shows the dot and a short state label; the page already ends at the on-screen keyboard (`visualViewport`), so the card stays above it.
+- **Status capsule above the card.** A detached pill, one line, shrink-wrapped and left-aligned with a 12 px inset (`.mc-status` measures the width, `.mc-status-pill` is the pill: raised surface, hairline border, full radius, 13 px text, 4 px by 12 px padding). Inside: the 7 px pulse dot in the state colour, then "Who · state words · elapsed" (sentence case, the worker or coordinator first), a muted middle dot, and the counters as icon plus number: a list-check icon with "0/3" for the plan, a users icon with "1 of 165" for the team, each a button with no box of its own and no label. A paused task shows a pause icon and "Paused · last step: <who>"; a worker chat reads "Only <worker> · the task keeps running". The dot pulses only while something works. When the pill is narrow the elapsed time goes first, then the who; the words stay readable in full on hover. The pill is the only box above the card: nothing else stands between them.
+- **One card.** 16 px radius, a 1 px strong hairline, `--elev-1`, the soft focus ring, padding 12 px 14 px 10 px, a 15 px field with a muted placeholder that grows to a bounded height and then scrolls. Attachment, queue and effect rows take no room while empty. Dropping a file on the card shows a dashed overlay where attachments are supported.
+- **The bar.** 10 px under the field, 10 px gaps, 13 px secondary text. At the start: a paperclip (attach) and a microphone (voice), both 18 px line icons in 32 px round buttons, then the model and effort as one quiet pill chip (hairline border, full radius, 2 px by 10 px padding, 12 px text, for example "Opus 5.5 · Medium", and in a worker chat a second chip "Next step"). A flexible space, then at the end one primary button, 32 px and round: Stop (square) while it runs and the field is empty, Send (arrow up) with text, and a compact "Resume" pill (32 px high, 12 px of side padding, 13 px text) while paused with an empty field. The Queue toggle and the draft trash, where they apply, are quiet 32 px round buttons before it.
+- **Touch targets.** On a phone the visuals stay the same size; every control gets a 44 to 48 px target through an invisible padding on the control, so neighbouring targets meet and never grow the bar.
+- **Hints are placeholders.** The line above the field is gone: paused reads "Write what changed - the task continues", a worker chat "Message Frontend dev...". What a button does stays in its description (tooltip and accessible description); consequences that need to be read before sending (reopening a task, clearing an acceptance) keep their line.
+
+### New task and forms (web)
+
+New task is one responsive form (`.nt-top`, `.nt-scopes`, `.nt-foot` in `forms.css`). The kind switch (Task, Sprint) comes first, then the project, sprint and profile pickers, then the optional title, the composer and the workspace card. When the page is narrower than 560 px the switch fills the row in two equal halves and every picker is full width, one under another; on a wider page they share one row. The footer holds the hint and the actions: Save draft (secondary) and Start now (primary), side by side with the hint on a wide page and stacked under it, equal halves, on a narrow one. The area under the composer has no empty band: an empty request-status row takes no height. The workspace facts (folder, branch) read as label over value in a narrow card. Branch pickers and branch names use the interface font; only paths, ids, code and diffs use the mono font.
+
+### Language
+
+The interface is English on every device. No screen reads `navigator.language`, and the helpers that once switched copy by locale (`workingBranchCopy`, `answerInputCopy`) return English for every locale. What people and models wrote is shown as written.
+
+## Control scale (2026-12-10)
+
+One scale of sizes applies to every control; the tokens are in `forms.css` and the mockup stylesheet.
+
+| | Desktop | Phone shell |
+| --- | --- | --- |
+| Control height | `--ctl-dense` 28 px (dense row, toolbar), `--ctl-form` 32 px (form, dialog, settings page, composer) | `--ctl-dense` 40 px, `--ctl-form` 44 px; a primary footer button 44 px |
+| Radius | control 6, menu 8, card 10, dialog 14, composer 16, pill 999 | control 10, menu 12, card 14, dialog 14, composer 20, pill 999 |
+| Type | 12 caption, 13 control, 14 body, 15 content | page title 24/700, section 20/600, row title 16/600, body 16, secondary 14, caption 12 (never 11) |
+| Icons | 14 inline, 16 in a button, 18 in a toolbar or the composer, 20 in a header | same, 20 in buttons, 24 in the header |
+| Touch target | - | 44 px minimum for anything pressable, by height or an invisible pad |
+
+- A settings page has one control height. Buttons, pickers, inputs, selects, segmented choices and icon buttons are 32 px on a desktop; the profile bar above them uses the same size and, in a sheet-sized window, scrolls with the page instead of being pinned (the pinned head is one row).
+- Settings pages share one column of at most 920 px.
+- Segmented choices have equal-width segments and fill their row on a narrow page. A switch always stands at the end of its row with its name and description at the start, at every width.
+- A disabled secondary button is dimmer and loses its strong border; a disabled primary keeps its shape.
+- A question's answer field has no resize grip. Its attach and voice buttons are the composer's round buttons.
+- Menus and dialogs on a desktop open with a short keyframe fade and rise (120 to 200 ms, decelerating) and close at once. They use no `@starting-style`, no discrete `display` or `overlay` transitions and no view transitions: WebKitGTK implements them unevenly, and the desktop shell does not rely on them.
+- On a narrow window (sheet UI) Auto configuration is a bottom sheet, and a task's "..." button opens the task's own menu; the tabs and workspace commands have their own button beside it.
 
 ## Editing text
 
@@ -193,7 +221,7 @@ One row-level size applies to every control in a row. Buttons, icon buttons, sel
 | Standard toolbar or input row | 28 px | 13/18 px, weight 500 | 10 px / 16 px |
 | Composer, dialog and form-action row | 32 px | 13/18 px, weight 500 | 10 px / 16 px |
 
-These sizes hold at every window width and with every pointer: a phone-width pane gets the same compact controls as the desktop, never enlarged touch-size ones (owner decision, 2026-11-10). A narrow pane may move controls to another row; it never makes them bigger.
+These sizes hold at every window width and with every pointer: a phone-width pane gets the same compact controls as the desktop, never enlarged touch-size ones (owner decision, 2026-11-10). The phone shell (the Android app) is the exception: it takes the phone column of the control scale above, with touch-size controls. A narrow pane may move controls to another row; it never makes them bigger.
 
 - No compact button beside a regular one, and no round control beside rectangular neighbours.
 - Icon-only controls are square. A help button (`?`) has a fill and an edge like its neighbours; in a bar it is a square control of the bar's height beside them. The gap between text and icon is 6 px. Primary, line, plain and danger differ only in colour and border. The border is always 1 px, and hover, focus, selected and busy states never change geometry.

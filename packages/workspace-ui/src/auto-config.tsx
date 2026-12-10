@@ -326,7 +326,7 @@ export function AutoConfig() {
   const ws = useWs();
   const port = () => ws.store.settingsAssistant;
   return <Show when={port()}>{p => <AutoConfigPanel port={p()} place={() => ws.panels.autoConfig()} setPlace={place => ws.panels.setAutoConfig(place)}
-    phone={ws.shell.kind === "phone"}
+    phone={ws.shell.kind === "phone" || !!ws.compactControls?.()}
     off={() => ws.machine().connection === "connected" ? ws.gate("save_surface") : `${ws.machine().name} is offline, so nothing can be configured`}
     profileNames={() => ws.machine().config.profiles.map(x => x.name)} models={() => autoModelGroups(ws.machine())} />}</Show>;
 }

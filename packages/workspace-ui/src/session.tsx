@@ -274,7 +274,7 @@ function PlanMenu(props: { m: SessionModel }) {
   createEffect(on(() => props.m.planRevision, () => setDetail(undefined), { defer: true }));
   return <>
     <button type="button" ref={trigger} class="btn btn-sm ws-plan-fab" popovertarget={menu()} aria-haspopup="dialog" aria-label={summary()} data-tooltip={summary()}>
-      <I n="list" s={14} /><span class="ws-plan-fab-label">Plan</span><span class="tnum ws-plan-fab-count">{props.m.planDone}/{props.m.planTotal}</span>
+      <I n="list-check" s={14} /><span class="ws-plan-fab-label">Plan</span><span class="tnum ws-plan-fab-count">{props.m.planDone}/{props.m.planTotal}</span>
     </button>
     <Pop lazy id={menu()} class="pop-up ws-plan-pop" align="up" label="Task plan">
       <div class="wt-h"><I n="list" s={14} class="faint" />Plan r{props.m.planRevision}<span class="r tnum">{props.m.planDone} of {props.m.planTotal} done</span></div>
@@ -382,7 +382,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
   const hasWorkers = () => ids().length > 0;
   const hasPlan = () => props.m.planRevision !== undefined && props.m.planTotal > 0;
   const menuLabel = () => hasWorkers() ? "All workers" : "Task plan";
-  const menuIcon = () => hasWorkers() ? "users" : "list";
+  const menuIcon = () => hasWorkers() ? "users" : "list-check";
   const [stopping, setStopping] = createSignal<{ worker: Worker; item: Activity } | null>(null);
   const runningCommand = (w: Worker) => w.status === "working" ? w.activity.find(a => a.command?.state === "running") : undefined;
   const pick = (id: string, el: Element) => { closePop(el); props.onPick(id); };
@@ -402,7 +402,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
     }
     const who = planning() ? "Planner" : "Coordinator", c = stateChip(props.m);
     if (isAnswered(props.m.view.task)) return { tone: "answered", who, what: ANSWERED_TEXT };
-    if (props.m.view.task.status === "paused") return { tone: "paused", who, what: "paused" };
+    if (props.m.view.task.status === "paused") return { tone: "paused", who: "Paused", what: `last step: ${w ? workerLabel(w) : who}` };
     if (c.tone === "st-bad") return { tone: "error", who, what: stateWords(c.text) };
     if (c.tone === "st-run") return { tone: "working", who, what: planning() ? "planning" : "working" };
     if (c.tone === "st-warn") return { tone: "waiting", who, what: stateWords(c.next ? `${c.text}, ${c.next.toLowerCase()}` : c.text) };
@@ -419,7 +419,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
     </button></Show>
   </>;
   return <Show when={status() || hasWorkers() || hasPlan()}>
-    <Show when={status()} fallback={<div class="mc-status" role="group" aria-label={hasWorkers() ? "Workers now" : "Plan controls"}><div class="mc-status-counters">{counters()}</div></div>}>{st =>
+    <Show when={status()} fallback={<div class="mc-status"><div class="mc-status-pill" role="group" aria-label={hasWorkers() ? "Workers now" : "Plan controls"}><div class="mc-status-counters">{counters()}</div></div></div>}>{st =>
       <ComposerStatus {...st()} phone={phone()} label={hasWorkers() ? "Workers now" : "Plan controls"} counters={counters()} />}</Show>
     <Show when={planning()}><Pop lazy id={menu()} class="pop-up ws-team-pop" align="right" label={menuLabel()}>
       <div class="wt-h"><I n={menuIcon()} s={14} class="faint" />{hasWorkers() ? "Workers" : "Task plan"}<span class="r">{where()}<Show when={props.m.view.task.checkout.branch}>, <span class="mono">{props.m.view.task.checkout.branch}</span></Show></span></div>

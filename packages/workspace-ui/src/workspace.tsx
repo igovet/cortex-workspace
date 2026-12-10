@@ -68,6 +68,7 @@ import "./phone.css";
 import "./page-surfaces.css";
 import "./review-surfaces.css";
 import "./polish.css";
+import "./forms.css";
 import type { TerminalPort } from "./terminal-client";
 import { closeTopLayer, pushLayer, useHistoryBack } from "./back-stack";
 import { transformDuration } from "./sheet-motion";

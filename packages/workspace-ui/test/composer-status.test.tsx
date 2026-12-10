@@ -48,3 +48,13 @@ describe("composer status capsule", () => {
     expect(h.querySelector(".mc-status-words")).not.toBe(before);
   });
 });
+
+describe("composer status capsule shape", () => {
+  it("is one pill inside a measuring wrapper and shows a pause icon instead of a dot when paused", () => {
+    const h = mount(() => <ComposerStatus tone="paused" who="Paused" what="last step: Reviewer" />);
+    expect(h.querySelector(".mc-status > .mc-status-pill")).not.toBeNull();
+    expect(h.querySelector(".mc-status-dot")).toBeNull();
+    expect(h.querySelector(".mc-status-pause")).not.toBeNull();
+    expect(h.querySelector(".mc-status-words")?.textContent).toBe("Paused \u00b7 last step: Reviewer");
+  });
+});

@@ -101,7 +101,7 @@ it.each([1, 2])("binds a delayed transcript to its own answer in a %i-question f
   const index = count - 1, panel = panels[index];
   const keys = [...panel.querySelectorAll<HTMLButtonElement>(".mc-tools > button")];
   expect(keys.map(key => key.getAttribute("aria-label"))).toEqual(["Attach files", "Voice input"]);
-  expect(keys.map(key => key.querySelector("i, .i")?.className)).toEqual([expect.stringContaining("i-plus"), expect.stringContaining("i-mic")]);
+  expect(keys.map(key => key.querySelector("i, .i")?.className)).toEqual([expect.stringContaining("i-clip"), expect.stringContaining("i-mic")]);
   for (const [i, field] of fields.entries()) { field.value = `draft ${i}`; field.dispatchEvent(new Event("input", { bubbles: true })); }
   fields[0].focus();
   if (count > 1) fields[1].focus(); else fields[0].blur();
@@ -143,12 +143,12 @@ it("cancels the answer's local recording on disconnect and ignores its late star
   expect(port.commands).toHaveLength(0);
 });
 
-it("keeps unavailable dictation visible and gives the answer tools device-local accessible names", async () => {
+it("keeps unavailable dictation visible and gives the answer tools English accessible names on every device", async () => {
   await openQuestions(1);
   const mic = document.querySelector(".dc-answer [data-voice-input]")!;
   expect(mic.getAttribute("aria-disabled")).toBe("true");
   expect(mic.getAttribute("data-why")).toMatch(/voice input/i);
-  expect(answerInputCopy("ru-RU")).toEqual({ attach: "Прикрепить файлы", voice: "Голосовой ввод" });
+  expect(answerInputCopy("ru-RU")).toEqual({ attach: "Attach files", voice: "Voice input" });
 });
 
 it("keeps both drafts intact after cancelling one recording and after a microphone refusal", async () => {

@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, useContext } from "solid-js";
 import { Portal } from "solid-js/web";
 import { capabilityOf, effectiveCeiling, effectiveProfile, FEATURES, machineDefaults, machineEffort, profileForNewWork, resolveEffort, routingFor, type CommandReceipt, type SprintRunMode, type TaskSettings } from "@cortex/workspace-domain";
-import { workingBranchCopy } from "./copy";
+import { UI_LOCALE, workingBranchCopy } from "./copy";
 import { createAttachments, createDictation, MessageComposer, RouteBar } from "./composer";
 import { useWs } from "./ctx";
 import { createRequestFeedback, RequestStatus } from "./request-feedback";
@@ -10,7 +10,6 @@ import { FieldEdit } from "./field-edit";
 import { createUnsent, ScreenActive } from "./freshness";
 import { Tile } from "./frame";
 import { A, I, MenuItem, Pop } from "./kit";
-import { ActionBar, Toolbar } from "./layout";
 import { sessionOptions } from "./port/real";
 import type { Route } from "./router";
 import { describeSprintMode, projectsOn, readyStep, sprintTitle } from "./selectors";
@@ -74,7 +73,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const branchPickerAvailable = () => ws.store.mode === "real" && kind() === "task" && !pickedSprint() && ws.can(FEATURES.existingTaskBranch);
   const newBranchSelected = () => branchPickerAvailable() && !noGit() && chosenBranch() === "";
   const existingBranch = () => branchPickerAvailable() && !noGit() && chosenBranch() !== openBranch() ? chosenBranch() ?? "" : "";
-  const branchCopy = workingBranchCopy(navigator.language);
+  const branchCopy = workingBranchCopy(UI_LOCALE);
   const [otherBranch, setOtherBranch] = createSignal<string | null>(null);
   const [titleState, setTitleState] = createSignal<TitleState>("empty");
   const [renamed, setRenamed] = createSignal<string | null>(null);
@@ -207,11 +206,11 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
 
   const Target = (p: { hint: string }) => <Show when={mergeInto() && !noGit()}><div class="fld ws-inline">
     <span class="lab">{ws.t("taskWorkspaceMergeInto")}</span>
-    <span class="row"><button class="pick mono" popovertarget={targetMenu} style={{ height: "28px" }} aria-label={`${ws.t("taskWorkspaceMergeInto")} ${mergeInto()}`}><I n="branch" s={14} class="faint" /><span class="trunc">{mergeInto()}</span><I n="chevron-down" s={12} /></button>
+    <span class="row"><button class="pick" popovertarget={targetMenu} aria-label={`${ws.t("taskWorkspaceMergeInto")} ${mergeInto()}`}><I n="branch" s={14} class="faint" /><span class="trunc">{mergeInto()}</span><I n="chevron-down" s={12} /></button>
       <span class="hint">{p.hint}</span></span>
     <Pop id={targetMenu} class="pop-anchor" align="left" label={ws.t("taskWorkspaceMergeInto")} style={{ width: "280px" }}>
       <div class="mi-h">{ws.t("taskWorkspaceMergeInto")}</div>
-      <For each={branches()}>{b => <MenuItem label={<span class="mono">{b}</span>} sub={b === defaultBranch() ? ws.t("taskWorkspaceGitDefault") : undefined} check={b === mergeInto()} onSelect={() => setTarget(b === inheritedTarget() ? null : b)} />}</For>
+      <For each={branches()}>{b => <MenuItem label={b} sub={b === defaultBranch() ? ws.t("taskWorkspaceGitDefault") : undefined} check={b === mergeInto()} onSelect={() => setTarget(b === inheritedTarget() ? null : b)} />}</For>
       <div class="mi-sep"></div>
       <MenuItem label={ws.t("taskWorkspaceOtherBranch")} onSelect={() => setOtherBranch(target() ?? "")} />
     </Pop>
@@ -227,7 +226,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const WorkingBranch = (p: { panel?: boolean }) => <Show when={!noGit()} fallback={<div class="cap muted">{ws.t("worktreeNeedsGit")}</div>}>
     <div class="fld">
       <label class="fld"><span class="lab">{branchCopy.label}</span>
-        <select class="inp mono" aria-label={branchCopy.label} disabled={saving()} value={workingBranch()}
+        <select class="inp" aria-label={branchCopy.label} disabled={saving()} value={workingBranch()}
           onChange={event => {
             const value = event.currentTarget.value;
             setChosenBranch(value === projectCheckoutValue() ? null : value);
@@ -275,21 +274,23 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   const docked = () => shown() ? dock() : undefined;
 
   return <div class="create" data-kind={kind()}><div class="create-in">
-    <Toolbar class="create-top" label="What to create and where" start={<>
-      <div class="seg tall" role="group" aria-label="What to create">
+    <div class="nt-top" role="group" aria-label="What to create and where">
+      <div class="seg tall nt-kind" role="group" aria-label="What to create">
         <button aria-current={kind() === "task" ? "true" : "false"} onClick={() => swap("task")}>Task</button>
         <button aria-current={kind() === "sprint" ? "true" : "false"} {...ws.needs("create_sprint")} onClick={() => { if (!ws.gate("create_sprint")) swap("sprint"); }}>Sprint</button>
       </div>
-    </>} mid={<>
-      <button class="pick l-scope" popovertarget="m-new-project" aria-disabled={summary() ? undefined : "true"} data-why={summary() ? undefined : "No project is open"}>
-        <Show when={summary()} fallback="No project"><Tile name={summary()!.project.name} n={Math.max(0, projects().indexOf(summary()!))} /><span class="trunc">{summary()!.project.name}</span></Show><I n="chevron-down" s={12} />
-      </button>
-      <Show when={kind() === "task" && sprints().length > 0}>
-        <button class="pick l-scope" popovertarget="m-new-sprint"><I n="layers" s={14} class="faint" /><span class="trunc">{pickedSprint() ? sprintTitle(pickedSprint()!) : "No sprint"}</span><I n="chevron-down" s={12} /></button>
-      </Show>
-      <Show when={summary()}><ProfileMenu toolbar id="m-new-profile" label="Settings profile" config={ws.machine().config} inherited={inheritedProfile()} value={profilePick()} onPick={setProfilePick}
-        disabled={ws.gate(kind() === "sprint" ? "create_sprint" : "create_task")} /></Show>
-    </>} end={<Show when={ws.store.mode === "demo"}><span class="cap faint">Defaults come from {ws.machine().name}</span></Show>} />
+      <div class="nt-scopes">
+        <button class="pick" popovertarget="m-new-project" aria-disabled={summary() ? undefined : "true"} data-why={summary() ? undefined : "No project is open"}>
+          <Show when={summary()} fallback="No project"><Tile name={summary()!.project.name} n={Math.max(0, projects().indexOf(summary()!))} /><span class="trunc">{summary()!.project.name}</span></Show><I n="chevron-down" s={12} />
+        </button>
+        <Show when={kind() === "task" && sprints().length > 0}>
+          <button class="pick" popovertarget="m-new-sprint"><I n="layers" s={14} class="faint" /><span class="trunc">{pickedSprint() ? sprintTitle(pickedSprint()!) : "No sprint"}</span><I n="chevron-down" s={12} /></button>
+        </Show>
+        <Show when={summary()}><ProfileMenu id="m-new-profile" label="Settings profile" config={ws.machine().config} inherited={inheritedProfile()} value={profilePick()} onPick={setProfilePick}
+          disabled={ws.gate(kind() === "sprint" ? "create_sprint" : "create_task")} /></Show>
+      </div>
+      <Show when={ws.store.mode === "demo"}><span class="cap faint">Defaults come from {ws.machine().name}</span></Show>
+    </div>
     <Show when={kind() === "task" && sprints().length > 0}>
       <Pop id="m-new-sprint" class="pop-anchor" align="left" label="Sprint" style={{ width: "260px" }}>
         <MenuItem label="No sprint" check={!pickedSprint()} onSelect={() => setSprintId(null)} />
@@ -344,9 +345,13 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     </Show>
 
     <Show when={kind() === "task"}>
-      <ActionBar class="create-foot" hint={ws.store.mode === "real" ? "Save draft saves the task without starting it." : ws.t("newTaskNote")}>
-        <button class="btn btn-line btn-lg" {...ws.needs("start_task")} onClick={e => { if (!ws.gate("start_task")) submit(true, e.currentTarget); }}><I n="play" />Start now</button>
-      </ActionBar>
+      <div class="nt-foot" role="group" aria-label="Save or start">
+        <p class="nt-foot-hint">{ws.store.mode === "real" ? "Save draft saves the task without starting it." : ws.t("newTaskNote")}</p>
+        <div class="nt-foot-actions">
+          <button class="btn btn-line btn-lg" {...ws.needs("create_task")} onClick={e => { if (!ws.gate("create_task")) submit(false, e.currentTarget); }}>Save draft</button>
+          <button class="btn btn-primary btn-lg" {...ws.needs("start_task")} onClick={e => { if (!ws.gate("start_task")) submit(true, e.currentTarget); }}><I n="play" />Start now</button>
+        </div>
+      </div>
     </Show>
   </div></div>;
 }

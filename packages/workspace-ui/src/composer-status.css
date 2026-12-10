@@ -1,35 +1,44 @@
-/* The status capsule above every chat input (composer-status.tsx): one line, detached from the input card.
-   Dot, who, what and elapsed on the left; the plan and team counters on the right. */
-.mc-status {
-  container: mcs / inline-size;
-  display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; margin: 0 0 8px; padding: 2px 4px 2px 4px;
+/* The status capsule above every chat input (composer-status.tsx): a detached pill, one line, left-aligned with a 12 px inset.
+   [dot] Who · state · elapsed · (plan icon + n/m) (team icon + n of m). The wrapper measures the width; the pill shrink-wraps. */
+.mc-status { container: mcs / inline-size; display: flex; min-width: 0; margin: 0 0 8px; padding-inline: 12px; }
+.mc-status-pill {
+  display: inline-flex; align-items: center; gap: 0; min-width: 0; max-width: 100%; box-sizing: border-box; padding: 4px 12px;
   border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--bg-raised);
-  font: 400 13px/1.4 var(--font); color: var(--fg-2);
+  font: 400 13px/20px var(--font); color: var(--fg-2); white-space: nowrap;
 }
 .mc-status-lead {
-  display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; min-height: 28px; padding: 0 10px 0 10px; border-radius: var(--r-pill);
-  color: inherit; font: inherit; text-align: start; background: transparent; border: 0;
+  position: relative; display: flex; align-items: center; gap: 7px; flex: 0 1 auto; min-width: 0; padding: 0; margin: 0;
+  color: inherit; font: inherit; text-align: start; background: transparent; border: 0; border-radius: var(--r-pill);
 }
 button.mc-status-lead { cursor: pointer; }
-button.mc-status-lead:hover { background: var(--bg-hover); color: var(--fg); }
+button.mc-status-lead:hover { color: var(--fg); }
 .mc-status-words { display: block; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-status-who { font-weight: 550; color: var(--fg); }
 .mc-status-sep { color: var(--fg-3); }
 .mc-status-what { color: var(--fg-2); }
-.mc-status-time { flex: none; margin-inline-start: auto; color: var(--fg-3); font-size: 12px; white-space: nowrap; }
-.mc-status-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--fg-3); }
+.mc-status-time { flex: none; color: var(--fg-3); white-space: nowrap; }
+.mc-status-time::before { content: "\00b7"; margin-inline-end: 7px; }
+.mc-status-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--fg-3); }
+.mc-status-pause { flex: none; color: var(--fg-3); }
 .mc-status-dot[data-tone="working"] { background: var(--run); }
 .mc-status-dot[data-tone="external"] { background: var(--run); opacity: .7; }
 .mc-status-dot[data-tone="waiting"], .mc-status-dot[data-tone="answered"] { background: var(--accent); }
 .mc-status-dot[data-tone="error"] { background: var(--bad, #d1594f); }
 .mc-status-dot[data-tone="paused"], .mc-status-dot[data-tone="idle"] { background: var(--fg-3); }
-.mc-status-counters { display: flex; align-items: center; gap: 4px; flex: none; margin-inline-start: auto; }
-.mc-status-counters > :is(.ws-plan-fab, .ws-team-all) { margin: 0; }
+/* Counters follow a quiet middle dot: icon and number, no label, no box of their own. */
+.mc-status-counters { display: flex; align-items: center; gap: 10px; flex: none; }
+.mc-status-counters:empty { display: none; }
+.mc-status-lead ~ .mc-status-counters::before { content: "\00b7"; margin-inline-end: -2px; margin-inline-start: 7px; color: var(--fg-3); }
+.mc-status-counters > :is(.ws-plan-fab, .ws-team-all),
 .task-conversation .dock .mc-status .mc-status-counters > :is(.ws-plan-fab, .ws-team-all) {
-  min-height: 26px; height: 26px; max-width: none; padding: 0 8px; gap: 5px; border: 0; border-radius: var(--r-pill); background: var(--bg-input); color: var(--fg-2); font: 450 12.5px/1 var(--font);
+  position: relative; display: inline-flex; align-items: center; gap: 5px; height: 20px; min-height: 0; max-width: none; margin: 0; padding: 0;
+  border: 0; border-radius: var(--r-ctl); background: transparent; color: var(--fg-2); font: 450 13px/20px var(--font);
 }
-.task-conversation .dock .mc-status .mc-status-counters > :is(.ws-plan-fab, .ws-team-all):hover { background: var(--bg-hover); color: var(--fg); }
+.mc-status-counters > :is(.ws-plan-fab, .ws-team-all):hover { color: var(--fg); background: transparent; }
+.mc-status-counters .i { width: 14px; height: 14px; color: var(--fg-3); }
+.mc-status-counters .ws-plan-fab-label { display: none; }
 .mc-status-counters .ws-plan-fab-count { color: inherit; font-variant-numeric: tabular-nums; }
+.mc-status-pop:not(:popover-open) { display: none; }
 .mc-status-pop { width: min(420px, calc(100vw - 24px)); padding: 12px 14px; display: grid; gap: 10px; }
 .mc-status-obj { margin: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; color: var(--fg); }
 .mc-status-pop .btn { justify-self: start; }
@@ -41,14 +50,11 @@ button.mc-status-lead:hover { background: var(--bg-hover); color: var(--fg); }
 @keyframes mc-status-in { from { opacity: 0; } to { opacity: 1; } }
 .mc-status-dot { transition: background-color var(--motion-base) var(--ease-out); }
 
-/* A narrow capsule gives up its words before its counters: the team count shortens first, then the plan label. */
-@container mcs (max-width: 420px) { .mc-status-time, .mc-status .ws-plan-fab-label { display: none; } }
-@container mcs (max-width: 300px) { .mc-status-who, .mc-status-sep { display: none; } }
+/* A narrow capsule gives up its elapsed time first, then the state words' lead. */
+@container mcs (max-width: 360px) { .mc-status-time { display: none; } }
+@container mcs (max-width: 280px) { .mc-status-who, .mc-status-sep { display: none; } }
 
-/* Phone: the capsule is a dot and a short label; 48 px touch targets. */
-html[data-shell="phone"] .mc-status { min-height: 48px; padding: 0 6px; margin-bottom: 6px; }
-html[data-shell="phone"] .mc-status-lead { min-height: 48px; }
-html[data-shell="phone"] .mc-status-who, html[data-shell="phone"] .mc-status-sep, html[data-shell="phone"] .mc-status-time { display: none; }
-html[data-shell="phone"] .mc-status-what::first-letter { text-transform: uppercase; }
-html[data-shell="phone"] .task-conversation .dock .mc-status .mc-status-counters > :is(.ws-plan-fab, .ws-team-all) { min-height: 40px; height: 40px; padding: 0 12px; }
-html[data-shell="phone"] .mc-status .ws-plan-fab-label { display: none; }
+/* Phone: the capsule keeps its look; touch targets grow by an invisible pad, not by the visuals. */
+html[data-shell="phone"] .mc-status { margin-bottom: 8px; }
+html[data-shell="phone"] .mc-status-lead::after,
+html[data-shell="phone"] .mc-status-counters > :is(.ws-plan-fab, .ws-team-all)::after { content: ""; position: absolute; inset: -12px -6px; }
