@@ -100,6 +100,13 @@ pub fn admit_consultation_tx(
     Ok(ConsultationAdmission::Run(admission))
 }
 
+/// A stop whose only outcome is the owner's decision (the no-progress guard): the
+/// consultation may word the question but never retry the repeating work itself.
+pub fn owner_decision_required(db: &Connection, task: &str, request: &str) -> CoreResult<bool> {
+    Ok(consultation_admitted(db, task, request)?
+        && owed(db, task)?.is_some_and(|o| o.evidence["no_progress"].is_object()))
+}
+
 pub fn consultation_admitted(db: &Connection, task: &str, request: &str) -> CoreResult<bool> {
     let Some((event, admission)) = request
         .strip_prefix("stop:")
@@ -270,6 +277,9 @@ pub fn finish_consultation_tx(
             if recorded_decision != Some("ask_owner") || authored.is_none() =>
         {
             ConsultationDecision::Unavailable("consultation_decision_unconfirmed")
+        }
+        ConsultationDecision::Retry if details["no_progress"].is_object() => {
+            ConsultationDecision::Unavailable("consultation_owner_decision_required")
         }
         ConsultationDecision::Retry if recorded_decision != Some("retry") => {
             ConsultationDecision::Unavailable("consultation_decision_unconfirmed")

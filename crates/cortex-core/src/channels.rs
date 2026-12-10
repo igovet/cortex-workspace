@@ -286,6 +286,12 @@ pub fn record_technical_recovery_tx(
             if decision != "ask_owner" && decision != action {
                 return refuse("technical_recovery_invalid_decision");
             }
+            if decision == "retry"
+                && request.starts_with("stop:")
+                && crate::lifecycle::automatic::owner_decision_required(db, task, &request)?
+            {
+                return refuse("technical_recovery_owner_decision_required");
+            }
             let question = if decision == "ask_owner" {
                 let question: TechnicalRecoveryQuestion =
                     serde_json::from_value(arguments["question"].clone())

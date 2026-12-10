@@ -882,6 +882,36 @@ may resubmit the identical commands once with nothing changed (one rerun of a
 possibly flaky check); again, with no project write, no worker or outside command,
 no owner input and no new plan since, it is refused `verification_unchanged`.
 
+**No-progress guard for a repeating failure.** A check that fails again on the same
+project cannot be fixed by another plan, for example a gate that stays red until a
+person outside the task acts. After each `VERIFICATION_FAILED` the runtime compares the
+failure with the earlier failed verifications since the owner's last input (a reopen,
+steering, a renewed automatic budget or an answer to a question). It never uses the
+`failure_key`, which changes with every plan. The guard fires when (`same_state`) an
+earlier failure had the same failing commands and failure scenarios and the same
+observed checkout digest, which stops the task at the second failure, or when
+(`cycle_cap`) five consecutive failures share the same commands and scenarios whatever
+the digest did (a snapshot the runtime could not take, or only the task's own probe
+files changing). A failure that owes a diagnosis first gets that cycle; the guard stays
+armed for the next one. When it fires the runtime records `VERIFICATION_NO_PROGRESS`
+(rule, commands, digests, cycle count, whether the owner had already deferred the task
+until something outside changes), creates no plan, worker or review, and raises the
+`verification_no_progress` stop. That stop asks the owner at once through the
+coordinator technical consultation: the coordinator words the question, but the options
+belong to the runtime and the coordinator cannot choose to retry:
+
+- **Pause until something outside changes** (`pause`): the answer is recorded and the
+  task pauses like a coordinator question option marked `after: pause`; Resume returns to
+  planning with a fresh coordinator turn.
+- **Try once more** (`retry_once`): planning resumes and the earlier failures stay in
+  view, so exactly one more cycle runs before the guard asks again; a failure that
+  changes the commands or the checkout digest is progress and is not stopped.
+- **Close as is** (`close_as_is`): the task closes without certification through the
+  owner's close path.
+
+The owner's free-text answer or any other owner input resumes normally and starts a new
+comparison window. A pause or any answer except Try once more also starts a new window.
+
 **Pending input at completion.** Owner messages and clarifications that the former
 runtime stored as `task_events` rows are listed in every coordinator's
 retained-state capsule but were never marked consumed, so one could hold

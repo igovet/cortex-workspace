@@ -6489,7 +6489,18 @@ fn record_verification(
         // A scenario that fails a second time owes a diagnosis before another fix is
         // chosen: the next accepted plan starts with a read-only diagnostic worker
         // (`diagnosis`). History is the whole task, so a new plan or a retry keeps it.
-        super::diagnosis::record_required_tx(db, task, revision, verification_event)?;
+        let diagnosis_owed =
+            super::diagnosis::record_required_tx(db, task, revision, verification_event)?;
+        // The same check failing again on the same project state cannot be fixed by
+        // another plan: stop replanning and ask the owner (`no_progress`). A diagnosis
+        // that this failure just made owed gets its own cycle first; the guard stays
+        // armed for the next failure.
+        if binding.owner_close.is_none()
+            && diagnosis_owed.is_none()
+            && super::no_progress::guard_tx(db, task, verification_event)?
+        {
+            return Ok(false);
+        }
         // Each rung of the strategy ladder gets its own direct repairs: past them the
         // stop is a continuation that changes approach (escalated routes, the senior
         // consultant, another role), never a stop for the owner.

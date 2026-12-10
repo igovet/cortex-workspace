@@ -77,7 +77,9 @@ pub fn coordinator_asks_for_recovery(
     let actions = automatic::consultation_question_actions(db, task, &request)?;
     let ru = owed.evidence["technical_stop"]["ru"] == true;
     let path = actions.contains(&"git_setup");
-    let retry_only = actions.len() == 3 && owed.evidence["reason"] != "goal_not_met";
+    let no_progress = actions.contains(&"pause");
+    let retry_only =
+        actions.len() == 3 && owed.evidence["reason"] != "goal_not_met" && !no_progress;
     let labels = |action| {
         match (action, ru) {
         ("retry_now", false) if path => "Retry now: re-check the current project folder once",
@@ -92,6 +94,12 @@ pub fn coordinator_asks_for_recovery(
         ("other_approach", true) => "Другой подход: опишите в ответе, что сделать иначе",
         ("accept_unverified", false) => "Accept unverified: record this as not verified and finish the task",
         ("accept_unverified", true) => "Принять без проверки: отметить как непроверенное и завершить задачу",
+        ("pause", false) => "Pause until something outside changes",
+        ("pause", true) => "Пауза, пока не изменится что-то снаружи",
+        ("retry_once", false) => "Try once more",
+        ("retry_once", true) => "Попробовать ещё раз",
+        ("close_as_is", false) => "Close as is",
+        ("close_as_is", true) => "Закрыть как есть",
         ("retry_later", false) => "Retry later: try again automatically in 30 minutes",
         ("retry_later", true) => "Повторить позже: автоматически через 30 минут",
         _ => panic!("missing fixture label for {action}"),
@@ -110,7 +118,9 @@ pub fn coordinator_asks_for_recovery(
     };
     let text: String = text.chars().take(240).collect();
     let description = (text != summary).then(|| summary.chars().take(3500).collect::<String>());
-    let recommended = if retry_only {
+    let recommended = if no_progress {
+        "pause"
+    } else if retry_only {
         "retry_now"
     } else {
         "retry_later"

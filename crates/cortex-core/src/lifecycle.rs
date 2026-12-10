@@ -14,6 +14,7 @@ pub mod diagnosis;
 pub mod domain;
 pub mod liveness;
 pub mod loop_guard;
+pub mod no_progress;
 pub mod node_review;
 pub mod obstacles;
 pub mod outcome_readiness;

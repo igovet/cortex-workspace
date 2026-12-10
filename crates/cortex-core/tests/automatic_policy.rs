@@ -247,6 +247,9 @@ fn blocked_review_and_failed_verification_continue_every_task_without_asking() {
         for i in 0..=MAX_VERIFICATION_REPAIRS {
             review_case(&s, &task, "APPROVE");
             s.write(|db| {
+                // The owner steers between cycles, so the no-progress guard sees a
+                // changed situation and the strategy ladder is what this test follows.
+                lifecycle::event_tx(db, &task, "USER_STEERING", json!({"text":format!("round {i}")}))?;
                 let receipt = format!("check-{i}");
                 completion::retain_check_tx(
                     db,
@@ -338,6 +341,7 @@ fn blocked_review_and_failed_verification_continue_every_task_without_asking() {
         // approach: one more failed check returns to planning, not to a continuation.
         review_case(&s, &task, "APPROVE");
         s.write(|db| {
+            lifecycle::event_tx(db, &task, "USER_STEERING", json!({"text":"after the rung"}))?;
             completion::retain_check_tx(
                 db,
                 &task,
