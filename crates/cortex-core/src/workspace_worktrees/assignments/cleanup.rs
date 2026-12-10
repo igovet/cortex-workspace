@@ -92,6 +92,8 @@ struct Row {
     owner_kept: bool,
     engine_live: bool,
     removing: bool,
+    /// The task is paused: resume needs its copies.
+    paused: bool,
     /// Payload of the owner's discard decision for this checkout.
     discard: Option<Value>,
 }
@@ -135,6 +137,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         owner_kept: row.get(9)?,
         engine_live: row.get(10)?,
         removing: row.get(11)?,
+        paused: row.get::<_, Option<String>>(6)?.as_deref() == Some("PAUSED"),
         discard: row
             .get::<_, Option<String>>(12)?
             .and_then(|raw| serde_json::from_str(&raw).ok()),
@@ -291,6 +294,11 @@ fn evaluate(db: &Connection, logical: &Path, row: &Row) -> CoreResult<Option<Can
         resume,
         discard: discard.clone().filter(|_| why == "owner_discard" || why == "resumed"),
     };
+    // A paused task's copy is needed to resume. Only proven integration (or the
+    // owner's explicit discard) removes it.
+    if row.paused && row.state != "integrated" && row.discard.is_none() {
+        return refuse("paused_task");
+    }
     if row.removing {
         // The removal was authorized by a proof that already passed; finish it.
         return Ok(Some(candidate("resumed", false, true)));
@@ -401,13 +409,36 @@ pub fn candidates(
                     .and_then(|plan| plan["path"].as_str().map(PathBuf::from))
                     .unwrap_or_default();
                 // Only a copy that was a removal candidate is worth reporting.
-                if row.state == "integrated" || terminal(row) || row.retired_unchanged {
+                if row.state == "integrated" || terminal(row) || row.retired_unchanged || row.paused {
                     retained.push(kept(row, &path, error.code()));
                 }
             }
         }
     }
     Ok((found, retained, next))
+}
+
+/// A paused task's store still names this path (even after its row was settled).
+fn paused_reference(db: &Connection, path: &Path, branch: Option<&str>) -> CoreResult<bool> {
+    for table in ["assignment_worktrees", "review_worktrees"] {
+        let present: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if present && db.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} w JOIN runtime_tasks t ON t.task_id=w.task_id
+                 WHERE t.state='PAUSED' AND (json_extract(w.plan_json,'$.path')=?1
+                   OR json_extract(w.plan_json,'$.branch')=?2))"
+            ),
+            (path.to_str().unwrap_or_default(), branch.unwrap_or("\u{0}")),
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Registered `cw/assignment-*` and `cw/review-*` copies, or copies below the
@@ -417,6 +448,7 @@ pub fn unrecorded(
     db: &Connection,
     logical: &Path,
     worktree_root: Option<&Path>,
+    retained: &mut Vec<Value>,
 ) -> CoreResult<Vec<Candidate>> {
     let named = |db: &Connection, table: &str, path: &Path| -> CoreResult<bool> {
         let present: bool = db.query_row(
@@ -450,6 +482,10 @@ pub fn unrecorded(
             || named(db, "review_worktrees", &path)?
             || named(db, "native_worktree_starts", &path)?
         {
+            continue;
+        }
+        if paused_reference(db, &path, branch.as_deref())? {
+            retained.push(json!({"path":path,"reason":"paused_task","intended":"unrecorded_clean"}));
             continue;
         }
         found.push(Candidate {
@@ -640,7 +676,7 @@ pub fn plan(
     // project folder that is not one (or whose listing fails) has none to find; that
     // never hides the recorded candidates above, it is only reported as kept.
     if logical.join(".git").exists() {
-        match store.read(|db| unrecorded(db, &logical, worktree_root)) {
+        match store.read(|db| unrecorded(db, &logical, worktree_root, &mut retained)) {
             Ok(found) => work.extend(found),
             Err(error) => retained.push(json!({
                 "path":logical,"reason":error.code(),"intended":"unrecorded_scan"

@@ -489,3 +489,34 @@ fn a_failing_checkout_listing_is_reported_and_does_not_abort_the_pass() {
     assert!(report.retained.iter().any(|kept| kept["intended"] == "unrecorded_scan"
         && kept["reason"] == "worktree_git_failed"), "{:?}", report.retained);
 }
+
+#[test]
+fn paused_task_keeps_a_clean_copy_and_its_orphan_but_a_closed_task_does_not() {
+    let fixture = Fixture::new();
+    let (store, trees, owner) = setup(&fixture);
+    let root = store.key().checkout_root().to_owned();
+    let a = provision(&store, "fixture", &owner, "a1", &trees).unwrap();
+    let plan = a.worktree.clone().unwrap();
+    set_task_state(&store, "PAUSED");
+    let report = cleanup::reconcile(&store, Some(&trees)).unwrap();
+    assert_eq!(report.removed, 0);
+    assert!(plan.path.exists() && branch_exists(&root, &plan.branch));
+    assert!(report.retained.iter().any(|kept| kept["reason"] == "paused_task"));
+    // The row is settled, yet the paused task's store still names the path: a
+    // clean registered copy there is not an orphan to remove.
+    // The row no longer names this path, but the paused task still owns its branch.
+    store.write(|db| {
+        db.execute("UPDATE assignment_worktrees SET plan_json=json_set(plan_json,'$.path','/elsewhere')", [])?;
+        Ok(())
+    }).unwrap();
+    let referenced = store
+        .read(|db| cleanup::unrecorded(db, &root, Some(&trees), &mut Vec::new()))
+        .unwrap();
+    assert!(referenced.is_empty());
+    // Once the task is closed the same clean copy is an orphan to remove.
+    set_task_state(&store, "CANCELLED");
+    let orphans = store
+        .read(|db| cleanup::unrecorded(db, &root, Some(&trees), &mut Vec::new()))
+        .unwrap();
+    assert_eq!(orphans.len(), 1);
+}
