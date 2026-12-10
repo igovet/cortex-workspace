@@ -79,6 +79,9 @@ fn verify(s: &Store, o: &OwnerEpoch, e: &EvidenceSnapshot, key: &str, code: i32)
 /// Back to VERIFYING after a failure, as an accepted repair or a resumed rung does.
 fn reverify(s: &Store, resumed: bool) {
     s.write(|db| {
+        // The owner steers between cycles; the no-progress guard (tests/no_progress.rs)
+        // then sees a changed situation and these tests follow the ladder and failure keys.
+        lifecycle::event_tx(db, "t", "USER_STEERING", json!({"text":"next cycle"}))?;
         if resumed {
             lifecycle::event_tx(db, "t", "AUTOMATIC_RESUMED", json!({}))?;
         }
@@ -884,6 +887,14 @@ fn an_identical_verification_on_unchanged_work_is_refused_after_one_rerun() {
     verify(&s, &o, &e, "first", 1);
     s.write(|db| submit_verification_tx(db, "t", "coordinator", "again-1", &same))
         .unwrap();
+    // A renewed automatic budget is an owner input for the no-progress guard (with an
+    // unchanged digest it would already have stopped the task at the second failure), but
+    // not a change of the project, so the identical resubmission is still refused below.
+    s.write(|db| {
+        lifecycle::event_tx(db, "t", "AUTOMATIC_CAP_RENEWED", json!({}))?;
+        Ok(())
+    })
+    .unwrap();
     verify(&s, &o, &e, "second", 1);
     assert_eq!(
         s.write(|db| submit_verification_tx(db, "t", "coordinator", "again-2", &same))
@@ -905,6 +916,47 @@ fn an_identical_verification_on_unchanged_work_is_refused_after_one_rerun() {
     s.write(|db| submit_verification_tx(db, "t", "coordinator", "again-3", &same))
         .unwrap();
     assert_eq!(state(&s), "VERIFYING");
+}
+
+/// Owner store t_68e007df: a gate that cannot pass until someone outside acts failed
+/// three times on one checkout digest and every failure replanned. The second identical
+/// failure now stops replanning (`VERIFICATION_NO_PROGRESS`) and the task waits on the
+/// owner's question instead of planning again.
+#[test]
+fn the_same_failure_on_an_unchanged_project_stops_replanning_at_the_second_failure() {
+    let (_p, s, o, e) = setup();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    verify(&s, &o, &e, "f1", 1);
+    assert_eq!(state(&s), "PLANNING");
+    assert!(events(&s, "VERIFICATION_NO_PROGRESS").is_empty());
+    s.write(|db| {
+        lifecycle::event_tx(
+            db,
+            "t",
+            "VERIFICATION_REVISED",
+            json!({"verification":[["cargo","test"]]}),
+        )?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    verify(&s, &o, &e, "f2", 1);
+    let stopped = events(&s, "VERIFICATION_NO_PROGRESS");
+    assert_eq!(stopped.len(), 1);
+    assert_eq!(stopped[0]["rule"], "same_state");
+    assert_eq!(stopped[0]["commands"], json!(["cargo test"]));
+    assert_eq!(stopped[0]["digest"], "a".repeat(64));
+    assert_eq!(state(&s), "RECOVERING");
 }
 
 fn packet(path_sha: &[(&str, &str)], content: Option<&str>) -> Value {

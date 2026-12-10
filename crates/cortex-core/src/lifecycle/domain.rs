@@ -289,6 +289,10 @@ pub(crate) fn owner_readable_blocker(blocker: &str, ru: bool) -> String {
         "worker_refusal" => ("automatic attempts for a blocked worker step stopped", "автоматические попытки заблокированного шага остановлены"),
         "worker_retry_limit" => ("a worker kept failing after the allowed retries", "воркер продолжал падать после всех разрешённых повторов"),
         "verification_failed" => ("the runtime verification failed", "проверка результата не прошла"),
+        "verification_no_progress" => (
+            "the same runtime verification kept failing on an unchanged project",
+            "одна и та же проверка результата продолжала падать при неизменном проекте",
+        ),
         "review_blocked" => ("the independent review blocked the result", "независимое ревью заблокировало результат"),
         "review_cycle_limit" => ("the review cycle limit was reached", "достигнут предел циклов ревью"),
         "review_no_progress" => (

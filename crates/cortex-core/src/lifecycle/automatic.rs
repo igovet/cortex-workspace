@@ -17,7 +17,7 @@ pub const TECHNICAL_CONSULTATION: &str = "technical_consultation";
 mod technical;
 pub(super) use technical::technical_question_tx;
 pub use technical::{
-    admit_consultation_tx, consultation_admitted, consultation_question_actions,
+    admit_consultation_tx, consultation_admitted, consultation_question_actions, owner_decision_required,
     finish_consultation_tx, mediate_legacy_stop_tx, ConsultationAdmission, ConsultationDecision,
 };
 /// The stop reason of a store error inside a runtime transition (`CoreError::Sql` or
@@ -1229,6 +1229,77 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         details["completion_drift"] = drift.clone();
     }
     let count = count(db, task)?;
+    if reason == super::no_progress::BLOCKER {
+        // The same verification keeps failing on the same project state: no plan can
+        // change it. Ask the owner before planning can create another revision; the
+        // options are the runtime's (`pause`, `retry_once`, `close_as_is`).
+        let Some((_, observed)) = latest(db, task, super::no_progress::EVENT)? else {
+            return Err(CoreError::Refused("automatic_evidence_missing"));
+        };
+        let commands: Vec<String> = observed["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_owned))
+            .collect();
+        let (history, _, _) = guard::observe_tx(
+            db,
+            task,
+            "stop",
+            "",
+            &format!("{reason}|{}", commands.join("|")),
+            json!({"stop":reason,"cycles":observed["cycles"],"rule":observed["rule"]}),
+            false,
+            |_| Verdict::Break {
+                action: "ask_owner",
+            },
+        )?;
+        let attempt = question_attempt(db, task, &history.key)?;
+        let ru = domain::task_language_tx(db, task)? == "ru";
+        let name = task_name(db, task)?;
+        let shown: String = commands.join("; ").chars().take(240).collect();
+        let cycles = observed["cycles"].as_i64().unwrap_or_default();
+        let digest = observed["digest"]
+            .as_str()
+            .map(|d| d.chars().take(12).collect::<String>());
+        let wait = observed["external_wait"] == true;
+        let text = if ru {
+            let mut text = format!(
+                "Задача «{name}»: проверка не прошла {cycles} раз(а) подряд для одних и тех же команд ({shown}), состояние проекта не изменилось{}. Автоматическое перепланирование остановлено.",
+                digest.map(|d| format!(" (слепок {d})")).unwrap_or_default()
+            );
+            if wait {
+                text.push_str(" Ранее владелец уже откладывал задачу до внешнего изменения: рекомендуется пауза.");
+            }
+            text.push_str(" Выберите, как продолжить.");
+            text
+        } else {
+            let mut text = format!(
+                "Task \"{name}\": the verification failed {cycles} times in a row for the same commands ({shown}) and the project did not change{}. Automatic replanning is stopped.",
+                digest.map(|d| format!(" (checkout {d})")).unwrap_or_default()
+            );
+            if wait {
+                text.push_str(" The owner already deferred this task until something outside changes earlier, so pausing is recommended.");
+            }
+            text.push_str(" Choose how to continue.");
+            text
+        };
+        let mut details = evidence(db, task, revision, reason)?;
+        details["no_progress"] = observed;
+        details["switch_coordinator"] = json!(false);
+        return technical_question_tx(
+            db,
+            task,
+            revision,
+            reason,
+            &history,
+            &[],
+            details,
+            &text,
+            attempt,
+            ru,
+        );
+    }
     if reason == "project_unobservable_too_many_paths" {
         // A path-cap refusal is a deterministic observation blocker. Ask the
         // owner before planning can create another revision. An owner retry
@@ -2069,7 +2140,9 @@ pub(crate) fn native_driver_stopped_count(
 }
 
 fn loop_question_actions(details: &Value, reason: &str) -> &'static [&'static str] {
-    if details["path_observation"].is_object() {
+    if details["no_progress"].is_object() {
+        &super::no_progress::ACTIONS
+    } else if details["path_observation"].is_object() {
         &PATH_OPTIONS
     } else {
         question_options(
@@ -2096,8 +2169,21 @@ fn runtime_question_tx(
     attempt: i64,
 ) -> CoreResult<TaskState> {
     let interruption = interruption_question(&details);
-    let stored = authored.stored_options();
+    let mut stored = authored.stored_options();
     let option_ids = authored.action_ids();
+    let no_progress = details["no_progress"].is_object();
+    let no_progress_evidence = details["no_progress"].clone();
+    if no_progress {
+        // The runtime, not the wording, decides what each option does: `pause` waits
+        // until the owner resumes the task, `close_as_is` closes it uncertified.
+        for (option, id) in stored.iter_mut().zip(&option_ids) {
+            match *id {
+                "pause" => option["after"] = json!("pause"),
+                "close_as_is" => option["action"] = json!("close_as_is"),
+                _ => {}
+            }
+        }
+    }
     let text = &authored.text;
     let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
     // A runtime transition can be retried after the question transaction has
@@ -2156,11 +2242,23 @@ fn runtime_question_tx(
     let mut requested = json!({"question_id":question,"question":text,
         "options":stored.iter().filter_map(super::waits::option_label).collect::<Vec<_>>(),
         "recommended":stored.iter().position(|o| o["recommended"]==true).map(|i| i+1),"option_ids":option_ids,
-        "resume_state":"RECOVERING","revision":revision,"blocker":reason,
+        "resume_state":if no_progress { "PLANNING" } else { "RECOVERING" },"revision":revision,"blocker":reason,
         "runtime_loop":{"key":history.key,"attempt":attempt,"continuation_event":id,"stop":reason},
         "asked_by":"coordinator","consultation_request":request});
     if legacy_question.is_string() {
         requested["supersedes"] = json!([legacy_question]);
+    }
+    if no_progress {
+        // An answer returns the task to planning with a fresh coordinator turn, like
+        // an answer to any coordinator question; the guard's own record stays.
+        requested["coordinator"] = json!(true);
+        requested["no_progress"] = no_progress_evidence;
+        requested["owner_action"] = json!("close_as_is");
+        requested["option_details"] = json!(stored
+            .iter()
+            .filter(|o| o["action"] == "close_as_is")
+            .map(|o| json!({"label":o["label"],"action":"close_as_is"}))
+            .collect::<Vec<_>>());
     }
     if let Some(description) = authored.description.as_deref() {
         requested["description"] = json!(description);
