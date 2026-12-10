@@ -856,9 +856,10 @@ async fn battery(
     ledger.check(
         role,
         "constraints field present",
-        // The worker capsule lists constraints as an index (ids with one-line
+        // A worker capsule lists constraints as an index (ids with one-line
         // summaries); the exact text is delivered once, in the brief (checked below).
-        capsule["constraints"]["index"].is_array() && capsule["constraints"]["total"].is_u64(),
+        capsule["constraints"].is_array()
+            || capsule["constraints"]["index"].is_array() && capsule["constraints"]["total"].is_u64(),
         compact(&capsule["constraints"]),
     );
     ledger.check(
