@@ -413,6 +413,10 @@ pub(super) fn technical_choice(asked: &QuestionForm) -> Option<(usize, String)> 
         text.push(' ');
         text.push_str(&description.to_lowercase());
     }
+    // An option that pauses the task is the owner's own decision to wait.
+    if asked.options.iter().any(|option| option.get("after").is_some()) {
+        return None;
+    }
     for option in &asked.options {
         text.push(' ');
         text.push_str(&option.to_string().to_lowercase());
@@ -488,8 +492,9 @@ pub(super) fn valid_question_option(option: &Value, max_label: usize) -> bool {
     option_label(option).is_some_and(|s| bounded(s, max_label))
         && option.as_object().is_none_or(|o| {
             o.keys()
-                .all(|k| matches!(k.as_str(), "label" | "detail" | "recommended"))
+                .all(|k| matches!(k.as_str(), "label" | "detail" | "recommended" | "after"))
                 && o.get("recommended").is_none_or(|value| value == true)
+                && o.get("after").is_none_or(|value| value == "pause")
                 && o.get("detail")
                     .is_none_or(|d| d.as_str().is_some_and(|s| bounded(s, 1000)))
         })

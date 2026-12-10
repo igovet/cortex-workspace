@@ -295,6 +295,26 @@ fn tool_definition_keys_are_the_sha256_of_their_content() {
         }
     }
 }
+/// The coordinator's question options may carry the runtime-owned `after: pause` outcome,
+/// in both the single and the batched form; a worker's question may not.
+#[test]
+fn coordinator_question_options_advertise_the_pause_outcome() {
+    let tools = schema::catalogue("coordinator", None, None).unwrap();
+    let question = tools.iter().find(|t| t["name"] == "user_question_request").unwrap();
+    let props = &question["inputSchema"]["properties"];
+    for items in [
+        &props["options"]["items"],
+        &props["questions"]["items"]["properties"]["options"]["items"],
+    ] {
+        let object = &items["anyOf"][1]["properties"]["after"];
+        assert_eq!(object["enum"], serde_json::json!(["pause"]));
+        assert!(object["description"].as_str().unwrap().contains("pauses the task"));
+    }
+    let tools = schema::catalogue("worker", Some("worker-general"), Some("execution")).unwrap();
+    if let Some(ask) = tools.iter().find(|t| t["name"] == "ask_question") {
+        assert!(!ask.to_string().contains("\"after\""));
+    }
+}
 #[test]
 fn catalogues_all_profiles_review_and_no_legacy_mutation_route() {
     let d: Value = serde_json::from_str(include_str!("../schema/tools.json")).unwrap();

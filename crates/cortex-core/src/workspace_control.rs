@@ -103,6 +103,61 @@ mod coordinator_card_tests {
     }
 
     #[test]
+    fn answer_choosing_a_pause_option_pauses_the_task_and_resume_delivers_the_answer() {
+        let root = std::env::temp_dir().join(format!("pause-option-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let key = crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap();
+        let store = Store::open(key, crate::OpenMode::Initialize).unwrap();
+        let machine = lifecycle::TaskMachine::new(&store);
+        let owner = machine.create("t", "g", "o").unwrap();
+        machine
+            .transition("t", &owner, "plan", TaskState::Planning, None, &lifecycle::FoundationGuards)
+            .unwrap();
+        store.write(|db| {
+            let q = lifecycle::skill_proposals::request(
+                db, &root, "t", "c", "ask",
+                &json!({"question":"Leave the task open until the PR is updated?","recommended":2,
+                    "options":[{"label":"Continue after the PR update","after":"pause"},"Close the task"]}),
+            )?;
+            let id = q["question_id"].as_str().unwrap();
+            let binding = Binding {
+                task: "t".into(), draft: "d".into(), session: "s".into(),
+                owner: owner.clone(), version: 1, execution_version: 1, goal: "g".into(),
+            };
+            let card = decisions_tx(db, &binding)?[0].clone();
+            assert_eq!(card["options"][0]["after"], "pause");
+            assert!(card["options"][1].get("after").is_none());
+            assert!(option_pauses(&card, 0));
+            assert!(!option_pauses(&card, 1));
+            let label = "Continue after the PR update";
+            assert!(waits::answer_selected_tx(db, "t", id, label, "text", None, Some(0))?);
+            pause_after_answer_tx(db, &binding, "pause-option", &[id.to_owned()])?;
+            // The answer is kept and the task waits for the owner: no coordinator turn is
+            // owed until the task leaves Paused.
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Paused);
+            assert_eq!(decisions_tx(db, &binding)?[0]["answerText"], label);
+            let started: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type IN
+                 ('ASSIGNMENT_FAILED','OWNER_DECISION_REQUESTED','USER_FORCE_FINISHED','ASSIGNMENT_STARTED')",
+                [], |r| r.get(0),
+            )?;
+            assert_eq!(started, 0);
+            let version = domain::pause_version_tx(db, "t")?;
+            domain::owner_pause_tx(db, "t", &owner, "continue", true, version)?;
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+            let owed: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_COORDINATOR_RELAUNCH_REQUIRED'
+                 AND json_extract(payload_json,'$.question_id')=?",
+                [id], |r| r.get(0),
+            )?;
+            assert_eq!(owed, 1);
+            Ok(())
+        }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn coordinator_answer_records_relaunch_obligation_before_planning_state() {
         let root = std::env::temp_dir().join(format!("answer-relaunch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -1896,6 +1951,10 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
                             if let Some(action) = option["action"].as_str() {
                                 wire["action"] = json!(action);
                             }
+            // The coordinator's runtime-owned outcome of choosing this option.
+            if option["after"] == "pause" {
+                wire["after"] = json!("pause");
+            }
             if option["recommended"] == true {
                 wire["recommended"] = json!(true);
             }
@@ -2426,7 +2485,7 @@ fn answer_in_transaction(
                     return refuse("invalid_request");
                 }
                 let mut converted = Vec::new();
-                let mut deferred = Vec::new();
+                let mut deferred: Vec<String> = Vec::new();
                 let mut selected_close_task = false;
                 for d in members {
                     let matching: Vec<_> = answers
@@ -2474,6 +2533,14 @@ fn answer_in_transaction(
                             && d["options"][selected]["action"] == "close_as_is"
                         {
                             selected_close_task = true;
+                        }
+                        // An option the coordinator marked `after: pause` waits on
+                        // something outside the task: the answer is recorded and the
+                        // task pauses through the same path as a deferred answer.
+                        if option_pauses(d, selected)
+                            && !deferred.iter().any(|q| d["questionId"] == q.as_str())
+                        {
+                            deferred.push(d["questionId"].as_str().unwrap().to_owned());
                         }
                         if typed.is_empty() || typed == label {
                             (label.to_owned(), false, Some(selected))
@@ -2628,6 +2695,12 @@ fn answer_in_transaction(
             },
         )
     })
+}
+
+/// The chosen option carries the coordinator's `after: pause` outcome. A permission
+/// decision never takes it.
+fn option_pauses(decision: &Value, selected: usize) -> bool {
+    decision["kind"] != "permission" && decision["options"][selected]["after"] == "pause"
 }
 
 /// An explicit future owner callback or defer directive can pause the task.

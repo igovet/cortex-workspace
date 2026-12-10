@@ -27,7 +27,7 @@
       "a6abf92f32ff73be1ed505c4c9f84009c93370f51ab612ab6f5c667d65cb7d45",
       "29c7ec83070d04c5197ea2da2f6afc258ca6fc5f1683f7dc4d756bbd65c3899e",
       "f0e06c5b3a0d18cd1a076d96d02f0031215ab5cf340d506001c3d02f5a349af7",
-      "c58ab53503afd116d0344fd5bafa7ea30ddba9c0668fc7850ac0a8ed7e07616a",
+      "dedd87bf9b3de635a066dfc463de932f1f4c9130d2fe07b6e29b57f44b025a7b",
       "24c334e69eccfd9fb0ff5f9184b3b36335fd2d4852cdeae6a4c0c32ae4325d07",
       "a19421bb86dcfad9dc0236c6c06c7cd2e8ba0254b500780cb22fa3053338d6d9",
       "440d4469274bb6c959c72a436dfed887550d75903238060f6dbfef4c73437c32",
@@ -2630,7 +2630,7 @@
       "name": "read_skill",
       "title": "Read skill"
     },
-    "c58ab53503afd116d0344fd5bafa7ea30ddba9c0668fc7850ac0a8ed7e07616a": {
+    "dedd87bf9b3de635a066dfc463de932f1f4c9130d2fe07b6e29b57f44b025a7b": {
       "_meta": {
         "anthropic/alwaysLoad": true
       },
@@ -2683,6 +2683,11 @@
                 {
                   "additionalProperties": false,
                   "properties": {
+                    "after": {
+                      "description": "Optional runtime-owned outcome of choosing this option; the only value is pause. Set it on an answer that means waiting on something outside this task (an external developer, a PR update, a deploy, the owner's own later action): when the owner picks it the runtime records the answer and pauses the task, nothing runs until the owner resumes it, and on resume you receive the answer. Never set it on an answer after which work can continue. A free-text answer never pauses.",
+                      "enum": ["pause"],
+                      "type": "string"
+                    },
                     "detail": {
                       "description": "Optional short consequence shown below the label. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them.",
                       "maxLength": 1000,
@@ -2737,6 +2742,11 @@
                       {
                         "additionalProperties": false,
                         "properties": {
+                          "after": {
+                            "description": "Optional runtime-owned outcome of choosing this option; the only value is pause. Set it on an answer that means waiting on something outside this task (an external developer, a PR update, a deploy, the owner's own later action): when the owner picks it the runtime records the answer and pauses the task, nothing runs until the owner resumes it, and on resume you receive the answer. Never set it on an answer after which work can continue. A free-text answer never pauses.",
+                            "enum": ["pause"],
+                            "type": "string"
+                          },
                           "detail": {
                             "description": "Optional short consequence shown below the label. Write file paths in backticks, for example `crates/x/src/y.rs:42`, so the owner can open them.",
                             "maxLength": 1000,

@@ -13,7 +13,7 @@ import { clock } from "./selectors";
 import { humanRole } from "./session-model";
 
 /** `optionsOnly`: its options act by themselves (the runtime's stop question, a skill proposal), so an option takes no added words. */
-export type Ask = { id: string; draftBinding?: Decision["draftBinding"]; text: string; description?: string; headline?: string; from: string; language?: "ru" | "en"; at: number | null; unavailable?: string; topic?: string; optionsOnly?: true; options: { label: string; sub?: string; optionId?: string; recommended?: true; destructive?: true; discard?: DiscardFacts }[]; answer: { text: string } | null };
+export type Ask = { id: string; draftBinding?: Decision["draftBinding"]; text: string; description?: string; headline?: string; from: string; language?: "ru" | "en"; at: number | null; unavailable?: string; topic?: string; optionsOnly?: true; options: { label: string; sub?: string; optionId?: string; recommended?: true; pauses?: true; destructive?: true; discard?: DiscardFacts }[]; answer: { text: string } | null };
 /** The owner's answer to one question, as the form will send it. */
 export type AskAnswer = { ask: Ask; text: string; optionId: string | null; attachments?: AttachmentInput[] };
 
@@ -130,7 +130,7 @@ function Question(props: Shared & { ask: Accessor<Ask>; n: number; of: number; h
     <Show when={ask().unavailable}><div class="cap st-warn ws-dc-note">{ask().unavailable}</div></Show>
     {note}
     {/* Answers that say what they do (the runtime's stop question) are full-width rows, the label over its consequence. */}
-    <div class={ask().options.some(o => o.sub || o.recommended) ? "dc-opts dc-opts-rows" : "dc-opts"} role="radiogroup" aria-label={copy().choices(many() ? props.n : undefined)}>
+    <div class={ask().options.some(o => o.sub || o.recommended || o.pauses) ? "dc-opts dc-opts-rows" : "dc-opts"} role="radiogroup" aria-label={copy().choices(many() ? props.n : undefined)}>
       <Keyed each={ask().options} by={keyOf}>{(o, i) => {
         const id = createUniqueId();
         const checked = () => chosen() === keyOf(o());
@@ -139,7 +139,7 @@ function Question(props: Shared & { ask: Accessor<Ask>; n: number; of: number; h
         const select = () => { if (!off() && !ws.gate(props.needs)) choose(checked() ? null : keyOf(o())); };
         const contents = () => <>
           <span class="n" aria-hidden="true"><span class="dc-option-number">{i() + 1}</span><span class="dc-radio-dot" /></span>
-          <span class="t" id={id + "-label"}>{label().nodes}<Show when={o().recommended}><span class="cap st-ok ws-dc-rec">{workspaceCopy("questionRecommended", ask().language ?? "en")}</span></Show></span>
+          <span class="t" id={id + "-label"}>{label().nodes}<Show when={o().recommended}><span class="cap st-ok ws-dc-rec">{workspaceCopy("questionRecommended", ask().language ?? "en")}</span></Show><Show when={o().pauses}><span class="cap ws-dc-rec" data-pauses-task>{workspaceCopy("questionPausesTask", ask().language ?? "en")}</span></Show></span>
           <Show when={o().sub}><span class="sub" id={id + "-detail"}>{detail().nodes}</span></Show>
         </>;
         // Only options with links need separate hit targets. The link is never a descendant of the radio.

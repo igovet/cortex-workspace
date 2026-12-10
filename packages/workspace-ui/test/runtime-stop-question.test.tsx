@@ -82,6 +82,18 @@ it.each([["en", "ru-RU", "Recommended", ""], ["ru", "en-US", "Recommended", "ful
   },
 );
 
+// An option the coordinator marked as waiting on something outside the task says it pauses the task; no other option does.
+it("marks only the option that pauses the task", async () => {
+  const question = wire({ runtimeStop: false, headline: undefined, prompt: "Leave the task open until the pull request is updated?",
+    options: [{ optionId: "o1", label: "Continue after the PR update", after: "pause" }, { optionId: "o2", label: "Close the task" }] });
+  expect(question.options.map(o => o.pauses)).toEqual([true, undefined]);
+  await mount([question]);
+  const options = [...document.querySelectorAll('[role="radio"]')];
+  expect(options[0].querySelector("[data-pauses-task]")?.textContent).toBe("Pauses the task");
+  expect(options[1].querySelector("[data-pauses-task]")).toBeNull();
+  expect(options.map(o => o.getAttribute("aria-checked"))).toEqual(["false", "false"]);
+});
+
 // A stop question the runtime replaced says so and shows its one-line reason, never the whole earlier text as a bare line.
 it("reads a replaced runtime question as replaced by the one below, and another withdrawn one by its first line", async () => {
   const replaced = mapDecision({ decisionId: "wd_q1", kind: "question", questionId: "q1", batchId: null, executionId: "e", acpSessionId: "s", scope: "task",

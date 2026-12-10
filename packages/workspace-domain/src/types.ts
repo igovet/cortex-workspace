@@ -532,7 +532,7 @@ export type Decision = {
   /** The runtime's resolved task language, when available in the question projection. */
   language?: "ru" | "en";
   /** `sub` says what choosing the option does; `recommended` marks the runtime's recommended answer. */
-  text: string; description?: string; unavailable?: string; options: { label: string; sub?: string; optionId?: string; recommended?: true; destructive?: true; discard?: DiscardFacts }[];
+  text: string; description?: string; unavailable?: string; options: { label: string; sub?: string; optionId?: string; recommended?: true; pauses?: true; destructive?: true; discard?: DiscardFacts }[];
   effect?: string; scope?: string; ifDenied?: string;
   /** `attachments`: the files the owner attached to this answer, as saved references. */
   answer: { text: string; at: number | null; attachments?: AttachmentRef[] } | null; withdrawn: boolean; suspended?: boolean;

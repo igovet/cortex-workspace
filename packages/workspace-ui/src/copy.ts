@@ -156,6 +156,7 @@ export const COPY = {
   changesWithoutGit: "Changes were applied in the project folder. This project has no Git repository, so there is no diff to show here.",
   confirmStop: "Confirm stop",
   questionRecommended: "Recommended",
+  questionPausesTask: "Pauses the task",
   discardTextDraft: "Discard text draft",
   discardAnswerDraft: "Discard answer draft",
   textDraftStorageUnavailable: "The local draft could not be updated on this device.",
