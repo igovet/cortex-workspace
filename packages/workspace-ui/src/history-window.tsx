@@ -1,13 +1,12 @@
 import { createComputed, createMemo, createSignal, For, onCleanup, onMount, untrack, type Accessor, type JSX } from "solid-js";
 import { sameItems } from "./row-slots";
+import { slicingRows } from "./row-slicing";
 
 const ESTIMATE = 96, OVERSCAN = 500;
 /** A slice of row building: after this long (ms) rows still to draw wait for the next frame, so a keystroke or a wheel step is
  *  never queued behind more than one slice. */
 export const SLICE_MS = 6;
-let slicing = true;
-/** Rows are built in slices (the default). A test environment with no layout, where every slice is instant, builds them at once. */
-export const sliceRows = (on: boolean) => { slicing = on; };
+export { sliceRows } from "./row-slicing";
 export type HistoryPosition = { id: string; offset: number };
 
 /** Prefix sums for variable-height rows. A resize changes only the containing sums. */
@@ -237,7 +236,7 @@ export function createHistoryWindow(ids: Accessor<string[]>, scroller: () => HTM
       const want = visible(), view = untrack(viewport);
       forget(want);
       const must = new Set([target(), pinned(), restoring()?.bookmark.id, view.anchor]);
-      for (const id of want) if (!slicing || must.has(id)) have.add(id);
+      for (const id of want) if (!slicingRows() || must.has(id)) have.add(id);
       setDrawn(want.filter(id => have.has(id)));
       if (have.size < want.length) schedule(true);
     };
