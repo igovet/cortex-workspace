@@ -362,9 +362,14 @@ export const OWNER_WAIT_WORDS = "waiting for you";
 /** The open owner decision (question or permission) that belongs to this worker, if any: its row reads "Waiting for you" then. */
 export const openDecisionOf = (open: Decision[], workerId: string): Decision | undefined => open.find(d => d.workerId === workerId && !d.suspended && !d.held);
 
-/** The worker the team bar names first: the newest one at work, else the newest still active, else the newest one. */
-const reportingWork = (w: Worker) => !w.stale && !w.superseded && w.replacedIn === undefined && !w.waitsFor && workerState(w).spin === true;
-export const leadWorker = (m: SessionModel): Worker | undefined => m.running.find(reportingWork) ?? m.active[0] ?? m.workers.find(w => !isFinished(w)) ?? m.workers[0];
+/** The worker the team bar names first: the newest one at work, else the newest current one still active (a confirmed state
+ *  before an unconfirmed one), else the newest one. A worker of an earlier plan version or attempt is never named while the
+ *  current one waits a moment between its steps. */
+const currentWorker = (w: Worker) => !w.stale && !w.superseded && w.replacedIn === undefined;
+const reportingWork = (w: Worker) => currentWorker(w) && !w.waitsFor && workerState(w).spin === true;
+export const leadWorker = (m: SessionModel): Worker | undefined => m.running.find(reportingWork)
+  ?? m.active.find(w => currentWorker(w) && w.status !== "unknown") ?? m.active.find(currentWorker)
+  ?? m.workers.find(w => currentWorker(w) && !isFinished(w)) ?? m.workers.find(isFinished) ?? m.workers[0];
 
 /**
  * The task's lead worker and the control for the full team and plan, outside the scrolling feed.

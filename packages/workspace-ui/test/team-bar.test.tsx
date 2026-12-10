@@ -287,3 +287,14 @@ it("reads waiting for you in the capsule when the lead worker has an open owner 
   expect(bar()?.getAttribute("data-tone")).toBe("waiting");
   expect(bar()?.querySelector(".mc-status-what")?.textContent).toBe("waiting for you");
 });
+
+it("never names a replaced attempt with no recorded outcome while the current worker waits between steps", async () => {
+  const current = worker({ id: "now", roleLabel: "DevOps + Accessibility developer", waitLabel: "Waiting for its command" } as Partial<Worker>);
+  const ghost = worker({ id: "old", roleLabel: "Frontend + QA developer", status: "unknown", superseded: true, replacedIn: 4 });
+  await mount(world([ghost, current]));
+  expect(bar()?.querySelector(".mc-status-who")?.textContent).toBe("DevOps + Accessibility developer");
+  await openDetails();
+  const text = panel().textContent ?? "";
+  expect(text).not.toContain("Not confirmed");
+  expect(text).not.toContain("Frontend + QA developer");
+});

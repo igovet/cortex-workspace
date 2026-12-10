@@ -42,6 +42,7 @@ export function workerState(w: Worker, withoutWait = false): Face {
   if (w.status === "cancelled" && w.endedReason === "stopped_by_coordinator")
     return w.stopUnconfirmed ? { label: "Stop not confirmed", tone: "st-warn", icon: "help" }
       : { label: "Stopped by coordinator", tone: "st-idle", icon: "x-circle" };
+  if (replacedUnconfirmed(w)) return { label: w.replacedIn !== undefined ? `Replaced in plan v${w.replacedIn}` : "Replaced", tone: "st-idle", icon: "refresh" };
   if (w.status === "failed" && w.replacedIn !== undefined) return { label: `Replaced in plan v${w.replacedIn}`, tone: "st-idle", icon: "refresh" };
   if (w.status === "failed" && w.blockerKind && Object.hasOwn(FAILED_AS, w.blockerKind)) return FAILED_AS[w.blockerKind];
   const failed = w.status === "completed" ? w.result?.checks.filter(c => c.outcome === "failed").length ?? 0 : 0;
@@ -61,11 +62,13 @@ export function attemptsByNode(workers: Worker[]): { latest: Worker; earlier: Wo
 }
 const ACTIVE: WorkerStatus[] = ["working", "waiting_you", "paused", "unknown"];
 const FINISHED: WorkerStatus[] = ["completed", "failed", "cancelled"];
-export const isFinished = (w: Worker) => FINISHED.includes(w.status);
+/** An attempt of an earlier plan version or result with no recorded outcome: the plan replaced it, so it is not at work. */
+export const replacedUnconfirmed = (w: Worker) => w.status === "unknown" && (w.superseded === true || w.replacedIn !== undefined);
+export const isFinished = (w: Worker) => FINISHED.includes(w.status) || replacedUnconfirmed(w);
 /** How many workers are at work, finished with a result, cancelled and failed. A cancelled or failed worker never counts as finished. */
 export function workerCounts(workers: Worker[]) {
   const count = (status: WorkerStatus) => workers.filter(w => w.status === status).length;
-  return { active: workers.filter(w => ACTIVE.includes(w.status)).length, done: count("completed"), cancelled: count("cancelled"), failed: count("failed") };
+  return { active: workers.filter(w => ACTIVE.includes(w.status) && !replacedUnconfirmed(w)).length, done: count("completed"), cancelled: count("cancelled"), failed: count("failed"), replaced: workers.filter(replacedUnconfirmed).length };
 }
 /**
  * Where an owner message to the coordinator is, from the runtime's facts: taken from the queue by the service, recorded
@@ -82,7 +85,7 @@ export function messageDelivery(m: Pick<Message, "delivery" | "deliveredAt" | "f
 /** The one outcome line for a settled set of workers, shown in the task header and the right-hand panel. */
 export function workersOutcome(workers: Worker[], active: number): string {
   const c = workerCounts(workers);
-  return `${active} active, ${c.done} finished${c.cancelled ? `, ${c.cancelled} cancelled` : ""}${c.failed ? `, ${c.failed} failed` : ""}`;
+  return `${active} active, ${c.done} finished${c.cancelled ? `, ${c.cancelled} cancelled` : ""}${c.failed ? `, ${c.failed} failed` : ""}${c.replaced ? `, ${c.replaced} replaced` : ""}`;
 }
 
 export type ComposerMode = "live" | "paused" | "stopping" | "draft" | "review" | "closed" | "ended" | "archived" | "offline" | "unconfirmed" | "automatic";
@@ -147,7 +150,7 @@ export function sessionModel(index: WorkspaceIndex, id: string): SessionModel | 
   }
   return {
     view, session, archivedDispatches, workers, messages, mode: composerMode(view),
-    active: workers.filter(w => ACTIVE.includes(w.status) && !w.stale), finished: workers.filter(isFinished), running: view.running ? workers.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel) : [],
+    active: workers.filter(w => ACTIVE.includes(w.status) && !w.stale && !replacedUnconfirmed(w)), finished: workers.filter(isFinished), running: view.running ? workers.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel) : [],
     queue: messages.filter(m => m.mode === "queue" && m.delivery === "queued" && m.workerId === null), open: view.task.closedAs === "unconfirmed" ? [] : session.decisions.filter(isOpen),
     planRevision: compact?.revision ?? session.plan?.revision,
     planDone: compact?.done ?? nodes.filter(n => n.workerId && byId.get(n.workerId)?.status === "completed").length,
