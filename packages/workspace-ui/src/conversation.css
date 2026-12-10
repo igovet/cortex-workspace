@@ -806,23 +806,36 @@ html[data-shell="phone"] .task-conversation .dock :is(.ws-team-lead, .ws-team-al
   padding-inline: 5px; background: transparent; color: var(--fg-2); border: 0; border-radius: 5px; cursor: pointer;
 }
 .attempt-toggle:hover { background: var(--bg-hover); }
+/* One line, one height. Name, engine and model, state and time never wrap or move each other: the state chip keeps its room,
+   and when the row is narrow the chip gives way first, then the route, then the name. */
 .attempt-caption {
-  position: relative; pointer-events: none; display: flex; flex-wrap: wrap; align-items: baseline;
-  padding: 5px 5px 5px 28px; gap: 1px 9px; font-size: 13px; line-height: 1.5; min-width: 0;
+  position: relative; pointer-events: none; display: flex; flex-wrap: nowrap; align-items: center; width: 100%;
+  padding: 0 5px 0 28px; gap: 0 9px; font-size: 13px; line-height: 20px; height: 34px; min-width: 0; overflow: hidden;
 }
-.attempt-worker-link, .attempt-name { font-weight: 550; color: var(--fg); overflow-wrap: anywhere; }
+.attempt-worker-link, .attempt-name { flex: 0 1 auto; min-width: 8ch; font-weight: 550; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .attempt-worker-link { pointer-events: auto; text-underline-offset: 3px; }
 .attempt-worker-link:hover, .attempt-worker-link:focus-visible { text-decoration: underline; }
-.attempt-route { min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-size: 12px; }
-.attempt-caption .attempt-state { font-size: 12px; }
-.attempt-duration { font-size: 12px; color: var(--fg-2); }
-.attempt-duration::before { content: "·"; margin-inline-end: 8px; }
+.attempt-route { flex: 0 3 auto; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.attempt-route:empty { display: none; }
+.attempt-caption .attempt-state { flex: 0 6 24ch; width: 24ch; min-width: 9ch; margin-inline-start: auto; font-size: 12px; text-align: end; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
+.attempt-duration { flex: none; min-width: 5ch; font-size: 12px; color: var(--fg-2); text-align: end; white-space: nowrap; }
+.attempt-duration:not(:empty)::before { content: "·"; margin-inline-end: 8px; }
+.attempt-doing { margin: 0 5px 4px 33px; height: 18px; font-size: 12px; line-height: 18px; color: var(--fg-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* The workers of one step as one card. */
+.conversation-team { min-width: 0; display: flex; flex-direction: column; padding: 4px 6px; border: 1px solid var(--line); border-radius: 8px; }
+.team-head { display: flex; align-items: center; gap: 0 8px; height: 26px; padding-inline: 5px; font-size: 12px; color: var(--fg-2); white-space: nowrap; }
+.team-title { font-weight: 600; color: var(--fg); }
+.team-count::before { content: "·"; margin-inline-end: 8px; }
+.team-working { margin-inline-start: auto; min-width: 11ch; text-align: end; }
+.conversation-team .conversation-attempt + .conversation-attempt { border-top: 1px solid var(--line); }
 .attempt-evidence { min-width: 0; margin: 3px 0 8px 11px; padding: 2px 0 2px 14px; border-inline-start: 1px solid var(--line); }
 .attempt-evidence .step { margin-block: 0; }
 .attempt-report { margin: 8px 0 4px; font-size: 14px; line-height: 1.5; color: var(--fg); overflow-wrap: anywhere; }
 .attempt-report > .lnk { margin-block-start: 4px; }
 .attempt-empty, .attempt-earlier { margin: 4px 0; font-size: 12px; color: var(--fg-2); }
 html[data-shell="phone"] .attempt-head { min-height: 44px; }
+html[data-shell="phone"] .attempt-caption { height: 44px; }
+html[data-shell="phone"] .attempt-caption .attempt-state { flex-basis: 14ch; width: 14ch; }
 
 /* Keep scrolled content clear of the mobile task header at every scroll position. */
 .ws-app:is([data-shell="phone"], [data-compact-web]) .task-conversation .timeline { margin-block-start: 10px; }

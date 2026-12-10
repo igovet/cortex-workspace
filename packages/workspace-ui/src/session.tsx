@@ -28,7 +28,8 @@ import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, 
 import { TaskOwnerActions } from "./owner-actions";
 import { SpendLine } from "./task-spend";
 import { createOpenState, Fold, TextSteps } from "./feed";
-import { ActivityRead, ConversationAttempt, ConversationVerification, createActivityRead } from "./conversation-attempt";
+import { ActivityRead, ConversationAttempt, ConversationTeam, ConversationVerification, createActivityRead } from "./conversation-attempt";
+import { groupTeams } from "./team-runs";
 import "./conversation.css";
 
 import { ResultText, resultPreview } from "./result-text";
@@ -906,8 +907,11 @@ function createTaskFirstView(ws: Ws, model: Accessor<SessionModel | null>, part:
  * sprint's page (PlanningPlace): the sprint's brief and saved history stay visible while the task's first reads settle.
  * The plan stands for approval on the sprint, so neither a result card nor a task decision is offered here.
  */
+/** "Waiting for <worker>…" at the end of the feed says what the composer's team line already says: a running worker shown there. */
+export const waitingLineRepeatsDock = (m: SessionModel, teamShown: boolean) => teamShown && m.running.length > 0;
+
 /** Current wait at the end of the conversation; owner decisions take priority over background waits. */
-function ConversationStatus(props: { m: SessionModel; stranded: boolean; questionInDock?: boolean }) {
+function ConversationStatus(props: { m: SessionModel; stranded: boolean; questionInDock?: boolean; teamShown?: boolean }) {
   const model = () => props.m;
   const files = () => model().view.filesWait;
   const recovery = () => model().view.task.observedPhase === "recovery";
@@ -917,7 +921,7 @@ function ConversationStatus(props: { m: SessionModel; stranded: boolean; questio
   return <>
     <For each={external()}>{w => <ExternalWaitLine wait={w.externalWait!} />}</For>
     <Show when={ownerWaiting()} fallback={<Show when={showFiles()} fallback={<Show when={!recovery() && !external().length}>
-      <Show when={model().view.waitFact && !model().running.length} fallback={<Show when={actorWorking(model())}><WorkingIndicator text={actorLine(model())} /></Show>}>
+      <Show when={model().view.waitFact && !model().running.length} fallback={<Show when={actorWorking(model()) && !waitingLineRepeatsDock(model(), !!props.teamShown)}><WorkingIndicator text={actorLine(model())} /></Show>}>
         <div class="ws-working ws-waiting" role="status"><I n="hourglass" s={12} class="st-warn" /><span>{model().view.waitFact?.text}</span></div>
       </Show>
     </Show>}>
@@ -1020,11 +1024,13 @@ export function Conversation(props: {
     return ws.panels.showStreamingText() || terminal ? rows
       : rows.filter(row => row.kind !== "cortex" || !row.streaming);
   }, undefined, { equals: sameItems });
-  const ids = createMemo(() => {
+  const listed = createMemo(() => {
     const facts = factsReady();
-    return timeline().filter(e => e.kind !== "workers" && ((e.kind !== "message" && e.kind !== "result") || facts)
-      && (e.kind !== "fold" || !!shownFold(e, ws.panels.showAllTools()).text)).map(e => e.id);
-  }, undefined, { equals: sameItems });
+    return groupTeams(timeline().filter(e => e.kind !== "workers" && ((e.kind !== "message" && e.kind !== "result") || facts)
+      && (e.kind !== "fold" || !!shownFold(e, ws.panels.showAllTools()).text)));
+  });
+  const ids = createMemo(() => listed().shown.map(e => e.id), undefined, { equals: sameItems });
+  const teams = () => listed().teams;
   const windowed = createHistoryWindow(ids, () => scroller);
   const entries = createMemo(() => new Map(timeline().map(e => [e.id, e])));
   const attemptWorkers = createMemo(() => new Map(props.model()?.workers.map(w => [w.id, w])));
@@ -1419,8 +1425,12 @@ export function Conversation(props: {
           })()}</Match>
           <Match when={entry(id).kind === "worker_attempt"}>{(() => {
             const row = () => entry(id) as Extract<TimelineEntry, {kind: "worker_attempt"}>;
-            return <ConversationAttempt row={row()} worker={attemptWorker(row())} archived={m().archivedDispatches.get(row().workerId)?.attemptId === row().attemptId}
-              taskId={m().view.id} machine={m().view.machine.id} now={props.now} state={opened} />;
+            const archived = (r: Extract<TimelineEntry, {kind: "worker_attempt"}>) => m().archivedDispatches.get(r.workerId)?.attemptId === r.attemptId;
+            return <Show when={teams().get(id) as Extract<TimelineEntry, {kind: "worker_attempt"}>[] | undefined} fallback={
+              <ConversationAttempt row={row()} worker={attemptWorker(row())} archived={archived(row())}
+                taskId={m().view.id} machine={m().view.machine.id} now={props.now} state={opened} />}>
+              {rows => <ConversationTeam rows={rows()} worker={attemptWorker} archived={archived} taskId={m().view.id} machine={m().view.machine.id} now={props.now} state={opened} />}
+            </Show>;
           })()}</Match>
           <Match when={entry(id).kind === "result" && !planning()}>{(() => {
             const row = () => entry(id) as Extract<TimelineEntry, {kind: "result"}>;
@@ -1498,7 +1508,7 @@ export function Conversation(props: {
         </Show>
         <Show when={!loading()}>{saved?.tail}</Show>
         <Show when={runtimeVisible() && factsReady() && (m().mode === "live" || (m().mode === "automatic" && m().view.filesWait))}>
-          <ConversationStatus m={m()} stranded={stranded()} questionInDock={questionInDock()} />
+          <ConversationStatus m={m()} stranded={stranded()} questionInDock={questionInDock()} teamShown={!props.sprintFeed && !questionInDock()} />
         </Show>
         {/* Current controls follow all retained rows, including late messages. The feed can still be scrolled
             independently of the composer; tall batches never take space away from the reading viewport. */}

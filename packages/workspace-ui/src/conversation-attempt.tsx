@@ -8,7 +8,8 @@ import { LoadingStrip } from "./skeleton";
 import { withoutDisclosure } from "./result-disclosure";
 import { ResultText } from "./result-text";
 import type { Route } from "./router";
-import { dispatchFace, dispatchReason, duration, elapsedOf, workerLabel, workerState } from "./session-model";
+import { dispatchFace, dispatchReason, duration, elapsedOf, transientWait, workerLabel, workerState } from "./session-model";
+import { createPersisting } from "./transient-face";
 import { clock } from "./selectors";
 import { useTaskRoutes } from "./task-place";
 import { editDiff, isHiddenActivity, oneRowPerCall, stepFailed, viewOfActivity } from "./tool-names";
@@ -167,7 +168,26 @@ function AttemptEvidence(props: { w: Worker; state: OpenState; scope: string }) 
   </>;
 }
 
-export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; archived: boolean; machine: string; taskId: string; now: number; state: OpenState }) {
+type AttemptProps = { row: Dispatch; worker?: Worker; archived: boolean; machine: string; taskId: string; now: number; state: OpenState };
+
+/** Whether the worker's row says what it is doing right now, on a line of its own under the row. */
+const doingNow = (w: Worker | undefined) => w?.status === "working" && !w.stale ? (w.now ?? "").trim() : "";
+
+/**
+ * Workers dispatched together for one step: one card, one row per worker, and the working ones say what they do on one fixed line.
+ * A row keeps its place and height when its state changes; only its words and colour do.
+ */
+export function ConversationTeam(props: { rows: Dispatch[]; worker: (row: Dispatch) => Worker | undefined; archived: (row: Dispatch) => boolean; machine: string; taskId: string; now: number; state: OpenState }) {
+  const working = () => props.rows.filter(row => props.worker(row)?.status === "working").length;
+  return <section class="conversation-team" aria-label="Team">
+    <header class="team-head"><span class="team-title">Team</span><span class="team-count tnum">{props.rows.length} workers</span>
+      <span class="team-working tnum">{working() ? working() + " working" : "none working"}</span></header>
+    <Keyed each={props.rows} by={row => row.id}>{row => <ConversationAttempt row={row()} worker={props.worker(row())} archived={props.archived(row())} machine={props.machine}
+      taskId={props.taskId} now={props.now} state={props.state} team />}</Keyed>
+  </section>;
+}
+
+export function ConversationAttempt(props: AttemptProps & { team?: boolean }) {
   const ws = useWs();
   const routes = useTaskRoutes(() => ({ machine: props.machine, id: props.taskId }));
   const w = () => props.worker;
@@ -175,12 +195,14 @@ export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; arc
   const attempt = () => w()?.attempt;
   const route = () => ws.route(props.row.route ?? null);
   const suffix = () => (attempt()?.of ?? 0) > 1 || (attempt()?.n ?? 0) > 1 ? ", attempt " + attempt()!.n : "";
+  // A passing wait (capacity, slot, memory, provider) is shown only once it has lasted; until then the row keeps its usual state.
+  const waiting = createPersisting(() => !!w() && !!transientWait(w()!));
   const face = () => {
     const worker = w();
     const terminal = props.row.terminalStatus;
     if (!worker || worker.stale || (terminal && terminal !== worker.status)) return dispatchFace(props.row);
     if (worker.result?.objectiveStatus === "partial") return { label: "Partially delivered", tone: "st-warn" };
-    return workerState(worker);
+    return workerState(worker, !waiting());
   };
   const timing = () => {
     const elapsed = w() && duration(elapsedOf(w()!, props.now));
@@ -191,7 +213,7 @@ export function ConversationAttempt(props: { row: Dispatch; worker?: Worker; arc
   const toggle = () => props.state.toggle(props.row.id);
   return <ActivityDisclosure class="conversation-attempt" workerId={props.row.workerId} label={name() + " attempt"}
     name={name() + suffix()} to={w() || props.archived ? routes.workers(props.row.workerId) : undefined} route={route()} status={face().label} tone={face().tone}
-    time={timing()} open={open()} toggle={toggle}>
+    time={timing()} open={open()} toggle={toggle} doing={props.team ? doingNow(w()) : undefined} reserveDoing={props.team && w()?.status === "working"}>
     <Show when={dispatchReason(props.row)}>{reason => <p class="attempt-empty">{reason()}</p>}</Show>
     <Show when={ws.store.readWorkerAttempt && (w()?.activityDeferred || props.archived && !w())} fallback={<Show when={w()} fallback={<p class="attempt-empty">{props.archived ? <A class="lnk" to={routes.workers(props.row.workerId)}>Open worker activity</A> : "This attempt’s details are unavailable in the current worker list."}</p>}>
       {worker => <AttemptEvidence w={worker()} state={props.state} scope={props.row.id} />}
@@ -267,8 +289,8 @@ function VerificationCommands(props: {items: Activity[]; taskId: string; scope: 
     }}</Keyed></Show>;
 }
 
-function ActivityDisclosure(props: { class: string; workerId?: string; label: string; name: string; to?: Route; route?: string | null;
-  status: string; tone?: string; time?: string; open: boolean; toggle: () => void; children: JSX.Element }) {
+export function ActivityDisclosure(props: { class: string; workerId?: string; label: string; name: string; to?: Route; route?: string | null;
+  status: string; tone?: string; time?: string; open: boolean; toggle: () => void; doing?: string; reserveDoing?: boolean; children: JSX.Element }) {
   const bodyId = createUniqueId();
   let trigger: HTMLButtonElement | undefined;
   return <article class={props.class} data-worker-id={props.workerId} aria-label={props.label}
@@ -281,11 +303,12 @@ function ActivityDisclosure(props: { class: string; workerId?: string; label: st
         aria-expanded={props.open} aria-controls={bodyId} onClick={props.toggle}><I n={props.open ? "chevron-down" : "chevron-right"} s={14} /></button>
       <div class="attempt-caption">
         <Show when={props.to} fallback={<span class="attempt-name">{props.name}</span>}>{to => <A class="attempt-worker-link" to={to()}>{props.name}</A>}</Show>
-        <Show when={props.route}>{route => <span class="attempt-route">{route()}</span>}</Show>
-        <span class={"attempt-state " + (props.tone ?? "")}>{props.status}</span>
-        <Show when={props.time}>{time => <span class="attempt-duration tnum">{time()}</span>}</Show>
+        <Show when={props.route}>{route => <span class="attempt-route" data-tooltip={route()}>{route()}</span>}</Show>
+        <span class={"attempt-state " + (props.tone ?? "")} data-tooltip={props.status}>{props.status}</span>
+        <span class="attempt-duration tnum">{props.time}</span>
       </div>
     </div>
+    <Show when={props.reserveDoing}><p class="attempt-doing" aria-live="off">{props.doing}</p></Show>
     <div id={bodyId} hidden={!props.open}><Show when={props.open}><div class="attempt-evidence">{props.children}</div></Show></div>
   </article>;
 }

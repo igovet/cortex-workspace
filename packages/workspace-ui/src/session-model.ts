@@ -18,6 +18,13 @@ const FACES: Record<WorkerStatus, Face> = {
   cancelled: { label: "Cancelled", tone: "st-idle", icon: "x-circle" },
 };
 export const workerFace = (status: WorkerStatus) => FACES[status];
+/** A capacity, slot, memory or provider wait: a state a worker passes through in moments, never a result. Only a worker that
+ *  has not finished shows one. */
+export function transientWait(w: Worker): Face | undefined {
+  if (isFinished(w)) return undefined;
+  const label = resourceWaitLabel(w.resourceWait) ?? w.waitLabel;
+  return label ? { label, tone: "st-warn", icon: "hourglass" } : undefined;
+}
 /** A failed worker that named its dead end reads as that dead end: it found problems another role has to fix, or it could
  *  not run its work on this machine. Neither is a crash. */
 const FAILED_AS: Record<string, Face> = {
@@ -26,9 +33,9 @@ const FAILED_AS: Record<string, Face> = {
 };
 /** A finished worker whose check failed never reads as a clean finish. A cancelled worker whose session is still being
  *  stopped reads as stopping; an attempt a newer plan replaced says so rather than reading as a current failure. */
-export function workerState(w: Worker): Face {
-  const resource = resourceWaitLabel(w.resourceWait);
-  if (resource || w.waitLabel) return { label: resource ?? w.waitLabel!, tone: "st-warn", icon: "hourglass" };
+export function workerState(w: Worker, withoutWait = false): Face {
+  const wait = withoutWait ? undefined : transientWait(w);
+  if (wait) return wait;
   if (w.externalWait?.open && (w.status === "working" || w.status === "unknown") && !w.stale && !w.superseded && w.replacedIn === undefined)
     return { label: w.externalWait.historical ? "Last recorded external wait" : "Waiting for external job", tone: "st-idle", icon: "hourglass" };
   if (w.status === "cancelled" && w.stopping) return { label: "Stopping…", tone: "st-warn", icon: "loader", spin: true };

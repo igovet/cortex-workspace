@@ -44,6 +44,7 @@ A current blocking decision card appears only while work is stopped for the owne
   Conversation shows the coordinator's messages in the task's language, alongside work rows, questions
   and results. Each recorded worker dispatch has a row in delivery order. Its name opens the matching
   attempt in Work details, including a failed attempt that another worker replaced.
+  A worker row is one line at a fixed height: name, engine and model, state and time. The state keeps a reserved width and ends in an ellipsis; on a narrow screen the state shortens first, then the model. A capacity, slot, memory or provider wait appears on the row only after it has lasted 800 ms, so a passing wait never flashes or moves the row, and a finished worker never shows one. Workers dispatched back to back are one "Team" card with a row each; a working worker shows what it is doing on one muted line under its row. The line "Waiting for <worker>…" at the end of the feed is dropped while the composer's team line already names the working worker.
   Workers also lists the earlier attempt with its own status. Earlier attempts keep the role from their delivery and the
   recorded outcome. An interrupted attempt shows its recorded reason when expanded. If the current roster cannot confirm the attempt and history has no recorded outcome, the row shows **Status unavailable**. Its confirmed model and effort appear between the name and status when
   recorded. Expanding the row shows its recorded file changes, verification commands
