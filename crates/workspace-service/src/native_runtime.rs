@@ -1610,6 +1610,10 @@ impl Runtime {
                 step["state"].as_str(),
                 Some("RECOVERING" | "PLANNING" | "RECONCILING")
             ) {
+                // Attempts cancelled for recovery or replanning leave no command running.
+                if step["state"] == "RECOVERING" {
+                    self.stop_task_commands(task).await;
+                }
                 // Continue on the task's coordinator regardless of mode or steering.
                 // Resolve it before recording delivery of any owner messages.
                 self.take_queued(task).await?;
@@ -3018,6 +3022,32 @@ impl Runtime {
             .await
             .get(task)
             .is_some_and(|pump| pump.done.has_changed().is_ok() && !*pump.done.borrow())
+    }
+    /// Stop every supervised command this service still runs for the task, whatever
+    /// attempt or channel started it, and give the owning monitors a bounded window to
+    /// record their outcomes. The owner's pause or close, and a cancelled attempt, end
+    /// its commands: a leftover command never keeps the task's commands open.
+    pub(super) async fn stop_task_commands(&self, task: &str) {
+        let waits = {
+            let commands = self.host.commands.lock().await;
+            commands
+                .values()
+                .filter(|command| command.task == task)
+                .map(|command| {
+                    crate::native_sessions::request_command_stop(&command.cancel);
+                    command.done.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        if waits.is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(8), async {
+            for mut done in waits {
+                let _ = done.wait_for(|done| *done).await;
+            }
+        })
+        .await;
     }
     pub(super) async fn settle_task(&self, task: &str) -> CoreResult<()> {
         let done = {
