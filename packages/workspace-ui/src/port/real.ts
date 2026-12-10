@@ -1417,13 +1417,24 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   let historyTurn = 0;
   const historyChanged = (taskId: string) => { historyDue.set(taskId, ++historyTurn); };
   const historyPositions = new Map<string, { watermark: string; cursor: string | null }>();
-  async function nativeHistory(projectId: string, operation: "history.page" | "history.earlier" | "history.tail", taskId: string, cursor: string | null, limit: number) {
+  async function nativeHistory(projectId: string, operation: "history.page" | "history.earlier" | "history.tail" | "history.pageCompact" | "history.tailCompact", taskId: string, cursor: string | null, limit: number) {
     const reply = await nativeRead(projectId, operation, { target: taskId, cursor, limit });
     if (reply.data.type !== "history") throw new Error("Native read type mismatch");
     return {
       page: decodeResponse("HistoryPage", reply.data.value).value as WireTypes["HistoryPage"] & { tailCursor?: unknown; prevCursor?: unknown },
       coverage: { generation: reply.generation, highWatermark: reply.highWatermark },
     };
+  }
+  /** Whether the service reads tool rows compact (`history.pageCompact`, `history.tailCompact`: a row without its full input and
+   *  output, which `history.step` reads on demand); an older service is read as before. */
+  let readsCompact = true;
+  const notOffered = (error: unknown) => error instanceof Error && /invalid_request|unsupported_operation/.test(error.message);
+  async function readForwardPage(projectId: string, taskId: string, cursor: string | null, limit: number) {
+    if (readsCompact) {
+      try { return await nativeHistory(projectId, "history.pageCompact", taskId, cursor, limit); }
+      catch (error) { if (!notOffered(error)) throw error; readsCompact = false; }
+    }
+    return nativeHistory(projectId, "history.page", taskId, cursor, limit);
   }
   /** One task's retained conversation, page by page: all of it, or with `from` (a forward cursor) only the rows written
    *  after the ones already held. `tail` is the forward cursor of the last page, null from a service that offers none. A
@@ -1440,7 +1451,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     for (;;) {
       if (cursor !== null) seen.add(cursor);
       const response = serviceMethods.includes("native.query")
-        ? await nativeHistory(projectId, "history.page", taskId, cursor, limit ?? 100)
+        ? await readForwardPage(projectId, taskId, cursor, limit ?? 100)
         : { page: await read("HistoryPage", "history.page", request(projectId, "history.page", {target:taskId,cursor,...(limit === undefined ? {} : {limit})})), coverage: undefined };
       if (current && !current()) throw new ConversationChanged();
       const next = response.page;
@@ -1475,9 +1486,17 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     // into one row, service updates left out) with the cursors of `history.earlier`; a service without it is read as before.
     let response: Awaited<ReturnType<typeof nativeHistory>>;
     if (assembled && readsTail) {
-      try { response = await nativeHistory(projectId, "history.tail", taskId, cursor, limit); }
+      try {
+        if (!readsCompact) response = await nativeHistory(projectId, "history.tail", taskId, cursor, limit);
+        else try { response = await nativeHistory(projectId, "history.tailCompact", taskId, cursor, limit); }
+        catch (error) {
+          if (!notOffered(error)) throw error;
+          readsCompact = false;
+          response = await nativeHistory(projectId, "history.tail", taskId, cursor, limit);
+        }
+      }
       catch (error) {
-        if (!(error instanceof Error && /invalid_request|unsupported_operation/.test(error.message))) throw error;
+        if (!notOffered(error)) throw error;
         readsTail = false;
         // The first read of a fresh walk chose its page size for assembled rows: the walk chooses again.
         if (assembled === "first") throw new TailUnavailable();
@@ -4096,6 +4115,16 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     },
     async readEditDiff({ projectId, ...params }) {
       return machine<import("@cortex/workspace-domain").EditDiffPage>("edit.diff", projectId, params);
+    },
+    async readStepText(projectId, taskId, rowSeq) {
+      // One tool row of a conversation read compact, whole: asked for only when its step is opened.
+      if (!serviceMethods.includes("native.query")) throw new Error("Tool output is unavailable.");
+      const reply = await nativeRead(projectId, "history.step", { target: taskId, sequence: String(rowSeq) });
+      if (reply.data.type !== "history") throw new Error("Native read type mismatch");
+      const page = decodeResponse("HistoryPage", reply.data.value).value;
+      const row = page.items.length === 1 ? page.items[0] : undefined;
+      if (!row || row.sequence !== String(rowSeq) || row.kind !== "tool" || typeof row.text !== "string") throw new Error("The service returned a different row.");
+      return row.text;
     },
     async readCommandOutput({ projectId, ...params }) {
       return machine<CommandOutput>("command.output", projectId, params);

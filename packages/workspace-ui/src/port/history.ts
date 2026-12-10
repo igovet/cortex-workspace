@@ -106,7 +106,10 @@ const merges = new WeakMap<FeedRow, { into: string | null | undefined; text: str
 function mergedStep(row: FeedRow, into: string | null | undefined, detail: ReturnType<typeof displayStep>) {
   const held = merges.get(row);
   if (held && held.into === into) return held.text;
-  const text = STEP_PREFIX + JSON.stringify({ ...displayStep(into ?? ""), ...detail });
+  const joined: Record<string, unknown> = { ...displayStep(into ?? ""), ...detail };
+  // The newer row decides whether the step is still read compact; a whole one carries its own fields.
+  if (!detail?.lazy) { delete joined.lazy; delete joined.rowSeq; }
+  const text = STEP_PREFIX + JSON.stringify(joined);
   merges.set(row, { into, text });
   return text;
 }

@@ -16,7 +16,7 @@ const machineReads = new Set(["overview","workflow.describe","config.read","proj
 const workspaceReads = new Set(["project.snapshot","tasks.list","tasks.get","executions.get","decisions.list","decisions.get","results.get","reports.read","history.page","events.page","requests.get","tasks.create"]);
 // Engine execution is refused unless the launcher's paid live mode (--live) set WEBDEV_LIVE.
 const live = process.env.WEBDEV_LIVE === "1";
-const liveWorkspace = new Set(["tasks.edit","tasks.start","executions.pause","executions.resume","executions.stop","workers.guide","workers.stop","questions.list","questions.resolve","permissions.list","permissions.resolve","results.review","reports.page","history.earlier","history.tail","tasks.page","tasks.board","tasks.description","tasks.state","tasks.options","project.status"]);
+const liveWorkspace = new Set(["tasks.edit","tasks.start","executions.pause","executions.resume","executions.stop","workers.guide","workers.stop","questions.list","questions.resolve","permissions.list","permissions.resolve","results.review","reports.page","history.earlier","history.tail","history.tailCompact","history.pageCompact","history.step","tasks.page","tasks.board","tasks.description","tasks.state","tasks.options","project.status"]);
 const liveMachineActions = new Set(["product.task","product.sprint","settings.assistant"]);
 function allowed(op, message) {
   if (live && op === "machine.call" && liveMachineActions.has(message?.op)) return true;
