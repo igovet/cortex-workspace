@@ -544,7 +544,9 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
   border-radius: 16px;
   background: var(--bg-raised);
 }
-.task-conversation .dock .dock-surface.mc-fold-surface > .mc-fold { padding: 4px 0 0; margin-inline-start: -6px; }
+/* Inside the composer surface the fold is not the timeline band: no band background and no outward margin, so the
+   control stays within the surface's padding on both sides (the start offset matches the head row above). */
+.task-conversation .dock .dock-surface.mc-fold-surface > .mc-fold { padding: 4px 0 0; margin: 0 0 0 -6px; background: transparent; }
 
 .task-conversation .dock > .ws-waiting {
   margin: 0;
