@@ -18,7 +18,16 @@ behavior: drag it by its header, resize from the corner, collapse it to a pill w
 locally (`cw.ws.autoConfig`). The header says **Not part of any project**. The button is disabled with its reason while
 the machine is offline, and absent where the port has no settings assistant.
 
-The first message is one of three goals:
+The chat starts in two steps. **Step 1** asks which models take part in orchestration: a checkbox list of every model
+switched on in Models, grouped by engine with the engine's connection status, all ticked by default (an engine without a
+connection, a sign-in or in use is shown with its reason and its models cannot be ticked). **Step 2** is the goal. The
+selection is a structured input of the start message (`models: [{engine, id}]`), validated against the switched-on models
+(`model_not_switched_on`, `invalid_models` for an empty or malformed list), stored on the chat and on each exchange, and
+shown in the history ("N models selected", expandable). **Change models** next to the goal chips reopens the list; the
+new selection applies with the next goal chip or message. The models' `enabled` lists in Models are never touched. On a
+phone the picker is part of the bottom sheet with larger tap targets.
+
+The goal is one of three:
 
 | Goal | Automatic selection of the assistant's own model |
 | --- | --- |
@@ -50,11 +59,38 @@ peer-process check; `crates/cortex-engine/src/broker.rs`), advertised with schem
 | `validate_configuration` | Checks a proposal against the Settings save rules without changing anything; each surface says valid, or the exact reason. |
 | `apply_configuration` | Applies a configuration through the Settings save path, or refuses with the exact reason. |
 
-Only switched-on models are used. The switch is each engine's `enabled` list in the routing surface (the Models page);
+Only switched-on models are used, and of those only the owner's selection. The switch is each engine's `enabled` list in the routing surface (the Models page);
 an empty list means no model of that engine is on. Validate and apply refuse a routing value that changes any
 engine's `enabled` list (`enabled_models_are_the_owners`) and any auto list, tier, pin, coordinator model,
 auxiliary model, default coordinator or model availability rule that names a model that is off
 (`model_not_switched_on`, naming the models). Provider availability rules stay allowed.
+
+### Coverage of the owner's selection
+
+Validate and apply enforce, on every proposed `routing` value (the runtime, not the prompt):
+
+- every selected model is Automatic (listed in its engine's auto list) with at least one tier, on an engine in
+  `providers` and not refused by a `deny` entry; otherwise `selected_models_not_engaged`, naming each model and the
+  field that fixes it (`models.<engine>.auto`, `models.<engine>.tiers.<id>`);
+- no switched-on model the owner left out is automatic, a coordinator model or pinned
+  (`unselected_model_engaged`); a model that is off is refused as before (`model_not_switched_on`);
+- what the models outside automatic routing still carry is normalized before the save: their tiers, preferred work,
+  preferred-when condition and tier efforts are cleared, so the saved file has no problem the Settings page would flag.
+  The apply reply lists it as `normalized`. Only assistant applies normalize; the regular Settings save refuses an
+  invalid shape.
+
+`read_models` lists only the selected models (and `selectedModels`); `read_settings` returns `selectedModels` too. The goals
+engage all selected models: spend first favours lighter and cheaper models and gives heavier ones the roles where they earn
+their cost, quality first gives the strongest models planning and review and the others routine work, balanced fits each
+model to its work.
+
+### Validation parity
+
+The service's routing validation refuses what the page flags with field paths: a model with `preferred_for` or
+`preferred_when` that is not in its engine's `auto` list is refused, also when the list is omitted (an empty list is not
+saved, so an omitted list is how the page's "Automatic off" arrives). The Engines and models page shows a **Clean up**
+button in a note when models outside Automatic still carry preferred work, tiers or efforts; it clears them in the draft
+(`cleanUpRules`), and **Save** writes it through the normal save path.
 
 Editable surfaces are `routing`, `model_availability`, `auxiliary_models` and `user_defaults`. Accounts, connections,
 credentials and MCP servers cannot be changed, and no tool output contains credentials, tokens, launch commands,

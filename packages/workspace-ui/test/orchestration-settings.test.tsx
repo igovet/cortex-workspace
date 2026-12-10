@@ -588,6 +588,28 @@ describe("orchestration settings, for assistive technology", () => {
     expect((last(s).value as RoutingRules).engines["claude-agent-acp"].policy.opus.tierEfforts).toEqual({ deep: { min: "medium", max: "high" } });
   });
 
+  it("Engines and models: Clean up clears preferred work and tiers of a model that is not Automatic, and the save goes through", async () => {
+    const s = await open(`${M}/orchestration/engines`, world(c => {
+      const e = c.surfaces.routing.engines["claude-agent-acp"];
+      e.auto = [];
+      e.tiers = { opus: ["deep"] };
+      e.policy = { opus: { effortFloor: null, maxEffort: "high", effortLadder: null, alsoStandardFor: null, preferredFor: ["review"], preferredWhen: null, requestNames: null, tierEfforts: null } };
+    }));
+    expect($("[data-cleanup]")?.textContent).toContain("A model is not Automatic");
+    expect($("[data-cleanup]")?.textContent).toContain("Opus");
+    expect(all("[data-problem]").map(e => e.textContent)).toContain("Turn on Auto first.");
+    button("Clean up")!.click();
+    await settled();
+    expect($("[data-cleanup]")).toBeNull();
+    expect(all("[data-problem]")).toHaveLength(0);
+    button("Save routing rules on This machine")!.click();
+    await settled();
+    const saved = (last(s).value as RoutingRules).engines["claude-agent-acp"];
+    expect(saved.tiers).toEqual({});
+    expect(saved.policy.opus.preferredFor).toBeNull();
+    expect(saved.policy.opus.maxEffort).toBe("high");
+  });
+
   it("Defaults: the coordinator is offered only models with a tier, at the efforts their tiers allow", async () => {
     await open(`${M}/orchestration/defaults`, world(c => {
       c.catalogue["claude-agent-acp"].models.push({ id: "haiku", label: "Haiku", efforts: ["low", "medium", "high"], observed: true }, { id: "sonnet", label: "Sonnet", efforts: ["low", "medium", "high", "xhigh"], observed: true });

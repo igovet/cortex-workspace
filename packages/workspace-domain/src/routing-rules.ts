@@ -100,6 +100,33 @@ export function autoVerdict(rules: RoutingRules, catalogue: Catalogue, engine: E
 }
 
 const rank = (id: string) => (EFFORT_LEVELS as readonly string[]).indexOf(id);
+/**
+ * What a model that is not Automatic may not carry: preferred work, a preferred-when condition, tiers and the effort ranges
+ * that belong to those tiers. `routingProblems` flags the first two ("Turn on Auto first."); the rest only mean something for an
+ * automatic model. This clears them for every model outside the automatic list, and touches nothing else.
+ */
+export function cleanUpRules(rules: RoutingRules): RoutingRules {
+  const next = copy(rules);
+  for (const engine of ENGINE_KEYS) {
+    const e = next.engines[engine];
+    for (const model of new Set([...Object.keys(e.policy), ...Object.keys(e.tiers)])) {
+      if (e.auto.includes(model)) continue;
+      delete e.tiers[model];
+      const p = e.policy[model];
+      if (p && (p.preferredFor || p.preferredWhen !== null || p.tierEfforts)) e.policy[model] = { ...p, preferredFor: null, preferredWhen: null, tierEfforts: null };
+    }
+  }
+  return next;
+}
+/** Whether `cleanUpRules` would change anything: the models it would clear, as `engine/model`. */
+export function cleanUpTargets(rules: RoutingRules): string[] {
+  const after = cleanUpRules(rules);
+  return ENGINE_KEYS.flatMap(engine => {
+    const a = rules.engines[engine], b = after.engines[engine];
+    return [...new Set([...Object.keys(a.policy), ...Object.keys(a.tiers)])].filter(m => JSON.stringify([a.policy[m], a.tiers[m]]) !== JSON.stringify([b.policy[m], b.tiers[m]])).map(m => `${engine}/${m}`);
+  });
+}
+
 /** The field-level rules of routing.json. The save refuses what this reports, so the UI and the command never disagree. */
 export function routingProblems(rules: RoutingRules, catalogue: Catalogue): Problem[] {
   const out: Problem[] = [], add = (path: string, message: string) => out.push({ path, message });

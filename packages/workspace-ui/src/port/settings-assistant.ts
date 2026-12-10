@@ -1,15 +1,19 @@
-import type { AssistantChat, AssistantDiffRow, AssistantEntry, AssistantGoalId, AssistantRevision, AssistantTarget, SettingsAssistantPort } from "@cortex/workspace-domain";
+import type { AssistantChat, AssistantDiffRow, AssistantEntry, AssistantGoalId, AssistantModel, AssistantRevision, AssistantTarget, SettingsAssistantPort } from "@cortex/workspace-domain";
 import { sideChatEntry, type MachineReply } from "./side-chat";
 
 const GOALS = new Set<string>(["saving", "balanced", "quality"]);
 const text = (v: unknown) => typeof v === "string" ? v : undefined;
 const record = (v: unknown): Record<string, unknown> | null => typeof v === "object" && v !== null && !Array.isArray(v) ? v as Record<string, unknown> : null;
 
+function models(raw: unknown): AssistantModel[] | null {
+  if (!Array.isArray(raw)) return null;
+  return raw.flatMap(m => { const x = record(m); return x && typeof x.engine === "string" && typeof x.id === "string" ? [{ engine: x.engine, id: x.id }] : []; });
+}
 function entry(raw: unknown): AssistantEntry | null {
   const base = sideChatEntry(raw);
   if (!base) return null;
-  const strategy = text(record(raw)?.strategy);
-  return strategy ? { ...base, strategy } : base;
+  const strategy = text(record(raw)?.strategy), picked = models(record(raw)?.models);
+  return { ...base, ...(strategy ? { strategy } : {}), ...(picked ? { models: picked } : {}) };
 }
 function row(raw: unknown): AssistantDiffRow | null {
   const r = record(raw);
@@ -35,6 +39,7 @@ export function assistantChat(raw: unknown): AssistantChat | null {
   const goals = Array.isArray(c.goals) ? c.goals.flatMap(g => { const x = record(g); return x && typeof x.id === "string" && GOALS.has(x.id) && typeof x.label === "string" ? [{ id: x.id as AssistantGoalId, label: x.label }] : []; }) : [];
   return {
     strategy: typeof c.strategy === "string" && GOALS.has(c.strategy) ? c.strategy as AssistantGoalId : null,
+    models: models(c.models),
     target: target?.kind === "new_profile" && typeof target.name === "string" ? { kind: "new_profile", name: target.name } : { kind: "active" },
     entries: c.entries.map(entry).filter((e): e is AssistantEntry => e !== null),
     revisions: c.revisions.map(revision).filter((r): r is AssistantRevision => r !== null),
@@ -61,8 +66,8 @@ export function createSettingsAssistantPort(call: (params: Record<string, unknow
       const reply = await ask({ action: "history" });
       return reply?.ok === true ? assistantChat(reply.result?.chat) : null;
     },
-    start: (goal, target?: AssistantTarget) => started({ action: "start", goal, ...(target ? { target } : {}) }),
-    send: (message, target?: AssistantTarget) => started({ action: "send", message, ...(target ? { target } : {}) }),
+    start: (goal, target?: AssistantTarget, picked?: AssistantModel[]) => started({ action: "start", goal, ...(target ? { target } : {}), ...(picked ? { models: picked } : {}) }),
+    send: (message, target?: AssistantTarget, picked?: AssistantModel[]) => started({ action: "send", message, ...(target ? { target } : {}), ...(picked ? { models: picked } : {}) }),
     async poll(entryId) {
       const reply = await ask({ action: "poll", entryId });
       const e = reply?.ok === true ? entry(reply.result?.entry) : null, chat = reply?.ok === true ? assistantChat(reply.result?.chat) : null;

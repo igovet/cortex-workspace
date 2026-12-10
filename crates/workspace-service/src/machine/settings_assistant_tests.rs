@@ -666,3 +666,176 @@ fn the_assistant_cannot_change_which_models_are_on_or_use_models_that_are_off() 
     let polled = f.settled(&started);
     assert_eq!(polled["entry"]["state"], "done", "{polled}");
 }
+
+fn engage(routing: &Value, auto: Value, tiers: Value, policy: Value) -> Value {
+    let mut r = routing.clone();
+    r["engines"]["codex-acp"]["auto"] = auto;
+    r["engines"]["codex-acp"]["tiers"] = tiers;
+    r["engines"]["codex-acp"]["policy"] = policy;
+    r
+}
+
+#[test]
+fn the_selection_is_validated_remembered_shown_and_changeable() {
+    let f = Fixture::new();
+    switch_on(&f, json!({"codex-acp":["gpt-a","gpt-b"]}));
+    let log = seen();
+    f.model(log.clone(), |_| Ok("Done.".into()));
+    let bad = |models: Value| {
+        f.act(json!({"action":"start","goal":"balanced","models":models}))
+            .unwrap_err()
+    };
+    assert_eq!(bad(json!([{"engine":"codex-acp","id":"gpt-off"}])).code, "model_not_switched_on");
+    assert!(bad(json!([{"engine":"codex-acp","id":"gpt-off"}])).message.contains("codex-acp/gpt-off"));
+    assert_eq!(bad(json!([])).code, "invalid_models");
+    assert_eq!(bad(json!([{"engine":"nowhere","id":"x"}])).code, "invalid_models");
+    assert_eq!(bad(json!("all")).code, "invalid_models");
+    assert!(f.act(json!({"action":"history"})).unwrap()["chat"]["entries"].as_array().unwrap().is_empty());
+    // A selection is stored on the chat and on the entry, and told to the model as data.
+    let started = f
+        .act(json!({"action":"start","goal":"balanced","models":[{"engine":"codex-acp","id":"gpt-a"}]}))
+        .unwrap();
+    let polled = f.settled(&started);
+    let one = json!([{"engine":"codex-acp","id":"gpt-a"}]);
+    assert_eq!(polled["chat"]["models"], one);
+    assert_eq!(polled["entry"]["models"], one);
+    assert!(log.lock().unwrap()[0].2.contains("<selected_models>"));
+    assert!(log.lock().unwrap()[0].2.contains("gpt-a"));
+    // A follow-up keeps it; a follow-up that names models changes it.
+    f.settled(&f.act(json!({"action":"send","message":"More effort."})).unwrap());
+    assert_eq!(f.act(json!({"action":"history"})).unwrap()["chat"]["models"], one);
+    let both = json!([{"engine":"codex-acp","id":"gpt-a"},{"engine":"codex-acp","id":"gpt-b"}]);
+    let changed = f
+        .act(json!({"action":"start","goal":"balanced","models":both}))
+        .unwrap();
+    assert_eq!(f.settled(&changed)["chat"]["models"], both);
+    // Without any selection the assistant takes every switched-on model.
+    let fresh = Fixture::new();
+    switch_on(&fresh, json!({"codex-acp":["gpt-a","gpt-b"]}));
+    fresh.model(seen(), |_| Ok("ok".into()));
+    let all = fresh.act(json!({"action":"start","goal":"saving"})).unwrap();
+    assert_eq!(fresh.settled(&all)["chat"]["models"], both);
+}
+
+#[test]
+fn every_selected_model_must_be_engaged_and_the_rest_is_normalized() {
+    let f = Fixture::new();
+    switch_on(&f, json!({"codex-acp":["gpt-a","gpt-b","gpt-c"]}));
+    f.model(seen(), |handler| {
+        let (_, s) = call(handler, "read_settings", json!({}));
+        assert_eq!(
+            s["selectedModels"],
+            json!([{"engine":"codex-acp","id":"gpt-a"},{"engine":"codex-acp","id":"gpt-b"}])
+        );
+        let routing = s["surfaces"]["routing"].clone();
+        // Only the selection is offered to the model.
+        let (_, listed) = call(handler, "read_models", json!({"engine":"codex-acp"}));
+        let ids: Vec<&str> = listed["engines"]["codex-acp"]["models"]
+            .as_array()
+            .map(|m| m.iter().filter_map(|m| m["id"].as_str()).collect())
+            .unwrap_or_default();
+        assert!(!ids.contains(&"gpt-c"), "{listed}");
+        let validate = |value: Value| call(handler, "validate_configuration", json!({"surfaces":{"routing":value}})).1;
+        // A selected model left out is refused, named, with the fields that fix it.
+        let r = validate(engage(&routing, json!(["gpt-a"]), json!({"gpt-a":["deep"]}), json!({})));
+        assert_eq!(r["valid"], false, "{r}");
+        assert_eq!(r["surfaces"][0]["code"], "selected_models_not_engaged");
+        let why = r["surfaces"][0]["reason"].as_str().unwrap();
+        assert!(why.contains("codex-acp/gpt-b") && !why.contains("gpt-a"), "{why}");
+        assert!(why.contains("models.codex-acp.auto"), "{why}");
+        // Automatic without a tier is not engaged.
+        let r = validate(engage(&routing, json!(["gpt-a", "gpt-b"]), json!({"gpt-a":["deep"]}), json!({})));
+        assert!(r["surfaces"][0]["reason"].as_str().unwrap().contains("models.codex-acp.tiers.gpt-b"), "{r}");
+        // An unselected switched-on model may not be engaged.
+        let r = validate(engage(
+            &routing,
+            json!(["gpt-a", "gpt-b", "gpt-c"]),
+            json!({"gpt-a":["deep"],"gpt-b":["light"],"gpt-c":["light"]}),
+            json!({}),
+        ));
+        assert_eq!(r["surfaces"][0]["code"], "unselected_model_engaged", "{r}");
+        assert!(r["surfaces"][0]["reason"].as_str().unwrap().contains("codex-acp/gpt-c"));
+        // The owner's bad shape for an unselected model: Automatic off, preferred work and tiers kept.
+        let proposal = engage(
+            &routing,
+            json!(["gpt-a", "gpt-b"]),
+            json!({"gpt-a":["deep"],"gpt-b":["light"],"gpt-c":["standard"]}),
+            json!({"gpt-a":{"preferredFor":["review"]},
+                "gpt-c":{"preferredFor":["review"],"preferredWhen":"hard bugs","maxEffort":"high",
+                    "tierEfforts":{"standard":{"min":"low","max":"high"}}}}),
+        );
+        let r = validate(proposal.clone());
+        assert_eq!(r["valid"], true, "{r}");
+        let (error, applied) = call(
+            handler,
+            "apply_configuration",
+            json!({"summary":"Use gpt-a and gpt-b.","surfaces":{"routing":proposal},"based_on":s["revisions"]}),
+        );
+        assert!(!error, "{applied}");
+        assert_eq!(
+            applied["normalized"],
+            json!(["codex-acp/gpt-c: cleared tiers, preferred work, preferred-when condition, tier efforts"])
+        );
+        let (_, after) = call(handler, "read_settings", json!({}));
+        let saved = &after["surfaces"]["routing"]["engines"]["codex-acp"];
+        assert_eq!(saved["auto"], json!(["gpt-a", "gpt-b"]));
+        assert!(saved["tiers"].get("gpt-c").is_none(), "{saved}");
+        assert_eq!(saved["policy"]["gpt-c"]["maxEffort"], "high");
+        assert!(saved["policy"]["gpt-c"]["preferredFor"].is_null(), "{saved}");
+        assert!(saved["policy"]["gpt-c"]["preferredWhen"].is_null(), "{saved}");
+        assert_eq!(saved["policy"]["gpt-a"]["preferredFor"], json!(["review"]));
+        assert_eq!(saved["enabled"], json!(["gpt-a", "gpt-b", "gpt-c"]));
+        Ok("Applied.".into())
+    });
+    let models = json!([{"engine":"codex-acp","id":"gpt-a"},{"engine":"codex-acp","id":"gpt-b"}]);
+    let started = f
+        .act(json!({"action":"start","goal":"quality","models":models}))
+        .unwrap();
+    let polled = f.settled(&started);
+    assert_eq!(polled["entry"]["state"], "done", "{polled}");
+    assert_eq!(polled["chat"]["revisions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn the_save_refuses_the_owners_shape_and_the_assistant_never_leaves_it_behind() {
+    // Automatic off with preferred work kept is what the page flags; a proposal carrying it for a
+    // model that stays out is normalized, never saved as is, and the saved file validates.
+    let f = Fixture::new();
+    switch_on(&f, json!({"codex-acp":["gpt-a","gpt-b"]}));
+    f.model(seen(), |handler| {
+        let (_, s) = call(handler, "read_settings", json!({}));
+        let routing = s["surfaces"]["routing"].clone();
+        let proposal = engage(
+            &routing,
+            json!(["gpt-a"]),
+            json!({"gpt-a":["deep"],"gpt-b":["light"]}),
+            json!({"gpt-b":{"preferredFor":["testing"]}}),
+        );
+        let (error, applied) = call(
+            handler,
+            "apply_configuration",
+            json!({"summary":"Only gpt-a.","surfaces":{"routing":proposal},"based_on":s["revisions"]}),
+        );
+        assert!(!error, "{applied}");
+        Ok("ok".into())
+    });
+    let models = json!([{"engine":"codex-acp","id":"gpt-a"}]);
+    let started = f
+        .act(json!({"action":"start","goal":"saving","models":models}))
+        .unwrap();
+    let polled = f.settled(&started);
+    assert_eq!(polled["entry"]["state"], "done", "{polled}");
+    let view = config_read::read_passive(&f.config).unwrap();
+    let mut bad = view["config"]["surfaces"]["routing"].clone();
+    bad["engines"]["codex-acp"]["policy"]["gpt-b"] = json!({"preferredFor":["testing"]});
+    let refused = config_save::save(
+        &f.config,
+        &json!({"surface":"routing","value":bad,"tokens":{"routing":view["tokens"]["routing"]}}),
+    )
+    .unwrap_err();
+    assert!(
+        refused.message.contains("models.codex-acp.policy.gpt-b.preferred_for"),
+        "{}",
+        refused.message
+    );
+}
