@@ -963,7 +963,7 @@ fn journey_phase(
     // The question and result have different composer layouts. The title control keeps its
     // position while the answer is delivered and the team row moves with the result.
     input.stable("Work panel")?;
-    input.click("Explain and finishsuggested", &["radio button"], false)?;
+    input.click("Explain and finishRecommended", &["radio button"], false)?;
     require(
         answers(root)? == 0,
         "choosing an option alone delivered an answer",
