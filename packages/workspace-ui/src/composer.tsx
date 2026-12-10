@@ -19,6 +19,7 @@ import { createSuggest, SUGGEST_HINT, SuggestList, type SlashCommand, type Sugge
 import { MarkdownMirror, fenceCompletion, onFenceLine, MIRROR_MAX_CHARS } from "./markdown-field";
 import { changesOffered, stale } from "./review-model";
 import { duration, reworkBinding, resumeState, stopLabel, stopTaskBlocked, taskSettings, workingNow, type ComposerMode, type SessionModel } from "./session-model";
+import { haptic } from "./haptics";
 import { PlanningPlace, usePlanningSprint, useTaskRoutes } from "./task-place";
 import { autoOf, STRATEGIES, strategyLabel, withAuto, withAutoPatch } from "./auto-route";
 
@@ -951,6 +952,7 @@ export function Composer(props: { registerChanges?: (action?: (suggestion?: stri
     const originalFiles = files.files();
     const prepared = files.prepare(value);
     if (!prepared) return;
+    haptic("send");
     const request = changeDraft();
     if (request) {
       if (changeBlocked()) return;

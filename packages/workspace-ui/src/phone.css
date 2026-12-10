@@ -58,20 +58,70 @@ html[data-shell="phone"] .sb-foot { height: 52px; }
 html[data-shell="phone"] .sb-usage { min-height: 40px; }
 html[data-shell="phone"] .sb-h { height: 40px; }
 
-/* Menus and dialogs that would not fit become sheets along the bottom edge, full width. */
-/* A menu is a sheet across the bottom, edge to edge. The desktop nudge that keeps a menu inside the window (a translate) would
+/* ---- Phone sheets ---------------------------------------------------------------------------------------------------------------
+   Menus, pickers, dialogs and panels that would not fit become one kind of bottom sheet: a handle, a shadow, a scrim that fades with
+   the drag, a slide in and out, and a finger-following drag (sheet-gesture.ts writes --sheet-dy, --sheet-rest, --sheet-progress and
+   --sheet-kb; only transform and opacity move). The same sheets stand in a narrow browser window (html[data-sheet-ui]).
+   A menu is a sheet across the bottom, edge to edge. The desktop nudge that keeps a menu inside the window (a translate) would
    push such a sheet sideways off the screen, so it is switched off here. */
-html[data-shell="phone"] [popover]:popover-open { position: fixed; inset: auto 0 0 0 !important; translate: none !important; width: auto !important; max-width: none !important; max-height: 70vh; margin: 0; padding-bottom: calc(8px + env(safe-area-inset-bottom)); border-radius: 16px 16px 0 0; overflow-y: auto; }
-html[data-shell="phone"] dialog.dlg {
+html:is([data-shell="phone"], [data-sheet-ui]) {
+  --sheet-shadow: 0 -8px 24px rgba(0, 0, 0, .35);
+}
+html[data-theme="light"]:is([data-shell="phone"], [data-sheet-ui]) { --sheet-shadow: 0 -8px 24px rgba(30, 29, 26, .14); }
+html:is([data-shell="phone"], [data-sheet-ui]) [popover]:popover-open { position: fixed; inset: auto 0 var(--sheet-kb, 0px) 0 !important; translate: none !important; width: auto !important; max-width: none !important; max-height: min(70vh, calc(var(--ws-vh, 100dvh) - var(--sheet-kb, 0px) - 24px)); margin: 0; padding-bottom: calc(8px + env(safe-area-inset-bottom)); border-radius: 16px 16px 0 0; overflow-y: auto; overscroll-behavior: contain; box-shadow: var(--sheet-shadow); transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); }
+html:is([data-shell="phone"], [data-sheet-ui]) dialog.dlg {
   box-sizing: border-box;
   width: calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right));
   max-width: none;
-  max-height: calc(var(--ws-vh, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 24px);
-  margin: auto env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  max-height: calc(var(--ws-vh, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - var(--sheet-kb, 0px) - 24px);
+  margin: auto env(safe-area-inset-right) calc(env(safe-area-inset-bottom) + var(--sheet-kb, 0px)) env(safe-area-inset-left);
   border-radius: 16px 16px 0 0;
+  box-shadow: var(--sheet-shadow);
 }
-
-
+html:is([data-shell="phone"], [data-sheet-ui]) dialog.dlg[open] { transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); }
+/* The drag handle: a 36 x 4 bar with a 22 px grab zone, drawn above the first row and never scrolling away. */
+html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open])::before,
+.ph-sheet::before, .sidechat-sheet::before { content: ""; display: block; flex: none; position: sticky; top: 0; z-index: 1; width: 36px; height: 4px; margin: 10px auto 8px; border-radius: 2px; background: var(--line-strong); }
+.ph-sheet, .sidechat-sheet { transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); box-shadow: var(--sheet-shadow, 0 -8px 24px rgba(0, 0, 0, .35)); overscroll-behavior: contain; }
+.ph-sheet:focus, .sidechat-sheet:focus { outline: none; }
+.ph-sheet-layer .ws-scrim, .sidechat-sheet-scrim { opacity: calc(1 - var(--sheet-progress, 0)); }
+@media (prefers-reduced-motion: no-preference) {
+  /* Closed is below the screen, open is at rest: the open sheet starts from the closed place (@starting-style) and the leave slides back to it. A
+     browser without discrete transitions keeps the plain transform transition (the first declaration) and shows or hides at once. */
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg) {
+    transform: translateY(100%);
+    transition: transform var(--motion-base, 200ms) cubic-bezier(.4, 0, 1, 1);
+    transition: transform var(--motion-base, 200ms) cubic-bezier(.4, 0, 1, 1), overlay var(--motion-base, 200ms) allow-discrete, display var(--motion-base, 200ms) allow-discrete;
+  }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open]) {
+    transition: transform var(--motion-slow, 280ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1));
+    transition: transform var(--motion-slow, 280ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)), overlay var(--motion-slow, 280ms) allow-discrete, display var(--motion-slow, 280ms) allow-discrete;
+  }
+  @starting-style {
+    html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open]) { transform: translateY(100%); }
+  }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)[data-sheet-dragging] { transition: none; }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)[data-sheet-leaving] { transition: transform var(--motion-base, 200ms) cubic-bezier(.4, 0, 1, 1); }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)::backdrop {
+    opacity: calc(1 - var(--sheet-progress, 0));
+    transition: opacity var(--motion-base, 200ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)), overlay var(--motion-base, 200ms) allow-discrete, display var(--motion-base, 200ms) allow-discrete;
+  }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)[data-sheet-dragging]::backdrop { transition: none; }
+  @starting-style {
+    html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open])::backdrop { opacity: 0; }
+  }
+  /* Panels that exist only while open come in by keyframes: their leave is the gesture's slide (a swipe, a scrim tap, Escape). */
+  .ph-sheet, .sidechat-sheet { transition: transform var(--motion-slow, 280ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)); animation: cw-sheet-in var(--motion-slow, 280ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)); }
+  .ph-sheet[data-sheet-dragging], .sidechat-sheet[data-sheet-dragging] { transition: none; }
+  .ph-sheet[data-sheet-leaving], .sidechat-sheet[data-sheet-leaving] { transition: transform var(--motion-base, 200ms) cubic-bezier(.4, 0, 1, 1); }
+  .ph-sheet-layer .ws-scrim, .sidechat-sheet-scrim { animation: cw-sheet-fade var(--motion-base, 200ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)); transition: opacity var(--motion-base, 200ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)); }
+  .ph-sheet-layer .ws-scrim:has(+ [data-sheet-dragging]), .sidechat-sheet-scrim:has(+ [data-sheet-dragging]) { transition: none; }
+}
+html:is([data-shell="phone"], [data-sheet-ui]) .ws-worker-pop .wp-h { top: 22px; }
+@keyframes cw-sheet-in { from { transform: translateY(100%); } }
+@keyframes cw-sheet-fade { from { opacity: 0; } }
+/* The scrim is the engine's backdrop for a menu or dialog; a panel's own scrim button above and the hit target below carry no colour. */
+html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)::backdrop { background: var(--scrim); }
 
 /* The connection band under the title band. */
 html[data-shell="phone"] .ws-phone-conn { min-height: 44px; }

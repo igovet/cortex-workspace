@@ -333,7 +333,7 @@ function WorkerPicker(props: { m: SessionModel; now: number; pick: string; onPic
     <button type="button" class="btn ws-worker-picker-btn" popovertarget={menu()} aria-haspopup="dialog" aria-label={`Worker: ${current()}. Change`}>
       <I n="users" s={14} /><span class="wp-cur trunc">{current()}</span><I n="chevron-down" s={12} />
     </button>
-    <Pop lazy id={menu()} class="ws-worker-pop" label="Choose a worker" ref={el => el.addEventListener("toggle", e => { if ((e as ToggleEvent).newState === "open") el.querySelector("[aria-current]")?.scrollIntoView?.({ block: "nearest" }); })}>
+    <Pop lazy id={menu()} class="ws-worker-pop" label="Choose a worker" ref={el => { el.dataset.sheetSnaps = ""; el.addEventListener("toggle", e => { if ((e as ToggleEvent).newState === "open") el.querySelector("[aria-current]")?.scrollIntoView?.({ block: "nearest" }); }); }}>
       <div class="wp-h"><span>Workers</span><button type="button" class="ib" popovertarget={menu()} popovertargetaction="hide" aria-label="Close workers"><I n="x" s={14} /></button></div>
       <ul class="wp-list" aria-label="Workers">
         <Capped each={props.m.workers.map(w => w.id)} keep={id => id === props.pick} noun="workers">{id => <Show when={props.m.workers.find(w => w.id === id)}>{w => {

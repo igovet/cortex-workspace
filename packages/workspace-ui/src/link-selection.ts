@@ -1,3 +1,4 @@
+import { haptic } from "./haptics";
 import { bindSheetGesture, isSheetScrim } from "./sheet-gesture";
 const textLink = 'a[href]:not([role="tab"])';
 const editor = "input, textarea, [contenteditable]:not([contenteditable='false'])";
@@ -104,7 +105,7 @@ export function installLinkSelection(doc: Document, copyText: (text: string) => 
       const selected = selectedRanges(doc).some(range => range.intersectsNode(trigger));
       hold = { id, x, y, trigger, selected, moved: false };
       if (!selected) holdTimer = setTimeout(() => {
-        if (target.isConnected) target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+        if (target.isConnected) { haptic("press"); target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y })); }
       }, 500);
     } else if (link && event.pointerType === "mouse") {
       mouseLink = link;

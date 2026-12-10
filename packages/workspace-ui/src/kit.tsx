@@ -1,3 +1,4 @@
+import { pushLayer } from "./back-stack";
 import { bindSheetGesture, outsideSheet } from "./sheet-gesture";
 import { createContext, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, splitProps, useContext, type Accessor, type JSX } from "solid-js";
 import type { WorkspaceCommand } from "@cortex/workspace-domain";
@@ -184,7 +185,7 @@ export function Pop(props: { id: string; manual?: boolean; lazy?: boolean; class
   const position = () => {
     frame = 0;
     if (!trigger || !align) { keepInside(el); return; }
-    if (document.documentElement.dataset.shell === "phone") return;
+    if (document.documentElement.dataset.shell === "phone" || document.documentElement.dataset.sheetUi !== undefined) return;
     const box = trigger.getBoundingClientRect();
     const above = Math.max(0, box.top - 12), below = Math.max(0, innerHeight - box.bottom - 12);
     el.style.maxHeight = "";
@@ -295,8 +296,12 @@ export function Modal(props: { open: boolean; onClose: () => void; onDismiss?: (
     const target = back?.isConnected ? back : document.querySelector<HTMLElement>("main[tabindex]");
     target?.focus({ preventScroll: true });
   };
+  // An open modal is a layer: Back (the phone's button, a browser's at narrow width) closes it the way its own dismissal does.
+  let retire: (() => void) | undefined;
   createEffect(on(() => props.open, open => {
+    retire?.(); retire = undefined;
     if (open) {
+      retire = pushLayer(() => (props.onDismiss ?? props.onClose)());
       setPriorReceipt(() => ws?.store.receipt());
       back = document.activeElement as HTMLElement | null;
       if (!el.open) { if (typeof el.showModal === "function") el.showModal(); else el.setAttribute("open", ""); }
@@ -304,7 +309,7 @@ export function Modal(props: { open: boolean; onClose: () => void; onDismiss?: (
       placeFocus(el.querySelector<HTMLElement>("[data-autofocus]"));
     } else close();
   }));
-  onCleanup(close);
+  onCleanup(() => { retire?.(); close(); });
   onMount(() => onCleanup(bindSheetGesture(el, () => (props.onDismiss ?? props.onClose)())));
   return <dialog ref={el} class={`dlg ${props.class ?? ""}`} data-dialog={props.label} aria-labelledby={title() ?? undefined} aria-label={title() ? undefined : props.label}
     onCancel={e => { e.preventDefault(); props.onClose(); }}

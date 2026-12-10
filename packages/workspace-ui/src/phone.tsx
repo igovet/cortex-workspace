@@ -16,7 +16,8 @@ import { createTheme, persisted, type Theme, type ThemePref } from "./theme";
 import { dropHover } from "./touch";
 import { Workspace } from "./workspace";
 import { createStreamingTextPreference } from "./prefs";
-import { StreamingTextSetting } from "./settings-kit";
+import { setHapticsPort } from "./haptics";
+import { HapticsSetting, StreamingTextSetting } from "./settings-kit";
 import "./phone.css";
 
 /** Plain words for every way pairing can end without a machine. */
@@ -64,6 +65,8 @@ export function PhoneApp(props: PhoneAppProps) {
   const shell = props.shell;
   const theme = createTheme();
   const streamingText = createStreamingTextPreference();
+  setHapticsPort(shell.haptics ?? null);
+  onCleanup(() => setHapticsPort(null));
   // No pointer rests over anything on a touch screen: hover would only leave the last touched row lit.
   onCleanup(dropHover());
   const [state, setState] = createSignal<PhoneState | null>(null);
@@ -237,7 +240,7 @@ export function PhoneApp(props: PhoneAppProps) {
       <Show when={sheet()}>
         <div class="ph-sheet-layer">
           <button class="ws-scrim" aria-label="Close machines" onClick={() => setSheet(false)}></button>
-          <div ref={el => onCleanup(bindSheetGesture(el, () => setSheet(false)))} class="ph-sheet" role="dialog" aria-label="Machines">
+          <div ref={el => onCleanup(bindSheetGesture(el, () => setSheet(false)))} class="ph-sheet" role="dialog" aria-modal="true" aria-label="Machines">
             <div class="ph-h" style={{ padding: "0 8px 0 16px", height: "auto", "min-height": "44px" }}><span>Machines</span><button class="btn" onClick={() => { setSheet(false); openPage({ kind: "settings" }); }}>Manage</button></div>
             <MachineList machines={machines()} active={activeId()} onPick={select} />
             <div class="ph-foot"><button class="btn btn-line" onClick={() => { setSheet(false); push({ kind: "start" }); }}><I n="plus" s={14} />Add machine</button></div>
@@ -395,7 +398,7 @@ function AppearancePage(props: { theme: Theme; streamingText: ReturnType<typeof 
       <div class="ph-group" role="radiogroup" aria-label="Theme"><For each={(["system", "light", "dark"] as const)}>{pref =>
         <button class="ph-row" role="radio" aria-checked={props.theme.pref() === pref ? "true" : "false"} onClick={() => props.theme.setPref(pref)}><span class="ph-row-t">{THEME_WORDS[pref]}</span><Show when={props.theme.pref() === pref}><I n="check" /></Show></button>
       }</For></div>
-      <div class="ph-group"><StreamingTextSetting phone checked={props.streamingText.showStreamingText()} onChange={props.streamingText.setShowStreamingText} /></div>
+      <div class="ph-group"><StreamingTextSetting phone checked={props.streamingText.showStreamingText()} onChange={props.streamingText.setShowStreamingText} /><HapticsSetting phone /></div>
     </div>
   </Screen>;
 }

@@ -14,7 +14,7 @@ import { orchTo, Shell } from "./orch-shared";
 import type { Route } from "./router";
 import { asOf, clock, dayClock, engineLimits, limitsText, plainVersion, projectsOn } from "./selectors";
 import { HELP } from "./orch-help";
-import { Adv, Hint, Pick, SaveBar, Seg, SetH, Srow, Stepper, StreamingTextSetting, Sw } from "./settings-kit";
+import { Adv, HapticsSetting, Hint, Pick, SaveBar, Seg, SetH, Srow, Stepper, StreamingTextSetting, Sw } from "./settings-kit";
 import { useDraft } from "./settings-state";
 import { Updates } from "./maintenance";
 import { duration } from "./session-model";
@@ -46,6 +46,7 @@ function Appearance() {
       <Srow t="Notifications" d="Notify when something needs you outside the task or sprint on view: a question, a stopped task, a result to review, a failed task, a planning question or a paused sprint. Clicking one opens it. The desktop notification service must be available."><Sw label="Desktop notifications" checked={ws.panels.notifications()} disabled={ws.notify ? undefined : "Desktop notifications require the native app"} onChange={on => ws.panels.setNotifications(on)} /></Srow>
       <Show when={ws.notify && ws.panels.notifications()}><NotificationKinds /></Show>
       <StreamingTextSetting checked={ws.panels.showStreamingText()} onChange={ws.panels.setShowStreamingText} />
+      <HapticsSetting />
       <Srow t="Tool calls" d="Off: the conversation and worker pages show reading, searching and changing files, commands, Git and browser actions. On: they also show the runtime's own steps, such as command status checks, skills, task context, report drafts and submissions. Everything stays recorded either way."><Sw label="Show every tool call" checked={ws.panels.showAllTools()} onChange={on => ws.panels.setShowAllTools(on)} /></Srow>
       <Srow t="Autosave" d="Saves a file about a second after you stop typing. It waits while a task works in the checkout and after any conflict. Off by default."><Sw label="Autosave files" checked={ws.panels.autosave()} onChange={on => ws.panels.setAutosave(on)} /></Srow>
     </div>

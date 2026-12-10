@@ -1,6 +1,7 @@
 import { createMemo, createSignal, createUniqueId, For, Match, Show, Switch, type JSX } from "solid-js";
 import { TIER_LABELS, TIERS, type Problem, type Tier } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
+import { hapticsEnabled, hapticsSupported, setHapticsPref } from "./haptics";
 import { onScreen } from "./freshness";
 import { A, I, Keyed, MenuItem, Pop } from "./kit";
 import { ActionBar, ReasonSlot, SectionHead } from "./layout";
@@ -66,6 +67,18 @@ export function StreamingTextSetting(props: { checked: boolean; onChange: (value
     <span class="sw"><input type="checkbox" aria-labelledby={title} aria-describedby={detail} checked={props.checked}
       onChange={e => props.onChange(e.currentTarget.checked)} /><i /></span>
   </label>;
+}
+/** Light vibration on a sheet's snap, a switch, a long press and a send. Shown only where the device can vibrate; on by default in the phone app only. */
+export function HapticsSetting(props: { phone?: boolean }) {
+  const title = createUniqueId(), detail = createUniqueId();
+  return <Show when={hapticsSupported()}><label class={props.phone ? "ph-row" : "srow"}>
+    <span class={props.phone ? "ph-row-t" : undefined}>
+      <span class={props.phone ? undefined : "t"} id={title}>Haptic feedback</span>
+      <span class={props.phone ? "cap muted" : "d"} id={detail}>A light vibration when a sheet snaps or closes, a switch changes, a press is held and a message is sent.</span>
+    </span>
+    <span class="sw"><input type="checkbox" aria-labelledby={title} aria-describedby={detail} checked={hapticsEnabled()}
+      onChange={e => setHapticsPref(e.currentTarget.checked)} /><i /></span>
+  </label></Show>;
 }
 export function Stepper(props: { label: string; value: number; suffix?: string; min: number; max: number; onChange: (n: number) => void; disabled?: string }) {
   const step = (by: number) => { const next = props.value + by; if (!props.disabled && next >= props.min && next <= props.max) props.onChange(next); };
