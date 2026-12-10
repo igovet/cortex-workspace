@@ -316,6 +316,7 @@ CREATE TABLE IF NOT EXISTS runtime_tasks (
  review_cycle INTEGER NOT NULL DEFAULT 0, blocker TEXT,
  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS runtime_tasks_by_state ON runtime_tasks(state);
 CREATE TABLE IF NOT EXISTS runtime_nodes (
  task_id TEXT NOT NULL REFERENCES runtime_tasks(task_id),
  revision INTEGER NOT NULL, node_id TEXT NOT NULL,
@@ -410,6 +411,15 @@ CREATE TABLE IF NOT EXISTS runtime_requests (
  PRIMARY KEY(task_id,actor,request_key)
 );
 CREATE INDEX IF NOT EXISTS runtime_requests_by_operation ON runtime_requests(task_id,actor,operation);
+-- Command receipts that are neither settled nor complete (the orphan check) and those that
+-- hold a handle and are unsettled (restart recovery): both are a handful of rows in a store
+-- that holds tens of thousands of receipts. The queries repeat these terms verbatim.
+CREATE INDEX IF NOT EXISTS runtime_requests_open_commands ON runtime_requests(task_id)
+ WHERE operation IN ('command_run','outside_command','project_git')
+   AND json_extract(result_json,'$.settled') IS NOT 1 AND json_extract(result_json,'$.complete') IS NOT 1;
+CREATE INDEX IF NOT EXISTS runtime_requests_handled_commands ON runtime_requests(task_id)
+ WHERE operation IN ('command_run','outside_command','project_git')
+   AND json_extract(result_json,'$.settled') IS NOT 1 AND json_type(result_json,'$.handle')='object';
 CREATE TABLE IF NOT EXISTS capacity_reservations (
  reservation_id TEXT PRIMARY KEY,
  connection_id TEXT NOT NULL,
@@ -522,6 +532,7 @@ CREATE TABLE IF NOT EXISTS pending_questions (
  UNIQUE(task_id, dedup_key)
 );
 CREATE INDEX IF NOT EXISTS pending_questions_by_task ON pending_questions(task_id, status, id);
+CREATE INDEX IF NOT EXISTS pending_questions_open ON pending_questions(task_id) WHERE status='open';
 CREATE TABLE IF NOT EXISTS pending_question_late_answers (
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  question_id TEXT NOT NULL,

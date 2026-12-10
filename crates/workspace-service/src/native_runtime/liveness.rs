@@ -7,28 +7,43 @@ use super::*;
 use cortex_core::lifecycle::liveness;
 use std::time::Duration;
 
-/// How often every project is looked at without any wake.
-pub(crate) const LIVENESS_TICK: Duration = Duration::from_secs(15);
+/// The safety pass over every project, for a wake that was lost. Nothing else polls.
+pub(crate) const LIVENESS_SAFETY: Duration = Duration::from_secs(300);
+/// The least gap between two looks at one project that events keep asking for.
+pub(crate) const LIVENESS_FLOOR: Duration = Duration::from_secs(2);
+
+static NUDGE: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+fn nudge_signal() -> &'static tokio::sync::Notify {
+    NUDGE.get_or_init(tokio::sync::Notify::new)
+}
+/// A driver ended or aborted: every project is looked at once.
+pub(crate) fn liveness_nudge() {
+    nudge_signal().notify_one();
+}
 
 impl Runtime {
     /// One pass over this project's active tasks. Returns how many tasks were recovered.
-    /// A task with a live driver, a pull driver, an archive fence or a recorded wait is
-    /// never touched; one task's failure never stops the others.
+    #[cfg(test)]
     pub(crate) async fn liveness_sweep(self: &Arc<Self>) -> CoreResult<usize> {
+        Ok(self.liveness_pass().await?.0)
+    }
+
+    /// One pass: the number of tasks recovered, and when the next look is owed (the
+    /// nearest recovery that is not yet due). A project with no active task reads one
+    /// indexed state lookup and owes nothing. A task with a live driver, a pull driver,
+    /// an archive fence or a recorded wait is never touched; one task's failure never
+    /// stops the others. Every read runs on the reader pool; only a due recovery takes
+    /// the writer lane.
+    pub(crate) async fn liveness_pass(self: &Arc<Self>) -> CoreResult<(usize, Option<Duration>)> {
         if *self.stop.borrow() {
-            return Ok(0);
+            return Ok((0, None));
         }
         let tasks = self
             .host
             .executor
             .read(|db| {
                 Ok(db
-                    .prepare(
-                        "SELECT t.task_id,o.owner_ref,o.epoch FROM runtime_tasks t
-                         JOIN task_owners o USING(task_id)
-                         WHERE t.state IN ('EXECUTING','REVIEWING','VERIFYING','RECONCILING')
-                         ORDER BY t.rowid",
-                    )?
+                    .prepare(liveness::ACTIVE_TASKS_SQL)?
                     .query_map([], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -43,9 +58,37 @@ impl Runtime {
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
         let mut recovered = 0;
+        let mut next: Option<i64> = None;
         for (task, owner) in tasks {
+            if self.driven(&task).await || self.pull_drivers.lock().await.contains(&task) {
+                continue;
+            }
+            let (t, now) = (task.clone(), unix_seconds());
+            let wait = self
+                .host
+                .executor
+                .read(move |db| liveness::next_due(db, &t, now))?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??;
+            let Some(wait) = wait else { continue };
+            if wait > 0 {
+                next = Some(next.map_or(wait, |n| n.min(wait)));
+                continue;
+            }
             match self.recover_if_idle(&task, owner).await {
-                Ok(true) => recovered += 1,
+                Ok(true) => {
+                    recovered += 1;
+                    // Its backoff is recorded: look again when the next gap ends.
+                    let (t, now) = (task.clone(), unix_seconds());
+                    let again = self
+                        .host
+                        .executor
+                        .read(move |db| liveness::next_due(db, &t, now))?
+                        .await;
+                    if let Ok(Ok(Some(wait))) = again {
+                        next = Some(next.map_or(wait, |n| n.min(wait)));
+                    }
+                }
                 Ok(false) => {}
                 Err(error) => eprintln!(
                     "workspace-service: liveness check of a task did not settle ({})",
@@ -53,7 +96,7 @@ impl Runtime {
                 ),
             }
         }
-        Ok(recovered)
+        Ok((recovered, next.map(|s| Duration::from_secs(s.max(1) as u64))))
     }
 
     async fn recover_if_idle(self: &Arc<Self>, task: &str, owner: OwnerEpoch) -> CoreResult<bool> {
@@ -101,19 +144,68 @@ impl Runtime {
 }
 
 impl crate::Service {
-    /// Looks at every open project every `LIVENESS_TICK`, for active tasks that have
-    /// neither a live attempt nor a recorded wait.
+    /// Looks at a project when its tasks change (a runtime task event), when a driver
+    /// ends, when a recorded backoff ends, and on a rare safety pass. An idle project
+    /// is never polled.
     pub(crate) async fn native_liveness(self: Arc<Self>) {
+        use std::collections::{BTreeMap, BTreeSet};
+        use tokio::time::Instant;
         let mut shutdown = self.shutdown.subscribe();
+        let mut events = self.events.subscribe();
+        let mut dirty: BTreeSet<String> = BTreeSet::new();
+        let mut deadlines: BTreeMap<String, Instant> = BTreeMap::new();
+        let mut last: BTreeMap<String, Instant> = BTreeMap::new();
+        let mut all = true;
+        let mut safety = Instant::now() + LIVENESS_SAFETY;
         while !*shutdown.borrow_and_update() {
-            let native: Vec<Arc<Runtime>> =
-                self.state.lock().await.native.values().cloned().collect();
-            for runtime in native {
-                let _ = runtime.liveness_sweep().await;
+            let native: Vec<(String, Arc<Runtime>)> = self
+                .state
+                .lock()
+                .await
+                .native
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let now = Instant::now();
+            deadlines.retain(|p, _| native.iter().any(|(id, _)| id == p));
+            for (project, runtime) in &native {
+                let expired = deadlines.get(project).is_some_and(|at| *at <= now);
+                if !(all || expired || dirty.contains(project)) {
+                    continue;
+                }
+                if !all && !expired {
+                    if let Some(at) = last.get(project).filter(|at| now < **at + LIVENESS_FLOOR) {
+                        deadlines.insert(project.clone(), *at + LIVENESS_FLOOR);
+                        continue;
+                    }
+                }
+                dirty.remove(project);
+                deadlines.remove(project);
+                last.insert(project.clone(), now);
+                if let Ok((_, Some(wait))) = runtime.liveness_pass().await {
+                    deadlines.insert(project.clone(), Instant::now() + wait);
+                }
             }
+            all = false;
+            let wake = deadlines.values().copied().min().map_or(safety, |d| d.min(safety));
             tokio::select! {
                 _ = shutdown.changed() => (),
-                _ = tokio::time::sleep(LIVENESS_TICK) => (),
+                _ = nudge_signal().notified() => all = true,
+                event = events.recv() => match event {
+                    Ok(event) => if let Some(project) = crate::native_driver::sprints::task_event(&event) {
+                        dirty.insert(project.to_owned());
+                    },
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => all = true,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        tokio::time::sleep(LIVENESS_SAFETY).await
+                    }
+                },
+                _ = tokio::time::sleep_until(wake) => {
+                    if Instant::now() >= safety {
+                        all = true;
+                        safety = Instant::now() + LIVENESS_SAFETY;
+                    }
+                }
             }
         }
     }

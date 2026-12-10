@@ -235,7 +235,7 @@ fn unix_of(db: &Connection, sql: &str, task: &str) -> CoreResult<Option<i64>> {
 pub fn idle_seconds(db: &Connection, task: &str, now: i64) -> CoreResult<i64> {
     let newest = unix_of(
         db,
-        "SELECT CAST(strftime('%s',max(created_at)) AS INTEGER) FROM runtime_events WHERE task_id=?",
+        "SELECT CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events WHERE task_id=? ORDER BY id DESC LIMIT 1",
         task,
     )?;
     Ok(newest.map_or(0, |at| (now - at).max(0)))
@@ -277,8 +277,8 @@ pub fn due(db: &Connection, task: &str, now: i64) -> CoreResult<Due> {
     }
     let last = unix_of(
         db,
-        "SELECT CAST(strftime('%s',max(created_at)) AS INTEGER) FROM runtime_events
-         WHERE task_id=? AND type='TASK_LIVENESS_RECOVERY'",
+        "SELECT CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events
+         WHERE task_id=? AND type='TASK_LIVENESS_RECOVERY' ORDER BY id DESC LIMIT 1",
         task,
     )?
     .unwrap_or(0);
@@ -289,6 +289,25 @@ pub fn due(db: &Connection, task: &str, now: i64) -> CoreResult<Due> {
         Due::Now { attempt: done + 1 }
     })
 }
+
+/// Seconds until this task next needs a recovery, read-only: `None` when it does not
+/// violate the invariant, `Some(0)` when a recovery is due now. The caller decides whether
+/// a live driver exists; this reads only indexed rows of the one task.
+pub fn next_due(db: &Connection, task: &str, now: i64) -> CoreResult<Option<i64>> {
+    if !matches!(verdict(db, task)?, Verdict::Violation(_)) {
+        return Ok(None);
+    }
+    Ok(Some(match due(db, task, now)? {
+        Due::Now { .. } => 0,
+        Due::NotBefore(wait) => wait,
+    }))
+}
+
+/// The SQL that the periodic liveness check runs, for the query-plan regression test.
+pub const ACTIVE_TASKS_SQL: &str = "SELECT runtime_tasks.task_id,o.owner_ref,o.epoch FROM runtime_tasks
+                         JOIN task_owners o USING(task_id)
+                         WHERE runtime_tasks.state IN ('EXECUTING','REVIEWING','VERIFYING','RECONCILING')
+                         ORDER BY runtime_tasks.rowid";
 
 /// Records one recovery: the event (reason, graph, attempt, whether the owner can see
 /// it) and the ordinary technical stop `liveness_<reason>`, which hands the task to its

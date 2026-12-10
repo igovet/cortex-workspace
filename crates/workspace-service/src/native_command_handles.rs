@@ -1375,7 +1375,7 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
     let running = runtime.host.commands.clone();
     let rows=recv(ex.publication(|s|s.read(|db|Ok(db.prepare(
         "SELECT task_id,actor,request_key,result_json FROM runtime_requests
-         WHERE (operation IN ('command_run','outside_command') OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))
+         WHERE operation IN ('command_run','outside_command','project_git') AND (operation!='project_git' OR json_type(result_json,'$.checkout')='object')
          AND json_extract(result_json,'$.settled') IS NOT 1 AND json_type(result_json,'$.handle')='object'")?
         .query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?
         .collect::<Result<Vec<_>,_>>()?)))?).await?;
@@ -1631,7 +1631,7 @@ pub(super) fn resettle_row_with_boot(
 ) -> CoreResult<Resettled> {
     use rusqlite::OptionalExtension;
     let row: Option<(String, String)> = store.read(|db| Ok(db.query_row("SELECT operation,result_json FROM runtime_requests
-        WHERE task_id=? AND actor=? AND request_key=? AND (operation IN ('command_run','outside_command') OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))",
+        WHERE task_id=? AND actor=? AND request_key=? AND operation IN ('command_run','outside_command','project_git') AND (operation!='project_git' OR json_type(result_json,'$.checkout')='object')",
         (task, actor, key), |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
     let Some((operation, raw)) = row else {
         return Ok(Resettled::Left);
@@ -1889,7 +1889,7 @@ pub(super) fn orphans(
     Ok(db
         .prepare(
             "SELECT task_id,actor,request_key,json_extract(result_json,'$.tool_call_ref') FROM runtime_requests
-            WHERE (operation IN ('command_run','outside_command') OR (operation='project_git' AND json_type(result_json,'$.checkout')='object')) AND json_extract(result_json,'$.settled') IS NOT 1
+            WHERE operation IN ('command_run','outside_command','project_git') AND (operation!='project_git' OR json_type(result_json,'$.checkout')='object') AND json_extract(result_json,'$.settled') IS NOT 1
             AND json_extract(result_json,'$.complete') IS NOT 1 ORDER BY rowid",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?

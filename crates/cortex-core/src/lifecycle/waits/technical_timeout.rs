@@ -137,12 +137,15 @@ fn rusqlite_row(
         .optional()?)
 }
 
-/// The tasks that carry a pending record, for the service to visit.
+/// The SQL of the periodic read below, for the query-plan regression test.
+pub const PENDING_TASKS_SQL: &str = "SELECT DISTINCT q.task_id FROM pending_questions q
+         WHERE q.status='open'
+         AND EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=q.task_id AND e.type=?1)";
+
+/// The tasks that carry a pending record, for the service to visit. Starts from the
+/// open questions (a partial index), so a store with none reads nothing else.
 pub fn tasks_with_pending(db: &Connection) -> CoreResult<Vec<String>> {
-    let mut statement = db.prepare(
-        "SELECT DISTINCT e.task_id FROM runtime_events e WHERE e.type=?1
-         AND EXISTS(SELECT 1 FROM pending_questions q WHERE q.task_id=e.task_id AND q.status='open')",
-    )?;
+    let mut statement = db.prepare(PENDING_TASKS_SQL)?;
     let tasks = statement
         .query_map([PENDING], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;

@@ -3076,6 +3076,7 @@ impl Runtime {
             if let Some((project, execution, _)) = pull {
                 runtime.pull_drivers.lock().await.remove(&task);
                 done.send_replace(true);
+                liveness::liveness_nudge();
                 if stale || (result.is_err() && !*cancelled.borrow()) {
                     // This consent is one-shot. Never feed an interrupted Pull
                     // handoff to the ordinary retry/continuation ladder.
@@ -3114,6 +3115,7 @@ impl Runtime {
                 }
                 runtime.driver_ended(&task, &cancelled).await;
                 done.send_replace(true);
+                liveness::liveness_nudge();
             }
             runtime.reconcile_after_merge_driver(&task).await;
         }));

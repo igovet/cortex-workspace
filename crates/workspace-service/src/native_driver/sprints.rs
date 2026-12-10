@@ -1870,7 +1870,7 @@ pub(crate) fn finish_pass(
     schedule.after_pass(project, live, runtime.exit_recheck_due(), succeeded, now);
 }
 /// A service event that can move a sprint on: a runtime task change of that project.
-fn task_event(event: &Value) -> Option<&str> {
+pub(crate) fn task_event(event: &Value) -> Option<&str> {
     let project = event["projectId"].as_str()?;
     match event["type"].as_str()? {
         "native_resync" => Some(project),

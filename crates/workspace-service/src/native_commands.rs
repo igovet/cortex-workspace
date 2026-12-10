@@ -97,7 +97,7 @@ pub(super) fn settle_unrecorded_tx(
     timings: &Value,
 ) -> CoreResult<bool> {
     let row: Option<(String, String)> = db.query_row("SELECT operation,result_json FROM runtime_requests
-        WHERE task_id=? AND actor=? AND request_key=? AND (operation IN ('command_run','outside_command') OR (operation='project_git' AND json_type(result_json,'$.checkout')='object'))",
+        WHERE task_id=? AND actor=? AND request_key=? AND operation IN ('command_run','outside_command','project_git') AND (operation!='project_git' OR json_type(result_json,'$.checkout')='object')",
         (task, actor, key), |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let Some((operation, raw)) = row else {
         return Ok(false);
@@ -2052,7 +2052,7 @@ async fn retain_process(
 pub(super) fn recover_commands(store: &Store) -> CoreResult<()> {
     store.write(|db| {
         let rows = db.prepare("SELECT task_id,request_key,actor,result_json FROM runtime_requests
-            WHERE (operation IN ('command_run','outside_command') OR (operation='project_git' AND json_type(result_json,'$.checkout')='object')) AND json_extract(result_json,'$.settled') IS NOT 1 AND json_extract(result_json,'$.complete') IS NOT 1")?
+            WHERE operation IN ('command_run','outside_command','project_git') AND (operation!='project_git' OR json_type(result_json,'$.checkout')='object') AND json_extract(result_json,'$.settled') IS NOT 1 AND json_extract(result_json,'$.complete') IS NOT 1")?
             .query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?
             .collect::<Result<Vec<_>,_>>()?;
         for (task, key, actor, raw) in rows {

@@ -10,7 +10,6 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
 };
 
-const TICK: Duration = Duration::from_secs(15);
 const MAX_DEFAULTS: u64 = 4 * 1024 * 1024;
 /// The key of the setting in the Workspace defaults file.
 pub(crate) const KEY: &str = "technical_question_timeout_minutes";
@@ -48,10 +47,33 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// How often the setting file's modification time is looked at (a stat, no store read).
+const SETTING_POLL: Duration = Duration::from_secs(30);
+/// The rare pass over every project for a lost wake.
+const SAFETY: Duration = Duration::from_secs(300);
+
+fn setting_stamp(state: &Path) -> Option<(i64, i64)> {
+    let meta = std::fs::metadata(state.join("defaults.json")).ok()?;
+    Some((meta.mtime(), meta.mtime_nsec()))
+}
+
 impl Service {
-    /// Visits every native project every few seconds while a timeout is set.
+    /// Arms and applies the question timeout without polling the stores. A project is
+    /// visited when one of its task events arrives (a question may have opened), when
+    /// the recorded deadline of its earliest waiting question passes, when the setting
+    /// file changes, at service start and on a rare safety pass. Projects with no open
+    /// technical question owe nothing and set no timer.
     pub(crate) async fn technical_question_timeouts(self: Arc<Self>) {
+        use std::collections::{BTreeMap, BTreeSet};
+        use tokio::time::Instant;
         let mut shutdown = self.shutdown.subscribe();
+        let mut events = self.events.subscribe();
+        let mut dirty: BTreeSet<String> = BTreeSet::new();
+        let mut deadlines: BTreeMap<String, Instant> = BTreeMap::new();
+        let mut all = true;
+        let mut stamp = setting_stamp(&self.config.state_dir);
+        let mut safety = Instant::now() + SAFETY;
+        let mut poll = Instant::now() + SETTING_POLL;
         while !*shutdown.borrow_and_update() {
             if self.stopping.load(Ordering::Acquire) {
                 return;
@@ -65,44 +87,107 @@ impl Service {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
+                let now = Instant::now();
+                deadlines.retain(|p, _| native.iter().any(|(id, _)| id == p));
                 for (project, runtime) in native {
-                    if let Ok(true) = visit(&runtime, minutes, now_ms()).await {
-                        runtime.wake.notify_waiters();
-                        let _ = self
-                            .events
-                            .send(json!({"type":"invalidation","projectId":project}));
+                    let expired = deadlines.get(&project).is_some_and(|at| *at <= now);
+                    if !(all || expired || dirty.contains(&project)) {
+                        continue;
+                    }
+                    dirty.remove(&project);
+                    deadlines.remove(&project);
+                    if let Ok((decided, next)) = visit(&runtime, minutes, now_ms()).await {
+                        if decided {
+                            runtime.wake.notify_waiters();
+                            let _ = self
+                                .events
+                                .send(json!({"type":"invalidation","projectId":project}));
+                        }
+                        if let Some(deadline_ms) = next {
+                            let wait = (deadline_ms - now_ms()).max(0) as u64;
+                            deadlines.insert(
+                                project,
+                                Instant::now() + Duration::from_millis(wait.saturating_add(50)),
+                            );
+                        }
                     }
                 }
+            } else {
+                deadlines.clear();
+                dirty.clear();
             }
+            all = false;
+            let wake = deadlines
+                .values()
+                .copied()
+                .min()
+                .map_or(safety.min(poll), |d| d.min(safety).min(poll));
             tokio::select! {
                 _ = shutdown.changed() => {},
-                _ = tokio::time::sleep(TICK) => {},
+                event = events.recv() => match event {
+                    Ok(event) => {
+                        if let Some(project) = crate::native_driver::sprints::task_event(&event) {
+                            dirty.insert(project.to_owned());
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => all = true,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        tokio::time::sleep(SAFETY).await
+                    }
+                },
+                _ = tokio::time::sleep_until(wake) => {
+                    let now = Instant::now();
+                    if now >= poll {
+                        poll = now + SETTING_POLL;
+                        let current = setting_stamp(&self.config.state_dir);
+                        if current != stamp {
+                            stamp = current;
+                            all = true;
+                        }
+                    }
+                    if now >= safety {
+                        safety = now + SAFETY;
+                        all = true;
+                    }
+                }
             }
         }
     }
 }
 
-/// One project's pass. True when the runtime decided at least one question.
+/// One project's pass: whether the runtime decided at least one question, and the
+/// recorded deadline (milliseconds since the epoch) of the earliest still waiting.
 pub(crate) async fn visit(
     runtime: &native_runtime::Runtime,
     minutes: u64,
     at_ms: i64,
-) -> CoreResult<bool> {
+) -> CoreResult<(bool, Option<i64>)> {
     let executor = &runtime.host.executor;
     let tasks = executor
         .read(|db| technical_timeout::tasks_with_pending(db))?
         .await
         .map_err(|_| CoreError::Refused("technical_timeout_unavailable"))??;
     let mut decided = false;
+    let mut next: Option<i64> = None;
     for task in tasks {
         let result = executor
             .write(move |db| technical_timeout::sweep_tx(db, &task, Some(minutes), at_ms))?
             .await
             .map_err(|_| CoreError::Refused("technical_timeout_unavailable"))?;
-        // A task that cannot take the answer now is looked at again on the next tick.
-        decided |= matches!(result, Ok(Sweep::Decided(_)));
+        match result {
+            Ok(Sweep::Decided(_)) => decided = true,
+            Ok(Sweep::Waiting { deadline_ms }) => {
+                next = Some(next.map_or(deadline_ms, |n| n.min(deadline_ms)))
+            }
+            // A task that cannot take the answer now is looked at again shortly.
+            Err(_) => {
+                let retry = at_ms.saturating_add(15_000);
+                next = Some(next.map_or(retry, |n| n.min(retry)))
+            }
+            Ok(Sweep::Idle) => {}
+        }
     }
-    Ok(decided)
+    Ok((decided, next))
 }
 
 #[cfg(test)]

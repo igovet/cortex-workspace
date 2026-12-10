@@ -322,5 +322,29 @@
     "type": "index",
     "tbl_name": "peer_task_waits",
     "sql": "CREATE INDEX peer_task_waits_target ON peer_task_waits(target_task)"
+  },
+  {
+    "name": "runtime_tasks_by_state",
+    "type": "index",
+    "tbl_name": "runtime_tasks",
+    "sql": "CREATE INDEX runtime_tasks_by_state ON runtime_tasks(state)"
+  },
+  {
+    "name": "pending_questions_open",
+    "type": "index",
+    "tbl_name": "pending_questions",
+    "sql": "CREATE INDEX pending_questions_open ON pending_questions(task_id) WHERE status='open'"
+  },
+  {
+    "name": "runtime_requests_open_commands",
+    "type": "index",
+    "tbl_name": "runtime_requests",
+    "sql": "CREATE INDEX runtime_requests_open_commands ON runtime_requests(task_id)\n WHERE operation IN ('command_run','outside_command','project_git')\n   AND json_extract(result_json,'$.settled') IS NOT 1 AND json_extract(result_json,'$.complete') IS NOT 1"
+  },
+  {
+    "name": "runtime_requests_handled_commands",
+    "type": "index",
+    "tbl_name": "runtime_requests",
+    "sql": "CREATE INDEX runtime_requests_handled_commands ON runtime_requests(task_id)\n WHERE operation IN ('command_run','outside_command','project_git')\n   AND json_extract(result_json,'$.settled') IS NOT 1 AND json_type(result_json,'$.handle')='object'"
   }
 ]
