@@ -54,7 +54,10 @@ html:not([data-keyboard]) [data-placed-focus] { --focus-line: 1px solid var(--fg
 
 /* The project row and its expander are siblings, because a control cannot sit inside a link. The expander keeps its space. */
 .proj-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 26px; align-items: center; border-radius: var(--r-ctl); }
-.proj-wrap .proj { min-width: 0; padding-right: 0; }
+.proj-wrap .proj { min-width: 0; padding-right: 4px; }
+/* The project name gives way first; its attention badge and count keep their full width beside the chevron. */
+.proj > .trunc { flex: 1 1 auto; min-width: 0; }
+.proj > .sig { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px; }
 .proj-wrap .proj:hover, .proj-wrap .proj[aria-current="page"] { background: none; }
 .proj-wrap:hover { background: var(--bg-hover); }
 .proj-wrap:has(> .proj[aria-current="page"]) { background: var(--bg-selected); }
@@ -1043,8 +1046,8 @@ body[data-tab="conversation"] .task-body { grid-template-columns: minmax(0, 1fr)
 .spin { animation: spin 2.4s steps(12, end) infinite; will-change: transform; }
 /* Keep the small working arc in a fixed viewport: step the stroke, not a composited CSS mask. */
 .i.ws-loader { background: none; -webkit-mask: none; mask: none; overflow: hidden; }
-.ws-loader.spin { animation-name: ws-loader-turn; will-change: auto; }
-@keyframes ws-loader-turn { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -12; } }
+.ws-loader.spin { animation: none; will-change: auto; }
+/* The arc is stepped by `loader-clock.ts` (one timer, a few frames a second); a CSS animation would restyle every display frame. */
 .ws-loading .spin, .spin.ws-wait { animation-duration: .9s; }
 .typing .tick { animation: none; }
 .shimmer { background: none; -webkit-text-fill-color: currentColor; will-change: opacity; animation: ws-pulse 1.2s ease-in-out infinite alternate; }
