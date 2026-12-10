@@ -23755,812 +23755,9 @@
             "format": 2,
             "migrated_from": null,
             "active": "a",
-            "state": "modified",
-            "modified_sections": [
-              "mcp_servers"
-            ],
-            "differences": [
-              {
-                "section": "mcp_servers",
-                "key": "s000"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s001"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s002"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s003"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s004"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s005"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s006"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s007"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s008"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s009"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s010"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s011"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s012"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s013"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s014"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s015"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s016"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s017"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s018"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s019"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s020"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s021"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s022"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s023"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s024"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s025"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s026"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s027"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s028"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s029"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s030"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s031"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s032"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s033"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s034"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s035"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s036"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s037"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s038"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s039"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s040"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s041"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s042"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s043"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s044"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s045"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s046"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s047"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s048"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s049"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s050"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s051"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s052"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s053"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s054"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s055"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s056"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s057"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s058"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s059"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s060"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s061"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s062"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s063"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s064"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s065"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s066"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s067"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s068"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s069"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s070"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s071"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s072"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s073"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s074"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s075"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s076"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s077"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s078"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s079"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s080"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s081"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s082"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s083"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s084"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s085"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s086"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s087"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s088"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s089"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s090"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s091"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s092"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s093"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s094"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s095"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s096"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s097"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s098"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s099"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s100"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s101"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s102"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s103"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s104"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s105"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s106"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s107"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s108"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s109"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s110"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s111"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s112"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s113"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s114"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s115"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s116"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s117"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s118"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s119"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s120"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s121"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s122"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s123"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s124"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s125"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s126"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s127"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s128"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s129"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s130"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s131"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s132"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s133"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s134"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s135"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s136"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s137"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s138"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s139"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s140"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s141"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s142"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s143"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s144"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s145"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s146"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s147"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s148"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s149"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s150"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s151"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s152"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s153"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s154"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s155"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s156"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s157"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s158"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s159"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s160"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s161"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s162"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s163"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s164"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s165"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s166"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s167"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s168"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s169"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s170"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s171"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s172"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s173"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s174"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s175"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s176"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s177"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s178"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s179"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s180"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s181"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s182"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s183"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s184"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s185"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s186"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s187"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s188"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s189"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s190"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s191"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s192"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s193"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s194"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s195"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s196"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s197"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s198"
-              },
-              {
-                "section": "mcp_servers",
-                "key": "s199"
-              }
-            ],
+            "state": "in_sync",
+            "modified_sections": [],
+            "differences": [],
             "pending": null,
             "problems": [],
             "applied": null,
@@ -25257,8 +24454,231 @@
             ],
             "user_routing_revision": "absent",
             "shadowed_by": null,
-            "matches_profile": [],
-            "notes": []
+            "matches_profile": [
+              "a"
+            ],
+            "notes": [
+              "mcp_server_missing:s000",
+              "mcp_server_missing:s001",
+              "mcp_server_missing:s002",
+              "mcp_server_missing:s003",
+              "mcp_server_missing:s004",
+              "mcp_server_missing:s005",
+              "mcp_server_missing:s006",
+              "mcp_server_missing:s007",
+              "mcp_server_missing:s008",
+              "mcp_server_missing:s009",
+              "mcp_server_missing:s010",
+              "mcp_server_missing:s011",
+              "mcp_server_missing:s012",
+              "mcp_server_missing:s013",
+              "mcp_server_missing:s014",
+              "mcp_server_missing:s015",
+              "mcp_server_missing:s016",
+              "mcp_server_missing:s017",
+              "mcp_server_missing:s018",
+              "mcp_server_missing:s019",
+              "mcp_server_missing:s020",
+              "mcp_server_missing:s021",
+              "mcp_server_missing:s022",
+              "mcp_server_missing:s023",
+              "mcp_server_missing:s024",
+              "mcp_server_missing:s025",
+              "mcp_server_missing:s026",
+              "mcp_server_missing:s027",
+              "mcp_server_missing:s028",
+              "mcp_server_missing:s029",
+              "mcp_server_missing:s030",
+              "mcp_server_missing:s031",
+              "mcp_server_missing:s032",
+              "mcp_server_missing:s033",
+              "mcp_server_missing:s034",
+              "mcp_server_missing:s035",
+              "mcp_server_missing:s036",
+              "mcp_server_missing:s037",
+              "mcp_server_missing:s038",
+              "mcp_server_missing:s039",
+              "mcp_server_missing:s040",
+              "mcp_server_missing:s041",
+              "mcp_server_missing:s042",
+              "mcp_server_missing:s043",
+              "mcp_server_missing:s044",
+              "mcp_server_missing:s045",
+              "mcp_server_missing:s046",
+              "mcp_server_missing:s047",
+              "mcp_server_missing:s048",
+              "mcp_server_missing:s049",
+              "mcp_server_missing:s050",
+              "mcp_server_missing:s051",
+              "mcp_server_missing:s052",
+              "mcp_server_missing:s053",
+              "mcp_server_missing:s054",
+              "mcp_server_missing:s055",
+              "mcp_server_missing:s056",
+              "mcp_server_missing:s057",
+              "mcp_server_missing:s058",
+              "mcp_server_missing:s059",
+              "mcp_server_missing:s060",
+              "mcp_server_missing:s061",
+              "mcp_server_missing:s062",
+              "mcp_server_missing:s063",
+              "mcp_server_missing:s064",
+              "mcp_server_missing:s065",
+              "mcp_server_missing:s066",
+              "mcp_server_missing:s067",
+              "mcp_server_missing:s068",
+              "mcp_server_missing:s069",
+              "mcp_server_missing:s070",
+              "mcp_server_missing:s071",
+              "mcp_server_missing:s072",
+              "mcp_server_missing:s073",
+              "mcp_server_missing:s074",
+              "mcp_server_missing:s075",
+              "mcp_server_missing:s076",
+              "mcp_server_missing:s077",
+              "mcp_server_missing:s078",
+              "mcp_server_missing:s079",
+              "mcp_server_missing:s080",
+              "mcp_server_missing:s081",
+              "mcp_server_missing:s082",
+              "mcp_server_missing:s083",
+              "mcp_server_missing:s084",
+              "mcp_server_missing:s085",
+              "mcp_server_missing:s086",
+              "mcp_server_missing:s087",
+              "mcp_server_missing:s088",
+              "mcp_server_missing:s089",
+              "mcp_server_missing:s090",
+              "mcp_server_missing:s091",
+              "mcp_server_missing:s092",
+              "mcp_server_missing:s093",
+              "mcp_server_missing:s094",
+              "mcp_server_missing:s095",
+              "mcp_server_missing:s096",
+              "mcp_server_missing:s097",
+              "mcp_server_missing:s098",
+              "mcp_server_missing:s099",
+              "mcp_server_missing:s100",
+              "mcp_server_missing:s101",
+              "mcp_server_missing:s102",
+              "mcp_server_missing:s103",
+              "mcp_server_missing:s104",
+              "mcp_server_missing:s105",
+              "mcp_server_missing:s106",
+              "mcp_server_missing:s107",
+              "mcp_server_missing:s108",
+              "mcp_server_missing:s109",
+              "mcp_server_missing:s110",
+              "mcp_server_missing:s111",
+              "mcp_server_missing:s112",
+              "mcp_server_missing:s113",
+              "mcp_server_missing:s114",
+              "mcp_server_missing:s115",
+              "mcp_server_missing:s116",
+              "mcp_server_missing:s117",
+              "mcp_server_missing:s118",
+              "mcp_server_missing:s119",
+              "mcp_server_missing:s120",
+              "mcp_server_missing:s121",
+              "mcp_server_missing:s122",
+              "mcp_server_missing:s123",
+              "mcp_server_missing:s124",
+              "mcp_server_missing:s125",
+              "mcp_server_missing:s126",
+              "mcp_server_missing:s127",
+              "mcp_server_missing:s128",
+              "mcp_server_missing:s129",
+              "mcp_server_missing:s130",
+              "mcp_server_missing:s131",
+              "mcp_server_missing:s132",
+              "mcp_server_missing:s133",
+              "mcp_server_missing:s134",
+              "mcp_server_missing:s135",
+              "mcp_server_missing:s136",
+              "mcp_server_missing:s137",
+              "mcp_server_missing:s138",
+              "mcp_server_missing:s139",
+              "mcp_server_missing:s140",
+              "mcp_server_missing:s141",
+              "mcp_server_missing:s142",
+              "mcp_server_missing:s143",
+              "mcp_server_missing:s144",
+              "mcp_server_missing:s145",
+              "mcp_server_missing:s146",
+              "mcp_server_missing:s147",
+              "mcp_server_missing:s148",
+              "mcp_server_missing:s149",
+              "mcp_server_missing:s150",
+              "mcp_server_missing:s151",
+              "mcp_server_missing:s152",
+              "mcp_server_missing:s153",
+              "mcp_server_missing:s154",
+              "mcp_server_missing:s155",
+              "mcp_server_missing:s156",
+              "mcp_server_missing:s157",
+              "mcp_server_missing:s158",
+              "mcp_server_missing:s159",
+              "mcp_server_missing:s160",
+              "mcp_server_missing:s161",
+              "mcp_server_missing:s162",
+              "mcp_server_missing:s163",
+              "mcp_server_missing:s164",
+              "mcp_server_missing:s165",
+              "mcp_server_missing:s166",
+              "mcp_server_missing:s167",
+              "mcp_server_missing:s168",
+              "mcp_server_missing:s169",
+              "mcp_server_missing:s170",
+              "mcp_server_missing:s171",
+              "mcp_server_missing:s172",
+              "mcp_server_missing:s173",
+              "mcp_server_missing:s174",
+              "mcp_server_missing:s175",
+              "mcp_server_missing:s176",
+              "mcp_server_missing:s177",
+              "mcp_server_missing:s178",
+              "mcp_server_missing:s179",
+              "mcp_server_missing:s180",
+              "mcp_server_missing:s181",
+              "mcp_server_missing:s182",
+              "mcp_server_missing:s183",
+              "mcp_server_missing:s184",
+              "mcp_server_missing:s185",
+              "mcp_server_missing:s186",
+              "mcp_server_missing:s187",
+              "mcp_server_missing:s188",
+              "mcp_server_missing:s189",
+              "mcp_server_missing:s190",
+              "mcp_server_missing:s191",
+              "mcp_server_missing:s192",
+              "mcp_server_missing:s193",
+              "mcp_server_missing:s194",
+              "mcp_server_missing:s195",
+              "mcp_server_missing:s196",
+              "mcp_server_missing:s197",
+              "mcp_server_missing:s198",
+              "mcp_server_missing:s199",
+              "mcp_server_missing:s200",
+              "mcp_server_missing:s201",
+              "mcp_server_missing:s202",
+              "mcp_server_missing:s203",
+              "mcp_server_missing:s204",
+              "mcp_server_missing:s205",
+              "mcp_server_missing:s206",
+              "mcp_server_missing:s207",
+              "mcp_server_missing:s208",
+              "mcp_server_missing:s209",
+              "mcp_server_missing:s210",
+              "mcp_server_missing:s211",
+              "mcp_server_missing:s212",
+              "mcp_server_missing:s213",
+              "mcp_server_missing:s214",
+              "mcp_server_missing:s215",
+              "mcp_server_missing:s216",
+              "mcp_server_missing:s217",
+              "mcp_server_missing:s218",
+              "mcp_server_missing:s219"
+            ]
           }
         }
       },

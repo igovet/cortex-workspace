@@ -205,6 +205,17 @@ fn fixture_provenance_and_only_declared_diagnostic_deltas() {
                 }
             }
         }
+        // Declared delta: since profiles activate on any machine, references this machine
+        // lacks (here 220 MCP servers) are notes and never differences or modifications,
+        // so the recorded oracle's capped difference list reads as in sync with notes.
+        if case["name"] == "difference-cap" {
+            let r = &mut original["routing_profiles"]["result"];
+            r["state"] = json!("in_sync");
+            r["differences"] = json!([]);
+            r["modified_sections"] = json!([]);
+            r["matches_profile"] = json!(["a"]);
+            r["notes"] = case["native_expected"]["routing_profiles"]["result"]["notes"].clone();
+        }
         assert_eq!(
             original, case["native_expected"],
             "undeclared delta: {}",

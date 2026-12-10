@@ -67,7 +67,8 @@ async fn settled(runtime: &Runtime, draft: &str) -> String {
             use rusqlite::OptionalExtension;
             Ok(db.query_row("SELECT e.runtime_task_id FROM workspace_tasks w JOIN workspace_executions e ON e.execution_id=w.execution_id
                 JOIN runtime_tasks r ON r.task_id=e.runtime_task_id WHERE w.task_id=?
-                AND r.state IN ('WAITING_USER','FAILED','CANCELLED','BLOCKED','RECOVERING','COMPLETED')
+                AND (r.state IN ('WAITING_USER','FAILED','CANCELLED','BLOCKED','RECOVERING','COMPLETED')
+                  OR EXISTS(SELECT 1 FROM pending_questions q WHERE q.task_id=r.task_id AND q.status='open'))
                 AND NOT EXISTS(SELECT 1 FROM capacity_reservations c WHERE c.task_id=r.task_id AND c.state!='released')",
                 [&t], |r| r.get(0)).optional()?)
         }).unwrap().await.unwrap().unwrap();

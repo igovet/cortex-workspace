@@ -92,7 +92,8 @@ case "$line" in
         while [ ! -f "$0/load-release" ]; do /usr/bin/sleep .02; done
         update '{fixture}' ;;
     *'Sprint task t1'*|*'Acceptance: exercise the error path.'*)
-        printf '%s\n' "$line" > "$0/.git/sprint-child-prompt"
+        # Only the dependent's first prompt: later recovery prompts of the same task quote its plan too.
+        [ -f "$0/.git/sprint-child-prompt" ] || printf '%s\n' "$line" > "$0/.git/sprint-child-prompt"
         update '{fixture}' ;;
     *'Merge manifest:'*)
         printf '%s\n' "$line" >> "$0/.git/merge-handoff-prompts"
@@ -522,7 +523,8 @@ async fn native_sprint_plans_read_only_and_runs_its_queue_in_dependency_order() 
         runtime.host.executor.read(move |db| Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_tasks w JOIN workspace_executions e ON e.execution_id=w.execution_id
              JOIN runtime_tasks r ON r.task_id=e.runtime_task_id WHERE w.task_id=?
-             AND r.state IN ('WAITING_USER','FAILED','CANCELLED','BLOCKED','RECOVERING')
+             AND (r.state IN ('WAITING_USER','FAILED','CANCELLED','BLOCKED','RECOVERING')
+                  OR EXISTS(SELECT 1 FROM pending_questions q WHERE q.task_id=r.task_id AND q.status='open'))
              AND NOT EXISTS(SELECT 1 FROM capacity_reservations c WHERE c.task_id=r.task_id AND c.state!='released'))",
             [&t], |r| r.get::<_, bool>(0))?)).unwrap().await.unwrap().unwrap()
     })
