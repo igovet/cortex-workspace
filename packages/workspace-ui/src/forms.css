@@ -102,3 +102,5 @@ html[data-shell="phone"] .set-main .srow, html[data-shell="phone"] .set-main .se
 .dc-answer .mc-tools .ib .i { width: 18px; height: 18px; }
 html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: var(--ctl-form); height: var(--ctl-form); }
 html[data-shell="phone"] .task-conversation [data-question-form] .dc-answer .mc-send.mc-send-text { height: var(--ctl-form); min-height: var(--ctl-form); }
+/* The profile bar inside the scrolling page lines up with the page text. */
+html .set-in > .set-prof, html[data-sheet-ui] .set-in > .set-prof { padding-inline: 0; }
