@@ -1,12 +1,17 @@
-import { createSignal, For, onCleanup, Show } from "solid-js";
+import { createSignal, For, Show } from "solid-js";
 import type { SudoPrompt } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
+import { createPushedRead, createTicker } from "./freshness";
 import { I } from "./kit";
 import { ActionBar } from "./layout";
 import "./sudo-prompt.css";
 
-/** How often the machine's open sudo prompts are read again. A prompt waits for minutes, so this is quick enough. */
-export const SUDO_POLL_MS = 2000;
+/** Safety-net read of the machine's open sudo prompts. The machine tells the window when one opens or closes; this only covers a lost event. */
+export const SUDO_POLL_MS = 30_000;
+/** How often prompts are read when the machine cannot push (an older port): a prompt waits for minutes, so this is quick enough. */
+export const SUDO_POLL_QUICK_MS = 2000;
+/** How often the "closes in" minutes are recomputed, only while a prompt is open. */
+const CLOCK_MS = 15_000;
 
 const left = (ms: number) => { const m = Math.max(0, Math.ceil(ms / 60000)); return m <= 1 ? "under a minute" : `${m} minutes`; };
 
@@ -21,26 +26,23 @@ export function SudoPrompts() {
   const [promptById, setPromptById] = createSignal(new Map<string, SudoPrompt>());
   const [phoneAnswers, setPhoneAnswers] = createSignal(true);
   const [now, setNow] = createSignal(Date.now());
-  let reading = false;
-  const read = () => {
-    if (reading || ws.store.connection().state !== "connected") return;
-    reading = true;
-    void ws.store.sudoPrompts().then(next => {
+  const connected = () => ws.store.connection().state === "connected";
+  const read = createPushedRead(async () => {
+    try {
+      const next = await ws.store.sudoPrompts();
       if (next) {
-        const nextById = new Map(next.prompts.map(prompt => [prompt.promptId, prompt]));
-        setPromptById(nextById);
+        setPromptById(new Map(next.prompts.map(prompt => [prompt.promptId, prompt])));
         setPromptIds(next.prompts.map(prompt => prompt.promptId));
         setPhoneAnswers(next.phoneAnswers);
+        if (next.prompts.length > 0) setNow(Date.now());
       } else {
         setPromptById(new Map());
         setPromptIds([]);
       }
-    }, () => {})
-      .finally(() => { reading = false; setNow(Date.now()); });
-  };
-  read();
-  const timer = setInterval(read, SUDO_POLL_MS);
-  onCleanup(() => clearInterval(timer));
+    } catch { /* the next event or read decides */ }
+  }, ws.store.watchSudoPrompts, { slow: SUDO_POLL_MS, quick: SUDO_POLL_QUICK_MS, connected });
+  // The "closes in" text and expiry only move while a prompt is on screen.
+  createTicker(() => setNow(Date.now()), CLOCK_MS, () => promptIds().length > 0);
   const phone = () => ws.shell.kind === "phone";
   const open = () => promptIds().filter(promptId => (promptById().get(promptId)?.expiresAt ?? 0) > now());
   const closed = (promptId: string) => {

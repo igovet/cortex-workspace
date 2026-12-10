@@ -517,7 +517,7 @@ export function Workspace(props: WorkspaceProps) {
   const paneLastActive = new Map<number, number>([[tabs.activeId(), Date.now()]]);
   let previouslyActive = tabs.activeId();
   const [retentionTick, setRetentionTick] = createSignal(0);
-  const retentionTimer = setInterval(() => setRetentionTick(tick => tick + 1), PANE_RETENTION_TICK_MS);
+  const retentionTimer = setInterval(() => { if (tabs.ids().length > 1) setRetentionTick(tick => tick + 1); }, PANE_RETENTION_TICK_MS);
   onCleanup(() => clearInterval(retentionTimer));
   createEffect(on(tabs.activeId, id => {
     paneLastActive.set(previouslyActive, Date.now());

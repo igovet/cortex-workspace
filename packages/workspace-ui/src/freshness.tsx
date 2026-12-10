@@ -52,6 +52,24 @@ export function createTicker(work: () => void, every: number, when: () => boolea
   });
 }
 
+/**
+ * Keeps a list the machine owns current without asking it on a short timer. The machine pushes a change event (`watch`), which
+ * reads at once, and the list is read when the connection comes up and once in a while as a safety net, only while the window
+ * is on view. A port that cannot push is read on the short timer `quick` instead. A change arriving while a read is in flight
+ * asks for one more read after it, so the newest state is never lost.
+ */
+export function createPushedRead(read: () => Promise<void>, watch: ((listener: () => void) => () => void) | undefined, opts: { slow: number; quick: number; connected: () => boolean }) {
+  let running = false, again = false;
+  const run = (): void => {
+    if (running) { again = true; return; }
+    running = true;
+    void read().catch(() => {}).finally(() => { running = false; if (again) { again = false; run(); } });
+  };
+  createTicker(run, watch ? opts.slow : opts.quick, opts.connected);
+  if (watch) onCleanup(watch(() => { if (opts.connected()) run(); }));
+  return run;
+}
+
 const age = (seconds: number) => seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m` : seconds < 86400 ? `${Math.floor(seconds / 3600)}h` : `${Math.floor(seconds / 86400)}d`;
 
 /** Words a person reads: the local clock time and a rounded age, never a machine timestamp. */

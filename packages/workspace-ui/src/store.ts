@@ -387,6 +387,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     modelsGaveUp = true;
     batch(() => { setModelsPending(false); setModelsIssue("slow"); setMachineSettled(true); });
   };
+  const IDLE_READS_MAX = 4;
   let failedReads = 0, idleReads = 0;
   /**
    * What any settings read (the store's own or the port's machine poll) said about the engines' model lists: whether the
@@ -414,7 +415,8 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     // Nothing is offered and nothing says why or that anything is coming (a setup that has not begun, a connection made a moment
     // after this read): the answer so far stands, but the settings are read again, less and less often, so models that arrive
     // later reach the composer without a relaunch, reopening the task or pressing Start.
-    if (catalogue && !offered) { modelsPoll = setTimeout(() => readMachine(), Math.min(RETRY_MS * 2 ** idleReads, CATALOGUE_RETRY_MAX_MS)); idleReads++; }
+    // It stops after IDLE_READS_MAX such reads: a machine with no engines does not read the same answer for as long as the window is open.
+    if (catalogue && !offered) { if (idleReads < IDLE_READS_MAX) { modelsPoll = setTimeout(() => readMachine(), Math.min(RETRY_MS * 2 ** idleReads, CATALOGUE_RETRY_MAX_MS)); idleReads++; } }
     else idleReads = 0;
   };
   /** `overview`: this is a refresh after the service answered or a command, so an overview a screen asked for is read again too. */
@@ -876,6 +878,8 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     remoteAccess: <O extends RemoteOperation>(operation: O, message: RemoteRequests[O]): Promise<RemoteStatus> => port.remoteAccess && can(FEATURES.remoteAccess) ? port.remoteAccess.call(operation, message) : Promise.reject(new Error("Remote access is not available in this build.")),
     watchRemoteAccess: (listener: () => void) => port.remoteAccess?.watch(listener) ?? (() => {}),
     /** The machine's open sudo password prompts; null when its service has none. The password is sent once and never kept. */
+    watchSudoPrompts: port.sudoPrompts?.watch ? (listener: () => void) => port.sudoPrompts!.watch!(listener) : undefined,
+    watchOwnerActions: port.ownerActions?.watch ? (listener: () => void) => port.ownerActions!.watch!(listener) : undefined,
     sudoPrompts: () => port.sudoPrompts ? port.sudoPrompts.list() : Promise.resolve(null),
     answerSudo: (promptId: string, password: string) => port.sudoPrompts ? port.sudoPrompts.answer(promptId, password) : Promise.reject(new Error(COPY.notOffered)),
     cancelSudo: (promptId: string) => port.sudoPrompts ? port.sudoPrompts.cancel(promptId) : Promise.reject(new Error(COPY.notOffered)),

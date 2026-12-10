@@ -31,6 +31,8 @@ const sameFacts = (a: ProjectFacts | undefined, b: ProjectFacts) => !!a && same(
 export type TransportEvent = CodeEvent | { type: "connection"; state: "connecting" | "connected" | "disconnected" | "unavailable"; reason?: string } | { type: "invalidated"; projectId: string; source?: "runtime" } | { type: "refresh" } | ({ type: "native_delta" } & NativeTaskDelta) | { type: "native_resync"; projectId: string }
   /** The local machine's remote access changed (pairing, a device, the relay): only an open remote access page rereads it. */
   | { type: "remote_state" }
+  /** A sudo prompt opened or closed, or the service settled an owner action: only those two lists are read again. */
+  | { type: "owner_state" }
   | { type: "sidebar_seen"; projectId: string }
   /** One project's runtime started, stopped or settled a merge: that project is read again, nothing else. */
   | { type: "project_state"; projectId: string; movingHistory?: boolean };
@@ -61,6 +63,10 @@ export type FirstViewPort = {
   /** Reads a task's conversation and questions again for its screen, after a first read did not finish. */
   retryFirstView(taskId: string): void;
 };
+/** How long a repository read answers later reads that do not ask for a fresh one (a task opened again, a tab switched). */
+export const REPO_REUSE_MS = 5_000;
+/** Least time between two owner-action reads caused by events: a streaming task raises many runtime events. */
+export const OWNER_WATCH_GAP_MS = 3_000;
 /** While a task streams updates, the facts of a project on screen are reread at most this often. */
 export const STREAM_FACTS_MS = 5_000;
 
@@ -811,9 +817,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (observers.size && gitVisible() && wantsGit(id) && projects.some(p => p.projectId === id)) void repositoryFacts(id, true);
     }, Math.min(REPO_RETRY_MS * 2 ** (retry.failures - 1), REPO_RETRY_MAX_MS));
   }
+  const folderReads = new Map<string, Promise<FolderListing>>();
   async function repositoryFacts(id: string, fresh = false, manual = false) {
     const entry = repoReads.get(id), retry = repoRetries.get(id);
-    if (entry?.running || (entry && !manual && (retry?.timer !== undefined || (!fresh && Date.now() - entry.at <= 3000)))) return entry;
+    // A read younger than REPO_REUSE_MS answers the ones that do not ask for a fresh one (a task opened again, a tab switched). A
+    // fresh or manual read (opening Git, an own action, a repository event) always reads.
+    if (entry?.running || (entry && !manual && (retry?.timer !== undefined || (!fresh && Date.now() - entry.at <= REPO_REUSE_MS)))) return entry;
     if (manual && retry) { clearTimeout(retry.timer); repoRetries.delete(id); }
     const previous = entry?.value ?? null;
     const current: RepoEntry = {
@@ -1417,7 +1426,19 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   let historyTurn = 0;
   const historyChanged = (taskId: string) => { historyDue.set(taskId, ++historyTurn); };
   const historyPositions = new Map<string, { watermark: string; cursor: string | null }>();
-  async function nativeHistory(projectId: string, operation: "history.page" | "history.earlier" | "history.tail" | "history.pageCompact" | "history.tailCompact", taskId: string, cursor: string | null, limit: number) {
+  /** History reads in flight. The same request (operation, task, cursor, limit) asked again while it runs is that one read: two
+   *  screens or a retry asking for the same page do not read it twice. A settled read is never reused: a page can change. */
+  const pageReads = new Map<string, ReturnType<typeof nativeHistoryRead>>();
+  function nativeHistory(projectId: string, operation: "history.page" | "history.earlier" | "history.tail" | "history.pageCompact" | "history.tailCompact", taskId: string, cursor: string | null, limit: number) {
+    const key = JSON.stringify([projectId, operation, taskId, cursor, limit]), running = pageReads.get(key);
+    if (running) return running;
+    const read = nativeHistoryRead(projectId, operation, taskId, cursor, limit);
+    pageReads.set(key, read);
+    const done = () => { if (pageReads.get(key) === read) pageReads.delete(key); };
+    read.then(done, done);
+    return read;
+  }
+  async function nativeHistoryRead(projectId: string, operation: "history.page" | "history.earlier" | "history.tail" | "history.pageCompact" | "history.tailCompact", taskId: string, cursor: string | null, limit: number) {
     const reply = await nativeRead(projectId, operation, { target: taskId, cursor, limit });
     if (reply.data.type !== "history") throw new Error("Native read type mismatch");
     return {
@@ -4309,6 +4330,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         if (!serviceMethods.includes("askpass.list")) return null;
         return readSudoPrompts(await transport.request("askpass.list", {}));
       },
+      watch: listener => transport.subscribe(event => { if (event.type === "owner_state") listener(); }),
       async answer(promptId, password) { await sudoAnswer({ promptId, password }); },
       async cancel(promptId) { await sudoAnswer({ promptId, cancel: true }); },
     },
@@ -4317,6 +4339,18 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       async list() {
         if (!serviceMethods.includes("owner_actions.list")) return null;
         return readOwnerActions(await transport.request("owner_actions.list", {}));
+      },
+      // The service's own settling, and the runtime's events (a task that needs access records one), at most one read in OWNER_WATCH_GAP_MS.
+      watch: listener => {
+        let last = 0, timer: ReturnType<typeof setTimeout> | undefined;
+        const fire = () => { timer = undefined; last = Date.now(); listener(); };
+        const stop = transport.subscribe(event => {
+          if (event.type !== "owner_state" && !(event.type === "invalidated" && event.source === "runtime")) return;
+          if (timer) return;
+          const wait = OWNER_WATCH_GAP_MS - (Date.now() - last);
+          if (wait <= 0) fire(); else timer = setTimeout(fire, wait);
+        });
+        return () => { stop(); if (timer) clearTimeout(timer); };
       },
       act: (projectId, actionId, action) => ownerAct({ projectId, actionId, action }),
       token: (projectId, actionId, token) => ownerAct({ projectId, actionId, action: "token", token }),
@@ -4450,7 +4484,14 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     },
     async listFolders(checkoutId, request) {
       if (!machineOn) return { overview: null, folders: [] };
-      return machine<FolderListing>("repo.list", projectOfCheckout(checkoutId), { checkoutId, dirs: request.dirs, overview: !!request.overview });
+      // The same listing asked again while it is being read (two tabs showing it) is one read.
+      const key = JSON.stringify([checkoutId, request.dirs, !!request.overview]), running = folderReads.get(key);
+      if (running) return running;
+      const value = machine<FolderListing>("repo.list", projectOfCheckout(checkoutId), { checkoutId, dirs: request.dirs, overview: !!request.overview });
+      folderReads.set(key, value);
+      const done = () => { if (folderReads.get(key) === value) folderReads.delete(key); };
+      value.then(done, done);
+      return value;
     },
     ...(options.localCode ? {
       codeLease: {
@@ -4643,7 +4684,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           invalidated.add(event.projectId);
           listener({ kind: "refresh", projectId: event.projectId }); return;
         }
-        if (event.type === "remote_state" || event.type === "sidebar_seen") return;
+        if (event.type === "remote_state" || event.type === "owner_state" || event.type === "sidebar_seen") return;
         if (event.type === "project_state") {
           if (typeof event.movingHistory === "boolean") {
             relocationEvents.set(event.projectId, ++relocationEventRevision);

@@ -100,6 +100,14 @@ static SETTINGS: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// skip its stdout check. No production path sets it.
 static TRUST_ANY_CALLER: AtomicBool = AtomicBool::new(false);
 
+/// Woken whenever a prompt opens or closes, so the service can tell connected windows to read the prompts again
+/// instead of every window asking on a timer. A permit is kept for the one consumer (`changed`).
+static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Resolves once after the open prompts changed since the last call.
+pub(crate) async fn changed() {
+    CHANGED.notified().await;
+}
+
 fn open_prompts() -> std::sync::MutexGuard<'static, BTreeMap<String, Open>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -180,6 +188,7 @@ pub fn pending() -> Vec<Value> {
 /// Answers one open prompt. The prompt closes whatever happens next.
 pub fn answer(prompt: &str, answer: Answer) -> Result<(), &'static str> {
     let open = open_prompts().remove(prompt).ok_or("unknown_sudo_prompt")?;
+    CHANGED.notify_one();
     if open.expires <= now_ms() {
         return Err("unknown_sudo_prompt");
     }
@@ -365,6 +374,7 @@ impl Drop for Channel {
     fn drop(&mut self) {
         self.accept.abort();
         open_prompts().retain(|_, o| o.channel != self.state.id);
+        CHANGED.notify_one();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -714,10 +724,12 @@ async fn serve(mut stream: tokio::net::UnixStream, state: &State) -> &'static st
             answer: sender,
         },
     );
+    CHANGED.notify_one();
     struct Close(String);
     impl Drop for Close {
         fn drop(&mut self) {
             open_prompts().remove(&self.0);
+            CHANGED.notify_one();
         }
     }
     let _close = Close(id);
@@ -889,6 +901,10 @@ mod tests {
             ask(&socket, &token, "[sudo] password for owner: ", false)
         });
         let prompt = wait_for(&channel).await;
+        // An opened prompt wakes the service so connected windows read the prompts again.
+        tokio::time::timeout(Duration::from_secs(1), changed())
+            .await
+            .expect("an opened prompt is announced");
         assert_eq!(prompt["title"], "Password for sudo");
         assert_eq!(prompt["prompt"], "[sudo] password for owner:");
         assert_eq!(prompt["command"], "sudo apt-get install make");
@@ -896,6 +912,9 @@ mod tests {
         assert_eq!(prompt["worker"], "worker-backend-dev");
         let id = prompt["promptId"].as_str().unwrap().to_owned();
         answer_request(json!({"promptId":id,"password":"fixture-secret-1"})).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), changed())
+            .await
+            .expect("a closed prompt is announced");
         let secret = asked.await.unwrap().unwrap();
         assert_eq!(secret.bytes(), b"fixture-secret-1");
         assert!(format!("{secret:?}").find("fixture").is_none());

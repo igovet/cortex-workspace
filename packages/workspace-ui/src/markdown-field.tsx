@@ -119,16 +119,19 @@ export function MarkdownMirror(props: { text: string; field: () => HTMLTextAreaE
   const plain = createMemo(() => props.text.length > MIRROR_MAX_CHARS);
   // While the draft is plain it is not read here at all, so a key press costs this layer nothing.
   const shown = createMemo<Line[]>(previous => plain() ? [] : lines(props.text, previous, props.slash), []);
+  const written = new Map<string, string>();
   const sync = () => {
     const el = props.field();
     if (!el || !layer || typeof getComputedStyle !== "function") return;
     const style = getComputedStyle(el);
-    for (const name of SHARED) { const value = style.getPropertyValue(name); if (value) layer.style.setProperty(name, value); }
+    // Only a value that moved is written: a key press changes none of these, and a write of the same value still counts as a style change.
+    for (const name of SHARED) { const value = style.getPropertyValue(name); if (value && written.get(name) !== value) { written.set(name, value); layer.style.setProperty(name, value); } }
     // A scrollbar in the field narrows its text; the layer leaves the same room on the right.
     const borders = (parseFloat(style.borderLeftWidth) || 0) + (parseFloat(style.borderRightWidth) || 0);
     const bar = Math.max(0, el.offsetWidth - el.clientWidth - borders);
-    layer.style.paddingRight = `${(parseFloat(style.paddingRight) || 0) + bar}px`;
-    layer.scrollTop = el.scrollTop;
+    const right = `${(parseFloat(style.paddingRight) || 0) + bar}px`;
+    if (written.get("padding-right") !== right) { written.set("padding-right", right); layer.style.paddingRight = right; }
+    if (layer.scrollTop !== el.scrollTop) layer.scrollTop = el.scrollTop;
   };
   // After the field has taken the value and fitted its height, so the scrollbar and scroll position are the new ones.
   createEffect(() => { shown(); queueMicrotask(sync); });

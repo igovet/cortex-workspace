@@ -48,6 +48,7 @@ function eventOf(raw: unknown): TransportEvent | null {
   if (e.type === "refresh") return { type: "refresh" };
   // Remote access moved, or one project's runtime did: each is read again on its own, never everything.
   if (e.type === "remote_state") return { type: "remote_state" };
+  if (e.type === "owner_state") return { type: "owner_state" };
   if (e.type === "sidebar_seen" && typeof e.projectId === "string") return { type: "sidebar_seen", projectId: e.projectId };
   if (e.type === "project_state" && typeof e.projectId === "string") return {
     type: "project_state", projectId: e.projectId,
