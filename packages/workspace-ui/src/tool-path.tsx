@@ -2,7 +2,7 @@ import { LoadingBar } from "./skeleton";
 import { createSignal, For, onMount, Show } from "solid-js";
 import { useWs } from "./ctx";
 import { clock } from "./selectors";
-import { SetH, Srow } from "./settings-kit";
+import { RowError, SetH, Srow } from "./settings-kit";
 
 /** The machine's tool search path as the service reports it (maintenance `tool_path.*`). */
 type ToolPath = { source?: string; shell?: string | null; reason?: string | null; readAt?: number; detected?: string[]; extra?: string[]; rejected?: { entry: string; reason: string }[] };
@@ -31,6 +31,7 @@ export function ToolSearchPath() {
   onMount(() => { void call({ action: "tool_path.read" }).then(setPath, () => setError("The tool search path is shown by the local desktop service only.")); });
   const status = () => {
     const p = path();
+    if (error()) return <RowError>{error()}</RowError>;
     if (!p) return <LoadingBar label="Reading…" />;
     if (p.source === "shell") return `Read from your shell (${p.shell ?? "shell"}) ${clock(p.readAt ?? null)}.`;
     if (p.source === "pending") return "Still reading your shell. The usual tool folders are used meanwhile.";
@@ -52,7 +53,6 @@ export function ToolSearchPath() {
       </Srow>
       <For each={extra()}>{folder => <Srow t={<span class="mono">{folder}</span>}><button class="btn btn-line btn-sm" aria-label={`Remove ${folder}`} disabled={busy()} onClick={() => void save(extra().filter(f => f !== folder))}>Remove</button></Srow>}</For>
     </div>
-    <Show when={error()}><p class="err" role="alert">{error()}</p></Show>
     <p class="hint">Reading runs your shell's startup files once, without a terminal, and keeps only PATH. Running tasks use a change from their next command.</p>
   </>;
 }

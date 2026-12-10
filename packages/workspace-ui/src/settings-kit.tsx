@@ -27,7 +27,7 @@ export const RowError = (props: { children: JSX.Element }) => <span class="err" 
 /** A page's trailing small print, grouped under one heading instead of loose paragraphs. */
 export const Notes = (props: { children: JSX.Element }) => <section class="ws-notes" aria-label="Notes"><h2 class="ws-notes-t">Notes</h2><div class="ws-notes-b">{props.children}</div></section>;
 /** A recommendation for a whole group, under its heading. */
-export const Rec = (props: { children: JSX.Element }) => <p class="set-rec">Recommended: {props.children}</p>;
+export const Rec = (props: { children: JSX.Element; label?: string }) => <p class="set-rec">{props.label ?? "Recommended"}: {props.children}</p>;
 
 /** Tier toggles in full words, from light to flagship. Each is its own stop and says whether it is on. */
 export function Tiers(props: { label: string; on: Tier[]; onChange: (tier: Tier, on: boolean) => void; disabled?: string }) {
@@ -182,7 +182,7 @@ export function Adv(props: { id: string; label?: string; force?: boolean; childr
   </div>;
 }
 export function Tabs(props: { label: string; tabs: readonly { id: string; label: string; n?: number; off?: string }[]; current: string; route: (id: string) => Route }) {
-  return <div class="tabs ws-tabs" role="tablist" aria-label={props.label}><Keyed each={props.tabs} by={t => t.id}>{t => <Show when={!t().off} fallback={<span class="tab" role="tab" aria-selected="false" aria-disabled="true" data-why={t().off}>{t().label}</span>}><A class="tab" role="tab" aria-selected={props.current === t().id ? "true" : "false"} to={props.route(t().id)}>{t().label}<Show when={t().n !== undefined}><span class="n">{t().n}</span></Show></A></Show>}</Keyed></div>;
+  return <div class="seg tall ws-tabs" role="tablist" aria-label={props.label}><Keyed each={props.tabs} by={t => t.id}>{t => <Show when={!t().off} fallback={<span role="tab" aria-selected="false" aria-disabled="true" data-why={t().off}>{t().label}</span>}><A role="tab" aria-selected={props.current === t().id ? "true" : "false"} to={props.route(t().id)}>{t().label}<Show when={t().n !== undefined}><span class="n">{t().n}</span></Show></A></Show>}</Keyed></div>;
 }
 
 function Review<T>(props: { d: Draft<T> }) {

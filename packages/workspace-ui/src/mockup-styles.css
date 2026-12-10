@@ -975,7 +975,7 @@ body[data-filter="errors"] [data-k]:not([data-k~="errors"]) { display: none; }
 .stepper { display: inline-flex; align-items: center; height: 30px; border: 1px solid var(--line-ctl); border-radius: var(--r-ctl); overflow: hidden; }
 .stepper button { width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; color: var(--fg-2); }
 .stepper button:hover { background: var(--bg-hover); color: var(--fg); }
-.stepper .v { min-width: 62px; padding: 0 6px; text-align: center; font-size: var(--t-sec); font-variant-numeric: tabular-nums; border-left: 1px solid var(--line-strong); border-right: 1px solid var(--line-strong); line-height: 28px; }
+.stepper .v { box-sizing: border-box; width: 78px; min-width: 78px; padding: 0 6px; text-align: center; font-size: var(--t-sec); font-variant-numeric: tabular-nums; border-left: 1px solid var(--line-strong); border-right: 1px solid var(--line-strong); line-height: 28px; }
 
 /* ICONS:BEGIN */
 .i-back{--m:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 3.5 5.5 8l4.5 4.5'/%3E%3C/svg%3E")}

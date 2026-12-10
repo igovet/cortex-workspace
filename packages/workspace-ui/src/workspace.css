@@ -546,7 +546,8 @@ dialog.ws-attachment-overlay {
 /* Orchestration settings. Columns are fixed so a value changing never moves its neighbours. */
 .set-in.wide { max-width: 1120px; }
 /* The profile bar: one line under the context bar, with a hairline below; two lines below 720 px. Its controls keep the row size. */
-.set-prof { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-height: 40px; padding: 6px 24px; border-bottom: 1px solid var(--line); font-size: var(--t-cap); color: var(--fg-2); }
+.set-prof { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; min-height: 40px; padding: 6px max(24px, calc((100% - var(--set-col, 920px)) / 2)); border-bottom: 1px solid var(--line); font-size: var(--t-cap); color: var(--fg-2); }
+.set-wrap:has(.set-in.wide) .set-prof { --set-col: 1120px; }
 .set-prof-r { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .set-prof-a { margin-left: auto; }
 .set-prof-note { flex: 1 1 100%; }
@@ -563,6 +564,7 @@ html[data-shell="phone"] .set-prof { --prof-h: 32px; }
 .set-grp { display: grid; gap: 8px; min-width: 0; scroll-margin-top: 12px; }
 .set-grp-lead { margin: -2px 0 0; font-size: var(--t-cap); line-height: 17px; color: var(--fg-2); }
 .set-rec, .srow .d.rec { font-size: var(--t-cap); line-height: 16px; color: var(--fg-3); }
+.set-wrap .set-rec { font-size: var(--t-detail); line-height: 1.45; }
 .set-rec { margin: -2px 0 0; }
 .srow .d.rec { margin-top: 2px; }
 .set-sub { margin: 4px 0 0; font-size: var(--t-sec); font-weight: 500; line-height: 20px; color: var(--fg); }
@@ -571,6 +573,8 @@ html[data-shell="phone"] .set-prof { --prof-h: 32px; }
 .ws-back { display: inline-flex; align-items: center; gap: 4px; }
 .ws-head-acts { flex-wrap: wrap; }
 .ws-legend { display: grid; gap: 4px; font-size: var(--t-cap); line-height: 17px; color: var(--fg-2); }
+.set-wrap .ws-pad { padding-inline: 8px; }
+.set-wrap .ws-legend { font-size: var(--t-detail); line-height: 1.45; }
 .ws-block { display: block; color: var(--warn, var(--fg-2)); }
 .ws-row2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; }
 .ws-kinds .ws-check > span { display: grid; min-width: 0; }
@@ -585,7 +589,8 @@ html[data-shell="phone"] .set-prof { --prof-h: 32px; }
 .oerow { --cols: minmax(170px, 1.2fr) 92px minmax(236px, auto) minmax(130px, 1fr) 28px; }
 .ws-title-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; }
 .ws-title-row > :first-child { flex: 1 1 320px; min-width: 0; }
-.ws-tabs { padding: 0; }
+.ws-tabs { justify-self: start; }
+.seg.ws-tabs > [aria-disabled="true"] { opacity: .5; }
 .ws-pointer { cursor: default; }
 .ws-wrap { white-space: normal; }
 .ws-cellbtn { display: block; max-width: 100%; text-align: left; color: inherit; }
@@ -650,7 +655,9 @@ input.chk { margin: 0; }
 .ws-pin { display: grid; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--line); background: var(--bg-input); }
 .ws-group { min-height: 26px; background: var(--bg-input); }
 .ws-quota { display: grid; gap: 4px; min-width: 0; }
-.ws-pv-in { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.ws-pv-in { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.ws-pv-in > .row { flex: none; }
+.set-wrap .ws-pv-in.ws-pad { padding-inline: 0; }
 .ws-mtool { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .ws-note { min-height: 16px; }
 .ws-gets { width: 92px; text-align: right; }
@@ -666,7 +673,9 @@ input.chk { margin: 0; }
 .ws-review b { font-weight: 500; }
 .omrow { --cols: minmax(190px, 1.4fr) 100px 110px 54px 54px 92px 24px; }
 .orrow { --cols: minmax(170px, 1.2fr) 190px 180px minmax(170px, 1.2fr) 84px; }
-.orrow > :last-child { justify-self: end; }
+.orrow > :last-child { justify-self: start; }
+.set-wrap .orrow:not(.th) { font-size: var(--t-detail); padding-inline: 8px; }
+.set-wrap .orrow:not(.th) .w500 { font-size: var(--t-row-title); }
 .orrow > :nth-child(2), .orrow > :nth-child(3) { min-width: 0; }
 .okrow { --cols: minmax(190px, 1.2fr) 170px minmax(220px, 1.6fr) 130px; }
 .oqrow { --cols: minmax(170px, 1fr) minmax(300px, 1.6fr) 130px 24px; }
@@ -677,7 +686,8 @@ input.chk { margin: 0; }
 .oxrow { --cols: minmax(200px, 1fr) minmax(220px, 1.2fr); }
 .ogrow { --cols: minmax(150px, .8fr) repeat(3, minmax(150px, 1fr)); }
 .ofrow { --cols: 140px minmax(160px, 1fr) minmax(170px, 1.2fr) 60px 70px 110px; }
-.oyrow { --cols: 150px minmax(220px, 1fr) 50px 54px 56px 56px; }
+.oyrow { --cols: 150px minmax(220px, 1fr) 50px 54px 56px 64px; min-height: 48px; }
+.set-wrap .oyrow .w500 { font-size: var(--t-row-title); }
 /* On a compact pane the tables give their text columns less, so a row never runs past its surface. */
 @container page (max-width: 899.98px) {
   .lrow { grid-template-columns: 18px minmax(160px, 2fr) 112px minmax(140px, 1.4fr) 56px; }
@@ -784,7 +794,8 @@ dialog.dlg, dialog.dlg .dlg-b { -webkit-user-select: text; user-select: text; }
 .ws-fe[data-saving] .ws-fe-in { color: var(--fg-2); }
 .ws-fe-err { max-width: 420px; overflow-wrap: anywhere; }
 .ws-fe-err:empty { display: none; }
-.ws-name-edit .ws-fe-line > .ws-fe-in { flex-basis: 220px; }
+.ws-name-edit .ws-fe-line { flex-wrap: nowrap; }
+.ws-name-edit .ws-fe-line > .ws-fe-in { flex-basis: 220px; min-width: 0; }
 /* The title band is one fixed line: nothing wraps there, and a refused save opens its words in a box under the field. */
 .ws-fe-band { flex-direction: row; }
 .ws-fe-band .ws-fe-line { flex-wrap: nowrap; min-width: 0; }
@@ -1918,3 +1929,8 @@ section:first-child > .ws-keys-h { margin-top: 0; }
 .ws-notes-t { margin: 0 0 4px; font: 600 11.5px/1.3 var(--font); letter-spacing: .07em; text-transform: uppercase; color: var(--fg-3); }
 .ws-notes-b { display: grid; gap: 4px; }
 .ws-notes-b p { margin: 0; font-size: var(--t-cap); line-height: 1.45; color: var(--fg-3); max-inline-size: 70ch; }
+
+/* Row actions share one least width, so Run, Open logs and Copy report end on the same edge. */
+.set-wrap .srow .ctl > :is(.btn-sm, .btn.btn-line) { min-width: 76px; justify-content: center; }
+/* A path that does not fit ends in an ellipsis; the whole path is in the tooltip. */
+.set-wrap .ws-path { width: 100%; max-width: 420px; flex: 1 1 220px; min-width: 0; text-overflow: ellipsis; }

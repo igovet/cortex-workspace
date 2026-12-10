@@ -95,7 +95,7 @@ export function Files() {
   return <Shell section="routing" wide back={{ to: orchTo(m().id, "routing"), label: "Routing" }} title="Files and sources" lead={ws.t("filesLead")}>
     <SetH title="Routing sources"><span class="cap faint ws-w400">First existing file wins. Files never merge.</span></SetH>
     <div class="surface"><div class="gt">
-      <div class="gr oyrow th"><span>Source</span><span>Path</span><span>Exists</span><span>Valid</span><span>Revision</span><span></span></div>
+      <div class="gr oyrow th"><span>Source</span><span>Path</span><span>Exists</span><span>Valid</span><span>Revision</span><span>Status</span></div>
       <For each={sources()}>{s => <div class="gr oyrow"><span class="trunc"><span class="w500">{s.t}</span><Show when={s.sub}><span class="sub trunc">{s.sub}</span></Show></span><span class="cap trunc">{s.label}<Show when={s.path}>{p => <CopyButton class="lnk ws-ml4" ariaLabel={`Copy file location: ${s.t}`} label="Copy file location" text={p} />}</Show></span><span class="cap">{s.exists ? "Yes" : "No"}</span><span class="cap">{s.exists ? (s.on && f().invalidRouting ? <span class="st-bad">Invalid</span> : "Yes") : ""}</span><span class="cap tnum muted">{s.rev === null ? "" : `rev ${s.rev}`}</span><span class="cap st-ok">{s.on ? "In use" : ""}</span></div>}</For>
     </div></div>
     <SetH title="Other files" />

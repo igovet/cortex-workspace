@@ -135,8 +135,9 @@ function Connections() {
         <Show when={m().config.setup.opencode.status !== "connected"}><button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} {...ws.needs("enable_opencode")} onClick={guard(enableOpenCode)}>Enable OpenCode…</button></Show>
       </Show>
     </Srow>}</For></div>
-    <SetH title="Connections"><Hint text={HELP.connections} label="connections" /><button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} {...ws.needs("add_connection")} onClick={guard(() => ws.open({ kind: "add-connection" }))}><I n="plus" s={12} />Add connection…</button></SetH>
+    <SetH title="Connections"><button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} {...ws.needs("add_connection")} onClick={guard(() => ws.open({ kind: "add-connection" }))}><I n="plus" s={12} />Add connection…</button><Hint text={HELP.connections} label="connections" /></SetH>
     <Show when={waiting().length > 0}><div class="note-box"><I n="alert" s={14} class="st-warn" /><span>To finish setup, sign in to {waiting().map(c => c.label).join(", ")} on this machine, then press Check.</span></div></Show>
+    <Show when={m().connections.length > 0} fallback={<div class="surface ws-empty">No connections yet. Use Add connection to create one.</div>}>
     <div class="surface"><div class="gt">
       <div class="gr crow th"><span>Connection</span><span>State</span><span></span><span></span></div>
       <Keyed each={m().connections} by={c => c.id}>{c => <div class="gr crow">
@@ -151,7 +152,8 @@ function Connections() {
         </Pop></Show>
       </div>}</Keyed>
     </div></div>
-    <div class="row ws-gap4"><span class="cap muted">Which models each engine offers, and which are on:</span><A class="lnk" to={orchTo(m().id, "models")}>Models</A></div>
+    </Show>
+    <div class="surface"><Srow t="Models" d="Which models each engine offers, and which are on."><A class="lnk" to={orchTo(m().id, "models")}>Open Models</A></Srow></div>
     <Keyed each={m().connections} by={c => c.id}>{c => <Adv id={`conn-${c().id}`} label={`Details of ${c().label}`}><div class="surface ws-pad ws-kv">
       <For each={[["Engine", engineLabel(CONNECTION_ENGINE[c().engine])], ["Provider", c().detail.provider], ["Sign-in", c().detail.authMode], ["Key kind", c().detail.keyKind], ["Endpoint", c().detail.endpoint], ["Launch command", c().detail.launchCommand], ["Credential", c().detail.credential], ["Qualified", c().detail.qualified ? "Yes" : "No"], ["Created", c().detail.createdAt], ["Updated", c().detail.updatedAt]].filter(([, v]) => v)}>{([k, v]) => <><span class="cap muted">{k}</span><span class="cap mono trunc">{v}</span></>}</For>
     </div></Adv>}</Keyed>

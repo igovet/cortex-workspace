@@ -67,7 +67,7 @@ function Roles(props: { c: Ctx }) {
   return <>
     <div class="surface"><div class="gt">
       <div class="gr orrow th"><span>Role<Hint text={HELP.pins} label="role pins" /></span><span class="row ws-gap4">Work kind<Lock text="" /></span><span class="row ws-gap4">Tier<Lock text="" /></span><span>Pin</span><span></span></div>
-      {row("*", "All roles", "Pin for every role without its own", null, null)}
+      {row("*", "All roles", "Pin for every role without its own", "Any", "Any")}
       {group("New plan nodes", "plan")}{group("Runtime stages", "runtime")}{group("Retained roles from earlier plans", "retained")}
     </div></div>
     <div class="note-box plain"><I n="lock" s={14} /><span>Flagship is reached only by escalation, a confirmed request of yours, or a pin. Ordinary work tops out at deep, and low complexity moves a role one tier lighter.</span></div>
