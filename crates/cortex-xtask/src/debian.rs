@@ -379,7 +379,7 @@ mod tests {
             let post = &rendered["postinst"];
             assert!(post.contains("configure|abort-upgrade"));
             assert!(post.contains(&format!("marks={marks}")));
-            assert!(post.contains(&format!("userctl start {unit}")));
+            assert!(post.contains(&format!("userctl restart {unit}")));
             assert!(post.contains(&format!("userctl try-restart {unit}")));
             assert!(post.contains(r#"rm -rf "$marks""#));
         }
