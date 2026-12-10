@@ -229,11 +229,12 @@ export function ProjectMenuDetails(props: { summary: ProjectSummary; sprint?: Sp
 }
 
 /** Commit always opens the confirmation for the checkout shown in the project band. */
-export function ProjectCommit(props: { summary: ProjectSummary; sprint?: Sprint }) {
+export function ProjectCommit(props: { summary: ProjectSummary; sprint?: Sprint; menu?: boolean }) {
   const ws = useWs();
   const scope = useScope({ view: null, get summary() { return props.summary; }, get sprint() { return props.sprint; } });
   const why = () => gitItems({ checkout: scope.checkout(), repo: scope.repo(), task: null, gate: ws.gate, offered: type => ws.can(capabilityOf(type)), running: null }).find(item => item.id === "commit")?.why;
   return <Show when={props.summary.project.hasGit !== false && !why() && scope.checkout()}>{checkout =>
+    props.menu ? <MenuItem icon="commit" label="Commit" onSelect={() => { if (!why()) ws.open({ kind: "commit", checkoutId: checkout().id }); }} /> :
     <button class="btn btn-line btn-sm project-band-commit" aria-label="Commit" data-tooltip="Commit" onClick={() => { if (!why()) ws.open({ kind: "commit", checkoutId: checkout().id }); }}><I n="commit" s={14} /><span>Commit</span></button>
   }</Show>;
 }

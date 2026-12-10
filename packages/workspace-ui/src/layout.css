@@ -132,5 +132,5 @@
   .l-compact-only, .l-tight-only, .l-tight-block { display: none !important; }
   @container page (max-width: 1199.98px) { .l-roomy-only { display: none !important; } }
   @container page (max-width: 899.98px) { .l-compact-hide { display: none !important; } .l-compact-only { display: inline-flex !important; } .l-toolbar .l-branch { max-width: 12ch; } }
-  @container page (max-width: 719.98px) { .l-tight-hide { display: none !important; } .l-tight-only { display: inline-flex !important; } .l-tight-block { display: block !important; } .ws-filter { width: 120px !important; } }
+  @container page (max-width: 719.98px) { .l-tight-hide { display: none !important; } .l-tight-only { display: inline-flex !important; } .l-tight-block { display: block !important; } .ws-filter { width: 120px !important; } .pstrip:has(.ws-filter) .seg[aria-label="View"] .seg-t { display: none; } }
 }

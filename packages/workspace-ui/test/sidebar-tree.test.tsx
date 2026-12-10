@@ -51,8 +51,6 @@ it.each([
     }
   };
   check();
-  await showActive();
-  check();
 });
 
 it("discloses unknown, unverified, and external sprint statuses without counting a waiting task twice", async () => {
@@ -125,7 +123,7 @@ it("distinguishes Hybrid automatic acceptance and active conflict resolution fro
   expect(sprintRow().getAttribute("aria-label")).toContain("In progress: 1 · Waiting for you: 2");
 });
 
-it.each(["hybrid", "automatic"] as const)("lists a running %s sprint and its tasks as an indented tree in Active work", async mode => {
+it.each(["hybrid", "automatic"] as const)("lists a running %s sprint's tasks flat in Active work, each with its project caption", async mode => {
   const s = world(), base = s.tasks[0];
   s.tasks = [
     { ...base, id: "plan", title: "Planning run", status: "closed" as never, sprintId: null },
@@ -137,12 +135,25 @@ it.each(["hybrid", "automatic"] as const)("lists a running %s sprint and its tas
   await showActive();
   const block = active()!;
   expect(block).not.toBeNull();
-  expect(block.querySelector(".proj")?.textContent).toContain(s.projects[0].name);
-  const rows = [...block.querySelectorAll<HTMLElement>(".task-row:not(.all)")];
-  expect(rows.map(r => r.querySelector(".trunc")?.textContent)).toEqual(["Sprint: sp sprint", "First step"]);
-  expect(block.querySelector(".proj")).toBeTruthy();
-  expect(rows[1].classList.contains("in-sprint")).toBe(true);
+  expect(block.querySelector(".proj")).toBeNull();
+  const rows = [...block.querySelectorAll<HTMLElement>(".task-row")];
+  expect(rows.map(r => r.querySelector(".trunc")?.textContent)).toEqual(["First step"]);
+  expect(rows[0].querySelector(".sb-row-project")?.textContent).toBe(s.projects[0].name);
   expect(rows[0].classList.contains("in-sprint")).toBe(false);
+});
+
+it("orders Active work across projects by most recent activity", async () => {
+  const s = world(), base = s.tasks[0];
+  s.projects.push({ ...s.projects[0], id: "other", name: "Other project" });
+  s.tasks = [
+    { ...base, id: "old", title: "Older", status: "working", lastConfirmedAt: 1000 },
+    { ...base, id: "new", title: "Newer", status: "review", projectId: "other", lastConfirmedAt: 5000 },
+  ];
+  await mount(s, `/m/${LOCAL_MACHINE_ID}`);
+  await showActive();
+  const rows = [...active()!.querySelectorAll<HTMLElement>(".task-row")];
+  expect(rows.map(r => r.querySelector(".trunc")?.textContent)).toEqual(["Newer", "Older"]);
+  expect(rows.map(r => r.querySelector(".sb-row-project")?.textContent)).toEqual(["Other project", s.projects[0].name]);
 });
 
 it("switches between exclusive views and remembers the selection across remounts", async () => {
@@ -156,7 +167,7 @@ it("switches between exclusive views and remembers the selection across remounts
   expect(document.querySelector(".sidebar .tasks .task-row")?.textContent).toContain(s.tasks[0].title);
   await showActive();
   expect(switchView("Active work").getAttribute("aria-pressed")).toBe("true");
-  expect(document.querySelector(".sidebar .proj")).toBeTruthy();
+  expect(document.querySelector(".sidebar .proj")).toBeNull();
   expect(active()?.textContent).toContain(s.tasks[0].title);
   dispose?.();
   document.body.innerHTML = "";
@@ -214,12 +225,11 @@ it("lists owner-action rows once across standalone work and sprint modes", async
   // A task the owner paused is listed but is not a pending question, so it is not counted.
   expect(badge()).toBe("Needs you 6");
   await showActive();
-  expect(badge()).toBe("Needs you 6");
   const shown = () => [...active()!.querySelectorAll<HTMLAnchorElement>('.task-row[href*="/t/"]')].map(a => a.href.split("/").pop()).sort();
   const expected = ["running-question", "idle-question", "standalone-question", "permission-only", "continuation", "paused-by-you", "coarse-owner-wait", "failed", "cancelled", "suspended",
     "unavailable", "withdrawn", "working", "review", "merge"].sort();
   expect(shown()).toEqual(expected);
-  expect(active()!.querySelector('[href$="/t/idle-question"]')?.classList.contains("in-sprint")).toBe(true);
+  expect(active()!.querySelector('[href$="/t/idle-question"]')?.classList.contains("in-sprint")).toBe(false);
   expect(active()!.querySelector('[href$="/t/unavailable"] .sig')?.textContent).toBe("Needs you");
   // Once a permission is answered, the still-working task moves back to Working, not both groups.
   port.emit(projection("2", { ...s, sessions: s.sessions.map(session => session.taskId !== "permission-only" ? session : {
@@ -238,12 +248,10 @@ it("filters the phone drawer tree and removes its last project when work ends", 
   await showActive();
   const drawer = document.querySelector(".ws-drawer")!;
   expect(drawer.querySelector('[aria-label="Sort projects"]')).toBeTruthy();
-  expect(drawer.querySelector('[aria-label="Actions for sprint current sprint"]')).toBeTruthy();
   expect(drawer.querySelector('[aria-label="Actions for sprint empty sprint"]')).toBeNull();
-  expect(drawer.querySelector(".proj .sig")?.textContent).toBe("Needs you 1");
-  expect(drawer.querySelector(".in-sprint .sig")?.textContent).toBe("Needs you");
+  expect(active()!.querySelector(".task-row .sig")?.textContent).toBe("Needs you");
   port.emit(projection("2", { ...s, tasks: [{ ...s.tasks[0], status: "done" }] })); await settle();
-  expect(active()!.querySelector(".proj")).toBeNull();
+  expect(active()!.querySelector(".task-row")).toBeNull();
   switchView("Projects").click(); await settle();
   expect(drawer.querySelector(".proj")).toBeTruthy();
 });

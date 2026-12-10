@@ -19,7 +19,7 @@ import { revealCutIn, Strip } from "./layout";
 import { SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN } from "./prefs";
 import { APP_SECTIONS, MACHINE_SECTIONS, ORCHESTRATION_LABELS, ORCHESTRATION_SECTIONS, orchestrationSection, type OrchestrationSection, type Route, type SettingsSection } from "./router";
 import { defaultCheckout, repoOf, taskCheckout, unavailableCheckout } from "./review-model";
-import { asOf, awaitsOwner, humanStatus, checkCounts, clock, dayClock, engineLimits, limitsText, newestObserved, usageLines, usedOf, homeView, inboxItems, planningNeedsOwner, projectsOn, rowIcon, sameBranch, hasSideRows, sideRows, sideWord, sprintModeLabel, sprintRoute, sprintTitle, sprintView, activeProject, type EngineLimit, type LimitWindow, type ProjectSummary, type SideRow, type TaskView } from "./selectors";
+import { asOf, awaitsOwner, humanStatus, checkCounts, clock, dayClock, engineLimits, limitsText, newestObserved, usageLines, usedOf, homeView, inboxItems, planningNeedsOwner, projectsOn, rowIcon, sameBranch, hasSideRows, sideRows, sideWord, sprintModeLabel, sprintRoute, sprintTitle, sprintView, activeTasks, type EngineLimit, type LimitWindow, type ProjectSummary, type SideRow, type TaskView } from "./selectors";
 import { sessionModel, workerLabel, workerState } from "./session-model";
 import { same } from "./stable";
 import { SprintActions, SprintCrumb } from "./sprint";
@@ -314,7 +314,7 @@ function SprintSideRow(props: { row: Extract<SideRow, { kind: "sprint" }>; machi
     onClick={e => ws.openSprintMenu(sprint(), e.currentTarget)}><I n="more" s={14} /></button></Show></div>;
 }
 
-function TaskRow(props: { view: TaskView; nested?: boolean; needsYou?: boolean }) {
+function TaskRow(props: { view: TaskView; nested?: boolean; needsYou?: boolean; caption?: string }) {
   const ws = useWs();
   const current = () => { const r = ws.router.route(); return r.name === "task" && r.machine === props.view.machine.id && r.task === props.view.id; };
   const word = () => props.needsYou ? "Needs you" : sideWord(props.view);
@@ -325,8 +325,8 @@ function TaskRow(props: { view: TaskView; nested?: boolean; needsYou?: boolean }
   const fresh = () => ws.unseen?.task(props.view) ?? false;
   const branch = () => taskBranch(props.view);
   const label = () => [taskTitle(props.view.task), word(), branch() ? "Branch: " + branch() : "", fresh() ? "new update" : ""].filter(Boolean).join(" — ");
-  return <div class="task-row-actions" {...taskContextMenu(() => props.view.id)}><A class={`task-row${props.nested ? " in-sprint" : ""}${fresh() ? " unseen" : ""}`} aria-label={label()} data-tooltip="" to={{ name: "task", machine: props.view.machine.id, task: props.view.id }} aria-current={current() ? "page" : undefined}>
-    <span class="sb-row-state" aria-hidden="true"><I n={icon() === "loader" ? "working" : icon()} s={14} class={working() ? "st-run" : attention() ? "st-warn" : props.view.fact.tone} /></span><span class="sb-row-title"><span class="trunc">{taskTitle(props.view.task)}</span><TaskBranch view={props.view} /></span><span class={`sig${attention() ? " st-warn" : ""}`}>{word()}</span>
+  return <div class="task-row-actions" {...taskContextMenu(() => props.view.id)}><A class={`task-row${props.nested ? " in-sprint" : ""}${props.caption ? " flat" : ""}${fresh() ? " unseen" : ""}`} aria-label={label()} data-tooltip="" to={{ name: "task", machine: props.view.machine.id, task: props.view.id }} aria-current={current() ? "page" : undefined}>
+    <span class="sb-row-state" aria-hidden="true"><I n={icon() === "loader" ? "working" : icon()} s={14} class={working() ? "st-run" : attention() ? "st-warn" : props.view.fact.tone} /></span><span class="sb-row-title"><span class="trunc">{taskTitle(props.view.task)}</span><Show when={props.caption}><span class="sb-row-project trunc">{props.caption}</span></Show><TaskBranch view={props.view} /></span><span class={`sig${attention() ? " st-warn" : ""}`}>{word()}</span>
     <Show when={fresh()}><span class="sb-new" aria-hidden="true"></span></Show>
   </A><TaskMenuButton view={props.view} /></div>;
 }
@@ -413,8 +413,8 @@ function Sidebar() {
   const activeView = () => ws.panels.sidebarView() === "active";
   // Why a project cannot be added stands in a strip right under the list head, where the control is.
   const why = () => ws.gate("add_project");
-  const shownProjects = createMemo(() => activeView() ? projects().flatMap(p => activeProject(p) ?? []) : projects());
-  const firstLive = createMemo(() => shownProjects().find(s => hasSideRows(s, activeView() ? undefined : ws.unseen?.keep))?.project.id);
+  const flat = createMemo(() => activeTasks(projects()));
+  const firstLive = createMemo(() => projects().find(s => hasSideRows(s, ws.unseen?.keep))?.project.id);
   const pinned = createMemo(() => ws.panels.pins().flatMap(id => { const v = index().byId.get(id); return v && v.machine.id === m() ? [v] : []; }));
   const settled = createMemo(() => ws.store.mode !== "real" || unreachable(ws) || (ws.store.ready() && projectsOn(index(), m()).every(s => ws.store.projectSettled(s.project))));
   return <SidebarShell label="Workspace">
@@ -456,9 +456,13 @@ function Sidebar() {
         }}</Keyed>
       </Show>
       <section classList={{ "sb-work": activeView() }} aria-label={activeView() ? "Active work" : "Projects"}>
-        <Show when={shownProjects().length} fallback={<p class="cap faint ws-side-empty">{activeView() ? "No active work on this machine." : ws.store.ready() ? "No projects on this machine." : "Not loaded yet."}</p>}>
-          <Keyed each={shownProjects()} by={s => s.project.id}>{(s, i) => <ProjectRow summary={s()} n={i()} active={activeView()}
+        <Show when={activeView()} fallback={<Show when={projects().length} fallback={<p class="cap faint ws-side-empty">{ws.store.ready() ? "No projects on this machine." : "Not loaded yet."}</p>}>
+          <Keyed each={projects()} by={s => s.project.id}>{(s, i) => <ProjectRow summary={s()} n={i()}
             total={index().summaries.get(s().project.id)?.views.length ?? 0} openByDefault={s().project.id === firstLive()} />}</Keyed>
+        </Show>}>
+          <Show when={flat().length} fallback={<p class="cap faint ws-side-empty">No active work on this machine.</p>}>
+            <Keyed each={flat()} by={v => v.id}>{v => <TaskRow view={v()} needsYou={!!v().liveDecision} caption={v().project.name} />}</Keyed>
+          </Show>
         </Show>
       </section>
       </Show>
@@ -727,6 +731,7 @@ export function FrameMenus(props: { compactWeb?: boolean }) {
       <Show when={!!projectId() && ctx.summary()}>{summary => <>
         <Show when={ctx.object()} keyed>{object => <CopyObjectId menu autofocus object={object} />}</Show>
         <ProjectMenuDetails summary={summary()} />
+        <Show when={props.compactWeb}><ProjectCommit menu summary={summary()} /></Show>
         <Show when={summary().project.hasGit !== false && ["git", "worktrees"].includes((ws.router.route() as Extract<Route, { name: "project" }>).view ?? "")}><MenuItem icon="branch" label="New branch" needs="create_branch" onSelect={() => ws.open({ kind: "branch", projectId: summary().project.id })} /></Show>
       </>}</Show>
       <Show when={props.compactWeb}><WorkspaceMenuLink /></Show>
@@ -762,13 +767,15 @@ export function PhoneBar(props: { syncing: boolean; title: string; drawerOpen: b
     const model = taskModel(), pending = decision();
     return pending ? (pending.kind === "question" ? "Waiting for your answer" : "Needs your decision") : model && progressLine(model, false);
   };
+  // The tab text carries the area ("Project: Code"); the bar already shows the area beside the title, so it names the project only.
+  const title = () => { const r = route(), s = ctx.summary(); return r.name === "project" && s && r.scope.kind !== "sprint" ? s.project.name : props.title; };
   const area = () => { const r = route(); return r.name === "project" && ["code", "git", "worktrees"].includes(r.view ?? ""); };
   return <header class="titlebar ws-phonebar" inert={props.drawerOpen}>
     {/* A screen below the top shows Back in the menu's place (the menu is one swipe from the left edge); a top screen shows the menu. */}
     <Show when={back()} fallback={<button class="ib" aria-label="Menu" aria-expanded={props.drawerOpen} onClick={() => props.openDrawer()}><I n="panel-left" /></button>}>
       <button class="ib" aria-label="Back" onClick={() => viewTransition(() => ws.router.back(), "back")}><I n="arrow-left" /></button>
     </Show>
-    <span class="ws-phonebar-t work-phone-title"><span class="trunc">{props.title}</span><Show when={taskProgress()}>{phase => <span class="cap muted trunc" classList={{ "work-phone-attention": !!decision() }}>{phase()}</span>}</Show></span>
+    <span class="ws-phonebar-t work-phone-title"><span class="trunc">{title()}</span><Show when={taskProgress()}>{phase => <span class="cap muted trunc" classList={{ "work-phone-attention": !!decision() }}>{phase()}</span>}</Show></span>
     <span class="ws-phone-sync" role="status"><Show when={props.syncing}><I n="loader" s={14} class="spin" /><span class="ws-sr">Updating confirmed state…</span></Show></span>
     <div class="ws-phonebar-a">
       <SprintWorkToggle /><Show when={taskRoute()}>{r => <TaskWorkToggle route={r()} />}</Show>
@@ -778,7 +785,7 @@ export function PhoneBar(props: { syncing: boolean; title: string; drawerOpen: b
         }}><I n="panel-right" s={14} />Queue</button>
       </Show></Show>
       <Show when={route().name === "project" && ctx.summary()}>{summary => <>
-        <Show when={ws.shell.kind !== "phone"}><ProjectCommit summary={summary()} /></Show>
+        <Show when={ws.shell.kind !== "phone" && !props.webActions}><ProjectCommit summary={summary()} /></Show>
         <Show when={!area()}><button class="btn btn-primary" classList={{ "board-queue-new": !!boardQueue() }} aria-label="New task" onClick={() => ws.newItem("task")}><I n="plus" s={14} /><span>New task</span></button></Show>
       </>}</Show>
       <Show when={ctx.sprint()}>{sprint => <SprintActions sprint={sprint()} summary={ctx.summary() ?? undefined} tab={(route() as Extract<Route, { name: "sprint" }>).tab} compactMenu={props.webActions ? <WorkspaceMenuLink /> : undefined} />}</Show>
