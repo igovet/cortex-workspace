@@ -68,6 +68,12 @@
 .sidebar-e .task-row-actions > .task-row { height: 30px; font-size: 14px; line-height: 21px; padding-left: 34px; padding-right: 34px; color: var(--fg-2); }
 .sidebar-e .task-row-actions > .task-row:is(:hover, [aria-current="page"]) { background: none; color: var(--fg); }
 .sidebar-e .task-row-actions > .task-row.in-sprint { padding-left: 46px; }
+/* Active work lists tasks flat: no tree indent, the project as a small caption under the title. */
+.sidebar-e .task-row-actions > .task-row.flat { padding-left: 10px; }
+.sidebar-e .task-row:has(> .sb-row-title > .sb-row-project) { grid-template-rows: 21px 15px; }
+.sidebar-e .task-row:has(> .sb-row-title > .sb-row-project):has(> .sb-row-title > .task-branch) { grid-template-rows: 21px 15px 15px; }
+.sidebar-e .sb-row-title > .sb-row-project { grid-area: 2 / 2; min-width: 0; font-size: 12px; line-height: 15px; color: var(--fg-3); }
+.sidebar-e .sb-row-title > .sb-row-project ~ .task-branch { grid-area: 3 / 2; }
 /* The branch adds a row below the title. Both rows share the text column. */
 .sidebar-e .task-row:has(> .sb-row-title) {
   display: grid;
@@ -106,6 +112,9 @@ html[data-shell="phone"] .sidebar-e .task-row-actions > .ib { width: 44px; heigh
 html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row { height: auto; min-height: 44px; padding-block: 6px; padding-right: 48px; }
 html[data-shell="phone"] .sidebar-e .task-row:has(> .sb-row-title) { grid-template-rows: auto; }
 html[data-shell="phone"] .sidebar-e .task-row:has(> .sb-row-title > .task-branch) { grid-template-rows: auto 15px; }
+html[data-shell="phone"] .sidebar-e .task-row:has(> .sb-row-title > .sb-row-project) { grid-template-rows: auto 15px; }
+html[data-shell="phone"] .sidebar-e .task-row:has(> .sb-row-title > .sb-row-project):has(> .sb-row-title > .task-branch) { grid-template-rows: auto 15px 15px; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row.flat { padding-left: 14px; }
 html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row[aria-current="page"] { color: var(--fg); }
 html[data-shell="phone"] .sidebar-e :is(.nav, .proj) { font-size: 14px; gap: 10px; }
 html[data-shell="phone"] .sidebar-e .sb-scroll > section { margin-inline-end: 0; }

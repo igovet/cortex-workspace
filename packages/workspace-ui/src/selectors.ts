@@ -993,6 +993,12 @@ export function activeProject(summary: ProjectSummary): ProjectSummary | null {
   return { ...summary, views, sprints: summary.sprints.filter(s => parents.has(s.id)) };
 }
 
+/** Active work: the active tasks of every project in one flat list, the most recent activity first. */
+export function activeTasks(summaries: ProjectSummary[]): TaskView[] {
+  return summaries.flatMap(s => activeProject(s)?.views ?? [])
+    .map((view, n) => ({ view, n })).sort((a, b) => (b.view.at ?? -1) - (a.view.at ?? -1) || a.n - b.n).map(x => x.view);
+}
+
 const ENGINE_LABEL = { claude: "Claude", codex: "Codex", opencode: "OpenCode", openkodo: "OpenKodo" } as const;
 /** One weekly window as shown: `label` is short (sidebar, inspector), `name` says which window in full. */
 export type LimitWindow = { key: string; label: string; name: string; usedPercent: number | null; resetAt: string | null; observedAt: string | null };

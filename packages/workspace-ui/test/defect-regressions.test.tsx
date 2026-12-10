@@ -164,11 +164,11 @@ it("lists uncapped work across projects with project names and separate status w
   await mount(s, `/m/${LOCAL_MACHINE_ID}`);
   await showActiveWork();
   const block = workBlock()!;
-  expect([...block.querySelectorAll(".proj .trunc")].map(n => n.textContent)).toEqual(["First project", "Other project"]);
-  block.querySelector<HTMLButtonElement>('[aria-label="Show tasks of Other project"]')!.click(); await settle();
+  expect(block.querySelector(".proj")).toBeNull();
   const links = sideLinks(block, '.task-row[href*="/t/"]');
   expect(links).toHaveLength(9);
-  expect(links[0].getAttribute("href")).toMatch(/\/t\/needs$/);
+  expect(links.some(r => r.getAttribute("href")?.endsWith("/t/needs"))).toBe(true);
+  expect(new Set(links.map(r => r.querySelector(".sb-row-project")?.textContent))).toEqual(new Set(["First project", "Other project"]));
   expect(block.querySelector('[aria-label="Actions for Working 5"]')).toBeTruthy();
   const merge = links.find(r => r.getAttribute("href")?.endsWith("/t/merge"))!;
   expect(merge.querySelector(".sig")?.textContent).toMatch(/^(Finish|Merge)$/);
@@ -185,7 +185,7 @@ it("shows an empty Active work view when there are no matching rows", async () =
   expect(sideLinks(workBlock()!)).toHaveLength(0);
 });
 
-it("shows running and paused sprint trees without repeating their tasks within Active work", async () => {
+it("lists the tasks of running and paused sprints flat, without sprint rows, within Active work", async () => {
   const s = world(), base = s.tasks[0];
   s.tasks = [
     { ...base, id: "t", title: "Sprint child", status: "working", sprintId: "running" },
@@ -200,19 +200,16 @@ it("shows running and paused sprint trees without repeating their tasks within A
   expect(child.closest(".task-row-actions")?.previousElementSibling?.querySelector("a.task-row")?.getAttribute("href")).toBe(sprintPath + "/board");
   await showActiveWork();
   const block = workBlock()!;
-  expect(sideLinks(block, ".task-row:not(.all)").map(row => row.getAttribute("href"))).toEqual([
-    sprintPath + "/board", taskPath, sprintPath.replace("running", "paused") + "/board", taskPath.replace(/t$/, "r"),
-  ]);
-  expect(sideLinks(block, ".in-sprint").map(row => row.querySelector(".trunc")?.textContent)).toEqual(["Sprint child", "Paused sprint child"]);
-  expect(block.querySelector(".proj .trunc")?.textContent).toBe(s.projects[0].name);
+  expect(sideLinks(block, ".task-row").map(row => row.getAttribute("href")).sort()).toEqual([taskPath, taskPath.replace(/t$/, "r")].sort());
+  expect(sideLinks(block, ".in-sprint")).toHaveLength(0);
+  expect(block.querySelector(".proj")).toBeNull();
   const current = () => sideLinks(document, '.sidebar a[aria-current="page"]').map(a => a.getAttribute("href"));
-  expect(current()).toEqual([sprintPath + "/board"]);
+  expect(current()).toEqual([]);
 
   document.querySelector<HTMLAnchorElement>('[role="tab"][href$="/code"]')!.click();
   await settle();
   expect(location.pathname).toBe(sprintPath + "/code");
-  expect(current()).toEqual([sprintPath + "/board"]);
-  sideLinks(block, ".in-sprint")[0].click();
+  sideLinks(block, ".task-row")[0].click();
   await settle();
   expect(current()).toEqual([taskPath]);
 });

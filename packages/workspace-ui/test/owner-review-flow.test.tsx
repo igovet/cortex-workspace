@@ -122,7 +122,7 @@ it("Refresh result keeps Active work on confirmed rows while older product facts
   button("Accept v1")!.click(); await settle();
   p.receipt(false); await settle();
 
-  const activeRows = () => [...document.querySelectorAll('.sidebar [aria-label="Active work"] .task-row .trunc')];
+  const activeRows = () => [...document.querySelectorAll('.sidebar [aria-label="Active work"] .task-row .sb-row-title > .trunc:first-child')];
   const confirmedRows = activeRows();
   expect(confirmedRows.map(row => row.textContent)).toEqual(["Work"]);
   let finishBoard!: (value: ProjectionUpdate[]) => void;

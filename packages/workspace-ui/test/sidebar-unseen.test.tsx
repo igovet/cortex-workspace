@@ -413,18 +413,17 @@ describe("sidebar unseen changes", () => {
     expect(fresh("Wren")).toBe(true);
   });
 
-  it("a finished Hybrid sprint with a task still ready to merge lists that task once in Active work", async () => {
+  it("a finished Hybrid sprint with a task still ready to merge lists only that task in Active work, as a flat row", async () => {
     const hybrid = (patch: Partial<Sprint> = {}) => sprint({ runMode: "hybrid", taskIds: ["w", "x"], ...patch });
     const app = await mount(world([task("w", "Wren"), task("x", "Lark")], [hybrid()]));
     await app.push(world([task("w", "Wren", { status: "ready_to_merge" }), task("x", "Lark", { status: "done", doneAt: 1 })], [hybrid({ queueState: "complete" })]));
     expect(fresh("Sprint: Launch")).toBe(true);
+    await open("Sprint: Launch"); await goHome();
     await pickView("Active work");
-    expect(rows("Sprint: Launch", ".sb-work")).toHaveLength(1);
+    expect(rows("Sprint: Launch", ".sb-work")).toHaveLength(0);
     expect(rows("Wren", ".sb-work")).toHaveLength(1);
     expect(rows("Lark", ".sb-work")).toHaveLength(0);
-    // Its merge work keeps the sprint visible even after its own completion is read.
-    await open("Sprint: Launch"); await goHome();
-    expect(rows("Sprint: Launch", ".sb-work")).toHaveLength(1);
+    // Its merge work keeps the task listed after the sprint's own completion is read.
     expect(rows("Wren", ".sb-work")).toHaveLength(1);
   });
 
