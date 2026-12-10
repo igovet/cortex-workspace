@@ -206,11 +206,11 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
 
   const Target = (p: { hint: string }) => <Show when={mergeInto() && !noGit()}><div class="fld ws-inline">
     <span class="lab">{ws.t("taskWorkspaceMergeInto")}</span>
-    <span class="row"><button class="pick mono" popovertarget={targetMenu} style={{ height: "28px" }} aria-label={`${ws.t("taskWorkspaceMergeInto")} ${mergeInto()}`}><I n="branch" s={14} class="faint" /><span class="trunc">{mergeInto()}</span><I n="chevron-down" s={12} /></button>
+    <span class="row"><button class="pick" popovertarget={targetMenu} aria-label={`${ws.t("taskWorkspaceMergeInto")} ${mergeInto()}`}><I n="branch" s={14} class="faint" /><span class="trunc">{mergeInto()}</span><I n="chevron-down" s={12} /></button>
       <span class="hint">{p.hint}</span></span>
     <Pop id={targetMenu} class="pop-anchor" align="left" label={ws.t("taskWorkspaceMergeInto")} style={{ width: "280px" }}>
       <div class="mi-h">{ws.t("taskWorkspaceMergeInto")}</div>
-      <For each={branches()}>{b => <MenuItem label={<span class="mono">{b}</span>} sub={b === defaultBranch() ? ws.t("taskWorkspaceGitDefault") : undefined} check={b === mergeInto()} onSelect={() => setTarget(b === inheritedTarget() ? null : b)} />}</For>
+      <For each={branches()}>{b => <MenuItem label={b} sub={b === defaultBranch() ? ws.t("taskWorkspaceGitDefault") : undefined} check={b === mergeInto()} onSelect={() => setTarget(b === inheritedTarget() ? null : b)} />}</For>
       <div class="mi-sep"></div>
       <MenuItem label={ws.t("taskWorkspaceOtherBranch")} onSelect={() => setOtherBranch(target() ?? "")} />
     </Pop>

@@ -53,3 +53,52 @@ html[data-shell="phone"] .set-prof { --prof-h: 40px; }
 html[data-shell="phone"] .set-prof .btn { font-size: 14px; padding-inline: 14px; }
 /* A request that has nothing to report leaves no row, so no empty band stands under the composer. */
 .create-in > .ws-request-status:empty { min-height: 0; height: 0; margin-block: -8px; }
+
+/* ---------- The control scale (one set of sizes for every control) ----------
+   Height: --ctl-dense 28 px in a dense row or toolbar, --ctl-form 32 px in a form, dialog or settings page; on a phone 40 and 44.
+   Radius: --r-ctl 6, --r-menu 8, --r-card 10, --r-composer 16, --r-dialog 14, --r-pill 999 (a phone takes 10, 14, 20, 14, 999).
+   Type: 12 caption, 13 control, 14 body, 15 content. Icons: 14 inline, 16 in a button, 18 in a toolbar or the composer, 20 in a header. */
+:root { --ctl-dense: 28px; --ctl-form: 32px; --form-h: var(--ctl-form); }
+html[data-shell="phone"] { --ctl-dense: 40px; --ctl-form: 44px; --r-ctl: 10px; --r-menu: 12px; --r-card: 14px; --r-composer: 20px; --r-dialog: 14px; }
+
+/* Settings pages: every control on a page is one height, whatever it is. */
+.set-main :is(.btn, .pick, .inp, select.inp, .seg, .ib):not(.btn-sm.ws-keep) { box-sizing: border-box; height: var(--ctl-form); }
+.set-main .ib { width: var(--ctl-form); }
+.set-main .seg > * { height: 100%; }
+.set-prof { --prof-h: var(--ctl-form); }
+.set-prof :is(.pick, .chip, .btn) { height: var(--prof-h); }
+html[data-shell="phone"] .set-prof { --prof-h: var(--ctl-dense); }
+/* One settings column: the same width and gutters on every page. */
+.set-in, .set-in.wide { max-width: 920px; }
+
+/* Segmented choices share the width equally; a long one scrolls nowhere, it fills its row on a phone. */
+.seg.tall { display: inline-grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+.seg.tall > * { justify-content: center; }
+@container page (max-width: 560px) { .set-main .seg.tall, .srow .ctl > .seg { display: grid; width: 100%; } }
+
+/* A switch always stands at the end of its row, with its name and description at the start. */
+@media (max-width: 819.98px) {
+  .srow:has(> .ctl > .sw:only-child), .srow:has(> .sw) { grid-template-columns: minmax(0, 1fr) auto !important; }
+  .srow:has(> .ctl > .sw:only-child) .ctl { justify-content: flex-end; }
+}
+
+/* A disabled secondary button reads as unavailable, not as a quieter secondary one. */
+.btn-line:is([aria-disabled="true"], :disabled) { border-color: var(--line); color: var(--fg-3); background: transparent; box-shadow: none; cursor: default; }
+
+/* Phone: touch targets by height, and the type scale. */
+html[data-shell="phone"] :is(.btn:not(.btn-sm), .pick, select.inp, input.inp):not(.l-toolbar *, .l-bar *, .c-bar *) { min-height: var(--ctl-form); }
+html[data-shell="phone"] .btn-sm:not(.l-toolbar *, .l-bar *, .c-bar *) { min-height: var(--ctl-dense); }
+html[data-shell="phone"] textarea.inp { min-height: 88px; resize: none; }
+html[data-shell="phone"] :is(.set-title, .page-h h1) { font: 700 24px/30px var(--font); }
+html[data-shell="phone"] .set-lead, html[data-shell="phone"] .page-h p { font: 400 16px/22px var(--font); color: var(--fg-2); }
+html[data-shell="phone"] .set-main .srow .t { font: 600 16px/22px var(--font); }
+html[data-shell="phone"] .set-main .srow .d { font: 400 14px/20px var(--font); color: var(--fg-2); }
+html[data-shell="phone"] .set-main .set-h .l-sect-t { font: 600 20px/26px var(--font); }
+html[data-shell="phone"] .set-main .srow, html[data-shell="phone"] .set-main .set-h { padding-inline: 0; }
+
+/* The answer form for a question: its field never shows a resize grip; tools and the answer button share one row of one height. */
+.dc-answer textarea, .mc-inline textarea { resize: none; }
+.dc-answer .mc-tools .ib { border: 1px solid var(--line-ctl); border-radius: 50%; color: var(--fg-2); }
+.dc-answer .mc-tools .ib .i { width: 18px; height: 18px; }
+html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: var(--ctl-form); height: var(--ctl-form); }
+html[data-shell="phone"] .task-conversation [data-question-form] .dc-answer .mc-send.mc-send-text { height: var(--ctl-form); min-height: var(--ctl-form); }

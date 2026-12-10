@@ -783,7 +783,9 @@ export function CompactWebActions(props: { tabs: JSX.Element }) {
   const menu = "compact-web-actions";
   const target = () => ctx.sprint() ? "m-sprint-menu" : route().name === "project" && ctx.summary() ? "m-project" : menu;
   return <>
-    <button class="ib" type="button" aria-label="More actions" aria-haspopup={target() === menu ? "dialog" : "menu"} popovertarget={target()}><I n="more" /></button>
+    {/* On a task, the dots are the task's own menu; the tabs and workspace commands have their own button beside them. */}
+    <Show when={ctx.view()}>{v => <button class="ib" type="button" aria-label="Task actions" onClick={e => ws.openTaskMenu(v().id, e.currentTarget)}><I n="more" /></button>}</Show>
+    <button class="ib" type="button" aria-label={ctx.view() ? "Tabs and workspace" : "More actions"} aria-haspopup={target() === menu ? "dialog" : "menu"} popovertarget={target()}><I n={ctx.view() ? "layers" : "more"} /></button>
     <Pop id={menu} class="compact-web-actions" align="right" role="dialog" label="More actions">
       {props.tabs}
       <div class="compact-web-commands">
