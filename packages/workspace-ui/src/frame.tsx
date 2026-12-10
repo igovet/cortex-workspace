@@ -145,7 +145,7 @@ export function TitleBar(props: { drawerOpen?: boolean }) {
     <div class="tb-side">
       <button class="machine" popovertarget="m-machine">
         <I n={ws.machine().kind === "local" ? "monitor" : "server"} /><span class="trunc">{ws.machine().name}</span>
-        <span data-tooltip={connection().text === "Connected" ? "Connected to this machine" : "This machine is not reachable; actions are unavailable"} class={`machine-connection st ${connection().tone}`}>{connection().text}</span><I n="chevrons-v" s={14} class="faint" />
+        <span data-tooltip={connection().text === "Connected" ? "Connected to this machine" : "This machine is not reachable; actions are unavailable"} class={`machine-connection st ${connection().tone}`}><span class="machine-connection-text">{connection().text}</span></span><I n="chevrons-v" s={14} class="faint" />
       </button>
     </div>
     <div class="tb-main">

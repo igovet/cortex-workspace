@@ -210,6 +210,14 @@ it("keeps a detached checkout in the project folder without recording a branch",
   expect(port.commands[0].payload).not.toHaveProperty("checkout.existingBranch");
 });
 
+it("never renders the working branch blank while the branches are still being read", async () => {
+  await mount(false, true, "");
+  const shown = branchPicker().selectedOptions[0]?.textContent?.trim();
+  expect(shown).toBeTruthy();
+  expect(shown).not.toBe("Project folder (detached HEAD)");
+  expect(shown).toBe("Loading branches…");
+});
+
 it("uses the legacy folder controls on a service without branch selection", async () => {
   await mount(false, true, "dev", false);
   expect(branchPicker()).toBeNull();

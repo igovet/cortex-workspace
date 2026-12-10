@@ -1314,6 +1314,11 @@ button.step-t { text-align: left; font: inherit; }
 .titlebar .machine > .trunc { font-weight: 600; }
 .titlebar .machine .machine-connection { line-height: 18px; margin-left: auto; gap: 6px; font-size: 12px; }
 .machine-connection::before { content: ""; width: 6px; height: 6px; flex: none; border-radius: 50%; background: currentColor; }
+/* The name takes the room; when the sidebar is narrow the connection label gives way to its dot first (the words stay for assistive technology and the tooltip). */
+.titlebar .tb-side { container-type: inline-size; }
+.titlebar .machine > .trunc { flex: 0 1 auto; }
+.titlebar .machine .machine-connection { flex: none; }
+@container (max-width: 250px) { .titlebar .machine .machine-connection-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; } }
 .titlebar .tb-main { padding: 0 6px; gap: 0; line-height: 21px; }
 .titlebar .tb-main > .crumbs > :first-child { margin-left: 8px; }
 .titlebar .tb-main > .crumbs > .sep { margin-inline: 6px; }

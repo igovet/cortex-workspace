@@ -357,6 +357,11 @@ function WorkerPicker(props: { m: SessionModel; now: number; pick: string; onPic
   </div>;
 }
 
+/** The words of a capsule whose worker has an open question or permission for the owner. */
+export const OWNER_WAIT_WORDS = "waiting for you";
+/** The open owner decision (question or permission) that belongs to this worker, if any: its row reads "Waiting for you" then. */
+export const openDecisionOf = (open: Decision[], workerId: string): Decision | undefined => open.find(d => d.workerId === workerId && !d.suspended && !d.held);
+
 /** The worker the team bar names first: the newest one at work, else the newest still active, else the newest one. */
 const reportingWork = (w: Worker) => !w.stale && !w.superseded && w.replacedIn === undefined && !w.waitsFor && workerState(w).spin === true;
 export const leadWorker = (m: SessionModel): Worker | undefined => m.running.find(reportingWork) ?? m.active[0] ?? m.workers.find(w => !isFinished(w)) ?? m.workers[0];
@@ -396,10 +401,11 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
     if (w && !isFinished(w)) {
       const f = workerState(w);
       const wait = w.externalWait?.open && !w.externalWait.historical ? w.externalWait : undefined;
-      const tone: StatusTone = wait ? "external" : f.tone === "st-run" ? "working" : f.tone === "st-bad" ? "error" : f.tone === "st-warn" ? "waiting" : w.status === "paused" ? "paused" : f.spin ? "working" : "idle";
+      const asking = openDecisionOf(props.m.open, w.id);
+      const tone: StatusTone = asking ? "waiting" : wait ? "external" : f.tone === "st-run" ? "working" : f.tone === "st-bad" ? "error" : f.tone === "st-warn" ? "waiting" : w.status === "paused" ? "paused" : f.spin ? "working" : "idle";
       const next = wait?.nextCheck != null ? `next check ${until(wait.nextCheck, props.now)}` : undefined;
       const spent = duration(elapsedOf(w, props.now));
-      return { tone, who: workerLabel(w), what: stateWords(f.label), time: next ?? (spent || undefined), objective: [w.waitsFor ? `Waits for ${w.waitsFor}.` : w.now, w.goal].filter((x, i, all) => x && all.indexOf(x) === i).join(" \u2014 "), leadLabel: `${workerLabel(w)}, ${f.label}. Open its activity`, onLead: el => pick(w.id, el) };
+      return { tone, who: workerLabel(w), what: asking ? OWNER_WAIT_WORDS : stateWords(f.label), time: next ?? (spent || undefined), objective: [w.waitsFor ? `Waits for ${w.waitsFor}.` : w.now, w.goal].filter((x, i, all) => x && all.indexOf(x) === i).join(" \u2014 "), leadLabel: `${workerLabel(w)}, ${f.label}. Open its activity`, onLead: el => pick(w.id, el) };
     }
     const who = planning() ? "Planner" : "Coordinator", c = stateChip(props.m);
     if (isAnswered(props.m.view.task)) return { tone: "answered", who, what: ANSWERED_TEXT };

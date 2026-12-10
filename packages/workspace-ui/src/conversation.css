@@ -807,17 +807,17 @@ html[data-shell="phone"] .task-conversation .dock :is(.ws-team-lead, .ws-team-al
 }
 .attempt-toggle:hover { background: var(--bg-hover); }
 /* One line, one height. Name, engine and model, state and time never wrap or move each other: the state chip keeps its room,
-   and when the row is narrow the chip gives way first, then the route, then the name. */
+   and when the row is narrow the route gives way first, then the state, and the name last. */
 .attempt-caption {
   position: relative; pointer-events: none; display: flex; flex-wrap: nowrap; align-items: center; width: 100%;
   padding: 0 5px 0 28px; gap: 0 9px; font-size: 13px; line-height: 20px; height: 34px; min-width: 0; overflow: hidden;
 }
-.attempt-worker-link, .attempt-name { flex: 0 1 auto; min-width: 8ch; font-weight: 550; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.attempt-worker-link, .attempt-name { flex: 0 0 auto; max-width: 55%; min-width: 8ch; font-weight: 550; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .attempt-worker-link { pointer-events: auto; text-underline-offset: 3px; }
 .attempt-worker-link:hover, .attempt-worker-link:focus-visible { text-decoration: underline; }
-.attempt-route { flex: 0 3 auto; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.attempt-route { flex: 0 6 auto; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .attempt-route:empty { display: none; }
-.attempt-caption .attempt-state { flex: 0 6 24ch; width: 24ch; min-width: 9ch; margin-inline-start: auto; font-size: 12px; text-align: end; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
+.attempt-caption .attempt-state { flex: 0 1 auto; min-width: 9ch; margin-inline-start: auto; font-size: 12px; text-align: end; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
 .attempt-duration { flex: none; min-width: 5ch; font-size: 12px; color: var(--fg-2); text-align: end; white-space: nowrap; }
 .attempt-duration:not(:empty)::before { content: "·"; margin-inline-end: 8px; }
 .attempt-doing { margin: 0 5px 4px 33px; height: 18px; font-size: 12px; line-height: 18px; color: var(--fg-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

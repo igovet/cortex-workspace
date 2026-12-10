@@ -441,6 +441,7 @@ export function workingBranchCopy(_locale?: string) {
     unavailable: "unavailable",
     newBranch: "New task branch",
     loading: "Reading local branches…",
+    loadingBranches: "Loading branches…",
     readFailed: "Could not refresh local branches.",
     retry: "Retry",
     separate: "Start opens this branch in a separate working folder.",
