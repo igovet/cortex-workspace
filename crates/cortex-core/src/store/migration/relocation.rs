@@ -1144,10 +1144,7 @@ mod tests {
                     .unwrap();
                 assert!(old.join("cortex.sqlite3-wal").metadata().unwrap().len() > 0);
             }
-            assert_eq!(
-                fixture.open().err().unwrap().code(),
-                "store_relocation_conflict"
-            );
+            assert_eq!(fixture.open().unwrap().key().directory(), old);
             assert!(location::read_anchor(&old.join(DATABASE))
                 .unwrap()
                 .is_none());
@@ -1193,7 +1190,7 @@ mod tests {
                 .unwrap(),
             "omega"
         );
-        assert_eq!(fixture.open().err().unwrap().code(), "busy");
+        assert_eq!(fixture.open().unwrap().key().directory(), old);
         assert!(!home.exists());
         assert_eq!(
             fs::read_dir(home.parent().unwrap().join(BACKUPS))
@@ -1220,10 +1217,7 @@ mod tests {
         fs::create_dir(&external).unwrap();
         let git = checkout.join(".git");
         fs::write(&git, format!("gitdir: {}\n", external.display())).unwrap();
-        assert_eq!(
-            fixture.open().err().unwrap().code(),
-            "store_relocation_linked_workspace"
-        );
+        assert_eq!(fixture.open().unwrap().key().directory(), old);
         assert!(location::read_anchor(&old.join(DATABASE))
             .unwrap()
             .is_none());
@@ -1358,7 +1352,10 @@ mod tests {
             Duration::ZERO,
         )
         .unwrap();
-        assert_eq!(fixture.open().err().unwrap().code(), "busy");
+        assert_eq!(
+            fixture.open().unwrap().key().directory(),
+            key.anchor_directory()
+        );
         assert!(!key.home_directory().unwrap().exists());
         drop(writer);
         drop(fixture.open().unwrap());
@@ -1419,7 +1416,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
             if writer {
-                assert_eq!(fixture.open().err().unwrap().code(), "busy");
+                assert_eq!(
+                    fixture.open().unwrap().key().directory(),
+                    fixture.key().anchor_directory()
+                );
                 assert!(!fixture.key().home_directory().unwrap().exists());
             } else {
                 drop(fixture.open().unwrap());
@@ -1723,6 +1723,27 @@ mod tests {
         drop(store);
         assert!(administration::discard_relocated_originals(&fixture.key()).unwrap());
         assert_marker_only(&fixture);
+    }
+
+    #[test]
+    fn a_refused_relocation_opens_the_store_in_place_and_is_retried() {
+        let fixture = Fixture::new(false);
+        let anchor = fixture.key().anchor_directory();
+        let pending = anchor.join(".publication_x.json");
+        create(&pending).unwrap().write_all(b"{}").unwrap();
+        for _ in 0..2 {
+            let store = fixture.open().unwrap();
+            assert_eq!(store.key().directory(), anchor);
+            assert_eq!(witness(&store), ("alpha".to_owned(), 1));
+            assert!(!fixture.key().home_directory().unwrap().exists());
+        }
+        fs::remove_file(pending).unwrap();
+        let store = fixture.open().unwrap();
+        assert_eq!(
+            store.key().directory(),
+            fixture.key().home_directory().unwrap()
+        );
+        assert_eq!(witness(&store), ("alpha".to_owned(), 1));
     }
 
     #[test]

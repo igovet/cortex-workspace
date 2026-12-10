@@ -102,17 +102,23 @@ check, every catalogued table's contents and every file's digest) before the hom
 copy is installed and the project keeps only its location marker. The marker of
 a returned store is discarded and the copy gets a fresh binding. After the
 verified switch the service removes the retained project-side originals
-(`.migration-backups/relocated-<store-id>/`), also those that relocations made by
-earlier builds left. A crash at any point leaves either the untouched source or a
+(`.migration-backups/relocated-<store-id>/`) of the store that this activation
+moved; originals of other stores are left alone (remove them with
+`project-stores cleanup-original`). A crash at any point leaves either the untouched source or a
 verified destination: stale or partial staging is deleted and redone, and the
 source is never removed before the destination is verified. If removing the
-originals fails (for example a busy store) they stay and the next activation
-retries.
+originals fails (for example a busy store) they stay for `cleanup-original`.
 
-The relocation first checks free space on the state filesystem (the source size
-plus 10%). With too little space it refuses with `store_relocation_no_space`
-without copying anything, logs the reason, and the project keeps working in
-place; the next activation tries again. Linked worktrees share their main
+A refused relocation never fails the activation. When the move is refused for
+too little free space on the state filesystem (the source size plus 10%,
+`store_relocation_no_space`), pending publication files
+(`store_relocation_pending_publication`), a Git workspace inside the store
+(`store_relocation_linked_workspace`), a verification mismatch
+(`store_relocation_conflict`, `migration_integrity_failed`) or a busy store
+(`busy`), nothing has been switched: the service logs the code, opens the store
+in place and the project is active; the next activation tries the move again.
+Only genuine corruption or unsupported formats (`unsafe_storage`,
+`unsupported_storage`, binding mismatches) still fail the open. Linked worktrees share their main
 checkout's store, so opening any of them moves the same store once. Read-only
 opens never move a store. No owner command returns a store to its project:
 `project-stores return-to-project` was removed, and a store returned by an older
