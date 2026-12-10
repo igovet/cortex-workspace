@@ -219,10 +219,20 @@ fn worktree_file_effects_require_checkout_bound_coverage_and_receipts() {
             "{path}"
         );
     }
+    // The failed match already delivered this page inline: reading it again is answered as
+    // unchanged without repeating the content, and `force_full` returns it in full.
     assert_eq!(
         invoke(
             "project_read",
             json!({"path":"source.txt","line_numbers":false})
+        )
+        .unwrap()["structuredContent"]["unchanged"],
+        true
+    );
+    assert_eq!(
+        invoke(
+            "project_read",
+            json!({"path":"source.txt","line_numbers":false,"force_full":true})
         )
         .unwrap()["structuredContent"]["content"],
         "committed"
@@ -529,10 +539,11 @@ fn worktree_native_cwd_and_command_mounts_with_real_namespace() {
             instructions: "Offline fixture only".into(),
             deadline: Duration::from_secs(5),
         };
-        let mut opencode = route("linked");
-        opencode.launch.engine = cortex_engine::environment::EngineKind::OpenCode;
-        opencode.launch.credential_directory = home.join("opencode");
-        fs::create_dir_all(&opencode.launch.credential_directory).unwrap();
+        // An OpenCode session is only started after the engine itself completes MCP discovery
+        // on the broker (`Broker::wait_tools_ready`), which this shell peer cannot perform; that
+        // readiness gate is exercised with a discovering engine in `tests/native_sessions.rs`.
+        // The linked-checkout launch is therefore checked here through the Claude route.
+        let opencode = route("linked");
         let opencode_session = host
             .dispatch(
                 task.clone(),

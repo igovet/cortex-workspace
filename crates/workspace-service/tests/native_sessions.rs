@@ -9202,7 +9202,27 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
     })).await;
     worker.shutdown().await.unwrap();
     let ready = h.advance("handoff".into(), owner.clone()).await.unwrap();
-    assert_eq!(ready["assignments"][0]["node"], "b", "{ready}");
+    // The accepted independent node `c` is reviewed while the rest of the plan runs
+    // (pipelined node review): its review is queued next to the released consumer `b`.
+    let released: Vec<_> = ready["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["node"].as_str().unwrap(), a["stage"].as_str().unwrap()))
+        .collect();
+    assert!(released.contains(&("b", "execution")), "{ready}");
+    let node_review = ready["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["stage"] == "review")
+        .unwrap_or_else(|| panic!("{ready}"));
+    assert!(node_review["node"].as_str().unwrap().starts_with("_node_review_"), "{ready}");
+    assert_eq!(
+        node_review["review_packet"]["outcome_review"]["producer_node"], "c",
+        "{ready}"
+    );
+    assert_eq!(released.len(), 2, "{ready}");
     let b = assignment(&ready, "b");
     let worker = dispatch_worker(b.clone()).await;
     worker
@@ -9213,6 +9233,15 @@ async fn native_local_handoff_keeps_independent_branch() -> bool {
         "report":"# Consumer\n\n## Evidence and work\n\nDone.","summary":"Consumer complete.","checks":[],"request_key":"b-done"
     })).await;
     worker.shutdown().await.unwrap();
+    // The queued node review of the independent branch runs and approves it; only then
+    // is the whole plan ready for the final review.
+    let node_review_ref = node_review["assignment_ref"].as_str().unwrap().to_owned();
+    let reviewer = dispatch_worker(node_review_ref.clone()).await;
+    review_reads(&p, &reviewer, "handoff", &node_review_ref).await;
+    submit_result(&h, &reviewer, "handoff", &owner, &node_review_ref, json!({
+        "report":"# Node review\n\n## Verdict\n\nAPPROVE.","summary":"Independent branch approved.","checks":[],"verdict":"APPROVE","findings":[],"request_key":"c-node-review"
+    })).await;
+    reviewer.shutdown().await.unwrap();
     let reviewing = h.advance("handoff".into(), owner.clone()).await.unwrap();
     assert_eq!(reviewing["state"], "REVIEWING", "{reviewing}");
     assert_eq!(reviewing["assignments"][0]["stage"], "review");
@@ -9341,10 +9370,19 @@ async fn failed_writer_terminal_reply_is_observed() -> bool {
             )?;
             assert_eq!(node_status, "failed");
             let change: Value = serde_json::from_str(&changes)?;
-            assert_eq!(change["changed_paths_complete"], !drop_reply, "{change}");
             assert_eq!(settled, i64::from(!drop_reply));
             if drop_reply {
-                assert_eq!(change["changed_paths_reason"], "turn_outcome_unknown", "{change}");
+                // A turn without a reply is unknown only while its engine can still write.
+                // This fixture engine exits, and the listing taken after the observed exit is
+                // then the turn's complete change set; if the exit were not yet observed the
+                // listing stays partial with the unknown-outcome reason.
+                if change["changed_paths_complete"] == true {
+                    assert_eq!(change["changed_paths_source"], "listing_after_engine_exit", "{change}");
+                } else {
+                    assert_eq!(change["changed_paths_reason"], "turn_outcome_unknown", "{change}");
+                }
+            } else {
+                assert_eq!(change["changed_paths_complete"], true, "{change}");
             }
             Ok(())
         }).unwrap();
@@ -9507,7 +9545,43 @@ async fn xbranch_to_first_review(
     })).await;
     c_worker.shutdown().await.unwrap();
     finished.insert("c".into(), c_assignment);
-    let step = h.advance(task.into(), o.clone()).await.unwrap();
+    // A and B were accepted while C still ran, so each has its own pipelined node review
+    // queued (the last node to finish, C, is covered by the final review alone). Run those
+    // node reviews to approval; the final integration review follows.
+    let mut step = h.advance(task.into(), o.clone()).await.unwrap();
+    let mut node_reviewed = std::collections::BTreeSet::<String>::new();
+    while step["state"] == "EXECUTING" {
+        let queued: Vec<String> = step["assignments"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter(|a| a["node"].as_str().is_some_and(|n| n.starts_with("_node_review_")))
+            .filter_map(|a| a["assignment_ref"].as_str().map(str::to_owned))
+            .filter(|reference| !node_reviewed.contains(reference))
+            .collect();
+        assert!(!queued.is_empty(), "no node review is pending: {step}");
+        for reference in queued {
+            let reviewer = h
+                .dispatch(
+                    task.into(),
+                    o.clone(),
+                    SessionRole::Worker { assignment: reference.clone() },
+                    p.route(),
+                )
+                .await
+                .unwrap();
+            review_reads(p, &reviewer, task, &reference).await;
+            submit_result(h, &reviewer, task, &o, &reference, json!({
+                "report":"# Node review\n\n## Verdict\n\nAPPROVE.","summary":"Node approved.","checks":[],
+                "verdict":"APPROVE","findings":[],"request_key":format!("node-review-{}", node_reviewed.len())
+            })).await;
+            reviewer.shutdown().await.unwrap();
+            node_reviewed.insert(reference);
+        }
+        step = h.advance(task.into(), o.clone()).await.unwrap();
+    }
+    assert_eq!(node_reviewed.len(), 2, "A and B each get one node review: {step}");
     assert_eq!(step["state"], "REVIEWING", "{step}");
     let first_review = step["assignments"][0]["assignment_ref"]
         .as_str()
@@ -9892,17 +9966,21 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
         assert_eq!(packet["previous_review"]["findings"][1]["type"], "evidence");
         assert_eq!(packet["previous_review"]["findings"][1]["files"], json!([]));
         assert!(packet["previous_review"]["report_id"].is_string());
+        // The previous final review did not read A: its bytes had been read in full by the
+        // approved node review of A. The redo block only lists reads of the previous review
+        // itself, so none is invalidated; A's repaired bytes are simply unread for this review.
+        assert!(packet["previous_review"].get("redo").is_none(), "{packet}");
+        let a_file = packet["changed_files"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == "a.txt")
+            .expect("a.txt is listed");
+        assert_eq!(a_file["required"], true, "{packet}");
+        assert!(a_file.get("reviewed_before").is_none(), "{packet}");
         assert_eq!(
-            packet["previous_review"]["redo"],
-            json!({
-                "reason":"reviewed_file_bytes_changed",
-                "invalidated_reads":[{
-                    "path":"a.txt",
-                    "previous_sha256":format!("{:x}", Sha256::digest(b"first")),
-                    "current_sha256":format!("{:x}", Sha256::digest(b"aligned")),
-                    "previous_read_key":format!("file-read:{:x}", Sha256::digest(b"a.txt"))
-                }]
-            }),
+            a_file["current_sha256"],
+            format!("{:x}", Sha256::digest(b"aligned")),
             "{packet}"
         );
         let retained: Vec<_> = packet["changed_files"]["files"]
@@ -9919,7 +9997,10 @@ async fn native_review_fixes_leave_independent_branches(local: bool) -> bool {
         );
     }
     p.store().read(|db| {
-        assert_eq!(db.query_row("SELECT count(DISTINCT json_extract(payload_json,'$.assignment_ref')) FROM runtime_events WHERE task_id='xbranch' AND type='REVIEW_PACKET'", [], |r| r.get::<_, i64>(0))?, 2);
+        // Two final reviews (the repair is re-reviewed) plus the two pipelined node reviews of
+        // A and B, which ran while C was still executing.
+        assert_eq!(db.query_row("SELECT count(DISTINCT json_extract(e.payload_json,'$.assignment_ref')) FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref') WHERE e.task_id='xbranch' AND e.type='REVIEW_PACKET' AND n.stage='review'", [], |r| r.get::<_, i64>(0))?, 2);
+        assert_eq!(db.query_row("SELECT count(DISTINCT json_extract(e.payload_json,'$.assignment_ref')) FROM runtime_events e JOIN runtime_nodes n ON n.task_id=e.task_id AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref') WHERE e.task_id='xbranch' AND e.type='REVIEW_PACKET' AND n.node_id LIKE '\\_node\\_review\\_%' ESCAPE '\\'", [], |r| r.get::<_, i64>(0))?, 2);
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='xbranch' AND type='VERIFICATION_PASSED'", [], |r| r.get::<_, i64>(0))?, 1);
         if local {
             let raw: String = db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='xbranch' AND type='VERIFICATION_PASSED'", [], |r| r.get(0))?;
@@ -10270,7 +10351,9 @@ async fn shared_checkout_writer_waits_until_review_and_both_verify() -> bool {
             json!({"id":"work","role":"general","objective":"Update a file","dependencies":[],"scope":[format!("{task}.txt")],"model":"auto"}),
         ];
         if extra {
-            nodes.push(json!({"id":"more","role":"general","objective":"Finish the file","dependencies":["work"],"scope":["a.txt"],"model":"auto"}));
+            nodes.push(json!({"id":"more","role":"general","objective":"Finish the file","dependencies":["work"],"scope":["a.txt"],"model":"auto","complexity":"high"}));
+            // Different routing keeps `more` a separate node: the runtime merges a sequential
+            // pair with the same routing into one node (plan normalization).
         }
         coordinator.prompt(&call("plan_submit",json!({"request_key":"plan","plan":{"tasks":nodes,"verification":[["/usr/bin/cmp","/dev/null","/dev/null"]]}}))).await.unwrap();
         coordinator.shutdown().await.unwrap();
@@ -10355,11 +10438,15 @@ async fn shared_checkout_writer_waits_until_review_and_both_verify() -> bool {
     assert_eq!(review_a["assignments"][0]["stage"], "review", "{review_a}");
     finish_step("b", &b, &work_b).await;
     let queued = h.advance("b".into(), b.clone()).await.unwrap();
-    assert_eq!(queued["writeConflict"], true, "{queued}");
+    // `more` is blocked by task a's file. The accepted `work` node meanwhile gets its
+    // pipelined node review (it holds only b.txt); nothing else is released.
+    let released = queued["assignments"].as_array().unwrap();
+    assert_eq!(released.len(), 1, "{queued}");
     assert!(
-        queued["assignments"].as_array().unwrap().is_empty(),
+        released[0]["node"].as_str().unwrap().starts_with("_node_review_"),
         "{queued}"
     );
+    assert_eq!(released[0]["stage"], "review", "{queued}");
     p.store()
         .write(|db| {
             let conflict = cortex_core::scheduler::policy::write_conflict_tx(db, "b")?.unwrap();
@@ -10372,6 +10459,7 @@ async fn shared_checkout_writer_waits_until_review_and_both_verify() -> bool {
             Ok(())
         })
         .unwrap();
+    finish_step("b", &b, &queued).await;
     complete("a", &a).await;
     let more = h.advance("b".into(), b.clone()).await.unwrap();
     assert_eq!(more["assignments"][0]["node"], "more", "{more}");
@@ -11514,6 +11602,21 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
         "Findings: the layout has two options and one risk.Post-question coordinator text"
     );
     assert!(streamed[0].1.ends_with(":fixture-midstream"), "{streamed:?}");
+    // The question call ends the run: text streamed before it never shares a row with text
+    // streamed after it, so history places the question card between them.
+    let before_row = streamed
+        .iter()
+        .position(|r| r.0.contains("has two "))
+        .expect("row before the question");
+    let after_row = streamed
+        .iter()
+        .position(|r| r.0.contains("options and "))
+        .expect("row after the question");
+    assert!(before_row < after_row, "{streamed:?}");
+    assert!(
+        !streamed[before_row].0.contains("options and "),
+        "chunks before and after the question share a row: {streamed:?}"
+    );
     let QueryReply::History(page) = reader.query(query(Some(after_tools))).unwrap().data else {
         panic!()
     };

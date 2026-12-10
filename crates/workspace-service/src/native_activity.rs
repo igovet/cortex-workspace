@@ -924,6 +924,8 @@ pub(crate) async fn record(
 struct PendingChunk {
     executor: std::sync::Weak<StoreExecutor>,
     ticket: u64,
+    /// The channel's [`bump_epoch`] value when the job was queued.
+    epoch: u64,
     engine_id: Option<String>,
     reply_turn: Option<String>,
     shared: Arc<Mutex<PendingText>>,
@@ -936,6 +938,20 @@ struct PendingText {
 /// One stored row never grows past this many bytes of coalesced text.
 const COALESCE_BYTES: usize = 16 * 1024;
 type PendingKey = (String, String);
+fn epochs() -> &'static Mutex<HashMap<String, u64>> {
+    static EPOCHS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    EPOCHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn epoch(channel: &str) -> u64 {
+    held(epochs()).get(channel).copied().unwrap_or(0)
+}
+/// Ends the open chunk run of one channel: called for every Cortex tool call dispatched
+/// for the channel (a question, permission or decision card is created inside one), and for
+/// every display update that is not a chunk. Later chunks then start a row of their own,
+/// so text streamed after such an event never joins text streamed before it.
+pub(crate) fn bump_epoch(channel: &str) {
+    *held(epochs()).entry(channel.to_owned()).or_insert(0) += 1;
+}
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -961,8 +977,10 @@ fn coalesced_chunk(
 ) -> CoreResult<()> {
     let key = (credential.channel_id.clone(), engine_session.to_owned());
     let mut pending = held(pending_chunks());
+    let now = epoch(&credential.channel_id);
     if let Some(open) = pending.get(&key) {
         if open.executor.ptr_eq(&Arc::downgrade(executor))
+            && open.epoch == now
             && open.ticket == executor.submitted()
             && open.engine_id == engine_id
             && open.reply_turn == reply_turn
@@ -1002,6 +1020,7 @@ fn coalesced_chunk(
         PendingChunk {
             executor: Arc::downgrade(executor),
             ticket,
+            epoch: now,
             engine_id,
             reply_turn,
             shared,
@@ -1031,6 +1050,7 @@ pub(crate) async fn record_in_turn(
         // deferred batch (one transaction, <= DEFER_WINDOW). Its announcement is committed
         // before a later update of the same call reads it (batch order is submission order).
         Some(Display::Update(_)) => {
+            bump_epoch(&credential.channel_id);
             executor.write_deferred(move |db| {
                 record_tx(db, &credential, &engine_session, &params, None, Some(engine)).map(|_| ())
             })?;

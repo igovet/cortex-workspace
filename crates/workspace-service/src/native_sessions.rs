@@ -6441,6 +6441,15 @@ impl CorePolicy {
         arguments: Value,
         batched: bool,
     ) -> cortex_engine::Result<Value> {
+        struct Epoch<'a>(&'a str);
+        impl Drop for Epoch<'_> {
+            fn drop(&mut self) {
+                crate::native_activity::bump_epoch(self.0);
+            }
+        }
+        crate::native_activity::bump_epoch(&credentials.channel_id);
+        // The call may create a question/permission/decision card: end the run again on return.
+        let _epoch = Epoch(&credentials.channel_id);
         {
             if credentials.project != self.logical
                 || credentials.channel_id != self.credential.channel_id
