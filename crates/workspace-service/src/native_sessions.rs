@@ -7299,6 +7299,27 @@ impl CorePolicy {
                 }
                 return result.map_err(tool_error);
             }
+            // An absolute host path is read outside the project's own path checks, so
+            // the runtime decides it first by the same table every native read gets.
+            if name == "project_read"
+                && arguments["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with('/'))
+            {
+                if let Err(e) = crate::native_access::admit_host_read(
+                    self.executor.clone(),
+                    self.credential.clone(),
+                    self.root.clone(),
+                    self.permissions.clone(),
+                    &name,
+                    &arguments,
+                    batched,
+                )
+                .await
+                {
+                    return Ok(crate::native_tool_errors::reply(e.code()));
+                }
+            }
             if name == "project_read" && !batched {
                 if let Some(observed) = self.observe_project_read(channel, &arguments).await? {
                     return self
