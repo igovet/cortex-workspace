@@ -98,13 +98,32 @@ fn add_early_checks(packet: &mut Value, task: &str) {
 }
 
 #[cfg(test)]
+mod binding_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_task_file_binding_tolerates_unrelated_destination_changes() {
+        assert!(review_binds_task_files(
+            &json!({"review_binding":{"kind":"task_files","paths":["a.rs"]}})
+        ));
+        assert!(!review_binds_task_files(
+            &json!({"review_binding":{"kind":"checkout","reason":"turn_outcome_unknown"}})
+        ));
+        assert!(!review_binds_task_files(&json!({})));
+    }
+}
+
+#[cfg(test)]
 mod early_check_tests {
     use super::*;
     use crate::native_early_checks::{shared, Target};
 
     #[tokio::test]
     async fn a_node_review_packet_carries_the_early_check_report() {
-        let root = std::env::temp_dir().join(format!("packet-early-{}", native_effects::identity().unwrap()));
+        let root = std::env::temp_dir().join(format!(
+            "packet-early-{}",
+            native_effects::identity().unwrap()
+        ));
         std::fs::create_dir_all(root.join("docs")).unwrap();
         std::fs::write(root.join("docs/a.md"), "x").unwrap();
         let task = format!("packet-{}", native_effects::identity().unwrap());
@@ -113,10 +132,21 @@ mod early_check_tests {
         assert_eq!(packet["early_checks"]["status"], "not_run");
         assert_eq!(packet["early_checks"]["final_full_suite_required"], true);
         let check: Vec<String> = ["cargo", "test", "-p", "a"].map(String::from).to_vec();
-        shared().register(&task, Target { root, logical: None }, vec![check], None);
+        shared().register(
+            &task,
+            Target {
+                root,
+                logical: None,
+            },
+            vec![check],
+            None,
+        );
         shared().note_change(&task, ["docs/a.md".to_owned()]);
         add_early_checks(&mut packet, &task);
-        assert_eq!(packet["early_checks"]["declared_checks"]["not_run"][0]["reason"], "docs_only");
+        assert_eq!(
+            packet["early_checks"]["declared_checks"]["not_run"][0]["reason"],
+            "docs_only"
+        );
         shared().stop(&task);
     }
 }
@@ -136,6 +166,14 @@ pub(crate) fn draft_for_test(
         hashes: Manifest::new(),
     }
     .draft(db, task, node)
+}
+
+/// Whether the review binds its task's own files instead of the whole
+/// checkout. Only then may unrelated files of the destination differ from the
+/// private snapshot: the bound and required files are compared byte for byte,
+/// and a whole-checkout binding still needs the complete inventory to match.
+fn review_binds_task_files(draft: &Value) -> bool {
+    draft["review_binding"]["kind"] == "task_files"
 }
 
 struct Prepared {
@@ -353,14 +391,25 @@ impl NativeHost {
             }
         };
         evidence.checkout_evidence = canonical.evidence(owner.epoch);
+        let mut whole_checkout_matches = true;
         if private {
-            let Ok((current, canonical_manifest, _, canonical_index)) =
-                native_effects::observe_review_manifest_with_index(canonical.path().to_owned())
-                    .await
-            else {
-                self.defer_review_snapshot(task, owner, assignment).await?;
-                return Ok(None);
-            };
+            let (current, canonical_manifest, _, canonical_index) =
+                match native_effects::observe_review_manifest_with_index(
+                    canonical.path().to_owned(),
+                )
+                .await
+                {
+                    Ok(observed) => observed,
+                    // An independent writer changed a file during the read. The
+                    // snapshot is intact; observe the destination again.
+                    Err(error) if error.code() == "project_unobservable_changed_while_reading" => {
+                        return Ok(None)
+                    }
+                    Err(_) => {
+                        self.defer_review_snapshot(task, owner, assignment).await?;
+                        return Ok(None);
+                    }
+                };
             let (Some(private_digest), Some(canonical_digest), Some(mut source)) = (
                 evidence.project_digest.as_ref(),
                 current.project_digest.as_ref(),
@@ -369,17 +418,14 @@ impl NativeHost {
                 self.defer_review_snapshot(task, owner, assignment).await?;
                 return Ok(None);
             };
-            if manifest.is_none()
-                || manifest != canonical_manifest
-                || evidence.head != current.head
-                || private_index.is_none()
-                || private_index != canonical_index
-            {
+            if manifest.is_none() || evidence.head != current.head || private_index.is_none() {
                 self.defer_review_snapshot(task, owner, assignment).await?;
                 return Ok(None);
             }
+            whole_checkout_matches =
+                manifest == canonical_manifest && private_index == canonical_index;
             // Git refs differ. Keep both observed digests with the exact source
-            // checkout whose complete file inventory matched the destination.
+            // checkout. Its inventory matched the destination in full, or at every file the review binds.
             source["source_digest"] = json!(private_digest);
             source["canonical_digest"] = json!(canonical_digest);
             source["index_digest"] = json!(private_index);
@@ -433,15 +479,18 @@ impl NativeHost {
                 .collect::<BTreeSet<_>>();
             let canonical_root = canonical.path().to_owned();
             let private_root = observation.root.clone();
-            let matches = tokio::task::spawn_blocking(move || {
-                let expected = native_change_set::identify(&canonical_root, required.clone());
-                expected
-                    .values()
-                    .all(|value| value == "absent" || value.starts_with("file:"))
-                    && expected == native_change_set::identify(&private_root, required)
-            })
-            .await
-            .map_err(|_| CoreError::Refused("native_effect_unavailable"))?;
+            let whole_checkout_differs =
+                !whole_checkout_matches && !review_binds_task_files(&draft);
+            let matches = !whole_checkout_differs
+                && tokio::task::spawn_blocking(move || {
+                    let expected = native_change_set::identify(&canonical_root, required.clone());
+                    expected
+                        .values()
+                        .all(|value| value == "absent" || value.starts_with("file:"))
+                        && expected == native_change_set::identify(&private_root, required)
+                })
+                .await
+                .map_err(|_| CoreError::Refused("native_effect_unavailable"))?;
             if !matches {
                 self.defer_review_snapshot(task, owner, assignment).await?;
                 return Ok(None);

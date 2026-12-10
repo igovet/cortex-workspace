@@ -406,6 +406,29 @@ starts first, Workspace can admit an eligible independent reviewer in a
 read-only Git snapshot. The final review binding must still match the intended
 checkout before verification or acceptance can rely on it.
 
+The snapshot is a private copy of the project's Git-visible files and its index,
+recorded with a digest of every copied file (`REVIEW_WORKTREE_BOUND`). A review
+that runs in it never takes the write holds of other tasks and never waits for
+their writers. Capture does not need the project to stand still. A file another
+writer changes while it is copied is read again, and only a file that keeps
+changing fails the capture. Afterwards the project may keep changing outside the
+reviewed task's declared scope: those files and the project's own index are not
+part of what is reviewed, so the snapshot stays valid. A change under the task's
+declared scope, or to the Git head, refuses the snapshot
+(`review_worktree_source_changed`). At the start of the review the destination
+must still equal the snapshot at every file the review binds: the task's own
+files, or the whole checkout when the review binds the whole checkout, which
+therefore stays sensitive to any concurrent writer. If the destination cannot be
+observed because it changed while it was read, the runtime observes it again
+instead of abandoning the snapshot. Drift of a bound file still invalidates the
+review as described under [review of the task's own changes](#review-of-the-tasks-own-changes).
+Without a snapshot (a project that is not a Git repository, a revision whose
+snapshot was already abandoned, sprint planning or a private handoff review) the
+review waits as before, and a queued review keeps priority over new writers on
+its files, so waiting writers cannot starve it. The reconciler removes a snapshot
+once its review no longer runs and the copy is still byte-for-byte what was
+captured; a copy it cannot prove untouched is retained.
+
 ## Reviewer verification reuse
 
 The gateway's `command_run` can reuse a runtime-produced verification receipt

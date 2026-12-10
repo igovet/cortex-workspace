@@ -673,6 +673,72 @@ pub(in crate::workspace) fn review_index(
     Ok(format!("{:x}", hash.finalize()))
 }
 
+/// Copies of other actors' files are taken from a checkout that stays live. A
+/// file that changed while it was being read is read again; only a file that
+/// keeps changing fails the copy. Plain observation never retries.
+fn retry_concurrent_change<T>(
+    copying: bool,
+    mut attempt: impl FnMut() -> CoreResult<T>,
+) -> CoreResult<T> {
+    let mut tries = 0u32;
+    loop {
+        match attempt() {
+            Err(error)
+                if copying
+                    && tries < 4
+                    && matches!(
+                        error.code(),
+                        "assignment_worktree_conflict" | "assignment_worktree_unobserved"
+                    ) =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(15 * u64::from(tries)));
+            }
+            other => return other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_that_raced_a_writer_is_read_again_and_a_persistent_change_still_fails() {
+        let mut calls = 0;
+        let ok = retry_concurrent_change(true, || {
+            calls += 1;
+            if calls < 3 {
+                refuse("assignment_worktree_conflict")
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(ok.unwrap(), 3);
+        let mut calls = 0;
+        let failed: CoreResult<()> = retry_concurrent_change(true, || {
+            calls += 1;
+            refuse("assignment_worktree_conflict")
+        });
+        assert_eq!(failed.unwrap_err().code(), "assignment_worktree_conflict");
+        assert_eq!(calls, 5);
+        let mut calls = 0;
+        let plain: CoreResult<()> = retry_concurrent_change(false, || {
+            calls += 1;
+            refuse("assignment_worktree_conflict")
+        });
+        assert!(plain.is_err());
+        assert_eq!(calls, 1);
+        let mut calls = 0;
+        let other: CoreResult<()> = retry_concurrent_change(true, || {
+            calls += 1;
+            refuse("review_worktree_unsupported_mode")
+        });
+        assert!(other.is_err());
+        assert_eq!(calls, 1);
+    }
+}
+
 /// Stream every Git-visible input, including unchanged tracked bytes. A
 /// reviewer cannot use a partial snapshot when a file or index is unsupported.
 pub(in crate::workspace) fn scan_review(
@@ -714,14 +780,16 @@ fn scan_checkout_inputs(
     let mut observe = |raw: &[u8]| {
         let path = std::str::from_utf8(raw)
             .map_err(|_| CoreError::Refused("assignment_worktree_unobserved"))?;
-        let (version, _) = observe_file(
-            root,
-            &root_fd,
-            path,
-            overlay.zip(overlay_fd.as_ref()),
-            false,
-            true,
-        )?;
+        let (version, _) = retry_concurrent_change(overlay.is_some(), || {
+            observe_file(
+                root,
+                &root_fd,
+                path,
+                overlay.zip(overlay_fd.as_ref()),
+                false,
+                true,
+            )
+        })?;
         visit(path, version)
     };
     records(

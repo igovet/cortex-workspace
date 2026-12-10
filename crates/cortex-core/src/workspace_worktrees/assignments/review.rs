@@ -247,6 +247,25 @@ pub(super) fn resolve_on(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `action` once between the snapshot capture and its verification.
+#[cfg(test)]
+pub(super) fn set_after_capture(action: impl FnOnce() + 'static) {
+    AFTER_CAPTURE.with(|hook| *hook.borrow_mut() = Some(Box::new(action)));
+}
+
+fn after_capture() {
+    #[cfg(test)]
+    if let Some(action) = AFTER_CAPTURE.with(|hook| hook.borrow_mut().take()) {
+        action();
+    }
+}
+
 fn append(hash: &mut Sha256, value: &str) {
     hash.update((value.len() as u64).to_le_bytes());
     hash.update(value.as_bytes());
@@ -336,6 +355,58 @@ impl Snapshot<'_> {
         Ok(())
     }
 
+    /// The canonical checkout may keep changing while an independent writer works
+    /// in it; the private copy is the immutable input. Only the files under the
+    /// reviewed task's declared scope must still match what was copied, so a
+    /// change inside the reviewed change set is never silently reviewed as old
+    /// bytes. Every other file is outside the review. The packet binding checks
+    /// the task's own files (or the whole checkout when no change list exists)
+    /// against the destination when the review starts and when it completes.
+    fn verify_pinned(&self, db: &Connection, root: &Path) -> CoreResult<()> {
+        if self.scope.is_empty() {
+            return Ok(());
+        }
+        let pinned = |path: &str| {
+            self.scope.iter().any(|scope| {
+                path == scope
+                    || path
+                        .strip_prefix(scope.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
+        let mut expected = std::collections::BTreeMap::new();
+        let mut query = db.prepare(
+            "SELECT path,fingerprint_json FROM assignment_worktree_baseline_files
+             WHERE task_id=? AND checkout_id=?",
+        )?;
+        let rows = query.query_map((self.task, &self.plan.id), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (path, fingerprint) = row?;
+            if pinned(&path) {
+                expected.insert(path, fingerprint);
+            }
+        }
+        let mut seen = std::collections::BTreeMap::new();
+        ordinary::scan_review(
+            root,
+            &self.plan.base_sha,
+            self.scope,
+            None,
+            |path, state| {
+                if pinned(path) {
+                    seen.insert(path.to_owned(), serde_json::to_string(&state)?);
+                }
+                Ok(())
+            },
+        )?;
+        if seen != expected {
+            return refuse("review_worktree_source_changed");
+        }
+        Ok(())
+    }
+
     fn digest(
         &self,
         db: &Connection,
@@ -418,7 +489,7 @@ pub fn provision_review(
     plan.ordinary_target_root = Some(root_digest.clone());
     plan.ordinary_target_ref = Some(reference.clone());
     plan.ordinary_declared_scope = Some(scope.clone());
-    let index = ordinary::review_index(&target, &head, None)?;
+    let _supported = ordinary::review_index(&target, &head, None)?;
     let encoded = serde_json::to_string(&plan)?;
     let snapshot = Snapshot {
         task,
@@ -463,19 +534,18 @@ pub fn provision_review(
         }
         Ok(())
     })?;
-    if ordinary::review_index(&target, &head, Some(&plan.path))? != index {
-        return refuse("review_worktree_source_changed");
-    }
+    // The private index is the exact stage-zero listing that was imported; a
+    // writer changing the canonical index afterwards does not alter this copy.
+    let index = ordinary::review_index(&target, &head, Some(&plan.path))?;
     snapshot.capture(store, &target)?;
+    after_capture();
     let digest = store.read(|db| {
         let (digest, count) = snapshot.digest(db, &reference, &root_digest, &index)?;
         snapshot.verify(db, &plan.path, count)?;
-        snapshot.verify(db, &target, count)?;
+        snapshot.verify_pinned(db, &target)?;
         Ok(digest)
     })?;
-    if ordinary::review_index(&plan.path, &head, None)? != index
-        || ordinary::review_index(&target, &head, None)? != index
-    {
+    if ordinary::review_index(&plan.path, &head, None)? != index {
         return refuse("review_worktree_source_changed");
     }
     ordinary::require_target(&target, &head, Some(&reference))?;
