@@ -22,6 +22,8 @@ export type FollowEdge = { reserve: () => HTMLElement | undefined; keep: Accesso
 const RESERVE_SCREENS = 8, RESERVE_PAGES = 4, RESERVE_MOST = 60;
 /** How long the reader holds still before the reserve is grown back or taken away. */
 const STILL_MS = 200;
+/** How far in from the scroller's right edge an overlay scrollbar (no gutter) can lie, in px. */
+const SCROLLBAR_EDGE = 20;
 /** How long after a wheel notch or a touch the engine may still be animating the scroll it started. */
 const WHEEL_MS = 400;
 /** How long after a page is shown again (a phone app brought back from the background) the engine's own moves of the feed are
@@ -133,6 +135,10 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     if (sized && delta > 0) { largest = Math.max(largest, climbed); last = delta; }
     // Down to none of it: it is grown back once the reader holds still (`settle`), never while a scroll may be under way.
     if (sized && next >= 0 && next <= 2 * most) { setReserve(r, next); batch = climbed; return 0; }
+    // A page larger than what is left of the reserve under a scrollbar drag: the position is the reader's and is not written, and
+    // growing the reserve to its size instead (below) pushed the rows farther from a reader held at the top, who then waited on
+    // blank skeleton for page after page. The rows take all of the reserve's room and stand at the top; it is grown back at release.
+    if (sized && dragging && next < 0) { setReserve(r, 0); batch = climbed; return 0; }
     // New, too small for this page, or grown past twice its size: set to its size in one step, and move the position by the
     // difference. Only this writes the position while the reader may be scrolling; reserving several pages keeps it rare.
     return delta + (sized ? setReserve(r, target(box)) : sizeNew(box, r)) - h;
@@ -154,12 +160,29 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     else if (pendingTop === undefined && Math.abs(grew) > .1) box.scrollTop += grew;
     remember();
   };
+  /** The reader's viewport lies in the reserve with no row on screen, and the rows are more than a viewport below it: the reader
+   *  outran what was read (a scrollbar dragged or a key held to the top). Room above rows is worth nothing to a reader who is
+   *  above them; what they wait for is rows in view. The reserve is cut to one viewport below the viewport (nothing on screen
+   *  changes: it is all skeleton, and the position is not written), so the page that arrives lands in view, not at the far end
+   *  of a reserve several pages tall. It is grown back as usual once the reader holds still: the position moves with it (`grow`),
+   *  so the rows stay as near as they were cut to. */
+  const outran = (box: HTMLElement, r: HTMLElement) => {
+    const h = heightOf(r), seen = box.scrollTop + box.clientHeight - offsetOf(box, r, box.getBoundingClientRect().top);
+    if (seen >= h || seen <= 0) return false;
+    if (seen + box.clientHeight >= h) return false;
+    // Not while the engine may be animating a wheel's scroll: it is tried again when the reader holds still.
+    if (animating()) return true;
+    setReserve(r, seen + box.clientHeight); remember();
+    return false;
+  };
   const settle = () => {
     clearTimeout(still);
     if (!edge || disposed) return;
     still = setTimeout(() => {
       const box = el(), r = reserveOf();
       if (!box || !r || disposed) return;
+      // A reader above the rows has the reserve cut first; growing it back after that moves the position with it, so the rows stay as near.
+      if (edge.keep() && !following() && pendingTop === undefined && r.style.height !== "" && outran(box, r)) settle();
       const h = heightOf(r), want = edge.keep() ? target(box) : 0;
       if (edge.keep() ? r.style.height !== "" && h >= .75 * want : h === 0) return;
       if (pressing || dragging || (box.scrollTop >= 1 && performance.now() - moved < STILL_MS)) { settle(); return; }
@@ -180,6 +203,10 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
       // Under a scrollbar drag the position is the reader's: rows put above still take the reserve's room, nothing else moves.
       if (anchor?.node.isConnected && !following()) absorb(box, offsetOf(box, anchor.node, box.getBoundingClientRect().top) - anchor.offset);
       remember();
+      // The window of drawn rows and the reads of what lies beyond the edges follow the layout as well as the scrolling: a reader
+      // who holds the bar still at the top while a page arrives sends no scroll event, and with these skipped the rows drawn
+      // stayed those of where the bar was before (blank screen, rows drawn off it), and no further page was asked for.
+      afterSync?.();
       return;
     }
     const r = reserveOf();
@@ -295,10 +322,17 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     let touchY = 0;
     const touchStart = (e: TouchEvent) => { touchY = e.touches[0]?.clientY ?? 0; };
     const touchMove = (e: TouchEvent) => { wheeled = performance.now(); const y = e.touches[0]?.clientY ?? touchY; if (y > touchY) pauseForMove(e.target); touchY = y; };
-    // The feed's own scrollbar lies past its content box on the right; a press on a row or in the text is not on it.
+    // The feed's own scrollbar: a press on the scroller itself (not on a row) at its right edge. A classic scrollbar lies past the
+    // content box (`clientLeft + clientWidth`). An overlay scrollbar (WebKitGTK draws one over the content, so `clientWidth` is the
+    // whole width and there is no gutter) lies inside it: the engine still delivers the press to the scroller, at the edge, so the
+    // strip along the right border edge counts too. Taken as geometry alone, a drag of the overlay thumb was not seen as one:
+    // every scroll of it was judged the engine's own and the feed was put back at the end at each step, so the bar could not be
+    // moved off the end (measured by `test/scroll-perf.mjs <label> bar`). Touch has no scrollbar. A press that is only on the
+    // margin there is cut short by its release.
     const onScrollbar = (e: PointerEvent) => {
-      if (e.target !== box) return false;
-      return e.clientX - box.getBoundingClientRect().left >= box.clientLeft + box.clientWidth;
+      if (e.target !== box || e.pointerType === "touch") return false;
+      const rect = box.getBoundingClientRect(), x = e.clientX - rect.left;
+      return x >= box.clientLeft + box.clientWidth || x >= rect.width - SCROLLBAR_EDGE;
     };
     const down = (e: PointerEvent) => { pressing = true; if (onScrollbar(e)) dragging = true; };
     // The reader let go of the scrollbar: where the feed is now is theirs. Away from the end it stays there, and nothing

@@ -350,6 +350,38 @@ it("takes a scrollbar press while following as holding the feed: nothing is writ
   g.height += 100; resize(box); expect(g.top).toBe(g.height - 400);
 });
 
+it("takes a press on an overlay scrollbar (no gutter, clientWidth is the whole width) as a drag: the bar can be moved off the end", async () => {
+  let now = 10_000;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  const { box, row, g } = bareFeed();
+  // WebKitGTK's overlay scrollbar lies over the content: there is no gutter, so geometry past the content box finds nothing.
+  Object.defineProperty(box, "clientWidth", { configurable: true, get: () => 400 });
+  const follow = createRoot(d => { dispose = d; return createFollow(() => box, () => 1); });
+  await flush();
+  expect(g.top).toBe(1600);
+  // The engine delivers the press to the scroller itself, at its right edge; its moves are scroll events with no wheel or key before them.
+  now += 5000;
+  box.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 394, clientY: 380 }));
+  g.top = 1200; follow.onScroll();
+  expect(g.top).toBe(1200);
+  g.top = 0; follow.onScroll();
+  expect(g.top).toBe(0);
+  document.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+  expect(g.top).toBe(0); expect(follow.following()).toBe(false);
+  // A press in the middle of the scroller or on a row is not one, and the scroller's own scroll is still taken back to the end.
+  const near = box.getBoundingClientRect;
+  box.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 200, clientY: 380 }));
+  row.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 395, clientY: 380 }));
+  document.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+  box.getBoundingClientRect = near;
+  g.top = g.height - 400; follow.onScroll(); expect(follow.following()).toBe(true);
+  now += 5000;
+  box.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 200, clientY: 380 }));
+  g.top = 500; follow.onScroll();
+  expect(g.top).toBe(g.height - 400);
+  document.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+});
+
 it("keeps pinning through a press in the rows, and a focus that press gave is not the reader's move", async () => {
   let now = 10_000;
   vi.spyOn(performance, "now").mockImplementation(() => now);

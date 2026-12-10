@@ -78,6 +78,58 @@ it("gives rows put above the reader the reserve's room: the row on screen stays 
   expect(seen.getBoundingClientRect().top).toBe(y);
 });
 
+/** A feed opened at its end with its reserve sized (a page held), left by a wheel turn, with the reader then standing at the very top
+ *  of it: the reserve is far taller than the viewport and no row is on screen (the reader outran what was read). */
+async function outran(afterSync?: () => void) {
+  const f = feed(sized);
+  f.box.getBoundingClientRect = () => ({ top: 0, bottom: 400, left: 0, right: 400, width: 400, height: 400 }) as DOMRect;
+  const reserve = f.patch(document.createElement("div"));
+  reserve.className = "ws-reserve"; reserve.dataset.followSkip = "";
+  const edge = f.patch(row("edge", 30)); edge.dataset.followSkip = "";
+  f.inner.append(reserve, edge);
+  for (let i = 0; i < 100; i++) f.inner.append(f.patch(row(`row ${i}`)));
+  const follow = createRoot(d => { dispose = d; return createFollow(() => f.box, () => 1, undefined, afterSync, { reserve: () => reserve, keep: () => true }); });
+  await flush();
+  const size = parseFloat(reserve.style.height);
+  f.box.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 }));
+  f.set(0); follow.onScroll();
+  const page = Array.from({ length: 20 }, (_, i) => f.patch(row(`earlier ${i}`)));
+  const onScreen = () => page.filter(r => { const b = r.getBoundingClientRect(); return b.bottom > 0 && b.top < 400; }).length;
+  return { f, follow, reserve, edge, size, page, onScreen };
+}
+
+it("cuts the reserve to one viewport below a reader who outran what was read, so the page that comes lands in view", async () => {
+  const { f, follow, reserve, edge, size, page, onScreen } = await outran();
+  expect(size).toBeGreaterThan(10_000);
+  // The earliest row is far below the reader (the whole reserve): held still, it is cut so that it is one viewport below the
+  // viewport, and what grows the reserve back moves the position with it, so it stays that near.
+  expect(edge.getBoundingClientRect().top).toBeGreaterThan(10_000);
+  await new Promise(resolve => setTimeout(resolve, 900));
+  expect(edge.getBoundingClientRect().top).toBe(800);
+  expect(f.top()).toBeGreaterThan(0);
+  edge.after(...page);
+  follow.sync();
+  expect(onScreen()).toBeGreaterThan(0);
+  expect(parseFloat(reserve.style.height)).toBeGreaterThan(0);
+});
+
+it("under a scrollbar drag held at the top, a page larger than the reserve takes all of it: rows stand in view, the position is not written, and the layout pass is not skipped", async () => {
+  let passes = 0;
+  const { f, follow, reserve, edge, page, onScreen } = await outran(() => { passes++; });
+  // The press the engine delivers for its own (overlay) scrollbar, held; no scroll event follows while the reader holds still.
+  f.box.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, clientX: 395, clientY: 200 }));
+  await new Promise(resolve => setTimeout(resolve, 700));
+  expect(parseFloat(reserve.style.height)).toBe(800);
+  const before = passes;
+  edge.after(...page);
+  follow.sync();
+  expect(passes).toBeGreaterThan(before);
+  expect(reserve.style.height).toBe("0px");
+  expect(f.top()).toBe(0);
+  expect(onScreen()).toBeGreaterThan(0);
+  document.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+});
+
 it("keeps every drawn row's computations when a page is put above: only the new rows are evaluated", () => {
   type Entry = { id: string; text: string };
   const made = (n: number, from = 0) => Array.from({ length: n }, (_, i) => ({ id: `e${from + i}`, text: `Entry ${from + i}` }));

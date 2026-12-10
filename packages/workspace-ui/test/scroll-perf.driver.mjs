@@ -23,14 +23,15 @@
 // every painted frame must show the rows moved by exactly what was scrolled) and then by the real wheel through X (`wheel`).
 // It records where each earlier read was asked for (how much of the drawn rows was still above the viewport), how far the
 // rows the reader looked at moved when a page was put above them, how long the reader sat at the top waiting, whether any
-// drawn row was re-created, and the frame times of the whole climb. EARLIER_LIMITS fail the run.
+// drawn row was re-created, and the frame times of the whole climb. EARLIER_LIMITS fail the run. `bar` instead drags the
+// conversation's scrollbar from the end to the very top (see `bar` below).
 import {Host, startXvfb, engineEnv, main, sleep, xdotool, probe, quote, join, writeJson, sub} from "./rendered/webkit.mjs";
 
 const base = process.argv[2], label = process.argv[3], args = process.argv.slice(4), evidence = "/evidence";
-const picked = args.filter(a => a !== "flat" && a !== "idle" && a !== "earlier");
+const picked = args.filter(a => a !== "flat" && a !== "idle" && a !== "earlier" && a !== "bar");
 const [WIDTH, HEIGHT] = [1440, 900];
 const INSTRUMENT = probe("scroll-perf.INSTRUMENT.js"), FIND = probe("scroll-perf.FIND.js"), DRAG = probe("scroll-perf.DRAG.js");
-const FACTS_TEXTS = probe("scroll-perf.FACTS_TEXTS.js"), IDLE = probe("scroll-perf.IDLE.js"), CLIMB = probe("scroll-perf.EARLIER.js");
+const FACTS_TEXTS = probe("scroll-perf.FACTS_TEXTS.js"), IDLE = probe("scroll-perf.IDLE.js"), CLIMB = probe("scroll-perf.EARLIER.js"), BAR = probe("scroll-perf.BAR.js");
 const POSITION = "const el=document.querySelector('[data-perf=\"ID\"]');return AXIS==='y'?el.scrollTop:el.scrollLeft";
 
 const at = route => "route=" + quote(route);
@@ -207,7 +208,7 @@ await main(async () => {
         // How far from the top each page started: a read of the machine (`reads`), or held rows drawn (a prepend with no read).
         const above = reads.map(r => r.above ?? r.scrollTop);
         const r = surface[mode] = {...climb, viewport, reads: reads.length, aboveAtRead: above, publishMs: appMs.length ? Math.max(...appMs) : 0};
-        console.log(`earlier ${name} ${mode}: ${r.ms} ms, ${r.prepends.length} pages put above, ${r.reads} machine reads, read at [${above.slice(0, 12).join(", ")}] px above (viewport ${viewport}), max jump ${r.maxJump} px (${r.jumpsOver1} over 1 px, ${r.stalls ?? 0} stalls), frames p50 ${r.p50} p95 ${r.p95} max ${r.max} (${r.over32} over 32 ms, ${r.over50} over 50 ms) ${JSON.stringify(r.slow)}, waited at the top ${r.topWaitMs} ms, rows re-created ${r.recreated}, publish max ${r.publishMs} ms, reached start ${r.reachedStart}, ${r.rows} rows drawn, one change at the top lays out in ${r.relayoutMs} ms`);
+        console.log(`earlier ${name} ${mode}: ${r.ms} ms, ${r.prepends.length} pages put above (${r.pages} read by the feed), ${r.reads} machine reads, read at [${above.slice(0, 12).join(", ")}] px above (viewport ${viewport}), max jump ${r.maxJump} px (${r.jumpsOver1} over 1 px, ${r.stalls ?? 0} stalls), frames p50 ${r.p50} p95 ${r.p95} max ${r.max} (${r.over32} over 32 ms, ${r.over50} over 50 ms) ${JSON.stringify(r.slow)}, waited at the top ${r.topWaitMs} ms, rows re-created ${r.recreated}, publish max ${r.publishMs} ms, reached start ${r.reachedStart}, ${r.rows} rows drawn, one change at the top lays out in ${r.relayoutMs} ms`);
         console.log(`earlier ${name} ${mode} pages: ${JSON.stringify(r.prepends.slice(0, 8))} jumps [t, px, scrollTop, grown]: ${JSON.stringify(r.jumpsAt.slice(0, 12))} slow frames [t, ms]: ${JSON.stringify(r.slowAt)} pages at ${JSON.stringify(r.prepends.map(p => p.t))} publish ms ${JSON.stringify(appMs)}`);
         const where = `earlier ${name} ${mode}`;
         if (r.maxJump > EARLIER_LIMITS.maxJump) problems.push(`${where}: rows on screen moved ${r.maxJump} px when a page was put above them`);
@@ -215,8 +216,31 @@ await main(async () => {
         if (above.some(a => a > EARLIER_LIMITS.aboveMax * viewport)) problems.push(`${where}: a read started with more than ${EARLIER_LIMITS.aboveMax} viewports of rows above the reader: ${JSON.stringify(above)}`);
         if (mode === "steady" && r.topWaitMs > EARLIER_LIMITS.topWaitMs) problems.push(`${where}: the reader waited ${r.topWaitMs} ms at the top for a page`);
         if (r.recreated) problems.push(`${where}: ${r.recreated} rows the reader looked at were drawn again`);
-        if (!r.prepends.length) problems.push(`${where}: no page was put above`);
+        if (!r.prepends.length && !r.pages) problems.push(`${where}: no page was put above`);
       }
+    }
+  };
+
+
+  // `bar`: the reader takes the feed's scrollbar at the end and drags it to the very top, outrunning everything that was read,
+  // as the owner does in a long conversation. The press is the one the engine delivers for its own scrollbar (a pointerdown on
+  // the scroller itself, at its right edge: WebKitGTK's overlay scrollbar has no gutter, so clientWidth is the whole width), and
+  // the moves are scroll positions set a few hundred px per frame, as a drag of the thumb produces. The feed must stay where the
+  // reader put it (not be taken back to the end), must start reading what lies above without a click, and rows must be on screen
+  // soon after the read lands rather than blank skeleton. Evidence: where it stood, how long until rows were drawn at the top.
+  const bar = async (results, problems) => {
+    for (const [name, query, ready, selector] of EARLIER) {
+      if (!name.startsWith("conversation") || (picked.length && !picked.includes(name))) continue;
+      await openPage(query, ready);
+      await js(sub(BAR, "SELECTOR", selector));
+      await wait("window.__bar && window.__bar.done", 400);
+      const r = (results.bar ??= {})[name] = await js("return window.__bar");
+      console.log(`bar ${name}: ${JSON.stringify(r)}`);
+      const where = `bar ${name}`;
+      if (r.heldAfterDrag > 1) problems.push(`${where}: the scrollbar was dragged to the top and the feed was taken back to ${r.heldAfterDrag} px`);
+      if (!r.reserveClipped) problems.push(`${where}: the reserve does not clip its skeleton shapes, which paint over rows when it is shorter than they are`);
+      if (!r.reads) problems.push(`${where}: nothing was read above the reader at the top`);
+      if (r.rowsAtMs === null || r.rowsAtMs > 3000) problems.push(`${where}: no rows were on screen at the top ${r.rowsAtMs === null ? "ever" : "until " + r.rowsAtMs + " ms"}`);
     }
   };
 
@@ -227,8 +251,9 @@ await main(async () => {
     await host.resize(WIDTH, HEIGHT);
     if (args.includes("idle")) await idle(results, problems);
     if (args.includes("earlier")) await earlier(results, problems);
+    if (args.includes("bar")) await bar(results, problems);
     const shared = new Set();
-    for (const [name, query, ready, pan] of args.includes("idle") || args.includes("earlier") ? [] : SURFACES) {
+    for (const [name, query, ready, pan] of args.includes("idle") || args.includes("earlier") || args.includes("bar") ? [] : SURFACES) {
       if (picked.length && !picked.includes(name)) continue;
       await openPage(query, ready);
       await capture(name);

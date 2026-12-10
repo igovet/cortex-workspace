@@ -1005,7 +1005,7 @@ it.each(["empty wire pages", "filtered updates", "a cut assistant message", "hid
   },
 );
 
-it("stops on an automatic read failure even with the marker still nearby, and resumes only on Retry", async () => {
+it("does not repeat a failed automatic read at once, asks again after a pause while the reader is still near, and keeps Retry for the reader", async () => {
   const svc = service({ tail: false });
   long(svc, 100);
   for (let i = 0; i < 200; i++) svc.add("system", "Display update: progress");
@@ -1015,12 +1015,13 @@ it("stops on an automatic read failure even with the marker still nearby, and re
   resize();
   const button = () => root.querySelector<HTMLButtonElement>(".ws-earlier button");
   await vi.waitFor(() => expect(button()?.textContent).toBe("Retry"));
+  // Layout passes alone do not hammer a failing read: it waits for its pause.
   resize(); resize();
   await flush();
   expect(svc.reads).toHaveLength(before + 1);
-
-  button()!.click();
-  await vi.waitFor(() => expect(root.querySelector(".ws-earlier")).toBeNull());
+  // The pause ends with the reader still near the edge: the read is asked for again without a click (it fails only once here).
+  await vi.waitFor(() => expect(svc.reads.length).toBeGreaterThan(before + 1), { timeout: 4000 });
+  await vi.waitFor(() => expect(root.querySelector(".ws-earlier")).toBeNull(), { timeout: 4000 });
   reachEarlier();
   expect(inner.textContent).toContain("Message 0");
   expect(root.querySelector(".ws-earlier")).toBeNull();

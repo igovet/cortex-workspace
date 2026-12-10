@@ -7,10 +7,12 @@ window.__climb = null;
 (() => {
   const box = document.querySelector('SELECTOR'), inner = box.firstElementChild, mode = 'MODE', speed = SPEED, limit = LIMIT_MS;
   const channel = new MessageChannel();
-  const rows = () => [...inner.children].filter(n => !n.hasAttribute('data-follow-skip'));
+  // The conversation draws its rows in a window (`data-follow-window`: only the rows near the reader, placed by estimated and
+  // measured heights): its rows are what the reader sees move, not the window block that holds them.
+  const rows = () => [...inner.children].filter(n => !n.hasAttribute('data-follow-skip')).flatMap(n => n.hasAttribute('data-follow-window') ? [...n.children] : [n]);
   const frames = [], slowAt = [], times = [], jumpsAt = [], samples = [], prepends = [], recreated = [];
   let pendingExpected = 0, anchor = null, anchorY = 0, last = 0, start = performance.now(), expected = 0, topWait = 0, topSince = null, stopped = false, lastTop = box.scrollTop;
-  let height = box.scrollHeight, firstRow = rows()[0], known = new WeakSet(rows());
+  let pagesSeen = 0, height = box.scrollHeight, firstRow = rows()[0], known = new WeakSet(rows());
   const more = () => !!box.querySelector('.ws-earlier');
   const pick = () => {
     const top = box.getBoundingClientRect().top;
@@ -30,7 +32,10 @@ window.__climb = null;
       // Rows were put above (the reserve may have given them its room, so the feed need not grow): those not seen before are
       // the new page.
       const fresh = rows().filter(n => !known.has(n)).length;
-      if (first !== firstRow && fresh > 0) prepends.push({i: samples.length, t: Math.round(now - start), added: grown, rows: fresh, scrollTopBefore: Math.round(lastTop), scrollTopAfter: Math.round(box.scrollTop), jump: Math.round(jump * 10) / 10});
+      // A feed with a window of drawn rows slides it as the reader moves: that is not a page. A page is one the feed read.
+      const pages = (window.__earlier && window.__earlier.pages) || 0, page = !inner.querySelector('[data-follow-window]') || pages > pagesSeen;
+      pagesSeen = pages;
+      if (first !== firstRow && fresh > 0 && page) prepends.push({i: samples.length, t: Math.round(now - start), added: grown, rows: fresh, scrollTopBefore: Math.round(lastTop), scrollTopAfter: Math.round(box.scrollTop), jump: Math.round(jump * 10) / 10});
       for (const n of rows()) known.add(n);
       firstRow = first;
     }
@@ -76,7 +81,7 @@ window.__climb = null;
     window.__climb = {mode, ms: Math.round(performance.now() - start), frames: frames.length, p50: q(.5), p95: q(.95), max: Math.round(Math.max(0, ...frames)),
       over32: frames.filter(f => f > 32).length, over50: frames.filter(f => f > 50).length, slow: frames.filter(f => f > 32).map(Math.round).slice(0, 20),
       maxJump: Math.max(0, ...jumps), stalls: prepends.filter(p => p.stall).length, jumpsOver1: jumps.filter(j => j > 1).length, prepends, jumpsAt, slowAt: slowAt.slice(0, 30), recreated: recreated.length, topWaitMs: Math.round(topWait),
-      reachedStart: !more(), rows: rows().length, relayoutMs: Math.round([...relayout].sort((a, b) => a - b)[3] * 10) / 10, scrollTop: Math.round(box.scrollTop), scrollHeight: box.scrollHeight};
+      reachedStart: !more(), pages: (window.__earlier && window.__earlier.pages) || 0, rows: rows().length, relayoutMs: Math.round([...relayout].sort((a, b) => a - b)[3] * 10) / 10, scrollTop: Math.round(box.scrollTop), scrollHeight: box.scrollHeight};
   };
   requestAnimationFrame(frame);
 })();

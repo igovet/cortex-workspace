@@ -45,6 +45,8 @@ import { conversationReadOf, createFirstView, orderedConversationOf, type FirstR
 import { EdgeStrip, ReserveSkeleton, FirstViewNotice, LoadingStrip, Skeleton, unreachable } from "./skeleton";
 import { firstCard, revealDecision, revealIntent, revealKey, settleReveal } from "./reveal-intent";
 import { createEdgeApproach, nearEdge, nearEnd } from "./edge-pager";
+/** How long a boundary whose read came back empty or failed waits before it is asked for again (doubling), and how many times in a row. */
+const RETRY_MS = 700, RETRY_MOST = 4;
 import { createRowSlots, sameItems } from "./row-slots";
 import { createHistoryWindow, historyPosition, saveHistoryPosition, type HistoryPosition } from "./history-window";
 import { SideChat } from "./side-chat";
@@ -1073,7 +1075,7 @@ export function Conversation(props: {
       if (disposed || !visibleScreen() || props.hidden || !scroller?.clientHeight || props.model()?.session.historyEarlier?.state !== "available") return;
       // The brief can be tall: measure the boundary (and the reserve above it), not the distance from scrollTop to zero.
       if (!approach.decide(nearEdge(scroller, scroller.querySelector(".ws-earlier"), reserve))) return;
-      const asked = `${historyKey()}|${props.model()?.session.historyEarlier?.since}|${ids().length}`;
+      const asked = earlierKey();
       if (asked === requestedAt) return;
       requestedAt = asked;
       ws.store.loadEarlierHistory(m().view.id, ws.panels.showAllTools);
@@ -1092,13 +1094,48 @@ export function Conversation(props: {
       const later = props.model()?.session.historyLater;
       if (disposed || !visibleScreen() || props.hidden || !scroller?.clientHeight || later?.state !== "available") return;
       if (!nearEnd(scroller, scroller.querySelector(".ws-later"))) return;
-      const asked = `${historyKey()}|${later.until}|${ids().length}`;
+      const asked = laterKey();
       if (asked === laterAsked) return;
       laterAsked = asked;
       ws.store.loadLaterHistory(m().view.id, follow.following());
     });
   };
-  onCleanup(() => { disposed = true; });
+  /** A read that ends without anything new on screen leaves its boundary as it was, and "one read per boundary and set of rows
+   *  shown" (`requestedAt`, `laterAsked`) then never asks for it again: the read can be dropped without a word when the
+   *  conversation changes under it (a new snapshot, a refreshed history), or fail for a moment. Without this the reader had
+   *  to press Show earlier / Show newer / Retry. A boundary whose read came back with nothing, or failed, is asked for again
+   *  after a pause that grows (`RETRY_MS`), up to `RETRY_MOST` times in a row, and only while the reader is still within reach
+   *  of it; rows arriving (progress) start the count again. */
+  const retries = { earlier: 0, later: 0 };
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const retryWhen = (side: "earlier" | "later", state: Accessor<string | undefined>, key: () => string, asked: () => string, forget: () => void, check: () => void, read: () => void, near: () => boolean) => {
+    let was: string | undefined, at = "", timer: ReturnType<typeof setTimeout> | undefined;
+    createEffect(() => {
+      const now = state(), here = key();
+      const ended = was === "loading" && (now === "available" || now === "failed");
+      was = now;
+      if (now === undefined) { retries[side] = 0; clearTimeout(timer); return; }
+      // Rows arrived since the last read began: progress.
+      if (at !== "" && here !== at) retries[side] = 0;
+      if (!ended || retries[side] >= RETRY_MOST) return;
+      at = here;
+      const wait = RETRY_MS * 2 ** retries[side]++;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (disposed || !visibleScreen() || props.hidden || state() !== now || key() !== here || !near()) return;
+        if (now === "available") { if (asked() === here) forget(); check(); } else read();
+      }, wait);
+      timers.push(timer);
+    });
+  };
+  const earlierState = () => props.model()?.session.historyEarlier?.state, laterState = () => props.model()?.session.historyLater?.state;
+  const earlierKey = () => `${historyKey()}|${props.model()?.session.historyEarlier?.since}|${ids().length}`;
+  const laterKey = () => `${historyKey()}|${props.model()?.session.historyLater?.until}|${ids().length}`;
+  retryWhen("earlier", earlierState, earlierKey, () => requestedAt, () => { requestedAt = ""; }, () => checkEarlier(), () => ws.store.loadEarlierHistory(m().view.id, ws.panels.showAllTools),
+    () => !!scroller && nearEdge(scroller, scroller.querySelector(".ws-earlier"), reserve));
+  retryWhen("later", laterState, laterKey, () => laterAsked, () => { laterAsked = ""; }, () => checkLater(), () => ws.store.loadLaterHistory(m().view.id, false),
+    () => !!scroller && nearEnd(scroller, scroller.querySelector(".ws-later")));
+  onCleanup(() => { disposed = true; for (const t of timers) clearTimeout(t); });
   // The first-read gate applies to the runtime feed, not to the sprint's already available content.
   const first = createTaskFirstView(ws, props.model, "conversation", model => conversationReads(ws, model));
   const attested = () => {
