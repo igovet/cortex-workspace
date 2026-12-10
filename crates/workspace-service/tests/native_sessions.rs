@@ -1455,7 +1455,7 @@ async fn document_tools_through_engine_and_relay() {
         "tools_discover",
         json!({"name":"read_report"}),
         json!({"/result/structuredContent/tool/name":"read_report",
-            "/result/structuredContent/tool/inputSchema/properties/limit/maximum":4000}),
+            "/result/structuredContent/tool/inputSchema/properties/limit/maximum":cortex_core::store::documents::REPORT_PAGE_CHARS}),
         "end_turn",
     )
     .await;
