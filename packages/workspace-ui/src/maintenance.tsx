@@ -1,7 +1,7 @@
 import { LoadingBar } from "./skeleton";
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { useWs } from "./ctx";
-import { Srow } from "./settings-kit";
+import { RowError, Srow, Val } from "./settings-kit";
 
 type Status = { notes?: string; id?: string; phase?: string; message?: string; version?: string; current?: string; bytes?: number; destination?: string; rollback?: boolean; privilegePrompt?: boolean };
 const terminal = (s: Status) => ["done", "failed", "cancelled", "ready", "unknown"].includes(s.phase ?? "");
@@ -50,7 +50,9 @@ export function Updates() {
   const [consent, setConsent] = createSignal(false);
   const [source, setSource] = createSignal<string>();
   onMount(() => { try { setSource(localStorage.getItem("cw.update.source") ?? undefined); } catch { /* unavailable storage */ } });
-  onMount(() => { void job.call({action:"update.status"}).then(setChannel, () => job.setError("Update status is unavailable.")); });
+  const [channelState, setChannelState] = createSignal<"loading" | "ready" | "failed">("loading");
+  const readChannel = () => { setChannelState("loading"); void job.call({action:"update.status"}).then(next => { setChannel(next); setChannelState("ready"); }, () => setChannelState("failed")); };
+  onMount(readChannel);
   const check = async () => {
     setChecking(true); job.setError(""); setConsent(false);
     try { setCandidate(await job.call({action:"update.check"})); }
@@ -70,8 +72,10 @@ export function Updates() {
       <p class="set-lead">Release packages update only after your consent and the system privilege prompt. Dev builds are separate.</p>
     </div></header>
     <div class="surface">
-      <Srow t="Channel" d={channel().message ?? <LoadingBar label="Reading installed channel…" />}><span>{channel().phase === "dev" ? "Dev" : channel().phase ? "Release" : ""}</span></Srow>
-      <Show when={channel().current}><Srow t="Installed version" d="Reported by the Debian package manager."><span class="mono">{channel().current}</span></Srow></Show>
+      <Srow t="Channel" d={channelState() === "failed" ? <RowError>Update status is unavailable.</RowError> : channelState() === "loading" ? <LoadingBar label="Reading installed channel…" /> : channel().message ?? "Release packages and Dev builds update separately."}>
+        <Show when={channelState() === "failed"} fallback={<Val>{channel().phase === "dev" ? "Dev" : channel().phase ? "Release" : ""}</Val>}><button class="btn btn-line" onClick={readChannel}>Retry</button></Show>
+      </Srow>
+      <Show when={channel().current}><Srow t="Installed version" d="Reported by the Debian package manager."><Val mono>{channel().current}</Val></Srow></Show>
       <Show when={channel().phase === "idle"}>
         <Srow t="GitHub releases" d={candidate().message ?? "Stable releases only. Downgrades are refused."}><button class="btn btn-line" disabled={checking() || job.busy()} onClick={() => void check()}>{checking() ? "Checking…" : "Check for updates"}</button></Srow>
         <Show when={candidate().phase === "available"}><Srow t={`Version ${candidate().version}`} d="Download first; verify its exact archive and published SHA-256 before installing."><button class="btn btn-line" disabled={job.busy()} onClick={() => { setSource(undefined); try { localStorage.removeItem("cw.update.source"); } catch { /* unavailable storage */ } void job.start({kind:"download"}); }}>Download and verify</button></Srow></Show>
@@ -79,11 +83,12 @@ export function Updates() {
       </Show>
     </div>
     <Show when={candidate().notes}><div class="surface ws-pad" style={{"white-space":"pre-wrap"}}>{candidate().notes}</div></Show>
-    <Show when={job.status().id}>
-      <p role="status">{job.status().message} {job.status().bytes ? `${Math.round(job.status().bytes! / 1024 / 1024)} MiB received` : ""}</p>
-      <button class="btn btn-line" onClick={job.read}>Recheck operation</button>
-      <Show when={job.busy() && job.status().phase === "downloading"}><button class="btn" onClick={() => void job.cancel().catch(() => job.setError("Cancellation could not be confirmed. Recheck."))}>Cancel download</button></Show>
-    </Show>
+    <Show when={job.status().id}><div class="surface">
+      <Srow t="Operation" d={<span role="status">{job.status().message} {job.status().bytes ? `${Math.round(job.status().bytes! / 1024 / 1024)} MiB received` : ""}</span>}>
+        <button class="btn btn-line" onClick={job.read}>Recheck operation</button>
+        <Show when={job.busy() && job.status().phase === "downloading"}><button class="btn" onClick={() => void job.cancel().catch(() => job.setError("Cancellation could not be confirmed. Recheck."))}>Cancel download</button></Show>
+      </Srow>
+    </div></Show>
     <Show when={job.status().phase === "ready" || (source() && ["done","failed"].includes(job.status().phase ?? ""))}>
       <label class="ws-check"><input type="checkbox" checked={consent()} onChange={e => setConsent(e.currentTarget.checked)} />I consent to changing the installed release package. Active work should be stopped first.</label>
       <Show when={job.status().phase === "ready"}><button class="btn btn-primary" disabled={!consent() || !channel().privilegePrompt} onClick={() => install()}>Install with system prompt</button></Show>

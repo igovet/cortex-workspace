@@ -20,6 +20,12 @@ export function Srow(props: { t: JSX.Element; d?: JSX.Element; r?: JSX.Element; 
     <span class="ctl">{props.children}</span>
   </div>;
 }
+/** A value a row shows without a control to change it: one baseline and height with the controls beside it. */
+export const Val = (props: { children: JSX.Element; mono?: boolean }) => <span class={props.mono ? "ws-val mono" : "ws-val"}>{props.children}</span>;
+/** The one place a row says it could not read its state: the words, never a bare line below the surface. Pair it with a Retry in the control. */
+export const RowError = (props: { children: JSX.Element }) => <span class="err" role="alert">{props.children}</span>;
+/** A page's trailing small print, grouped under one heading instead of loose paragraphs. */
+export const Notes = (props: { children: JSX.Element }) => <section class="ws-notes" aria-label="Notes"><h2 class="ws-notes-t">Notes</h2><div class="ws-notes-b">{props.children}</div></section>;
 /** A recommendation for a whole group, under its heading. */
 export const Rec = (props: { children: JSX.Element }) => <p class="set-rec">Recommended: {props.children}</p>;
 
@@ -53,7 +59,7 @@ export function Seg<T extends string>(props: { label: string; value: T; options:
 export function Sw(props: { label: string; checked: boolean; onChange: (on: boolean) => void; disabled?: string }) {
   const checked = createMemo(() => props.checked);
   return <><span class="sw">
-    <input type="checkbox" aria-label={props.label} checked={checked()} disabled={!!props.disabled} onChange={e => { const on = e.currentTarget.checked; e.currentTarget.checked = checked(); props.onChange(on); }} /><i></i>
+    <input type="checkbox" aria-label={props.label} checked={checked()} disabled={!!props.disabled} aria-disabled={props.disabled ? "true" : undefined} data-why={props.disabled} onChange={e => { const on = e.currentTarget.checked; e.currentTarget.checked = checked(); props.onChange(on); }} /><i></i>
   </span><Show when={props.disabled}>{why => <span class="ws-why">{why()}</span>}</Show></>;
 }
 /** The same presentation choice is available before and after the phone connects to a machine. */
@@ -109,12 +115,12 @@ export const Err = (props: { problems: Problem[]; path: string }) => <Show when=
 export const Lock = (props: { text?: string }) => <span class="lock"><I n="lock" s={12} />{props.text ?? "Built in"}</span>;
 export function Chk(props: { label: string; checked: boolean; onChange: (on: boolean) => void; disabled?: string; title?: string; data?: string }) {
   const checked = createMemo(() => props.checked);
-  return <><input type="checkbox" class="chk" aria-label={props.label} checked={checked()} disabled={!!props.disabled} data-cell={props.data} onChange={e => { const on = e.currentTarget.checked; e.currentTarget.checked = checked(); props.onChange(on); }} /><Show when={props.disabled}>{why => <span class="ws-why">{why()}</span>}</Show></>;
+  return <><input type="checkbox" class="chk" aria-label={props.label} checked={checked()} disabled={!!props.disabled} aria-disabled={props.disabled ? "true" : undefined} data-why={props.disabled} data-cell={props.data} onChange={e => { const on = e.currentTarget.checked; e.currentTarget.checked = checked(); props.onChange(on); }} /><Show when={props.disabled}>{why => <span class="ws-why">{why()}</span>}</Show></>;
 }
 
 /** A whole number or nothing: empty is its own value here, so it is never shown as a zero. */
 export function NumField(props: { label: string; value: number | null; onChange: (n: number | null) => void; disabled?: string; placeholder?: string }) {
-  return <><input class="inp ws-num tnum" inputmode="numeric" aria-label={props.label} placeholder={props.placeholder} value={props.value ?? ""} disabled={!!props.disabled}
+  return <><input class="inp ws-num tnum" inputmode="numeric" aria-label={props.label} placeholder={props.placeholder} value={props.value ?? ""} disabled={!!props.disabled} aria-disabled={props.disabled ? "true" : undefined} data-why={props.disabled}
     onInput={e => { const t = e.currentTarget.value.trim(); props.onChange(t === "" ? null : Number(t)); }} /><Show when={props.disabled}>{why => <span class="ws-why">{why()}</span>}</Show></>;
 }
 /** Short free values: type and press Enter. */
