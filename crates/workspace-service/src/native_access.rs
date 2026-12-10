@@ -214,6 +214,8 @@ async fn monitor_outside_command(
         .to_owned();
     let actor = credential.channel_id;
     if launched {
+        // Keep the cause: a lost monitor used to drop it, which hid why a command outlived its attempt.
+        eprintln!("cortex: outside command monitor of {key} ended early: {}", error.code());
         // The monitor failed but the process may still run: stop it and settle its receipt.
         let _ = crate::native_command_handles::conclude_after_monitor_loss(
             &executor, &task, &actor, &key,
