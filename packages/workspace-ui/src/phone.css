@@ -2,9 +2,12 @@
    Phone sizes: buttons 40 px; icon buttons, rows, menu items, and inputs 44 px. */
 
 /* The page is as tall as what the on-screen keyboard leaves (--ws-vh from visualViewport), inside the system bars. */
-html[data-shell="phone"] { --phone-drawer-width: 90%; --titlebar-h: 56px; --ctl-h: 40px; --ctl-h-dlg: 40px; --toolbar-h: 52px; --toolbar-h-sm: 44px; --bar-h: 56px; --bar-h-dlg: 60px; --bar-h-card: 48px; --section-h: 40px; --strip-min: 44px; }
+html[data-shell="phone"] { --phone-drawer-width: min(360px, 85%); --titlebar-h: 56px; --ctl-h: 40px; --ctl-h-dlg: 40px; --toolbar-h: 52px; --toolbar-h-sm: 44px; --bar-h: 56px; --bar-h-dlg: 60px; --bar-h-card: 48px; --section-h: 40px; --strip-min: 44px; }
+/* The phone's type scale: smaller than the desktop's, since the screen is read at arm's length and the shell applies the system font size
+   itself (the WebView's text zoom, set by the app). Line heights are tighter for lists. */
+html[data-shell="phone"] { --t-cap: 11.5px; --t-sec: 12.5px; --t-ui: 13.5px; --t-content: 14.5px; --t-reading: 15px; --t-row-title: 14.5px; --t-detail: 13px; --t-subheading: 17px; --t-page-title: 19px; --lh-ui: 1.4; --lh-prose: 1.5; -webkit-tap-highlight-color: transparent; }
 html[data-shell="phone"], html[data-shell="phone"] body { height: var(--ws-vh, 100%); }
-html[data-shell="phone"] body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); box-sizing: border-box; overscroll-behavior: none; }
+html[data-shell="phone"] body { padding: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left); box-sizing: border-box; overscroll-behavior: none; }
 html[data-shell="phone"] #root { height: 100%; }
 
 /* A finger scrolls the content itself, so no scrollbar is drawn and none takes room. The lists and pages were laid out with
@@ -24,10 +27,23 @@ html[data-shell="phone"] .ws-phonebar-a { display: flex; align-items: center; ga
 html[data-shell="phone"] .workspace { grid-template-columns: minmax(0, 1fr); }
 html[data-shell="phone"] .workspace > .sidebar { display: none; }
 
-/* Shared narrow navigation: leave a tappable strip of backdrop even on a phone. */
-.ws-drawer-layer { position: fixed; inset: 0; z-index: 40; }
-.ws-drawer-layer > .ws-scrim { position: absolute; inset: 0; width: 100%; height: 100%; background: var(--scrim, rgba(0, 0, 0, .32)); }
-.ws-drawer-layer > .ws-drawer { position: absolute; inset: 0 auto 0 0; width: min(360px, calc(100% - 44px)); display: flex; flex-direction: column; box-sizing: border-box; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left); background: var(--bg-sidebar); }
+/* Shared narrow navigation. The drawer's progress `--dp` (0 shut, 1 open) comes from its state (`data-state`) or, while a finger drags it,
+   from drawer-gesture.ts as an inline value; the panel's translation and the scrim's opacity are both derived from it, so a drag, a tap
+   and Back all move the same two properties (transform and opacity). A strip of backdrop stays tappable even on a phone. */
+.ws-drawer-layer { position: fixed; inset: 0; z-index: 40; --dp: 0; }
+.ws-drawer-layer[data-state="open"] { --dp: 1; }
+.ws-drawer-layer > .ws-scrim { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--scrim, rgba(0, 0, 0, .5)); opacity: var(--dp); }
+.ws-drawer-layer > .ws-drawer { position: absolute; inset: 0 auto 0 0; width: min(360px, 85%); display: flex; flex-direction: column; box-sizing: border-box; padding: var(--inset-top) 0 var(--inset-bottom) var(--inset-left); background: var(--bg-sidebar); border-radius: 0 16px 16px 0; box-shadow: var(--elev-3); transform: translateX(calc((var(--dp) - 1) * 100%)); will-change: transform; overscroll-behavior: contain; }
+.ws-drawer-layer[data-state="closed"]:not([data-dragging]) > .ws-drawer { box-shadow: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .ws-drawer-layer > .ws-drawer { transition: transform var(--motion-slow) var(--ease-emph-out), box-shadow var(--motion-slow) var(--ease-emph-out); }
+  .ws-drawer-layer > .ws-scrim { transition: opacity var(--motion-slow) var(--ease-emph-out); }
+  /* A shut drawer leaves a little faster than it comes, and without the lift of an opening one. */
+  .ws-drawer-layer[data-state="closed"] > .ws-drawer { transition-duration: var(--motion-base); transition-timing-function: var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15)); }
+  .ws-drawer-layer[data-state="closed"] > .ws-scrim { transition-duration: var(--motion-base); transition-timing-function: var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15)); }
+  /* Under a finger there is no easing at all: the panel is where the finger put it. */
+  .ws-drawer-layer[data-dragging] > :is(.ws-drawer, .ws-scrim) { transition: none; }
+}
 .ws-drawer-h { display: flex; align-items: center; gap: 4px; flex: none; box-sizing: border-box; height: var(--titlebar-h); padding: 0 8px 0 4px; border-bottom: 1px solid var(--line); }
 .ws-drawer .sb-scroll { overflow-x: hidden; }
 .ws-drawer .ws-resize { display: none; }
@@ -50,7 +66,9 @@ html[data-shell="phone"] .task-row { height: 40px; font-size: 14px; }
 html[data-shell="phone"] .sb-new { width: 8px; height: 8px; }
 html[data-shell="phone"] .inp, html[data-shell="phone"] select { height: 44px; font-size: 15px; }
 html[data-shell="phone"] textarea { font-size: 15px; }
-html[data-shell="phone"] .mi { min-height: 44px; font-size: 15px; }
+html[data-shell="phone"] .mi { min-height: 48px; font-size: 15px; gap: 14px; }
+/* Every menu icon is one size and one place, whatever size its caller drew it at. */
+html[data-shell="phone"] .mi > .i { width: 20px; height: 20px; flex: none; }
 html[data-shell="phone"] .seg > * { height: 36px; padding: 0 12px; font-size: 14px; }
 html[data-shell="phone"] .opt { min-height: 48px; }
 html[data-shell="phone"] .srow, html[data-shell="phone"] .need3, html[data-shell="phone"] .prow { min-height: 48px; }
@@ -66,23 +84,28 @@ html[data-shell="phone"] .sb-h { height: 40px; }
    push such a sheet sideways off the screen, so it is switched off here. */
 html:is([data-shell="phone"], [data-sheet-ui]) {
   --sheet-shadow: 0 -8px 24px rgba(0, 0, 0, .35);
+  /* A sheet dragged above its place (or sprung past it) would lift off the screen's bottom edge. A copy of its own fill, drawn
+     below it as a shadow (which its own overflow never clips), keeps that edge closed whatever the drag or the spring does. */
+  --sheet-fill-shadow: 0 240px 0 240px var(--sheet-fill, var(--bg-raised));
 }
 html[data-theme="light"]:is([data-shell="phone"], [data-sheet-ui]) { --sheet-shadow: 0 -8px 24px rgba(30, 29, 26, .14); }
-html:is([data-shell="phone"], [data-sheet-ui]) [popover]:popover-open { position: fixed; inset: auto 0 var(--sheet-kb, 0px) 0 !important; translate: none !important; width: auto !important; max-width: none !important; max-height: min(70vh, calc(var(--ws-vh, 100dvh) - var(--sheet-kb, 0px) - 24px)); margin: 0; padding-bottom: calc(8px + env(safe-area-inset-bottom)); border-radius: 16px 16px 0 0; overflow-y: auto; overscroll-behavior: contain; box-shadow: var(--sheet-shadow); transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); }
+html:is([data-shell="phone"], [data-sheet-ui]) [popover]:popover-open { position: fixed; inset: auto 0 var(--sheet-kb, 0px) 0 !important; translate: none !important; width: auto !important; max-width: none !important; max-height: min(70vh, calc(var(--ws-vh, 100dvh) - var(--sheet-kb, 0px) - 24px)); margin: 0; padding-bottom: calc(8px + var(--inset-bottom)); border-radius: 20px 20px 0 0; overflow-y: auto; overscroll-behavior: contain; box-shadow: var(--sheet-shadow), var(--sheet-fill-shadow); transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); }
 html:is([data-shell="phone"], [data-sheet-ui]) dialog.dlg {
   box-sizing: border-box;
-  width: calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right));
+  width: calc(100% - var(--inset-left) - var(--inset-right));
   max-width: none;
-  max-height: calc(var(--ws-vh, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - var(--sheet-kb, 0px) - 24px);
-  margin: auto env(safe-area-inset-right) calc(env(safe-area-inset-bottom) + var(--sheet-kb, 0px)) env(safe-area-inset-left);
-  border-radius: 16px 16px 0 0;
-  box-shadow: var(--sheet-shadow);
+  max-height: calc(var(--ws-vh, 100dvh) - var(--inset-top) - var(--inset-bottom) - var(--sheet-kb, 0px) - 24px);
+  margin: auto var(--inset-right) var(--sheet-kb, 0px) var(--inset-left);
+  padding-bottom: var(--inset-bottom);
+  border-radius: 20px 20px 0 0;
+  box-shadow: var(--sheet-shadow), var(--sheet-fill-shadow);
 }
 html:is([data-shell="phone"], [data-sheet-ui]) dialog.dlg[open] { transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); }
 /* The drag handle: a 36 x 4 bar with a 22 px grab zone, drawn above the first row and never scrolling away. */
 html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open])::before,
-.ph-sheet::before, .sidechat-sheet::before { content: ""; display: block; flex: none; position: sticky; top: 0; z-index: 1; width: 36px; height: 4px; margin: 10px auto 8px; border-radius: 2px; background: var(--line-strong); }
-.ph-sheet, .sidechat-sheet { transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); box-shadow: var(--sheet-shadow, 0 -8px 24px rgba(0, 0, 0, .35)); overscroll-behavior: contain; }
+.ph-sheet::before, .sidechat-sheet::before { content: ""; display: block; flex: none; position: sticky; top: 0; z-index: 1; width: 32px; height: 4px; margin: 8px auto 8px; border-radius: 2px; background: var(--line-strong); }
+.ph-sheet, .sidechat-sheet { --sheet-fill: var(--bg-canvas); transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); box-shadow: var(--sheet-shadow, 0 -8px 24px rgba(0, 0, 0, .35)), var(--sheet-fill-shadow, 0 240px 0 240px var(--bg-canvas)); overscroll-behavior: contain; }
+.sidechat-sheet { --sheet-fill: var(--bg-raised); }
 .ph-sheet:focus, .sidechat-sheet:focus { outline: none; }
 .ph-sheet-layer .ws-scrim, .sidechat-sheet-scrim { opacity: calc(1 - var(--sheet-progress, 0)); }
 @media (prefers-reduced-motion: no-preference) {
@@ -90,31 +113,31 @@ html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialo
      browser without discrete transitions keeps the plain transform transition (the first declaration) and shows or hides at once. */
   html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg) {
     transform: translateY(100%);
-    transition: transform var(--motion-base, 200ms) cubic-bezier(.4, 0, 1, 1);
-    transition: transform var(--motion-base, 200ms) cubic-bezier(.4, 0, 1, 1), overlay var(--motion-base, 200ms) allow-discrete, display var(--motion-base, 200ms) allow-discrete;
+    transition: transform var(--motion-base, 200ms) var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15));
+    transition: transform var(--motion-base, 200ms) var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15)), overlay var(--motion-base, 200ms) allow-discrete, display var(--motion-base, 200ms) allow-discrete;
   }
   html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open]) {
-    transition: transform var(--motion-slow, 280ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1));
-    transition: transform var(--motion-slow, 280ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)), overlay var(--motion-slow, 280ms) allow-discrete, display var(--motion-slow, 280ms) allow-discrete;
+    transition: transform var(--motion-slow, 280ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1));
+    transition: transform var(--motion-slow, 280ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)), overlay var(--motion-slow, 280ms) allow-discrete, display var(--motion-slow, 280ms) allow-discrete;
   }
   @starting-style {
     html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open]) { transform: translateY(100%); }
   }
   html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)[data-sheet-dragging] { transition: none; }
-  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)[data-sheet-leaving] { transition: transform var(--motion-base, 200ms) cubic-bezier(.4, 0, 1, 1); }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)[data-sheet-leaving] { transition: transform var(--motion-base, 200ms) var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15)); }
   html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)::backdrop {
     opacity: calc(1 - var(--sheet-progress, 0));
-    transition: opacity var(--motion-base, 200ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)), overlay var(--motion-base, 200ms) allow-discrete, display var(--motion-base, 200ms) allow-discrete;
+    transition: opacity var(--motion-base, 200ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)), overlay var(--motion-base, 200ms) allow-discrete, display var(--motion-base, 200ms) allow-discrete;
   }
   html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)[data-sheet-dragging]::backdrop { transition: none; }
   @starting-style {
     html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open])::backdrop { opacity: 0; }
   }
   /* Panels that exist only while open come in by keyframes: their leave is the gesture's slide (a swipe, a scrim tap, Escape). */
-  .ph-sheet, .sidechat-sheet { transition: transform var(--motion-slow, 280ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)); animation: cw-sheet-in var(--motion-slow, 280ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)); }
+  .ph-sheet, .sidechat-sheet { transition: transform var(--motion-slow, 280ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)); animation: cw-sheet-in var(--motion-slow, 280ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)); }
   .ph-sheet[data-sheet-dragging], .sidechat-sheet[data-sheet-dragging] { transition: none; }
-  .ph-sheet[data-sheet-leaving], .sidechat-sheet[data-sheet-leaving] { transition: transform var(--motion-base, 200ms) cubic-bezier(.4, 0, 1, 1); }
-  .ph-sheet-layer .ws-scrim, .sidechat-sheet-scrim { animation: cw-sheet-fade var(--motion-base, 200ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)); transition: opacity var(--motion-base, 200ms) var(--ease-out, cubic-bezier(.2, .8, .2, 1)); }
+  .ph-sheet[data-sheet-leaving], .sidechat-sheet[data-sheet-leaving] { transition: transform var(--motion-base, 200ms) var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15)); }
+  .ph-sheet-layer .ws-scrim, .sidechat-sheet-scrim { animation: cw-sheet-fade var(--motion-base, 200ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)); transition: opacity var(--motion-base, 200ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)); }
   .ph-sheet-layer .ws-scrim:has(+ [data-sheet-dragging]), .sidechat-sheet-scrim:has(+ [data-sheet-dragging]) { transition: none; }
 }
 html:is([data-shell="phone"], [data-sheet-ui]) .ws-worker-pop .wp-h { top: 22px; }
@@ -129,7 +152,7 @@ html[data-shell="phone"] .ws-phone-conn { min-height: 44px; }
 /* The phone app's own root adds no box: the workspace inside it is laid out by the page grid (#root), as on the desktop. */
 .ph-app { display: contents; }
 /* The phone's own screens: first run, pairing, machines and the phone's settings. */
-.ph-screen { position: fixed; inset: 0; z-index: 30; display: flex; flex-direction: column; height: var(--ws-vh, 100%); padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); box-sizing: border-box; background: var(--bg-canvas); color: var(--fg); }
+.ph-screen { position: fixed; inset: 0; z-index: 30; display: flex; flex-direction: column; height: var(--ws-vh, 100%); padding: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left); box-sizing: border-box; background: var(--bg-canvas); color: var(--fg); }
 .ph-bar { display: flex; align-items: center; gap: 4px; flex: none; height: 52px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--line); }
 .ph-bar-t { flex: 1 1 auto; min-width: 0; padding-left: 4px; font-size: 16px; font-weight: 500; }
 .ph-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 14px; padding: 20px 16px; }
@@ -153,7 +176,7 @@ html[data-shell="phone"] .ws-phone-conn { min-height: 44px; }
 .ph-h { display: flex; align-items: center; justify-content: space-between; height: 32px; font-size: var(--t-cap); color: var(--fg-3); }
 .ph-sheet-layer { position: fixed; inset: 0; z-index: 45; }
 .ph-sheet-layer .ws-scrim { position: absolute; inset: 0; width: 100%; height: 100%; background: var(--scrim, rgba(0, 0, 0, .32)); }
-.ph-sheet { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 4px; max-height: 80%; overflow-y: auto; padding: 8px 0 calc(16px + env(safe-area-inset-bottom)); border-radius: 16px 16px 0 0; background: var(--bg-canvas); }
+.ph-sheet { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 4px; max-height: 80%; overflow-y: auto; padding: 8px 0 calc(16px + var(--inset-bottom)); border-radius: 20px 20px 0 0; background: var(--bg-canvas); }
 .ph-sheet .ph-row { border-bottom: 0; padding: 6px 16px; }
 .ph-sheet .ph-row[aria-current="true"] { background: var(--bg-selected); }
 .ph-sheet .ph-foot { padding-bottom: 0; }

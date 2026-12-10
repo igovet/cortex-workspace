@@ -17,6 +17,7 @@ import { dropHover } from "./touch";
 import { Workspace } from "./workspace";
 import { createStreamingTextPreference } from "./prefs";
 import { setHapticsPort } from "./haptics";
+import { syncSystemBars } from "./system-bars";
 import { HapticsSetting, StreamingTextSetting } from "./settings-kit";
 import "./phone.css";
 
@@ -64,6 +65,7 @@ const Screen = (props: { label: string; children: JSX.Element }) => <section cla
 export function PhoneApp(props: PhoneAppProps) {
   const shell = props.shell;
   const theme = createTheme();
+  onCleanup(syncSystemBars());
   const streamingText = createStreamingTextPreference();
   setHapticsPort(shell.haptics ?? null);
   onCleanup(() => setHapticsPort(null));

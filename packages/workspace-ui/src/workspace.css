@@ -347,7 +347,7 @@ dialog.ws-attachment-overlay {
 .ws-att-big { display: block; width: auto; height: auto; max-width: 100%; max-height: 100%; user-select: none; }
 .ws-attachment-document {
   align-self: stretch; display: flex; flex-direction: column; min-height: 0; min-width: 0;
-  gap: 8px; width: min(100% - 24px, 1120px); margin-block: max(64px, calc(env(safe-area-inset-top) + 52px)) max(64px, calc(env(safe-area-inset-bottom) + 52px));
+  gap: 8px; width: min(100% - 24px, 1120px); margin-block: max(64px, calc(var(--inset-top) + 52px)) max(64px, calc(var(--inset-bottom) + 52px));
   overflow: auto; overflow-wrap: anywhere;
 }
 .ws-attachment-document h2 { margin: 0; font-size: var(--t-head, 16px); }
@@ -356,10 +356,10 @@ dialog.ws-attachment-overlay {
 .ws-attachment-html { flex: 1; min-height: 0; width: 100%; border: 0; background: #fff; }
 .ws-attachment-pages { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ws-attachment-close, .ws-attachment-controls { position: absolute; color: #fff; background: #242424; border-radius: var(--r-ctl); }
-.ws-attachment-close { top: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right)); width: 42px; height: 42px; }
+.ws-attachment-close { top: max(12px, var(--inset-top)); right: max(12px, var(--inset-right)); width: 42px; height: 42px; }
 .ws-attachment-controls:empty { display: none; }
 .ws-attachment-controls {
-  bottom: max(12px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
+  bottom: max(12px, var(--inset-bottom)); left: 50%; transform: translateX(-50%);
   max-width: calc(100% - 24px); display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px; padding: 4px;
 }
 .ws-attachment-controls > :is(button, span) { color: inherit; overflow-wrap: anywhere; }
@@ -1028,7 +1028,7 @@ body[data-tab="conversation"] .task-body { grid-template-columns: minmax(0, 1fr)
 .ws-worker-pop .wp-brief-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
 @media (max-width: 900px) {
   /* border-box and no translate: the generic popover fitter would otherwise nudge a 100%-plus-border sheet off the screen edge. */
-  .ws-worker-pop { position: fixed; inset: auto 0 0 0; box-sizing: border-box; translate: none !important; width: 100%; max-width: none; max-height: 85dvh; border-width: 1px 0 0; border-radius: 16px 16px 0 0; padding-bottom: env(safe-area-inset-bottom); overscroll-behavior: contain; }
+  .ws-worker-pop { position: fixed; inset: auto 0 0 0; box-sizing: border-box; translate: none !important; width: 100%; max-width: none; max-height: 85dvh; border-width: 1px 0 0; border-radius: 16px 16px 0 0; padding-bottom: var(--inset-bottom); overscroll-behavior: contain; }
   .ws-worker-pop .wp-brief summary { min-height: 44px; }
   .ws-worker-pop::backdrop { background: rgba(0,0,0,.5); }
 }
@@ -1249,14 +1249,20 @@ button.step-t { text-align: left; font: inherit; }
 /* Needs you: the place each line comes from starts at the same point on every line. */
 .need .where { flex: 0 1 280px; }
 @container page (max-width: 560px) {
-  /* A phone-width pane reads a Needs you line in three: what kind and how long, what it asks, and where. */
-  .need-shell { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+  /* A phone-width pane reads a Needs you line as a mail client reads a message: the task's name first and largest, how long it has waited
+     at the right, and under it what it needs (a small coloured word), then where it lives. The sentence the desktop shows is left out:
+     the word says the same, and the task has the rest. */
+  .need-shell { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
   .need-shell > .ib { width: 44px; height: 44px; }
-  .need-shell > .need { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "kind age" "ask ask" "where where"; row-gap: 4px; height: auto; min-height: 44px; padding-block: 10px; }
-  .need-shell .kind { grid-area: kind; width: auto; }
-  .need-shell .age { grid-area: age; width: auto; }
-  .need-shell .ask { grid-area: ask; white-space: normal; overflow-wrap: anywhere; }
-  .need-shell .where { min-width: 0; grid-area: where; max-width: none; }
+  .need-shell > .need { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; grid-template-areas: "title title title age" "kind place branch branch"; column-gap: 8px; row-gap: 3px; align-items: center; height: auto; min-height: 64px; padding-block: 10px; }
+  .need-shell .where, .need-shell .where > .trunc { display: contents; }
+  .need-shell .w-title { grid-area: title; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-row-title); font-weight: var(--w-medium); color: var(--fg); }
+  .need-shell .w-place { grid-area: place; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-cap); color: var(--fg-3); }
+  .need-shell .w-sep { display: none; }
+  .need-shell .task-branch { grid-area: branch; min-width: 0; max-width: 16ch; font-size: var(--t-cap); color: var(--fg-3); }
+  .need-shell .kind { grid-area: kind; width: auto; font-size: var(--t-cap); font-weight: var(--w-medium); }
+  .need-shell .age { grid-area: age; width: auto; align-self: start; font-size: var(--t-cap); }
+  .need-shell .ask { display: none; }
   .home { padding-inline: 16px; }
   .home-in { grid-template-columns: minmax(0, 1fr); }
 }

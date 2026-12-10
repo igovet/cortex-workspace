@@ -20,6 +20,8 @@ function surfaceOwnsSwipe(target: Element, fingerDirection: number) {
 export function installSidebarSwipe(options: {
   side?: "left" | "right";
   mode: (target: Element) => "open" | "close" | null;
+  /** A touch that starts at this x is not this swipe's (another gesture owns that strip). */
+  skip?: (x: number) => boolean;
   commit: (mode: "open" | "close") => void;
 }) {
   const direction = (mode: "open" | "close") =>
@@ -31,7 +33,7 @@ export function installSidebarSwipe(options: {
     cancel();
     const t = e.touches[0], target = e.target;
     if (e.touches.length !== 1 || !(target instanceof Element) || selecting() || target.closest(EDITOR)) return;
-    if (t.clientX <= EDGE || t.clientX >= window.innerWidth - EDGE) return;
+    if (t.clientX <= EDGE || t.clientX >= window.innerWidth - EDGE || options.skip?.(t.clientX)) return;
     const mode = options.mode(target);
     if (!mode || surfaceOwnsSwipe(target, direction(mode))) return;
     start = { id: t.identifier, x: t.clientX, y: t.clientY, at: e.timeStamp, target, mode };

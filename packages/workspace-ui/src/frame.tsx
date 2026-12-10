@@ -1,3 +1,4 @@
+import { viewTransition } from "./view-transition";
 import { SprintBar } from "./board";
 import { PanelWidthGrip } from "./panel-width-grip";
 import { TaskBranch, taskBranch } from "./task-branch";
@@ -737,9 +738,9 @@ export function PhoneBar(props: { syncing: boolean; title: string; drawerOpen: b
   };
   const area = () => { const r = route(); return r.name === "project" && ["code", "git", "worktrees"].includes(r.view ?? ""); };
   return <header class="titlebar ws-phonebar" inert={props.drawerOpen}>
-    <button class="ib" aria-label="Menu" aria-expanded={props.drawerOpen} onClick={() => props.openDrawer()}><I n="panel-left" /></button>
-    <Show when={back()}>
-      <button class="ib" aria-label="Back" onClick={() => ws.router.back()}><I n="arrow-left" /></button>
+    {/* A screen below the top shows Back in the menu's place (the menu is one swipe from the left edge); a top screen shows the menu. */}
+    <Show when={back()} fallback={<button class="ib" aria-label="Menu" aria-expanded={props.drawerOpen} onClick={() => props.openDrawer()}><I n="panel-left" /></button>}>
+      <button class="ib" aria-label="Back" onClick={() => viewTransition(() => ws.router.back(), "back")}><I n="arrow-left" /></button>
     </Show>
     <span class="ws-phonebar-t work-phone-title"><span class="trunc">{props.title}</span><Show when={taskProgress()}>{phase => <span class="cap muted trunc" classList={{ "work-phone-attention": !!decision() }}>{phase()}</span>}</Show></span>
     <span class="ws-phone-sync" role="status"><Show when={props.syncing}><I n="loader" s={14} class="spin" /><span class="ws-sr">Updating confirmed state…</span></Show></span>

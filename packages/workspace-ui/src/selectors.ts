@@ -718,12 +718,12 @@ export function sideWord(view: TaskView): string {
   return view.project.hasGit === false || sameBranch(view.task, view.target) ? "Finish" : "Merge";
 }
 
-export type Decision = { key: string; kind: string; icon: string; tone: string; ask: string; where: string; view: TaskView | null; project: Project; sprintId: string | null; at: number | null };
+export type Decision = { key: string; kind: string; icon: string; tone: string; ask: string; where: string; /** `where` in its two parts, for a layout that leads with the title. */ title?: string; place?: string; view: TaskView | null; project: Project; sprintId: string | null; at: number | null };
 /** Inbox covers every machine, so a remote one names itself. */
 const placed = (machine: Machine, text: string) => machine.kind === "local" ? text : `${machine.name} / ${text}`;
 export function decisionOf(view: TaskView): Decision {
   const { task } = view, issue = task.issue ?? "";
-  const base = { key: `task:${view.id}`, where: placed(view.machine, `${view.project.name} / ${task.title}`), view, project: view.project, sprintId: null, at: view.at };
+  const base = { key: `task:${view.id}`, where: placed(view.machine, `${view.project.name} / ${task.title}`), title: task.title, place: placed(view.machine, view.project.name), view, project: view.project, sprintId: null, at: view.at };
   if (view.ownerDecision) return { ...base, kind: view.ownerDecision.kind === "permission" ? "Permission" : "Question",
     icon: view.fact.icon ?? "question", tone: "st-warn", ask: view.ownerDecision.text };
   const hold = ownerHold(view);
@@ -744,7 +744,7 @@ export function decisionOf(view: TaskView): Decision {
 export function attentionOf(view: TaskView): Decision {
   if (view.column === "needs") return decisionOf(view);
   const { task } = view;
-  const base = { key: `task:${view.id}`, where: placed(view.machine, `${view.project.name} / ${task.title}`), view, project: view.project, sprintId: null, at: view.at };
+  const base = { key: `task:${view.id}`, where: placed(view.machine, `${view.project.name} / ${task.title}`), title: task.title, place: placed(view.machine, view.project.name), view, project: view.project, sprintId: null, at: view.at };
   if (view.ownerIntegration) return { ...base, kind: "Finish", icon: "merge", tone: "st-warn", ask: humanStatus(view.ownerIntegration.reason) };
   if (view.column === "review") {
     if (task.result && task.workspaceDigest !== task.result.digest) return { ...base, kind: "Review", icon: "alert", tone: "st-warn", ask: "The result is stale: the workspace changed after it" };
@@ -786,7 +786,7 @@ export function inboxItems(index: WorkspaceIndex): Decision[] {
   const planning = index.state.sprints.filter(s => !s.archivedAt).flatMap((sprint): Decision[] => {
     const summary = index.summaries.get(sprint.projectId);
     if (!summary || !connected(summary.machine)) return [];
-    const row = { key: `sprint:${sprint.id}`, where: placed(summary.machine, `${summary.project.name} / ${sprintTitle(sprint)}`), view: null, project: summary.project, sprintId: sprint.id };
+    const row = { key: `sprint:${sprint.id}`, where: placed(summary.machine, `${summary.project.name} / ${sprintTitle(sprint)}`), title: sprintTitle(sprint), place: placed(summary.machine, summary.project.name), view: null, project: summary.project, sprintId: sprint.id };
     const failure = planningFailureDetails(sprint);
     if (failure && failure.kind !== "owner_stopped") return [{ ...row, kind: "Planning failed", icon: "alert", tone: "st-bad", ask: failure.text, at: failure.at }];
     if (!planningNeedsOwner(index.state, sprint)) {

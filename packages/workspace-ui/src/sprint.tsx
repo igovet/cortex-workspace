@@ -1050,7 +1050,7 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
         <SprintConversation sprint={s()} taskId={planningTask()} hidden={!chatTab()} changingRequest={changingRequest}
           onUnsent={setUnsent} onOpenPlan={() => ws.go(at("plan"))} actions={<Show when={chatTab()}>{actions()}</Show>} />
       </div>
-      <Show when={chatTab()}><Show when={open() && ws.compactControls?.()}><button type="button" class="ws-right-backdrop" tabindex="-1" aria-label="Dismiss work panel" onClick={closeDetails} /></Show>{dock()}</Show>
+      <Show when={chatTab()}><Show when={open() && ws.compactControls?.()}><button type="button" class="ws-right-backdrop" data-open="" tabindex="-1" aria-label="Dismiss work panel" onClick={closeDetails} /></Show>{dock()}</Show>
       <Plan actions={<Show when={!chatTab()}>{actions()}<Show when={!fullOn()}>{controls()}</Show></Show>} sprint={s()} draft={draft()} setDraft={setDraft} reading={reading()} onRead={key => { if (key) setOpened("details"); setReading(key); }} rows={setRows}
         hidden={chatTab() || (space().replaced && details())} full={fullOn()} setFull={setFull} conv={conv}
         request={request} memory={memory} active={shown} api={setApi} live={live} surface={surface()} setSurface={setSurface} editor={editor} />

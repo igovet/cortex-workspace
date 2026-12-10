@@ -12,9 +12,13 @@ it("gives a short sheet one stop and a tall sheet an open and a half stop", () =
 });
 
 it("resists a drag above the open place and follows below it one to one", () => {
-  expect(resist(-40)).toBe(-10);
+  expect(resist(-40)).toBeCloseTo(-20);
+  // A rubber band: always pulling less, never past 220 px however far the finger goes.
+  expect(resist(-400)).toBeCloseTo(-110);
+  expect(resist(-4000)).toBeGreaterThan(-220);
+  expect(resist(-200)).toBeLessThan(resist(-100));
   expect(dragPosition(0, 50)).toBe(50);
-  expect(dragPosition(200, -240)).toBe(-10);
+  expect(dragPosition(200, -240)).toBeCloseTo(-20);
   expect(dragPosition(200, -80)).toBe(120);
 });
 
