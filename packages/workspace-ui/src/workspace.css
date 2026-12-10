@@ -952,8 +952,13 @@ input.chk { margin-top: 1px; }
 .ws-result-copy, .mc-field { --md-tint: color-mix(in srgb, var(--fg) 5%, transparent); --md-chip: color-mix(in srgb, var(--fg) 9%, transparent); --md-line: color-mix(in srgb, var(--fg) 14%, transparent); }
 .ws-result-copy blockquote { display: grid; gap: 8px; padding: 8px 12px; border: 1px solid var(--md-line); border-radius: var(--r-ctl); color: var(--fg-2); }
 /* A quoted block (often text to forward) has its own Copy in its corner, shown on hover or focus like a code block's. */
-.ws-result-copy blockquote.ws-quote { position: relative; }
-.ws-quote-copy { user-select: none; position: absolute; top: 4px; right: 4px; opacity: 0; border-radius: var(--r-ctl); background: var(--bg-raised); transition: opacity .12s; }
+.ws-result-copy blockquote.ws-quote { position: relative; padding-right: 48px; }
+/* The quote's own copy: one 28px square in the top-right corner, inside the border, level with the first line. */
+.ws-quote-copy { user-select: none; position: absolute; top: 8px; right: 8px; display: flex; opacity: 0; transition: opacity .12s; }
+.ws-quote-copy .ws-code-copy { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; min-height: 28px; padding: 0; margin: 0; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--bg-raised); color: var(--fg-2); transform: none !important; }
+.ws-quote-copy .ws-code-copy:hover { background: var(--bg-hover); color: var(--fg); }
+.ws-quote-copy .ws-code-copy > span { display: none; }
+.ws-quote-copy .ws-code-copy > .i { width: 14px; height: 14px; flex: none; }
 .ws-quote:hover > .ws-quote-copy, .ws-quote-copy:focus-within { opacity: 1; }
 @media (hover: none) { .ws-quote-copy { opacity: 1; } }
 .ws-result-copy :not(pre) > code { padding: 0 .3em; border-radius: 4px; background: var(--md-chip); }
