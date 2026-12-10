@@ -1,4 +1,4 @@
-import { createMemo, createSignal, createUniqueId, For, Match, Show, Switch, type JSX } from "solid-js";
+import { createContext, useContext, createMemo, createSignal, createUniqueId, For, Match, Show, Switch, type JSX } from "solid-js";
 import { TIER_LABELS, TIERS, type Problem, type Tier } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { hapticsEnabled, hapticsSupported, setHapticsPref } from "./haptics";
@@ -13,11 +13,14 @@ import type { Draft } from "./settings-state";
  * A setting: its name and what it does, its control at the end. A recommendation reads beneath the description, so nothing
  * needed to choose sits behind a "?". A control that cannot be used says why on the row's own next line.
  */
+/** Inside a row the reason a control is off reads under the description, so the control itself draws none. */
+const InRow = createContext(false);
+const Why = (props: { text?: string }) => { const inRow = useContext(InRow); return <Show when={props.text && !inRow}><span class="ws-why">{props.text}</span></Show>; };
 export function Srow(props: { t: JSX.Element; d?: JSX.Element; r?: JSX.Element; id?: string; children?: JSX.Element }) {
   let row: HTMLDivElement | undefined;
   return <div class="srow" ref={row} id={props.id}>
     <span><span class="t">{props.t}</span><Show when={props.d}><span class="d">{props.d}</span></Show><Show when={props.r}><span class="d rec">Recommended: {props.r}</span></Show><ReasonSlot bar={() => row} /></span>
-    <span class="ctl">{props.children}</span>
+    <span class="ctl"><InRow.Provider value={true}>{props.children}</InRow.Provider></span>
   </div>;
 }
 /** A value a row shows without a control to change it: one baseline and height with the controls beside it. */
@@ -60,7 +63,7 @@ export function Sw(props: { label: string; checked: boolean; onChange: (on: bool
   const checked = createMemo(() => props.checked);
   return <><span class="sw">
     <input type="checkbox" aria-label={props.label} checked={checked()} disabled={!!props.disabled} aria-disabled={props.disabled ? "true" : undefined} data-why={props.disabled} onChange={e => { const on = e.currentTarget.checked; e.currentTarget.checked = checked(); props.onChange(on); }} /><i></i>
-  </span><Show when={props.disabled}>{why => <span class="ws-why">{why()}</span>}</Show></>;
+  </span><Why text={props.disabled} /></>;
 }
 /** The same presentation choice is available before and after the phone connects to a machine. */
 export function StreamingTextSetting(props: { checked: boolean; onChange: (value: boolean) => void; phone?: boolean }) {
@@ -115,13 +118,13 @@ export const Err = (props: { problems: Problem[]; path: string }) => <Show when=
 export const Lock = (props: { text?: string }) => <span class="lock"><I n="lock" s={12} />{props.text ?? "Built in"}</span>;
 export function Chk(props: { label: string; checked: boolean; onChange: (on: boolean) => void; disabled?: string; title?: string; data?: string }) {
   const checked = createMemo(() => props.checked);
-  return <><input type="checkbox" class="chk" aria-label={props.label} checked={checked()} disabled={!!props.disabled} aria-disabled={props.disabled ? "true" : undefined} data-why={props.disabled} data-cell={props.data} onChange={e => { const on = e.currentTarget.checked; e.currentTarget.checked = checked(); props.onChange(on); }} /><Show when={props.disabled}>{why => <span class="ws-why">{why()}</span>}</Show></>;
+  return <><input type="checkbox" class="chk" aria-label={props.label} checked={checked()} disabled={!!props.disabled} aria-disabled={props.disabled ? "true" : undefined} data-why={props.disabled} data-cell={props.data} onChange={e => { const on = e.currentTarget.checked; e.currentTarget.checked = checked(); props.onChange(on); }} /><Why text={props.disabled} /></>;
 }
 
 /** A whole number or nothing: empty is its own value here, so it is never shown as a zero. */
 export function NumField(props: { label: string; value: number | null; onChange: (n: number | null) => void; disabled?: string; placeholder?: string }) {
   return <><input class="inp ws-num tnum" inputmode="numeric" aria-label={props.label} placeholder={props.placeholder} value={props.value ?? ""} disabled={!!props.disabled} aria-disabled={props.disabled ? "true" : undefined} data-why={props.disabled}
-    onInput={e => { const t = e.currentTarget.value.trim(); props.onChange(t === "" ? null : Number(t)); }} /><Show when={props.disabled}>{why => <span class="ws-why">{why()}</span>}</Show></>;
+    onInput={e => { const t = e.currentTarget.value.trim(); props.onChange(t === "" ? null : Number(t)); }} /><Why text={props.disabled} /></>;
 }
 /** Short free values: type and press Enter. */
 export function Tags(props: { label: string; items: string[]; onChange: (items: string[]) => void; disabled?: string; mono?: boolean; hint?: string }) {
