@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
-import { autoOn, consultationListed, autoVerdict, CONNECTION_ENGINE, denyTokens, EFFORT_LEVELS, effortLabel, engineInUse, ENGINES, notOffered, orderedEfforts, orphanTokens, policyOf, setDeny, setEngineUse, setModelAuto, setModelEnabled, setPolicy, setPreferred, setProvider, setStretch, setTier, setTierRange, TIER_LABELS, TIERS, tierRange, WORK_KINDS, type CatalogueModel, type EngineKey, type ModelPolicy, type Problem, type RoutingRules, type Tier } from "@cortex/workspace-domain";
+import { autoOn, cleanUpRules, cleanUpTargets, consultationListed, modelLabel, autoVerdict, CONNECTION_ENGINE, denyTokens, EFFORT_LEVELS, effortLabel, engineInUse, ENGINES, notOffered, orderedEfforts, orphanTokens, policyOf, setDeny, setEngineUse, setModelAuto, setModelEnabled, setPolicy, setPreferred, setProvider, setStretch, setTier, setTierRange, TIER_LABELS, TIERS, tierRange, WORK_KINDS, type CatalogueModel, type EngineKey, type ModelPolicy, type Problem, type RoutingRules, type Tier } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { A, I } from "./kit";
 import { HELP, PREFERRED_WHEN_HELP, PREFERRED_WORK_HELP, WORK_KIND_HELP } from "./orch-help";
@@ -181,12 +181,18 @@ export function EnginesModels() {
   /** The model rows whose details hold a field to fix, in the order the page draws them. A closed row would hide it, so the first one opens by itself. */
   const badRows = createMemo(() => ENGINES.flatMap(e => cat()[e.id].models.filter(x => v().engines[e.id].enabled.includes(x.id) && d.problems().some(q => q.path.startsWith(`models.${e.id}.policy.${x.id}.`))).map(x => `${e.id}:${x.id}`)));
   createEffect(on(() => badRows()[0], key => { if (key && !badRows().includes(open() ?? "")) setOpen(key); }));
+  /** Models outside automatic routing that still carry fields which only mean something with Automatic. */
+  const cleanUp = () => cleanUpTargets(v()).map(t => { const [engine, ...rest] = t.split("/"), id = rest.join("/"); return modelLabel(cat(), engine as EngineKey, id); });
   /** Problems of the same routing file that this page draws no field for (pins, quota windows, coordinator models), each with the page that does. */
   const elsewhere = () => d.problems().flatMap((q): { q: Problem; page: "routing" | "coordinator" }[] => /^pin\./.test(q.path) || q.path.startsWith("quota_windows") ? [{ q, page: "routing" }] : q.path.startsWith("coordinator_models") ? [{ q, page: "coordinator" }] : []);
   const dropToken = (x: { t: string; list: "deny" | "auto" }) => d.set(x.list === "deny" ? setDeny(v(), v().deny.filter(t => t !== x.t)) : { ...v(), autoAllow: v().autoAllow.filter(t => t !== x.t) });
   return <Shell section="engines" wide title="Engines and models" lead="How automatic routing uses the models you switched on. Every model stays selectable by hand." bar={<Bar d={d} />}
     head={<A class="btn btn-line btn-sm" to={orchTo(m().id, "effective")}><I n="eye" s={12} />Preview routes</A>}>
     <SourceStrips />
+    <Show when={cleanUp().length > 0}>
+      <div class="note-box" role="alert" data-cleanup=""><I n="alert" s={14} /><span>{cleanUp().length === 1 ? "A model is" : `${cleanUp().length} models are`} not Automatic but still {cleanUp().length === 1 ? "carries" : "carry"} preferred work, tiers or efforts that need Automatic: {cleanUp().join(", ")}. Clean up clears those fields (turn Automatic on instead to keep them), then Save.{" "}
+        <button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={() => { if (!off()) d.set(cleanUpRules(v())); }}>Clean up</button></span></div>
+    </Show>
     <Show when={elsewhere().length > 0}>
       <div class="note-box" role="alert"><I n="alert" s={14} /><span>Also to fix in this file, on another page:{" "}
         <For each={elsewhere()}>{x => <><A class="lnk" to={orchTo(m().id, x.page)}>{x.q.message}</A>{" "}</>}</For></span></div>

@@ -1,6 +1,6 @@
 import { createKeptOpen } from "./kept-open";
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, useContext } from "solid-js";
-import type { AssistantChat, AssistantEntry, AssistantGoalId, AssistantRevision, AssistantTarget, SettingsAssistantPort } from "@cortex/workspace-domain";
+import { CONNECTION_ENGINE, engineInUse, ENGINES, type AssistantChat, type AssistantEntry, type AssistantGoalId, type AssistantModel, type AssistantRevision, type AssistantTarget, type Machine, type SettingsAssistantPort } from "@cortex/workspace-domain";
 import { autoGrow } from "./autogrow";
 import { ComposerStatus } from "./composer-status";
 import { createAttachments, createDictation, MessageComposer } from "./composer";
@@ -20,6 +20,22 @@ export const AUTO_GOALS: readonly { id: AssistantGoalId; label: string; sub: str
   { id: "quality", label: "Quality first, spend doesn't matter", sub: "The strongest models and efforts for every role." },
 ];
 export const AUTO_MAX_MESSAGE = 4000;
+
+/** The switched-on models of one engine, with the engine's connection status; a model of an engine that cannot run is shown but cannot be ticked. */
+export type AutoModelGroup = { engine: string; label: string; status: string; why?: string; models: { id: string; label: string }[] };
+const keyOf = (m: AssistantModel) => `${m.engine}/${m.id}`;
+/** What the Models page switched on, grouped by engine, with each engine's connection status. */
+export function autoModelGroups(machine: Machine): AutoModelGroup[] {
+  const rules = machine.config.surfaces.routing;
+  return ENGINES.map(e => {
+    const connected = machine.connections.filter(c => CONNECTION_ENGINE[c.engine] === e.id && c.state === "connected");
+    const own = machine.connections.some(c => CONNECTION_ENGINE[c.engine] === e.id);
+    const why = !engineInUse(rules, e.id) ? `${e.label} is switched off in Engines and models` : !connected.length ? (own ? `${e.label} needs a sign-in` : `No ${e.label} connection`) : undefined;
+    const on = rules.engines[e.id].enabled;
+    return { engine: e.id, label: e.label, status: why ? (own ? "Not usable now" : "No connection") : "Connected", ...(why ? { why } : {}),
+      models: machine.config.catalogue[e.id].models.filter(m => on.includes(m.id)).map(m => ({ id: m.id, label: m.label })) };
+  }).filter(g => g.models.length > 0);
+}
 
 /** Why there is no reply, in words. */
 export function autoConfigReason(entry: AssistantEntry): string {
@@ -49,6 +65,8 @@ export type AutoConfigProps = {
   viewport?: () => Viewport;
   /** The machine's saved profile names, for the "new profile" name check. */
   profileNames?: () => string[];
+  /** The models switched on in Models, by engine. With it the chat first asks which of them to use. */
+  models?: () => AutoModelGroup[];
 };
 
 /**
@@ -69,6 +87,10 @@ export function AutoConfigPanel(props: AutoConfigProps) {
   const [view, setView] = createSignal(viewport());
   const [dragged, setDragged] = createSignal<Rect | null>(null);
   const [sent, setSent] = createSignal(0);
+  const [picked, setPicked] = createSignal<Set<string>>(new Set());
+  const [touched, setTouched] = createSignal(false);
+  const [step, setStep] = createSignal<"models" | "goal">("models");
+  const [changing, setChanging] = createSignal(false);
   const isOpen = createMemo(() => props.place().open);
   const entries = () => chat()?.entries ?? [];
   // Each poll replaces the chat, which redraws its revisions: the reader's open or closed choice is kept by revision id.
@@ -76,6 +98,15 @@ export function AutoConfigPanel(props: AutoConfigProps) {
   const running = () => entries().some(e => e.state === "running");
   const off = () => props.off?.();
   const rect = () => dragged() ?? clampPlace(props.place(), view());
+  const groups = () => props.models?.() ?? [];
+  const usable = (g: AutoModelGroup) => !g.why;
+  /** The ticked models that can run, in the order the page lists them. */
+  const selectedList = (): AssistantModel[] => groups().filter(usable).flatMap(g => g.models.filter(m => picked().has(`${g.engine}/${m.id}`)).map(m => ({ engine: g.engine, id: m.id })));
+  const labelOf = (m: AssistantModel) => groups().find(g => g.engine === m.engine)?.models.find(x => x.id === m.id)?.label ?? m.id;
+  const toggle = (key: string, on: boolean) => { setTouched(true); setPicked(prev => { const next = new Set(prev); if (on) next.add(key); else next.delete(key); return next; }); };
+  const toggleEngine = (g: AutoModelGroup, on: boolean) => { setTouched(true); setPicked(prev => { const next = new Set(prev); for (const m of g.models) { if (on) next.add(`${g.engine}/${m.id}`); else next.delete(`${g.engine}/${m.id}`); } return next; }); };
+  // Until the owner ticks something, every model that can run is ticked.
+  createEffect(() => { if (!touched()) setPicked(new Set(groups().filter(usable).flatMap(g => g.models.map(m => `${g.engine}/${m.id}`)))); });
   let box: HTMLElement | undefined, alive = true, generation = 0;
   const polls = new Map<string, ReturnType<typeof setTimeout>>();
   onCleanup(() => { alive = false; });
@@ -102,6 +133,7 @@ export function AutoConfigPanel(props: AutoConfigProps) {
     void props.port.history().then(read => {
       if (!alive || opened !== generation || !isOpen()) return;
       setChat(read); setLoaded(true);
+      if (read?.models) { setPicked(new Set(read.models.map(keyOf))); setTouched(true); }
       if (read?.target.kind === "new_profile") { setAsNew(true); setProfile(read.target.name); }
       for (const e of read?.entries ?? []) if (e.state === "running") follow(e.id);
     });
@@ -125,7 +157,7 @@ export function AutoConfigPanel(props: AutoConfigProps) {
     return props.profileNames?.().includes(n) ? "A profile with that name exists" : undefined;
   };
   const overLimit = () => text().length > AUTO_MAX_MESSAGE;
-  const sendWhy = (kind: "goal" | "text") => off() ?? (running() ? "The assistant is still replying" : sending() ? "Sending…" : nameWhy() ?? (kind === "text" ? (!chat()?.strategy ? "Choose a goal first" : !text().trim() ? "Write a message first" : overLimit() ? `A message holds up to ${AUTO_MAX_MESSAGE.toLocaleString("en")} characters` : undefined) : undefined));
+  const sendWhy = (kind: "goal" | "text") => off() ?? (running() ? "The assistant is still replying" : sending() ? "Sending…" : nameWhy() ?? (props.models && selectedList().length === 0 ? "Select at least one model" : kind === "text" ? (!chat()?.strategy ? "Choose a goal first" : !text().trim() ? "Write a message first" : overLimit() ? `A message holds up to ${AUTO_MAX_MESSAGE.toLocaleString("en")} characters` : undefined) : undefined));
   const begin = async (run: () => ReturnType<SettingsAssistantPort["send"]>, after?: () => void) => {
     setSending(true); setRefusal(null);
     try {
@@ -137,11 +169,11 @@ export function AutoConfigPanel(props: AutoConfigProps) {
       if (reply.entry.state === "running") follow(reply.entry.id);
     } finally { setSending(false); }
   };
-  const choose = (goal: AssistantGoalId) => { if (!sendWhy("goal")) void begin(() => props.port.start(goal, target())); };
+  const choose = (goal: AssistantGoalId) => { if (!sendWhy("goal")) void begin(() => props.port.start(goal, target(), props.models ? selectedList() : undefined), () => setChanging(false)); };
   const send = () => {
     if (sendWhy("text")) return;
     const draft = text().trim();
-    void begin(() => props.port.send(draft, target()), () => { if (text().trim() === draft) setText(""); });
+    void begin(() => props.port.send(draft, target(), props.models ? selectedList() : undefined), () => { if (text().trim() === draft) setText(""); });
   };
   const undo = async (revision: AssistantRevision) => {
     setRefusal(null);
@@ -172,6 +204,20 @@ export function AutoConfigPanel(props: AutoConfigProps) {
   };
   const style = () => props.phone ? {} : { left: `${rect().x}px`, top: `${rect().y}px`, width: `${rect().w}px`, height: `${rect().h}px` };
   const revisionsOf = (entry: AssistantEntry) => (chat()?.revisions ?? []).filter(r => r.entry === entry.id);
+  /** The switched-on models by engine, each with a checkbox; an engine that cannot run says why and its models cannot be ticked. */
+  const ModelPicker = () => <div class="autocfg-models" role="group" aria-label="Models to use">
+    <For each={groups()}>{g => {
+      const keys = () => g.models.map(m => `${g.engine}/${m.id}`), all = () => keys().every(k => picked().has(k));
+      return <fieldset class="autocfg-eng" disabled={!usable(g) || !!off()}>
+        <legend><b>{g.label}</b><span class="cap muted"> {g.status}</span></legend>
+        <Show when={usable(g)} fallback={<p class="cap muted">{g.why}. Its models are left out.</p>}>
+          <button type="button" class="btn btn-line btn-sm" aria-label={`${all() ? "Clear" : "Select"} every ${g.label} model`} onClick={() => toggleEngine(g, !all())}>{all() ? "Clear all" : "Select all"}</button>
+        </Show>
+        <For each={g.models}>{m => <label class="ws-check"><input type="checkbox" checked={usable(g) && picked().has(`${g.engine}/${m.id}`)} onChange={e => toggle(`${g.engine}/${m.id}`, e.currentTarget.checked)} aria-label={`${g.label}: ${m.label}`} /><span>{m.label}</span></label>}</For>
+      </fieldset>;
+    }}</For>
+    <p class="cap muted" role="status">{selectedList().length} of {groups().filter(usable).reduce((n, g) => n + g.models.length, 0)} models selected. Models you leave out stay switched on in Models but are kept out of automatic routing.</p>
+  </div>;
   const AutoComposer = () => {
     const files = createAttachments(), mic = createDictation();
     return <MessageComposer group="Auto configuration composer" label="Message to the settings assistant" text={text()} onText={setText} files={files} mic={mic}
@@ -204,9 +250,19 @@ export function AutoConfigPanel(props: AutoConfigProps) {
         </header>
         <SideChatFeed count={entries().length + (chat()?.revisions.length ?? 0)} sent={sent()}>
           <Show when={loaded() && !chat()}><p class="sidechat-why" role="alert">The settings assistant is not available on this machine. Update the Workspace service to use it.</p></Show>
-          <Show when={entries().length === 0 && chat()}>
+          <Show when={entries().length === 0 && chat() && props.models && step() === "models"}>
             <div class="autocfg-start">
-              <p class="sidechat-empty">Choose what matters most. A model picked automatically for it reconfigures which models do what, which coordinate and the other model settings, from the plans of your connected accounts, using only the models you switched on in Models. Then tell it anything you want different.</p>
+              <p class="sidechat-empty">Step 1 of 2. Which models should take part in orchestration? These are the models you switched on in Models. Every model you keep ticked gets a role; the others are kept out of automatic routing.</p>
+              <Show when={groups().length > 0} fallback={<p class="sidechat-why" role="status">No model is switched on. Switch models on under Models first.</p>}>
+                <ModelPicker />
+              </Show>
+              <button type="button" class="btn btn-primary btn-sm" aria-disabled={sendWhy("goal") || groups().length === 0 ? "true" : undefined} data-why={sendWhy("goal") ?? (groups().length === 0 ? "No model is switched on" : undefined)} onClick={() => { if (!sendWhy("goal") && groups().length) setStep("goal"); }}>Continue</button>
+            </div>
+          </Show>
+          <Show when={entries().length === 0 && chat() && (!props.models || step() === "goal")}>
+            <div class="autocfg-start">
+              <Show when={props.models}><p class="cap muted autocfg-picked">{selectedList().length} model{selectedList().length === 1 ? "" : "s"} selected. <button type="button" class="lnk" onClick={() => setStep("models")}>Change models</button></p></Show>
+              <p class="sidechat-empty">{props.models ? "Step 2 of 2. " : ""}Choose what matters most. A model picked automatically for it reconfigures which models do what, which coordinate and the other model settings, from the plans of your connected accounts, using only the models you selected. Then tell it anything you want different.</p>
               <For each={AUTO_GOALS}>{g => <button type="button" class="autocfg-goal" aria-disabled={sendWhy("goal") ? "true" : undefined} data-why={sendWhy("goal")} onClick={() => choose(g.id)}>
                 <b>{g.label}</b><span class="cap muted">{g.sub}</span>
               </button>}</For>
@@ -214,6 +270,7 @@ export function AutoConfigPanel(props: AutoConfigProps) {
           </Show>
           <For each={entries()}>{entry => <div class="sidechat-entry" data-state={entry.state}>
             <p class="sidechat-q">{entry.question}</p>
+            <Show when={entry.models?.length}><details class="autocfg-used"><summary class="cap muted">{entry.models!.length} model{entry.models!.length === 1 ? "" : "s"} selected</summary><p class="cap">{entry.models!.map(labelOf).join(", ")}</p></details></Show>
             <Show when={entry.state === "running"}><p class="sidechat-wait" role="status"><I n="loader" s={12} class="spin" />Configuring…</p></Show>
             <Show when={entry.state === "done"}><div class="sidechat-a"><ResultText breaks text={entry.answer ?? ""} /></div></Show>
             <Show when={entry.state === "failed" || entry.state === "interrupted"}><p class="sidechat-why">{autoConfigReason(entry)}</p></Show>
@@ -241,6 +298,10 @@ export function AutoConfigPanel(props: AutoConfigProps) {
             <Show when={!asNew()}><span class="cap muted">Applies to the active settings and its profile</span></Show>
           </div>
           <Show when={nameWhy()}>{why => <p class="sidechat-why" role="status">{why()}</p>}</Show>
+          <Show when={entries().length > 0 && props.models}><div class="autocfg-change">
+            <button type="button" class="btn btn-line btn-sm" aria-expanded={changing()} onClick={() => setChanging(!changing())}>Change models ({selectedList().length})</button>
+            <Show when={changing()}><ModelPicker /><p class="cap muted">Applies with the goal you pick below, or with your next message.</p></Show>
+          </div></Show>
           <Show when={entries().length > 0}><div class="autocfg-chips" role="group" aria-label="Start again with a goal">
             <For each={AUTO_GOALS}>{g => <button type="button" class="chip" classList={{ on: chat()?.strategy === g.id }} aria-pressed={chat()?.strategy === g.id} aria-disabled={sendWhy("goal") ? "true" : undefined} data-why={sendWhy("goal")} onClick={() => choose(g.id)}>{g.id === "saving" ? "Spend first" : g.id === "balanced" ? "Balanced" : "Quality first"}</button>}</For>
           </div></Show>
@@ -267,5 +328,5 @@ export function AutoConfig() {
   return <Show when={port()}>{p => <AutoConfigPanel port={p()} place={() => ws.panels.autoConfig()} setPlace={place => ws.panels.setAutoConfig(place)}
     phone={ws.shell.kind === "phone"}
     off={() => ws.machine().connection === "connected" ? ws.gate("save_surface") : `${ws.machine().name} is offline, so nothing can be configured`}
-    profileNames={() => ws.machine().config.profiles.map(x => x.name)} />}</Show>;
+    profileNames={() => ws.machine().config.profiles.map(x => x.name)} models={() => autoModelGroups(ws.machine())} />}</Show>;
 }

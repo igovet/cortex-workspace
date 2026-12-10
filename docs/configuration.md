@@ -1086,9 +1086,11 @@ writing configuration or dispatching work.
   `preferred_for` uses the same twelve work kinds as `engine_affinity`. The API's
   the runtime includes English `work_kind_labels`, the worker-role list
   `work_kind_roles`, and `builtin_affinity` for each kind. A model with a
-  non-empty `preferred_for` must appear in its engine's explicit `models.auto`
-  list when that list exists (`preferred_not_selected` otherwise). Without a
-  list, built-in eligibility is dynamic: the route catalog marks a preference
+  non-empty `preferred_for` (or a `preferred_when`) must appear in its engine's
+  `models.auto` list (`preferred_not_selected` otherwise); in a version 2 file an
+  omitted list means no model is automatic, so the same refusal applies, exactly as
+  the Engines and models page flags it ("Turn on Auto first."). Without a
+  list (profiles of the older policy), built-in eligibility is dynamic: the route catalog marks a preference
   `preferred_inactive` when its route is not auto-eligible, and
   `list_route_options.preferred` includes only auto-eligible routes. The latter
   also returns `affinity_source` (`routing.json` or `builtin`) per kind;

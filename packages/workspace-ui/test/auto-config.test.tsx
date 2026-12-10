@@ -2,12 +2,12 @@ import { createSignal } from "solid-js";
 import { render } from "solid-js/web";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AssistantChat, AssistantEntry, AssistantRevision, SettingsAssistantPort } from "@cortex/workspace-domain";
-import { AutoConfigPanel, AUTO_GOALS, autoConfigReason } from "../src/auto-config";
+import { AutoConfigPanel, AUTO_GOALS, autoConfigReason, type AutoModelGroup } from "../src/auto-config";
 import { assistantChat, createSettingsAssistantPort } from "../src/port/settings-assistant";
 import { SIDE_CHAT_PLACE, type SideChatPlace } from "../src/prefs";
 
 const goals = AUTO_GOALS.map(g => ({ id: g.id, label: g.label }));
-const empty = (): AssistantChat => ({ strategy: null, target: { kind: "active" }, entries: [], revisions: [], goals });
+const empty = (): AssistantChat => ({ strategy: null, models: null, target: { kind: "active" }, entries: [], revisions: [], goals });
 const done = (id: string, question: string, extra: Partial<AssistantEntry> = {}): AssistantEntry => ({ id, question, at: 1, state: "done", answer: "Configured.", ...extra });
 const revision = (extra: Partial<AssistantRevision> = {}): AssistantRevision => ({
   id: "r1", entry: "e1", at: 1, summary: "Cap Codex at two sessions.", surfaces: ["model_availability"], truncated: false, undone: false,
@@ -16,17 +16,17 @@ const revision = (extra: Partial<AssistantRevision> = {}): AssistantRevision => 
 
 function fake(initial: AssistantChat = empty()) {
   let chat = initial;
-  const calls: string[] = [], sent: unknown[] = [];
+  const calls: string[] = [], sent: unknown[] = [], picks: unknown[] = [];
   const port: SettingsAssistantPort = {
     history: async () => { calls.push("history"); return chat; },
-    start: async (goal, target) => {
-      calls.push(`start:${goal}`); sent.push(target);
-      const entry = done("e1", AUTO_GOALS.find(g => g.id === goal)!.label);
-      chat = { ...chat, strategy: goal, entries: [entry], revisions: [revision()] };
+    start: async (goal, target, models) => {
+      calls.push(`start:${goal}`); sent.push(target); picks.push(models);
+      const entry = done("e1", AUTO_GOALS.find(g => g.id === goal)!.label, models ? { models } : {});
+      chat = { ...chat, strategy: goal, models: models ?? null, entries: [entry], revisions: [revision()] };
       return { ok: true, entry, chat };
     },
-    send: async (message, target) => {
-      calls.push(`send:${message}`); sent.push(target);
+    send: async (message, target, models) => {
+      calls.push(`send:${message}`); sent.push(target); picks.push(models);
       const entry = done(`e${chat.entries.length + 1}`, message, { answer: "Refined." });
       chat = { ...chat, entries: [...chat.entries, entry] };
       return { ok: true, entry, chat };
@@ -35,15 +35,15 @@ function fake(initial: AssistantChat = empty()) {
     undo: async id => { calls.push(`undo:${id}`); chat = { ...chat, revisions: chat.revisions.map(r => r.id === id ? { ...r, undone: true } : r) }; return { ok: true, chat }; },
     clear: async () => { calls.push("clear"); chat = empty(); return true; },
   };
-  return { port, calls, sent };
+  return { port, calls, sent, picks };
 }
 let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""; vi.useRealTimers(); });
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
-function mount(port: SettingsAssistantPort, opts: { off?: string; place?: Partial<SideChatPlace> } = {}) {
+function mount(port: SettingsAssistantPort, opts: { off?: string; place?: Partial<SideChatPlace>; models?: AutoModelGroup[]; phone?: boolean } = {}) {
   const [place, setPlace] = createSignal<SideChatPlace>({ ...SIDE_CHAT_PLACE, open: true, ...opts.place });
   const holder = document.body.appendChild(document.createElement("div"));
-  dispose = render(() => <AutoConfigPanel port={port} place={place} setPlace={setPlace} off={() => opts.off} viewport={() => ({ w: 1200, h: 800 })} profileNames={() => ["fast"]} />, holder);
+  dispose = render(() => <AutoConfigPanel port={port} place={place} setPlace={setPlace} off={() => opts.off} viewport={() => ({ w: 1200, h: 800 })} profileNames={() => ["fast"]} phone={opts.phone} models={opts.models ? () => opts.models! : undefined} />, holder);
   return { place };
 }
 const text = () => document.body.textContent ?? "";
@@ -120,15 +120,86 @@ describe("Auto configuration panel", () => {
   });
 });
 
+const GROUPS: AutoModelGroup[] = [
+  { engine: "claude-agent-acp", label: "Claude", status: "Connected", models: [{ id: "opus", label: "Opus 5.5" }, { id: "haiku", label: "Haiku 5.5" }] },
+  { engine: "codex-acp", label: "Codex", status: "Connected", models: [{ id: "sol", label: "6.2 Sol" }] },
+  { engine: "opencode", label: "OpenCode", status: "No connection", why: "No OpenCode connection", models: [{ id: "glm", label: "GLM-5.3 Flash" }] },
+];
+const boxes = () => [...document.querySelectorAll<HTMLInputElement>(".autocfg-models input[type=checkbox]")];
+const tick1 = async (box: HTMLInputElement, on: boolean) => { box.checked = on; box.dispatchEvent(new Event("change", { bubbles: true })); await tick(); };
+const named = (label: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.trim() === label || b.getAttribute("aria-label") === label)!;
+
+describe("Auto configuration: choosing the models first", () => {
+  it("asks which models to use before the goals, all ticked, grouped by engine with status, an unusable engine left out", async () => {
+    const { port, picks, calls } = fake();
+    mount(port, { models: GROUPS });
+    await tick();
+    expect(document.querySelector(".autocfg-goal")).toBeNull();
+    expect([...document.querySelectorAll(".autocfg-eng legend")].map(l => l.textContent?.replace(/\s+/g, " ").trim())).toEqual(["Claude Connected", "Codex Connected", "OpenCode No connection"]);
+    expect(boxes().map(b => [b.getAttribute("aria-label"), b.checked, b.matches(":disabled")])).toEqual([["Claude: Opus 5.5", true, false], ["Claude: Haiku 5.5", true, false], ["Codex: 6.2 Sol", true, false], ["OpenCode: GLM-5.3 Flash", false, true]]);
+    expect(text()).toContain("3 of 3 models selected");
+    expect(text()).toContain("No OpenCode connection. Its models are left out.");
+    // Untick one, continue, pick a goal: the machine gets exactly the ticked models.
+    await tick1(boxes()[1]!, false);
+    expect(text()).toContain("2 of 3 models selected");
+    named("Continue").click();
+    await tick();
+    expect(text()).toContain("2 models selected.");
+    document.querySelectorAll<HTMLButtonElement>(".autocfg-goal")[1]!.click();
+    await tick();
+    expect(calls).toContain("start:balanced");
+    expect(picks.at(-1)).toEqual([{ engine: "claude-agent-acp", id: "opus" }, { engine: "codex-acp", id: "sol" }]);
+    // The selection stays visible in the history.
+    expect(document.querySelector(".autocfg-used summary")!.textContent).toBe("2 models selected");
+    expect(document.querySelector(".autocfg-used p")!.textContent).toBe("Opus 5.5, 6.2 Sol");
+  });
+  it("cannot continue with nothing ticked, and Select all / Clear all work per engine", async () => {
+    const { port, calls } = fake();
+    mount(port, { models: GROUPS, phone: true });
+    await tick();
+    expect(document.querySelector("section.sidechat-sheet")).not.toBeNull();
+    named("Clear every Claude model").click();
+    await tick();
+    expect(boxes().filter(b => b.checked).length).toBe(1);
+    await tick1(boxes()[2]!, false);
+    expect(named("Continue").getAttribute("data-why")).toBe("Select at least one model");
+    named("Continue").click();
+    await tick();
+    expect(document.querySelector(".autocfg-goal")).toBeNull();
+    expect(calls).toEqual(["history"]);
+    named("Select every Claude model").click();
+    await tick();
+    expect(boxes().filter(b => b.checked).length).toBe(2);
+  });
+  it("shows the remembered selection and lets a follow-up change the models", async () => {
+    const { port, picks, calls } = fake({ ...empty(), strategy: "balanced", models: [{ engine: "claude-agent-acp", id: "opus" }], entries: [done("e1", "Balance between quality and spend", { models: [{ engine: "claude-agent-acp", id: "opus" }] })], revisions: [] });
+    mount(port, { models: GROUPS });
+    await tick();
+    expect(named("Change models (1)")).toBeDefined();
+    expect(boxes()).toHaveLength(0);
+    named("Change models (1)").click();
+    await tick();
+    expect(boxes().filter(b => b.checked).map(b => b.getAttribute("aria-label"))).toEqual(["Claude: Opus 5.5"]);
+    await tick1(boxes()[2]!, true);
+    named("Change models (2)").click(); await tick(); named("Change models (2)").click(); await tick();
+    write("Use the new one for review");
+    send().click();
+    await tick();
+    expect(calls).toContain("send:Use the new one for review");
+    expect(picks.at(-1)).toEqual([{ engine: "claude-agent-acp", id: "opus" }, { engine: "codex-acp", id: "sol" }]);
+  });
+});
+
 describe("settings assistant port", () => {
   it("sends machine-level calls only and keeps only the named fields", async () => {
     const asked: Record<string, unknown>[] = [];
     const wire = { id: "e1", question: "q", at: 1, state: "done", answer: "a", secret: "x", strategy: "saving" };
-    const chat = { strategy: "saving", target: { kind: "new_profile", name: "p" }, goals, entries: [wire], revisions: [{ id: "r", entry: "e1", at: 1, summary: "s", surfaces: ["routing"], diff: [{ path: "p", before: "1", after: null, extra: 1 }], truncated: false, undone: false, previous: { routing: {} } }] };
+    const chat = { strategy: "saving", models: [{ engine: "codex-acp", id: "sol", extra: 1 }], target: { kind: "new_profile", name: "p" }, goals, entries: [wire], revisions: [{ id: "r", entry: "e1", at: 1, summary: "s", surfaces: ["routing"], diff: [{ path: "p", before: "1", after: null, extra: 1 }], truncated: false, undone: false, previous: { routing: {} } }] };
     let refreshed = 0;
     const port = createSettingsAssistantPort(async params => { asked.push(params); return { ok: true, result: { chat, entry: wire } }; }, async () => { refreshed++; });
-    const started = await port.start("saving", { kind: "new_profile", name: "p" });
-    expect(asked[0]).toEqual({ action: "start", goal: "saving", target: { kind: "new_profile", name: "p" } });
+    const started = await port.start("saving", { kind: "new_profile", name: "p" }, [{ engine: "codex-acp", id: "sol" }]);
+    expect(asked[0]).toEqual({ action: "start", goal: "saving", target: { kind: "new_profile", name: "p" }, models: [{ engine: "codex-acp", id: "sol" }] });
+    expect(started.ok && started.chat.models).toEqual([{ engine: "codex-acp", id: "sol" }]);
     expect(asked.every(a => !("projectId" in a))).toBe(true);
     expect(started.ok && started.chat.entries[0]).toEqual({ id: "e1", question: "q", at: 1, state: "done", answer: "a", strategy: "saving" });
     expect(started.ok && JSON.stringify(started.chat)).not.toContain("previous");

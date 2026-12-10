@@ -262,18 +262,20 @@ export type AssistantRevision = {
   id: string; entry: string; at: number; summary: string; surfaces: string[]; diff: AssistantDiffRow[]; truncated: boolean; undone: boolean;
   profile?: { kind: "saved" | "created" | "removed" | "kept" | "none"; name?: string; failed?: string; reason?: string };
 };
-export type AssistantEntry = SideChatEntry & { strategy?: string };
+/** One model of the owner's selection for Auto configuration: a switched-on model of an engine. */
+export type AssistantModel = { engine: string; id: string };
+export type AssistantEntry = SideChatEntry & { strategy?: string; /** The models selected when this reply was asked for. */ models?: AssistantModel[] };
 export type AssistantChat = {
-  strategy: AssistantGoalId | null; target: AssistantTarget; entries: AssistantEntry[]; revisions: AssistantRevision[];
+  strategy: AssistantGoalId | null; /** The models the chat configures; null before the first message. */ models: AssistantModel[] | null; target: AssistantTarget; entries: AssistantEntry[]; revisions: AssistantRevision[];
   goals: { id: AssistantGoalId; label: string }[];
 };
 export type AssistantRefusal = { ok: false; code: string; message: string };
 export type SettingsAssistantPort = {
   history(): Promise<AssistantChat | null>;
-  /** The first message: one of the three goals. */
-  start(goal: AssistantGoalId, target?: AssistantTarget): Promise<{ ok: true; entry: AssistantEntry; chat: AssistantChat } | AssistantRefusal>;
-  /** Any later message; it runs on the goal the chat remembers. */
-  send(message: string, target?: AssistantTarget): Promise<{ ok: true; entry: AssistantEntry; chat: AssistantChat } | AssistantRefusal>;
+  /** The first message: the models to use and one of the three goals. */
+  start(goal: AssistantGoalId, target?: AssistantTarget, models?: AssistantModel[]): Promise<{ ok: true; entry: AssistantEntry; chat: AssistantChat } | AssistantRefusal>;
+  /** Any later message; it runs on the goal the chat remembers, and on the models it remembers unless some are named. */
+  send(message: string, target?: AssistantTarget, models?: AssistantModel[]): Promise<{ ok: true; entry: AssistantEntry; chat: AssistantChat } | AssistantRefusal>;
   poll(entryId: string): Promise<{ entry: AssistantEntry; chat: AssistantChat } | null>;
   undo(revisionId: string): Promise<{ ok: true; chat: AssistantChat } | AssistantRefusal>;
   clear(): Promise<boolean>;
