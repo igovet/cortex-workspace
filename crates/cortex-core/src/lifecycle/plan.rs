@@ -1448,6 +1448,7 @@ fn validate_inner(
                 "required_reports",
                 "visual_evidence",
                 "test_first_baseline",
+                "isolate",
                 "context",
             ]
             .contains(&k.as_str())
@@ -1455,6 +1456,12 @@ fn validate_inner(
             return refuse("invalid_plan_node");
         }
         if n.get("read_only").is_some_and(|v| !v.is_boolean()) {
+            return refuse("invalid_plan_node");
+        }
+        // Additive coordinator marker that keeps this node out of runtime node fusion.
+        if n.get("isolate")
+            .is_some_and(|v| !v.is_boolean() && !v.is_null())
+        {
             return refuse("invalid_plan_node");
         }
         // Additive marker of a test-first baseline node (null is treated as omitted).
@@ -2364,13 +2371,20 @@ pub fn accept_routed_tx(
         // deliverables before ownership binding. Nodes of the plan in force stay as
         // submitted so retained work keeps its node.
         let submitted_tasks = canonical["tasks"].clone();
-        let merges = {
+        // Fusion never applies to an answer plan (its nodes are runtime-marked
+        // read-only), a sprint planning task or a sprint member with a declared contract.
+        let fusable = canonical["deliverable"] != ANSWER
+            && !super::sprint_planning::enabled(db, task)?
+            && crate::deliverables::runtime_contract(db, task)?.is_none();
+        let merges = if fusable {
             let keep: BTreeSet<String> = plan_in_force(db, task)?
                 .iter()
                 .flat_map(|p| p["tasks"].as_array().cloned().unwrap_or_default())
                 .filter_map(|n| n["id"].as_str().map(str::to_owned))
                 .collect();
             super::plan_merge::normalize(&mut canonical, &keep)
+        } else {
+            Vec::new()
         };
         // Outcomes carried forward are bound to the approved review of the plan in force.
         bind_carried_tx(db, task, &mut canonical)?;
@@ -2558,14 +2572,14 @@ pub fn accept_routed_tx(
             accepted["scope_warnings"] = json!(warnings);
         }
         if !merges.is_empty() {
-            accepted["merged_nodes"] = json!(merges);
+            accepted["fused_nodes"] = json!(merges);
         }
         event_tx(db, task, "PLAN_ACCEPTED", accepted)?;
         if !merges.is_empty() {
             event_tx(
                 db,
                 task,
-                super::plan_merge::MERGED,
+                super::plan_merge::FUSED,
                 json!({"revision":revision,"merges":merges}),
             )?;
         }
@@ -2603,7 +2617,7 @@ pub fn accept_routed_tx(
             reply["verification_kept_by_runtime"] = json!(kept_verification);
         }
         if !merges.is_empty() {
-            reply["nodes_merged_by_runtime"] = json!(merges);
+            reply["nodes_fused_by_runtime"] = json!(merges);
         }
         Ok(reply)
     })

@@ -1,26 +1,49 @@
-//! Runtime-owned step size: at plan acceptance, consecutive or overlapping
-//! nodes of one role are merged into one coherent deliverable so each worker
-//! session does not re-read the capsule and reports for a tiny step.
+//! Runtime-owned step size (node fusion): at plan acceptance, consecutive or
+//! overlapping nodes of one role are fused into one coherent assignment so each
+//! worker session does not re-read the capsule and reports for a tiny step.
 //!
-//! The merge is deterministic and conservative. Nodes stay separate when their
-//! role, access class or routing differ, when they carry required reads, visual
-//! evidence or a test-first marker, when their typed outputs collide, when the
-//! merge would create a cycle, or when the result would exceed the bounds below.
-use crate::scheduler::policy;
+//! The fusion is deterministic and conservative. Nodes stay separate when their
+//! role, competencies, access class or routing differ, when the coordinator
+//! marked one `isolate`, when they carry required reads, visual evidence or a
+//! test-first marker, when their typed outputs collide, when the fusion would
+//! create a cycle, when either step looks long-running (an external wait) or
+//! the result would exceed the size bounds below. The caller never fuses an
+//! answer plan, a sprint planning task or a sprint member with a declared
+//! contract. Original node ids stay mapped: the record names each original
+//! step with the outcomes it delivered, and the fused assignment's brief lists
+//! the steps (`fused_from`), so reports, review and verification stay per
+//! outcome.
+use crate::{scheduler::policy, CoreResult};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Event recording which node ids became which.
-pub const MERGED: &str = "PLAN_NODES_MERGED";
+/// Event recording which node ids were fused into which.
+pub const FUSED: &str = "PLAN_NODES_FUSED";
 /// Original plan nodes one merged node may stand for.
 pub const MAX_ORIGINALS: usize = 3;
 /// Declared paths one merged node may carry.
 pub const MAX_SCOPE_PATHS: usize = 8;
-const MAX_OBJECTIVE: usize = 8000;
-const SEPARATOR: &str = "\n\nThen, in the same session: ";
-const ROUTING: [&str; 6] = [
+/// Combined size of the raw step objectives a fused node may carry. Larger
+/// steps are not small and keep their own worker.
+const MAX_OBJECTIVE: usize = 3500;
+const SEPARATOR: &str = "\n\n";
+/// Phrases of an objective that waits on something outside the worker (a CI
+/// run, a deployment, a soak): such a step is long-running and never fused.
+const LONG_WAIT: [&str; 10] = [
+    "wait for",
+    "waiting for",
+    "poll ",
+    "polling",
+    "soak",
+    "overnight",
+    "until ci",
+    "ci run",
+    "pipeline to",
+    "deployment to",
+];
+const ROUTING: [&str; 5] = [
     "role",
-    "complexity",
     "work_kind",
     "provider",
     "model",
@@ -47,6 +70,25 @@ fn mergeable(node: &Value) -> bool {
         && !present(node, "required_reports")
         && !present(node, "visual_evidence")
         && !present(node, "test_first_baseline")
+        && !present(node, "isolate")
+        && !long_running(node)
+}
+
+fn long_running(node: &Value) -> bool {
+    let text = node["objective"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    LONG_WAIT.iter().any(|phrase| text.contains(phrase))
+}
+
+/// `complexity` omitted, null or `normal` route alike.
+fn complexity(node: &Value) -> &str {
+    node["complexity"].as_str().unwrap_or("normal")
+}
+
+fn competency_set(node: &Value) -> BTreeSet<String> {
+    strings(node, "competencies").into_iter().collect()
 }
 
 fn specific_overlap(a: &Value, b: &Value) -> bool {
@@ -100,7 +142,10 @@ fn compatible(nodes: &[Value], i: usize, j: usize, originals: &[usize]) -> Optio
     if !mergeable(a) || !mergeable(b) || originals[i] + originals[j] > MAX_ORIGINALS {
         return None;
     }
-    if ROUTING.iter().any(|k| a.get(*k) != b.get(*k)) {
+    if ROUTING.iter().any(|k| a.get(*k) != b.get(*k))
+        || complexity(a) != complexity(b)
+        || competency_set(a) != competency_set(b)
+    {
         return None;
     }
     // Outcomes stay separable (owner scope reduction, review and completion are
@@ -218,6 +263,10 @@ pub fn normalize(plan: &mut Value, keep: &BTreeSet<String>) -> Vec<Value> {
     let Some(mut nodes) = plan["tasks"].as_array().cloned() else {
         return Vec::new();
     };
+    let originals_by_id: BTreeMap<String, Value> = nodes
+        .iter()
+        .filter_map(|n| Some((n["id"].as_str()?.to_owned(), n.clone())))
+        .collect();
     let mut originals: Vec<usize> = vec![1; nodes.len()];
     let mut members: Vec<Vec<String>> = nodes
         .iter()
@@ -267,19 +316,70 @@ pub fn normalize(plan: &mut Value, keep: &BTreeSet<String>) -> Vec<Value> {
         }
         break;
     }
-    let records: Vec<Value> = nodes
-        .iter()
-        .zip(&members)
-        .filter(|(_, ids)| ids.len() > 1)
-        .map(|(node, ids)| {
-            json!({"node":node["id"],"merged_from":ids,"scope":node["scope"],
-                "delivers":node["delivers"],"typed_outputs":node["typed_outputs"]})
-        })
-        .collect();
+    let mut records = Vec::new();
+    for (node, ids) in nodes.iter_mut().zip(&members) {
+        if ids.len() < 2 {
+            continue;
+        }
+        let steps: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                let original = &originals_by_id[id];
+                json!({"node":id,"delivers":original["delivers"]})
+            })
+            .collect();
+        node["objective"] = json!(fused_objective(ids, &originals_by_id));
+        records.push(json!({"node":node["id"],"merged_from":ids,"steps":steps,
+            "scope":node["scope"],"delivers":node["delivers"],
+            "typed_outputs":node["typed_outputs"]}));
+    }
     if !records.is_empty() {
         plan["tasks"] = json!(nodes);
     }
     records
+}
+
+/// The fused objective lists the original steps in order, each under its
+/// original node id, so the worker reports (and review judges) per step.
+fn fused_objective(ids: &[String], originals: &BTreeMap<String, Value>) -> String {
+    let mut out = format!(
+        "This assignment fuses {} consecutive plan steps. Do them in this one session, in order, and finish each step's own check before starting the next.",
+        ids.len()
+    );
+    for (index, id) in ids.iter().enumerate() {
+        out.push_str(&format!(
+            "\n\nStep {} (plan node {id}): {}",
+            index + 1,
+            originals[id]["objective"].as_str().unwrap_or_default()
+        ));
+    }
+    out.push_str(&format!(
+        "\n\nIn your report keep each step's result and checks under its plan node id ({}), so every step stays separately reviewable.",
+        ids.join(", ")
+    ));
+    out
+}
+
+/// The original plan node ids a fused node of the plan in force stands for
+/// (upstream first), read from the `PLAN_ACCEPTED` receipt. `None` when the
+/// node was not fused.
+pub fn fused_from(db: &Connection, task: &str, node: &str) -> CoreResult<Option<Vec<String>>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='PLAN_ACCEPTED'
+             ORDER BY id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else { return Ok(None) };
+    let accepted: Value = serde_json::from_str(&raw)?;
+    Ok(accepted["fused_nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|record| record["node"] == node)
+        .map(|record| strings(record, "merged_from")))
 }
 
 fn rewrite(node: &mut Value, from: &str, to: &str) {
@@ -455,5 +555,60 @@ mod tests {
         let (plan, records) = run(vec![a, c]);
         assert_eq!(ids(&plan).len(), 2);
         assert!(records.is_empty());
+    }
+
+    fn pair(second: impl FnOnce(&mut Value)) -> usize {
+        let mut b = node("b", "worker-general", &["src/x.rs"], &["a"]);
+        second(&mut b);
+        let (plan, _) = run(vec![node("a", "worker-general", &["src/x.rs"], &[]), b]);
+        ids(&plan).len()
+    }
+
+    #[test]
+    fn isolate_long_waits_and_differing_competencies_keep_nodes_apart() {
+        assert_eq!(pair(|_| {}), 1);
+        assert_eq!(pair(|b| b["isolate"] = json!(true)), 2);
+        // isolate=false is the same as omitted.
+        assert_eq!(pair(|b| b["isolate"] = json!(false)), 1);
+        assert_eq!(
+            pair(|b| b["objective"] = json!("Wait for the CI run to finish and read it")),
+            2
+        );
+        assert_eq!(pair(|b| b["competencies"] = json!(["security"])), 2);
+        assert_eq!(pair(|b| b["complexity"] = json!("high")), 2);
+        // normal and omitted complexity route alike.
+        assert_eq!(pair(|b| b["complexity"] = json!("normal")), 1);
+    }
+
+    #[test]
+    fn large_steps_are_not_small_enough_to_fuse() {
+        assert_eq!(pair(|b| b["objective"] = json!("x".repeat(MAX_OBJECTIVE))), 2);
+    }
+
+    #[test]
+    fn fused_objective_lists_ordered_steps_and_outcomes_map_to_original_ids() {
+        let mut a = node("pin", "worker-general", &["src/x.rs"], &[]);
+        a["delivers"] = json!(["pinned"]);
+        a["objective"] = json!("Pin the updated PR");
+        let mut b = node("bind", "worker-general", &["src/y.rs"], &["pin"]);
+        b["delivers"] = json!(["pinned"]);
+        b["objective"] = json!("Bind the candidate verification");
+        let (plan, records) = run(vec![a, b]);
+        assert_eq!(ids(&plan), ["pin"]);
+        let objective = plan["tasks"][0]["objective"].as_str().unwrap();
+        let first = objective
+            .find("Step 1 (plan node pin): Pin the updated PR")
+            .unwrap();
+        let second = objective
+            .find("Step 2 (plan node bind): Bind the candidate verification")
+            .unwrap();
+        assert!(first < second);
+        assert!(objective.contains("(pin, bind)"));
+        assert_eq!(records[0]["merged_from"], json!(["pin", "bind"]));
+        assert_eq!(
+            records[0]["steps"],
+            json!([{"node":"pin","delivers":["pinned"]},{"node":"bind","delivers":["pinned"]}])
+        );
+        assert_eq!(plan["tasks"][0]["delivers"], json!(["pinned"]));
     }
 }

@@ -2923,6 +2923,48 @@ pub(super) fn long_sleep(argv: &[String]) -> bool {
         })
 }
 
+/// Programs that start a nested unprivileged user-namespace sandbox.
+const NESTED_SANDBOX_PROGRAMS: [&str; 3] = ["bwrap", "bubblewrap", "unshare"];
+
+/// Whether a `command_run` argv explicitly starts a nested sandbox program, directly,
+/// past wrappers, or in a command position of an `sh`/`bash`/`dash`/`zsh` script. A
+/// routing decision from argv only: a test suite that starts bubblewrap internally is
+/// not recognized here and is told apart by the dynamic tool note and the host fact.
+pub(super) fn needs_nested_sandbox(argv: &[String]) -> bool {
+    // The command word: past wrappers, their options and numbers, and assignments.
+    fn starts_nested(words: &[String]) -> bool {
+        words
+            .iter()
+            .find(|w| {
+                !(w.starts_with('-')
+                    || w.contains('=')
+                    || w.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    || matches!(
+                        program(w),
+                        "env" | "timeout" | "nice" | "time" | "command" | "exec" | "nohup"
+                    ))
+            })
+            .is_some_and(|w| NESTED_SANDBOX_PROGRAMS.contains(&program(w)))
+    }
+    if starts_nested(argv) {
+        return true;
+    }
+    let Some(shell) = argv
+        .iter()
+        .position(|w| matches!(program(w), "sh" | "bash" | "dash" | "zsh"))
+    else {
+        return false;
+    };
+    argv[shell + 1..]
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .any(|script| {
+            shell_commands(script)
+                .iter()
+                .any(|command| starts_nested(command))
+        })
+}
+
 /// Whether a `command_run` argv starts `sudo`, `pkexec` or `doas`, directly, through
 /// a wrapper (`env`, `timeout`, ...) or in a command position of a `sh`/`bash`/`dash`/
 /// `zsh` script. A routing decision, not a security boundary: a privileged program
@@ -3255,6 +3297,15 @@ pub(super) async fn execute(
     };
     if name == "command_run" && long_sleep(&argv) {
         return Err(CoreError::Refused("long_sleep_command_refused"));
+    }
+    // The host cannot start a nested unprivileged sandbox (observed at service start):
+    // an explicit bubblewrap or unshare command is owned by runtime verification, so no
+    // worker turn is spent discovering the denial.
+    if name == "command_run"
+        && crate::native_preflight::nested_sandbox_denied()
+        && needs_nested_sandbox(&argv)
+    {
+        return Err(CoreError::Refused("nested_sandbox_unavailable"));
     }
     if crate::native_command_credential::request(&argv)?.is_some() {
         return Err(CoreError::Refused("command_credential_requires_outside"));
@@ -3832,6 +3883,28 @@ mod reroute_tests {
             &["cargo", "test", "--", "sleep"],
         ] {
             assert!(!long_sleep(&argv(no)), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn nested_sandbox_programs_are_found_in_command_position_only() {
+        use super::needs_nested_sandbox;
+        for yes in [
+            &["bwrap", "--unshare-user", "--", "true"][..],
+            &["/usr/bin/bwrap", "--ro-bind", "/", "/", "true"],
+            &["env", "A=1", "unshare", "-r", "true"],
+            &["timeout", "30", "bwrap", "true"],
+            &["sh", "-c", "cd work && bwrap --unshare-user -- true"],
+        ] {
+            assert!(needs_nested_sandbox(&argv(yes)), "{yes:?}");
+        }
+        for no in [
+            &["which", "bwrap"][..],
+            &["grep", "-r", "bwrap", "."],
+            &["cargo", "test"],
+            &["sh", "-c", "echo bwrap"],
+        ] {
+            assert!(!needs_nested_sandbox(&argv(no)), "{no:?}");
         }
     }
 
