@@ -2209,6 +2209,7 @@ impl NativeHost {
             refusal_is_degenerate: std::sync::atomic::AtomicBool::new(false),
             worker_refused: std::sync::atomic::AtomicBool::new(false),
             dispatched_prompts: std::sync::atomic::AtomicI64::new(0),
+            occupancy: Arc::default(),
             runtime_cancelled: std::sync::atomic::AtomicBool::new(false),
             provider_refusal: Default::default(),
             ledger: crate::native_routes::cost::Subject::new(
@@ -2626,6 +2627,9 @@ pub struct SessionDriver {
     refusal_is_degenerate: std::sync::atomic::AtomicBool,
     worker_refused: std::sync::atomic::AtomicBool,
     dispatched_prompts: std::sync::atomic::AtomicI64,
+    /// The latest `usage_update` (`used`, `size`) of the current prompt: the engine's own
+    /// context occupancy, recorded with the turn's usage (`session_resume`).
+    occupancy: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
     /// The runtime itself asked the engine to cancel the current turn (a revoked
     /// worker, a tripped guard or the owner's guidance preemption), so an unanswered
     /// cancel is the runtime's own interruption, not an unexplained loss.
@@ -2652,6 +2656,7 @@ struct PromptUsage<'a> {
     call: std::sync::OnceLock<(String, i64)>,
     reason: Option<String>,
     tokens: Option<Value>,
+    occupancy: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
     failed: bool,
     ledger: Option<crate::native_routes::cost::Subject>,
 }
@@ -2667,6 +2672,11 @@ impl PromptUsage<'_> {
             std::mem::take(&mut self.session),
         );
         let reason = self.reason.take();
+        let occupancy = self
+            .occupancy
+            .lock()
+            .ok()
+            .and_then(|mut latest| latest.take());
         let (basis, tokens) = match self.tokens.take() {
             Some(tokens) => {
                 // Best effort and machine-level: the observed-cost journal outlives
@@ -2676,10 +2686,15 @@ impl PromptUsage<'_> {
                         subject.record(total);
                     }
                 }
-                ("engine_reported", tokens.to_string())
+                ("engine_reported", tokens)
             }
-            None => ("unknown", "{}".into()),
+            None => ("unknown", json!({})),
         };
+        let mut tokens = tokens;
+        if let Some((used, size)) = occupancy {
+            cortex_core::session_resume::record_occupancy(&mut tokens, used, size);
+        }
+        let tokens = tokens.to_string();
         let failed = self.failed;
         match self.executor.write(move |db| {
             db.execute(
@@ -3099,9 +3114,13 @@ impl SessionDriver {
             call: std::sync::OnceLock::new(),
             reason: None,
             tokens: None,
+            occupancy: self.occupancy.clone(),
             failed: true,
             ledger: self.ledger.clone(),
         };
+        if let Ok(mut latest) = self.occupancy.lock() {
+            *latest = None;
+        }
         let worker_attempt = usage.attempt.clone();
         let guidance_ids: Vec<Value> = guidance.iter().map(|g| g["guidance_id"].clone()).collect();
         let task = identity.task;
@@ -3538,6 +3557,7 @@ impl SessionDriver {
                             call: std::sync::OnceLock::new(),
                             reason: None,
                             tokens: None,
+                            occupancy: self.occupancy.clone(),
                             failed: true,
                             ledger: self.ledger.clone(),
                         };
@@ -3985,6 +4005,11 @@ impl SessionDriver {
             return Err(CoreError::Refused("native_activity_session_mismatch"));
         }
         let update = &params["update"];
+        if let Some(found) = cortex_core::session_resume::occupancy_of(update) {
+            if let Ok(mut latest) = self.occupancy.lock() {
+                *latest = Some(found);
+            }
+        }
         let signal = matches!(
             update["sessionUpdate"].as_str(),
             Some("tool_call" | "tool_call_update")

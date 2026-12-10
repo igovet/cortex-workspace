@@ -677,15 +677,24 @@ predecessor's channel is revoked:
   revision, else of a node of the same role in the latest earlier revision that
   completed one.
 
-The four node kinds share one context gate. The session's size is the last turn total
-the engine reported; at most 120,000 tokens, and, when the route's model catalogue
-entry carries a context window (`context_window_tokens`, recorded in the route
-decision), small enough to leave the new brief (12,000 tokens assumed) and a fifth of
-the window free (`context_too_large` otherwise). When the engine reported nothing and
-the catalogue has the window, the size is estimated from what was delivered to the
-session's attempts (four bytes a token) plus 40,000 tokens for each recorded turn's
-tool output (`context_basis: estimated`); with neither, the size is unknown and the
-session is not continued (`context_unknown`). Among the sessions that pass, the one
+The four node kinds share one context gate. The session's size is its engine's own
+context occupancy: the `used` tokens of the last `usage_update` the engine streamed
+in the session's latest turn that carried one (the last model request's tokens against
+the window it reports as `size`), stored with that turn's usage record
+(`contextUsed`, `contextSize`; `context_basis: reported`). It is at most 120,000
+tokens and, against the engine's `size` (else the route's model catalogue
+`context_window_tokens`, recorded in the route decision), small enough to leave the
+new brief (12,000 tokens assumed) and a fifth of the window free (`context_too_large`
+otherwise). The turn totals of a prompt reply (`totalTokens`, `cachedReadTokens`)
+are never used as the size: they add every model request of the turn, so Codex
+reports one context once per request. When the engine sent no occupancy and the
+catalogue has the window, the size is estimated from what was delivered to the
+session's attempts (four bytes a token), 56,000 tokens for the first recorded turn
+(the engine's own prompt and that turn's tool output) and 11,000 for each later one
+(`context_basis: estimated`; the constants are the medians of the stored reported
+usage: first turn 69,800 uncached input plus output tokens against 13,700 delivered
+tokens, later turns 10,900); with neither, the size is unknown and the session is not
+continued (`context_unknown`). Among the sessions that pass, the one
 configured most recently is continued. Route selection prefers a route that can
 continue such a session, never against the owner's rules
 ([warm session](../routing-and-fallback/index.md)).

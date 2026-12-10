@@ -6394,7 +6394,7 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
         t.s.write(|db| {
             db.execute("INSERT INTO usage_records(id,task_id,attempt_id,engine_session_ref,call_sequence,basis,tokens_json,created_at)
                 VALUES ('u','t','x','native:x:fixture-1',1,'engine_reported',?,'2026-12-10T00:00:00Z')",
-                [json!({"totalTokens":tokens}).to_string()])?;
+                [json!({"totalTokens":30_000_000,"contextUsed":tokens}).to_string()])?;
             Ok(())
         }).unwrap();
         let path = t.second(None, t.p.route()).await;
@@ -6404,6 +6404,39 @@ async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
         }
         t.close().await;
     }
+
+    // The engine's own `usage_update` (the last request's tokens against its window) is
+    // stored with the turn's usage, so the next node is sized by it and not by turn totals.
+    let p = Project::new();
+    std::fs::write(p.0.join("usage-update"), "48000 258000").unwrap();
+    let h = p.host().await;
+    let o = h.create("t".into(), "Work".into(), "owner".into()).await.unwrap();
+    let s = p.store();
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[\"src\"]','execution','running','a',NULL)", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let d = h
+        .dispatch("t".into(), o, SessionRole::Worker { assignment: "a".into() }, p.route())
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), d.prompt("fixture-usage-update")).await;
+    // The fixture worker keeps its turn open; the update arrives first and the dropped turn banks it.
+    drop(reply);
+    d.shutdown().await.unwrap();
+    let tokens: String = s
+        .read(|db| Ok(db.query_row(
+            "SELECT tokens_json FROM usage_records WHERE task_id='t' ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?))
+        .unwrap();
+    let tokens: Value = serde_json::from_str(&tokens).unwrap();
+    assert_eq!((tokens["contextUsed"].as_u64(), tokens["contextSize"].as_u64()), (Some(48_000), Some(258_000)), "{tokens}");
+    drop(s);
+    close(h).await;
 }
 async fn worker_question_answer_exact_delivery_and_native_denial() {
     let p = Project::new();
