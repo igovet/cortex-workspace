@@ -2514,7 +2514,7 @@ pub async fn main() {
                 if coordinator_stop
                     && mode == "desktop-worker"
                     && assignment["node"] == "work"
-                    && assignment["objective"] == "Change work.txt"
+                    && assignment["objective"].as_str().is_some_and(|o| o.starts_with("Change work.txt"))
                     && *n == 1
                 {
                     let server = &servers[&sid];
@@ -3281,7 +3281,13 @@ pub async fn main() {
                         }
                         if rolling || active_steering || (coordinator_stop && context["revision"] == 0) {
                             let id = if active_steering { "obsolete" } else { "third" };
-                            tasks.as_array_mut().unwrap().push(json!({"id":id,"role":"general","objective":"Change third.txt after work.txt","dependencies":["work"],"scope":["third.txt"],"model":"auto"}));
+                            let mut node = json!({"id":id,"role":"general","objective":"Change third.txt after work.txt","dependencies":["work"],"scope":["third.txt"],"model":"auto"});
+                            if active_steering || rolling {
+                                // Differing routing keeps this pending node separate from the
+                                // live one; the runtime merges chained same-routing nodes.
+                                node["complexity"] = json!("low");
+                            }
+                            tasks.as_array_mut().unwrap().push(node);
                         }
                         if coordinator_stop && context["revision"] == 1 {
                             assert!(raw.contains("Stop the first worker and replan"), "the original request must reach ordinary planning");
@@ -3758,6 +3764,11 @@ pub async fn main() {
                         ] {
                             wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":update}})).await.unwrap();
                         }
+                    }
+                    if !before.is_empty() && !mode.starts_with("desktop-") {
+                        // Like a real engine, announce the tool call before the MCP request.
+                        wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":
+                            {"sessionUpdate":"tool_call","toolCallId":"fixture-midstream-call","title":"Cortex tool","status":"in_progress"}}})).await.unwrap();
                     }
                     let entry = &servers[&sid];
                     let mut relay =

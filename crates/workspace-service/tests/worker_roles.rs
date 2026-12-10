@@ -1887,6 +1887,7 @@ fn check_brief(ledger: &mut Ledger, brief: &Value, predecessors: &[String]) {
         want.insert("review_packet".into());
     } else if !predecessors.is_empty() {
         want.insert("predecessor_reports".into());
+        want.insert("predecessor_digest".into());
     }
     ledger.check(
         &label,
@@ -1894,6 +1895,23 @@ fn check_brief(ledger: &mut Ledger, brief: &Value, predecessors: &[String]) {
         keys == want,
         format!("{keys:?}"),
     );
+    if stage != "review" && !predecessors.is_empty() {
+        // The bounded predecessor digest names each completed predecessor, its
+        // outcome, its changed files and the report to read on demand.
+        ledger.check(
+            &label,
+            "brief predecessor digest",
+            brief["predecessor_digest"].as_array().is_some_and(|d| {
+                !d.is_empty()
+                    && d.iter().all(|e| {
+                        e["node"].is_string()
+                            && e["outcome"].is_string()
+                            && e["changed_files"].is_object()
+                    })
+            }),
+            compact(&brief["predecessor_digest"]),
+        );
+    }
     ledger.check(
         &label,
         "brief scope",

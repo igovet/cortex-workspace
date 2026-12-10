@@ -238,9 +238,13 @@ impl NativeRoutes for Routes {
                 ".cortex"
             }),
             connection: "qualified-fake".into(),
-            connection_limit: 4,
+            // Pipelined node reviews (queued while another node is unfinished) take worker
+            // slots like any worker, so the held active-steering plan needs room for them.
+            connection_limit: if scenario == "active-steering-hold" { 8 } else { 4 },
             model: if other
-                || role == "worker-code-reviewer" && scenario.starts_with("typed-deliverables")
+                || role == "worker-code-reviewer"
+                    && (scenario.starts_with("typed-deliverables")
+                        || scenario == "active-steering-hold")
             {
                 "fixture-other"
             } else {
@@ -335,7 +339,17 @@ impl Drop for Fixture {
                 }
             }
         }
-        std::fs::remove_dir_all(&self.0).unwrap();
+        // A just-killed peer can still be creating a file for a moment; retry until the
+        // reaped processes are gone.
+        let mut result = std::fs::remove_dir_all(&self.0);
+        for _ in 0..50 {
+            if result.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            result = std::fs::remove_dir_all(&self.0);
+        }
+        result.unwrap();
     }
 }
 /// The task state a failed checkpoint wait prints: every task state, every node with its
@@ -2228,8 +2242,13 @@ async fn active_steering_journey() {
     mark("steer-final-entered").await;
     std::fs::write(project.join("scenario.txt"), "complete").unwrap();
     wait("SELECT count(*)=4 FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'").await;
+    // Only pipelined node reviews (queued while other nodes ran) have started; the
+    // final integration review waits for the whole plan.
     assert_eq!(
-        count("SELECT count(*) FROM runtime_events WHERE type='REVIEW_STARTED'"),
+        count(
+            "SELECT count(*) FROM runtime_events WHERE type='REVIEW_STARTED'
+        AND substr(json_extract(payload_json,'$.node'),1,13)!='_node_review_'"
+        ),
         0
     );
     assert_eq!(
@@ -5237,7 +5256,55 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
                 )
                 .await
                 .unwrap();
-            let _ = worker.prompt(&assignment.to_string()).await;
+            if stage == 6 {
+                // A worker's owner question is a proposal the coordinator disposes of
+                // first (feature: coordinator consultation); the coordinator forwards it
+                // to the owner, which opens the exact wait this journey recovers.
+                let consult_store = f.store();
+                let consult = async {
+                    let proposal = tokio::time::timeout(Duration::from_secs(10), async {
+                        loop {
+                            if let Some(trigger) = consult_store
+                                .read(|db| {
+                                    cortex_core::lifecycle::waits::question_consultation::pending(
+                                        db,
+                                        "checkpoint",
+                                        None,
+                                    )
+                                })
+                                .unwrap()
+                            {
+                                break trigger.obstacle;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("worker question proposal was not retained");
+                    let decider = host
+                        .dispatch(
+                            "checkpoint".into(),
+                            owner.clone(),
+                            SessionRole::OwnerDecision {
+                                obstacle: proposal.clone(),
+                            },
+                            Routes.route(&f.0.join("project"), "orchestrator").unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    // The fixture coordinator forwards the proposal it reads in this line.
+                    let prompt = format!(
+                        "Worker question proposal: {}",
+                        json!({"proposal":proposal})
+                    );
+                    let _ = decider.prompt(&prompt).await;
+                    decider.shutdown().await.unwrap();
+                };
+                let brief = assignment.to_string();
+                let _ = tokio::join!(worker.prompt(&brief), consult);
+            } else {
+                let _ = worker.prompt(&assignment.to_string()).await;
+            }
             worker.shutdown().await.unwrap();
             assert!(index < 2);
         }
@@ -5371,7 +5438,8 @@ async fn checkpoint_recovery(stage: usize, legacy: bool) {
             assert_eq!(
                 db.query_row("SELECT count(*) FROM delegation_provisioning", [], |r| r
                     .get::<_, i64>(0))?,
-                if stage == 6 {4} else {3}
+                // Stage 6 adds the coordinator session that disposed of the worker question.
+                if stage == 6 {5} else {3}
             );
             if stage == 6 {
                 let waits = cortex_core::lifecycle::waits::projection_tx(db, "checkpoint")?;
@@ -7753,10 +7821,18 @@ async fn binary_journey(scenario: &str) {
                     )
                 })
                 .unwrap();
-            let mut stream = workspace_service::connect(&socket).await.unwrap();
-            workspace_service::write_frame(&mut stream,&json!({"jsonrpc":"2.0","id":99,"method":"executions.control",
-                "params":{"projectId":id,"executionId":execution,"requestId":"lost-stop","action":"command_stop","toolCallRef":reference,"reason":"Stop fixture-owned command"}})).await.unwrap();
-            let refused = workspace_service::read_frame(&mut stream).await.unwrap();
+            // The recovery signal can precede the restarted service's project activation;
+            // `project_inactive` is that window, never the refusal under test.
+            let refused = loop {
+                let mut stream = workspace_service::connect(&socket).await.unwrap();
+                workspace_service::write_frame(&mut stream,&json!({"jsonrpc":"2.0","id":99,"method":"executions.control",
+                    "params":{"projectId":id,"executionId":execution,"requestId":"lost-stop","action":"command_stop","toolCallRef":reference,"reason":"Stop fixture-owned command"}})).await.unwrap();
+                let reply = workspace_service::read_frame(&mut stream).await.unwrap();
+                if reply["error"]["message"] != "project_inactive" {
+                    break reply;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
             assert_eq!(
                 refused["error"]["message"],
                 "native_command_outcome_unknown"
@@ -7776,8 +7852,16 @@ async fn binary_journey(scenario: &str) {
                         )?)
                     })
                     .unwrap();
-                rpc(&socket,"executions.control",json!({"projectId":id,"executionId":execution,
-                    "requestId":"recovered-stop","action":"command_stop","toolCallRef":reference,"reason":"Stop fixture-owned command"})).await;
+                // Wait out the restarted service's project activation window.
+                loop {
+                    let reply = rpc_allow_error(&socket,"executions.control",json!({"projectId":id,"executionId":execution,
+                        "requestId":"recovered-stop","action":"command_stop","toolCallRef":reference,"reason":"Stop fixture-owned command"})).await;
+                    if reply["error"]["message"] != "project_inactive" {
+                        assert!(reply.get("error").is_none(), "executions.control: {reply}");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             } else {
                 std::fs::write(f.0.join("project/command-release"), "release").unwrap();
             }
