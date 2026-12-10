@@ -21,6 +21,8 @@ use std::{
 pub(super) mod integration;
 #[path = "workspace_worktree_git/ordinary.rs"]
 pub(super) mod ordinary;
+#[path = "workspace_worktree_git/release.rs"]
+pub mod release;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Worktree {
@@ -565,6 +567,14 @@ impl Worktree {
     fn observe_registration(&self, logical: &Path) -> CoreResult<Witness> {
         let t = &self.path;
         let gitfile = t.join(".git");
+        // A copy the runtime detached to free its branch returns to it as soon as
+        // the branch is free; until then it is valid only at the released commit.
+        if !t.starts_with(logical) {
+            release::reattach(t, logical);
+        }
+        let attached = line(t, &["symbolic-ref", "--quiet", "HEAD"]).ok().as_deref()
+            == Some(format!("refs/heads/{}", self.branch).as_str());
+        let released = !attached && release::detached_by_release(t, &self.branch);
         let tree = identity(t, true)?;
         let gitfile_identity = identity(&gitfile, false)?;
         if t.starts_with(logical)
@@ -572,8 +582,7 @@ impl Worktree {
             || git_path(logical, "--git-common-dir")? != self.common
             || git_path(t, "--git-common-dir")? != self.common
             || Path::new(&line(t, &["rev-parse", "--show-toplevel"])?) != t
-            || line(t, &["symbolic-ref", "--quiet", "HEAD"])?
-                != format!("refs/heads/{}", self.branch)
+            || !(attached || released)
         {
             return refuse("worktree_unavailable");
         }
@@ -589,8 +598,10 @@ impl Worktree {
             if expected != common_identity {
                 return refuse("worktree_unavailable");
             }
-            check_branch_occupancy(logical, &self.branch, Some(t))
-                .map_err(|_| CoreError::Refused("worktree_unavailable"))?;
+            if attached {
+                check_branch_occupancy(logical, &self.branch, Some(t))
+                    .map_err(|_| CoreError::Refused("worktree_unavailable"))?;
+            }
         }
         let admin_identity = identity(&admin, true)?;
         Ok(Witness {

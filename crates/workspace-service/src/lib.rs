@@ -54,6 +54,7 @@ mod native_command_sandbox;
 mod native_command_scope;
 #[doc(hidden)]
 pub mod native_command_supervisor;
+mod native_branch_release;
 mod native_commands;
 mod native_context_tools;
 mod native_controls;

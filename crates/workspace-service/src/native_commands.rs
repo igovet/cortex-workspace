@@ -3141,6 +3141,18 @@ pub(super) async fn execute(
         }
         return Ok(crate::native_sources::reply(v));
     }
+    if name == "project_git" && args["kind"] == crate::native_branch_release::KIND {
+        return crate::native_branch_release::execute(
+            &executor,
+            &credential,
+            &i,
+            &mode,
+            &root,
+            checkout.as_ref(),
+            &args,
+        )
+        .await;
+    }
     let readonly = crate::native_engine_policy::read_only(&i);
     let mut argv: Vec<String> = if name == "project_git" {
         project_git_argv(&args)?

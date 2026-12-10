@@ -2313,6 +2313,81 @@ async fn channel_source_project_and_commands() {
         check(&w, "project_git", bad, json!({"/result/isError":true})).await;
     }
 
+    use rusqlite::OptionalExtension as _;
+    // A branch held by a linked worktree: Cortex's own copy is released by the runtime,
+    // a checkout it did not create is reported and left alone.
+    {
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("/usr/bin/git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let holder = p.0.with_file_name(format!(
+            "{}-release-holder",
+            p.0.file_name().unwrap().to_string_lossy()
+        ));
+        let before = git(&p.0, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        git(&p.0, &["branch", "relstage"]);
+        git(&p.0, &["worktree", "add", "-q", holder.to_str().unwrap(), "relstage"]);
+        std::fs::write(holder.join("work.txt"), "unsaved").unwrap();
+        check(
+            &w,
+            "project_git",
+            json!({"kind":"release_branch","rev":"relstage","request_key":"rel-foreign"}),
+            json!({"/result/structuredContent/status":"foreign_worktree"}),
+        )
+        .await;
+        assert_eq!(git(&holder, &["rev-parse", "--abbrev-ref", "HEAD"]), "relstage");
+        let saved: Option<String> = s.read(|db| Ok(db.query_row("SELECT workspace_root FROM task_workspaces WHERE task_id='t'",[],|r|r.get(0)).optional()?)).unwrap();
+        let holder_text = holder.to_string_lossy().into_owned();
+        s.write(|db| {
+            db.execute("INSERT OR REPLACE INTO task_workspaces VALUES ('t',?,'2026-01-01T00:00:00Z')", [&holder_text])?;
+            Ok(())
+        })
+        .unwrap();
+        check(
+            &w,
+            "project_git",
+            json!({"kind":"release_branch","rev":"relstage","request_key":"rel-own"}),
+            json!({"/result/structuredContent/status":"released"}),
+        )
+        .await;
+        assert_eq!(git(&holder, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+        assert_eq!(std::fs::read_to_string(holder.join("work.txt")).unwrap(), "unsaved");
+        let events: i64 = s.read(|db| Ok(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_BRANCH_RELEASED' AND json_extract(payload_json,'$.branch')='relstage' AND json_extract(payload_json,'$.worktree')=?",[&holder_text],|r|r.get(0))?)).unwrap();
+        assert_eq!(events, 1);
+        // The project folder now switches, keeping an untracked file.
+        std::fs::write(p.0.join("mount-data.zip"), "zip").unwrap();
+        git(&p.0, &["switch", "-q", "relstage"]);
+        assert_eq!(std::fs::read_to_string(p.0.join("mount-data.zip")).unwrap(), "zip");
+        git(&p.0, &["switch", "-q", &before]);
+        std::fs::remove_file(p.0.join("mount-data.zip")).unwrap();
+        // Replaying the request returns the recorded answer, not a second release.
+        check(
+            &w,
+            "project_git",
+            json!({"kind":"release_branch","rev":"relstage","request_key":"rel-own"}),
+            json!({"/result/structuredContent/status":"released"}),
+        )
+        .await;
+        s.write(move |db| {
+            match saved {
+                Some(root) => db.execute("UPDATE task_workspaces SET workspace_root=? WHERE task_id='t'", [&root])?,
+                None => db.execute("DELETE FROM task_workspaces WHERE task_id='t'", [])?,
+            };
+            Ok(())
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&holder).unwrap();
+        git(&p.0, &["worktree", "prune"]);
+        git(&p.0, &["branch", "-D", "relstage"]);
+    }
+
     // This filter exists only through an include. The required but inert
     // false command would fail a worktree comparison if Git activated it.
     std::fs::write(p.0.join(".gitattributes"), "src/value filter=synthetic\n").unwrap();
