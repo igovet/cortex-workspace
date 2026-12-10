@@ -51,7 +51,9 @@ export function taskActionsFor(v: TaskView, ws: ActionScope): TaskAction[] {
     const key = revealKey(machine.id, id, task.executionId);
     queueMicrotask(() => revealCard(key, onScreen(), selectors, focus));
   };
-  add("open", "Open task", "arrow-right", () => ws.go(taskRoute(v)));
+  // The task's own page offers no way to open itself.
+  const here = ws.router.route();
+  if (!(here.name === "task" && here.task === id && here.machine === machine.id && !here.tab && !here.live)) add("open", "Open task", "arrow-right", () => ws.go(taskRoute(v)));
   add("preview", "Preview in Inspector", "eye", () => ws.select(id), ws.inspectable() ? undefined : "This screen has no inspector", { keys: "Space" });
   const answering = model?.mode === "live" && task.conflict === "none" && (model.open.length > 0 || (v.column === "needs" && task.observedPhase !== "recovery"));
   if (answering) add("answer", "Answer", "message", () => reveal([".conversation-actions .dc:not(.dc-done)"], true));

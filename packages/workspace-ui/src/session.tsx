@@ -1933,7 +1933,7 @@ export function TaskPage(props: { id: string }) {
               }</For>
             } />
           </div>
-          <Show when={open() && ws.compactControls?.()}><button type="button" class="ws-right-backdrop" tabindex="-1" aria-label="Dismiss work panel" onClick={closeDock} /></Show>
+          <Show when={ws.compactControls?.()}><button type="button" class="ws-right-backdrop" data-open={open() ? "" : undefined} tabindex="-1" aria-hidden={open() ? undefined : "true"} aria-label="Dismiss work panel" onClick={closeDock} /></Show>
           <WorkDock open={open()} route={route()} changes={m().session.changes?.files} close={closeDock}>
             <Show when={shown() && open()}><Switch>
               <Match when={tab() === "workers"}>

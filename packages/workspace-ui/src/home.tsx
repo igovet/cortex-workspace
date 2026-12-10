@@ -17,7 +17,8 @@ export function NeedRow(props: { view?: TaskView; decision: Decision; waiting: s
     onKeyDown={e => { if (e.key === " " && props.onPreview) { e.preventDefault(); props.onPreview(); } }}>
     <span class={`kind ${props.decision.tone}`}><I n={props.decision.icon} s={14} />{props.decision.kind}</span>
     <span class="ask trunc">{props.decision.ask}</span>
-    <span class="where trunc"><span class="trunc">{props.decision.where}</span><TaskBranch view={props.view} /></span><span class="age">{props.waiting}</span>
+    <span class="where trunc"><span class="trunc"><Show when={props.decision.title !== undefined && props.decision.place !== undefined} fallback={props.decision.where}>
+      <span class="w-place">{props.decision.place}</span><span class="w-sep"> / </span><span class="w-title">{props.decision.title}</span></Show></span><TaskBranch view={props.view} /></span><span class="age">{props.waiting}</span>
   </A><Show when={props.view}>{v => <TaskMenuButton view={v()} />}</Show></div>;
 }
 

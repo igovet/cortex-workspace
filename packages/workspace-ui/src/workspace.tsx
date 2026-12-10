@@ -14,6 +14,7 @@ import { CODE_LANGUAGE } from "./code-support";
 import { installLinkSelection } from "./link-selection";
 import { writeClipboard } from "./message-copy";
 import { installSidebarSwipe } from "./sidebar-swipe";
+import { bindDrawerGesture, EDGE_INSET, EDGE_ZONE, inEdgeZone, type DrawerHandle } from "./drawer-gesture";
 import { workspaceCopy, type CopyKey } from "./copy";
 import { useWs, WsContext, type DemoSlot, type Shell, type WindowChrome, type Ws } from "./ctx";
 import { CompactWebActions, FrameMenus, Inspector, Nav, PhoneBar, PhoneConnection, PhoneDrawerHead, Terminal, TitleBar } from "./frame";
@@ -68,7 +69,9 @@ import "./page-surfaces.css";
 import "./review-surfaces.css";
 import "./polish.css";
 import type { TerminalPort } from "./terminal-client";
-import { closeTopLayer, useHistoryBack } from "./back-stack";
+import { closeTopLayer, pushLayer, useHistoryBack } from "./back-stack";
+import { transformDuration } from "./sheet-motion";
+import { viewTransition } from "./view-transition";
 import { haptic } from "./haptics";
 
 const typing = (el: Element | null) => el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement
@@ -281,6 +284,9 @@ export function Workspace(props: WorkspaceProps) {
     onCleanup(() => { delete document.documentElement.dataset.shell; });
   }
   const [drawer, setDrawer] = createSignal(false);
+  // The drawer layer stays in the document while it slides out, and is laid out shut for one frame before it slides in.
+  const [drawerShown, setDrawerShown] = createSignal(false);
+  const [drawerSettled, setDrawerSettled] = createSignal(false);
   const router = tabs.active;
   // What is on view in the active tab counts as seen; the sidebar marks every other change until it is opened.
   const locals = new Map<number, TabLocal>();
@@ -633,6 +639,76 @@ export function Workspace(props: WorkspaceProps) {
   onCleanup(() => { document.removeEventListener("focusin", onFocusIn, true); lost.disconnect(); });
 
   createEffect(on(() => router.path(), () => setDrawer(false), { defer: true }));
+  let drawerLayer: HTMLElement | undefined, drawerTimer: ReturnType<typeof setTimeout> | undefined;
+  const drawerMs = () => {
+    if (!drawerLayer || typeof getComputedStyle !== "function") return 0;
+    const css = getComputedStyle(drawerLayer.querySelector(".ws-drawer") ?? drawerLayer);
+    return transformDuration(css.transitionProperty, css.transitionDuration);
+  };
+  const unmountDrawer = () => {
+    clearTimeout(drawerTimer);
+    const ms = drawerMs();
+    // A drawer with no transition (reduced motion, a plain test DOM) leaves at once; otherwise it leaves when the slide ends.
+    if (!ms) { setDrawerShown(false); return; }
+    drawerTimer = setTimeout(() => { if (!drawer()) setDrawerShown(false); }, ms + 60);
+  };
+  createEffect(on(drawer, open => {
+    clearTimeout(drawerTimer);
+    if (open) {
+      const already = drawerShown();
+      setDrawerShown(true);
+      if (already) setDrawerSettled(true);
+      else {
+        // The layer is painted shut first, so the slide has somewhere to start from.
+        drawerLayer?.getBoundingClientRect();
+        const settle = () => { if (drawer()) setDrawerSettled(true); };
+        typeof requestAnimationFrame === "function" ? requestAnimationFrame(() => requestAnimationFrame(settle)) : settle();
+      }
+    } else { setDrawerSettled(false); unmountDrawer(); }
+  }));
+  createEffect(() => { if (!drawerMode()) { setDrawer(false); setDrawerShown(false); setDrawerSettled(false); } });
+  // The drawer's layer, registered as a back-stack layer while it is open, so a narrow browser's Back closes it too.
+  createEffect(() => {
+    if (!drawer()) return;
+    const retire = pushLayer(() => setDrawer(false));
+    onCleanup(retire);
+  });
+  // Finger-following drag: from the left edge strip to open, anywhere on the open drawer (or its scrim) to close.
+  const layerHandle = (el: HTMLElement | undefined, side: "left" | "right"): DrawerHandle | null => {
+    if (!el) return null;
+    const panel = el.querySelector<HTMLElement>(".ws-drawer, .work-dock") ?? el;
+    return {
+      width: panel.getBoundingClientRect().width || 1,
+      follow: true,
+      paint: p => { el.style.setProperty("--dp", String(p)); el.dataset.dragging = ""; },
+      release: open => {
+        el.style.setProperty("--dp", open ? "1" : "0");
+        delete el.dataset.dragging;
+        // Once the state has caught up with the release, the stylesheet carries the value and the inline one goes.
+        const clear = () => el.style.removeProperty("--dp");
+        typeof requestAnimationFrame === "function" ? requestAnimationFrame(() => requestAnimationFrame(clear)) : clear();
+      },
+    };
+  };
+  if (phone || compactWeb()) onCleanup(bindDrawerGesture({
+    side: "left",
+    isOpen: drawer,
+    start: (mode, target) => {
+      if (!drawerMode() || (mode === "open" && (rightDrawer() || !allowsSidebarSwipe(target)))) return null;
+      if (mode === "open") {
+        clearTimeout(drawerTimer);
+        setDrawerShown(true);
+        drawerLayer?.getBoundingClientRect();
+        const layer = document.querySelector<HTMLElement>(".ws-drawer-layer");
+        if (layer) { layer.dataset.state = "closed"; layer.dataset.dragging = ""; }
+        return layerHandle(layer ?? undefined, "left");
+      }
+      return layerHandle(document.querySelector<HTMLElement>(".ws-drawer-layer") ?? undefined, "left");
+    },
+    commit: open => {
+      if (open) { setDrawer(true); setDrawerSettled(true); } else { setDrawer(false); setDrawerSettled(false); unmountDrawer(); }
+    },
+  }));
   createEffect(on(drawer, open => {
     if (open) shell?.querySelector<HTMLElement>(".ws-drawer-h button")?.focus({ preventScroll: true });
     else if (document.activeElement === document.body) shell?.querySelector<HTMLElement>(".ws-phonebar button, .tb-toggle")?.focus({ preventScroll: true });
@@ -640,10 +716,13 @@ export function Workspace(props: WorkspaceProps) {
   const allowsSidebarSwipe = (target: Element) => shell?.contains(target) && !modal()
     && !document.querySelector("dialog[open], [popover]:popover-open");
   onCleanup(installSidebarSwipe({
+    // The edge strip and the open drawer belong to the finger-following drag (drawer-gesture.ts); a short swipe elsewhere still opens it.
     mode: target => {
       if (!drawerMode() || (!drawer() && rightDrawer()) || !allowsSidebarSwipe(target)) return null;
+      if (phone) return drawer() ? null : "open";
       return drawer() ? (target.closest(".ws-drawer-layer") ? "close" : null) : "open";
     },
+    skip: x => phone ? inEdgeZone(x, window.innerWidth, "left") : false,
     commit: mode => setDrawer(mode === "open"),
   }));
   onCleanup(installSidebarSwipe({
@@ -652,9 +731,42 @@ export function Workspace(props: WorkspaceProps) {
       if (!ws.compactControls?.() || drawer() || !allowsSidebarSwipe(target)) return null;
       if (!shell?.querySelector(".ws-phonebar .right-panel-toggle")) return null;
       if (!rightDrawer()) return "open";
-      return target.closest(".work-dock, .workspace > .inspector, .ws-right-backdrop") ? "close" : null;
+      // On the phone the finger-following drag below owns shutting the panel.
+      return !phone && target.closest(".work-dock, .workspace > .inspector, .ws-right-backdrop") ? "close" : null;
     },
+    skip: x => !!phone && inEdgeZone(x, window.innerWidth, "right"),
     commit: mode => panels.setRightPanel(mode === "open"),
+  }));
+  // The right panel (work details, worker panel) is a drawer too: it follows the finger from the right edge strip, and back out.
+  const dockHandle = (mode: "open" | "close"): DrawerHandle | null => {
+    const dock = document.querySelector<HTMLElement>(".ws-pane:not([data-parked]) .work-dock");
+    const width = Math.min(360, Math.round(window.innerWidth * .85));
+    const holder = dock?.parentElement;
+    if (!dock || !holder) return { width, follow: false, paint: () => undefined, release: () => undefined };
+    if (mode === "open") dock.hidden = false;
+    holder.dataset.dockDragging = "";
+    holder.style.setProperty("--dp", mode === "open" ? "0" : "1");
+    return {
+      width: dock.getBoundingClientRect().width || width,
+      follow: true,
+      paint: p => holder.style.setProperty("--dp", String(p)),
+      release: open => {
+        delete holder.dataset.dockDragging;
+        holder.style.removeProperty("--dp");
+        if (!open && mode === "open") dock.hidden = true;
+      },
+    };
+  };
+  if (phone) onCleanup(bindDrawerGesture({
+    side: "right",
+    isOpen: () => !!rightDrawer(),
+    start: (mode, target) => {
+      if (drawer() || !ws.compactControls?.() || !allowsSidebarSwipe(target)) return null;
+      if (!shell?.querySelector(".ws-phonebar .right-panel-toggle")) return null;
+      if (mode === "open") return rightDrawer() ? null : dockHandle("open");
+      return target.closest(".work-dock, .workspace > .inspector, .ws-right-backdrop") ? dockHandle("close") : null;
+    },
+    commit: open => panels.setRightPanel(open),
   }));
   if (phone) {
     // The page is as tall as what the on-screen keyboard leaves, so the composer stays above it. visualViewport is what the
@@ -701,15 +813,25 @@ export function Workspace(props: WorkspaceProps) {
     }
     if (drawer()) { setDrawer(false); return true; }
     if (rightPanelOpen()) { panels.setRightPanel(false); return true; }
-    if (router.canBack()) { router.back(); return true; }
+    // A screen change by Back is the pop of a push: the new screen slides in from the left (view-transition.ts, phone shell only).
+    if (router.canBack()) { viewTransition(() => router.back(), "back"); return true; }
     const r = route();
-    if (r.name !== "home" && r.name !== "root") { go({ name: "home", machine: machine().id }); return true; }
+    if (r.name !== "home" && r.name !== "root") { viewTransition(() => go({ name: "home", machine: machine().id }), "back"); return true; }
     return false;
   }
 
   // The logo stands only while the machine has not been heard from, or answered without a view to show. A service that cannot be
   // reached is the offline workspace: the frame with its Offline notice and Retry, as on any later disconnect. Once built, the
   // frame stays, so a retry never drops back to the logo.
+  // The settings read is retried every few seconds on its own, and a remote machine's first answers are often late: the notice appears
+  // only when the read has kept failing for a while, so a start that is merely slow shows none.
+  const [machineNotice, setMachineNotice] = createSignal(false);
+  createEffect(() => {
+    const stuck = !!store.machineIssue() && !store.machineLoaded();
+    if (!stuck) { setMachineNotice(false); return; }
+    const timer = setTimeout(() => setMachineNotice(true), 9000);
+    onCleanup(() => clearTimeout(timer));
+  });
   const unreachable = () => { const s = store.connection().state; return s === "unavailable" || s === "disconnected"; };
   // The machine's own settings (the composer's models and efforts) are part of the first screen: the logo stays until they are in, or
   // until waiting for them has run out, so the interface is never first shown with its pickers still empty.
@@ -756,9 +878,9 @@ export function Workspace(props: WorkspaceProps) {
                 <button class="lnk" onClick={() => void store.reload()}>Retry</button>
               </div>
             </Show>
-            <Show when={store.machineIssue() && !store.machineLoaded() && store.connection().state === "connected"}>
+            <Show when={machineNotice() && store.connection().state === "connected"}>
               <div class="strip warn" role="alert" data-reason={store.machineIssue() ?? undefined}><span>The machine's models and settings could not be read yet. Retrying automatically.</span>
-                <button class="lnk" onClick={() => void store.reload()}>Retry</button>
+                <button class="btn btn-sm" onClick={() => void store.reload()}>Retry</button>
               </div>
             </Show>
             <Show when={store.modelsIssue() && store.connection().state === "connected"}>
@@ -774,14 +896,14 @@ export function Workspace(props: WorkspaceProps) {
               return <TabPane id={id} shown={shown} recent={recentPanes} retention={retentionTick} shouldRelease={() => shouldRelease(id)} make={() => paneWs(id, shown)} unsent={unsent.add(id)} retain={retained.add(id)} keepFocus={() => keepStripFocus} home={() => main} />;
             }}</For></div></TaskWorkspaceDock.Provider>
           </main>
-          <Show when={inspectorDrawer()}><button type="button" class="ws-right-backdrop" tabindex="-1" aria-label="Dismiss inspector" onClick={() => panels.setRightPanel(false)} /></Show>
+          <Show when={inspectorDrawer()}><button type="button" class="ws-right-backdrop" data-open="" tabindex="-1" aria-label="Dismiss inspector" onClick={() => panels.setRightPanel(false)} /></Show>
           <Show when={store.ready() && route().name !== "task" && inspectable() && panels.inspectorVisible()}><Inspector taskWorkspaceDock={setTaskWorkspaceDock} taskWorkspaceVisible={taskWorkspaceVisible()} /></Show>
         </div>
-        <Show when={drawerMode() && drawer()}>
-          <div class="ws-drawer-layer">
+        <Show when={drawerMode() && drawerShown()}>
+          <div class="ws-drawer-layer" ref={el => { drawerLayer = el; }} data-state={drawerSettled() ? "open" : "closed"}>
             <button class="ws-scrim" aria-label="Close sidebar backdrop" tabindex="-1" onClick={() => setDrawer(false)} />
             <div id="ws-navigation-drawer" class="ws-drawer" role="dialog" aria-modal="true" aria-label="Menu" onKeyDown={e => { if (e.key === "Escape") setDrawer(false); }}>
-              <div class="ws-drawer-h"><button class="ib" aria-label="Close menu" onClick={() => setDrawer(false)}><I n="panel-left" /></button><Show when={phone} fallback={<span>Menu</span>}><PhoneDrawerHead onOpen={() => setDrawer(false)} /></Show></div>
+              <div class="ws-drawer-h"><Show when={!phone}><button class="ib" aria-label="Close menu" onClick={() => setDrawer(false)}><I n="panel-left" /></button></Show><Show when={phone} fallback={<span>Menu</span>}><PhoneDrawerHead onOpen={() => setDrawer(false)} /></Show></div>
               <Nav />
             </div>
           </div>

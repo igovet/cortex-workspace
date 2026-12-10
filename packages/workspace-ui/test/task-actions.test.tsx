@@ -135,7 +135,9 @@ it("shows only available task menu actions in list, board, Home, sidebar and tas
     await mount(route);
     get<HTMLButtonElement>(`${selector} button[aria-label="Actions for Unified controls"]`).click();
     expect(menu().some(([id]) => id === "preview")).toBe(route.name !== "task");
-    expect(menu().filter(([id]) => id !== "preview"), selector).toEqual(expected);
+    // The task's own page does not offer to open itself; every other surface does.
+    expect(menu().filter(([id]) => id !== "preview" && id !== "open"), selector).toEqual(expected);
+    expect(menu().some(([id]) => id === "open")).toBe(route.name !== "task");
   }
 });
 

@@ -154,16 +154,18 @@ html:not([data-shell="phone"]) dialog.dlg { box-shadow: var(--elev-3); border-ra
 @media (prefers-reduced-motion: no-preference) {
   @supports selector(::view-transition-old(root)) {
     ::view-transition-old(root), ::view-transition-new(root) { animation-duration: var(--motion-base); animation-timing-function: var(--ease-out); }
+    html[data-shell="phone"]::view-transition-new(root) { animation-duration: var(--motion-slow); animation-timing-function: var(--ease-emph-out); }
+    html[data-shell="phone"]::view-transition-old(root) { animation-duration: var(--motion-base); animation-timing-function: var(--ease-emph-in); }
     html[data-vt="forward"][data-shell="phone"]::view-transition-new(root) { animation-name: ws-vt-in-right; }
     html[data-vt="forward"][data-shell="phone"]::view-transition-old(root) { animation-name: ws-vt-out-left; }
     html[data-vt="back"][data-shell="phone"]::view-transition-new(root) { animation-name: ws-vt-in-left; }
     html[data-vt="back"][data-shell="phone"]::view-transition-old(root) { animation-name: ws-vt-out-right; }
   }
 }
-@keyframes ws-vt-in-right { from { transform: translateX(28px); opacity: 0; } }
-@keyframes ws-vt-out-left { to { transform: translateX(-28px); opacity: 0; } }
-@keyframes ws-vt-in-left { from { transform: translateX(-28px); opacity: 0; } }
-@keyframes ws-vt-out-right { to { transform: translateX(28px); opacity: 0; } }
+@keyframes ws-vt-in-right { from { transform: translateX(36px); opacity: 0; } }
+@keyframes ws-vt-out-left { to { transform: translateX(-36px); opacity: 0; } }
+@keyframes ws-vt-in-left { from { transform: translateX(-36px); opacity: 0; } }
+@keyframes ws-vt-out-right { to { transform: translateX(36px); opacity: 0; } }
 
 /* ---------- A fill never touches a rule ---------- */
 /* A row in a divided list or card (a border-top between rows, or a card edge) keeps its hover, selected and pressed fill off the

@@ -30,6 +30,18 @@ function swipe(target: Element, from: number, to: number) {
     target.dispatchEvent(event);
   }
 }
+/** A drag with moves in between: what the finger-following drawer reads. */
+function drag(target: Element, from: number, to: number) {
+  const send = (type: string, x: number, ended = false) => {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    const points = [{ identifier: 1, clientX: x, clientY: 120 }];
+    Object.defineProperties(event, { touches: { value: ended ? [] : points }, changedTouches: { value: points } });
+    target.dispatchEvent(event);
+  };
+  send("touchstart", from);
+  for (let i = 1; i <= 6; i++) send("touchmove", from + ((to - from) * i) / 6);
+  send("touchend", to, true);
+}
 const type = (label: string, value: string) => { const el = document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!; el.value = value; el.dispatchEvent(new Event("input", { bubbles: true })); };
 const deferred = <T,>() => { let resolve!: (v: T) => void, reject!: (e: Error) => void; const promise = new Promise<T>((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
 
@@ -147,7 +159,9 @@ it("restores a phone conversation after WebView remount and isolates machines an
     history.pushState(null, "", `/m/local/t/task-1${tail}`);
     window.dispatchEvent(new PopStateEvent("popstate"));
     await settle();
-    expect(button("Menu")).toBeTruthy();
+    // A task page offers Back in the menu's place when it can go back; the menu is then one edge swipe away.
+    expect(button("Menu") ?? button("Back")).toBeTruthy();
+    if (!button("Menu")) continue;
     button("Menu")!.click();
     expect(document.querySelector(".ws-drawer")).toBeTruthy();
     expect(applyBackdrop()).toBe(true);
@@ -200,7 +214,7 @@ it("keeps the phone menu on Settings, Board, Inbox and Archive and opens from pa
     expect(button("Menu")?.getAttribute("aria-expanded")).toBe("true");
     const drawer = document.querySelector(".ws-drawer")!;
     expect(title === "Settings" ? drawer.textContent : drawer.querySelector('[aria-label="Search"]')?.getAttribute("aria-label"), path).toContain(title === "Settings" ? "Back to workspace" : "Search");
-    swipe(drawer, 230, 120);
+    drag(drawer, 230, 60);
     expect(document.querySelector(".ws-drawer")).toBeNull();
   }
 });

@@ -26,9 +26,12 @@ export function snapOffsets(height: number, snaps: boolean): number[] {
   return [0, Math.max(0, Math.round(height - visible))];
 }
 
-/** Dragging above the open place resists: the sheet follows a quarter of the distance, so it feels tethered, not loose. */
+/** Dragging above the open place resists like a rubber band, so the sheet feels tethered, not loose. */
 export function resist(position: number): number {
-  return position < 0 ? position * .25 : position;
+  if (position >= 0) return position;
+  // A rubber band: the first pixels follow the finger closely, then it takes ever more pull for each one (never more than 220 px).
+  const pull = -position;
+  return -(pull * .55 / (1 + pull / 400));
 }
 
 /** Where the sheet is drawn for a drag of `dy` from the stop it rested at (`rest`). */

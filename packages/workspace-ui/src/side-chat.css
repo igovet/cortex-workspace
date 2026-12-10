@@ -28,9 +28,9 @@
 .sidechat-pill { position: fixed; right: 16px; bottom: 16px; z-index: 44; display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: 10px; background: var(--bg-raised); border: 1px solid var(--line-strong); }
 .sidechat-pill-open { gap: 6px; }
 /* On a phone the chat is a bottom sheet: the whole width, no drag or resize. */
-.sidechat.sidechat-sheet { left: 0; right: 0; bottom: 0; top: auto; width: auto; height: min(70vh, 560px); border-radius: 12px 12px 0 0; padding-bottom: env(safe-area-inset-bottom); }
+.sidechat.sidechat-sheet { left: 0; right: 0; bottom: 0; top: auto; width: auto; height: min(70vh, 560px); border-radius: 12px 12px 0 0; padding-bottom: var(--inset-bottom); }
 .sidechat-sheet .sidechat-head { cursor: default; }
-.sidechat-pill[data-shell="phone"] { right: 8px; bottom: max(8px, env(safe-area-inset-bottom)); }
+.sidechat-pill[data-shell="phone"] { right: 8px; bottom: max(8px, var(--inset-bottom)); }
 .sidechat.sidechat-docked {
   position: static;
   flex: 1;
