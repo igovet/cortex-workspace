@@ -9,7 +9,7 @@ it("lays the new task form out in its own classes: kind switch and pickers stack
   expect(tsx).toContain('class="nt-top"');
   expect(tsx).toContain('class="nt-scopes"');
   expect(tsx).toContain('class="nt-foot"');
-  expect(tsx).toMatch(/Save draft<\/button>/);
+  expect(tsx).toMatch(/label: "Save draft"/);
   expect(tsx).toMatch(/Start now<\/button>/);
   expect(css).toMatch(/@container page \(max-width: 560px\) \{ \.nt-top \{ flex-direction: column/);
   expect(css).toMatch(/\.nt-foot-actions \{ display: grid; grid-template-columns: 1fr 1fr; \}/);

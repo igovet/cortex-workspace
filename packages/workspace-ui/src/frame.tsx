@@ -2,7 +2,7 @@ import { viewTransition } from "./view-transition";
 import { SprintBar } from "./board";
 import { PanelWidthGrip } from "./panel-width-grip";
 import { TaskBranch, taskBranch } from "./task-branch";
-import { createMemo, For, Index, Match, Show, Switch, type JSX } from "solid-js";
+import { createEffect, createMemo, For, Index, Match, Show, Switch, type JSX } from "solid-js";
 import { CopyObjectId, type ObjectId } from "./object-id";
 import { LiveTerminal } from "./terminal";
 import { FEATURES, sprintCloseBlockers, type Sprint } from "@cortex/workspace-domain";
@@ -139,6 +139,14 @@ export function TitleBar(props: { drawerOpen?: boolean }) {
     return r.name === "home" ? "Home" : r.name === "board" ? "Board" : r.name === "inbox" ? "Inbox" : r.name === "archive" ? "Archive" : r.name === "new" ? (r.kind === "sprint" ? "New sprint" : "New task") : r.name === "settings" ? "Settings" : r.name === "notfound" ? "Not found" : "";
   };
   const areaName = () => { const r = route(); return r.name !== "project" ? null : r.view === "code" ? "Code" : r.view === "git" || r.view === "worktrees" ? "Git" : null; };
+  // The window title names the view, so a tab or taskbar entry says where the owner is.
+  const VIEW_NAME: Record<string, string> = { board: "Board", list: "List", code: "Code", git: "Git", worktrees: "Worktrees", knowledge: "Knowledge and skills", settings: "Settings" };
+  createEffect(() => {
+    if (typeof document === "undefined") return;
+    const r = route(), name = ctx.summary()?.project.name;
+    const part = r.name === "project" ? VIEW_NAME[r.view ?? "board"] : crumb();
+    (document.head.querySelector("title") ?? document.head.appendChild(document.createElement("title"))).textContent = [part, r.name === "project" ? name : ""].filter(Boolean).join(" · ");
+  });
   const connection = () => ws.machine().connection === "connected" ? { text: "Connected", tone: "st-ok" } : { text: "Offline", tone: "st-idle" };
   return <header ref={revealCutIn} class="titlebar" inert={props.drawerOpen === true} {...bandHandlers(ws.chrome)}>
     <button data-tooltip="Sidebar · Ctrl+B" class="ib panel-t tb-toggle" aria-label="Sidebar" aria-pressed={props.drawerOpen === undefined ? ws.panels.sidebarShown() : undefined} aria-expanded={props.drawerOpen} onClick={() => ws.panels.toggleSidebar()}><I n="panel-left" /></button>
@@ -178,11 +186,12 @@ export function TitleBar(props: { drawerOpen?: boolean }) {
         </A>}</Show>
         <Show when={ctx.view()} fallback={<Show when={ctx.sprint()} fallback={<Show when={route().name === "archive"} fallback={<>
           <Show when={areaName() === "Code"}><button class="btn btn-line" onClick={() => ws.setCodeLeft("search")}><I n="search" s={14} />Search</button></Show>
-          <Show when={route().name === "project" && ctx.summary()}>{s => <ProjectCommit summary={s()} />}</Show>
           <Show when={route().name !== "new" && route().name !== "settings" && !areaName()}><span class="split">
             <button class="btn btn-primary" onClick={() => ws.newItem("task")}><I n="plus" s={14} />New task</button>
             <button class="btn btn-primary" popovertarget="m-new" aria-label="New task or sprint"><I n="chevron-down" s={14} /></button>
           </span></Show>
+          {/* Commit sits right before the project menu in every project view, so it keeps its place whether or not New task is shown. */}
+          <Show when={route().name === "project" && ctx.summary()}>{s => <ProjectCommit summary={s()} />}</Show>
           <Show when={route().name === "project"}><button data-tooltip="" class="ib" popovertarget="m-project" aria-label="Project actions"><I n="more" /></button></Show>
         </>}><DeleteArchive /></Show>}>{s => <SprintActions summary={ctx.summary() ?? undefined} sprint={s()} tab={(route() as Extract<Route, { name: "sprint" }>).tab} />}</Show>}>{v => <TaskActions view={v()} git={<Show when={ctx.summary()}>{s => <BandActions view={v()} summary={s()} whyId={taskWhyId(v().id)} hasChangesCount={showTaskChanges() && changeCount() !== undefined} />}</Show>} />}</Show>
       </div>
@@ -621,11 +630,14 @@ export function Inspector(props: { taskWorkspaceDock?: (element: HTMLElement) =>
 }
 
 function ProjectPanel(props: { summary: ProjectSummary }) {
+  const ws = useWs();
+  const view = () => { const r = ws.router.route(); return r.name === "project" ? r.view : null; };
+  const hint = () => { const v = view(); return !v || v === "board" || v === "list" ? "Press Space on a card, or use its menu, to preview it here." : v === "knowledge" ? "Select an entry to read it, or collect knowledge from the project." : v === "settings" ? "Changes to this project apply when you save them." : ""; };
   return <>
     <div class="ins-sec">
       <div class="ins-h"><span>Project</span></div>
       <div class="w500 selectable" style={{ "font-size": "14px", "line-height": "20px" }}>{props.summary.project.name}</div>
-      <p class="cap muted" style={{ "margin-top": "4px" }}>Press Space on a card, or use its menu, to preview it here.</p>
+      <Show when={hint()}><p class="cap muted ws-kb-hint" style={{ "margin-top": "4px" }}>{hint()}</p></Show>
     </div>
     <div class="ins-sec">
       <dl class="kv">

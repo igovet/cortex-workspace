@@ -124,9 +124,9 @@
   border: 1.5px solid var(--fg-3);
 }
 .create-in .rc:has(input:checked):not(:hover) { background: transparent; }
-.create-in .rc:has(input:checked) .t { color: var(--accent); }
-.create-in .rc input:checked { border-color: var(--accent); }
-.create-in .rc input:checked::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.create-in .rc:has(input:checked) .t { color: var(--fg); }
+.create-in .rc input:checked { border-color: var(--primary); }
+.create-in .rc input:checked::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--primary); }
 .create-in .rc:focus-within { outline: var(--focus-line); outline-offset: -1px; }
 .create-in .note-box.plain { background: transparent; padding-inline: 0; }
 .create-in .two { border-block-start: 1px solid var(--line); padding-block-start: 8px; }

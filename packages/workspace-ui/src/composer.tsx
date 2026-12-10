@@ -13,7 +13,7 @@ import { REQUESTING, RequestStatus } from "./request-feedback";
 import { createTabRetention, createUnsent, onScreen, ScreenActive } from "./freshness";
 import { createLocalDictation } from "./voice";
 import { voiceLanguageName } from "./voice-client";
-import { I, MenuItem, navigateMenu, Pop } from "./kit";
+import { A, I, MenuItem, navigateMenu, Pop } from "./kit";
 import { Action, Whole } from "./layout";
 import { createLocalInput, taskDraftScope } from "./local-drafts";
 import { createSuggest, SUGGEST_HINT, SuggestList, type SlashCommand, type SuggestOptions } from "./suggest";
@@ -278,7 +278,7 @@ export function CBar(props: { children: JSX.Element }) {
  * Model, effort, then Settings for access and language: the same choices on a new task and in every composer that calls an
  * engine. `compact` leaves Settings out where only the model and effort apply.
  */
-export function RouteBar(props: { id: string; hint?: string; settings: TaskSettings; onChange: (patch: Partial<TaskSettings>) => void; up?: boolean; combined?: boolean; disabled?: string; compact?: boolean; needs?: WorkspaceCommand["type"]; options?: SessionOptions; auto?: boolean; sprint?: boolean; resolved?: string[] }) {
+export function RouteBar(props: { id: string; hint?: string; settings: TaskSettings; onChange: (patch: Partial<TaskSettings>) => void; up?: boolean; combined?: boolean; disabled?: string; compact?: boolean; needs?: WorkspaceCommand["type"]; options?: SessionOptions; auto?: boolean; sprint?: boolean; resolved?: string[]; settingsLink?: boolean }) {
   const ws = useWs();
   const options = () => props.options ?? ws.store.state().options;
   const effortsFor = (model: string) => {
@@ -367,15 +367,18 @@ export function RouteBar(props: { id: string; hint?: string; settings: TaskSetti
   const name = (items: readonly { id: string; label: string }[], id: string) => items.length && id ? label(items, id) : ws.store.optionsKnown() ? ws.t("optionUnavailable") : ws.t("optionLoading");
   const modelText = () => auto() ? "Auto" : name(options().models, model());
   const effortText = () => auto() ? strategyLabel(auto()!.strategy) : name(efforts(), effortFor(model()));
-  const routeText = () => [modelText(), effortText(), ...(auto() ? props.resolved ?? [] : [])].join(auto() ? " - " : " · ");
+  // No route at all: one plain statement and a way to fix it, not "Unavailable · Unavailable".
+  const noModel = () => !!props.settingsLink && !auto() && !options().models.length && ws.store.optionsKnown();
+  const routeText = () => noModel() ? "No model available" : [modelText(), effortText(), ...(auto() ? props.resolved ?? [] : [])].join(auto() ? " - " : " · ");
   const hasChoices = () => options().models.length || efforts().length || options().modes.length || options().languages.length;
   const combinedOff = () => props.disabled ?? (props.needs && ws.gate(props.needs) ? ws.t("machineRoute") : undefined)
     ?? (hasChoices() ? undefined : ws.store.optionsKnown() ? ws.t("noOptions") : ws.t("optionLoading"));
   const combinedId = `m-route-${createUniqueId()}`;
   if (props.combined) return <div class="c-route c-route-combined">
     <button class="sel" type="button" popovertarget={combinedOff() ? undefined : combinedId} aria-disabled={combinedOff() ? "true" : undefined} data-why={combinedOff()} aria-label={`Model and effort: ${routeText()}`}>
-      <span class="sel-t"><span data-route-model="">{modelText()}</span>{auto() ? " - " : " · "}<span data-route-effort="">{effortText()}</span><Show when={auto() && props.resolved?.length}>{" - "}{props.resolved!.join(" - ")}</Show></span><I n="chevron-down" s={12} />
+      <span class="sel-t"><Show when={!noModel()} fallback="No model available"><span data-route-model="">{modelText()}</span>{auto() ? " - " : " · "}<span data-route-effort="">{effortText()}</span><Show when={auto() && props.resolved?.length}>{" - "}{props.resolved!.join(" - ")}</Show></Show></span><I n="chevron-down" s={12} />
     </button>
+    <Show when={noModel()}><A class="lnk cap" to={{ name: "settings", section: "orchestration", machine: ws.machine().id, page: "models" }}>Settings</A></Show>
     <Show when={props.hint}><span class="c-hint" role="status">{props.hint}</span></Show>
     <Show when={!combinedOff()}><Pop id={combinedId} class={`${cls()} pop-wide`} align={align()} label="Task settings" style={{width: "340px", "max-height": "60vh", "overflow-y": "auto"}}>
       {/* A narrow selector clips its label; its own open surface repeats the complete trusted route, wrapped, once. */}
