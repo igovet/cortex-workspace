@@ -1034,8 +1034,11 @@ export function engineLimits(state: WorkspaceState, machine: Machine): { rows: E
     const empty = { connected: true, usedPercent: null, resetAt: null, observedAt: null, window: "weekly" as const };
     return [{ ...empty, engine, label: ENGINE_LABEL[engine], windows: limitWindows(engine, empty) }];
   });
-  for (const row of state.engineUsage.filter(u => u.engine === "openkodo" && u.connected && u.providerId)) {
-    rows.push({ ...row, engine: "openkodo", label: `OpenKodo (${row.providerId})`, windows: limitWindows("openkodo", row) });
+  const kodo = state.engineUsage.filter(u => u.engine === "openkodo" && u.connected && u.providerId);
+  for (const row of kodo) {
+    // The provider id is shown only to tell two OpenKodo accounts apart; one is just "OpenKodo".
+    const label = kodo.length > 1 && row.providerId !== "openkodo" ? `OpenKodo (${row.providerId})` : "OpenKodo";
+    rows.push({ ...row, engine: "openkodo", label, windows: limitWindows("openkodo", row) });
   }
   return { rows, note: rows.length ? null : "No engine is connected on this machine." };
 }

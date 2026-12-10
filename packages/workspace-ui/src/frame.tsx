@@ -347,7 +347,7 @@ function UsageLine(props: { row: EngineLimit }) {  // `props.row` is reactive: a
   };
   return <span class={`um${stale() ? " stale" : ""}`} data-tooltip={detail()}><span class="un">{props.row.label}</span>
     <span class="bar"><Show when={used() !== null}><i style={{ width: `${used()}%` }}></i></Show></span>
-    <span class="tnum">{used() === null ? "—" : `${used()}%`}</span>
+    <span class="tnum">{used() === null ? "—" : `${Math.round(used()!)}%`}</span>
   </span>;
 }
 /** Every connected engine is in the list; unknown is never drawn as zero. */
@@ -384,7 +384,7 @@ export function Limit(props: { row: EngineLimit }) {
     <div class="u-h"><span class="w500">{props.row.label}</span><span class="st st-ok"><I n="check-circle" s={12} />Connected</span></div>
     <For each={props.row.windows}>{w => <div class="u-win"><span>{w.label}</span>
       <Show when={w.usedPercent !== null} fallback={<span class="na">{limitStatusText(props.row) ? "Unavailable" : "Not reported"}</span>}>
-        <span class="bar"><i style={{ width: `${w.usedPercent}%` }}></i></span><span class="v">{w.usedPercent}% used</span>
+        <span class="bar"><i style={{ width: `${w.usedPercent}%` }}></i></span><span class="v">{Math.round(w.usedPercent!)}% used</span>
         <span class="rs">{w.resetAt ? `Resets ${dayClock(w.resetAt)}` : ""}</span>
       </Show>
     </div>}</For>

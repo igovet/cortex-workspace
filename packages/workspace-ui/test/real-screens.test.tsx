@@ -340,7 +340,7 @@ describe("engine availability", () => {
     ] }, codex(33, at)] });
     await open(s, `/settings/machine/${LOCAL_MACHINE_ID}/connections`);
     const rows = limitRows();
-    expect(rows.some(r => r.includes("OpenKodo (kodo)") && r.includes("Monthly plan") && r.includes("Not reported"))).toBe(true);
+    expect(rows.some(r => r.includes("OpenKodo") && r.includes("Monthly plan") && r.includes("Not reported"))).toBe(true);
     expect(rows.some(r => r.includes("5 hours") && r.includes("30% used"))).toBe(true);
     expect(rows.some(r => r.includes("7 days") && r.includes("45% used"))).toBe(true);
     expect(rows.some(r => r.includes("Codex") && r.includes("33% used"))).toBe(true);
@@ -383,7 +383,7 @@ describe("engine availability", () => {
     const unreported = reporting({ value: [claude(t, [{ name: "seven_day", usedPercent: 40 }]), { engine: "openkodo", providerId: "kodo-with-a-very-long-provider-name", connected: true, usedPercent: null, resetAt: null, observedAt: null, windows: [] }] });
     dispose?.(); document.body.innerHTML = "";
     await open(unreported, `/m/${LOCAL_MACHINE_ID}`);
-    expect(bars()).toEqual(["Claude40%", "OpenKodo (kodo-with-a-very-long-provider-name)—"]);
+    expect(bars()).toEqual(["Claude40%", "OpenKodo—"]);
     const kodo = all(".sb-usage .um").find(u => u.textContent?.startsWith("OpenKodo"))!;
     expect(kodo.querySelector(".bar i")).toBeNull();
     expect(kodo.getAttribute("data-tooltip")).toContain("not reported");

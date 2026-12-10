@@ -260,12 +260,13 @@ button.chip:hover, a.chip:hover { background: var(--bg-hover); color: var(--fg);
 .um > .na { grid-column: 2 / -1; white-space: nowrap; }
 .um .tnum { color: var(--fg); text-align: right; white-space: nowrap; }
 .um.stale .tnum { color: var(--fg-3); }
-.pop-usage { position: fixed; inset: auto auto 96px 8px; width: 356px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 120px); overflow-y: auto; }
+.pop-usage { position: fixed; inset: auto auto 96px 8px; width: 380px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 120px); overflow-y: auto; }
 .u-eng { display: grid; gap: 3px; min-width: 0; padding: 8px; }
 .u-h { display: flex; align-items: center; gap: 8px; min-height: 20px; font-size: var(--t-sec); }
 .u-h .st { margin-left: auto; }
-.u-win { display: grid; grid-template-columns: 70px minmax(24px, 1fr) 58px 104px; align-items: center; column-gap: 8px; min-height: 20px; font-size: var(--t-cap); line-height: 16px; color: var(--fg-2); }
-.u-win .v { color: var(--fg); text-align: right; font-variant-numeric: tabular-nums; }
+.u-win { display: grid; grid-template-columns: max-content minmax(24px, 1fr) max-content max-content; align-items: center; column-gap: 8px; min-height: 20px; font-size: var(--t-cap); line-height: 16px; color: var(--fg-2); }
+.u-win .v { color: var(--fg); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.u-win > span:first-child { white-space: nowrap; }
 .u-win .rs { color: var(--fg-3); white-space: nowrap; text-align: right; }
 .u-win .na { grid-column: 2 / -1; color: var(--fg-3); }
 .u-src { font-size: var(--t-cap); line-height: 16px; color: var(--fg-3); }
