@@ -121,9 +121,8 @@ when the command is cancelled, and a wait is recorded on the receipt as `memory_
 (`waited_ms`, last `reason`). Not verified against an installed Release service.
 
 Brokered commands use measured launch admission, not a permit held for the life
-of a command. A small direct-executable allowlist is light; unknown executables
-and unparsed shells use the heavier reserve. Arguments and file extensions do
-not classify a direct executable. One heavy or unknown payload starts per shared
+of a command. A direct-executable allowlist and read-only Git queries are light; other
+executables and shells use the heavier reserve (see the classification below). One heavy or unknown payload starts per shared
 launch cycle, with a 128 MiB startup reservation until a fresh 250 ms sample;
 a light launch can overlap if its reserve still fits. Errors and cancellation
 release the reservation. Already running work continues under pressure.
@@ -155,6 +154,32 @@ protections. Engine launches use the heavy floor and the smaller known headroom
 from host `MemAvailable` and the service cgroup hierarchy. The cgroup estimate
 considers finite `memory.max` and `memory.high` and credits inactive file cache.
 After pressure, engine launches wait through a ten-second quiet window.
+Runtime-owned verification commands are classified by what they run. `Light`
+is a small set of low-footprint programs (`rg`, `grep`, `test`, `stat`, `wc`, hashing
+tools and similar) and read-only Git queries (`status`, `diff`, `log`, `rev-parse`,
+...). `Heavy` is real build and test work: compilers, `cargo`, `make`, package-manager
+scripts (`npm run ...`, `npm test`, `pnpm`, `yarn`, `npx`), test runners, `docker` and
+shells whose command string names one of them. Everything else, including `python3`
+and `node` scripts, shell scripts and unknown programs, is `Standard`. Environment
+wrappers (`env`, `time`, `timeout`, `nice`) are classified by the program they run.
+Only `Heavy` work takes a heavy command slot; `Standard` work keeps the heavy memory
+floor and the pressure gates but never queues for a slot, and `Light` work only needs
+the critical floor. A slot is released as soon as the verification process has ended
+(or the command is cancelled), before receipt assembly, the checkout observation and
+the store writes.
+
+The automatic slot count is the smaller of the available memory above the heavy floor
+in 2 GiB units and the cores in pairs, capped by `CORTEX_HEAVY_COMMAND_AUTO_MAX` (default
+six, at most eight), and is evaluated at every admission, so slots already held keep
+running when it shrinks. A memory stall closes the budget to one slot (full PSI 1%, or
+5% while 20 GiB is available); CPU pressure halves it from 25% and leaves one slot from
+60%; a missing measurement leaves one. `CORTEX_HEAVY_COMMAND_LIMIT` fixes the count.
+A waiting verification polls every 250 ms and records `NATIVE_RESOURCE_WAITING` with
+`heavy_command_slot`, a detail such as "2 of 4 heavy command slots in use" and the
+`slots_in_use` and `slots_offered` measurements. The task's time breakdown
+(`counts.capacityReasons`) totals the waits and their time per reason, and the Work
+details list shows the heavy-command slot waits.
+
 Verification uses the bounded pressure wait described above. Background Git
 fetch retains its separate one-fetch permit, host capacity checks and
 per-repository lock.

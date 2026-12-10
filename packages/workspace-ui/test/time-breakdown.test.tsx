@@ -32,6 +32,12 @@ it("orders the parts, names who paused, and adds only the time since the read to
   expect(breakdownView(undefined, 0)).toBeNull();
 });
 
+it("shows the time spent waiting for a heavy-command slot", () => {
+  const b = breakdown();
+  const v = breakdownView({ ...b, counts: { ...b.counts, capacityReasons: { heavy_command_slot: { count: 3, ms: 12 * M }, memory_headroom: { count: 1, ms: M } } } }, 0)!;
+  expect(v.counts).toBe("5 assignments · 2 review starts · 1 retry · 3 waits for a heavy-command slot (12 min)");
+});
+
 it("renders the stacked bar and the list in Work details", () => {
   const [now] = createSignal(1_000_000);
   const ws = { store: { clock: now } } as unknown as Ws;

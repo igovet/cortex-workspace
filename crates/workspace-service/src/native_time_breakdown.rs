@@ -146,6 +146,10 @@ pub(crate) struct Counts {
     pub sessions_resumed: u64,
     pub sessions_fresh: u64,
     pub fresh_reasons: BTreeMap<String, u64>,
+    /// Capacity waits of the runtime's own resource admission by recorded reason
+    /// (`heavy_command_slot`, `memory_headroom`, ...): how many waits and how long, so the
+    /// owner sees how much time went to heavy-command slots as opposed to memory.
+    pub capacity_reasons: BTreeMap<String, (u64, i64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +190,9 @@ impl Breakdown {
                 "sessionsResumed": self.counts.sessions_resumed,
                 "sessionsFresh": self.counts.sessions_fresh,
                 "freshReasons": self.counts.fresh_reasons,
+                "capacityReasons": self.counts.capacity_reasons.iter()
+                    .map(|(reason, (count, ms))| (reason.clone(), json!({"count":count,"ms":ms})))
+                    .collect::<serde_json::Map<String, Value>>(),
             },
         })
     }
@@ -246,6 +253,9 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
     let mut breaks: Vec<i64> = Vec::new();
     // Open waits by kind and id.
     let mut waits: HashMap<(&'static str, String), i64> = HashMap::new();
+    // The recorded reason of each open resource wait, and the closed spans by reason.
+    let mut res_reason: HashMap<String, String> = HashMap::new();
+    let mut res_spans: BTreeMap<String, Intervals> = BTreeMap::new();
     let mut owner_open: HashMap<String, i64> = HashMap::new();
     let mut conflict: Option<i64> = None;
     let mut checks: Vec<i64> = Vec::new();
@@ -255,8 +265,12 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
 
     macro_rules! close_waits {
         ($at:expr) => {{
-            for ((_, _), start) in waits.drain() {
+            for ((kind, key), start) in waits.drain() {
                 by_cat[Cat::Capacity.ix()].push((start, $at));
+                if kind == "res" {
+                    let reason = res_reason.remove(&key).unwrap_or_else(|| "unknown".into());
+                    res_spans.entry(reason).or_default().push((start, $at));
+                }
             }
             if let Some(start) = conflict.take() {
                 by_cat[Cat::FileConflict.ix()].push((start, $at));
@@ -324,6 +338,11 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
                     "NATIVE_PROVIDER_ROUTE_WAITING" => ("route", id(&["wait_id"])),
                     _ => ("res", id(&["wait_id"])),
                 };
+                if kind == "res" {
+                    res_reason
+                        .entry(key.clone())
+                        .or_insert_with(|| text(p, "reason").unwrap_or("unknown").to_owned());
+                }
                 if waits.insert((kind, key), e.at).is_none() {
                     n[Cat::Capacity.ix()] += 1;
                 } else {
@@ -338,8 +357,12 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
                     "NATIVE_PROVIDER_ROUTE_WAIT_ENDED" => ("route", id(&["wait_id"])),
                     _ => ("res", id(&["wait_id"])),
                 };
-                if let Some(start) = waits.remove(&(kind, key)) {
+                if let Some(start) = waits.remove(&(kind, key.clone())) {
                     by_cat[Cat::Capacity.ix()].push((start, e.at));
+                    if kind == "res" {
+                        let reason = res_reason.remove(&key).unwrap_or_else(|| "unknown".into());
+                        res_spans.entry(reason).or_default().push((start, e.at));
+                    }
                 }
             }
             "NATIVE_WRITE_CONFLICT_WAITING" => {
@@ -443,8 +466,19 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
     for (_, start) in owner_open.drain() {
         by_cat[Cat::OwnerWait.ix()].push((start, now));
     }
-    for (_, start) in waits.drain() {
+    for ((kind, key), start) in waits.drain() {
         by_cat[Cat::Capacity.ix()].push((start, now));
+        if kind == "res" {
+            let reason = res_reason.remove(&key).unwrap_or_else(|| "unknown".into());
+            res_spans.entry(reason).or_default().push((start, now));
+        }
+    }
+    for (reason, spans) in res_spans {
+        let spans = union(spans);
+        counts.capacity_reasons.insert(
+            reason,
+            (spans.len() as u64, spans.iter().map(|(a, b)| b - a).sum()),
+        );
     }
     if let Some(start) = conflict.take() {
         by_cat[Cat::FileConflict.ix()].push((start, now));
@@ -754,6 +788,8 @@ mod tests {
         ];
         let b = compute(0, &events, 5 * M, false);
         assert_eq!((b.ms_of(Cat::Capacity), b.ms_of(Cat::Idle)), (2 * M, 3 * M));
+        assert_eq!(b.counts.capacity_reasons.get("heavy_command_slot"), Some(&(1, 2 * M)));
+        assert_eq!(b.json()["counts"]["capacityReasons"]["heavy_command_slot"]["ms"], 2 * M);
     }
 
     #[test]
