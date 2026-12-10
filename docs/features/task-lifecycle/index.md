@@ -273,11 +273,20 @@ task was created or last reopened) or equals a project state an independent
 reviewer approved. A revision that already has a reviewer, or a project that
 cannot be observed, is always reviewed.
 
-An informational answer before any plan or worker uses
-`PLANNING → ANSWER_READY → COMPLETED`. Only the runtime completes it after checking
-the exact answer receipt, revision zero, no plan, nodes or worker provisioning,
-and no blocker/cancellation. It cannot certify implementation or tests, replace
-an existing plan, or skip required review. It never schedules a reviewer.
+An informational answer before any plan or worker, and the answer composed from
+the reports of an [answer plan](../orchestration/index.md#answer-plans), is
+delivered and the task stays open: `PLANNING → WAITING_USER` with the blocker
+`answer_delivered`, recorded with `ANSWER_SUBMITTED` and `TASK_ANSWERED` in one
+transaction (see [answered tasks](../orchestration/index.md#answered-tasks)). The
+task is not `ANSWER_READY` or `COMPLETED`: nothing is scheduled and the owner's
+next message continues it. The answer cannot certify implementation or tests,
+replace an existing plan, or skip required review, and it never schedules a
+reviewer. An answer plan skips review, verification and synthesis because its
+read-only workers change nothing: when the last node finishes the runtime
+records `ANSWER_PLAN_FINISHED` and returns the task to the coordinator
+(`EXECUTING → RECOVERING → PLANNING`). `ANSWER_READY → COMPLETED` remains for the
+answers that close planned work (after an owner finish choice or steering of
+verified work).
 
 An answer released in the user's own words that closes planned work is certified
 before it completes the task. The same holds for a final summary the coordinator
@@ -632,8 +641,9 @@ text; an exact retry does not release it. Already accepted prose/redactor tails
 still flush, so this is not semantic deduplication of earlier messages. A new
 engine turn resets the display guard; completion and disclosure gates are unchanged.
 A direct answer before any plan (and an answer to a follow-up that reopened a
-completed task) is accepted only when `answer_submit` carries `informational: true`
-and an `informational_reason`. Having no plan and no writes is not that signal: without
+completed or answered task) is accepted only when `answer_submit` carries
+`informational: true` and an `informational_reason`. The answer that follows an
+answer plan's finished workers needs no such signal. Having no plan and no writes is not that signal: without
 it the runtime refuses with `direct_answer_informational_signal_required` and the task
 stays in planning, where a request that asks for work is planned.
 The `answer_submit`/`synthesis_submit` `text` descriptions and the coordinator's per-turn

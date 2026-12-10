@@ -9824,7 +9824,8 @@ async fn terminal_mcp_journey(scenario: &str, engine: &str) {
                 Ok((id, serde_json::from_str(&payload)?))
             }).collect()
         };
-        assert_eq!(state, "COMPLETED", "{:?} {:?}",
+        // The direct answer is delivered and the task stays open, waiting for the owner.
+        assert_eq!(state, "WAITING_USER", "{:?} {:?}",
             events("NATIVE_EXTERNAL_MCP_WITHHELD")?, events("NATIVE_DRIVER_STOPPED")?);
         let ([(session_id, session)], [(auth_id, auth)], [(result_id, result)], [(answer_id, answer)]) = (
             &events("NATIVE_SESSION_CONFIGURED")?[..], &events("EXTERNAL_TOOL_AUTHORIZED")?[..],
@@ -9842,7 +9843,8 @@ async fn terminal_mcp_journey(scenario: &str, engine: &str) {
         assert_eq!(answer["strategy"], json!({"mode":"direct","ground":"informational"}));
         assert_eq!(answer["text"], "The fixture returned one sample.");
         let complete = events("TASK_STATE_CHANGED")?.pop().unwrap();
-        assert_eq!(complete.1["state"], "COMPLETED");
+        assert_eq!(complete.1["state"], "WAITING_USER");
+        assert_eq!(complete.1["blocker"], "answer_delivered");
         assert!(session_id < auth_id && auth_id < result_id && result_id < answer_id && *answer_id < complete.0);
         assert!(events("PLAN_ACCEPTED")?.is_empty());
         let arguments = format!("{:x}", Sha256::digest(b"cortex:mcp-arguments:v1\0{\"sample\":\"one\"}"));

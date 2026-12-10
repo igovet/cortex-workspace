@@ -2382,7 +2382,12 @@ pub fn accept_routed_tx(
         if let (Some(scope), Some(previous)) = (&scope, &previous) {
             super::scope_reduction::apply_replacement(previous, scope, &mut canonical)?;
         }
-        let kept_verification = keep_required_verification(db, task, &mut canonical)?;
+        // An answer plan changes nothing, so no earlier check is owed to it.
+        let kept_verification = if canonical["deliverable"] == ANSWER {
+            Vec::new()
+        } else {
+            keep_required_verification(db, task, &mut canonical)?
+        };
         super::scope_reduction::retain_bindings(db, task, &mut canonical)?;
         // The goal outcomes of the plan in force survive the replan, and a plan whose
         // approved work missed the goal keeps that plan's verification commands.
