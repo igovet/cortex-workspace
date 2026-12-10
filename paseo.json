@@ -1,7 +1,0 @@
-{
-  "metadataGeneration": {
-    "branchName": {
-      "instructions": "Prefix branches with feat/ or fix/, mb/ for personal branches"
-    }
-  }
-}

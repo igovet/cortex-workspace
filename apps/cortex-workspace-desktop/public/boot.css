@@ -1,0 +1,6 @@
+/* First paint shares the workspace palette before the application loads. */
+html,body{margin:0;background:#1b1a18;color:#ece9e2}
+html[data-theme="light"],html[data-theme="light"] body{background:#f8f7f3;color:#1e1d1a}
+#boot{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:14px;font:500 14px/1.4 Inter,"Segoe UI",sans-serif;letter-spacing:.01em}
+#boot img{display:block;width:72px;height:72px}
+#boot span{color:inherit}

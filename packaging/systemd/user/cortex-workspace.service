@@ -1,0 +1,28 @@
+[Unit]
+Description=Cortex Workspace local service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+UMask=0077
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/cortex-workspace-service / /usr/lib/cortex-workspace/runtime
+RuntimeDirectory=cortex-workspace
+RuntimeDirectoryMode=0700
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+# The service and its engines run at normal CPU and disk priority. Task commands (builds,
+# tests, renders) run in their own transient scopes (CPUWeight 20, nice 10, idle disk class,
+# MemoryHigh 60%, MemoryMax 75% of RAM), so a runaway command is throttled or OOM-killed
+# alone and never starves the service. The service keeps a reservation.
+MemoryLow=1G
+MemoryHigh=80%
+# A kernel OOM kill of one child inside this cgroup (a runtime-run verification command that
+# is not in its own scope) settles that command alone: the service is not stopped with it.
+OOMPolicy=continue
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=default.target

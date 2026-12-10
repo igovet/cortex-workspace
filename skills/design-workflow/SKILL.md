@@ -61,6 +61,7 @@ review explicit in objectives and dependencies.
    not applicable where justified. Record exact dimensions and platform.
    Save screenshots in a project-local git-ignored evidence path outside private
    storage (for example .design-evidence/ after verifying its ignore rule).
+   Record the exact PNG paths and the screen, state and viewport each depicts.
    A qa-engineer writing assignment can capture evidence if needed, not restyle UI.
 4. **Independent visual review — ux-designer plus accessibility-auditor.** Use a
    fresh review assignment, not the implementation author's self-review. Compare
@@ -68,6 +69,13 @@ review explicit in objectives and dependencies.
    severity, state, viewport and remediation. Accessibility review distinguishes
    screenshots from exercised keyboard/focus/assistive-technology evidence.
    Read-only roles consume writer-captured images; they do not create files.
+   Plan capture and retained-image inspection as separate, dependent steps. If an
+   earlier combined step captured files but could not open them, preserve that
+   capture and plan the independent visual inspection of its exact retained inputs.
+   When a capture step also needs to check an image itself, use an advertised
+   individual image read once the file exists. A batch that reports image metadata
+   has not shown the pixels.
+   Keep the visual outcome unverified when the pixels cannot be delivered.
    This visual review supplements, never replaces runtime mandatory code review.
 5. **Refine — the same implementation owner.** Return actionable findings to
    that owner, then recapture/review affected states and viewports. Plan at most

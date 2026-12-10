@@ -1,0 +1,458 @@
+// Result text reads a typed Markdown projection, not arbitrary markup.
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { InputModality, FocusLine } from "../focus.slint";
+import { KitAnnouncement, KitButton, ControlSize, KitSizing } from "../kit/controls/index.slint";
+export { Typography }
+
+export struct MarkdownCell {
+    styled: styled-text,
+    plain: string,
+    start: int,
+    align: int,
+}
+
+export struct MarkdownRow {
+    cells: [MarkdownCell],
+    heading: int,
+    fence: bool,
+    rule: bool,
+    table: bool,
+    header: bool,
+    language: string,
+    quote-depth: int,
+    list-depth: int,
+    gap: int,
+    // A list item's marker ("• " or "3. "), drawn outside the cell.
+    marker: string,
+}
+
+export struct MarkdownLink {
+    start: int,
+    end: int,
+    href: string,
+}
+
+export struct MarkdownDocument {
+    rows: [MarkdownRow],
+    starts: [int],
+    links: [MarkdownLink],
+    plain: string,
+    length: int,
+}
+
+export struct MarkdownHit {
+    offset: int,
+    href: string,
+}
+
+// Install on each window that contains a renderer. The default writer is a
+// failure, never an unverified call into Slint's void clipboard operation.
+export global MarkdownBridge {
+    pure callback render-source(string, bool, bool) -> MarkdownDocument;
+    callback hit-test(float, float, [int]) -> MarkdownHit;
+    pure callback move-cursor(string, int, int) -> int;
+    pure callback selected-text(string, int, int) -> string;
+    callback copy-text(string) -> bool;
+}
+
+component MarkdownInk inherits StyledText {
+    in property <MarkdownCell> cell;
+    in property <int> range-start;
+    in property <int> range-end;
+    private property <int> local-start: max(0, range-start - cell.start);
+    private property <int> local-end: max(0, range-end - cell.start);
+
+    text: cell.styled;
+    link-color: Theme.primary;
+    selectable: false;
+    selection-background-color: Theme.primary.with-alpha(0.30);
+    selection-foreground-color: Theme.text;
+    vertical-alignment: top;
+    horizontal-alignment: cell.align == 1 ? center : cell.align == 2 ? right : left;
+    accessible-role: text;
+    accessible-label: cell.plain;
+    min-width: 0px;
+    horizontal-stretch: 1;
+    changed local-start => { self.set-selection-offsets(local-start, local-end); }
+    changed local-end => { self.set-selection-offsets(local-start, local-end); }
+    changed cell => { self.set-selection-offsets(local-start, local-end); }
+    init => { self.set-selection-offsets(local-start, local-end); }
+}
+
+component MarkdownBand inherits Rectangle {
+    in property <MarkdownRow> band;
+    in property <int> range-start;
+    in property <int> range-end;
+    in property <bool> touch-layout;
+    in property <bool> copied;
+    in property <length> body-size;
+    in property <length> body-line-height;
+    in property <string> body-family;
+    callback copy-code(string);
+    callback gesture(PointerEventKind, float, float);
+
+    min-width: 0px;
+    min-height: stack.min-height;
+    preferred-height: stack.preferred-height;
+    vertical-stretch: 0;
+
+    // .ws-result-copy (workspace.css): lists indent 24 px per level with the marker hung
+    // outside the text; a quote or fence frame starts at the block edge (a nested quote
+    // sits inside its parent's 12 px padding and 1 px border), and its 1 px border takes
+    // layout space as in CSS. Text sits on CSS line boxes: the body line (20 px), the
+    // 20 px code line, and 1.4 em for headings. StyledText has no line-height in pinned
+    // Slint, so each cell gets the half-leading above and below; lines inside a wrapped
+    // paragraph keep the face's natural spacing.
+    private property <bool> framed: band.fence || band.quote-depth > 0;
+    private property <length> font-size: band.fence ? 12.5px * Typography.text-scale
+        : band.heading == 1 ? 1.25 * root.body-size
+        : band.heading == 2 ? 1.15 * root.body-size : root.body-size;
+    private property <length> line: band.fence ? Typography.code-line-height
+        : band.heading > 0 ? 1.4 * root.font-size : root.body-line-height;
+    // Whole logical pixels (rounded down), so glyphs land on the pixel grid as the
+    // webview's do.
+    private property <length> leading: band.table || band.cells.length == 0 ? 0px
+        : max(0px, floor((root.line - probe.preferred-height) / 2 / 1px) * 1px);
+    private property <length> indent: min(root.width / 3,
+        24px * band.list-depth + 13px * max(0, band.quote-depth - 1));
+    // The first line box of the cell, for the list marker.
+    private property <length> first-line-top: band.gap * 1px + (band.quote-depth > 0 ? 9px : 0px);
+
+    // One line in this row's face and size: its natural line height. A plain Text, not a
+    // StyledText: the hit test maps the window's StyledText items one-to-one to the
+    // document's cell starts (src/markdown/input.rs).
+    probe := Text {
+        visible: false;
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        text: "Ag";
+        font-family: root.band.fence ? Typography.mono-family : root.body-family;
+        font-size: root.font-size;
+        font-weight: root.band.heading > 0 ? Typography.bold-weight : Typography.regular-weight;
+        accessible-role: none;
+    }
+
+    // The webview's outside disc: a 4 px dot whose left edge is 15 px before the text.
+    if root.band.marker == "• ": Rectangle {
+        x: root.indent - 15px;
+        y: root.first-line-top + root.line / 2 - 1.5px;
+        width: 4px;
+        height: 4px;
+        border-radius: 2px;
+        background: root.band.quote-depth > 0 ? Theme.secondary : Theme.text;
+        accessible-role: none;
+    }
+    if root.band.marker != "" && root.band.marker != "• ": Text {
+        x: 0px;
+        y: root.first-line-top;
+        width: max(0px, root.indent);
+        height: root.line;
+        text: root.band.marker;
+        font-family: root.body-family;
+        font-size: root.body-size;
+        color: root.band.quote-depth > 0 ? Theme.secondary : Theme.text;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+
+    stack := VerticalLayout {
+        padding-top: band.gap * 1px;
+        padding-left: root.indent;
+        if root.band.rule: Rectangle {
+            height: 1px; background: Theme.text.with-alpha(0.14);
+        }
+        if !root.band.rule: Rectangle {
+            border-radius: root.band.fence || root.band.quote-depth > 0 ? Metrics.control-radius : 0px;
+            border-width: root.band.fence || root.band.quote-depth > 0 ? 1px : 0px;
+            border-color: Theme.text.with-alpha(0.14);
+            background: root.band.fence ? Theme.text.with-alpha(0.05) : transparent;
+            min-width: 0px;
+            min-height: content.min-height;
+            preferred-height: content.preferred-height;
+            content := VerticalLayout {
+                padding: root.framed ? 1px : 0px;
+                if root.band.fence: Rectangle {
+                    // A touch layout reserves the hit slot; the painted Copy
+                    // control stays 22px in either layout.
+                    height: Typography.fit(root.touch-layout ? Metrics.touch-target : 28px);
+                    // .ws-code-h: the language is centred above the bar's bottom line.
+                    HorizontalLayout {
+                        height: parent.height - 1px;
+                        padding-left: 10px;
+                        padding-right: 4px;
+                        spacing: 8px;
+                        Text {
+                            text: root.band.language;
+                            font-family: Typography.mono-family;
+                            font-size: Typography.cap-size;
+                            // .ws-code-h line-height: 16px.
+                            line-height-factor: KitSizing.line-factor(Typography.cap-line-height, self.font-metrics.ascent, self.font-metrics.descent);
+                            color: Theme.muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            KitButton {
+                                size: ControlSize.small;
+                                height: Typography.fit(22px);
+                                label: root.copied ? @tr("Copied") : @tr("Copy");
+                                icon: root.copied ? "✓" : "";
+                                touch-layout: root.touch-layout;
+                                hit-room-block: root.touch-layout ? (Metrics.touch-target - self.height) / 2 : 0px;
+                                enabled: root.band.cells.length > 0;
+                                activated => { root.copy-code(root.band.cells[0].plain); }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        y: parent.height - self.height;
+                        height: 1px; background: Theme.text.with-alpha(0.14);
+                    }
+                }
+                Rectangle {
+                    min-width: 0px;
+                    // Size from the padded layout, so a fence or quote frame encloses its
+                    // 8 px block padding as well as the text (workspace.css blockquote/pre).
+                    min-height: pad.min-height;
+                    preferred-height: pad.preferred-height;
+                    pad := HorizontalLayout {
+                        padding-left: root.band.fence ? 10px : root.band.quote-depth > 0 ? 12px : 0px;
+                        // Inside the frame's 1 px border (content padding above).
+                        padding-right: self.padding-left;
+                        padding-top: root.band.fence || root.band.quote-depth > 0 ? 8px : 0px;
+                        padding-bottom: self.padding-top;
+                        ink := HorizontalLayout {
+                            min-width: 0px;
+                            for cell in root.band.cells: Rectangle {
+                                min-width: 0px;
+                                horizontal-stretch: 1;
+                                background: root.band.header ? Theme.text.with-alpha(0.05) : transparent;
+                                border-width: root.band.table ? 1px : 0px;
+                                border-color: Theme.text.with-alpha(0.14);
+                                // At least one whole CSS line box.
+                                min-height: root.band.table ? cell-layout.min-height : max(cell-layout.min-height, root.line);
+                                preferred-height: root.band.table ? cell-layout.preferred-height : max(cell-layout.preferred-height, root.line);
+                                cell-layout := VerticalLayout {
+                                    padding-left: root.band.table ? 8px : 0px;
+                                    padding-right: self.padding-left;
+                                    padding-top: root.band.table ? 6px : root.leading;
+                                    padding-bottom: self.padding-top;
+                                    MarkdownInk {
+                                        cell: cell;
+                                        range-start: root.range-start;
+                                        range-end: root.range-end;
+                                        default-color: root.band.quote-depth > 0 && !root.band.fence ? Theme.secondary : Theme.text;
+                                        default-font-family: root.band.fence ? Typography.mono-family : root.body-family;
+                                        default-font-size: root.font-size;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pointer := TouchArea {
+                        mouse-cursor: text;
+                        pointer-event(event) => {
+                            if (event.button == PointerEventButton.left || event.kind == PointerEventKind.cancel) {
+                                root.gesture(event.kind, (self.absolute-position.x + self.mouse-x) / 1px,
+                                    (self.absolute-position.y + self.mouse-y) / 1px);
+                            }
+                        }
+                        moved => {
+                            if (self.pressed) {
+                                root.gesture(PointerEventKind.move, (self.absolute-position.x + self.mouse-x) / 1px,
+                                    (self.absolute-position.y + self.mouse-y) / 1px);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component MarkdownRenderer inherits FocusScope {
+    in property <string> source;
+    in property <bool> breaks: false;
+    in property <bool> inert-links: false;
+    in property <bool> touch-layout: false;
+    in property <length> body-size: Typography.section-size;
+    // The CSS line box of body text (the reading surfaces' 20 px line).
+    in property <length> body-line-height: Typography.body-line-height;
+    in property <string> body-family: Typography.ui-family;
+    in property <MarkdownDocument> document: MarkdownBridge.render-source(source, breaks, inert-links);
+    out property <string> plain-text: document.plain;
+    out property <int> anchor: 0;
+    out property <int> cursor: 0;
+    out property <bool> has-selection: anchor != cursor;
+    out property <string> selected-text: has-selection ? MarkdownBridge.selected-text(plain-text, anchor, cursor) : "";
+    out property <string> copy-status;
+    callback link-activated(string);
+
+    private property <int> keyboard-link: -1;
+    private property <int> copied-row: -1;
+    private property <bool> dragging;
+    private property <bool> crossed-offset;
+    private property <string> pressed-link;
+    private property <int> start: keyboard-link >= 0 ? document.links[keyboard-link].start : min(anchor, cursor);
+    private property <int> end: keyboard-link >= 0 ? document.links[keyboard-link].end : max(anchor, cursor);
+
+    min-width: 0px;
+    min-height: body.min-height;
+    preferred-height: body.preferred-height;
+    vertical-stretch: 0;
+    focus-on-click: false;
+    focus-on-tab-navigation: plain-text != "";
+    accessible-role: groupbox;
+    accessible-label: @tr("Markdown text");
+    accessible-description: @tr("Use the arrow keys to move. Hold Shift to select. Tab to a link and press Enter to open it.");
+
+    public function select-range(from: int, to: int) {
+        self.focus();
+        keyboard-link = -1;
+        anchor = min(max(from, 0), document.length);
+        cursor = min(max(to, 0), document.length);
+    }
+
+    public function copy-selection() -> bool {
+        if (!has-selection) { return false; }
+        return try-copy(selected-text, -1);
+    }
+
+    function try-copy(value: string, row: int) -> bool {
+        copied-row = -1;
+        if (MarkdownBridge.copy-text(value)) {
+            copy-status = @tr("Copied");
+            copied-row = row;
+            copy-feedback.restart();
+            return true;
+        }
+        copy-status = @tr("Could not copy");
+        copy-feedback.restart();
+        return false;
+    }
+
+    copy-feedback := Timer {
+        interval: 2s;
+        running: false;
+        triggered => {
+            root.copy-status = "";
+            root.copied-row = -1;
+            self.stop();
+        }
+    }
+
+    changed document => {
+        anchor = 0;
+        cursor = 0;
+        dragging = false;
+        keyboard-link = -1;
+        copied-row = -1;
+        copy-status = "";
+    }
+
+    function pointer-action(kind: PointerEventKind, x: float, y: float) {
+        if (kind == PointerEventKind.cancel) {
+            dragging = false;
+        } else if (kind == PointerEventKind.down) {
+            InputModality.pointer-pressed();
+            self.focus();
+            keyboard-link = -1;
+            let hit = MarkdownBridge.hit-test(x, y, document.starts);
+            if (hit.offset >= 0) {
+                anchor = hit.offset;
+                cursor = hit.offset;
+                crossed-offset = false;
+                dragging = true;
+                pressed-link = hit.href;
+            }
+        } else if (dragging && (kind == PointerEventKind.move || kind == PointerEventKind.up)) {
+            let hit = MarkdownBridge.hit-test(x, y, document.starts);
+            if (hit.offset >= 0) {
+                cursor = hit.offset;
+                crossed-offset = crossed-offset || anchor != cursor;
+            }
+            if (kind == PointerEventKind.up) {
+                dragging = false;
+                if (!inert-links && !crossed-offset && pressed-link != "" && pressed-link == hit.href) {
+                    link-activated(hit.href);
+                }
+            }
+        }
+    }
+
+    key-pressed(event) => {
+        InputModality.observe-key(event.text);
+        let shortcut = event.modifiers.control || event.modifiers.meta;
+        if (shortcut && !event.modifiers.alt && event.text.to-lowercase() == "a") {
+            select-range(0, document.length);
+            return EventResult.accept;
+        }
+        if (shortcut && !event.modifiers.alt && event.text.to-lowercase() == "c" && has-selection) {
+            copy-selection();
+            return EventResult.accept;
+        }
+        if (!inert-links && event.text == Key.Return && keyboard-link >= 0) {
+            link-activated(document.links[keyboard-link].href);
+            return EventResult.accept;
+        }
+        if (!inert-links && (event.text == Key.Tab || event.text == Key.Backtab)) {
+            let backwards = event.modifiers.shift || event.text == Key.Backtab;
+            let next = backwards
+                ? (keyboard-link < 0 ? document.links.length - 1 : keyboard-link - 1)
+                : keyboard-link + 1;
+            if (next >= 0 && next < document.links.length) {
+                keyboard-link = next;
+                anchor = document.links[next].start;
+                cursor = anchor;
+                return EventResult.accept;
+            }
+            keyboard-link = -1;
+            return EventResult.reject;
+        }
+        let motion = event.text == Key.LeftArrow ? 0 : event.text == Key.RightArrow ? 1
+            : event.text == Key.UpArrow ? 2 : event.text == Key.DownArrow ? 3
+            : event.text == Key.Home ? 4 : event.text == Key.End ? 5 : -1;
+        if (motion < 0 || event.modifiers.alt) { return EventResult.reject; }
+        keyboard-link = -1;
+        let next = shortcut && motion == 4 ? 0 : shortcut && motion == 5 ? document.length
+            : !event.modifiers.shift && has-selection && motion == 0 ? start
+            : !event.modifiers.shift && has-selection && motion == 1 ? end
+            : MarkdownBridge.move-cursor(plain-text, cursor, motion);
+        cursor = min(max(next, 0), document.length);
+        if (!event.modifiers.shift) { anchor = cursor; }
+        return EventResult.accept;
+    }
+
+    changed has-focus => {
+        if (!self.has-focus) {
+            keyboard-link = -1;
+            anchor = cursor;
+            dragging = false;
+        }
+    }
+
+    body := VerticalLayout {
+        for row[index] in root.document.rows: MarkdownBand {
+            band: row;
+            range-start: root.start;
+            range-end: root.end;
+            body-size: root.body-size;
+            body-line-height: root.body-line-height;
+            body-family: root.body-family;
+            touch-layout: root.touch-layout;
+            copied: root.copied-row == index;
+            copy-code(value) => { root.try-copy(value, index); }
+            gesture(kind, x, y) => { root.pointer-action(kind, x, y); }
+        }
+    }
+    FocusLine { focused: root.has-focus; }
+    KitAnnouncement {
+        message: root.copy-status;
+        urgent: root.copy-status == @tr("Could not copy");
+    }
+}

@@ -1,0 +1,690 @@
+//! `test-fast`: the bounded, no-paid default suite.
+//!
+//! Every step is one bounded subprocess under GNU `timeout --kill-after=5 <seconds>`;
+//! steps run one at a time, never in parallel, in the same checkout. No step reaches
+//! a paid engine or the network: cargo runs `--locked --offline`, and the account
+//! roots (`HOME`, `XDG_*`) point to a fresh scratch directory outside Git (the caller's
+//! temp directory, or the user's cache when that is inside a checkout). Cargo and
+//! rustup keep their real homes (`CARGO_HOME`, `RUSTUP_HOME`) so the pinned toolchain
+//! stays usable. A missing prerequisite (cargo, npm, installed `node_modules`, GNU
+//! `timeout`) is an explicit failure (exit 2), never a silent skip.
+
+use crate::json::Res;
+use crate::proc::{which, TempDir};
+use std::collections::BTreeMap;
+
+#[path = "testrun_affected.rs"]
+mod affected;
+#[path = "testrun_rust.rs"]
+mod rust;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
+
+/// Per-test deadline for the Vitest suites, in milliseconds.
+const TEST_MS: &str = "60000";
+const BUILD_SECONDS: u64 = 900;
+/// The `cargo` step runs every headless crate's unit and integration tests one binary after
+/// another: about 790 s on an idle 20-core host with a warm build, plus the incremental
+/// compile of the changed crates and the slowdown of a loaded machine. 900 s left no
+/// headroom (a run was stopped inside the last binaries). The runtime's final verifier
+/// allows 20 minutes (1200 s) of child execution per command, so the step keeps 60 s of
+/// that for the runner's own startup and teardown.
+const CARGO_SECONDS: u64 = 1140;
+const NPM_SECONDS: u64 = 600;
+/// Enables the test-only peer registry of the worker-question restart journeys, so their
+/// recovery fence takes its candidates from the real peers each journey itself registered
+/// and no unrelated process of this user can decide a mandatory result.
+const RESTART_CENSUS_FEATURE: &str = "workspace-service/restart-census";
+/// Set for the `cargo` step: a build of the service tests without the registry then fails
+/// the full `native_desktop` run instead of reporting the restart journeys as not run.
+const REQUIRE_RESTART_JOURNEYS: &str = "CORTEX_REQUIRE_RESTART_JOURNEYS";
+
+/// Whether a step runs the restart journeys and so must not skip them.
+fn requires_restart_journeys(step: &str) -> bool {
+    step == "cargo"
+}
+
+/// Headless crates; the Tauri crates need GTK and run in the `desktop` step.
+const CARGO_PACKAGES: [&str; 6] = [
+    "workspace-protocol",
+    "cortex-core",
+    "cortex-engine",
+    "workspace-service",
+    "cortex-owner-tools",
+    "cortex-xtask",
+];
+
+struct Step {
+    name: String,
+    dir: &'static str,
+    argv: Vec<String>,
+    seconds: u64,
+    /// `node_modules` must exist below `dir` (an npm step).
+    needs_modules: bool,
+}
+
+/// Emit a bounded, machine-readable record for the owner verifier.
+fn report_failure(index: usize, stage: &str, code: i32) {
+    let stage = if !stage.is_empty()
+        && stage.len() <= 80
+        && stage
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        stage
+    } else {
+        "[unlabelled]"
+    };
+    eprintln!("\ntest-fast: step={} stage={stage} exit={code}", index + 1);
+}
+
+fn cargo_step(name: &str, packages: &[&str], extra: &[&str]) -> Step {
+    let mut argv = vec![
+        "cargo".to_string(),
+        "test".into(),
+        "--locked".into(),
+        "--offline".into(),
+    ];
+    for package in packages {
+        argv.extend(["-p".to_string(), (*package).to_string()]);
+    }
+    argv.extend(extra.iter().map(|s| (*s).to_string()));
+    Step {
+        name: name.into(),
+        dir: ".",
+        argv,
+        seconds: CARGO_SECONDS,
+        needs_modules: false,
+    }
+}
+
+fn npm_step(name: &str, dir: &'static str, script: &str, seconds: u64) -> Step {
+    let argv = ["npm", "--prefix", ".", "run", script, "--silent"]
+        .map(String::from)
+        .to_vec();
+    Step {
+        name: name.into(),
+        dir,
+        argv,
+        seconds,
+        needs_modules: true,
+    }
+}
+
+fn steps(_root: &Path) -> Res<Vec<Step>> {
+    let mut steps = vec![
+        Step {
+            name: "build".into(),
+            dir: ".",
+            argv: [
+                "cargo",
+                "build",
+                "--locked",
+                "--offline",
+                "-p",
+                "cortex-owner-tools",
+                "-p",
+                "workspace-service",
+            ]
+            .map(String::from)
+            .to_vec(),
+            seconds: BUILD_SECONDS,
+            needs_modules: false,
+        },
+        // The restart journeys of `workspace-service` give the service a peer registry
+        // (see `RESTART_CENSUS_FEATURE`); no shipped build enables that feature.
+        cargo_step(
+            "cargo",
+            &CARGO_PACKAGES,
+            &["--features", RESTART_CENSUS_FEATURE],
+        ),
+        cargo_step(
+            "desktop",
+            &["cortex-workspace-desktop"],
+            &["--no-default-features"],
+        ),
+        // Remote access and the phone shell's native side: loopback only, no relay and no web view.
+        cargo_step(
+            "remote",
+            &[
+                "workspace-remote",
+                "workspace-client",
+                "cortex-workspace-android",
+            ],
+            &[],
+        ),
+    ];
+    steps.push(npm_step("ui", "packages/workspace-ui", "test", NPM_SECONDS));
+    let mut ui = steps.pop().unwrap();
+    // Vitest has no per-test default deadline; pass one explicitly.
+    ui.argv = [
+        "npx",
+        "--no-install",
+        "vitest",
+        "run",
+        &format!("--testTimeout={TEST_MS}"),
+    ]
+    .map(String::from)
+    .to_vec();
+    steps.push(ui);
+    let mut desktop_ui = npm_step(
+        "desktop-ui",
+        "apps/cortex-workspace-desktop",
+        "test",
+        NPM_SECONDS,
+    );
+    desktop_ui.argv = [
+        "npx",
+        "--no-install",
+        "vitest",
+        "run",
+        &format!("--testTimeout={TEST_MS}"),
+    ]
+    .map(String::from)
+    .to_vec();
+    steps.push(desktop_ui);
+    let mut phone_ui = npm_step(
+        "phone-ui",
+        "apps/cortex-workspace-android",
+        "test",
+        NPM_SECONDS,
+    );
+    phone_ui.argv = [
+        "npx",
+        "--no-install",
+        "vitest",
+        "run",
+        &format!("--testTimeout={TEST_MS}"),
+    ]
+    .map(String::from)
+    .to_vec();
+    steps.push(phone_ui);
+    // `npm run X --prefix .` keeps each step bound to its own directory.
+    Ok(steps)
+}
+
+pub struct Options {
+    pub list: bool,
+    pub affected: Option<String>,
+    pub only: Vec<String>,
+    pub skip: Vec<String>,
+}
+
+impl Options {
+    pub fn parse(raw: &[String]) -> Res<Options> {
+        let mut options = Options {
+            list: false,
+            affected: None,
+            only: Vec::new(),
+            skip: Vec::new(),
+        };
+        let mut iter = raw.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--list" => options.list = true,
+                "--affected" => {
+                    let base = iter.next().filter(|base| !base.is_empty() && !base.starts_with('-'))
+                        .ok_or("--affected needs a Git base revision")?;
+                    if options.affected.replace(base.clone()).is_some() {
+                        return Err("--affected may be specified only once".into());
+                    }
+                }
+                "--only" | "--skip" => {
+                    let value = iter
+                        .next()
+                        .ok_or(format!("{arg} needs a comma-separated list of step names"))?;
+                    let names: Vec<String> = value
+                        .split(',')
+                        .filter(|n| !n.is_empty())
+                        .map(String::from)
+                        .collect();
+                    // An empty list must never widen to "every step" (or skip nothing).
+                    if names.is_empty() {
+                        return Err(format!(
+                            "{arg} needs at least one step name; run `test-fast --list`"
+                        ));
+                    }
+                    if arg == "--only" {
+                        options.only.extend(names);
+                    } else {
+                        options.skip.extend(names);
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown option {other}; use --list, --only NAMES, --skip NAMES or --affected BASE"
+                    ))
+                }
+            }
+        }
+        if options.affected.is_some() && (!options.only.is_empty() || !options.skip.is_empty()) {
+            return Err("--affected cannot be combined with --only or --skip".into());
+        }
+        Ok(options)
+    }
+}
+
+fn account_environment(scratch: &Path) -> Res<BTreeMap<String, String>> {
+    let mut env = BTreeMap::new();
+    // Keep the real toolchain homes before the account roots move.
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set")?;
+    env.insert(
+        "CARGO_HOME".into(),
+        std::env::var("CARGO_HOME").unwrap_or_else(|_| format!("{home}/.cargo")),
+    );
+    env.insert(
+        "RUSTUP_HOME".into(),
+        std::env::var("RUSTUP_HOME").unwrap_or_else(|_| format!("{home}/.rustup")),
+    );
+    for (key, name) in [
+        ("HOME", "home"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_CACHE_HOME", "cache"),
+    ] {
+        let path = scratch.join(name);
+        fs::create_dir(&path).map_err(|e| e.to_string())?;
+        crate::proc::chmod(&path, 0o700)?;
+        env.insert(key.into(), path.display().to_string());
+    }
+    Ok(env)
+}
+
+/// Resolve once against the invoking PATH, before changing the test cwd or
+/// augmenting the child PATH with Cargo's directory. Some distributions ship
+/// GNU coreutils under the prefixed name and a different implementation as timeout.
+fn gnu_timeout(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    gnu_timeout_with(candidates, version_probe)
+}
+
+/// Selection decision, independent of process spawning: the first candidate
+/// whose probe succeeds with GNU `--version` output wins; probe errors reject
+/// that candidate.
+fn gnu_timeout_with(
+    candidates: impl IntoIterator<Item = PathBuf>,
+    mut probe: impl FnMut(&Path) -> std::io::Result<(bool, Vec<u8>)>,
+) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .find(|path| probe(path).is_ok_and(|(success, stdout)| is_gnu_version(success, &stdout)))
+}
+
+fn is_gnu_version(success: bool, stdout: &[u8]) -> bool {
+    success && stdout.starts_with(b"timeout (GNU coreutils) ")
+}
+
+/// Run `<path> --version` and return its exit success and standard output.
+fn version_probe(path: &Path) -> std::io::Result<(bool, Vec<u8>)> {
+    let out = Command::new(path).arg("--version").output()?;
+    Ok((out.status.success(), out.stdout))
+}
+
+fn find_gnu_timeout(cwd: &Path) -> Option<PathBuf> {
+    gnu_timeout(
+        ["timeout", "gnutimeout"]
+            .into_iter()
+            .filter_map(which)
+            .map(|path| cwd.join(path)),
+    )
+}
+
+pub fn run(root: &Path, options: &Options) -> Res<i32> {
+    let mut all = steps(root)?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut verified_timeout = None;
+    if let Some(base) = &options.affected {
+        verified_timeout = find_gnu_timeout(&cwd);
+        let selection = verified_timeout
+            .as_deref()
+            .ok_or_else(|| "GNU timeout unavailable for change discovery".to_string())
+            .and_then(|timeout| affected::discover(root, timeout, base));
+        match selection {
+            Ok(selection) => affected::apply(&mut all, &selection),
+            Err(reason) => eprintln!(
+                "test-fast: affected selection unavailable ({reason}); running full suite"
+            ),
+        }
+    }
+    for name in options.only.iter().chain(&options.skip) {
+        if !all.iter().any(|s| &s.name == name) {
+            return Err(format!("unknown step {name}; run `test-fast --list`"));
+        }
+    }
+    let selected: Vec<&Step> = all
+        .iter()
+        .filter(|s| {
+            (options.only.is_empty() || options.only.contains(&s.name))
+                && !options.skip.contains(&s.name)
+        })
+        .collect();
+    // An execution that selects nothing must never read as a pass (for example
+    // `--only cargo --skip cargo`); listing alone may show an empty selection.
+    if selected.is_empty() && !options.list {
+        return Err(
+            "the --only/--skip filters select no step; nothing would run (see `test-fast --list`)"
+                .into(),
+        );
+    }
+    if options.list {
+        for step in &selected {
+            println!(
+                "{}: (cd {}) {} [{}s]",
+                step.name,
+                step.dir,
+                step.argv.join(" "),
+                step.seconds
+            );
+        }
+        return Ok(0);
+    }
+    let Some(timeout) = verified_timeout.or_else(|| find_gnu_timeout(&cwd)) else {
+        eprintln!("Requires GNU timeout (timeout or gnutimeout on PATH).");
+        return Ok(2);
+    };
+    println!("GNU timeout: {}", timeout.display());
+    let cargo = which("cargo").or_else(|| {
+        let home = std::env::var("CARGO_HOME")
+            .ok()
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".cargo"))
+            })?;
+        Some(home.join("bin/cargo")).filter(|p| p.is_file())
+    });
+    for (index, step) in selected.iter().enumerate() {
+        if step.argv[0] == "cargo" && cargo.is_none() {
+            eprintln!("Requires cargo for step {}.", step.name);
+            report_failure(index, &step.name, 2);
+            return Ok(2);
+        }
+        if step.argv[0] != "cargo" {
+            if which(&step.argv[0]).is_none() {
+                eprintln!("Requires {} for step {}.", step.argv[0], step.name);
+                report_failure(index, &step.name, 2);
+                return Ok(2);
+            }
+            if step.needs_modules && !root.join(step.dir).join("node_modules").is_dir() {
+                eprintln!(
+                    "Step {} needs installed dependencies: run `npm ci` in {} first.",
+                    step.name, step.dir
+                );
+                report_failure(index, &step.name, 2);
+                return Ok(2);
+            }
+        }
+    }
+    let scratch = TempDir::new("cortex-fast-")?;
+    let account = account_environment(&scratch.0)?;
+    // A caller TMPDIR inside a checkout (the runtime's project `.tmp`) would put every
+    // child fixture under a Git work tree, which the suites refuse: the children then use a
+    // `tmp` directory of the scratch (outside Git, never the system /tmp). A caller TMPDIR
+    // outside Git is inherited unchanged.
+    let child_tmp = if crate::proc::unsuitable_scratch(&std::env::temp_dir()) {
+        let path = scratch.0.join("tmp");
+        fs::create_dir(&path).map_err(|e| e.to_string())?;
+        crate::proc::chmod(&path, 0o700)?;
+        Some(path)
+    } else {
+        None
+    };
+    // Match the wrapper's Cargo output location. The read-only verifier
+    // supplies an absolute, per-run target directory outside the checkout.
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|path| !path.is_empty())
+        .map(|path| cwd.join(path))
+        .unwrap_or_else(|| root.join("target"));
+    let cargo_dir = cargo
+        .as_ref()
+        .and_then(|c| c.parent().map(Path::to_path_buf));
+    let path = std::env::var("PATH").unwrap_or_default();
+    let path = match &cargo_dir {
+        Some(dir) => format!("{}:{path}", dir.display()),
+        None => path,
+    };
+    let start = Instant::now();
+    let mut failed = false;
+    for (index, step) in selected.iter().enumerate() {
+        println!(
+            "Step {}: {} ({})",
+            index + 1,
+            step.name,
+            step.argv.join(" ")
+        );
+        let tick = Instant::now();
+        let mut command = Command::new(&timeout);
+        command
+            .args(["--kill-after=5", &step.seconds.to_string()])
+            .args(&step.argv)
+            .current_dir(root.join(step.dir));
+        command
+            .envs(&account)
+            .env("PATH", &path)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CORTEX_WORKSPACE_CHANNEL", "dev");
+        // Sprint scenarios nest deep async calls whose debug frames exceed the 2 MiB test-thread default.
+        if std::env::var_os("RUST_MIN_STACK").is_none() {
+            command.env("RUST_MIN_STACK", "16777216");
+        }
+        // Child fixtures use the same caller-selected temporary root as the scratch account.
+        if let Some(tmp) = &child_tmp {
+            command.env("TMPDIR", tmp);
+        }
+        command.env_remove("CORTEX_WORKSPACE_RELEASE_AUTHORIZED");
+        if requires_restart_journeys(&step.name) {
+            command.env(REQUIRE_RESTART_JOURNEYS, "1");
+        }
+        if matches!(step.name.as_str(), "cargo" | "desktop" | "remote" | "ui") {
+            command.env(
+                "WORKSPACE_TEST_SERVICE_BINARY",
+                target.join("debug/workspace-service"),
+            );
+        }
+        let status = if step.argv.first().is_some_and(|s| s == "cargo")
+            && step.argv.get(1).is_some_and(|s| s == "test")
+        {
+            rust::run(&mut command).map(|(status, diagnostics)| (status, Some(diagnostics)))
+        } else {
+            command.status().map(|status| (status, None))
+        };
+        let (status, diagnostics) =
+            status.map_err(|e| format!("cannot start {}: {e}", step.name))?;
+        let code = status.code().unwrap_or(124);
+        println!(
+            "Step {}: exit={code}, {:.2}s",
+            index + 1,
+            tick.elapsed().as_secs_f64()
+        );
+        if code != 0 {
+            if let Some(diagnostics) = diagnostics {
+                diagnostics.report();
+            }
+            report_failure(index, &step.name, code);
+            failed = true;
+        }
+    }
+    println!(
+        "Ran {} steps in {:.2}s",
+        selected.len(),
+        start.elapsed().as_secs_f64()
+    );
+    Ok(i32::from(failed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GNU: &[u8] = b"timeout (GNU coreutils) 9.7\n";
+
+    /// Selects over `names` with scripted probe results; returns the winner and
+    /// the exact order in which candidates were probed. Nothing is executed.
+    fn select(
+        names: &[&str],
+        results: &[(&str, std::io::Result<(bool, Vec<u8>)>)],
+    ) -> (Option<PathBuf>, Vec<PathBuf>) {
+        let mut results: Vec<(PathBuf, std::io::Result<(bool, Vec<u8>)>)> = results
+            .iter()
+            .map(|(name, r)| {
+                let r = match r {
+                    Ok(v) => Ok(v.clone()),
+                    Err(e) => Err(std::io::Error::from(e.kind())),
+                };
+                (PathBuf::from(name), r)
+            })
+            .collect();
+        let mut order = Vec::new();
+        let chosen = gnu_timeout_with(names.iter().map(PathBuf::from), |path| {
+            order.push(path.to_path_buf());
+            let at = results
+                .iter()
+                .position(|(name, _)| name == path)
+                .expect("probe result scripted for candidate");
+            results.remove(at).1
+        });
+        (chosen, order)
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn an_empty_step_selection_is_refused_not_widened() {
+        let parse =
+            |args: &[&str]| Options::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        for args in [
+            &["--only", ""][..],
+            &["--only", ","],
+            &["--skip", ",,"],
+            &["--only"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?} must be refused");
+        }
+        let only = parse(&["--only", "cargo,"]).unwrap();
+        assert_eq!(only.only, ["cargo"]);
+    }
+
+    #[test]
+    fn opposing_filters_select_no_step_and_never_pass() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let parse =
+            |args: &[&str]| Options::parse(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        // Both options name an existing step: the set is empty after filtering.
+        let opposing = parse(&["--only", "cargo", "--skip", "cargo"]).unwrap();
+        let refused = run(&root, &opposing).unwrap_err();
+        assert!(refused.contains("select no step"), "{refused}");
+        // Listing keeps its meaning: it prints the (here empty) selection and succeeds.
+        let mut listing = parse(&["--only", "cargo", "--skip", "cargo"]).unwrap();
+        listing.list = true;
+        assert_eq!(run(&root, &listing), Ok(0));
+        // An unknown step is still its own refusal.
+        let unknown = parse(&["--only", "nope"]).unwrap();
+        assert!(run(&root, &unknown)
+            .unwrap_err()
+            .contains("unknown step nope"));
+    }
+
+    #[test]
+    fn the_cargo_step_enables_the_restart_census_for_the_service_package() {
+        // `cargo test --locked --offline -p ... --features workspace-service/restart-census`
+        // is what the default runner executes, so the restart executable it selects runs
+        // its journeys from the peer registry and never on the shared host table, and the
+        // runner requires them: a build without the registry fails instead of skipping.
+        assert!(requires_restart_journeys("cargo"));
+        assert!(["build", "desktop", "remote", "ui", "desktop-ui"]
+            .iter()
+            .all(|name| !requires_restart_journeys(name)));
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let steps = steps(&root).unwrap();
+        let cargo = steps.iter().find(|s| s.name == "cargo").unwrap();
+        assert!(cargo
+            .argv
+            .windows(2)
+            .any(|w| w[0] == "-p" && w[1] == "workspace-service"));
+        assert!(cargo
+            .argv
+            .windows(2)
+            .any(|w| w[0] == "--features" && w[1] == RESTART_CENSUS_FEATURE));
+        // No other step carries it.
+        assert!(steps
+            .iter()
+            .filter(|s| s.name != "cargo")
+            .all(|s| !s.argv.iter().any(|a| a.contains("restart-census"))));
+    }
+
+    #[test]
+    fn gnu_version_requires_success_and_prefix() {
+        assert!(is_gnu_version(true, GNU));
+        assert!(!is_gnu_version(false, GNU));
+        assert!(!is_gnu_version(
+            true,
+            b"timeout (uutils coreutils) 0.10.0\n"
+        ));
+        assert!(!is_gnu_version(true, b" timeout (GNU coreutils) 9.7"));
+        assert!(!is_gnu_version(true, b""));
+    }
+
+    #[test]
+    fn gnu_timeout_prefers_first_verified_candidate_and_stops_probing() {
+        let (chosen, order) = select(
+            &["timeout", "gnutimeout"],
+            &[
+                ("timeout", Ok((true, GNU.to_vec()))),
+                ("gnutimeout", Ok((true, GNU.to_vec()))),
+            ],
+        );
+        assert_eq!(chosen, Some(PathBuf::from("timeout")));
+        assert_eq!(order, paths(&["timeout"]));
+    }
+
+    #[test]
+    fn gnu_timeout_falls_back_past_non_gnu_failed_and_unspawnable_candidates() {
+        let uutils = || Ok((true, b"timeout (uutils coreutils) 0.10.0\n".to_vec()));
+        let failed = || Ok((false, GNU.to_vec()));
+        let spawn_error = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        for (label, first) in [
+            ("non-GNU", uutils()),
+            ("nonzero exit", failed()),
+            ("spawn error", spawn_error()),
+        ] {
+            let (chosen, order) = select(
+                &["timeout", "gnutimeout"],
+                &[("timeout", first), ("gnutimeout", Ok((true, GNU.to_vec())))],
+            );
+            assert_eq!(chosen, Some(PathBuf::from("gnutimeout")), "{label}");
+            assert_eq!(order, paths(&["timeout", "gnutimeout"]), "{label}");
+        }
+    }
+
+    #[test]
+    fn gnu_timeout_reports_none_when_no_candidate_is_viable() {
+        let (chosen, order) = select(
+            &["timeout", "gnutimeout"],
+            &[
+                ("timeout", Ok((true, b"not timeout\n".to_vec()))),
+                (
+                    "gnutimeout",
+                    Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                ),
+            ],
+        );
+        assert_eq!(chosen, None);
+        assert_eq!(order, paths(&["timeout", "gnutimeout"]));
+        assert_eq!(select(&[], &[]), (None, Vec::new()));
+    }
+
+    #[test]
+    fn version_probe_runs_a_preexisting_executable_and_reports_spawn_errors() {
+        // `/bin/sh` is an existing system executable; nothing is written or
+        // made executable by this test.
+        let (success, stdout) = version_probe(Path::new("/bin/sh")).unwrap_or((false, Vec::new()));
+        // `sh --version` support varies; only the contract shape is asserted.
+        assert!(!is_gnu_version(success, &stdout));
+        let missing = version_probe(Path::new("/nonexistent/cortex-timeout-absent"));
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+}

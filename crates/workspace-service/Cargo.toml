@@ -1,0 +1,71 @@
+[package]
+name = "workspace-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[test]]
+# The test executable doubles as its own no-model ACP peer/stdio relay.
+name = "native_sessions"
+harness = false
+
+[[test]]
+name = "native_desktop"
+harness = false
+
+[[test]]
+# Offline launcher execution oracle and allowlisted native fake peer.
+name = "codex_launcher"
+harness = false
+
+[[test]]
+# Short model texts through the ACP route; the executable doubles as the no-model fake engine.
+name = "short_text_engine"
+harness = false
+
+[[test]]
+# Every worker profile through the real runtime; the executable is its own recording no-model peer.
+name = "worker_roles"
+harness = false
+
+[features]
+test-observations = ["cortex-core/test-observations"]
+# Test-only: lets the restart journeys of `tests/native_desktop.rs` give the service a
+# peer registry (`CORTEX_RESTART_PEER_REGISTRY`: only the real peers the journey itself
+# registered, by exact pid and start identity, are candidates of its recovery fence, so
+# no other process of the host can hold or clear the decision). Enabled by the
+# `test-fast` cargo step, the optional container test run and the focused restart runs;
+# no shipped build enables it. A build without it still runs the ordinary `native_desktop`
+# suite and reports these journeys as not run (never as passed).
+restart-census = []
+
+[dependencies]
+ed25519-dalek = "=3.0.0"
+cortex-core = { path = "../cortex-core" }
+cortex-engine = { path = "../cortex-engine" }
+workspace-protocol = { path = "../workspace-protocol" }
+workspace-remote = { path = "../workspace-remote" }
+serde ={ version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled"] }
+sha1_smol = "=1.0.1"
+ring = "=0.17.14"
+sha2 = "=0.10.9"
+base64 = "=0.22.1"
+png = "=0.17.16"
+# Python `unicodedata` label sanitizing: NFKC and general categories.
+icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
+icu_properties = "=2.4.0"
+regex = "=1.13.1"
+libc = "=0.2.191"
+portable-pty = "=0.9.0"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }
+futures = "=0.3.34"
+# Bounded authenticated OpenKodo quota read; no proxy, redirects or retries.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring"] }
+httpdate = "=1.0.3"
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["test-util"] }

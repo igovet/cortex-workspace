@@ -1,0 +1,782 @@
+// The machine Board (board.tsx `MachineBoard`, `Board` and `Card`): the toolbar with the
+// scope, the Board/List switch and the filter, then the columns side by side with their
+// cards, empty columns collapsed to narrow strips and the Archive strip at the end. Sizes
+// and colours follow the webview (mockup-styles.css `.scope-btn`, `.seg`, `.ib`,
+// `.board-wrap`, `.col`, `.col-h`, `.col-b`, `.col.strip`, `.col.archive`, `.card-m`,
+// `.card-t`, `.card-s`, `.card-f`, `.card-a`; the flat board entries of page-surfaces.css
+// `.board-wrap .card`; workspace.css `.task-branch`, `.card-project`; layout.css
+// `.l-toolbar`).
+//
+// Motion (DESIGN.md "Native app motion"): every card is drawn in one layer positioned
+// by card identity (KitBoardCrossing), so a card whose column changed crosses from where
+// it was drawn to its new place over the 280 ms board token, continues from its drawn
+// position when redirected, and lands at once under reduced motion. The host keeps a
+// card's `motion-key` while it crosses and changes it when the card only moved within
+// its column, so nothing else animates. A change of the window width also lands at once.
+//
+// Columns grow like the webview's `flex: 1 0 216px; max-width: 340px`; when they do not
+// fit the board scrolls sideways. The lanes scroll together below sticky column heads.
+// A card is as tall as its content: its title takes one or two lines (the webview clamps
+// it to two) and its branch line shows only when the task has one. Each card measures
+// its own title and reports the line count (`card-measured`); the host places the cards
+// below it from those counts (`lines-before`, `details-before`).
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { InputModality, FocusLine } from "../../focus.slint";
+import { KitButton, ControlSize, ButtonVariant, KitEmpty, KitSkeleton, SkeletonKind, KitHitArea,
+         KitSizing, StatusKind, StatusStyles, WorkingLoader } from "../../kit/controls/index.slint";
+import { KitBoardCrossing } from "../../kit/motion/index.slint";
+import { ShellIcons, ShellGlyph } from "../../shell/icons.slint";
+import { ShellBareIcon } from "../../shell/sidebar.slint";
+
+// What the board area shows: the first read is out, nothing to show, or the board.
+export enum BoardState { loading, empty, ready }
+
+// One column (`.col`). `icon` is a ShellIcons mark; `toned` colours it with `tone`
+// (otherwise it is faint). An empty column is a strip (`open` false). `open-before` and
+// `strips-before` count the open columns and strips to its left.
+export struct BoardColumn {
+    id: string,
+    label: string,
+    icon: string,
+    tone: StatusKind,
+    toned: bool,
+    count: int,
+    open: bool,
+    open-before: int,
+    strips-before: int,
+    // The strip's name as one vertical word (`writing-mode: vertical-rl`): path commands
+    // in a `strip-path-width` by `strip-path-height` box at 12 px (vertical_text.rs).
+    strip-path: string,
+    strip-path-width: float,
+    strip-path-height: float,
+    // `label` with a line break after every letter: the strip's name when no face was
+    // found to draw the vertical word with.
+    strip-label: string,
+}
+
+// One task card. `key` is the task; `motion-key` is the identity its crossing follows.
+// `row` is its place in its column. `branch` is the task's branch (`TaskBranch`), empty
+// when it has none. `title-lines` is the title's line count the host placed the card
+// with; `lines-before` and `details-before` count the extra title lines and branch lines
+// of the cards above it in its column. `fact` is the card's state line (`.card-s`) with
+// its mark (`fact-icon`, a ShellIcons mark) or the working loader. `action` is the one
+// next action; `action-enabled` false shows it off with `action-reason`.
+export struct BoardCard {
+    key: string,
+    motion-key: string,
+    title: string,
+    project: string,
+    branch: string,
+    title-lines: int,
+    lines-before: int,
+    details-before: int,
+    fact: string,
+    fact-icon: string,
+    fact-tone: StatusKind,
+    fact-toned: bool,
+    fact-working: bool,
+    age: string,
+    action: string,
+    action-enabled: bool,
+    action-line: bool,
+    action-reason: string,
+    need-you: bool,
+    bad: bool,
+    row: int,
+    open-before: int,
+    strips-before: int,
+}
+
+// Everything the Board shows besides its columns and cards. `rows` is the longest
+// column's card count, and `tallest-lines` / `tallest-details` the extra title lines and
+// branch lines of the tallest column; `archive-label` is empty when there is no Archive
+// strip. The `*-reason` words say why a control the native app cannot run yet is off.
+export struct BoardView {
+    state: BoardState,
+    scope: string,
+    empty-message: string,
+    empty-action: string,
+    archive-label: string,
+    archive-path: string,
+    archive-path-width: float,
+    archive-path-height: float,
+    // `archive-label` with a line break after every letter (see `strip-label`).
+    archive-strip-label: string,
+    open-count: int,
+    strip-count: int,
+    rows: int,
+    tallest-lines: int,
+    tallest-details: int,
+    scope-reason: string,
+    list-reason: string,
+    filter-reason: string,
+    menu-reason: string,
+}
+
+// A card's lines (`.card-m`): the 22 px title line (`500 16px/1.4` Charter) and a 5 px
+// gap over a 16 px detail line (`.card-project`, `.task-branch`, `.card-s`).
+export global BoardMetrics {
+    out property <length> title-line: round(Typography.reading-size * 1.4 / 1px) * 1px;
+    out property <length> detail-line: 5px + Typography.cap-line-height;
+    // One card with a one-line title and no branch: the 1 px line, `.card-m` 9 px 10 px
+    // 7 px around the title, project and state, then the 34 px `.card-f`.
+    out property <length> card-base: 1px + 9px + title-line + 2 * detail-line + 7px
+        + Typography.fit(Metrics.card-bar-height);
+}
+
+// A strip's name as one vertical word (`.col.strip .v`): the turned outline the host
+// drew, scaled with the text, or the letters one under another when there was no face.
+component StripName inherits HorizontalLayout {
+    in property <string> path;
+    in property <float> path-width;
+    in property <float> path-height;
+    in property <string> fallback;
+    in property <color> color;
+    alignment: center;
+    if root.path != "": Path {
+        width: root.path-width * Typography.cap-size / 12;
+        height: root.path-height * Typography.cap-size / 12;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: root.path-width;
+        viewbox-height: root.path-height;
+        commands: root.path;
+        fill: root.color;
+        stroke-width: 0px;
+        accessible-role: none;
+    }
+    if root.path == "": Text {
+        text: root.fallback;
+        color: root.color;
+        font-family: Typography.ui-family;
+        font-size: Typography.cap-size;
+        line-height-factor: KitSizing.line-factor(Typography.cap-line-height, self.font-metrics.ascent, self.font-metrics.descent);
+        horizontal-alignment: center;
+        wrap: no-wrap;
+        accessible-role: none;
+    }
+}
+
+// One 16 px detail line of a card: an optional 12 px mark, then its words.
+component CardLine inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> icon;
+    in property <color> ink: Theme.muted;
+    in property <string> family: Typography.ui-family;
+    height: Typography.cap-line-height;
+    spacing: 4px;
+    if root.icon != "": VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        ShellGlyph { icon: root.icon; size: Metrics.small-icon-size; ink: root.ink; }
+    }
+    Text {
+        text: root.text;
+        font-family: root.family;
+        font-size: Typography.cap-size;
+        color: root.ink;
+        vertical-alignment: center;
+        overflow: elide;
+        horizontal-stretch: 1;
+        accessible-role: none;
+    }
+}
+
+// `.card` on the board: a flat entry under a 1 px line, its title (up to two lines),
+// project, branch and state, then the footer with its age, its one action and the task
+// menu. A task waiting on the owner has a 2 px accent edge; a conflicted one a 2 px
+// danger edge.
+component BoardCardView inherits Rectangle {
+    in property <BoardCard> card;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    in property <string> focus-key;
+    in property <int> focus-serial;
+    in property <string> menu-reason;
+    out property <bool> hovered: !root.touch-layout && hit.has-hover;
+    // The title's line count at this width: one, or two when it wraps (`-webkit-line-clamp: 2`).
+    out property <int> measured-lines: measure.preferred-height > one-line.preferred-height * 1.5 ? 2 : 1;
+    callback opened();
+    callback moved(int, int);
+    callback measured(int);
+
+    private property <length> edge: root.card.need-you || root.card.bad ? 2px : 0px;
+    private property <color> fact-color: root.card.fact-toned
+        ? StatusStyles.for-kind(root.card.fact-tone).color : Theme.secondary;
+    private property <bool> misplaced: root.measured-lines != root.card.title-lines;
+
+    init => { if (root.misplaced) { root.measured(root.measured-lines); } }
+    changed misplaced => { if (root.misplaced) { root.measured(root.measured-lines); } }
+    changed focus-serial => {
+        if (root.focus-key == root.card.key) { key.focus(); }
+    }
+
+    background: root.hovered ? Theme.hover-surface : transparent;
+    Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    if root.edge > 0px: Rectangle {
+        x: 0px;
+        width: root.edge;
+        background: root.card.bad ? StatusStyles.for-kind(StatusKind.danger).color : Theme.accent;
+    }
+
+    // The title laid out at the card's width, to count its lines.
+    measure := Text {
+        visible: false;
+        width: max(0px, root.width - root.edge - 20px);
+        text: root.card.title;
+        font-family: Typography.prose-family;
+        font-size: Typography.reading-size;
+        font-weight: Typography.control-weight;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+    one-line := Text {
+        visible: false;
+        text: "X";
+        font-family: Typography.prose-family;
+        font-size: Typography.reading-size;
+        font-weight: Typography.control-weight;
+        accessible-role: none;
+    }
+
+    key := FocusScope {
+        focus-on-click: false;
+        width: root.width;
+        height: root.height;
+        accessible-role: button;
+        accessible-label: root.card.title;
+        accessible-description: root.card.project == "" ? root.card.fact : root.card.project + ", " + root.card.fact;
+        accessible-action-default => { root.opened(); }
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == " " || event.text == Key.Return) {
+                root.opened();
+                return accept;
+            }
+            if (event.text == Key.UpArrow) { root.moved(0, -1); return accept; }
+            if (event.text == Key.DownArrow) { root.moved(0, 1); return accept; }
+            if (event.text == Key.LeftArrow) { root.moved(-1, 0); return accept; }
+            if (event.text == Key.RightArrow) { root.moved(1, 0); return accept; }
+            return reject;
+        }
+        hit := KitHitArea {
+            touch-layout: root.touch-layout;
+            painted-width: root.width;
+            painted-height: root.height;
+            down => { key.focus(); }
+            clicked => { root.opened(); }
+        }
+    }
+    FocusLine {
+        x: 1px;
+        y: 2px;
+        width: root.width - 2px;
+        height: root.height - 3px;
+        border-radius: Metrics.control-radius;
+        focused: key.has-focus;
+    }
+
+    // `.card-m`: 9 px 10 px 7 px under the 1 px line; then `.card-f`, 34 px.
+    VerticalLayout {
+        padding-top: 10px;
+        padding-left: root.edge;
+        VerticalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-bottom: 7px;
+            spacing: 5px;
+            // `.card-t`: 500 16 px Charter at 1.4, at most two lines.
+            Text {
+                height: BoardMetrics.title-line * root.card.title-lines;
+                text: root.card.title;
+                font-family: Typography.prose-family;
+                font-size: Typography.reading-size;
+                font-weight: Typography.control-weight;
+                color: Theme.text;
+                line-height-factor: KitSizing.line-factor(BoardMetrics.title-line, self.font-metrics.ascent, self.font-metrics.descent);
+                wrap: word-wrap;
+                vertical-alignment: top;
+                overflow: elide;
+                accessible-role: none;
+            }
+            // `.card-project`: the faint project name.
+            CardLine { text: root.card.project; }
+            // `.task-branch`: the branch mark and its name in mono, when the task has one.
+            if root.card.branch != "": CardLine {
+                text: root.card.branch;
+                icon: ShellIcons.branch;
+                ink: Theme.secondary;
+                family: Typography.mono-family;
+            }
+            // `.card-s`: the state with its mark.
+            HorizontalLayout {
+                height: Typography.cap-line-height;
+                spacing: Metrics.status-gap;
+                if root.card.fact-working: VerticalLayout {
+                    alignment: center;
+                    WorkingLoader { pending: true; in-view: root.in-view; ink: root.fact-color; }
+                }
+                if !root.card.fact-working && root.card.fact-icon != "": VerticalLayout {
+                    alignment: center;
+                    ShellGlyph {
+                        icon: ShellIcons.for-mark(root.card.fact-icon);
+                        box: ShellIcons.box-of(root.card.fact-icon);
+                        line: ShellIcons.line-of(root.card.fact-icon);
+                        size: Metrics.status-icon-size;
+                        ink: root.fact-color;
+                    }
+                }
+                Text {
+                    text: root.card.fact;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.cap-size;
+                    color: root.fact-color;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    accessible-role: none;
+                }
+            }
+        }
+        // `.card-f`: the age, then `.card-a` with the action and the task menu.
+        HorizontalLayout {
+            height: Typography.fit(Metrics.card-bar-height);
+            padding-left: Metrics.card-bar-start-padding;
+            padding-right: Metrics.card-bar-end-padding;
+            spacing: Metrics.group-gap;
+            Text {
+                text: root.card.age;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: Theme.muted;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 2px;
+                if root.card.action != "": VerticalLayout {
+                    alignment: center;
+                    KitButton {
+                        label: root.card.action;
+                        size: ControlSize.small;
+                        variant: root.card.action-line ? ButtonVariant.line : ButtonVariant.primary;
+                        enabled: root.card.action-enabled;
+                        disabled-reason: root.card.action-reason;
+                        touch-layout: root.touch-layout;
+                        activated => { root.opened(); }
+                    }
+                }
+                // `.card-a .ib`: 24 px, shown while the card is hovered or focused.
+                VerticalLayout {
+                    alignment: center;
+                    menu := ShellBareIcon {
+                        label: "Task actions";
+                        icon: ShellIcons.more;
+                        size: 24px;
+                        enabled: false;
+                        disabled-reason: root.menu-reason;
+                        opacity: root.hovered || key.has-focus || self.has-focus ? 1 : 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// `.col-h`: the column's mark, name and count, 38 px with 12 px sides.
+component ColumnHead inherits Rectangle {
+    in property <BoardColumn> column;
+    background: Theme.canvas;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.column.label + ", " + root.column.count;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 7px;
+        VerticalLayout {
+            alignment: center;
+            ShellGlyph {
+                icon: ShellIcons.for-mark(root.column.icon);
+                size: Metrics.icon-size;
+                ink: root.column.toned ? StatusStyles.for-kind(root.column.tone).color : Theme.muted;
+            }
+        }
+        Text {
+            text: root.column.label;
+            font-family: Typography.ui-family;
+            font-size: Typography.section-size;
+            font-weight: Typography.control-weight;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        Text {
+            text: root.column.count;
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            color: Theme.muted;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+// `.seg > *` in the toolbar: 24 px inside the 28 px track, 8 px sides, the 14 px mark
+// 5 px before 12 px words; the chosen one on the canvas with a strong line.
+component ViewChoice inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> chosen;
+    in property <bool> enabled: true;
+    in property <string> disabled-reason;
+    in property <bool> touch-layout;
+    height: root.touch-layout ? Typography.fit(Metrics.touch-segment) - 4px : Typography.fit(24px);
+    min-width: row.preferred-width;
+    border-width: 1px;
+    border-radius: 5px;
+    border-color: root.chosen ? Theme.strong-line : transparent;
+    background: root.chosen ? Theme.canvas : transparent;
+    opacity: root.enabled ? 1 : 0.5;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-description: root.enabled ? "" : root.disabled-reason;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    row := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 5px;
+        VerticalLayout {
+            alignment: center;
+            ShellGlyph {
+                icon: ShellIcons.for-name(root.icon);
+                box: ShellIcons.box-of(root.icon);
+                line: ShellIcons.line-of(root.icon);
+                size: Metrics.icon-size;
+                ink: root.chosen ? Theme.text : Theme.secondary;
+            }
+        }
+        Text {
+            text: root.label;
+            font-family: Typography.ui-family;
+            font-size: root.touch-layout ? Typography.content-size : Typography.cap-size;
+            color: root.chosen ? Theme.text : Theme.secondary;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+// The machine Board page.
+export component BoardScreen inherits Rectangle {
+    in property <BoardView> view;
+    in property <[BoardColumn]> columns;
+    in property <[BoardCard]> cards;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    // Moves keyboard focus to the card of `focus-key` each time `focus-serial` changes.
+    in property <string> focus-key;
+    in property <int> focus-serial;
+    callback card-opened(string);
+    callback card-moved(string, int, int);
+    // A card's title takes another line count at its width than it was placed with.
+    callback card-measured(string, int);
+    callback archive-requested();
+    callback home-requested();
+
+    // `.col`: `flex: 1 0 216px; max-width: 340px`, 34 px strips.
+    out property <length> strip-width: 34px;
+    private property <int> strips: root.view.strip-count + (root.view.archive-label != "" ? 1 : 0);
+    out property <length> column-width: clamp(
+        (body.width - root.strips * root.strip-width) / max(1, root.view.open-count), 216px, 340px);
+    out property <length> head-height: Typography.fit(38px);
+    out property <length> toolbar-height: Typography.fit(Metrics.toolbar-height);
+    // A card with a one-line title and no branch: the 1 px line, `.card-m` with three
+    // lines and the `.card-f` footer.
+    out property <length> card-height: BoardMetrics.card-base;
+    // `.col-b`: 2 px 8 px 10 px around cards 8 px apart.
+    out property <length> card-gap: 8px;
+    out property <length> board-width: root.view.open-count * root.column-width + root.strips * root.strip-width;
+    out property <length> lanes-height: root.head-height + 2px + max(0, root.view.rows) * (root.card-height + root.card-gap)
+        + root.view.tallest-lines * BoardMetrics.title-line + root.view.tallest-details * BoardMetrics.detail-line + 10px;
+    out property <length> offset: -flick.content-y;
+
+    public function scroll-to(offset: length) {
+        flick.content-y = -clamp(offset, 0px, max(0px, flick.content-height - flick.height));
+    }
+
+    pure function column-x(open-before: int, strips-before: int) -> length {
+        return open-before * root.column-width + strips-before * root.strip-width;
+    }
+    pure function card-y(card: BoardCard) -> length {
+        return root.head-height + 2px + card.row * (root.card-height + root.card-gap)
+            + card.lines-before * BoardMetrics.title-line + card.details-before * BoardMetrics.detail-line;
+    }
+    pure function card-h(card: BoardCard) -> length {
+        return root.card-height + (card.title-lines - 1) * BoardMetrics.title-line
+            + (card.branch != "" ? BoardMetrics.detail-line : 0px);
+    }
+
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: "Board";
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        // `.pstrip.l-toolbar`: the scope, the Board/List switch, and the filter at the end.
+        Rectangle {
+            height: root.toolbar-height;
+            vertical-stretch: 0;
+            accessible-role: groupbox;
+            accessible-label: "Board options";
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+                // `.scope-btn`: the folder mark, the scope and the menu chevron. The scope
+                // menu is not in the native app yet.
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        height: root.touch-layout ? Typography.fit(Metrics.touch-segment) : Typography.fit(Metrics.control-standard);
+                        border-width: 1px;
+                        border-color: Theme.control-line;
+                        border-radius: Metrics.control-radius;
+                        accessible-role: button;
+                        accessible-label: "Board scope: " + root.view.scope;
+                        accessible-enabled: false;
+                        accessible-description: root.view.scope-reason;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                ShellGlyph { icon: ShellIcons.folder; box: 24; line: 1.6; size: Metrics.icon-size; ink: Theme.muted; }
+                            }
+                            Text {
+                                text: root.view.scope;
+                                font-family: Typography.ui-family;
+                                font-size: Typography.section-size;
+                                font-weight: Typography.control-weight;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                accessible-role: none;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                ShellGlyph { icon: ShellIcons.chevron-down; size: Metrics.icon-size; ink: Theme.secondary; opacity: 0.5; }
+                            }
+                        }
+                    }
+                }
+                // `.seg` (WorkViewTabs): Board, and List, which is not in the native app yet.
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        border-radius: 7px;
+                        background: Theme.input-surface;
+                        accessible-role: tab-list;
+                        accessible-label: "View";
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+                            ViewChoice { label: "Board"; icon: "board"; chosen: true; touch-layout: root.touch-layout; }
+                            ViewChoice {
+                                label: "List";
+                                icon: "list";
+                                enabled: false;
+                                disabled-reason: root.view.list-reason;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                // WorkFilter's `.ib`: the search mark opens the filter field.
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ShellBareIcon {
+                        label: "Filter";
+                        icon: ShellIcons.search;
+                        size: root.touch-layout ? Metrics.touch-target : Typography.fit(Metrics.control-standard);
+                        enabled: false;
+                        disabled-reason: root.view.filter-reason;
+                    }
+                }
+            }
+        }
+        body := Rectangle {
+            vertical-stretch: 1;
+            if root.view.state == BoardState.loading: VerticalLayout {
+                alignment: start;
+                padding: 24px;
+                KitSkeleton {
+                    kind: SkeletonKind.list;
+                    label: "Loading the board…";
+                    in-view: root.in-view;
+                }
+            }
+            // `.note-panel`: one compact block with at most one action.
+            if root.view.state == BoardState.empty: VerticalLayout {
+                alignment: center;
+                HorizontalLayout {
+                    alignment: center;
+                    KitEmpty {
+                        message: root.view.empty-message;
+                        action-label: root.view.empty-action;
+                        action-available: root.view.empty-action != "";
+                        touch-layout: root.touch-layout;
+                        action-requested => { root.home-requested(); }
+                    }
+                }
+            }
+            flick := Flickable {
+                visible: root.view.state == BoardState.ready;
+                width: parent.width;
+                height: parent.height;
+                content-width: max(self.width, root.board-width);
+                content-height: max(self.height, root.lanes-height);
+                accessible-role: list;
+                accessible-label: "Board columns";
+
+                // The columns: open ones end in a 1 px line; strips show their mark and
+                // name at the top (sticky).
+                for column in root.columns: Rectangle {
+                    x: root.column-x(column.open-before, column.strips-before);
+                    y: 0px;
+                    width: column.open ? root.column-width : root.strip-width;
+                    height: flick.content-height;
+                    Rectangle { x: parent.width - 1px; width: 1px; background: Theme.line; }
+                    if !column.open: Rectangle {
+                        y: -flick.content-y;
+                        height: flick.height;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: column.label + ", empty";
+                        VerticalLayout {
+                            alignment: start;
+                            padding-top: 10px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                alignment: center;
+                                ShellGlyph { icon: ShellIcons.for-mark(column.icon); size: Metrics.icon-size; ink: Theme.muted; }
+                            }
+                            StripName {
+                                path: column.strip-path;
+                                path-width: column.strip-path-width;
+                                path-height: column.strip-path-height;
+                                fallback: column.strip-label;
+                                color: Theme.secondary;
+                            }
+                        }
+                    }
+                }
+                // The cards, one layer by identity, so a card crosses between columns.
+                for card in root.cards: KitBoardCrossing {
+                    x: root.column-x(card.open-before, card.strips-before) + 8px;
+                    y: root.card-y(card);
+                    width: max(0px, root.column-width - 1px - 16px);
+                    height: root.card-h(card);
+                    card-key: card.motion-key + "@" + round(flick.width / 1px);
+                    in-view: root.in-view && flick.visible;
+                    accessible-role: list-item;
+                    accessible-label: card.key;
+                    accessible-value: self.crossing ? "moving" : "still";
+                    BoardCardView {
+                        width: parent.width;
+                        height: parent.height;
+                        card: card;
+                        touch-layout: root.touch-layout;
+                        in-view: root.in-view;
+                        focus-key: root.focus-key;
+                        focus-serial: root.focus-serial;
+                        menu-reason: root.view.menu-reason;
+                        opened => { root.card-opened(card.key); }
+                        moved(dx, dy) => { root.card-moved(card.key, dx, dy); }
+                        measured(lines) => { root.card-measured(card.key, lines); }
+                    }
+                }
+                // Sticky column heads over the lanes.
+                for column in root.columns: Rectangle {
+                    x: root.column-x(column.open-before, column.strips-before);
+                    y: -flick.content-y;
+                    width: column.open ? root.column-width - 1px : 0px;
+                    height: column.open ? root.head-height : 0px;
+                    if column.open: ColumnHead {
+                        width: parent.width;
+                        height: parent.height;
+                        column: column;
+                    }
+                }
+                // `.col.archive`: the link to the Archive with its count.
+                if root.view.archive-label != "": Rectangle {
+                    x: root.column-x(root.view.open-count, root.view.strip-count);
+                    y: 0px;
+                    width: root.strip-width;
+                    height: flick.content-height;
+                    background: archive-hit.has-hover && !root.touch-layout ? Theme.hover-surface : transparent;
+                    archive-key := FocusScope {
+                        focus-on-click: false;
+                        width: parent.width;
+                        height: parent.height;
+                        accessible-role: button;
+                        accessible-label: root.view.archive-label;
+                        accessible-action-default => { root.archive-requested(); }
+                        key-pressed(event) => {
+                            InputModality.observe-key(event.text);
+                            if (event.text == " " || event.text == Key.Return) {
+                                root.archive-requested();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                        archive-hit := KitHitArea {
+                            touch-layout: root.touch-layout;
+                            painted-width: parent.width;
+                            painted-height: parent.height;
+                            down => { archive-key.focus(); }
+                            clicked => { root.archive-requested(); }
+                        }
+                    }
+                    FocusLine { focused: archive-key.has-focus; }
+                    VerticalLayout {
+                        y: -flick.content-y;
+                        height: flick.height;
+                        alignment: start;
+                        padding-top: 10px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            alignment: center;
+                            ShellGlyph {
+                                icon: ShellIcons.archive;
+                                size: Metrics.icon-size;
+                                ink: archive-hit.has-hover ? Theme.text : Theme.secondary;
+                            }
+                        }
+                        StripName {
+                            path: root.view.archive-path;
+                            path-width: root.view.archive-path-width;
+                            path-height: root.view.archive-path-height;
+                            fallback: root.view.archive-strip-label;
+                            color: archive-hit.has-hover ? Theme.text : Theme.secondary;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

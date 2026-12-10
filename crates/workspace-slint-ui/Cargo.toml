@@ -1,0 +1,76 @@
+[package]
+name = "workspace-slint-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Shared Slint UI for the native Cortex Workspace clients (Concept E)."
+build = "build.rs"
+
+[features]
+default = []
+# Reads the desktop reduced-motion preference from the settings portal over D-Bus.
+portal = ["dep:futures-lite", "dep:zbus"]
+# Lets the spike examples open real windows. The library itself selects no backend and no
+# renderer (the apps do); this feature only exists so `cargo run -p workspace-slint-ui
+# --features spike --example <name>` works on its own and plain `cargo test -p
+# workspace-slint-ui` never has to compile the windowed examples.
+spike = [
+    "slint/accessibility",
+    "slint/backend-winit",
+    "slint/backend-winit-wayland",
+    "slint/backend-winit-x11",
+    "slint/renderer-femtovg",
+    "slint/renderer-software",
+    "slint/unstable-winit-030",
+    # fontique 0.12 collection access: runtime font registration and glyph fallbacks.
+    "slint/unstable-fontique-012",
+]
+
+# The library selects no backend and no renderer: the desktop and Android apps do.
+[dependencies]
+slint = { workspace = true, features = ["std", "compat-1-2"] }
+# The pinned StyledText item has selection setters, but no declarative hit-test
+# API. The Markdown bridge uses the same layout as the native renderer.
+i-slint-core = { version = "=1.19.1", default-features = false, features = ["std", "shared-parley"] }
+i-slint-common = { version = "=1.19.1", default-features = false }
+regex = "=1.13.1"
+unicode-segmentation = "=1.13.3"
+futures-lite = { version = "=2.6.1", optional = true }
+zbus = { workspace = true, optional = true }
+# Never selects anything by itself: it turns on fontique's `fontconfig-dlopen` so the
+# build needs no libfontconfig development package (fontconfig.pc); the runtime
+# dlopens libfontconfig.so.1. Slint's own dependency does not expose that switch.
+fontique = { workspace = true, features = ["fontconfig-dlopen"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "=0.8.9"
+
+[[example]]
+name = "fonts"
+required-features = ["spike"]
+
+[[example]]
+name = "fontvar"
+required-features = ["spike"]
+
+[[example]]
+name = "text_input"
+required-features = ["spike"]
+
+[[example]]
+name = "reduced_motion"
+required-features = ["portal"]
+
+# Component gallery and screenshot capture (scripts/capture-gallery.sh). Needs a
+# real window, so it only builds with the windowed spike feature.
+[[example]]
+name = "gallery"
+path = "examples/gallery/main.rs"
+required-features = ["spike"]
+
+[build-dependencies]
+slint-build = { workspace = true }
+
+[dev-dependencies]
+i-slint-backend-testing = { workspace = true }

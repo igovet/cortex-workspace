@@ -1,0 +1,31 @@
+import { MotionKind, MotionTransition } from "../../motion.slint";
+
+// Geometry uses travel-value (it snaps in reduced motion). Cross-fading hosts
+// keep both content layers mounted while running and advance revision only
+// when the visible identity changes, not for incidental model refreshes.
+// Use panel-dock and panel-give-way for panel offsets, page-switch and
+// tab-switch for content replacement, list-insert/remove for reveal, list-reorder
+// and board-crossing for displacement, and status for word/icon cross-fades.
+// Geometry-changing callers should give target in their own coordinate units;
+// opacity-value is only for a normalized 0..1 reveal target.
+export component KitContentTransition inherits Rectangle {
+    in property <MotionKind> kind: MotionKind.page-switch;
+    in property <float> target;
+    in property <int> revision;
+    in property <bool> in-view: true;
+    out property <float> opacity-value: motion.value;
+    out property <float> incoming-opacity: motion.blend;
+    out property <float> outgoing-opacity: 1 - motion.blend;
+    out property <float> travel-value: motion.travel-value;
+    out property <bool> running: motion.running;
+    out property <duration> duration: motion.duration;
+    width: 0px;
+    height: 0px;
+
+    motion := MotionTransition {
+        kind: root.kind;
+        target: root.target;
+        revision: root.revision;
+        in-view: root.in-view;
+    }
+}

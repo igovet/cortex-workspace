@@ -1,0 +1,212 @@
+// Second set of parity specimens for the native/webview comparison
+// (.design-evidence/s03/compare/web/surfaces.html). Every specimen sits at the same
+// logical position as its webview counterpart, so both renderings are measured with
+// one set of windows (.design-evidence/s03/compare/analyze-surfaces.mjs).
+// Compiled only by the gallery example (pages parity-surfaces, parity-dialog,
+// parity-phone). Specimen frames (the bordered boxes around rows and settings rows)
+// are gallery scaffolding built from tokens, as the webview fixture's frames are.
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { ControlSize, ButtonVariant, KitButton, KitIconButton, KitField, KitSwitch, KitSegmented,
+         KitBadge, KitCard, KitRow, KitSettingsSection, KitSettingsRow, KitLoading, StatusKind,
+         StatusLabel, ReplyLoader, WorkingLoader, KitTouchRow, KitTouchSlot } from "../kit/controls/index.slint";
+import { MarkdownRenderer } from "../markdown/index.slint";
+import { KitTabStrip } from "../kit/overlays/index.slint";
+
+// Desktop surfaces: badges, status, card, settings section, rows, loaders, Markdown.
+export component ParitySurfacesPage inherits Rectangle {
+    in property <string> markdown-source;
+    background: Theme.canvas;
+
+    KitBadge { x: 40px; y: 40px; width: self.preferred-width; label: "Draft"; }
+    KitBadge { x: 120px; y: 43px; width: self.preferred-width; label: "S03"; compact: true; }
+    KitBadge { x: 180px; y: 43px; width: self.preferred-width; label: "Merged"; compact: true; filled: true; }
+    StatusLabel { x: 260px; y: 44px; height: 16px; kind: StatusKind.running; label: "Running 2"; }
+
+    KitCard {
+        x: 40px;
+        y: 90px;
+        width: 260px;
+        height: self.preferred-height;
+        title: "Port the kit to Slint";
+        project: "cortex";
+        detail: "Gallery and comparison";
+        badge: "S03";
+        status: StatusKind.running;
+        age: "2 h";
+        show-footer: true;
+        KitButton { label: "Open"; size: ControlSize.small; variant: ButtonVariant.line; }
+    }
+
+    VerticalLayout {
+        x: 340px;
+        y: 90px;
+        width: 520px;
+        height: self.preferred-height;
+        KitSettingsSection {
+            title: "Appearance";
+            description: "How the workspace looks on this computer.";
+            // The webview's .surface frame (mockup-styles.css: 1 px line, card radius,
+            // raised fill; #fff in the light theme). The kit has no surface primitive.
+            Rectangle {
+                border-width: 1px;
+                border-color: Theme.line;
+                border-radius: Metrics.card-radius;
+                background: Theme.dark ? Theme.raised : #ffffff;
+                clip: true;
+                VerticalLayout {
+                    padding: 1px;
+                    KitSettingsRow {
+                        first: true;
+                        title: "Theme";
+                        KitSegmented {
+                            label: "Theme";
+                            tall: true;
+                            in-settings-row: true;
+                            options: [{ id: "system", label: "System" }, { id: "light", label: "Light" }, { id: "dark", label: "Dark" }];
+                            current-id: "system";
+                        }
+                    }
+                    KitSettingsRow {
+                        title: "Reduce motion";
+                        description: "Follow the system setting.";
+                        KitSwitch { label: "Reduce motion"; checked: true; }
+                    }
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        x: 40px;
+        y: 260px;
+        width: 420px;
+        height: rows.preferred-height + 2px;
+        border-width: 1px;
+        border-color: Theme.line;
+        border-radius: Metrics.card-radius;
+        rows := VerticalLayout {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            KitRow { icon: "▸"; title: "Appearance"; detail: "Theme and motion"; }
+            KitRow {
+                separated: true;
+                icon: "▸";
+                title: "Engines";
+                detail: "Claude, Codex";
+                KitButton { label: "Edit"; size: ControlSize.small; variant: ButtonVariant.line; }
+            }
+        }
+    }
+
+    // Loaders frozen at 225 ms (MotionTokens.preview-time); the webview fixture pauses
+    // its animations at the same instant.
+    KitButton { x: 500px; y: 290px; width: self.preferred-width; label: "Saving"; variant: ButtonVariant.line; pending: true; }
+    // Standalone rings draw in the surrounding text colour, as the webview icon's
+    // currentColor does on the fixture's body text.
+    ReplyLoader { x: 600px; y: 298px; width: 12px; height: 12px; pending: true; ink: Theme.text; }
+    WorkingLoader { x: 640px; y: 298px; width: 12px; height: 12px; pending: true; ink: Theme.text; }
+    KitLoading { x: 680px; y: 292px; height: 24px; label: "Waiting for the reply"; }
+    KitLoading { x: 680px; y: 330px; height: 24px; label: "Working on the plan"; slow: true; }
+
+    MarkdownRenderer {
+        x: 40px;
+        y: 400px;
+        width: 520px;
+        height: self.preferred-height;
+        source: root.markdown-source;
+    }
+}
+
+// Behind the dialog: the canvas only. The KitDialog itself is mounted at the window
+// layer (gallery.slint), as the kit requires.
+export component ParityDialogPage inherits Rectangle {
+    background: Theme.canvas;
+}
+
+// Phone shell (touch layout, html[data-shell="phone"] in the webview): painted sizes
+// of phone controls, a phone settings row, and the touch-spacing rows whose widened
+// gaps are the owner-approved native-only deviation.
+export component ParityPhonePage inherits Rectangle {
+    background: Theme.canvas;
+
+    KitButton { x: 16px; y: 24px; width: self.preferred-width; touch-layout: true; label: "Save"; variant: ButtonVariant.line; }
+    KitButton { x: 120px; y: 24px; width: self.preferred-width; touch-layout: true; label: "Save"; variant: ButtonVariant.primary; }
+    KitButton { x: 224px; y: 24px; width: self.preferred-width; touch-layout: true; label: "Delete"; variant: ButtonVariant.danger; }
+    KitButton { x: 16px; y: 88px; width: self.preferred-width; touch-layout: true; label: "Save"; size: ControlSize.small; variant: ButtonVariant.line; }
+    KitButton { x: 120px; y: 88px; width: self.preferred-width; touch-layout: true; label: "Save"; size: ControlSize.large; variant: ButtonVariant.line; }
+    KitIconButton { x: 250px; y: 88px; width: self.preferred-width; touch-layout: true; label: "More actions"; icon: "⋯"; }
+
+    KitField { x: 16px; y: 156px; width: 358px; touch-layout: true; label: "Filled"; text: "Filled text"; }
+
+    KitSegmented {
+        x: 16px;
+        y: 224px;
+        width: self.preferred-width;
+        touch-layout: true;
+        label: "View";
+        options: [{ id: "list", label: "List" }, { id: "board", label: "Board" }];
+        current-id: "list";
+    }
+    KitSwitch { x: 250px; y: 230px; width: self.preferred-width; height: self.preferred-height; touch-layout: true; label: "On"; checked: true; }
+
+    Rectangle {
+        x: 16px;
+        y: 284px;
+        width: 358px;
+        height: phone-row.preferred-height + 2px;
+        border-width: 1px;
+        border-color: Theme.line;
+        border-radius: Metrics.card-radius;
+        background: Theme.dark ? Theme.raised : #ffffff;
+        phone-row := KitSettingsRow {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            first: true;
+            title: "Reduce motion";
+            KitSwitch { label: "Reduce motion"; checked: true; touch-layout: true; }
+        }
+    }
+
+    // Native-only (owner-approved): 32 px buttons 8 px apart in the webview; on a touch
+    // layout the gap widens so each keeps a full 44 px press area.
+    KitTouchRow {
+        x: 16px;
+        y: 372px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        touch-layout: true;
+        gap: 8px;
+        for label in ["1", "2", "3"]: KitTouchSlot {
+            touch-layout: true;
+            gap: 8px;
+            KitButton { touch-layout: true; label: label; size: ControlSize.small; variant: ButtonVariant.line; }
+        }
+    }
+    // 44 px icon buttons 6 px apart: no widening is needed.
+    KitTouchRow {
+        x: 16px;
+        y: 440px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        touch-layout: true;
+        gap: 6px;
+        for label in ["Back", "Share", "More"]: KitTouchSlot {
+            touch-layout: true;
+            gap: 6px;
+            KitIconButton { touch-layout: true; label: label; icon: "⋯"; }
+        }
+    }
+
+    // The 38 px tab strip on a touch layout: painted tabs as on the desktop, each tab
+    // action with a full 44 px target (native-only spacing, owner-approved).
+    KitTabStrip {
+        x: 16px;
+        y: 520px;
+        width: 358px;
+        touch-layout: true;
+        tabs: [{ id: "a", title: "Task one" }, { id: "b", title: "Second task" }];
+        active-id: "a";
+    }
+}

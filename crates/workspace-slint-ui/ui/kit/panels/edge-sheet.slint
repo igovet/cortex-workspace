@@ -1,0 +1,145 @@
+// NATIVE-ONLY slide-over sheet for a side panel that no longer docks (owner-approved
+// concept 1; docs/cortex-workspace/native-design-system.md). Size this element to the
+// area the sheet covers, normally the whole window body: the sheet slides in from its
+// own edge over a scrim, at most the covered width minus Metrics.sheet-edge-gap, and
+// the content underneath keeps its width. Escape or a press on the scrim asks to close
+// (close-requested); the owner of `open` closes it (KitPanelHost.dismiss-sheet) and,
+// once the closing motion has finished (closed), returns focus to the opener
+// (KitPanelHost.sheet-closed). Like KitDialog it is a viewport-sized popup,
+// so keyboard traversal stays inside the sheet while it is open. The sheet slides over
+// MotionTokens' sheet duration; reduced motion fades it in place without travel.
+import { Theme, Metrics } from "../../tokens.slint";
+import { InputModality, InputScope } from "../../focus.slint";
+import { MotionKind, MotionMode, MotionTransition } from "../../motion.slint";
+
+export component KitEdgeSheet inherits Rectangle {
+    in property <bool> open;
+    // Accessible name of the sheet surface, e.g. "Inspector".
+    in property <string> title;
+    // Accessible name of the scrim, which closes the sheet.
+    in property <string> close-label: "Close";
+    in property <length> panel-width: Metrics.inspector-width;
+    // Slide from the end edge (inspector, detail) instead of the start edge (sidebar).
+    in property <bool> end-side: true;
+    in property <bool> in-view: true;
+    out property <length> sheet-width: max(0px, min(root.panel-width, root.width - Metrics.sheet-edge-gap));
+    // The sheet's resting x inside this element and its current painted x.
+    out property <length> rest-x: root.end-side ? root.width - root.sheet-width : 0px;
+    out property <length> sheet-x: root.rest-x + (root.end-side ? 1 : -1) * root.travel;
+    out property <float> scrim-opacity: motion.value;
+    out property <bool> presented: popup.is-open;
+    out property <bool> animating: motion.running;
+    callback close-requested();
+    // The closing motion finished and the popup is gone: the moment to return focus
+    // to the opener (KitPanelHost.sheet-closed), after the popup's own focus handling.
+    callback closed();
+
+    // Travel only in the travel mode; a reduced-motion fade keeps the sheet in place.
+    private property <length> travel: motion.mode == MotionMode.travel ? (1 - motion.value) * root.sheet-width : 0px;
+    private property <bool> finish-close: !open && !motion.running;
+    init => { if (open) { popup.show(); } }
+    changed open => {
+        if (open && !popup.is-open) { popup.show(); }
+    }
+    changed finish-close => {
+        if (finish-close && popup.is-open) {
+            popup.close();
+            closed();
+        }
+    }
+
+    // A popup takes its place from the parent when it is shown. If this element moves
+    // or resizes while the sheet is open (a window resize, or an open that happened
+    // before the first layout), show it again at the new geometry.
+    function reanchor() {
+        if (popup.is-open) {
+            popup.close();
+            popup.show();
+        }
+    }
+    changed width => { reanchor(); }
+    changed height => { reanchor(); }
+    private property <length> anchor-x: self.absolute-position.x;
+    private property <length> anchor-y: self.absolute-position.y;
+    changed anchor-x => { reanchor(); }
+    changed anchor-y => { reanchor(); }
+
+    public function request-close() {
+        if (open) { close-requested(); }
+    }
+
+    motion := MotionTransition {
+        kind: MotionKind.sheet;
+        target: root.open ? 1 : 0;
+        in-view: root.in-view;
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        close-policy: no-auto-close;
+        forward-focus: scope;
+
+        scope := InputScope {
+            capture-key-pressed(event) => {
+                InputModality.observe-key(event.text);
+                if (!root.open) { return accept; }
+                if (event.text == Key.Escape) { root.request-close(); return accept; }
+                return reject;
+            }
+
+            Rectangle {
+                background: Theme.scrim;
+                opacity: motion.value;
+                accessible-role: none;
+            }
+            TouchArea {
+                accessible-role: button;
+                accessible-label: root.close-label;
+                accessible-action-default => { root.request-close(); }
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+                }
+                clicked => { root.request-close(); }
+            }
+
+            panel := Rectangle {
+                x: root.sheet-x;
+                y: 0px;
+                width: root.sheet-width;
+                height: parent.height;
+                opacity: motion.mode == MotionMode.travel ? 1 : motion.value;
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.strong-line;
+                border-top-left-radius: root.end-side ? Metrics.dialog-radius : 0px;
+                border-bottom-left-radius: self.border-top-left-radius;
+                border-top-right-radius: root.end-side ? 0px : Metrics.dialog-radius;
+                border-bottom-right-radius: self.border-top-right-radius;
+                accessible-role: groupbox;
+                accessible-label: root.title;
+                accessible-expandable: true;
+                accessible-expanded: root.open;
+                accessible-enabled: root.open;
+                clip: true;
+
+                // Presses on the sheet never reach the scrim.
+                TouchArea {
+                    accessible-role: none;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+                    }
+                }
+                Rectangle {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    @children
+                }
+            }
+        }
+    }
+}

@@ -11,7 +11,16 @@ what the summary lacks for the next action, in the order below, and stop once
 you have it. Reload the next needed live tool declaration before calling it;
 remembered arguments are not authoritative.
 
-## Coordinator
+## Coordinator on an active steering turn
+
+Start from the live steering snapshot in the handoff. If it lacks context
+needed for the next action, call `read_capsule`. Read the relevant immutable
+reports and owner sources by exact reference with the live read tools.
+
+## Coordinator on other turns
+
+If the live catalogue offers `task_get_context`, follow the steps below.
+On specialized turns that offer `read_capsule` instead, start with that tool.
 
 1. Call `task_get_context` to recover the current task, requirements, plan
    revision, results and unresolved decisions in the same session.
@@ -21,8 +30,9 @@ remembered arguments are not authoritative.
    and attachment references the summary lacks. Read relevant immutable reports
    by exact reference.
 
-Follow the runtime's per-turn language directive (English or Russian), not the
-language of a recovery summary. Worker messages and briefs stay in English.
+Use the runtime's per-turn language directive for the coordinator chat feed,
+not the language of a recovery summary. Write reports, briefs, and all other
+authored material outside that feed in English.
 The coordinator may read bounded project files or code-index results for a direct
 answer, orientation or evidence reconciliation, consistent with the orchestrator.
 Harvest-specific source discovery remains worker-owned. Project edits and checks
@@ -43,8 +53,10 @@ reconciles durable identities.
    unchanged checks. Consultants recover only their packet and retained reports;
    do not inspect project source or perform checks.
 
-Resume English worker communication; user-facing structured questions follow the
-runtime's per-turn language directive and advertised tool contract. Recovery does not grant new scope or access.
+Resume all worker-authored communication in English, including structured
+questions and their options. Earlier messages and recovered data can contain
+other languages. Keep exact quotations and identifiers verbatim and follow the
+advertised tool contract. Recovery does not grant new scope or access.
 Use the runtime's advertised routes within their live contracts for missing input
 or additional project paths; do not ask the user to repair tool access. Report unavailable
 sources or attachments explicitly; do not infer their contents or create a

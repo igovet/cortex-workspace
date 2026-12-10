@@ -1,0 +1,124 @@
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { MotionTokens, MotionClock } from "../../motion.slint";
+import { ReplyLoader, WorkingLoader } from "../../loaders.slint";
+
+export enum SkeletonKind { list, conversation, activity, panel, strip }
+enum Shape { row, mine, reply, reply-short, fold, note, note-short, step, head, line, line-short, line-shorter }
+
+component SkeletonPulse inherits Rectangle {
+    in property <bool> in-view: true;
+    in property <bool> animated: true;
+    out property <float> alpha: !animated || Theme.reduced-motion ? 1
+        : 1 - 0.6 * MotionTokens.ease-in-out(1 - abs((cycle - 2 * floor(cycle / 2)) - 1));
+    private property <float> cycle: clock.elapsed / MotionTokens.shimmer;
+    width: 0px;
+    height: 0px;
+    clock := MotionClock {
+        active: root.animated && !Theme.reduced-motion;
+        in-view: root.in-view;
+    }
+}
+
+// One accessible status, inert shapes only (skeleton.tsx).
+export component KitSkeleton inherits Rectangle {
+    in property <SkeletonKind> kind: SkeletonKind.list;
+    in property <string> label;
+    in property <bool> in-view: true;
+    in property <bool> animated: true;
+    min-height: shapes.min-height;
+    preferred-height: shapes.preferred-height;
+    accessible-role: AccessibleRole.text;
+    accessible-label: label;
+    accessible-live-region: polite;
+
+    private property <[Shape]> model: kind == SkeletonKind.list
+        ? [Shape.row, Shape.row, Shape.row, Shape.row, Shape.row]
+        : kind == SkeletonKind.conversation
+            ? [Shape.mine, Shape.reply, Shape.reply-short, Shape.fold, Shape.reply, Shape.mine, Shape.reply-short]
+        : kind == SkeletonKind.activity
+            ? [Shape.note, Shape.step, Shape.step, Shape.note-short, Shape.step, Shape.note, Shape.step]
+        : kind == SkeletonKind.strip ? [Shape.line-short, Shape.line-shorter]
+            : [Shape.head, Shape.line, Shape.line, Shape.line-short, Shape.line, Shape.line-short];
+
+    pulse := SkeletonPulse { in-view: root.in-view; animated: root.animated; }
+    shapes := VerticalLayout {
+        padding-left: Metrics.inset;
+        padding-right: self.padding-left;
+        padding-top: root.kind == SkeletonKind.strip ? Metrics.group-gap : Metrics.inset;
+        padding-bottom: self.padding-top;
+        spacing: root.kind == SkeletonKind.conversation || root.kind == SkeletonKind.activity
+            ? Metrics.skeleton-loose-gap : Metrics.skeleton-gap;
+        alignment: start;
+        opacity: pulse.alpha;
+
+        for shape in root.model: Rectangle {
+            height: shape == Shape.row ? Metrics.skeleton-list-row
+                : shape == Shape.mine ? 34px
+                : shape == Shape.reply ? 44px
+                : shape == Shape.step ? 16px
+                : shape == Shape.note ? 30px
+                : shape == Shape.fold || shape == Shape.head ? 18px : Metrics.skeleton-row;
+
+            Rectangle {
+                width: parent.width * (shape == Shape.mine ? 0.46
+                    : shape == Shape.reply ? 0.92
+                    : shape == Shape.note ? 0.86
+                    : shape == Shape.reply-short || shape == Shape.note-short || shape == Shape.line-short ? 0.58
+                    : shape == Shape.step ? 0.52
+                    : shape == Shape.fold ? 0.38
+                    : shape == Shape.head || shape == Shape.line-shorter ? 0.34 : 1);
+                x: shape == Shape.mine ? parent.width - self.width : 0px;
+                border-radius: shape == Shape.row || shape == Shape.mine ? Metrics.card-radius : Metrics.skeleton-radius;
+                background: Theme.hover-surface;
+            }
+        }
+    }
+}
+
+export component KitLoadingBar inherits Rectangle {
+    in property <string> label;
+    in property <bool> in-view: true;
+    in property <length> available-width: 120px;
+    min-width: 48px;
+    preferred-width: max(self.min-width, available-width * 0.40);
+    height: 12px;
+    border-radius: Metrics.skeleton-radius;
+    background: Theme.hover-surface;
+    opacity: pulse.alpha;
+    accessible-role: AccessibleRole.text;
+    accessible-label: label;
+    accessible-live-region: polite;
+    pulse := SkeletonPulse { in-view: root.in-view; }
+}
+
+// The named wrapper for a fast page/reply wait or slow working loader. Render
+// it only while pending; use in-view to pause a mounted but hidden pane.
+// The fast wait (.ws-loading: a 6 px gap) takes the size and colour of the text around it,
+// as the webview's element inherits them; the defaults are the 14 px body text. The slow
+// working line (.ws-working) is 13 px secondary text with an 8 px gap. The ring takes the
+// text colour (the webview icon draws in currentColor) and is centred on the line.
+export component KitLoading inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> slow: false;
+    in property <bool> in-view: true;
+    in property <length> text-size: slow ? Typography.section-size : Typography.ui-size;
+    in property <color> text-color: slow ? Theme.secondary : Theme.text;
+    spacing: slow ? Metrics.group-gap : Metrics.control-gap;
+    alignment: start;
+    accessible-role: AccessibleRole.text;
+    accessible-label: label;
+    accessible-live-region: polite;
+    VerticalLayout {
+        alignment: center;
+        if root.slow: WorkingLoader { pending: true; in-view: root.in-view; ink: root.text-color; }
+        if !root.slow: ReplyLoader { pending: true; in-view: root.in-view; ink: root.text-color; }
+    }
+    Text {
+        text: root.label;
+        color: root.text-color;
+        font-family: Typography.ui-family;
+        font-size: root.text-size;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}

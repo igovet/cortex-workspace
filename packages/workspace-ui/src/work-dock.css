@@ -1,0 +1,377 @@
+.task-conversation-workspace {
+  container: task-conversation / size;
+  overflow: hidden;
+}
+.task-conversation-layout {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.task-conversation-column {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.work-dock {
+  width: clamp(260px, var(--work-dock-width), calc(100cqw - 360px));
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  border-inline-start: 1px solid var(--line);
+  background: var(--bg-sidebar);
+  container: work-dock / inline-size;
+}
+.work-dock-head {
+  min-height: 38px;
+  padding: 0 4px 0 6px;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  background: var(--bg-tab-strip);
+  flex: none;
+}
+.work-dock-head nav { display: flex; align-items: stretch; align-self: stretch; gap: 0; min-width: 0; padding-top: 6px; }
+.work-dock-head .work-dock-tab { height: auto; gap: 6px; padding-inline: 8px; border: 0; border-radius: 7px 7px 0 0; font: 400 13px/1.5 var(--font); color: var(--fg-3); }
+.work-dock-head .work-dock-tab[aria-current="page"] { color: var(--fg); background: var(--bg-sidebar); }
+.work-dock-tab-label { display: none; }
+.work-dock-title { min-width: 0; padding: 6px 4px 0 6px; color: var(--fg); font: 400 13px/1.5 var(--font); }
+
+.work-dock-tab > .i { width: 15px; height: 15px; }
+@container work-dock (min-width: 430px) {
+  .work-dock-tab-label { display: inline; }
+  .work-dock-title { display: none; }
+}
+.work-dock-content { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: auto; }
+.work-dock-content > .task-panel { flex: 1; min-height: 0; }
+/* A worker's activity has its own scroller (.stream). The dock around it never scrolls too: a few pixels of overflow made the whole
+   sidebar scroll when a tool set opened although the list inside already scrolls. */
+.work-dock-content:has(> .livepane) { overflow: hidden; }
+.work-dock-content > .livepane { flex: 1 1 0; min-height: 0; }
+/* The same for a worker opened from Work details, whose pane sits in the worker pages: WebKitGTK at a fractional scale laid
+   it out a pixel taller than the dock (measured 999 in 998), and the dock showed a scrollbar over nothing but the space under
+   the composer. Clipped, not hidden: a hidden box can still be scrolled by a scroll into view. */
+.work-dock-content:has(> .dock-worker-pages > .livepane) { overflow: hidden; overflow: clip; }
+.dock-worker-pages > .livepane { flex: 1 1 0; min-height: 0; }
+.work-dock-overview { flex: 1; min-height: 0; overflow: auto; padding: 4px 16px 24px; font: 400 13px/1.5 var(--font); }
+.work-dock-overview .ins-sec { padding: 0; margin: 18px 0 8px; border: 0; }
+.work-dock-overview .ins-h { font: 600 11.5px/1.3 var(--font); letter-spacing: .07em; text-transform: uppercase; }
+.work-dock-overview .ins-h > span + span { font-weight: 400; letter-spacing: 0; text-transform: none; }
+.work-dock-overview .kv { grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 6px 14px; margin: 0; font: 400 13px/1.5 var(--font); }
+.work-dock-overview .kv dd { text-align: end; }
+.work-dock-worker {
+  display: block;
+  line-height: 1.5;
+  border-radius: 7px;
+  padding: 6px 8px;
+  margin-inline: -8px;
+}
+.work-dock-worker:hover { background: var(--bg-hover); }
+.work-dock-worker-line { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
+.work-dock-worker-line > strong { min-width: 0; font-weight: 550; }
+.work-dock-worker-line .tnum { margin-inline-start: auto; color: var(--fg-3); white-space: nowrap; }
+.work-dock-worker-goal { display: block; margin-top: 1px; color: var(--fg-3); }
+.work-dock-worker-line > .st { font-size: 13px; line-height: 19.5px; }
+.work-dock .livepane { flex: 1; }
+.work-dock-grip { position: absolute; z-index: 1; touch-action: none; }
+.work-dock-grip-x { inset: 0 auto 0 -4px; width: 8px; cursor: ew-resize; }
+.work-dock-grip-y { inset: -4px 0 auto; height: 8px; cursor: ns-resize; display: none; }
+.work-dock-grip:is(:hover, :focus-visible) { background: var(--line-strong); }
+@container task-conversation (max-width: 619px) {
+  .task-conversation-layout { flex-direction: column; }
+  .work-dock {
+    width: auto;
+    height: min(var(--work-dock-height, 340px), max(128px, 52cqh), max(128px, calc(100cqh - 360px)));
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--line);
+  }
+  .work-dock-grip-x { display: none; }
+  .work-dock-grip-y { display: block; }
+  .work-dock:has(.code-body) { height: min(var(--work-dock-height, 340px), max(128px, 52cqh)); }
+}
+/* Keep the file tree beside the editor whenever both fit. In a short dock the
+   content can scroll to keep each pane's controls and several rows reachable. */
+@container work-dock (min-width: 540px) and (max-width: 720px) {
+  .work-dock .code-body { grid-template-columns: minmax(200px, 32%) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .work-dock-content > .task-panel:has(> .code-body) { min-height: 152px; }
+}
+@container work-dock (max-width: 539.98px) {
+  .work-dock-content > .task-panel:has(> .code-body) { min-height: 420px; }
+  .work-dock .code-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(210px, 42%) minmax(0, 1fr);
+  }
+  .work-dock .code-body > .side-pane { border-right: 0; border-bottom: 1px solid var(--line); }
+}
+.work-dock-content > .task-panel:has(> .code-body) { overflow: clip; }
+/* Keep the navigation controls clear of the independently scrolling tree. */
+.work-dock .code-body :is(.side-h, .side-opts) {
+  min-height: 40px;
+  padding-inline: 12px;
+}
+.work-dock .code-body .tree { padding: 6px 8px; }
+@media (forced-colors: none) {
+  .work-dock-content:has(.code-body),
+  .work-dock .code-body :is(.tree, .ebody, .cm-scroller) {
+    scrollbar-width: none;
+    scrollbar-gutter: auto;
+  }
+}
+@container work-dock (max-width: 640px) {
+  .work-dock .rv-panel .chg-body { min-height: 120px; }
+}
+.work-dock[hidden] { display: none; }
+@container work-dock (max-width: 520px) {
+  .work-dock .chg-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, min(108px, 30%)) minmax(0, 1fr);
+  }
+  .work-dock .chg-body > .flist { border-right: 0; border-bottom: 1px solid var(--line); }
+  .work-dock .rv-top { max-height: min(45%, max(88px, calc(100% - 190px))); }
+}
+.work-dock-running-command { display: flex; align-items: center; gap: 6px; padding-block: 4px; color: var(--fg-2); }
+.work-dock-running-command code { flex: 1; min-width: 0; }
+.work-phone-title { display: grid; align-content: center; line-height: 1.15; }
+.work-phone-title > .cap { font-weight: 400; margin-top: 2px; }
+
+.work-now-title {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: var(--t-reading);
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.work-now-title .i { flex: none; align-self: center; }
+.work-now-title .muted { font-size: 12px; font-weight: 400; }
+.work-now .cap { margin-top: 4px; }
+.work-attention-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.work-now .work-attention { margin: 4px 0 8px; line-height: 1.45; overflow-wrap: anywhere; }
+.work-dock-overview .work-eyebrow { margin-bottom: 8px; font: 600 11.5px/1.3 var(--font); letter-spacing: .07em; color: var(--fg-3); }
+.work-now-workers .work-dock-worker-goal {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--fg-2);
+}
+.work-folds { margin-top: 16px; }
+.work-folds .work-fold {
+  display: block;
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 0;
+}
+.work-folds .work-fold > summary, .work-folds .work-fold-link {
+  display: flex;
+  align-items: center;
+  list-style: none;
+  gap: 8px;
+  min-height: 39px;
+  padding: 6px 0;
+  color: var(--fg);
+  cursor: pointer;
+}
+.work-folds .work-fold > summary::before, .work-fold > summary::-webkit-details-marker { display: none; }
+.work-fold > summary .i, .work-fold-link .i { flex: none; color: var(--fg-3); }
+.work-folds :is(.work-fold > summary, .work-fold-link):is(:hover, :focus-visible) { background: transparent; }
+.work-folds :is(.work-fold > summary, .work-fold-link):is(:hover, :focus-visible) .work-fold-label { text-decoration: underline; text-underline-offset: 3px; }
+.work-fold-label { font-weight: 550; flex: none; white-space: nowrap; }
+.work-fold-value { margin-inline-start: auto; font-size: var(--t-cap); color: var(--fg-2); min-width: 0; overflow-wrap: anywhere; text-align: end; }
+.work-fold-value.st-bad { color: var(--danger); }
+.work-fold-chevron { margin-inline-start: auto; transition: transform 120ms ease; }
+.work-fold-value + .work-fold-chevron { margin-inline-start: 0; }
+.work-fold[open] > summary .work-fold-chevron { transform: rotate(90deg); }
+.work-fold-body { padding: 0 0 12px; overflow-wrap: anywhere; }
+.work-fold-body .kv dd { white-space: normal; overflow-wrap: anywhere; }
+.work-check-source { color: var(--fg-2); font-size: var(--t-cap); margin: 2px 0 8px; }
+html[data-shell="phone"] .work-folds :is(.work-fold > summary, .work-fold-link) { min-height: 44px; }
+
+.work-folds .work-fold-link { width: 100%; background: transparent; border: 0; border-top: 1px solid var(--line); font: inherit; }
+
+.dock-worker-pages, .dock-worker-directory {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.work-dock :is(.dock-worker-back, .dock-directory-back) {
+  flex: none;
+  gap: 7px;
+  min-height: 32px;
+  margin: 4px 8px 0;
+  padding-inline: 8px;
+  align-self: flex-start;
+  color: var(--fg-2);
+}
+.dock-directory-heading { padding: 5px 16px 10px; border-bottom: 1px solid var(--line); }
+.dock-directory-heading h2 { margin: 0; font-size: var(--t-subheading); font-weight: 600; }
+.dock-directory-heading .tnum { font-weight: 400; color: var(--fg-3); }
+.dock-directory-heading p { margin: 2px 0 0; color: var(--fg-2); font-size: var(--t-cap); }
+.dock-worker-directory .wlist { overscroll-behavior: contain; }
+.dock-worker-directory .wcard { padding-block: 9px; }
+.dock-worker-directory .wcard .l1 { flex-wrap: wrap; column-gap: 6px; }
+.dock-worker-directory .wcard .l1 .st { margin-inline-start: 0; }
+.dock-worker-directory .wcard .l2 { white-space: normal; display: -webkit-box !important; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.dock-worker-detail .d-h { padding: 6px 16px 10px; }
+.dock-worker-detail .d-title { flex-wrap: wrap; gap: 3px 8px; overflow-wrap: anywhere; }
+.dock-worker-detail .d-title > .st { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; align-items: flex-start; }
+.dock-worker-detail .d-title > .st > .i { flex: none; margin-block-start: max(0px, calc((1lh - 12px) / 2)); }
+/* The state icon sits on the middle of the first line of its words, wrapped or not. */
+.dock-worker-detail .stream-in { padding: 10px 16px 16px; }
+.ws-worker-result .worker-outcome-label { display: flex; align-items: baseline; gap: 8px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+.worker-outcome-label .i, .worker-outcome-report .i { flex: none; align-self: center; }
+.worker-outcome-report { display: flex; align-items: baseline; gap: 8px; padding: 10px 12px 0; color: var(--fg-2); }
+.worker-outcome-report .lnk { text-align: start; white-space: normal; overflow-wrap: anywhere; }
+.ws-worker-result .rcard-b { line-height: 1.55; overflow-wrap: anywhere; }
+.worker-outcome-fact + .worker-outcome-fact { margin-top: 12px; }
+.worker-outcome-fact h3 { margin: 0 0 2px; color: var(--fg); font: inherit; font-weight: 600; }
+.worker-outcome-fact ul { margin: 0; padding-inline-start: 1.2em; }
+.worker-summary-fold { margin-block: 10px 6px; color: var(--fg-2); }
+.ws-worker-result details > summary { cursor: pointer; font-size: var(--t-sec); font-weight: 500; }
+.ws-worker-result .worker-evidence { padding: 0 12px; border-top: 1px solid var(--line); border-bottom: 0; }
+/* The hover highlight is inset from the separator lines above and below it: it never touches or crosses them. */
+.worker-evidence > summary { margin-block: 4px; padding-block: 5px; padding-inline: 6px; margin-inline: -6px; border-radius: var(--r-ctl); }
+.worker-evidence .step-row { min-height: 28px; margin-block: 1px; }
+.worker-evidence[open] { padding-bottom: 8px; }
+.ws-worker-result .chk { align-items: flex-start; overflow-wrap: anywhere; }
+.ws-worker-result .chk > :is(span,code) { min-width: 0; }
+.worker-evidence .i { flex: none; margin-block-start: 3px; }
+.worker-evidence .worker-check-detail, .worker-evidence .chk > span > .src { display: block; color: var(--fg-2); }
+.worker-evidence .chk > span > .src { color: var(--fg-3); font-size: var(--t-cap); }
+
+@container task-conversation (max-width: 619px) {
+  .work-dock:has(.dock-worker-detail, .dock-worker-directory) {
+    height: min(var(--work-dock-height, 64cqh), 640px, max(160px, calc(100cqh - 230px)));
+  }
+  /* A stacked panel can be shorter than the worker's heading and composer together: there the dock scrolls, so both stay
+     reachable. */
+  .work-dock-content:has(> .dock-worker-pages > .livepane) { overflow: auto; }
+}
+/* Keep room to scroll worker activity above its composer in a short stacked panel. */
+@container task-conversation (max-width: 619px) and (max-height: 580px) {
+  .work-dock:has(.dock-worker-detail .dock-w textarea) {
+    height: min(var(--work-dock-height, 76cqh), max(160px, calc(100cqh - 128px)));
+  }
+}
+.dock-empty { padding-inline: 16px; color: var(--fg-2); }
+
+/* Share the desktop tab band only when no workspace notice or task status occupies it. */
+.ws-app[data-page="task"] .main { container: workspace-main / inline-size; }
+@container workspace-main (min-width: 620px) {
+  .ws-pane-header:has(> .ws-tabstrip):has(+ .ws-panes > .ws-pane:not([data-parked]) .work-dock:not([hidden])):not(:has(+ .ws-panes > .ws-pane:not([data-parked]) .l-page-status .l-strip)) {
+    position: relative;
+    z-index: 1;
+    width: calc(100% - clamp(260px, var(--work-dock-width, 340px), 100% - 360px));
+    & + .ws-panes { margin-top: -38px; }
+    & + .ws-panes > .ws-pane:not([data-parked]) .task-conversation-column { padding-top: 38px; }
+  }
+}
+
+html[data-shell="phone"] .work-dock-head { height: 44px; min-height: 44px; }
+html[data-shell="phone"] .work-dock-head .work-dock-tab { height: auto; min-height: 0; padding: 0 10px; font: 400 13px/1.5 var(--font); }
+html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; height: 15px; }
+/* The same width in the phone and in a narrow browser window (which has no --phone-drawer-width): 85 % of the screen, at most 360 px. */
+.ws-app:is([data-shell="phone"], [data-compact-web]) {
+  --right-drawer-width: min(360px, 85%);
+}
+.ws-app:is([data-shell="phone"], [data-compact-web]) .workspace,
+.ws-app:is([data-shell="phone"], [data-compact-web]) .task-conversation-layout { position: relative; }
+.ws-right-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: var(--scrim);
+  border: 0;
+}
+/* The right panel on a phone is a drawer like the menu: a drag (drawer-gesture.ts) writes --dp on the layout, 0 shut and 1 open, and the
+   panel and the backdrop both follow it. Shut, the panel waits off to the right; `display` is transitioned discretely so it leaves
+   the layout only after it has slid out. */
+.ws-app:is([data-shell="phone"], [data-compact-web]) .ws-right-backdrop { opacity: 0; visibility: hidden; pointer-events: none; }
+.ws-app:is([data-shell="phone"], [data-compact-web]) .ws-right-backdrop[data-open] { opacity: 1; visibility: visible; pointer-events: auto; }
+.ws-app:is([data-shell="phone"], [data-compact-web]) [data-dock-dragging] > .ws-right-backdrop { opacity: var(--dp); visibility: visible; }
+.ws-app[data-shell="phone"] aside.work-dock.work-dock.work-dock { box-shadow: var(--elev-3); border-start-start-radius: 16px; border-end-start-radius: 16px; }
+.ws-app[data-shell="phone"] .work-dock[hidden] { display: none; transform: translateX(100%); box-shadow: none; }
+.ws-app[data-shell="phone"] [data-dock-dragging] > .work-dock { display: flex; transform: translateX(calc((1 - var(--dp)) * 100%)); }
+@media (prefers-reduced-motion: no-preference) {
+  .ws-app:is([data-shell="phone"], [data-compact-web]) .ws-right-backdrop { transition: opacity var(--motion-slow) var(--ease-out), visibility 0s linear var(--motion-slow); }
+  .ws-app:is([data-shell="phone"], [data-compact-web]) .ws-right-backdrop[data-open] { transition-delay: 0s; }
+  .ws-app[data-shell="phone"] .work-dock { transition: transform var(--motion-slow) var(--ease-out), box-shadow var(--motion-slow) var(--ease-out), display var(--motion-slow) allow-discrete; }
+  .ws-app[data-shell="phone"] .work-dock[hidden] { transition-duration: var(--motion-base); transition-timing-function: cubic-bezier(.4, 0, 1, 1); }
+  @starting-style { .ws-app[data-shell="phone"] .work-dock { transform: translateX(100%); } }
+  .ws-app[data-shell="phone"] [data-dock-dragging] > :is(.work-dock, .ws-right-backdrop) { transition: none; }
+}
+.ws-app:is([data-shell="phone"], [data-compact-web]) :is(.work-dock, .workspace > .inspector) {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: var(--right-drawer-width);
+  height: auto;
+  max-height: none;
+  margin: 0;
+  z-index: 21;
+  border: 0;
+  border-inline-start: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+}
+.ws-app:is([data-shell="phone"], [data-compact-web]) .work-dock-grip { display: none; }
+
+.work-dock :is(.work-fold-label, .work-fold-body .kv, .work-fold-body .cap.faint,
+  .work-dock-worker-goal, .dock-directory-heading p, .wcard .l2),
+.ws-worker-result :is(.worker-outcome-label, .worker-outcome-fact, .worker-evidence > summary, .worker-evidence .chk) {
+  font-size: var(--t-detail);
+  line-height: 1.45;
+}
+.ws-worker-result .worker-evidence .chk > span:not(.src) {
+  white-space: normal;
+  overflow: visible;
+}
+
+.dock-worker-detail .dock-w { padding-inline: 8px; }
+@container mc (max-width: 300px) {
+  .composer.mc.mc-chat .worker-delivery { width: var(--ctl-h); padding: 0; justify-content: center; }
+  .composer.mc.mc-chat .worker-delivery > :is(.sel-t, .i-chevron-down) { display: none; }
+}
+
+.sp-body[data-sprint-chat] { position: relative; container: sprint-conversation / inline-size; }
+.sprint-chat-column { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.sprint-chat-column[hidden] { display: none; }
+.sprint-chat-column > section { flex: 1; min-height: 0; }
+.sprint-dock-workers { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.sprint-dock-workers .task-body.live { display: flex; flex-direction: column; }
+.sprint-dock-queue, .sprint-dock-plan { padding-block-start: 12px; }
+.sprint-dock-plan ol { padding-inline-start: 20px; }
+.sprint-dock-plan li { padding-block: 4px; overflow-wrap: anywhere; }
+.sprint-dock-board { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.sprint-dock-board > .lnk { align-self: start; margin: 8px 12px; }
+.sprint-dock-board .board-wrap { flex: 1; min-height: 0; }
+.ws-app:is([data-shell="phone"], [data-compact-web]) .sp-body > .work-dock { width: 90%; }
+
+/* Where the time went (Work details): a stacked bar and its legend; colours are the existing state tokens. */
+.ws-time { display: grid; gap: 8px; }
+.ws-time-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--limit-track); gap: 1px; }
+.ws-time-seg { min-width: 2px; flex-basis: 0; }
+.ws-time-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: var(--t-cap); line-height: 18px; }
+.ws-time-list li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.ws-time-label { color: var(--fg-2); min-width: 0; overflow-wrap: anywhere; }
+.ws-time-val { text-align: end; color: var(--fg); }
+.ws-time-key { width: 10px; height: 10px; border-radius: 2px; }
+.ws-time-coordinator { background: var(--accent); }
+.ws-time-worker { background: var(--run); }
+.ws-time-reviewer { background: var(--merged); }
+.ws-time-verification { background: var(--ok); opacity: .6; }
+.ws-time-owner_wait { background: var(--warn); }
+.ws-time-paused_owner { background: var(--fg-3); }
+.ws-time-paused_service { background: var(--fg-3); opacity: .6; }
+.ws-time-paused_unattributed { background: var(--line-strong); }
+.ws-time-capacity { background: var(--warn); opacity: .55; }
+.ws-time-file_conflict { background: var(--warn); opacity: .35; }
+.ws-time-redo { background: var(--danger); }
+.ws-time-idle { background: var(--idle); opacity: .45; }

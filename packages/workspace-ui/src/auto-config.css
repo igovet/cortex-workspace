@@ -1,0 +1,30 @@
+/* The settings assistant's panel reuses the side chat's floating panel; these are its own parts. */
+.autocfg { z-index: 45; }
+.autocfg-start { display: flex; flex-direction: column; gap: 8px; }
+.autocfg-goal { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; text-align: start; padding: 10px 12px; border: 1px solid var(--line-ctl); border-radius: 8px; background: var(--bg-input); color: var(--fg); font: inherit; cursor: pointer; }
+.autocfg-goal b { font-weight: 500; font-size: var(--t-sec); }
+.autocfg-goal:hover { border-color: var(--line-strong); }
+.autocfg-goal[aria-disabled="true"] { opacity: .6; cursor: default; }
+.autocfg-rev { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-input); min-width: 0; }
+.autocfg-rev[data-undone="true"] { opacity: .65; }
+.autocfg-rev-h { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--t-sec); }
+.autocfg-rev-h > span { flex: 1; min-width: 0; }
+.autocfg-diff summary { cursor: pointer; font-size: var(--t-cap); color: var(--fg-2); }
+.autocfg-rows { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; max-height: 220px; overflow: auto; }
+.autocfg-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); gap: 6px; font-size: var(--t-cap); }
+.autocfg-row > span { overflow-wrap: anywhere; }
+.autocfg-old { color: var(--fg-3); text-decoration: line-through; }
+.autocfg-new { color: var(--fg); }
+.autocfg-target { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.autocfg-target .inp { flex: 1; min-width: 120px; }
+.autocfg-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+.autocfg-models { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.autocfg-eng { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-input); min-width: 0; }
+.autocfg-eng legend { padding: 0 4px; font-size: var(--t-sec); }
+.autocfg-eng:disabled { opacity: .7; }
+.autocfg-eng .btn { align-self: flex-start; }
+.autocfg-eng .ws-check { min-height: 32px; }
+.autocfg-used summary { cursor: pointer; }
+.autocfg-change { display: flex; flex-direction: column; gap: 6px; }
+.autocfg-picked { margin: 0; }
+@media (max-width: 640px) { .autocfg-eng .ws-check { min-height: 44px; } .autocfg-eng .btn { min-height: 44px; } }

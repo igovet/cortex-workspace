@@ -1,0 +1,568 @@
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { StatusKind, StatusStyles, StatusStyle, StatusLabel } from "../../status.slint";
+import { ControlSize, KitButton, KitField, KitSizing, ButtonVariant } from "basic.slint";
+import { KitReason } from "choice.slint";
+import { InputModality, FocusLine } from "../../focus.slint";
+import { KitHitArea } from "hit.slint";
+
+// A named, inert chip (.chip) or tag (.tagc); color never replaces the words.
+export component KitBadge inherits Rectangle {
+    in property <string> label;
+    in property <bool> compact: false;
+    in property <bool> filled: false;
+    height: Typography.fit(compact ? Metrics.tag-height : Metrics.chip-height);
+    min-width: caption.preferred-width + 2 * inset;
+    preferred-width: self.min-width;
+    // Content width, as the inline-flex .chip/.tagc: never stretched by a row layout.
+    max-width: self.preferred-width;
+    border-radius: compact ? Metrics.tag-radius : Metrics.control-radius;
+    border-color: Theme.strong-line;
+    border-width: filled ? 0px : 1px;
+    background: filled ? Theme.input-surface : transparent;
+    // CSS padding plus its 1 px border (.tagc.task keeps a transparent one), which a
+    // Slint border does not add to the layout width.
+    private property <length> inset: (compact ? 5px : Metrics.compact-control-padding) + 1px;
+
+    caption := Text {
+        x: root.inset;
+        width: max(0px, root.width - 2 * self.x);
+        text: root.label;
+        color: root.filled ? Theme.text : Theme.secondary;
+        font-size: root.compact ? Typography.small-size : Typography.cap-size;
+        font-family: Typography.ui-family;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// One lead, a title, optional detail, and a slot for right-aligned controls (.l-row).
+// `separated` marks a later row of a list (.ws-rows .l-row + .l-row): a 1 px line at the
+// top, inside the row's height, as the webview's border-top.
+export component KitRow inherits Rectangle {
+    in property <string> icon;
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> touch-layout: false;
+    in property <bool> separated: false;
+
+    // A one-line row is centred in its 28 px band (.l-row-line). A row with detail follows
+    // .ws-rows .l-row: 6 px block padding, a 20 px title line and 16 px detail lines, with the
+    // lead and the end slot aligned to the title line (align-items: start). As in the
+    // webview's grid, a taller end control makes the first grid row taller, so the detail
+    // line starts below it.
+    private property <bool> two-line: root.detail != "";
+    private property <length> title-line: Typography.fit(20px);
+    private property <length> line: root.separated ? 1px : 0px;
+    // A touch layout paints 52 px rows with a 16 px title (native-only, owner-approved
+    // enlarged phone controls; the webview phone shell is 40 px).
+    min-height: max(Typography.fit(touch-layout ? Metrics.touch-row : Metrics.row-height), band.min-height) + line;
+    preferred-height: max(Typography.fit(touch-layout ? Metrics.touch-row : Metrics.row-height), band.preferred-height) + line;
+    min-width: band.min-width;
+
+    if root.separated: Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    band := HorizontalLayout {
+        y: root.line;
+        height: root.height - root.line;
+        spacing: Metrics.group-gap;
+        padding-left: Metrics.inset;
+        padding-right: self.padding-left;
+        padding-top: root.two-line ? 6px : 0px;
+        padding-bottom: self.padding-top;
+
+        VerticalLayout {
+            alignment: root.two-line ? LayoutAlignment.start : LayoutAlignment.center;
+            Text {
+                width: Metrics.hint-size;
+                min-height: root.two-line ? root.title-line : 0px;
+                text: root.icon;
+                color: Theme.secondary;
+                font-size: Metrics.icon-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: root.two-line ? LayoutAlignment.start : LayoutAlignment.center;
+            VerticalLayout {
+                min-height: root.two-line ? max(root.title-line, end-slot.min-height) : 0px;
+                alignment: start;
+                Text {
+                    min-height: root.two-line ? root.title-line : 0px;
+                    text: root.title;
+                    color: Theme.text;
+                    font-family: Typography.ui-family;
+                    font-size: root.touch-layout ? Typography.reading-size : Typography.section-size;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            if root.detail != "": Text {
+                text: root.detail;
+                color: Theme.muted;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                max-height: 2 * Typography.cap-line-height;
+                line-height-factor: KitSizing.line-factor(Typography.cap-line-height, self.font-metrics.ascent, self.font-metrics.descent);
+                wrap: word-wrap;
+                overflow: elide;
+            }
+        }
+        // The end slot is at least one title line tall; a taller control keeps its own
+        // height (end-slot.min-height comes from the children alone).
+        VerticalLayout {
+            alignment: root.two-line ? LayoutAlignment.start : LayoutAlignment.center;
+            HorizontalLayout {
+                min-height: root.two-line ? max(root.title-line, end-slot.min-height) : end-slot.min-height;
+                alignment: end;
+                end-slot := HorizontalLayout {
+                    spacing: Metrics.control-gap;
+                    alignment: end;
+                    @children
+                }
+            }
+        }
+    }
+}
+
+component CardTitle inherits Text {
+    color: Theme.text;
+    font-family: Typography.ui-family;
+    font-size: Typography.section-size;
+    font-weight: Typography.control-weight;
+    max-height: 2 * Typography.section-line-height;
+    line-height-factor: KitSizing.line-factor(Typography.section-line-height, self.font-metrics.ascent, self.font-metrics.descent);
+    wrap: word-wrap;
+    overflow: elide;
+}
+
+// Board card surface. Its footer slot holds real actions, not placeholder buttons.
+export component KitCard inherits Rectangle {
+    in property <string> title;
+    in property <string> project;
+    in property <string> detail;
+    in property <string> badge;
+    in property <string> age;
+    in property <bool> show-footer: false;
+    in property <bool> show-status: true;
+    in property <StatusKind> status: StatusKind.idle;
+    in property <string> status-label;
+    in property <bool> selected: false;
+    in property <bool> activatable: false;
+    in property <bool> touch-layout: false;
+    in property <length> hit-room-inline: 1000px;
+    in property <length> hit-room-block: 1000px;
+    out property <bool> hovered: activatable && !touch-layout && hit.has-hover;
+    out property <bool> focus-shown: focus-line.shown;
+    callback activated();
+
+    private property <StatusStyle> style: StatusStyles.for-kind(status);
+    private property <bool> marked: status == StatusKind.warning || status == StatusKind.danger;
+    border-width: 1px;
+    border-radius: Metrics.card-radius;
+    border-color: status == StatusKind.warning ? style.line
+        : status == StatusKind.danger ? style.color.with-alpha(0.36)
+        : selected || hovered ? Theme.control-line : Theme.strong-line;
+    background: marked ? style.tint : selected ? Theme.selected-surface : Theme.raised;
+    min-height: body.min-height;
+    preferred-height: body.preferred-height;
+    key := FocusScope {
+        visible: root.activatable;
+        enabled: root.activatable;
+        focus-on-click: false;
+        width: root.width;
+        height: root.height;
+        accessible-role: button;
+        accessible-label: root.title;
+        accessible-enabled: root.activatable;
+        accessible-action-default => { if (root.activatable) { root.activated(); } }
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == " " || event.text == Key.Return) {
+                root.activated();
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+        hit := KitHitArea {
+            enabled: root.activatable;
+            touch-layout: root.touch-layout;
+            painted-width: root.width;
+            painted-height: root.height;
+            room-inline: root.hit-room-inline;
+            room-block: root.hit-room-block;
+            down => { key.focus(); }
+            clicked => { root.activated(); }
+        }
+    }
+    focus-line := FocusLine {
+        x: -2px; y: -2px; width: root.width + 4px; height: root.height + 4px;
+        border-radius: Metrics.card-radius + 2px;
+        focused: key.has-focus;
+    }
+    // Footer children are painted/hit above the card's trigger.
+    body := VerticalLayout {
+        // .card-m: padding 9px 10px 7px inside the 1 px border (8 px above the card's
+        // bottom border when there is no footer).
+        VerticalLayout {
+            padding-top: 10px;
+            padding-bottom: root.show-footer ? 7px : 8px;
+            padding-left: 11px;
+            padding-right: 11px;
+            spacing: 5px;
+            if !root.activatable: CardTitle { text: root.title; }
+            if root.activatable: CardTitle { text: root.title; accessible-role: none; }
+            // .card-project keeps the card's inherited 20 px line box.
+            if root.project != "": Text {
+                text: root.project;
+                color: Theme.secondary;
+                font-size: Typography.cap-size;
+                font-family: Typography.ui-family;
+                line-height-factor: KitSizing.line-factor(Typography.body-line-height, self.font-metrics.ascent, self.font-metrics.descent);
+                wrap: word-wrap;
+            }
+            if root.detail != "" || root.badge != "": HorizontalLayout {
+                spacing: Metrics.status-gap;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.detail;
+                    color: Theme.muted;
+                    font-size: Typography.cap-size;
+                    font-family: Typography.ui-family;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                if root.badge != "": KitBadge { label: root.badge; compact: true; }
+            }
+            if root.show-status || root.marked: StatusLabel { kind: root.status; label: root.status-label; }
+        }
+        // .card-f: a 34 px border-box bar whose top line sits inside it (box-sizing: border-box),
+        // padded from the card's 1 px border like the webview.
+        Rectangle {
+            visible: root.show-footer;
+            height: root.show-footer ? Typography.fit(Metrics.card-bar-height) : 0px;
+            Rectangle {
+                y: 0px;
+                height: 1px;
+                background: root.status == StatusKind.warning ? root.style.line
+                    : root.status == StatusKind.danger ? root.style.color.with-alpha(0.30) : Theme.line;
+            }
+            HorizontalLayout {
+                y: 1px;
+                height: parent.height - 1px;
+                padding-left: Metrics.card-bar-start-padding + root.border-width;
+                padding-right: Metrics.card-bar-end-padding + root.border-width;
+                spacing: Metrics.group-gap;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.age;
+                    color: Theme.muted;
+                    font-size: Typography.cap-size;
+                    font-family: Typography.ui-family;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                // .card-a: align-items: center in the bar.
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout { spacing: 2px; @children }
+                }
+            }
+        }
+    }
+}
+
+// A stable live region for a discrete change, not a binding to streaming text.
+// Mount the empty region before an event; clear the message when its cause leaves.
+export component KitAnnouncement inherits Rectangle {
+    in property <string> message;
+    in property <bool> urgent: false;
+    width: 0px;
+    height: 0px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: message;
+    accessible-live-region: urgent ? AccessibleLiveness.assertive : AccessibleLiveness.polite;
+}
+
+export component KitHelp inherits Text {
+    color: Theme.muted;
+    font-family: Typography.ui-family;
+    font-size: Typography.cap-size;
+    line-height-factor: KitSizing.line-factor(Typography.cap-line-height, self.font-metrics.ascent, self.font-metrics.descent);
+    wrap: word-wrap;
+}
+
+export component KitError inherits KitHelp {
+    color: StatusStyles.for-kind(StatusKind.danger).color;
+    accessible-live-region: assertive;
+}
+
+// .set-main / .set-in: caller hosts the scroll surface and supplies the sections.
+// `page-surface` follows page-surfaces.css, which the webview's settings pages use: a
+// 24 px top padding and 16 px between the title block and the groups.
+export component KitSettingsForm inherits Rectangle {
+    in property <bool> wide: false;
+    in property <bool> page-surface: false;
+    min-height: body.min-height;
+    preferred-height: body.preferred-height;
+    accessible-role: form;
+
+    body := VerticalLayout {
+        x: (root.width - self.width) / 2;
+        width: max(0px, min(root.width - 2 * Metrics.settings-inline-padding,
+            root.wide ? Metrics.settings-wide-width : Metrics.settings-form-width));
+        padding-top: root.page-surface ? 24px : Metrics.settings-top-padding;
+        padding-bottom: Metrics.settings-bottom-padding;
+        spacing: root.page-surface ? 16px : Metrics.inset;
+        alignment: start;
+        @children
+    }
+}
+
+export component KitSettingsSection inherits VerticalLayout {
+    in property <string> title;
+    in property <string> description;
+    in property <string> recommendation;
+    in property <bool> touch-layout: false;
+    // page-surfaces.css / workspace.css `.set-in { --inset: 0 }`: a settings page's group
+    // heading starts at the page title's edge, not 12 px in.
+    in property <bool> page-surface: false;
+    // `SetH` count (`.l-sect` count at the heading's end) and the help mark (`Hint`,
+    // `.ws-hint`: a 16 px circle with "?"); `hint` is its words, `hint-label` its name.
+    in property <string> count;
+    in property <string> hint;
+    in property <string> hint-label;
+    // .set-wrap .set-grp: an 8 px grid gap between the heading, the lead and the rows.
+    spacing: Metrics.group-gap;
+    alignment: start;
+
+    // .set-h (6 px top margin) holds a section band (.l-sect: 12 px inline padding, at least
+    // the section height) with the settings heading: Charter 500 at the subheading size,
+    // 1.3 line height (page-surfaces.css). The lead (.set-grp-lead) is the 14 px detail
+    // size at a 1.45 line height and is pulled 2 px up into the gap.
+    VerticalLayout {
+        padding-top: 6px;
+        spacing: Metrics.group-gap - 2px;
+        HorizontalLayout {
+            padding-left: root.page-surface ? 0px : Metrics.inset;
+            padding-right: root.page-surface ? 0px : Metrics.inset;
+            spacing: 8px;
+            min-height: Typography.fit(root.touch-layout ? Metrics.phone-section-height : Metrics.section-height);
+            // Webview parity: .l-sect-t is `overflow: hidden`, so its line box clips what
+            // reaches below it (the tails of Charter's p, g and y). Drawing whole letters
+            // is a native proposal the owner has not decided; until then this clips too.
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    clip: true;
+                    min-height: heading.min-height;
+                    preferred-height: heading.preferred-height;
+                    heading := Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.title;
+                        font-family: Typography.prose-family;
+                        font-size: Typography.subheading-size;
+                        font-weight: Typography.control-weight;
+                        letter-spacing: -0.005 * Typography.subheading-size;
+                        line-height-factor: KitSizing.line-factor(1.3 * Typography.subheading-size, self.font-metrics.ascent, self.font-metrics.descent);
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.text;
+                    }
+                }
+            }
+            if root.count != "": Text {
+                horizontal-stretch: 0;
+                text: root.count;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: Theme.secondary;
+                vertical-alignment: center;
+            }
+            if root.hint-label != "": VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.control-line;
+                    background: Theme.input-surface;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: @tr("Help: {}", root.hint-label);
+                    accessible-description: root.hint;
+                    Text {
+                        text: "?";
+                        font-family: Typography.ui-family;
+                        font-size: Typography.small-size;
+                        font-weight: Typography.control-weight;
+                        color: Theme.secondary;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+        if root.description != "": Text {
+            text: root.description;
+            color: Theme.secondary;
+            font-family: Typography.ui-family;
+            font-size: Typography.detail-size;
+            line-height-factor: KitSizing.line-factor(1.45 * Typography.detail-size, self.font-metrics.ascent, self.font-metrics.descent);
+            wrap: word-wrap;
+        }
+    }
+    if root.recommendation != "": KitHelp { text: @tr("Recommended: {}", root.recommendation); }
+    @children
+}
+
+// Srow: the copy is separate from controls, so a reason never resizes the control itself.
+// `page-surface` follows page-surfaces.css `.set-in .srow`, which the webview's settings
+// pages use: 12 px 8 px padding, a 15 px title and 14 px details at a 1.45 line height,
+// the details 3 px below the title.
+export component KitSettingsRow inherits Rectangle {
+    in property <string> title;
+    in property <string> description;
+    in property <string> recommendation;
+    in property <string> disabled-reason;
+    in property <bool> first: false;
+    in property <bool> page-surface: false;
+    // workspace.css `@container page (max-width: 560px) .srow`: the name and description,
+    // then the control on the next line at the start edge (the grid's 4 px row gap),
+    // never a word a line beside it. The host sets it from the page's width.
+    in property <bool> stacked: false;
+    // .srow is border-box: the 1 px top line is inside the 48 px row and above its padding.
+    private property <length> line: root.first ? 0px : 1px;
+    private property <length> pad-inline: root.page-surface ? 8px : Metrics.settings-row-inline-padding;
+    private property <length> pad-block: root.page-surface ? 12px : Metrics.settings-row-block-padding;
+    private property <length> ctl-width: ctl.preferred-width;
+    private property <length> ctl-height: ctl.preferred-height;
+    private property <length> inner: max(0px, root.width - 2 * root.pad-inline);
+    private property <length> body: root.stacked
+        ? copy.preferred-height + (root.ctl-height > 0 ? 4px + root.ctl-height : 0px)
+        : max(copy.preferred-height, root.ctl-height);
+    min-height: max(Typography.fit(Metrics.settings-row-height), root.body + 2 * root.pad-block + root.line);
+    preferred-height: self.min-height;
+
+    if !root.first: Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    // Side by side: the copy takes the room the auto-width control column leaves and both
+    // are centred in the row (.srow align-items: center). Stacked: one column.
+    copy := VerticalLayout {
+            x: root.pad-inline;
+            width: root.stacked ? root.inner
+                : max(0px, root.inner - root.ctl-width - (root.ctl-width > 0 ? Metrics.settings-row-column-gap : 0px));
+            height: self.preferred-height;
+            y: root.stacked ? root.line + root.pad-block
+                : root.line + (root.height - root.line - self.preferred-height) / 2;
+            spacing: root.page-surface && root.description != "" ? 3px : 0px;
+            Text {
+                text: root.title;
+                font-family: Typography.ui-family;
+                font-size: root.page-surface ? Typography.row-title-size : Typography.section-size;
+                font-weight: Typography.control-weight;
+                line-height-factor: KitSizing.line-factor(
+                    root.page-surface ? 1.45 * Typography.row-title-size : Typography.section-line-height,
+                    self.font-metrics.ascent, self.font-metrics.descent);
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+            if root.description != "" && root.page-surface: Text {
+                text: root.description;
+                color: Theme.secondary;
+                font-family: Typography.ui-family;
+                font-size: Typography.detail-size;
+                line-height-factor: KitSizing.line-factor(1.45 * Typography.detail-size, self.font-metrics.ascent, self.font-metrics.descent);
+                wrap: word-wrap;
+            }
+            if root.description != "" && !root.page-surface: KitHelp { text: root.description; color: Theme.secondary; }
+            if root.recommendation != "": KitHelp { text: @tr("Recommended: {}", root.recommendation); }
+            if root.disabled-reason != "": KitReason { text: root.disabled-reason; }
+    }
+    // .srow .ctl: the auto-width grid column, controls aligned to the row's end; at the
+    // start edge below the copy when stacked.
+    ctl := HorizontalLayout {
+        spacing: Metrics.control-gap;
+        width: min(self.preferred-width, root.inner);
+        height: self.preferred-height;
+        x: root.stacked ? root.pad-inline : root.width - root.pad-inline - self.width;
+        y: root.stacked ? copy.y + copy.height + 4px
+            : root.line + (root.height - root.line - self.height) / 2;
+        @children
+    }
+}
+
+// .fld, with the same name passed to the actual editable node.
+export component KitLabeledField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> help;
+    in property <string> error;
+    in property <string> placeholder;
+    in property <string> disabled-reason;
+    in property <bool> enabled: true;
+    in property <bool> read-only: false;
+    in property <bool> multiline: false;
+    in property <bool> mono: false;
+    in property <bool> touch-layout: false;
+    in property <int> rows: 2;
+    in property <length> grow-limit: 200px;
+    in property <InputType> input-type: InputType.text;
+    in-out property <string> text <=> field.text;
+    out property <bool> has-focus: field.has-focus;
+    callback edited(string);
+    callback accepted(string);
+    public function focus-control() { field.focus-control(); }
+
+    spacing: Metrics.field-label-gap;
+    alignment: start;
+    KitHelp { text: root.label; color: Theme.secondary; accessible-role: none; }
+    field := KitField {
+        label: root.label; description: root.disabled-reason != "" ? root.disabled-reason : root.help;
+        placeholder: root.placeholder; error: root.error; enabled: root.enabled && root.disabled-reason == "";
+        read-only: root.read-only; multiline: root.multiline; mono: root.mono;
+        touch-layout: root.touch-layout; rows: root.rows; grow-limit: root.grow-limit; input-type: root.input-type;
+        edited(value) => { root.edited(value); }
+        accepted(value) => { root.accepted(value); }
+    }
+    if root.help != "": KitHelp { text: root.help; accessible-role: none; }
+    if root.disabled-reason != "": KitReason { text: root.disabled-reason; accessible-role: none; }
+    if root.error != "": KitHelp {
+        text: root.error;
+        color: StatusStyles.for-kind(StatusKind.danger).color;
+        // The editable field owns the sole live region for this error.
+        accessible-role: none;
+    }
+}
+
+// Native-only: short explanation and at most one available action.
+export component KitEmpty inherits VerticalLayout {
+    in property <string> message;
+    in property <string> action-label;
+    in property <bool> action-available: false;
+    in property <bool> touch-layout: false;
+    callback action-requested();
+
+    spacing: Metrics.group-gap;
+    padding: Metrics.inset;
+    min-height: Typography.fit(Metrics.empty-height);
+    alignment: center;
+
+    KitHelp {
+        text: root.message;
+        accessible-live-region: polite;
+    }
+    if root.action-available && root.action-label != "": HorizontalLayout {
+        alignment: start;
+        KitButton {
+            label: root.action-label;
+            size: ControlSize.small;
+            variant: ButtonVariant.line;
+            touch-layout: root.touch-layout;
+            activated => { root.action-requested(); }
+        }
+    }
+}

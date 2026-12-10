@@ -1,8 +1,8 @@
 # Knowledge routing
 
 Knowledge routing is model-owned guidance for selecting relevant project
-reports, skills and references. It is activated only by an explicit user route;
-repository state alone never activates harvest or refresh.
+reports, skills and references. Broad harvest and refresh require an explicit
+user route; repository state alone never activates either.
 
 Bare `/harvest` can be the first request in a project session. It creates
 durable, source-backed project documentation for future Cortex orchestration;
@@ -61,11 +61,46 @@ stale index justifies a bounded discovery assignment; it does not authorize
 private store inspection or silently broaden the task. Reports cite their
 source revisions and unresolved gaps.
 
-Documentation impact is reviewed after verified changes. The coordinator may
-propose a documentation assignment when the change affects public or durable project
-knowledge, then evaluates that worker's report and evidence. The runtime schedules the accepted plan and enforces review and verification.
+## Routine documentation updates
+
+For changes in a target project, the coordinator checks documentation impact
+before proposing or revising the plan, even when the owner does not mention
+writing docs. If behavior, interfaces, examples, or durable maintainer guidance
+would become inaccurate or incomplete, the plan includes the affected updates
+and how to check them, usually alongside implementation. If existing guidance
+stays accurate, the plan records why no edit is needed. If impact is unclear,
+the plan calls for bounded inspection rather than assuming no impact.
+
+The coordinator revisits the assessment against the work delivered. Independent
+review checks for stale or missing guidance, even when no documentation file
+changed. This is ordinary scoped work, not a harvest or an automatic rewrite of
+the project documentation. The runtime still owns permissions, scheduling,
+review and verification.
 
 Repository instructions in `AGENTS.md`, the current `docs/project/` and `docs/features/` pages and
 `SECURITY.md` are authoritative for this product. The knowledge-harvest skill
 governs only the harvest workflow. Historical plugin-era census and
 host-qualification procedures are not part of the route.
+
+## Source-backed fact memory
+
+The runtime derives fact memory from its own project-file read and write
+receipts when an execution result is recorded. A fact carries the source
+report, plan revision, assignment and attempt identities, operation, project-relative source
+path and SHA-256. A failed result also retains its structured blocker category
+or a check failure with its observed or unverified status. When a failed check
+binds to one complete command event from the attempt, the fact also carries
+that event's identity, its exit code and a fixed label for recognized command
+families and actions. The command result describes the historical attempt.
+Report bodies, excerpts, blocker prose, command arguments and output, and file
+contents stay outside this memory.
+
+The execution brief can include a versioned selection under `fact_memory`.
+The selection prefers relevant facts from the current task and can include
+matching project history. The strategy checks the assignment's effective
+scope and the file's current SHA-256 in the receiving checkout. A changed,
+missing, unreadable or unsupported source makes its fact stale for that
+checkout and keeps it out of the brief. Another linked checkout can still
+match the original digest. The section uses at most 2,048 serialized bytes and
+includes a digest of its selected facts. These facts are historical evidence
+and carry no access, verification or acceptance authority.

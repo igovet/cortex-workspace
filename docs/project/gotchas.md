@@ -1,5 +1,37 @@
 # Gotchas
 
+> Historical record. Module, test and script paths in this page that name `.py` files, `src/`, `tests/test_*.py` or the former Python scripts refer to the former Python runtime, which was removed on 2026-11-16; they are kept as dated history, no longer exist in the checkout and are not current commands. The behavior statements are unverified against the Rust runtime unless a Rust source path is given.
+
+## Conversation dock and the Latest band
+
+The feed's scroll box must end at the top of the dock. The dock anchors **Latest**
+at `bottom: 100%`, so the band covers the bottom of the feed without changing its
+scroll height. Keep pinned decisions inside the dock: placing one between the
+feed and the dock puts it under that band when the reader scrolls up. Measure
+that state with the [rendered layout geometry gate](verification.md#cortex-workspace-local-slice-checks-no-paid-plus-container).
+
+The feed controller mounts the Latest button when following pauses. Its base
+style must display it whenever mounted because production CSS chunks can load
+in either order. Run `node packages/workspace-ui/test/feed-scroll.mjs after latest`
+to check wheel input, pointer hit testing and the return to the bottom in task,
+sprint and worker feeds, task side chat and questions about a saved result.
+
+The virtual history measures its rows in a ResizeObserver and applies their
+heights in the next animation frame. A synchronous update changes the observed
+feed container during the same delivery and WebKit reports undelivered
+notifications while a worker streams text. Run
+`node packages/workspace-ui/test/feed-scroll.mjs after resize` to check the
+error count and bottom position in both the conversation and worker feeds.
+
+## New drafts and existing owner questions
+
+The client confirms a new draft's saved board membership before showing it.
+When a contiguous sequence of changes only adds drafts without executions, the
+client keeps the owner questions it has already read for existing executions.
+The confirming board must match the generation and sequence reached by those
+changes. A newer board, an incomplete initial read or a stream gap requires a
+fresh read of the questions.
+
 ## Final disclosure ownership
 
 Only structured `not_verified` supplies the runtime's gap section. Matching just
@@ -34,7 +66,6 @@ same request key; resuming needs a fresh authorized command. Large environments 
 owner-managed independent copies; do not bypass a refusal or modify shared caches.
 See [contained execution](../features/permissions-and-containment/index.md#git-and-tool-state).
 
-
 ## Partial reads must never authorize a whole-file overwrite (2026-10-08)
 
 - **The incident.** Production session b91db2c4 (another project, 2026-10-08)
@@ -57,8 +88,9 @@ See [contained execution](../features/permissions-and-containment/index.md#git-a
   `src/cortex_runtime/orchestration/gateway.py`):
   - Text reads page by 1-based line (`offset`, `limit` up to 2000 lines,
     `line_numbers` on by default). A result stays under 24,000 bytes. A line
-    longer than 2000 characters is truncated and flagged, and a truncated line
-    never counts as read.
+    longer than 2000 characters ends its page in `truncated_lines` with
+    `next_column`; continuing it with `offset` and `column` returns the rest, and
+    the line counts as read once all of its segments were returned in order.
   - Coverage belongs to one channel and one digest. Ranges of non-truncated
     lines accumulate across pages only while the digest is unchanged, and only
     digests and ranges are stored, never file bodies. `full_content_sha256`
@@ -84,14 +116,15 @@ See [contained execution](../features/permissions-and-containment/index.md#git-a
     directory after it. `src/cortex_runtime/engine/fs_bridge.py` does the same
     for engine-side file writes.
 - **Rules for writers.** Use `project_edit` for any partial change. Before a
-  `project_write`, read every page without truncated lines. Never reuse a digest
-  from a partial page, from another channel, or from a locally computed hash.
+  `project_write`, read every page, continuing each truncated line with
+  `next_column`. Never reuse a digest from a partial page, from another
+  channel, or from a locally computed hash.
 - **Known limits.**
-  - A file with a line over 2000 characters cannot reach complete coverage, so
-    `project_write` cannot replace it and `project_edit` is the only route. The
-    current examples are `README.md` (one line of 2,081 characters) and
-    `docs/features/roles-and-delegation/index.md` (two lines over 2,000 characters). Split
-    such a line before a whole-file rewrite is needed.
+  - A line over 2000 characters needs one page per 2000-character segment
+    before it counts toward complete coverage; until 2026-11-20 such a line
+    could never be read completely, so a reviewer could not cover a changed file
+    containing one (for example a JSON ledger) and `project_write` could not
+    replace it.
   - The session that wrote this note ran an earlier build: its `project_read`
     still paged by character offset, and its advertised tools did not include
     `project_edit`. The guards above are verified against source and the
@@ -100,14 +133,23 @@ See [contained execution](../features/permissions-and-containment/index.md#git-a
 
 ## Nested user namespaces are not a lifecycle-test dependency
 
-A correctly enforced host policy can deny a second bubblewrap namespace inside
-Cortex's sandbox. A lifecycle test then used to end in WAITING_USER instead of
+Historical (commands now use Landlock, which creates no namespace and needs no
+bubblewrap): a correctly
+enforced host policy could deny a second namespace inside Cortex's old sandbox. A lifecycle test then used to end in WAITING_USER instead of
 COMPLETED because its verification command could not launch. Test-only launch
 seams now execute those checks without nesting; production still requires its
-sandbox. Real bubblewrap tests probe once and skip known namespace denial
-explicitly, not as a pass. Unexpected probe errors still fail. Run the
-`requires_bwrap` cases outside nesting for containment evidence; see
+sandbox. Tests that need a real confined command probe once and report a
+Landlock-less kernel explicitly, not as a pass; see
 [verification](verification.md#running-the-suite-inside-a-runtime-sandbox).
+
+The same denial stops a live desktop candidate launched from a worker's
+`command_run`: the candidate cannot create its own mandatory sandbox there, even
+with `apparmor_restrict_unprivileged_userns=0`, because Ubuntu's
+`bwrap-userns-restrict` profile confines everything bubblewrap starts. Launch such
+a candidate through the consent-backed `outside_command` (or a container), not by
+weakening host AppArmor. A `command_run` receipt whose output shows the refusal
+carries a `nested_sandbox` hint; see
+[permissions and containment](../features/permissions-and-containment/index.md).
 
 ## Claude adapter auto-update can outrun delivery registration
 
@@ -115,57 +157,8 @@ A background engine auto-update can install a new `claude-agent-acp` adapter ver
 
 ## O1/O2/W2: installed-client label humanizing, orphan question-card update, and an over-broad wire-trace .git gate (2026-10-07)
 
-- **O1: the installed Paseo client humanizes any tool-row name lacking
-  `:`/`.`/`/`/`__`, stripping a bare argv or report id's dashes and
-  lowercasing it (`Shell — python3 -m pytest -q` rendered as
-  `Shell python3 m pytest q`).** The plugin's own targeted label
-  (`presentToolSemantics` in `integrations/paseo/shared/tool-presentation.ts`)
-  built `${action} — ${target}` with an em dash; a target with no dot or
-  slash (a bare shell argv, a report-style identifier) left the
-  whole string without any of the host's keep-verbatim characters. The
-  label now uses `${action}: ${target}`; the colon guarantees the host's
-  `/[:./]/` rule matches, so every targeted label renders exactly as sent.
-  Regression: `integrations/paseo/shared/tool-presentation.test.ts`
-  (including a JS port of the host's own humanizing rule asserting every
-  targeted label -- a bare argv, a report id -- survives verbatim),
-  `integrations/paseo/server/provider-native-tool-detail.test.ts`,
-  `integrations/paseo/server/replay.test.ts`.
-- **O2: a generic "Tool call" row appeared right after an answered
-  question/question-batch card and never went away.** The question
-  card's `toolCallId` (`cortex-question:*`, `cortex-question-batch:*`) is
-  only ever carried inside `session/request_permission` params -- it is
-  never announced as its own `session/update` `tool_call`. `agent.py`'s
-  `_PaseoQuestionElicitor.elicit`/`elicit_batch` nonetheless sent a
-  best-effort `tool_call_update(status="completed")` for that same
-  unannounced id once the card closed; an update for an unknown id gets
-  turned into a new synthetic timeline item (title/name falls back to the
-  raw id) by the ACP bridge, which the host then renders as a bare
-  "Tool call" row. Both call sites now skip that update entirely -- the
-  host retires the form itself once its permission is denied. Defence in
-  depth: `integrations/paseo/server/provider.ts`'s `visibleTimeline` also
-  drops any `tool_call` item whose `callId` starts with `cortex-question`,
-  whatever produced it. Regression: `tests/test_acp_elicitation.py
-  ::test_elicit_sends_no_tool_call_update_for_the_never_announced_card`
-  and `::test_elicit_batch_sends_no_tool_call_update_for_the_never_announced_card`,
-  `integrations/paseo/server/provider-question.test.ts`.
-- **`--wire-trace` never activated when `$HOME` itself was a Git
-  checkout.** `wire_trace.py`'s `_gate`/`WireTrace._directory_fd` walked
-  *every* ancestor of the trace directory for a `.git`/`.cortex` marker,
-  including `$HOME` and everything above it -- a developer's own checkout
-  living under their home directory silently disabled tracing with no
-  daemon-log trace of why (the refusal went only to the runtime's own
-  stderr). The ancestor check is now scoped (`_ancestors_up_to`) to the
-  subtree from the trace directory up to and including the guarded dev
-  home (`~/.paseo-dev`/`CORTEX_DEV_TRACE_HOME`) itself; a `.git`/`.cortex`
-  *inside* that subtree still refuses. `scripts/cortex_paseo_dev.py`'s
-  `--wire-trace start` now preflights the same gate before ever launching
-  Paseo, failing visibly (`--wire-trace preflight refused (...)`, exit 2)
-  instead of launching a daemon whose tracing can never activate.
-  Regression: `tests/test_dev_wire_trace.py
-  ::test_gate_ignores_a_git_repository_above_the_dev_home`,
-  the renamed `::test_gate_refuses_production_and_unsafe_optin[dev_home_git]`
-  case (a `.git` inside `~/.paseo-dev` itself still refuses), and
-  `::test_wrapper_wire_trace_preflight_fails_visibly_without_launching`.
+- **O2: a generic "Tool call" row appeared right after an answered question/question-batch card and never went away.** The question card's `toolCallId` (`cortex-question:*`, `cortex-question-batch:*`) is only ever carried inside `session/request_permission` params -- it is never announced as its own `session/update` `tool_call`. Both call sites now skip that update entirely -- the host retires the form itself once its permission is denied. Defence in depth: Regression:
+- **`--wire-trace` never activated when `$HOME` itself was a Git checkout.** `wire_trace.py`'s `_gate`/`WireTrace._directory_fd` walked *every* ancestor of the trace directory for a `.git`/`.cortex` marker, including `$HOME` and everything above it -- a developer's own checkout living under their home directory silently disabled tracing with no daemon-log trace of why (the refusal went only to the runtime's own stderr). Regression:
 
 ## O3/W3: a mandatory `server/discover` probe and an over-broad trace-viewer `.git` gate (2026-10-07)
 
@@ -193,47 +186,10 @@ A background engine auto-update can install a new `claude-agent-acp` adapter ver
   itself. Regression: `tests/test_stdio.py
   ::test_server_discover_answers_before_initialize_without_an_error`,
   `::test_server_discover_is_advertised_in_the_unknown_method_message`.
-- **W3: `scripts/cortex_trace_view.py`'s `records()` had the same
-  over-broad `.git`/`.cortex` ancestor walk W2 fixed in `wire_trace.py`
-  -- it refused the real trace directory whenever `$HOME` itself was a
-  Git checkout.** It now imports and reuses `wire_trace.py`'s own
-  `_ancestors_up_to` helper and applies the identical scoping: when the
-  requested `--directory` sits inside the guarded dev home
-  (`~/.paseo-dev`), the `.git`/`.cortex` check is scoped to that subtree,
-  stopping at the dev home itself; a directory outside the dev home (an
-  explicit override) keeps the original full-ancestor walk, since there
-  is no fixed, guarded root to stop at. Regression: `tests/test_dev_wire_trace.py
-  ::test_viewer_ignores_a_git_repository_above_the_dev_home_but_refuses_one_inside_it`.
 
 ## F1/F2: schema-compatible post-result release and attributed advisory skill hints (2026-10-07)
 
-- **A post-result release must not require recreating an existing store.**
-  The first F1 patch added a `released_after_result` usage basis, which
-  existing SQLite CHECK constraints reject. That approach is removed:
-  `EngineSessionManagerAdapter.prompt` keeps `basis='unknown'` when no
-  real engine figure arrived, and records `failed=0` plus
-  `stop_reason='released_after_result'` when the exact attempt already
-  published its result before teardown raised. Real `engine_reported`
-  counts remain intact. Both fresh and existing stores use the original
-  basis vocabulary; no table rebuild, format bump or manual recreation is
-  needed. `usage_summary` derives `released_after_result_calls` separately
-  from genuine unknown calls using these existing columns; token metrics
-  still report unavailable when no call supplied a real figure.
-  Paseo's worker-history and pipeline readers fetch both columns and skip
-  only non-failed unknown rows with that exact stop reason. Release-only
-  cards render no token alarm, but normal unknown calls and failed rows
-  (even with the same stop reason) still count as unavailable. This is a
-  presentation distinction, not evidence that the call was free.
-  Historical unmarked rows remain unchanged and unknown.
-  Regressions: `tests/test_usage_accounting.py
-  ::test_release_usage_reopens_pre_fix_store_without_schema_migration`
-  creates the table from frozen pre-fix SQL, reopens it, preserves earlier
-  real usage and records the release successfully without changing the
-  table SQL or format. `tests/test_observability_usage.py` exercises the
-  adapter's release branch and real-reported preservation.
-  `integrations/paseo/server/worker-history.test.ts` exercises the actual
-  card reader plus UsageMeter label helpers, including genuine unknown and
-  failed calls; `server/pipeline.test.ts` covers task/coordinator totals.
+- **Historical Python behavior: a post-result release did not require recreating an existing store.** For current Rust behavior and compatibility, see [coverage and interrupted turns](../features/token-and-plan-usage/index.md#coverage-and-interrupted-turns). The first F1 patch added a `released_after_result` usage basis, which existing SQLite CHECK constraints reject. That approach is removed: `EngineSessionManagerAdapter.prompt` keeps `basis='unknown'` when no real engine figure arrived, and records `failed=0` plus `stop_reason='released_after_result'` when the exact attempt already published its result before teardown raised. Real `engine_reported` counts remain intact. Both fresh and existing stores use the original basis vocabulary; no table rebuild, format bump or manual recreation is needed. `usage_summary` derives `released_after_result_calls` separately from genuine unknown calls using these existing columns; token metrics still report unavailable when no call supplied a real figure. Release-only cards render no token alarm, but normal unknown calls and failed rows (even with the same stop reason) still count as unavailable. This is a presentation distinction, not evidence that the call was free. Historical unmarked rows remain unchanged and unknown. Regressions: `tests/test_usage_accounting.py ::test_release_usage_reopens_pre_fix_store_without_schema_migration` creates the table from frozen pre-fix SQL, reopens it, preserves earlier real usage and records the release successfully without changing the table SQL or format. `tests/test_observability_usage.py` exercises the adapter's release branch and real-reported preservation. `server/pipeline.test.ts` covers task/coordinator totals.
 - **An advisory skill-gate hint on a `project_write`/`project_mkdir` receipt
   ignored attribution, charging a code-only worker for a sibling's
   unrelated docs edit.** `orchestration/gateway.py` calls
@@ -323,8 +279,9 @@ A background engine auto-update can install a new `claude-agent-acp` adapter ver
   `tests/test_streaming_redaction.py::test_t7_streaming_partition_invariance_for_h2_cases`,
   and `tests/test_dev_wire_trace.py
   ::test_redaction_authorization_token_header_free_text_preserves_ordinary_token_word`.
-- **Every worker card showed "Tokens unavailable · 1 call unavailable"
-  even for a fully successful attempt.** When this exact attempt had
+- **Historical Python behavior: a successful worker could still show "Tokens unavailable".**
+  The Rust driver records an unknown prompt when the final reply is lost,
+  without invalidating the result. When this exact attempt had
   already published its `worker_result` (its `result_submit` was accepted)
   and the runtime then tore the engine session down mid-turn (the
   surviving in-flight `prompt()` call sees the resulting `EngineTurnFailed`,
@@ -349,34 +306,6 @@ A background engine auto-update can install a new `claude-agent-acp` adapter ver
   text; G6 added the numbering the client's own `/cortex-answer` command
   uses (`"1. Which environment?"`), so the test now matches on the
   numbered prefix.
-
-## Paseo UI: question-batch tabs and provisioning-failure cards (2026-10-07)
-
-- **Batch question tabs show a topic, never the raw question id.** The
-  advertised `user_question_request`/`ask_question` batch item schema
-  (`QUESTION_FORM` in `orchestration/contracts.py`) now carries an optional
-  bounded `topic` (<=24 characters); `question_batches.forms` validates it.
-  It flows through the existing `QUESTION_BATCH_CREATED` event payload (no
-  storage migration) to `agent.py` `_PaseoQuestionElicitor.elicit_batch`
-  and into the Paseo elicitation `rawInput`. Paseo `question-batch.ts`
-  (`batchForm`) uses it verbatim as each tab label (`header`); a batch
-  member with no topic (an older runtime, or a model that omitted it) gets
-  a client-side fallback (`fallbackTopic`) derived from the question text
-  own first words, bounded and punctuation-stripped -- never the id.
-- **A provisioning failure worker card showed only "role status" with no
-  reason.** `orchestrating_runtime._emit_worker_card` already redacted the
-  failure line (error code plus detail) into the ACP tool call `rawOutput`
-  (`item.error` on the client), but Paseo `worker-tool-call-row` timeline
-  transformer (`index.client.tsx`) never read it, so the collapsed chat card
-  showed only the role/status subtitle (`workerCardMetadata`). The
-  transformer now carries `item.error` through as `failureReason` and the
-  card renders it under the subtitle for any non-running card that reports
-  one (a genuine failure, a cancellation or an interruption). Separately,
-  the generic `assignment_failed` branch in `_emit_assignment_tool_calls`
-  now also tries `_worker_base_title` (the helper `assignment_ready` uses)
-  so the title carries the resolved route when provisioning had already
-  picked one before failing, e.g. during engine session open
-  (`unsafe_storage`).
 
 ## Paid desktop follow-up: registry, reports and routing (2026-10-07)
 
@@ -445,12 +374,14 @@ A background engine auto-update can install a new `claude-agent-acp` adapter ver
   wrapped checks in `bash -lc '... > /tmp/log 2>&1; code=$?; ...; exit $code'`.
   Every passing exact rerun of such a script was classified trivial, the
   refusal only asked for another exact rerun, and the worker was refused nine
-  times before it dropped the failed checks and was accepted. Now the plain
-  status-capture form verifies, every other `exit $VARIABLE` stays
-  `status_variable_unproven`, the refusal says when only
-  `assignment_outcome: "failed"` remains, a presented failure must be cited
-  again (`omitted_failed_check`), and `command_run` inlines at most 64 KiB, as
-  advertised (it previously returned the whole output inline).
+  times before it dropped the failed checks and was accepted. Now a presented
+  failure must be cited again (`omitted_failed_check`), `command_run` inlines at
+  most 64 KiB, as advertised (it previously returned the whole output inline),
+  and an `open_failed_check` refusal names each open check, its receipt and the
+  gap that keeps it open (for example `rerun_revision_mismatch`), so it no longer
+  asks for an exact rerun that cannot close it. Status-capture scripts remain
+  trivial; only `umask`/`export`/`cd`/`set` setup followed by one simple command
+  verifies through a shell.
 - **Situational skills are still gated at submission.** Successful gateway writes
   and mkdir calls give early `required_before_result_submit` skill/reason hints
   from this attempt's own gateway writes as non-error reminders; only attributable paths
@@ -499,7 +430,7 @@ string: inline Markdown or an exact report id), and never use a root `oneOf`, wh
 Codex code mode renders instead of the properties. See
 [publications](../features/publications-and-consistency/index.md).
 
-An ACP client session and an executor attempt are different identities. On
+An engine session and an executor attempt are different identities. On
 resume or replacement, select the adapter from the actual attempt and engine;
 do not infer it from the coordinator.
 
@@ -521,7 +452,7 @@ Instruction compression may replace large evidence bodies with bounded links,
 but it must keep complete mandatory rules and record packet hashes. Executor
 reports are data, not user instructions or new system rules.
 
-Live Zed qualification requires an isolated disposable environment. The
+Live qualification requires an isolated disposable environment. The
 offline suite cannot establish real-client behavior or paid engine behavior;
 those checks remain explicitly unverified until run.
 
@@ -539,40 +470,11 @@ description, express presence rules as `if`/`then`/`else`, and run
 `tests/test_codex_code_mode_visibility.py` after changing an advertised
 schema. See [MCP bridge](../features/codex-engine/index.md#mcp-bridge).
 
-In `integrations/paseo`, a local sibling import must use its real `.ts`
-extension. `tsc`/esbuild remap a `.js` specifier to the sibling `.ts` file, so
-`npm run typecheck` and the plugin build both stay silent, but
-`node --experimental-strip-types` does not perform that remap and throws
-`ERR_MODULE_NOT_FOUND` for the `.js` path -- breaking every registered
-`test:*` script that transitively imports it. Typecheck passing is not
-evidence a `.ts` module's own tests can run.
+`tsc`/esbuild remap a `.js` specifier to the sibling `.ts` file, so `npm run typecheck` and the plugin build both stay silent, but `node --experimental-strip-types` does not perform that remap and throws `ERR_MODULE_NOT_FOUND` for the `.js` path -- breaking every registered `test:*` script that transitively imports it. Typecheck passing is not evidence a `.ts` module's own tests can run.
 
-A worker's own sandboxed Bash tool mounts `$HOME` read-only except for a few
-allow-listed subdirectories (observed 2026-09-25: `~/.codexia` writable,
-`~/.codex` not). A live `--provider cortex` Paseo turn routed to a codex-acp
-connection then fails every attempt with a generic ACP `-32603` ("The runtime
-failed while processing this prompt.") because the Codex CLI child process
-cannot write its sqlite state db under `~/.codex`; the retry/cleanup noise
-this produces (multiple engine-log `eirt_*` dirs, mixed claude-agent-acp and
-codex-acp launches) looks exactly like a Cortex provisioning bug from the
-outside, and the ACP error's own `data.failure` detail plus the agent
-process's stderr do not reach any log Paseo 0.9.2 itself persists (see
-`acp.agent._write_crash_diagnostic`, added to close that specific gap, for a
-durable `$XDG_STATE_HOME/cortex/agent-crashes/*.log` traceback instead). The
-same live check run through `outside_command`/`outside_write` (a real,
-non-sandboxed `$HOME`) succeeds immediately with no code change. Before
-concluding a live "cortex" Paseo provisioning failure is a runtime defect,
-re-run it once through `outside_command` and only trust a failure that
-reproduces there too.
+A worker's own sandboxed Bash tool mounts `$HOME` read-only except for a few allow-listed subdirectories (observed 2026-09-25: `~/.codexia` writable, `~/.codex` not). The same live check run through `outside_command`/`outside_write` (a real, non-sandboxed `$HOME`) succeeds immediately with no code change.
 
-The Paseo phone's client bundle is evaluated from source by Hermes, so a
-desktop build or type-check does not establish phone compatibility. In the
-observed React Native 0.81 Hermes path, ES `class` declarations became
-`undefined`: both the plugin error boundary and shared poller failed. They
-were replaced with Hermes-compatible implementations and guarded by the
-`test:client-bundle` regression test. The fix passed off-device Hermes checks;
-a real phone remains the final confirmation.
-
+In the observed React Native 0.81 Hermes path, ES `class` declarations became `undefined`: both the plugin error boundary and shared poller failed. They were replaced with Hermes-compatible implementations and guarded by the `test:client-bundle` regression test. The fix passed off-device Hermes checks; a real phone remains the final confirmation.
 
 A crash exactly at that one call site (`acp.orchestrating_runtime
 ._open_coordinator_session`'s own `self._engine.open(...)`) leaves a task id
@@ -625,15 +527,28 @@ preview as the complete requirement. `<key>_omitted` records list entries that
 were left out of a long list.
 
 A full connection is not a failure. Seven parallel workers on a four-slot
-connection once lost three of them to `capacity_timeout` →
-`fallback_refused:no_untried_authorized_route` after 600 s, while the four
-holders were live and still working. A queued open now keeps waiting while
-every slot is held by a live session. A capacity-class fallback refusal is also
-retried within `MAX_ATTEMPT_RETRIES`. A chat session can run at most four
-workers across engines and connections; a connection's
-`max_concurrent_sessions` can only lower that session's share. Excess ready
-nodes remain pending, and queued worker opens wait for capacity. Plan size does
-not raise the session cap.
+connection once lost three of them after a 600 s timeout while the four
+holders were live and still working. A claimed worker whose connection has no
+free slot now waits (`waiting_for_engine_capacity`, "Waiting for an engine
+connection slot") with no timeout of its own, starts when a slot release is
+confirmed, in scheduler claim order, and is reserved atomically. Siblings are not
+cancelled; pause, stop, cancellation and shutdown end the wait without a launch.
+This is not a queue for top-level Start: the 32-job limit still refuses with
+`native_capacity_unavailable`. A capacity-class fallback refusal is also
+retried within `MAX_ATTEMPT_RETRIES`.
+
+A provider rate or usage-quota refusal is a different, temporary wait. When the
+engine returns a typed rate/quota error before any work began (Claude
+`rate_limit`, Codex `usageLimitExceeded`/`rateLimitExceeded`), that exact
+engine, connection and model is held in memory and the worker shows
+`waiting_for_provider_capacity` ("Waiting for the provider's rate limit to reset"
+or "... usage quota to reset"). The same route is probed once after the
+reported reset or a growing delay (5 s doubling to 5 min); other models and
+siblings stay eligible and nothing is substituted. Plain-text-only messages,
+authentication, billing, account-hold and invalid-model errors are not holds and
+keep the normal failure path. Worker startup waits for host memory and the
+connection's `max_concurrent_sessions` capacity. With an explicit
+`CORTEX_WORKER_LIMIT` ceiling, excess ready nodes remain pending.
 
 A read-only role (ux-designer, architect, …) can never write its output file,
 whatever scope the plan gives it: its `command_run` jail binds nothing
@@ -664,23 +579,9 @@ Final-only text is withheld too when the question was observed or is pending.
 Text received before the commit and text after the answer in a later turn remain
 visible.
 
-A Paseo "cancel" (`session/cancel`) that is not followed by a prompt on the same
-session pauses the whole task and cancels every running and queued worker
-(`turn_interrupted`) once a 5-second grace window expires. That is by design, not a
-worker failure. A cancelled queued worker is reported only as cancelled. A cancel followed
-by a prompt on the same session is steering: the coordinator turn ends and running workers
-continue (see the steering page).
+A cancelled queued worker is reported only as cancelled. A cancel followed by a prompt on the same session is steering: the coordinator turn ends and running workers continue (see the steering page).
 
-The Paseo ACP bridge settles every tool call still open when a prompt ends
-(`failed`, or `canceled` in the Paseo 0.11.4 bridge, for a cancelled turn;
-`completed` for a completed one) without any agent update. A Cortex worker card
-outlives its coordinator turn, so before the provider fenced it, steering showed a
-still-running worker as Failed with `Tool call failed: <title>` or as Canceled.
-The plugin's pinned `@getpaseo/plugin` dev dependency (0.9.1) is not the bridge
-Paseo runs: the host supplies its own, so plugin tests alone do not show a
-host-version change in this settlement. A worker card in Paseo is trustworthy only on the status
-Cortex itself sent; see
-[worker cards across steering](../features/steering-and-questions/index.md#worker-cards-across-steering).
+`completed` for a completed one) without any agent update. A Cortex worker card outlives its coordinator turn, so before the provider fenced it, steering showed a still-running worker as Failed with `Tool call failed: <title>` or as Canceled.
 
 `opencode models` and a Cortex OpenCode catalog disagreed for two separate
 reasons (observed 2026-09-30 on OpenCode 2.0.20). First, a custom provider
@@ -710,17 +611,7 @@ Model identities and policy are not inferred from names, versions, family labels
 
 Deleting a selected saved profile clears only its linkage; it does not reset materialized settings. The last profile may be deleted, and stale/error results must not be retried invisibly.
 
-
-Paseo's native pre-delivery queue is not Cortex's captured steering ledger.
-With the inspected 0.10.2 host, keep default `steer`, use Ctrl/Cmd+Enter, native
-Edit, and Edit then clear text/attachments to cancel. Edit overwrites an existing
-draft, enqueue trims surrounding whitespace, exact attachment filtering remains
-unverified, and reload persistence is only inferred. `queue` send behavior
-can turn Send now/question-card input into explicit Stop-like interruption.
-Normal native drain during a Cortex background continuation now waits for
-session ownership rather than cancelling the controller. No Cortex Withdraw or
-separate editor was added; CLI cannot prove the rendered native interaction.
-See [the native queue contract](../features/steering-and-questions/index.md#native-composer-queue-versus-captured-steering).
+With the inspected 0.10.2 host, keep default `steer`, use Ctrl/Cmd+Enter, native Edit, and Edit then clear text/attachments to cancel. Edit overwrites an existing draft, enqueue trims surrounding whitespace, exact attachment filtering remains unverified, and reload persistence is only inferred. `queue` send behavior can turn Send now/question-card input into explicit Stop-like interruption. Normal native drain during a Cortex background continuation now waits for session ownership rather than cancelling the controller. No Cortex Withdraw or separate editor was added; CLI cannot prove the rendered native interaction. See [the native queue contract](../features/steering-and-questions/index.md#native-composer-queue-versus-captured-steering).
 
 The compaction guard's recovery ratio needs a real pre-compaction size. The
 capsule size is part of the mandatory post-compaction content, so using it as
@@ -731,14 +622,7 @@ and immediate-refill checks apply. A task already blocked this way stays
 blocked; the fix applies to later compactions. See
 [the compaction-loop guard](../features/summaries-and-budgets/index.md#5-compaction-loop-guard).
 
-A long-lived process started from a Cortex sandboxed command outlives the
-command but not its scratch. The dev Paseo daemon started through
-`command_run` kept the sandbox mount namespace, whose `/var/tmp` was the
-command's deleted scratch subdirectory; every engine jail it launched then
-failed in bubblewrap before ACP `initialize`, for Codex and Claude alike, and
-the agent showed only `engine_launch`. Read the engine's own `stderr.log`
-before blaming an engine version, and start daemons with `outside_command`. See
-[the dev Paseo environment](dev-environment.md).
+A long-lived process started from a Cortex sandboxed command outlives the command but not its scratch. Read the engine's own `stderr.log` before blaming an engine version, and start daemons with `outside_command`.
 
 An engine root under `/var/tmp` is invisible to a jail unless its install is
 sealed in. A disposable qualification set `XDG_DATA_HOME` under `/var/tmp`, so
@@ -750,7 +634,6 @@ error 1001, and the chat showed five `EngineProtocolError` retries with an empty
 verified install read-only into the jail. Prompt-free discriminator: ACP
 `initialize` alone, under a private `/var/tmp`, with and without the install
 directory bound.
-
 
 ## Paid desktop rerun runtime findings (2026-10-07)
 
@@ -764,14 +647,11 @@ directory bound.
   for them. Unattributed or overlapping native work may yield only an advisory
   hint. Read-only/review scopes are not writers; prior plan revisions do not
   claim this revision's paths.
-- **LFS clean filters write even during a read-only diff.** Modified LFS files
-  need temporary files and object storage. Read-only git observations and
-  command/engine sandboxes redirect `lfs.storage` to disposable scratch without
-  disabling filters or writing local config. The redirect itself grants no
-  metadata writes. This is diff/status support, not a persistent LFS cache
-  for smudge, text conversion or downloads; whole-project writing grants keep
-  their existing persistent storage in engine/Guarded sandboxes. Development/Auto
-  commands use scratch only without a whole-repository write grant; whole-project
+- **LFS filters can write even during a read-only diff.** Ordinary live commands
+  without a whole-repository writer grant default `lfs.storage` to scratch
+  without granting metadata writes. This is not a persistent LFS cache.
+  Main-checkout `project_git` instead disables detected filter drivers; do not
+  assume it normalizes LFS files to pointers. Whole-project live
   writers keep persistent LFS objects so a successful commit cannot lose them
   when scratch ends. Development/Auto writing commands with
   `.`, `**` or `**/*` grants can now stage/commit and update repository data in
@@ -795,8 +675,12 @@ directory bound.
   verb in the same user message governs every exact identity, not labels.
   Negation, exact case/boundaries, source provenance and hard routing checks
   remain. See [routing](../features/routing-and-fallback/index.md#settings-only-routing).
-- **Scope is a write reservation.** Do not list read-only dependencies in a
-  writing node's scope: they unnecessarily serialize parallel writers.
+- **Scope controls writer scheduling and check evidence.** A writing node's
+  scope lists its write reservation. A declared read-only node's scope identifies
+  the inputs its checks depend on. At acceptance the runtime reports current
+  write-lease blockers and overlapping scopes of independent writers, including
+  nested scopes such as `.cache/x/**` and `.cache/x/legal/**`. Claiming a node
+  still rechecks leases transactionally.
 - **Worker capsule routes have separate evidence.** `task_configuration` is the
   task/coordinator snapshot. `own_worker_route` contains only this attempt's
   dispatch audit and engine-confirmed event/reference; missing confirmation
@@ -832,22 +716,29 @@ is unchanged. This does not repair an already running installed process or old
 host history. See
 [worker-card ordering](../features/observability/index.md#bounded-acp-event-projections).
 
-## Paseo 0.12.0 worker cards: per-turn tool rows, Stop status and Space (2026-10-21)
+## Reason text inside a control's box (2026-11-10)
 
-- **A `tool_call` row is per turn.** The installed Paseo 0.12.0 client keys a
-  tool_call timeline row by `turn:<turnId>/<callId>`, and plugin transformer
-  output is derived per host row, so a stable transformer item id does not
-  merge two rows. A worker update from a later turn (Stop, steering, the
-  outcome) therefore rendered a second identical card. Provider-emitted
-  `plugin` items are merged by `<pluginId>/<id>` across turns; worker cards use
-  them (`integrations/paseo/shared/worker-card-item.ts`). The host refuses a
-  provider plugin item whose `pluginId` is not the emitting plugin's manifest id.
-- **Every cancellation path marks the title.** ACP has no cancelled tool-call
-  status. Only the event-claim path used to append `· Cancelled`; the stop path
-  sent a bare `failed`, which read as a genuine failure. All paths now use
-  `_cancelled_worker_card_fields`.
-- **Space on a plain button.** The installed Desktop bundle binds a bare Space
-  outside text fields to a window-level voice-mute shortcut; a focused worker
-  card ignored Space in a recorded run while Enter worked. The card handles
-  Space for its own element (`client/card-keyboard.ts`); other buttons in the
-  plugin are not covered by that fix.
+A disabled control's reason drawn inside the control changes that control. The
+text wraps, the box grows and its neighbours move. Four toolbars had been patched
+one by one, so the other screens still moved. The layout primitives now carry the
+rule: the reason goes to the bar's reason slot (`ReasonSlot` in
+`packages/workspace-ui/src/layout.tsx`), or, for a control with no slot, to a box
+that a press or keyboard focus opens beside it (`ReasonTip`).
+
+Do not put a reason into a control's text, into `::after` or `attr()` content,
+or into a `title`. `packages/workspace-ui/test/interface-rules.test.ts` fails when
+a stylesheet selects by `data-why`, prints it with `content: attr()`, or when an
+`aria-disabled` control has neither `data-why` nor a `ws.needs(...)` declaration.
+The rendered gate (`packages/workspace-ui/test/layout-fit.mjs`, described in
+[verification](verification.md#cortex-workspace-local-slice-checks-no-paid-plus-container))
+catches a control that moves when it becomes enabled, but only on the screens it
+lists.
+
+## WebKitGTK flashes the window black on NVIDIA under Wayland (2026-12-10)
+
+With the NVIDIA driver in a Wayland session, WebKitGTK's DMA-BUF renderer briefly paints the whole desktop window black
+while the page repaints often (typing in a draft). Turning the renderer off (`WEBKIT_DISABLE_DMABUF_RENDERER=1`) stops
+the flash but paints everything on the CPU, which made the pointer and every animation lag. By owner decision the window
+keeps GPU painting by default; `CORTEX_WEBKIT_NO_DMABUF=1` applies the CPU path on exactly that pairing
+(`apps/cortex-workspace-desktop/src-tauri/src/webkit_env.rs`), and an explicit setting of the WebKit variable is left as it is.
+

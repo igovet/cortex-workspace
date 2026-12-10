@@ -1,0 +1,261 @@
+import { Theme, Typography, Metrics } from "../../tokens.slint";
+import { KitIconButton, KitField, KitAnnouncement } from "../controls/index.slint";
+import { KitViewport } from "viewport.slint";
+
+export enum KitCopyState { idle, copied, manual }
+
+// The copy-ID button of object-id.tsx. When the clipboard write fails, the
+// manual-copy panel opens as a window-level popover anchored to the button
+// (owner-approved native-only deviation from the webview's top-centre panel):
+// it is never clipped by a parent container, opens below the button, flips
+// above it when there is not enough room below, and shifts horizontally so it
+// stays fully inside the window. The window size is part of the window-level
+// integration: the host window inherits KitWindow (or carries a KitViewportTracker),
+// which keeps KitViewport current; viewport-width/-height may still be bound
+// explicitly. A host without that integration is a wiring error, not a fallback: the
+// component reports it through viewport-known and a debug message when the popover
+// opens, and the popover then only opens below the button at its natural size.
+//
+// The popover is never taller than the window allows. When its natural content does
+// not fit (a short window, wrapped or scaled text) the content scrolls inside the
+// panel and opens scrolled to its end, so the selected ID and Close stay visible and
+// reachable; the message above them scrolls into view and is also announced. Focus
+// moving to the field or Close (Tab, Shift+Tab) scrolls that control into view.
+export component KitCopyId inherits Rectangle {
+    in property <string> object-id;
+    in property <string> label: "Copy ID";
+    in property <string> copied-message: "ID copied";
+    in property <string> manual-message: "Clipboard unavailable. Copy the selected ID.";
+    in property <string> close-label: "Close";
+    in property <bool> touch-layout;
+    in property <length> viewport-width: KitViewport.width;
+    in property <length> viewport-height: KitViewport.height;
+    out property <KitCopyState> state: feedback;
+    out property <bool> manual-focused: field-focused;
+    out property <bool> close-focused: close-focus;
+    out property <bool> button-focused: button.has-focus;
+    // False when neither the window-level integration nor an explicit binding
+    // supplies the window size (see above).
+    out property <bool> viewport-known: known-viewport;
+    out property <bool> manual-open: popup.is-open;
+    // Placement of the popover in window coordinates.
+    out property <length> panel-x: placed-x;
+    out property <length> panel-y: placed-y;
+    out property <length> panel-width: placed-width;
+    out property <length> panel-height: placed-height;
+    out property <bool> panel-above: above;
+    // The panel's content is taller than the panel and scrolls inside it.
+    out property <bool> panel-scrolls: natural-height > placed-height;
+    callback write-clipboard(string) -> bool;
+
+    private property <KitCopyState> feedback: KitCopyState.idle;
+    private property <bool> manual-visible: feedback == KitCopyState.manual;
+    private property <bool> field-focused;
+    private property <bool> close-focus;
+    private property <int> focus-request;
+    // .ws-object-id-manual: width min(340px, 100vw - 32px).
+    private property <length> max-panel-width: 340px;
+    private property <length> margin: 8px;
+    // Reported by the popover's own layout once it is instantiated.
+    private property <length> natural-height: 120px;
+    private property <bool> known-viewport: viewport-width > 0px && viewport-height > 0px;
+    private property <length> anchor-x: root.absolute-position.x + button.x;
+    private property <length> anchor-top: root.absolute-position.y + button.y;
+    private property <length> anchor-bottom: anchor-top + button.height;
+    private property <length> placed-width: known-viewport
+        ? max(0px, min(max-panel-width, viewport-width - 2 * margin)) : max-panel-width;
+    private property <length> placed-height: known-viewport
+        ? max(0px, min(natural-height, viewport-height - 2 * margin)) : natural-height;
+    private property <length> room-below: viewport-height - margin - (anchor-bottom + Metrics.control-gap);
+    private property <length> room-above: anchor-top - Metrics.control-gap - margin;
+    private property <bool> above: known-viewport && placed-height > room-below && room-above > room-below;
+    private property <length> placed-x: known-viewport
+        ? max(margin, min(anchor-x, viewport-width - margin - placed-width)) : anchor-x;
+    private property <length> placed-y: !known-viewport ? anchor-bottom + Metrics.control-gap
+        : above ? max(margin, anchor-top - Metrics.control-gap - placed-height)
+        : max(margin, min(anchor-bottom + Metrics.control-gap, viewport-height - margin - placed-height));
+    private property <bool> popup-open: popup.is-open;
+
+    preferred-width: button.preferred-width;
+    preferred-height: button.height;
+
+    public function focus-control() { button.focus-control(); }
+
+    function open-fallback() {
+        if (!known-viewport) {
+            debug("KitCopyId: the window size is unknown; let the host window inherit KitWindow, add a KitViewportTracker or bind viewport-width/-height");
+        }
+        feedback = KitCopyState.manual;
+        if (!popup.is-open) { popup.show(); }
+        // Focus and select inside the popover once it is mounted.
+        focus-request += 1;
+    }
+
+    function dismiss-fallback() {
+        feedback = KitCopyState.idle;
+        field-focused = false;
+        close-focus = false;
+        if (popup.is-open) { popup.close(); }
+        button.focus-control();
+    }
+
+    changed object-id => {
+        let had-manual = feedback == KitCopyState.manual;
+        feedback-timer.stop();
+        feedback = KitCopyState.idle;
+        field-focused = false;
+        close-focus = false;
+        if (popup.is-open) { popup.close(); }
+        if (had-manual && object-id != "") { button.focus-control(); }
+    }
+    // A click outside closes the popover through its close policy.
+    changed popup-open => {
+        if (!popup-open && feedback == KitCopyState.manual) {
+            feedback = KitCopyState.idle;
+            field-focused = false;
+            close-focus = false;
+        }
+    }
+
+    // The trigger keeps its own size at the start; it never stretches across the component.
+    button := KitIconButton {
+        x: 0px;
+        y: 0px;
+        width: self.preferred-width;
+        label: root.label;
+        icon: root.feedback == KitCopyState.copied ? "✓" : "⧉";
+        touch-layout: root.touch-layout;
+        enabled: root.object-id != "";
+        activated => {
+            feedback-timer.stop();
+            if (root.write-clipboard(root.object-id)) {
+                if (popup.is-open) { popup.close(); }
+                root.feedback = KitCopyState.copied;
+                feedback-timer.start();
+            } else {
+                root.open-fallback();
+            }
+        }
+    }
+    feedback-timer := Timer {
+        interval: 1600ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.feedback = KitCopyState.idle;
+        }
+    }
+    KitAnnouncement {
+        message: root.feedback == KitCopyState.copied ? root.copied-message : "";
+    }
+    KitAnnouncement {
+        message: root.feedback == KitCopyState.manual ? root.manual-message : "";
+    }
+
+    // The manual-copy panel of object-id.tsx/.ws-object-id-manual: raised surface, 1 px line,
+    // 8 px radius, 12 px padding, the message over the selected field (6 px), then Close (8 px).
+    // Popup coordinates are relative to this component; the placement is computed in window
+    // coordinates above.
+    popup := PopupWindow {
+        x: root.placed-x - root.absolute-position.x;
+        y: root.placed-y - root.absolute-position.y;
+        width: root.placed-width;
+        height: root.placed-height;
+        close-policy: close-on-click-outside;
+
+        manual-scope := FocusScope {
+            focus-on-click: false;
+            focus-on-tab-navigation: false;
+            property <int> request: root.focus-request;
+            property <length> content-height: manual.preferred-height;
+            init => { root.natural-height = self.content-height; }
+            changed content-height => { root.natural-height = self.content-height; }
+            changed request => {
+                field.focus-control();
+                field.select-all();
+                body.content-y = min(0px, body.height - body.content-height);
+            }
+            // Scroll the body so a control between top and bottom (body content
+            // coordinates) is fully visible.
+            function reveal(top: length, bottom: length) {
+                if (top < -body.content-y) {
+                    body.content-y = -top;
+                } else if (bottom > body.height - body.content-y) {
+                    body.content-y = min(0px, body.height - bottom);
+                }
+            }
+            capture-key-pressed(event) => {
+                if (event.text == Key.Escape) { root.dismiss-fallback(); return accept; }
+                return reject;
+            }
+            panel := Rectangle {
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.line;
+                border-radius: Metrics.menu-radius;
+                accessible-role: groupbox;
+                accessible-label: root.manual-message;
+                clip: true;
+                // Keep presses on the panel from reaching anything below it.
+                TouchArea { accessible-role: none; }
+                // Scrolls only when the content is taller than the panel. It opens at
+                // the end so the field and Close are in view; a mouse drag keeps
+                // selecting text in the field, the wheel and touch scroll.
+                body := Flickable {
+                    width: parent.width;
+                    height: parent.height;
+                    content-width: self.width;
+                    content-height: manual.preferred-height;
+                    content-y: min(0px, self.height - self.content-height);
+                    interactive: self.content-height > self.height;
+                    mouse-drag-pan-enabled: false;
+                manual := VerticalLayout {
+                    width: body.width;
+                    height: self.preferred-height;
+                    padding: 12px;
+                    spacing: 8px;
+                    id-group := VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.manual-message;
+                            color: Theme.text;
+                            font-family: Typography.ui-family;
+                            font-size: Typography.ui-size;
+                            wrap: word-wrap;
+                            accessible-role: none;
+                        }
+                        field := KitField {
+                            text: root.object-id;
+                            label: root.manual-message;
+                            read-only: true;
+                            mono: true;
+                            touch-layout: root.touch-layout;
+                            changed has-focus => {
+                                root.field-focused = self.has-focus;
+                                if (self.has-focus) {
+                                    manual-scope.reveal(id-group.y + self.y, id-group.y + self.y + self.height);
+                                }
+                            }
+                        }
+                    }
+                    close-row := HorizontalLayout {
+                        alignment: start;
+                        close-button := KitIconButton {
+                            label: root.close-label;
+                            icon: "×";
+                            touch-layout: root.touch-layout;
+                            activated => { root.dismiss-fallback(); }
+                            changed has-focus => {
+                                root.close-focus = self.has-focus;
+                                if (self.has-focus) {
+                                    manual-scope.reveal(close-row.y, close-row.y + close-row.height);
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+    }
+}

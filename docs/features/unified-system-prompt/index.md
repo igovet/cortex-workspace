@@ -1,511 +1,276 @@
 # Unified system prompt
 
-> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed.
+> Status: current. Every statement below was checked against the Rust source
+> paths it cites. Earlier environment switches, prompt editions and adapter
+> metadata fields no longer exist in the Rust runtime and are not described.
 
+Every native engine session (coordinator, writing worker, read-only worker,
+senior consultant) is given one Cortex-owned instruction text. The host assembles
+the text when the session starts and hands it to the engine through an
+engine-specific channel: Claude and Codex receive it as their system or base
+instructions, while OpenCode task turns receive it as a prefix of the user prompt
+(Cortex does not set or prove replacement of OpenCode's own base prompt). Per-turn material
+(recovery capsule, assignment brief, attachments, project skills) travels as user
+input, not as system instructions.
 
-The writing-worker prompt in both editions distinguishes recognized
-missing/incomplete/stale file-read preconditions from access refusals. It directs
-a current same-channel read and a rebuilt valid edit under existing authority,
-without an owner question or extra approval; actual channel, role, scope and
-policy denials remain non-bypassable. Coordinator, read-only and consultant
-prompts edit no files, so they omit that recovery sentence; the shared tool
-discipline states it only for roles that edit files, and writer recovery
-capsules carry the same distinction.
-This is guidance, not deterministic model obedience or a permission grant. See
-[read-precondition recovery](../permissions-and-containment/index.md#read-precondition-recovery).
+## Parts, in order
 
-The unified Cortex base prompt is enabled by default. Set
-`CORTEX_UNIFIED_BASE_PROMPT=0` in the environment before starting Cortex to
-disable it for newly created session metadata. This restores the engines'
-pre-existing native base-prompt path; it does not roll back unrelated runtime
-optimizations or routing changes. After sent session metadata is recorded, Cortex best-effort records a secret-free
-`base_prompt` observability event; the diagnostics summary counts observed
-`unified`, `native` and `unknown` modes, per engine as well as overall
-(`counts`/`counts_by_engine` in `observability.metrics._base_prompt`). `native`
-means the session's engine kept its own native system-prompt/instructions
-channel and Cortex's text was appended alongside it; `unified` means that
-native channel was replaced outright by Cortex's own base-prompt text; this is
-the same per-engine classification `delegation.live_adapters.base_prompt_mode`
-already derives from the sent session metadata, not a separate one. When the sent metadata carries the
-unified prompt, the event also records which [edition](#editions) it was, read
-back from the sent text (`sent_prompt_edition`), and the summary counts events
-per edition; a native-mode session records no edition. Event recording can fail without
-blocking session delivery, so absence is not evidence of a mode. It does not
-record prompt text or the environment variable values. The switch changes prompt construction, not permissions or
-runtime authority. Real-model behavior with the unified prompt has not been
-compared in a paid live qualification, so any quality improvement remains
-unverified.
+The final text for a session is built in
+`crates/workspace-service/src/native_sessions.rs` (the admission step calls
+`native_instructions::compose`, then the session start appends the route text).
 
-The same event also carries, when non-empty, `unresolved_catalog_count` and
-`unresolved_catalog_ids`: the situational/catalog `read_skill` entries this
-session's role names that would currently fail to load, from
-`portable.instruction_bundle.catalog_resolution_gaps`. A situational skill is
-never loaded eagerly -- a model reads one only once its own stated trigger
-arises -- so a broken entry here never blocked and never blocks that session;
-it is recorded only as a count and a list of catalog ids, never raw skill
-text. This is the advisory counterpart to `portable.roles.composed_
-instructions`'s required-inlined-skill guard, which does block session start
-when one of the always-included skills fails to load or is empty. The same
-resolution is also recorded on the underlying `InstructionBundle` itself (the
-`unresolved_catalog_entries` field, populated by both `build_instruction_
-bundle` and `capture_instruction_bundle`), alongside the already-existing role
-id/kind, source manifest and assembled-text identity fields; it is excluded
-from the bundle's `assembled_sha256`/identity the same way `observed_engine_
-version` already is, since both describe live install-time state rather than
-the intended instructions.
+1. **Role body, inlined skills and situational catalogue** (generated data, one
+   entry per profile). The profile `body` is the role's `SKILL.md` with its
+   frontmatter and `cortex:native` blocks removed, followed by
+   `## Skills already included` (the always-included skills in full) and
+   `## Skills, and when to read one` (an `id -- trigger` list of situational
+   skills read on demand with Cortex MCP `read_skill`). Always included:
+   coordinator — `editorial-self-check`, `tool-discipline`, `content-safety`, `coordinator-communication`;
+   worker — `editorial-self-check`, `tool-discipline`, `tool-discipline-worker`, `content-safety`,
+   `report-publication`, `code-and-evidence`; the consultant skips the ones in
+   `CONSULTANT_EXCLUDED_NAMED`. Source: `crates/cortex-xtask/src/instructions.rs`
+   (`composed_instructions`, `INLINED_COORDINATOR`, `INLINED_WORKER`,
+   `SKILL_TRIGGERS`).
+2. **Claude tool-calls-only rule** (`TOOL_CALLS_ONLY` and
+   `TOOL_CALLS_ONLY_AGAIN` in `native_instructions.rs`): for delegated Claude
+   execution workers and reviewers the rule is the first text of the prompt,
+   before the role body, and a short restatement is its last text, after every
+   later part (`native_instructions::append` keeps later parts in front of it).
+   While work remains, every response is tool calls only: no plan, next-step
+   announcement, progress update, status note, finding, summary or
+   acknowledgement as assistant text before, between or after tool calls.
+   Findings, decisions, assumptions and the report go into tool arguments
+   (`result_submit` or an owned report draft); a genuine owner question goes
+   through `ask_question`; the only text allowed right before a call is the
+   detail that tool's schema description asks for. Instructions elsewhere to explain, state or
+   report mean the content of those arguments. After the final tool call the
+   turn ends without text or with one short sentence. The shared worker
+   communication section no longer lists "progress" as worker text. The
+   coordinator, senior consultant, Codex sessions and OpenCode sessions do not
+   receive this rule. It is an instruction to the model, not enforcement or
+   output filtering: the installed Claude Agent SDK 0.3.323 (Claude Code
+   2.1.323) offers no option that stops assistant text, and any interim text
+   Claude still generates is recorded in worker activity and never hidden. The
+   Claude Code preset is not involved: the Cortex text is sent as a plain
+   `_meta.systemPrompt` string, which replaces the preset and its "short updates
+   between tool calls" guidance (see [Delivery per engine](#delivery-per-engine)).
+3. **Native capability boundary** (`compose` in `native_instructions.rs`): a fixed
+   paragraph saying only the tools advertised on the channel are available, a
+   paragraph that names the Cortex discovery tool and says how to treat external
+   MCP tools, and a one-line hint about splitting large edits after a JSON parse
+   error. The discovery tool is named `mcp__cortex__tools_discover` for Claude and
+   `tools_discover` for the other engines.
+4. **Codex tool cheat sheet** (Codex only): `# Cortex tool cheat sheet (code
+   mode)`, rendered mechanically from the channel's served tool schemas
+   (`schema::catalogue` in `crates/cortex-engine/src/schema.rs`, filtered by
+   `native_instructions::supports`). Required and optional fields, enums and the
+   first schema example come from the schema; priority tools come first; the
+   section is capped at 8,000 bytes, after which a line points to
+   `tools_discover`. Claude sessions never receive it.
+5. **Mode additions** (`native_sessions.rs`): a coordinator always gets
+   `lifecycle::automatic::COORDINATOR_NOTE`, plus a sentence about project file
+   tools when the task is Automatic; an Automatic execution worker gets the
+   "Automatic sprint" note about attributable write receipts. A closing
+   Claude tool-calls-only rule stays after these and the route text.
+6. **Route text** (`route.instructions`): the route's instruction string from
+   `native_routes.rs`. Worker instructions keep authored communication, briefs,
+   questions and reports in English. The coordinator-only communication skill
+   explains how to write concise owner-facing prose from the evidence.
 
-By default, every Cortex engine session, coordinator or worker, on Codex or
-Claude, starts from one Cortex-owned base prompt instead of the engine's own.
-When the switch above disables it, each adapter uses its documented native
-base-prompt path. The unified text lives in
-`src/cortex_runtime/engine/unified_system_prompt.py` (`cortex_system_prompt`),
-and `delegation.live_adapters._session_new_meta_for` selects the mode when
-building session metadata.
+**Per-turn chat language.** Every native coordinator prompt carries the current
+selection. This includes answer continuations in a reused process, replanning,
+reconciliation, recovery, and live steering. English or Russian is used for
+coordinator-authored prose in the feed: messages, questions and choices,
+result clarifications, final answers and verification limits. Automatic uses
+the original request's language. The next prompt picks up setting changes.
+Outside that feed, all authored material is in English, including reports,
+sprint deliverables and requests to workers or consultants. The coordinator
+corrects a publication-language refusal without asking the owner to approve
+English. Exact command arguments, paths, identifiers, source quotations and
+requested project artifact languages are preserved. The runtime checks for
+obvious mismatches; it does not automatically translate or certify arbitrary
+natural-language output. Clearly mismatched streamed chat prose gets one
+runtime correction prompt, `Cortex chat-language correction.`, in the same
+coordinator session. The coordinator restates the prose in the selected
+language, and the prompt is never shown to the owner.
 
-## Editions
+The Rust host does **not** add an attached-MCP-servers section, a
+worker-capability summary or an environment section to the system text. External
+MCP servers are attached at session start (`native_mcp.rs`) and the engine
+discovers their tools through `tools/list`.
 
-Two editions of the unified prompt exist; both carry the same rules and the
-same role-specific variants (coordinator, writing worker, read-only worker,
-consultant).
+## Sent as user input instead
 
-- **Edition 1** is the default and the text described in the rest of this page.
-- **Edition 2** is selected only when `CORTEX_UNIFIED_PROMPT_EDITION=2` is set
-  in the environment before starting Cortex. Unset or any other value keeps
-  edition 1. Like `CORTEX_UNIFIED_BASE_PROMPT`, it is process-scoped and
-  affects newly created sessions only; it has no effect when the unified prompt
-  is disabled. `cortex_system_prompt` also accepts an explicit `edition`
-  argument.
+`SessionDriver::prompt` (`native_sessions.rs`) builds each turn as
+`<project skills section>\n\n<recovery capsule>\n\n<assignment brief or user text>`:
 
-Edition 2 keeps the role introduction, the project-skills list and the
-environment section unchanged and reorders everything between them into:
+- **Project skills section** (`## Project skills`, `native_skills.rs::section`),
+  only for channels served `project_read` (not the consultant); see
+  [Project skills](#project-skills).
+- **Recovery capsule** (`cortex_core::recovery_context::delivery_tx`): sent in
+  full until delivery is confirmed in the current context generation (a
+  `delivery_confirmed` or `continuation_observed` receipt). Only after that
+  confirmation is a short `read_capsule` reference used; a capsule that was merely
+  transmitted, for example in an interrupted first turn, is sent in full again.
+  See [context generations](../context-generations/index.md#delivery-ledger).
+- **Assignment brief or user text.** Stored attachments are not embedded in the
+  brief: `native_attachments.rs` appends separate prompt blocks or markers whose
+  form (body or marker) depends on the engine's attachment capabilities and on
+  prior delivery. Coordinator turns may also carry sprint dependency context and a
+  skill-proposal planning instruction (`native_runtime.rs`).
 
-1. **How to work**: carry the assignment to a complete result (the coordinator
-   brings the task to a verified result through plans and the final synthesis,
-   and the runtime decides completion); make routine choices yourself and record the assumption
-   in the report; ask the user, request access or request a re-plan only when
-   the goal cannot be reached without it. It also holds the runtime-ownership,
-   project-rules-file and context-compaction rules.
-2. **Checks**: for a writing worker, run the checks that exercise the change;
-   on a failure, fix the cause and rerun the same command, so the final run is
-   the result and the history goes in the report. Read-only workers, the
-   coordinator and the consultant get their edition-1 evidence rules here.
-3. **Writing for your reader**: lead with the outcome in plain words, then what
-   it means and what is needed next; no internal ids, codes, route names or
-   receipts in what the reader sees unless asked (a worker keeps exact commands
-   and receipts in its report evidence and result fields); describe checks by
-   their consequence. Workers stay silent between tool calls; coordinators keep
-   progress updates to one short, plain line and lead final answers with the result.
-4. **Hard limits**: one list covering scope, refused calls, destructive and
-   outward-facing actions, other people's changes, unobserved results, secrets,
-   untrusted content, subagents, memory and attribution, and the security-help
-   policy. Its lead says that the runtime enforces its own permissions and
-   refusals and that the other limits depend on the model.
-5. **Tools and evidence**: the Cortex tool, schema, native-tool, command and
-   `read_skill` mechanics, then the finding-code (or, for the consultant,
-   working-material) subsection. Tool argument contracts stay in the advertised
-   schemas.
+The startup catalogue is captured from the bound execution checkout before the
+engine starts and included beginning with the first prompt. Later turns reuse
+the same catalogue (`native_sessions.rs`).
 
-Every edition-1 rule sentence is present verbatim in edition 2 except four
-deliberate rewordings, which `tests/test_unified_system_prompt.py` lists and
-checks: the length rule ("at a length that fits the work" instead of
-"concisely"), the outcome-first rule, the missing-information rule (ask only
-when the gap would materially change the result, otherwise proceed on a stated
-assumption) and the writing-worker check rule. Edition 2 duplicates some of the
-substance of the inlined `tool-discipline`, `code-and-evidence` and
-`report-publication` skills and the shared worker protocol; those are
-unchanged.
+Each prompt records digests, never text, of the instruction bundle, capsule,
+brief and served tool catalogue (`recovery_context::record_delivery_tx`).
 
-Rendered on Linux with no working directory or project skills, edition 1 is
-5,481 to 7,788 characters and edition 2 is 6,178 to 8,821, depending on role and
-native-tool policy. The code-mode variants are 6,069 to 8,240 and 6,797 to 9,304
-respectively (measured with `cortex_system_prompt` on 2026-10-23). Existing size ceilings are
-unchanged: edition 1 is checked in `tests/test_prompt_drift.py`; for
-edition 2 they are in `tests/test_first_prompt_size_and_dedup.py`. Real-model
-behavior with edition 2 has not been observed in a paid live check.
+## Delivery per engine
 
-## Working economy and code mode
+| Engine | Channel | Source |
+| --- | --- | --- |
+| Claude | `systemPrompt` in the session `_meta`, a plain string that replaces the Claude Code preset, next to `native_engine_policy::claude_session_meta()` | `native_sessions.rs` |
+| Codex | a private `model-instructions.md` (mode 0600, created without following links in the broker directory) referenced by `model_instructions_file` inside `CODEX_CONFIG`; replaces Codex base instructions | `cortex-engine/src/broker.rs` (`write_model_instructions`), `cortex-engine/src/engine.rs` (`launch_with_model_instructions`), checked in `native_codex_runtime.rs` |
+| OpenCode | on the native task path no system channel is set: the instruction text is prepended to the user prompt of every turn. Cortex does not install an agent prompt there, so it neither replaces nor proves replacement of OpenCode's base prompt | `native_sessions.rs` (`SessionDriver::prompt`), `native_routes.rs` |
 
-Both editions give every engine and role the same working-economy rules:
+OpenCode also has a launch-time agent prompt, but it belongs to the separate
+catalog-read process (`machine/config_opencode.rs`), not to task sessions.
 
-- act once you know enough for the next step; do not re-read a file, report
-  page or skill already read in the session unless it may have changed, and do
-  not repeat a call that already succeeded;
-- a conditional skill's trigger matches when the next action is the one it
-  names, not when the skill's topic merely looks related; reading a matching
-  skill stays part of the work, once per session and again only after a
-  compaction;
-- compaction does not end the work: continue from the summarized state without
-  redoing completed steps, and recover from the runtime only an exact
-  assignment detail or evidence the summary lacks;
-- no approval steps, warnings or checklists for hypothetical risks (the
-  authorization rules themselves are unchanged);
-- routine choices are made and recorded rather than asked about, and the
-  coordinator orients only as far as the plan needs, reconciling worker reports
-  instead of repeating their work;
-- a writing worker widens testing only when new changes, failures or doubts
-  justify it, and adds no tests for low-impact, reversible changes or tests that
-  only restate the implementation.
+Short-text generation and side-chat sessions (`short_text_engine.rs`) are separate
+and receive no task-role instructions. Human-facing short text and side-chat
+answers append the canonical `skills/editorial-self-check/SKILL.md` body to their
+own instructions, delivered through Claude `systemPrompt` or the Codex instruction
+file. Machine-oriented question translation retains its separate instruction.
+Delivery is guidance, not proof that a model complies or an editorial acceptance gate.
 
-Codex's own base prompt states these and Claude kept to them without being
-told; once Cortex replaced the Codex prompt, Codex sessions did not. Retained
-project-local stores read on 2026-10-22 showed, on the same seeded tasks,
-1.9 times as many tool calls for Codex as for Claude (10.6 against 5.5 per
-attempt), and over all current-prompt attempts 3.9 times the skill reads per
-attempt, 121 `context-compaction` skill reads against 19 observed compactions,
-and Codex coordinators reading 3.5 times the reports. The same Codex failed-call
-rate (2.6% against Claude's 3.4%) shows argument guessing was not the main cost.
-Whether these rules reduce live Codex actions has not been observed in a paid
-live check.
+## Roles
 
-Codex sessions render with `code_mode=True`, which swaps three tool lines and
-changes nothing else. Code mode lists each nested tool by name and description,
-and its `ALL_TOOLS` array returns only those two fields; in 150 retained Codex
-rollouts 10% of `exec` calls only queried it, 57% carried at most one tool call
-and 9% used `Promise.all`. The code-mode lines therefore say not to query
-`ALL_TOOLS` for a listed tool, to take Cortex arguments from the
-[tool cheat sheet](../codex-engine/index.md#mcp-bridge) and correct a failed
-validation once from the error, and to put independent calls in one `exec` with
-`await Promise.allSettled([...])`; the generic "read the full schema first" and
-tool-search lines are omitted. Because the cheat sheet shows field names, types
-and enums but not bounds or `if`/`then` conditions, the code-mode line adds that
-a session fetches one tool's exact record with `tools_discover`, when offered,
-only when such a constraint matters. The inlined `tool-discipline` skill states
-the same code-mode rule, so it no longer tells Codex to read every schema first.
-Claude and OpenCode prompts never contain these code-mode lines.
+The role and stage come from the authenticated channel, not from an engine
+request. `compose(name, stage, engine)` picks the profile (`orchestrator` for the
+coordinator, a `worker-*` id otherwise) and filters the served tool list.
 
-## Why
+- **Coordinator** — `orchestrator` body and coordinator inlined skills.
+  The shared `editorial-self-check` is inlined for coordinators and workers:
+  it guides prose drafting and review, not authorship detection or acceptance.
+- **Writing worker** — worker body and the worker inlined skills
+  (`INLINED_WORKER`). The mutation-only skills `skill-authoring` and
+  `knowledge-harvest` are not inlined: eligible writing profiles see their
+  triggers in the situational list and call `read_skill` when applicable.
+- **Read-only worker** — the same inlined skills; the read-only filter removes the
+  mutation-only skills from the available and advertised set, so `read_skill`
+  refuses them for these profiles (the `READ_ONLY` list in `instructions.rs`).
+- **Senior consultant** (`worker-senior-consultant`) — a worker variant limited
+  to the supplied packet; no project-source or code-index tools and no project
+  skills section.
 
-Each engine's native base prompt is written for its own product:
+The tools a role may call, and so the cheat-sheet content, come from
+`schema::catalogue(role, profile, stage)`; `result_submit` is served only for the
+execution and review stages.
 
-- Claude Code's preset covers terminal markdown output, native skills invoked
-  as `/name` through its `Skill` tool, a file memory under the Claude config
-  directory, commit and pull-request attribution, and preferring its own file
-  tools over the shell.
-- Codex's base prompt covers `commentary`/`final` channels, its own skill
-  catalog read from `SKILL.md` files, visualizations, and "do not add or run
-  tests unless the user asks".
+## Project skills
 
-Cortex sessions are neither product. With the native prompts in place, the same
-role instructions produced different behavior: observed Codex workers read the
-Cortex skills and used the code index, while Claude workers mostly did not, and
-parts of both native prompts contradicted the runtime contract.
+The project skill directories are `.agents/skills`, `.claude/skills` and
+`.codex/skills` below the current execution checkout, looked up in that order
+(`PROJECT_SKILL_DIRECTORIES`). A project skill is a regular, single-link
+`<dir>/<name>/SKILL.md` of at most 65,536 bytes of UTF-8 text. Cortex never
+follows symbolic links, and user-level skill directories are neither listed nor
+read.
 
-## What the prompt says
+For a managed Claude task, native `Glob` and `Grep` requests pass through the
+permission broker. The broker allows ordinary checkout searches and refuses
+declared skill-discovery searches both inside and outside the checkout. A direct
+read or text search of a named skill file follows the ordinary permission
+policy. The bound catalogue and `read_skill` provide the available project and
+bundled skill instructions. Codex uses the same catalogue without a native file
+search tool.
 
-The unified base prompt composes four distinct role blocks over shared authority
-and safety rules: coordinator, writing worker, read-only worker and consultant. Worker selection uses the runtime `READ_ONLY`
-contract, tested for exact equality with `profiles.json` access classes, with
-consultant aliases resolved separately. Coordinators receive no file-edit or
-worker command-receipt obligations; read-only workers receive only non-mutating
-check guidance; consultants evaluate the packet and retained reports.
+The section lists the first 64 skills by name, path and description and is marked as
+project content that grants no tool access, scope or permission. The first
+directory wins for a duplicated name. Other paths with the same name remain selectable
+by their published paths. A skill whose name equals a bundled Cortex
+id is listed by path only. The description is the top-level `description`
+frontmatter value (plain, quoted or block form), read from the first 16 KiB and
+capped at 300 characters by a bounded frontmatter reader. An empty catalogue
+says project skills are unavailable for the session. Larger catalogues provide
+a session-bound cursor for `list_project_skills`, which returns up to 64 captured
+entries and the next cursor without reading the filesystem. The model selects
+only from published entries and asks a focused question if the requested skill
+or the intent to use or create a skill is ambiguous. Explicit selection of a
+bundled skill remains subject to the role's bundled catalogue.
 
-The prompt names only the tools each role is offered. The attached-server section for
-a read-only worker lists only the read-only tools that its external proxy will accept,
-so it omits index-writing tools such as `index_repository`. A server whose configured
-grant path is missing is not advertised at all; its absence is logged as an
-`external_mcp_server_path_missing` diagnostic. The base prompt's worked example of the
-`read_skill` convention is chosen per role, and names only a skill that role can load.
-The "ask through the question tool" line is per role: the consultant has no question
-tool, so it records a missing fact in its report as a limitation and asks the user
-nothing.
+Cortex MCP `read_skill` reads a bundled Cortex id allowed for the channel's
+profile, or a project skill by name, directory (`.agents/skills/<name>`) or file
+(`.agents/skills/<name>/SKILL.md`), relative to the project or as an absolute
+path inside it. Cortex ids win over project names. Project skill paths follow the
+same rules as `project_read`; a reply carries `source: "project"`, the path,
+SHA-256 and size. An unreadable skill is an ordinary tool error with a `code`:
+`skill_unknown`, `skill_not_for_role`, `project_skill_path_refused`,
+`project_skill_outside_project`, `project_skill_location_unrecognised`,
+`project_skill_missing`, `project_skill_symlink_refused`,
+`project_skill_not_regular`, `project_skill_too_large`,
+`project_skill_unreadable`, `project_skill_not_text`, `project_skill_unlisted`,
+`project_skill_changed`,
+`project_skills_unavailable` or `invalid_arguments`. Source:
+`crates/workspace-service/src/native_skills.rs`. See also
+[skill management](../skill-management/index.md).
 
-Native-tool guidance is emitted only when the launch adapter enables those
-tools: Claude's gateway-alternative policy disables native shell/file/search
-and omits that guidance, while Codex and OpenCode retain it (`native_tools=True`
-in `delegation.live_adapters._session_new_meta_for`). For Codex this is still
-accurate, not stale: `shell_tool` and `view_image` are now forced off for
-every Cortex-launched Codex session (the per-process launcher and the
-verified private adapter's session-config patch both set them, verified
-against the installed Codex CLI 0.154.0's `features list`), but native
-`apply_patch` remains Codex's own file-edit tool with no supported off switch,
-so the generic native-tool caveat (local workspace aid, never a report or a
-result) still applies to it. A separate `unified_exec` feature was found to
-have no supported off switch either (neither `-c features.unified_exec=false`
-nor `--disable unified_exec` changed its reported `true` state against the
-installed binary); whether it still offers Codex a residual native exec/read
-path once `shell_tool` is off is not established without a live qualification
-check. This changes prompt construction, not tool authority, sandbox
-permissions or routing. The consultant's prohibition on using remaining
-native tools appears only where those tools remain enabled. Consultant route
-selection follows normal policy; the same `apply_patch`/`unified_exec`
-limitation above applies to a Codex consultant session. Defaults on the standalone renderer preserve
-ordinary writing-worker callers; runtime launch seams supply the actual policy.
+## Where each source lives
 
-In edition 1: a role-specific introduction (coordinator or worker), then sections on
-authority, tools, Cortex skills, finding code, changing the project, evidence,
-safety, communication and context, then the project's own skills, and finally
-a runtime-generated environment section (working directory, whether it is a Git
-repository, platform, UTC date). The prompt names no engine or product. Tool
-argument contracts stay in each tool's advertised schema; role duties stay in
-the role instructions that follow the prompt. The authority section ranks project
-rules files below runtime scope, permissions and lifecycle, and the same
-precedence covers anything the host engine adds, whatever its framing (see
-[What each engine still adds](#what-each-engine-still-adds)). The skills
-section points to the project and user skills list only when that list is
-rendered. Refusal routing is role-aware:
-workers use `access_request` first for additional project paths and the question
-tool for decisions reserved to the user; scope/replan requests are for changes
-to the plan itself. Coordinators plan refused work for a worker, ask the user
-when only the user can decide, or report a blocker. These prompt directions do
-not change tool authority or make a refused operation available.
+| What | Path |
+| --- | --- |
+| Coordinator and shared skill sources | `skills/<id>/SKILL.md`; coordinator references in `skills/orchestrator/references/` |
+| Worker skill sources (generated) | `skills/worker-*/SKILL.md` and `skills/worker-general/references/`, rendered from `agent-sources/*.md` by `crates/cortex-xtask/src/profiles.rs` |
+| Generated instruction data | `crates/workspace-service/schema/instructions.json` (`version`, `profiles`, `skills`), embedded with `include_str!` |
+| Generator | `crates/cortex-xtask/src/instructions.rs` |
+| Runtime assembly and bundled `read_skill` | `crates/workspace-service/src/native_instructions.rs` |
+| Tool schemas and descriptions (edit here) | `crates/cortex-engine/schema/tools.json`; `schema.rs` embeds it and builds `schema::catalogue` |
+| Worker profile inputs | `agent-sources/profiles.json`, the protocol and verification fragments (`agent-sources/worker-protocol.md`, `consultant-protocol.md`, `verification-*.md`) and `agent-sources/references/` |
+| Session start, delivery, per-turn prompt | `crates/workspace-service/src/native_sessions.rs`, `native_runtime.rs` |
+| Codex instruction file | `crates/cortex-engine/src/broker.rs`, `engine.rs`; `native_codex_runtime.rs` |
+| Short-text sessions | `crates/workspace-service/src/short_text_engine.rs` |
+| Project skills | `crates/workspace-service/src/native_skills.rs` |
 
-Both engines' native skill catalogs are switched off, so Cortex lists the
-skills either engine would have found by itself, for every engine. Where each
-engine looks was observed on 2026-09-28 with a probe skill in every candidate
-directory and each installed engine pointed at a local stub endpoint:
+## How to change it
 
-| Directory | Claude Code 0.81.2 | Codex CLI 0.155.1 |
-|---|---|---|
-| `<project>/.claude/skills` | read | not read |
-| `<project>/.agents/skills` | not read | read |
-| `<project>/.codex/skills` | not read | read |
-| `~/.claude/skills` | read | not read |
-| `~/.agents/skills` | not read | read |
-| `$CODEX_HOME/skills` (default `~/.codex/skills`) | not read | read |
-| `<project>/skills`, nested project directories | not read | not read |
+1. Edit the source, never the generated data: role text in `skills/<id>/SKILL.md`
+   (worker roles in `agent-sources/*.md`); which skills are inlined, situational
+   or role-restricted in the constants of
+   `crates/cortex-xtask/src/instructions.rs`; runtime-appended text in
+   `native_instructions.rs`, `native_sessions.rs` or `native_runtime.rs`; tool
+   schemas and descriptions in `crates/cortex-engine/schema/tools.json` (the
+   Rust `schema.rs` only loads and filters it). Worker skills are rendered from
+   `agent-sources/profiles.json`, the protocol and verification fragments and
+   `agent-sources/references/`, not from the `skills/worker-*` output.
+2. Regenerate: `scripts/cortex-xtask.sh profiles write` (worker skills), then
+   `scripts/cortex-xtask.sh generate-instructions write` (`instructions.json`).
+   `generate-contract` is a separate command for the Workspace wire contract and
+   is not part of the prompt text. `profiles` and `generate-instructions` take one
+   positional action, `check` or `write`; verify with the bare
+   `scripts/cortex-xtask.sh check-generated`, which takes no action and runs the
+   contract, instruction and profile checks together. Instruction data is embedded
+   at build time, so a runtime built before regeneration keeps the old text until
+   it is rebuilt.
+3. After a package payload edit run `scripts/cortex-xtask.sh package stamp`, then
+   `scripts/cortex-xtask.sh package check`.
+4. Tests: `cargo test -p workspace-service --lib native_instructions` (every
+   profile embedded and scoped, only served tools named, cheat sheet matches the
+   served tools and is Codex-only), `cargo test -p cortex-engine` for schemas, and
+   the delivery tests in `crates/workspace-service/tests/worker_roles.rs` and
+   `native_sessions.rs`. Run commands under `umask 022` and GNU `timeout`; see
+   [verification](../../project/verification.md).
 
-The prompt catalog reads only bounded top-level `name` and `description`
-frontmatter scalars; it is not a general YAML parser. The reader accepts plain,
-single-quoted and JSON-compatible double-quoted scalars, including single- and
-double-quoted scalars continued across indented physical lines, indented plain
-continuations, and literal (`|`) or folded (`>`) block scalars with optional
-`+`/`-` chomping and explicit indentation indicators. Continued quoted
-scalars follow the reader's bounded folding rules; this is not general YAML
-parsing. Frontmatter reads are limited to 16 KiB, the closing delimiter must be
-an exact `---` line, and the rendered description is capped at 1024 characters.
-Unsupported node types and malformed or incomplete frontmatter produce an
-empty field rather than being interpreted as general YAML. No YAML package is
-required.
+The Codex cheat sheet is derived output: it is rendered mechanically from the
+live schemas at session start. Never hand-edit contract text into it; change the
+schema or its descriptions instead. Tool argument contracts belong in schemas,
+not in skills or profile text.
 
-Cortex lists bounded `<dir>/<name>/SKILL.md` files from the configured
-project and user skill roots (project roots: `.agents/skills`, `.claude/skills`,
-`.codex/skills`; user roots: `.agents/skills`, `.claude/skills` and
-`$CODEX_HOME/skills`, default `~/.codex/skills`). Entries are
-filtered to regular, single-link files inside an allowed root; hidden names,
-duplicates and paths beyond the path-length limit are excluded. File size is
-capped at 65,536 bytes, frontmatter inspection at 16 KiB and rendered
-`description` at 1,024 characters. Project paths are relative and user paths are
-absolute. The matching description and path appear in the prompt; Cortex does
-not paste the full skill body there.
+## Boundaries
 
-The read route is Cortex MCP `read_skill`, not an engine-native general file
-read: a session may request only an exact listed skill path bound to that
-session's sent prompt and attempt, or a supported shared skill/reference ID.
-Project paths are relative and user paths absolute as listed. The runtime reads
-the original canonical `SKILL.md` as a bounded UTF-8 regular file without
-following symlinks, and fails closed if the listed target changes. It grants no
-general file access, globs, sibling files or arbitrary paths; sessions without a
-matching catalog snapshot cannot use the path form. Native catalogs are disabled
-for the unified prompt, so Cortex's listing and this explicit read route form
-the supported skill-discovery flow.
-
-Channel issuance happens before the engine session exists. After session open,
-`EngineSessionManagerAdapter._open_generation` snapshots the catalog from
-observed sent metadata and binds the launch's exact channel/task/attempt to its
-generation. Codex grants use `cortexBaseInstructions`, Claude uses
-`systemPrompt`, and OpenCode uses the observed process launch prompt.
-Reconstructed metadata is not sufficient to grant skill paths. Prompt listing
-and snapshot enumeration use the same adapter environment, including `HOME`
-and `CODEX_HOME`; a changed catalog/environment that no longer matches the
-sent section yields no grant.
-
-Reads select the current persisted channel binding, since an MCP server may
-cache its channel context during `tools/list` before session open completes.
-Only the newest generation of that bound session is eligible. Compaction
-advances the channel's generation without re-enumerating the catalog or granting
-late-added paths. Termination removes that session's snapshots even if process
-exit is unconfirmed. A channel cannot be rebound to a different engine session;
-worker route fallback and coordinator recovery issue fresh channels and receive
-their own catalogs. Cross-task/attempt grants, revoked or expired channels and
-superseded persisted generations fail closed.
-
-When `codebase-memory-mcp` is attached, the prompt tells the session to call
-`list_projects` once and take the project whose root path matches the working
-directory. The runtime does not pass a pre-resolved project name
-(`engine.session_manager` sends none), so no project identity is guessed; the
-inlined `code-and-evidence` reference gives the same first step. Only a role
-granted `index_repository` is told to make one bootstrap attempt when no index
-matches; other roles record the missing index as a limitation.
-
-Writing-worker command guidance distinguishes ordinary Development host
-capability from task authorization: deletion, production/shared mutations,
-publication, credential changes and paid checks still require explicit authority.
-The recovery capsule follows the effective task mode without broadening read-only
-roles. Docker and arbitrary owner code can bypass filesystem masks; the prompt
-never promises hostile-code isolation. See [permissions](../permissions-and-containment/index.md#access-mode-development-guarded-and-auto).
-
-The senior-consultant prompt is a separate worker variant: it is limited to the
-consultation packet and retained reports, and does not advertise code-index or
-project-source investigation. No external MCP servers are attached to consultant
-sessions; `project_read`, `project_git` and `command_run` are not offered, and
-project-source calls through those gateway routes are refused with
-`gateway_read_denied`. The consultant has no `ask_question`, `access_request`,
-`replan_request`, `scope_request` or `escalation_request` route. Its role text
-states English-only communication, and its turn wrapper omits the
-question-language exception that other worker turns carry.
-Claude's consultant profile disallows native file/search/edit tools. Codex native reads remain available and may run without a permission
-request inside the read-only engine jail, so this is not a complete native-source
-access boundary.
-
-Workers are told to work without narration, including before the first tool and after tool results. The runtime also discards worker prose at tool boundaries from the public worker card and its replay history, retaining only the post-tool terminal response; underlying engine events remain available for evidence. Coordinator text still streams because it is the user's task view, except
-that the runtime withholds the coordinator's text after its own accepted user
-question in the same turn (see
-[orchestration](../orchestration/index.md#plan-submission-and-coordinator-polling)).
-The coordinator's one role-specific communication rule is to write the details
-once before that question and write nothing after it. This is a presentation boundary, not a claim that either model stops generating interim text. A direct 2026-09-28 re-check counted ten between-tool Claude assistant text blocks and one Codex block; an earlier count of 83 Codex blocks conflated reasoning records with visible messages. Communication guidance also asks for one short progress line and a brief outcome-first final answer; unresolved checks go only in the final-answer tool's `not_verified` list, and successful checks and internal approvals stay out of the final text.
-
-The attached-server section renders configured granted tool names under each
-attached MCP server name; it does not prove engine discovery or invocation. Cortex MCP owns lifecycle, report reads/publication, conditional
-skills, scoped project operations, command receipts and result submissions; it
-does not provide code-search, graph or index operations. External MCP servers
-own their own domain tools (for example `codebase-memory-mcp` owns its graph and
-search operations). Use a tool only from the server that advertises it; do not
-invent a Cortex search tool or assume a tool belongs to another server. The
-prompt names the `mcp__<server>__<tool>` form when the engine exposes that
-naming convention, and directs workers to use engine tool search for an attached
-server tool absent from their available list. Codex code mode already lists
-every attached tool, so its sessions do not receive that line.
-
-For structural code questions (definitions, callers, dependencies, impact and
-architecture), use an available code index first and inspect the pointed-to
-source. For literal strings, configuration and documentation, use text search;
-when the index search tool is granted, the prompt names its owning server, and
-known-file reads use Cortex `project_read`. When no native shell/file search is
-available, use the granted external `search_code` or a known-file
-`project_read`, not an unavailable Cortex search operation. Follow the
-code-index tool's own coverage and pagination guidance; a missing result is not
-proof of absence. Tool argument contracts remain in live schemas, not this
-prompt.
-
-The role instructions that follow the prompt carry the everyday Cortex skills in
-full (see [roles and delegation](../roles-and-delegation/index.md)); the prompt tells the
-model to follow them from its first action and, before an action matching a
-situational trigger, to call Cortex MCP `read_skill` with that id. The prompt
-gives role-specific examples: documentation-impact planning and `worker-routing`
-for the coordinator, affected documentation edits and interactive sessions for
-writing workers, documentation-impact assessment and interactive sessions for
-read-only workers, and `context-compaction` and `index` for the consultant. It
-explicitly says not to re-read inlined skills or pre-load unmatched skills. The
-same conditional catalogue is also in the role-scoped `read_skill` tool
-description and `skill` selector description; this makes the trigger visible
-at tool-selection time rather than only near the end of a long role prompt.
-Neither prompt nor schema calls the tool on the model's behalf, so actual
-Claude/Codex trigger compliance still needs a true-trigger live observation.
-For triggers the runtime can observe, it no longer relies on the prompt alone:
-a worker whose project changes pair documentation with behavior files and that
-never read `documentation-sync` is refused at `result_submit` with
-`situational_skill_required` until it reads the skill (see
-[roles and delegation](../roles-and-delegation/index.md)). The `result_submit` and
-`read_skill` tool descriptions state this gate.
-In the 2026-09-28 CLI run the Claude backend worker wrote code and tests, not
-documentation. A Codex technical writer updated the README and read
-`documentation-sync`. The Claude coordinator planned that writer; the earlier
-"before editing" trigger did not cover planning. Zero Claude skill reads in
-that run therefore do not demonstrate a missed Claude worker documentation
-trigger. The catalogue now includes documentation-impact planning; delivery
-tests do not establish live model compliance.
-
-After the role instructions, a session that receives external MCP servers gets an
-"Attached MCP servers" section built when the session starts
-(`attached_servers_section`), the same for every engine. It names the attached
-servers; only when the role's effective grants include `list_projects`,
-`search_graph`, `trace_path` and `get_code_snippet` does it give that full
-procedure. A narrower grant is named as such, without recommending ungranted
-tools. Workers granted `index_repository` are told to make one authorized
-bootstrap attempt when the exact workspace has no index; coordinators instead
-ask an authorized worker to bootstrap. A conditional "prefer the
-index when available" was not enough: on 2026-09-28 Claude sessions with the index
-attached and its lookup tools loaded still searched source with the shell, and the
-project lookup tool they would have needed first was deferred.
-
-Coordinators also receive a separate
-[configured-worker capability summary](../roles-and-delegation/index.md#capability-based-delegation),
-including when they have no external attachments themselves. It lists only
-bounded sanitized server/tool names by engine filter and access class, not
-schemas or private launch data. Worker-only grants remain discovery hints, not
-coordinator tool offers. Unavailable inventory and omissions remain explicit.
-This uses instruction metadata for Codex/Claude and the launch prompt for
-OpenCode, without changing channel authority or runtime-owned worker dispatch.
-The same section now includes a bounded built-in Cortex discovery roster derived
-from current role tool offers, independently of external attachments. Shared
-ordinary-worker guidance distinguishes command namespaces from the host:
-read-only/Guarded `/var/tmp` is private scratch, and missing there is not host
-absence. Authorized host-only reads/searches use a granted external reader or
-the advertised outside-command consent route (writing workers only), not remounts
-or denial bypass. It also covers project-only path reservations, installed
-host-history/export discovery, exact-session identity and explicit completeness;
-the consultant remains packet-only.
-
-## Delivery
-
-| | Claude (claude-agent-acp) | Codex (codex-acp, private adapter) |
-|---|---|---|
-| Base prompt | Plain-string `_meta.systemPrompt`: the unified prompt, a blank line, then the role instructions. Replaces the `claude_code` preset. | `_meta.cortexBaseInstructions` → `thread/start.baseInstructions`. Replaces the model's base prompt. |
-| Role instructions | Same string, after the base prompt | `_meta.systemPrompt` → `thread/start.developerInstructions`, after any native `developer_instructions` from the user's Codex config |
-| Native additions switched off | `skills: []` (native skill listing), `settings.attribution` with empty `commit`/`pr`, `settings.includeGitInstructions: false` | `cortexNativeContext: false`: `include_permissions_instructions`, `include_apps_instructions`, `include_collaboration_mode_instructions`, `include_environment_context` and `skills.include_instructions` set to `false` in that thread's config |
-
-The base and role text remain identical across engines. Claude alone uses its
-adapter's `disallowedTools` option to disallow native shell, file/search, notebook
-edit and `Skill` alternatives, in addition to native subagents. Cortex MCP file,
-command and skill tools and granted external MCP tools remain available. This
-narrows tool choice; it does not prove that a model will follow every situational
-skill or code-index instruction. Codex tool policy is unchanged.
-
-Claude's `managedSettings` layer drops `attribution`; it works only through the
-`settings` layer. See the [Codex adapter](../codex-engine/index.md) for the private
-adapter fields.
-
-The tested OpenCode 2.0.19 build ignores `session/new` `_meta.systemPrompt`; Cortex uses its launch-time agent prompt for all supported 2.x releases.
-Its whole prompt is the prompt of the `cortex` agent Cortex configures at process
-launch, a read-only file mounted into the jail. In order, it holds:
-
-1. the unified base prompt;
-2. a note that MCP tools, `cortex` included, are called inside its `execute` tool;
-3. the role instructions;
-4. the project's `AGENTS.md`/`CLAUDE.md`, which OpenCode stops loading once
-   project configuration is off;
-5. the attached-MCP-servers note.
-
-Observed through a loopback fake provider, OpenCode appends an environment block
-and its Code Mode tool catalog after that prompt. See the
-[OpenCode adapter](../opencode-engine/index.md#role-instructions).
-
-## What each engine still adds
-
-Observed on 2026-09-28 by pointing each installed engine (claude-agent-acp
-0.81.2, Codex CLI 0.155.1 through codex-acp 1.13.0) at a local stub endpoint
-that recorded the model request and refused it, with an isolated home and no
-model call:
-
-- Claude: a billing header line, the single identity line "You are a Claude
-  agent, built on Anthropic's Claude Agent SDK.", and a short environment
-  message (working directory, platform, model, date). This observation predates
-  the adapter's native-alternative restrictions; recheck the actual manifest
-  before claiming what tools a newer live session receives.
-- Codex: its native tool list (the code-mode `exec` tool and its nested tools).
-
-Both engines still load the project's rules files (`AGENTS.md`, `CLAUDE.md`) as
-before; Cortex still appends them for Claude when Claude does not trust the
-folder. Under both engines the Cortex text reached the model byte-for-byte the
-same. A real engine home can add the user's own rules files, native
-`developer_instructions` and similar configuration, which this stub run did not
-include.
-
-A live claude-agent-acp 0.88.0 worker session on 2026-10-23, run with the
-owner's real home, additionally received: the project's `AGENTS.md` wrapped in
-Claude's own framing that it "OVERRIDE[s] any default behavior", the owner's
-auto-memory index (`MEMORY.md`), a user-account context block, and a list of
-deferred native tools with a web-search usage paragraph. No supported setting to
-turn these off has been verified for that adapter version. The base prompt's
-authority section therefore states that runtime scope, permissions and
-lifecycle take precedence over anything the host engine adds, whatever its
-framing; this is guidance, not enforcement.
-
-## Not yet verified
-
-One 2026-09-28 isolated CLI comparison did observe Claude using native Bash,
-Read and Edit despite receiving the same Cortex prompt and full MCP schemas;
-The effect of the
-subsequent native-alternative restriction has not been observed in a real model
-turn. That needs a paid live check, which runs only on an explicit owner request
-naming `cli` or `desktop`.
+The prompt is guidance, not authority: permissions, scope and completion are
+decided by the runtime. The writing-worker text says that a missing, incomplete or
+stale file-read precondition is fixed by a fresh read and a rebuilt edit under
+existing authority, while real access denials stay final (see
+[read-precondition recovery](../permissions-and-containment/index.md#read-precondition-recovery)).
+The runtime does not enforce situational-skill triggers; compliance is a model
+behavior checked only by review.

@@ -1,0 +1,148 @@
+/* Forms and controls: one size scale for every page form (New task, Settings, dialogs) on desktop and phone.
+   Control height 32 px on desktop, 44 px on a phone; radius --r-ctl; fields and pickers share one border and focus ring.
+   Icons: 16 px in dense rows, 18 px in toolbars and the composer, 20 px in phone headers. */
+:root { --form-h: 32px; --form-gap: 16px; }
+html[data-shell="phone"] { --form-h: 44px; --form-gap: 20px; }
+
+/* New task: the kind switch, then the project, sprint and profile pickers. */
+.nt-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
+.nt-scopes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+.nt-top .seg.nt-kind { height: var(--form-h); box-sizing: border-box; flex: none; }
+.nt-top .seg.nt-kind > * { height: 100%; padding: 0 14px; font-size: var(--t-sec); }
+.nt-scopes > .pick { height: var(--form-h); min-width: 0; max-width: 260px; }
+.nt-scopes > .pick > .trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@container page (max-width: 560px) { .nt-top { flex-direction: column; align-items: stretch; gap: 12px; }
+.nt-top .seg.nt-kind { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
+.nt-top .seg.nt-kind > * { justify-content: center; font-size: 15px; }
+.nt-scopes { flex-direction: column; align-items: stretch; gap: 10px; }
+.nt-scopes > .pick { width: 100%; max-width: none; } }
+
+/* The gap under the composer is only its own status slot, and only when it has something to say. */
+.create-in .ws-slot { margin-top: 0; min-height: 0; }
+.create-in .ws-slot:empty { display: none; }
+
+/* Footer: the hint above the buttons on a phone, beside them on a desktop; Save draft, then Start now. */
+.nt-foot { position: sticky; bottom: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0; border-top: 1px solid var(--line); background: var(--bg-canvas); }
+.nt-foot-hint { margin: 0; flex: 1 1 auto; min-width: 0; text-align: start; font-size: var(--t-sec); line-height: 1.4; color: var(--fg-2); text-wrap: pretty; }
+.nt-foot-actions { display: flex; gap: 8px; flex: none; }
+.nt-foot .btn { height: var(--form-h); }
+@container page (max-width: 560px) { .nt-foot { flex-direction: column; align-items: stretch; gap: 10px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+.nt-foot-hint { font-size: 13px; }
+.nt-foot-actions { display: grid; grid-template-columns: 1fr 1fr; }
+.nt-foot .btn { width: 100%; } }
+html[data-shell="phone"] :is(.nt-scopes > .pick, .nt-kind > *, .nt-foot .btn) { font-size: 15px; }
+
+/* Fields: Inter by default; mono only for code-like values. A branch picker shows its names in Inter, the list in mono. */
+.create-in select.inp, .create-in .fld select { font-family: var(--font); font-size: var(--t-sec); height: var(--form-h); }
+.create-in .inp { height: var(--form-h); }
+
+/* The workspace facts read as label over value when the page is narrow, so a long path gets the whole width. */
+.task-workspace { container: tw / inline-size; }
+@container tw (max-width: 460px) {
+  .task-workspace__facts { grid-template-columns: minmax(0, 1fr); gap: 0; margin: 8px 0; }
+  .task-workspace__facts dt { margin-top: 8px; font-size: var(--t-cap); }
+  .task-workspace__facts dd { font-size: var(--t-sec); }
+}
+/* Settings: the profile bar is two aligned rows in a sheet-sized window: the profile picker and its state, then its actions. */
+html[data-sheet-ui] .set-prof { flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 10px; padding: 10px 16px; }
+html[data-sheet-ui] .set-prof-r { flex-wrap: wrap; gap: 8px; }
+html[data-sheet-ui] .set-prof-a { margin-left: 0; }
+html[data-sheet-ui] .set-ctx.l-toolbar { padding-inline: 16px; }
+html[data-sheet-ui] .set-prof-r .pick { flex: 1 1 160px; max-width: 100%; }
+html[data-shell="phone"] .set-prof { --prof-h: 40px; }
+/* On a phone the profile bar is one row: the picker takes the room, its state and a "…" menu of the actions follow. */
+html[data-shell="phone"] .set-prof[data-compact] .set-prof-r { flex-wrap: nowrap; }
+html[data-shell="phone"] .set-prof[data-compact] .set-prof-r .pick { flex: 1 1 0; min-width: 0; }
+html[data-shell="phone"] .set-prof[data-compact] .set-prof-r > :not(.pick, .pop-anchor) { flex: none; }
+html[data-shell="phone"] .set-prof .btn { font-size: 14px; padding-inline: 14px; }
+/* A request that has nothing to report leaves no row, so no empty band stands under the composer. */
+.create-in > .ws-request-status:empty { min-height: 0; height: 0; margin-block: -8px; }
+
+/* ---------- The control scale (one set of sizes for every control) ----------
+   Height: --ctl-dense 28 px in a dense row or toolbar, --ctl-form 32 px in a form, dialog or settings page; on a phone 40 and 44.
+   Radius: --r-ctl 6, --r-menu 8, --r-card 10, --r-composer 16, --r-dialog 14, --r-pill 999 (a phone takes 10, 14, 20, 14, 999).
+   Type: 12 caption, 13 control, 14 body, 15 content. Icons: 14 inline, 16 in a button, 18 in a toolbar or the composer, 20 in a header. */
+:root { --ctl-dense: 28px; --ctl-form: 32px; --form-h: var(--ctl-form); }
+html[data-shell="phone"] { --ctl-dense: 40px; --ctl-form: 44px; --r-ctl: 10px; --r-menu: 12px; --r-card: 14px; --r-composer: 20px; --r-dialog: 14px; }
+
+/* Settings pages: every control on a page is one height, whatever it is. */
+.set-main :is(.btn, .pick, .inp, select.inp, .seg, .ib):not(.btn-sm.ws-keep) { box-sizing: border-box; height: var(--ctl-form); }
+.set-main .ib { width: var(--ctl-form); }
+.set-main .seg > * { height: 100%; }
+.set-prof { --prof-h: var(--ctl-form); }
+.set-prof :is(.pick, .chip, .btn) { height: var(--prof-h); }
+html[data-shell="phone"] .set-prof { --prof-h: var(--ctl-dense); }
+/* One settings column: the same width and gutters on every page. */
+.set-in, .set-in.wide { max-width: 920px; }
+
+/* Segmented choices share the width equally; a long one scrolls nowhere, it fills its row on a phone. */
+.seg.tall { display: inline-grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+.seg.tall > * { justify-content: center; }
+@container page (max-width: 560px) { .set-main .seg.tall, .srow .ctl > .seg { display: grid; width: 100%; } }
+
+/* A switch always stands at the end of its row, with its name and description at the start. */
+@media (max-width: 819.98px) {
+  .srow:has(> .ctl > .sw:only-child), .srow:has(> .sw) { grid-template-columns: minmax(0, 1fr) auto !important; }
+  .srow:has(> .ctl > .sw:only-child) .ctl { justify-content: flex-end; }
+}
+
+/* A row that only opens another page keeps its chevron beside its words, at the end, instead of dropping it onto a line of its own. */
+@media (max-width: 819.98px) {
+  .srow.ws-link-row { grid-template-columns: minmax(0, 1fr) auto !important; align-items: center; }
+  .srow.ws-link-row .ctl { justify-content: flex-end; }
+}
+
+/* A section title with a hint: on a narrow page the hint stands under the title, so the title does not wrap beside it. */
+@container page (max-width: 719.98px) {
+  .set-wrap .set-h .l-sect:has(.l-sect-end > .cap) { flex-wrap: wrap; row-gap: 0; padding-block: 6px; }
+  .set-wrap .set-h .l-sect:has(.l-sect-end > .cap) .l-sect-t { flex: 1 1 auto; }
+  .set-wrap .set-h .l-sect:has(.l-sect-end > .cap) .l-sect-end { flex: 1 1 100%; order: 3; }
+}
+
+/* Route preview: each filter is a label and its control; on a narrow page they share two columns, so every control starts at one x. */
+@container page (max-width: 719.98px) {
+  .set-wrap .ws-pv-in { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px 12px; }
+  .set-wrap .ws-pv-in > .row:not(.ws-ml-auto) { display: contents; }
+  .set-wrap .ws-pv-in > .row.ws-ml-auto { grid-column: 1 / -1; margin-left: 0; }
+  .set-wrap .ws-pv-in .pick, .set-wrap .ws-pv-in .seg { width: 100% !important; max-width: none; }
+}
+
+/* A disabled secondary button reads as unavailable, not as a quieter secondary one. */
+.btn-line:is([aria-disabled="true"], :disabled) { border-color: var(--line); color: var(--fg-3); background: transparent; box-shadow: none; cursor: default; }
+
+/* Phone: touch targets by height, and the type scale. */
+html[data-shell="phone"] :is(.btn:not(.btn-sm), .pick, select.inp, input.inp):not(.l-toolbar *, .l-bar *, .c-bar *) { min-height: var(--ctl-form); }
+html[data-shell="phone"] .btn-sm:not(.l-toolbar *, .l-bar *, .c-bar *) { min-height: var(--ctl-dense); }
+html[data-shell="phone"] textarea.inp { min-height: 88px; resize: none; }
+html[data-shell="phone"] :is(.set-title, .page-h h1) { font: 700 24px/30px var(--font); }
+html[data-shell="phone"] .set-lead, html[data-shell="phone"] .page-h p { font: 400 16px/22px var(--font); color: var(--fg-2); }
+html[data-shell="phone"] .set-main .srow .t { font: 600 16px/22px var(--font); }
+html[data-shell="phone"] .set-main .srow .d { font: 400 14px/20px var(--font); color: var(--fg-2); }
+html[data-shell="phone"] .set-main .set-h .l-sect-t { font: 600 20px/26px var(--font); }
+html[data-shell="phone"] .set-main .srow, html[data-shell="phone"] .set-main .set-h { padding-inline: 0; }
+
+/* The answer form for a question: its field never shows a resize grip; tools and the answer button share one row of one height. */
+.dc-answer textarea, .mc-inline textarea { resize: none; }
+.dc-answer .mc-tools .ib { border: 1px solid var(--line-ctl); border-radius: 50%; color: var(--fg-2); }
+.dc-answer .mc-tools .ib .i { width: 18px; height: 18px; }
+html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: var(--ctl-form); height: var(--ctl-form); }
+html[data-shell="phone"] .task-conversation [data-question-form] .dc-answer .mc-send.mc-send-text { height: var(--ctl-form); min-height: var(--ctl-form); }
+/* The profile bar inside the scrolling page lines up with the page text. */
+html .set-in > .set-prof, html[data-sheet-ui] .set-in > .set-prof { padding-inline: 0; }
+
+/* "Merge into" and its explanation: the label, the picker, then the words, one under another on a narrow page. */
+@container page (max-width: 560px) {
+  .create-in .fld.ws-inline { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 6px; }
+  .create-in .ws-inline > .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+  .create-in .ws-inline .hint { flex: 1 1 100%; }
+}
+/* With the on-screen keyboard open the window is too short for a pinned footer: it scrolls with the form instead of covering the composer. */
+@media (max-height: 640px) { .nt-foot { position: static; } }
+
+/* A native <select> draws its own chevron like .pick does, not the system arrow: same glyph, same inset, one neutral tone that reads on both themes. */
+select.inp.inp {
+  appearance: none; padding-inline-end: 30px; text-overflow: ellipsis;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238a8f98' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 10px center; background-size: 12px 12px;
+}
+select.inp.inp:disabled { opacity: .6; }

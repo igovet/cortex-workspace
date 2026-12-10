@@ -1,26 +1,102 @@
 # Architecture overview
 
-Cortex is an incoming ACP v1 stdio agent at `src/cortex_acp.py`. It runs its own project-local runtime and starts Codex or Claude ACP engines, or the optional OpenCode v2 engine, as outgoing sessions. Models propose work and interpret evidence; the runtime owns lifecycle, dependency scheduling, rights, routing, independent review, verification and completion. The current security contract is [SECURITY.md](../../SECURITY.md).
+Cortex is the Cortex Workspace: native desktop and Android apps over the local `workspace-service` runtime. The service runs its own project-bound runtime with a [private home store](storage.md#where-the-database-lives-and-how-it-moves) per project and channel and starts Codex or Claude ACP engines, or the optional OpenCode v2 engine, as outgoing sessions. Models propose work and interpret evidence; the runtime owns lifecycle, dependency scheduling, rights, routing, independent review, verification and completion. The current security contract is [SECURITY.md](../../SECURITY.md).
 
-Source map (the paths below exist in the checkout; the descriptions were taken from the previous ACP reference and are not re-verified line by line in this pass):
+The product contains no Python. The Python runtime (`src/`), its tests, `.venv` and the Python helper scripts were removed on 2026-11-16. The workspace service has only the native Rust execution host: it has no legacy child, no helper scripts, and no `CORTEX_WORKSPACE_NATIVE=0` emergency opt-out. Build, packaging and setup tooling is Rust (`cortex-xtask`, `cortex-owner-tools`).
 
-- `src/cortex_acp.py` and `src/cortex_runtime/acp/`: the ACP agent surface a client connects to.
-- `src/cortex_runtime/delegation/`: assignments, worker profiles, workspaces, integration and the MCP tool registration (`mcp_tools.py`).
-- `src/cortex_runtime/engine/`: outgoing engine adapters for Codex, Claude and the optional OpenCode v2 engine.
-- `src/cortex_runtime/contracts.py` and `src/cortex_runtime/orchestration/contracts.py`: tool contracts.
+## Crates
 
-Fresh ACP sessions durably initialize Development in the project store. The
+- `crates/cortex-core`: the Rust store domain and engine-independent core: one SQLite store per logical project and channel (reusable connections, transaction/outbox primitives, verified format-11 to format-12 migration and offline restore), lifecycle, scheduler, routing, recovery context, workspace edits and file-backed draft/report/pipeline publication with request receipts and crash intents. See [storage](storage.md#rust-core-storage-domain).
+- `crates/cortex-engine`: outgoing engine sessions, the brokered MCP gateway, permission policy, tool schema catalogue (`schema::catalogue`), and the `cortex-mcp-relay` relay.
+- `crates/workspace-service`: the window-independent native execution host (`native_*` modules), configuration readers and the owner/maintenance machine tools.
+- `crates/workspace-protocol`: the Workspace wire contract; its schema is `crates/workspace-protocol/schema/workspace.json`.
+- `crates/workspace-remote`: embedded remote access over `iroh` (host and client halves, pairing links, paired-device registry, tunnel); the host runs inside the Workspace service and is off by default. `crates/workspace-service/src/remote.rs` and `remote_policy.rs` hold its owner-only methods and the closed allowlist of what a paired device may call.
+- `crates/workspace-client`: the machine-service bridge and request allowlist shared by the desktop shell and the Android app (`apps/cortex-workspace-android`).
+- `crates/workspace-client-core`: UI-free state, navigation, persistence, view models and background transport for the native Workspace clients.
+- `crates/workspace-slint-ui`: the shared Slint UI (`.slint` sources and Rust glue) of the native Workspace clients; it selects no Slint backend or renderer. `apps/cortex-workspace-slint-desktop` is the native desktop binary (winit backend) and `apps/cortex-workspace-slint-android` the Android `cdylib` with `android_main` (a plain library on the Linux host). They are built in parallel with the Tauri clients until every screen is ported (ADR 0015 in `docs/cortex-workspace/adr/`).
+- `crates/cortex-owner-tools`: the owner tools binary (settings API, automatic setup, setup commands, task timings, project-store administration, uninstall).
+- `crates/cortex-xtask`: generators, package stamp, pins check, bounded test runner, build driver and the installed real-input gate (`scripts/cortex-xtask.sh`).
+
+On startup, both [native Slint shells](../cortex-workspace/architecture.md#native-slint-client-startup)
+open the client core's persistent state separately from Tauri. Desktop uses the
+authenticated Linux service socket; Android uses only its own saved pairing and
+stays `Unpaired` without one. They do not select a project, task, sprint or execution.
+The core reads machine-level data and updates its store off the UI thread; the
+shells dispatch changes to the Slint event loop and own shutdown.
+
+## Native host
+
+Ordinary worker commands use host-visible, mode-specific mounts and share the
+host network with every command view. Automatic verification uses the
+host-visible read-only profile; its commands also run with the host network.
+The explicitly selected shared container verifier instead runs its pinned
+container with `--network=none` and a read-only source snapshot. Neither route
+is a general jail for native engine processes.
+A writing worker can request a host command directly. The runtime can also route an eligible
+privilege request before sandbox launch, or reroute once when the command
+supervisor proves the payload never started. Both routes use `outside_command`
+consent: Guarded and Development ask the owner; Auto decides automatically.
+Started runs and runs whose launch is uncertain are not replayed on the host.
+See [the command backend](native-runtime.md#brokered-command-namespace-backend).
+
+Workspace sprint planning is a read-only Core task execution bound to the
+sprint planning policy. Its plan arrives through the runtime-validated
+`sprint_plan_submit` tool and an independent review. Retained events record
+draft growth and accepted plan versions for the coordinator continuation budget.
+See [Sprint planning limits](../cortex-workspace/local-task-execution.md#sprint-planning-limits).
+
+The desktop service selects the Rust Core for native-owned projects. It hosts one reusable, read-only Core projection provider per opened logical project/channel for desktop task pages, detail/state and filtered history. `native.query` reads those projections directly; a committed-outbox tail feeds the Core EventStream and the native desktop subscription. Small task upserts/removals update the UI without rereading the task list. The same service retains a reusable native draft writer and acquires a cooperative Core owner lease before starting a project controller. Plain `tasks.create` writes go directly to Core; attachment-bearing creates, legacy decisions, results, configuration and unsupported execution controls refuse or use their existing adapters.
+
+`workspace-service::native_sessions` composes Core-owned channels, outgoing coordinator/worker sessions, the MCP broker and the default-deny permission policy. Worker questions, informational coordinator answers, validated plan intake and execution/review inline report/results are implemented in its narrowed catalogue. Publication runs on the owned writer lane with a durable full-payload binding; report file integrity is observed before the result/event/receipt transaction. The host embeds generated canonical coordinator/worker instructions and role-scoped skill/reference data (see `crates/cortex-xtask` `generate-instructions`); its Codex supplement is derived from the served tool schemas. The trusted `bind_workspace` hook binds an existing native task/epoch to a saved desktop draft and logical display session atomically. Public ACP messages and minimal tool activity use that session's existing history/outbox path, with real child attempt/session checks and no thoughts or raw tool inputs/outputs; a tool call keeps its kind, locations and a bounded, credential-redacted selection of its input (path, command, query, skill or report reference, and a non-private edit's text and diff).
+
+The host's advance driver claims nodes, adds mandatory independent review on observed changes, consumes fix/replan verdicts, runs bounded read-only verification argv and applies Core's completion invariants. Fresh Git/index/file observations bind review and verification; model digests/pass flags cannot certify work. Native permission asks are cancelled with a retained diagnostic. The route/model is confirmed against observed ACP options, not inferred from chat. For a project-folder Start, admission commits the draft binding, runtime task/epoch, saved input, receipt and outbox before engine dispatch. A separate-worktree Start first records a durable intent, provisions under the logical repository lock, and commits the verified checkout binding with runtime admission before dispatch. Exact retries do not replay effects. A draft's saved model/effort/mode/language settings are qualified through the same per-task route as its coordinator turns before admission; an unavailable model or unsupported effort refuses with its own code before any effect. For separate worktrees, native sessions, brokered operations, review and verification resolve the authenticated checkout from Core; config, scheduling ownership and storage still belong to the logical project. See [separate worktrees](../cortex-workspace/local-task-execution.md#separate-worktrees).
+
+`cortex-core::strategy` selects orchestration depth, review policy and relevant
+memory from retained evidence. Core lifecycle transactions own plan and review
+events, custody and the gates. The host's `native_driver` advances runtime state.
+A task-local lease prevents duplicate verification. The scheduler protects the verifier's checkout from conflicting writes and can assign work in a separate checkout while the command runs. The verifier checks the current owner, plan revision, review or owner decision, checkout binding and observed inputs before applying a result.
+
+Its `verification` and `sprints` modules handle command verification and the sprint
+queue. The `native_runtime` controller composes admission, endpoint rechecks, route
+qualification and engine turns in its `admission`, `external_probe`, `routes` and
+`turns` modules. Those modules consume policy through the same runtime path for
+every Workspace task.
+
+The engine reader keeps protocol notifications in order through a bounded FIFO.
+When its 256-event queue fills, the reader applies backpressure instead of
+dropped-event shutdown; it never coalesces distinct updates. Cancellation uses
+the independent writer path, and process-exit observation does not depend on
+free queue capacity. A reserved terminal slot lets transport closure be
+reported after queued events drain.
+
+Native-owned desktop controls enter the same host through the service handlers. A per-project control lane serializes receipt admission, task-local pump interruption, observed process settlement and fresh continuation. Stop is resumable Pause; Resume continues the retained task where it was paused (preserved questions and worker waits stay answerable; interrupted work resumes through lost-worker retry or coordinator recovery) and never replans. Explicit Retry, and a message to a task that waits for the owner, is held or was reopened, replan with a fresh coordinator after settlement; a message to a working task settles and interrupts nothing and reaches the coordinator at its next boundary (`cortex_core::lifecycle::steering`). An admitted control that never reaches its finish receipt is closed as an explicit unknown outcome (`native_control_outcome_unknown`, bound to the task revision) that Retry clears and that later restarts do not raise again. Question answers continue the bound waiting worker. Confirmed owner resolution closes without certifying unfinished work. Worker guidance uses an eight-entry assignment-local queue, a confirmed ACP cancel/reply boundary and the same worker session; worker stop revokes only its assignment. Verifier commands retain owned cancellation handles, start/finish events and exact references; owner reruns use stored argv, current result identity/digest and the same sandbox, and a separate command-stop lane stays responsive during a rerun. Service restart resumes settled checkpoints through the same driver; unsettled session/control/verification effects retain unknown-outcome blockers without replay, while paused state and questions/waits are preserved.
+
+Complete report/tool coverage, production route/instruction qualification, permissions and live engine-session reattachment remain incomplete; offline executable/configuration qualification is not live account evidence. A canonical project with recoverable Python-era tasks opens for writing through the Workspace service: it uses the owner fences and recovery, a busy owner is refused, and unsettled effects are not replayed. See [opening Python-era projects](format-migration.md#opening-python-era-projects).
+
+
+Runtime strategy, bounded fact memory, graph amendment and worker scheduling use the same Core ownership and evidence boundaries. See [execution modes and review risk](../features/task-lifecycle/index.md#execution-modes-and-review-risk), [amending work](../features/task-lifecycle/index.md#amending-work-during-execution), [fact memory](../features/knowledge-routing/index.md#source-backed-fact-memory) and [worker scheduling](../features/task-lifecycle/index.md#worker-scheduling).
+
+## Current source map
+
+- `crates/cortex-core/src`: store, lifecycle, scheduler, routing, events, projections, recovery context, ownership and workspace modules.
+- `crates/cortex-engine/src`: outgoing engine adapters (`engine.rs`, `external.rs`), the MCP gateway and broker (`gateway.rs`, `broker.rs`), permissions (`permission.rs`) and tool contracts (`schema.rs`).
+- `crates/workspace-service/src`: the native host (`native_*`), configuration readers and machine tools.
+- `agent-sources/`, `skills/`, `profiles.json`: the five [worker instruction bases](adaptive-profiles.md), competency sources and retained role mappings, rendered by `scripts/cortex-xtask.sh profiles write` and checked by `check-generated`.
+
+Fresh sessions durably initialize Development in the project store. The
 host-side MCP broker gives a writing worker's brokered `command_run` in a Development or
-Auto task host-writable mounts, with retained cwd/profile/policy receipts. Read-only roles and
-automatic verification always get the read-only host profile, so their project stays read-only
-(verification writes git-ignored directories in place and discards its other project writes). Engine
-processes keep their existing jails. This is a
+Auto task host-writable mounts, with retained cwd/profile/policy receipts. Read-only roles
+and automatic verification use the host-visible read-only profile in every
+mode. Ordinary verification retains host networking; the isolated shared
+container verifier disables container networking. Only existing Git-ignored directories
+can retain writes inside the checkout; other checkout writes are discarded or
+refused. Neither route is a general jail for native engine processes. This is a
 trusted-local-development boundary, not adversarial containment from Docker or
 arbitrary owner code. Legacy/missing/unreadable state stays Guarded; explicit
-client choices are preserved. See [access modes](../features/permissions-and-containment/index.md#access-mode-development-guarded-and-auto).
+owner choices are preserved. See [access modes](../features/permissions-and-containment/index.md#access-mode-development-guarded-and-auto).
 
 Feature behavior is described in the [feature index](../features/index.md); project-wide rules are in [conventions](conventions.md), [storage](storage.md), [security](security.md) and [verification](verification.md).
 
-The no-paid startup smoke in `scripts/cortex_acp_smoke.py` launches the production entry point in an isolated temporary project and host configuration. It checks ACP framing and schema without an engine call. Its optional `--fixture-connection` mode installs one isolated fake connection and an explicit version-2 routing entry for a placeholder identity; it does not exercise a paid engine or real configuration. The Zed setup helper in `scripts/cortex_acp_client_config.py` defaults to a dry run and requires explicit consent for a write.
 
-A client must explicitly select or launch Cortex as its agent. Finding a `.cortex` directory does not activate orchestration. Every project has one `.cortex` store. Paid live checks run only on an explicit owner request naming `cli` or `desktop`, through the isolated dev Paseo environment and a disposable project; see [the dev Paseo guide](dev-environment.md).
+
+Cortex activates only when the owner opens a project in the Workspace. Finding a `.cortex` directory does not activate orchestration. Every logical project has one home store per channel.

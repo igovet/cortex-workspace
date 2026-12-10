@@ -1,0 +1,120 @@
+// Parity specimens for the native/webview comparison (.design-evidence/s03/compare).
+// Every specimen sits at the same logical position as its counterpart in
+// .design-evidence/s03/compare/web/index.html, so both renderings can be measured
+// with one set of boxes. Compiled only by the gallery example (page "parity").
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { InputModality } from "../focus.slint";
+import { ControlSize, ButtonVariant, KitButton, KitField, KitPick, KitSwitch, KitSegmented, KitOption }
+    from "../kit/controls/index.slint";
+import { KitTabStrip, KitTab, KitScroller, KitMenu, KitMenuEntry } from "../kit/overlays/index.slint";
+
+component TypeLine inherits Text {
+    height: 28px;
+    width: self.preferred-width;
+    color: Theme.text;
+    font-family: Typography.ui-family;
+    vertical-alignment: center;
+}
+
+export component ParityPage inherits Rectangle {
+    in property <bool> active;
+    // base (menu open), kbd-button, kbd-field, ptr-button.
+    in property <string> state: "base";
+    callback find-entry([KitMenuEntry], int, int, string) -> int;
+    out property <Point> pointer-at: {
+        x: pointer-button.x + pointer-button.width / 2,
+        y: pointer-button.y + pointer-button.height / 2,
+    };
+
+    public function prepare() {
+        if (root.state == "kbd-button") {
+            InputModality.observe-key(Key.Tab);
+            focus-button.focus-control();
+        } else if (root.state == "kbd-field") {
+            InputModality.observe-key(Key.Tab);
+            focus-field.focus-control();
+        }
+    }
+
+    background: Theme.canvas;
+
+    KitButton { x: 40px; y: 40px; width: self.preferred-width; label: "Save"; variant: ButtonVariant.line; }
+    KitButton { x: 160px; y: 40px; width: self.preferred-width; label: "Save"; variant: ButtonVariant.primary; }
+    KitButton { x: 280px; y: 40px; width: self.preferred-width; label: "Delete"; variant: ButtonVariant.danger; }
+    KitButton { x: 400px; y: 40px; width: self.preferred-width; label: "Save"; size: ControlSize.small; variant: ButtonVariant.line; }
+    KitButton { x: 520px; y: 40px; width: self.preferred-width; label: "Save"; size: ControlSize.large; variant: ButtonVariant.line; }
+
+    KitField { x: 40px; y: 110px; width: 240px; label: "Filled"; text: "Filled text"; }
+    KitField { x: 320px; y: 110px; width: 240px; label: "Empty"; placeholder: "Placeholder"; }
+    KitPick { x: 600px; y: 110px; width: 180px; label: "Pick"; value-text: "Option"; }
+
+    KitSwitch { x: 40px; y: 180px; width: self.preferred-width; height: self.preferred-height; label: "On"; checked: true; }
+    KitSwitch { x: 100px; y: 180px; width: self.preferred-width; height: self.preferred-height; label: "Off"; checked: false; }
+    KitSegmented {
+        x: 180px;
+        y: 180px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        label: "View";
+        options: [{ id: "list", label: "List" }, { id: "board", label: "Board" }];
+        current-id: "list";
+    }
+
+    KitTabStrip {
+        x: 40px;
+        y: 240px;
+        width: 600px;
+        tabs: [{ id: "a", title: "Task one" }, { id: "b", title: "Second task" }];
+        active-id: "a";
+    }
+
+    focus-button := KitButton { x: 40px; y: 330px; width: self.preferred-width; label: "Focus"; variant: ButtonVariant.line; }
+    focus-field := KitField { x: 160px; y: 330px; width: 200px; label: "Focus field"; text: "Caret only"; }
+    pointer-button := KitButton { x: 400px; y: 330px; width: self.preferred-width; label: "Pointer"; variant: ButtonVariant.line; }
+
+    KitScroller {
+        x: 40px;
+        y: 400px;
+        width: 200px;
+        height: 120px;
+        inline-gap: 12px;
+        for i in 10: Text {
+            height: 20px;
+            text: "Row " + (i + 1);
+            color: Theme.text;
+            font-family: Typography.ui-family;
+            font-size: Typography.ui-size;
+            vertical-alignment: center;
+        }
+    }
+
+    TypeLine { x: 300px; y: 400px; text: "Hamburgefonstiv 12"; font-size: Typography.cap-size; }
+    TypeLine { x: 300px; y: 428px; text: "Hamburgefonstiv 13"; font-size: Typography.section-size; }
+    TypeLine { x: 300px; y: 456px; text: "Hamburgefonstiv 14"; font-size: Typography.ui-size; }
+    TypeLine { x: 300px; y: 484px; text: "Hamburgefonstiv 15"; font-size: Typography.content-size; }
+    TypeLine { x: 300px; y: 512px; text: "Hamburgefonstiv 16"; font-size: Typography.reading-size; }
+    TypeLine { x: 300px; y: 540px; text: "Hamburgefonstiv 19"; font-size: Typography.subheading-size; }
+    TypeLine { x: 300px; y: 568px; text: "Hamburgefonstiv 21"; font-size: Typography.page-title-size; }
+    TypeLine { x: 560px; y: 456px; text: "mono_12.5 {x}"; font-family: Typography.mono-family; font-size: Typography.code-size; }
+
+    // Mounted over the whole page, as the kit requires; the panel lands at (640, 320).
+    KitMenu {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: root.active && root.state == "base";
+        in-view: root.active;
+        label: "Actions";
+        anchor-x: 640px;
+        anchor-top: 290px;
+        anchor-bottom: 316px;
+        menu-width: 200px;
+        entries: [
+            { id: "open", label: "Open file" },
+            { id: "rename", label: "Rename", shortcut: "F2" },
+            { id: "copy", label: "Copy ID" },
+        ];
+        find-entry(e, at, step, prefix) => { return root.find-entry(e, at, step, prefix); }
+    }
+}

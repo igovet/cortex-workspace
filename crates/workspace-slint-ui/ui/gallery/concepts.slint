@@ -1,0 +1,668 @@
+// Two native concepts the owner asked to see before deciding. Nothing in the kit
+// imports this file. Concept 1 (narrow-window panels) is ADOPTED as native-only:
+// its page renders the real kit (ui/kit/panels) beside the webview reference.
+// Concept 2 (enlarged phone controls) is ADOPTED as native-only too: its page renders the
+// real kit in touch layout beside a painted reference of the webview phone shell sizes.
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { ControlSize, ButtonVariant, KitButton, KitIconButton, KitField, KitCheckbox, KitSwitch,
+         KitSegmented, KitRow } from "../kit/controls/index.slint";
+import { GalleryNote, GalleryLabel, GallerySection, GalleryPage } from "parts.slint";
+import { KitPane, KitPanelHost, KitPanelRules, KitPanelDock, KitEdgeSheet, KitStackPage }
+    from "../kit/panels/index.slint";
+
+component MockPanel inherits Rectangle {
+    in property <string> title;
+    in property <string> caption;
+    in property <color> surface: Theme.canvas;
+    in property <color> ink: Theme.text;
+    background: root.surface;
+    clip: true;
+    VerticalLayout {
+        alignment: start;
+        padding: 12px;
+        spacing: 8px;
+        Text {
+            text: root.title;
+            font-family: Typography.ui-family;
+            font-size: 13px;
+            font-weight: Typography.group-weight;
+            color: root.ink;
+            overflow: elide;
+        }
+        if root.caption != "": Text {
+            text: root.caption;
+            font-family: Typography.ui-family;
+            font-size: 11px;
+            color: Theme.muted;
+            wrap: word-wrap;
+        }
+        for i in 5: Rectangle {
+            height: 9px;
+            border-radius: 3px;
+            background: Theme.hover-surface;
+        }
+    }
+}
+
+// One mock workspace frame. `native` false draws the current webview rules (the
+// reference frame of the gallery); true is the original proposal mock-up, now
+// superseded by PanelsKitFrame. Scenario: the inspector is open.
+component PanelsMock inherits Rectangle {
+    in property <length> frame-width;
+    in property <length> frame-height;
+    in property <bool> native;
+    private property <length> reading-min: 560px;
+    private property <bool> phone: root.frame-width < 600px;
+    // Webview (mockup-styles.css, workspace.tsx): drawer below 820 px; an opened
+    // inspector is a 340 px grid column at every width.
+    private property <bool> web-sidebar: root.frame-width >= 820px;
+    // Native proposal: dock only while the conversation keeps its reading width.
+    private property <bool> native-sidebar: !root.phone && root.frame-width >= Metrics.sidebar-width + root.reading-min;
+    private property <bool> native-inspector: root.frame-width >= Metrics.sidebar-width + root.reading-min + Metrics.inspector-width;
+    private property <bool> sidebar-docked: root.native ? root.native-sidebar : root.web-sidebar;
+    private property <bool> inspector-docked: root.native ? root.native-inspector : true;
+    private property <length> side-w: root.sidebar-docked ? Metrics.sidebar-width : 0px;
+    private property <length> insp-w: root.inspector-docked ? Metrics.inspector-width : 0px;
+    private property <length> top-safe: root.phone ? 24px : 0px;
+    private property <length> bottom-safe: root.phone ? 16px : 0px;
+    private property <length> bar-h: root.phone ? 56px : Metrics.titlebar-height;
+    private property <length> body-y: root.top-safe + root.bar-h;
+    private property <length> body-h: root.frame-height - root.body-y - root.bottom-safe;
+    private property <length> conv-w: max(0px, root.frame-width - root.side-w - root.insp-w);
+
+    width: root.frame-width;
+    height: root.frame-height;
+    background: Theme.canvas;
+    border-width: 1px;
+    border-color: Theme.strong-line;
+    clip: true;
+
+    if root.phone: Rectangle {
+        height: root.top-safe;
+        y: 0px;
+        background: Theme.sidebar;
+        GalleryLabel { x: 12px; text: "status bar · safe area 24"; }
+    }
+    Rectangle {
+        y: root.top-safe;
+        height: root.bar-h;
+        background: Theme.sidebar;
+        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+        Text {
+            x: 12px;
+            text: (root.sidebar-docked ? "" : "☰  ") + "Workspace · " + round(root.frame-width / 1px) + " px";
+            font-family: Typography.ui-family;
+            font-size: 13px;
+            color: Theme.secondary;
+            vertical-alignment: center;
+        }
+    }
+    if root.sidebar-docked: MockPanel {
+        x: 0px;
+        y: root.body-y;
+        width: root.side-w;
+        height: root.body-h;
+        surface: Theme.sidebar;
+        title: "Sidebar · 272";
+        border-width: 0px;
+    }
+    if root.sidebar-docked: Rectangle { x: root.side-w - 1px; y: root.body-y; width: 1px; height: root.body-h; background: Theme.line; }
+    MockPanel {
+        x: root.side-w;
+        y: root.body-y;
+        width: root.native && root.phone ? root.frame-width : root.conv-w;
+        height: root.body-h;
+        title: "Conversation · " + round(self.width / 1px) + " px";
+        caption: self.width < root.reading-min ? "Below the 560 px reading width." : "";
+    }
+    if root.inspector-docked: Rectangle {
+        x: root.frame-width - root.insp-w;
+        y: root.body-y;
+        width: 1px;
+        height: root.body-h;
+        background: Theme.line;
+    }
+    if root.inspector-docked: MockPanel {
+        x: root.frame-width - root.insp-w + 1px;
+        y: root.body-y;
+        width: root.insp-w - 1px;
+        height: root.body-h;
+        surface: Theme.canvas;
+        title: "Inspector · 340 (docked)";
+    }
+    // Native: slide-over sheet from the right edge over a scrim.
+    if root.native && !root.inspector-docked && !root.phone: Rectangle {
+        x: 0px;
+        y: root.body-y;
+        height: root.body-h;
+        background: Theme.scrim;
+    }
+    if root.native && !root.inspector-docked && !root.phone: MockPanel {
+        x: root.frame-width - self.width;
+        y: root.body-y;
+        width: min(Metrics.inspector-width, root.frame-width - 48px);
+        height: root.body-h;
+        surface: Theme.raised;
+        border-width: 1px;
+        border-color: Theme.strong-line;
+        border-top-left-radius: Metrics.dialog-radius;
+        border-bottom-left-radius: Metrics.dialog-radius;
+        title: "Inspector · slide-over sheet";
+        caption: "Conversation keeps its width; Escape or the scrim closes the sheet.";
+    }
+    // Native phone: a stacked page with a Back control inside the safe areas.
+    if root.native && root.phone: Rectangle {
+        x: 0px;
+        y: root.top-safe;
+        height: root.frame-height - root.top-safe - root.bottom-safe;
+        background: Theme.canvas;
+        Rectangle {
+            height: root.bar-h;
+            y: 0px;
+            background: Theme.sidebar;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-top: (root.bar-h - Metrics.phone-button) / 2;
+                padding-bottom: self.padding-top;
+                spacing: 4px;
+                alignment: start;
+                KitButton { label: "Back"; icon: "‹"; touch-layout: true; }
+                Text {
+                    text: "Inspector";
+                    font-family: Typography.ui-family;
+                    font-size: 15px;
+                    font-weight: Typography.group-weight;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        MockPanel {
+            y: root.bar-h;
+            height: parent.height - root.bar-h;
+            title: "Inspector · stacked page";
+            caption: "Full width; Back returns to the conversation. The sidebar is the first page of the same stack.";
+        }
+    }
+    if root.phone: Rectangle {
+        y: root.frame-height - root.bottom-safe;
+        height: root.bottom-safe;
+        background: Theme.sidebar;
+        Rectangle { width: 120px; height: 4px; border-radius: 2px; background: Theme.muted; }
+    }
+}
+
+// The adopted native presentation, built from the real kit: KitPanelHost decides,
+// KitPanelDock docks, KitEdgeSheet slides over and KitStackPage stacks phone pages.
+// Scenario: the inspector is opened through KitPanelHost.open.
+component PanelsKitFrame inherits Rectangle {
+    in property <length> frame-width;
+    in property <length> frame-height;
+    private property <length> body-y: Metrics.titlebar-height;
+    private property <length> body-h: root.frame-height - root.body-y;
+
+    width: root.frame-width;
+    height: root.frame-height;
+    background: Theme.canvas;
+    border-width: 1px;
+    border-color: Theme.strong-line;
+    clip: true;
+
+    host := KitPanelHost { window-width: root.frame-width; }
+    // The gallery opens the inspector once the window is shown and laid out (prepare),
+    // as a user would: a popup sheet takes its place when it is shown.
+    in property <bool> scenario;
+    init => { if (root.scenario) { host.open(KitPane.inspector); } }
+    changed scenario => { if (root.scenario) { host.open(KitPane.inspector); } }
+
+    Rectangle {
+        visible: !host.phone;
+        Rectangle {
+            y: 0px;
+            height: root.body-y;
+            background: Theme.sidebar;
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+            Text {
+                x: 12px;
+                text: (host.sidebar-docked ? "" : "☰  ") + "Workspace · " + round(root.frame-width / 1px) + " px";
+                font-family: Typography.ui-family;
+                font-size: 13px;
+                color: Theme.secondary;
+                vertical-alignment: center;
+            }
+        }
+        HorizontalLayout {
+            y: root.body-y;
+            height: root.body-h;
+            KitPanelDock {
+                docked: host.sidebar-docked;
+                panel-width: Metrics.sidebar-width;
+                kind: host.dock-kind;
+                MockPanel { surface: Theme.sidebar; title: "Sidebar · 272"; }
+            }
+            MockPanel {
+                title: "Conversation · " + round(host.conversation-width / 1px) + " px";
+                caption: host.sheet-open ? "Keeps its width under the sheet." : "";
+            }
+            KitPanelDock {
+                end-side: true;
+                docked: host.inspector-docked;
+                panel-width: Metrics.inspector-width;
+                kind: host.dock-kind;
+                Rectangle {
+                    Rectangle { x: 0px; width: 1px; background: Theme.line; }
+                    MockPanel { x: 1px; width: parent.width - 1px; title: "Inspector · 340 (docked)"; }
+                }
+            }
+            KitPanelDock {
+                end-side: true;
+                docked: host.detail-docked;
+                panel-width: Metrics.detail-width;
+                kind: host.dock-kind;
+                MockPanel { title: "Detail · 560 (docked)"; }
+            }
+        }
+        KitEdgeSheet {
+            x: 0px;
+            y: root.body-y;
+            width: root.frame-width;
+            height: root.body-h;
+            open: host.sheet-open;
+            end-side: host.sheet-end-side;
+            panel-width: KitPanelRules.pane-width(host.displayed-sheet-pane);
+            title: host.displayed-sheet-pane == KitPane.sidebar ? "Sidebar"
+                : host.displayed-sheet-pane == KitPane.detail ? "Detail" : "Inspector";
+            close-label: "Close " + (host.displayed-sheet-pane == KitPane.sidebar ? "sidebar"
+                : host.displayed-sheet-pane == KitPane.detail ? "detail" : "inspector");
+            close-requested => { host.dismiss-sheet(); }
+            closed => { host.sheet-closed(); }
+            MockPanel {
+                surface: Theme.raised;
+                title: (host.displayed-sheet-pane == KitPane.sidebar ? "Sidebar"
+                    : host.displayed-sheet-pane == KitPane.detail ? "Detail" : "Inspector") + " · slide-over sheet";
+                caption: "At most the window width − 48 px. Escape or the scrim closes it and returns focus to the opener.";
+            }
+        }
+    }
+    Rectangle {
+        visible: host.phone;
+        KitStackPage {
+            title: "Tasks";
+            can-go-back: false;
+            shown: host.in-stack(KitPane.sidebar);
+            MockPanel { surface: Theme.sidebar; title: "Sidebar · first page of the stack"; }
+        }
+        KitStackPage {
+            title: "Conversation";
+            shown: host.in-stack(KitPane.conversation);
+            back => { host.back(); }
+            MockPanel { title: "Conversation · full width"; }
+        }
+        KitStackPage {
+            title: "Inspector";
+            shown: host.in-stack(KitPane.inspector);
+            back => { host.back(); }
+            MockPanel {
+                title: "Inspector · stacked page";
+                caption: "Back returns to the conversation; the sidebar is the first page of the same stack. Bar 56 px inside the 24 px top and 16 px bottom safe areas.";
+            }
+        }
+        KitStackPage {
+            title: "Detail";
+            shown: host.in-stack(KitPane.detail);
+            back => { host.back(); }
+            MockPanel { title: "Detail · stacked page"; }
+        }
+    }
+}
+
+export component ConceptPanelsPage inherits GalleryPage {
+    in property <length> frame-width: 1280px;
+    in-out property <bool> scenario;
+    private property <length> frame-height: root.frame-width < 600px ? 640px : 380px;
+    private property <string> web-note: "Webview reference: the sidebar docks at 820 px and wider, otherwise it is a drawer; an opened inspector docks at 340 px at every width and narrows the conversation; the 560 px detail column docks only at 1800 px and wider. Below 820 px this is the compact web layout, not the phone shell.";
+    private property <string> native-note: "Native kit (adopted, native-only): a panel docks only while the conversation keeps 560 px (sidebar from 832 px, inspector from 1172 px, detail from 1732 px) and gives way in the webview order: detail, inspector, sidebar. A panel that no longer fits opens as a slide-over sheet from its edge (at most window − 48 px). Below 600 px panels open as stacked pages with Back, inside the safe areas.";
+    title: "Concept 1 · ADOPTED, native-only · narrow-window panels at " + round(root.frame-width / 1px) + " px";
+    subtitle: "Scenario: the inspector is open. Sidebar 272, inspector 340 and detail 560 px as in mockup-styles.css. The second frame is the real kit (ui/kit/panels).";
+
+    if root.frame-width >= 600px: VerticalLayout {
+        alignment: start;
+        spacing: 20px;
+        GallerySection {
+            title: "Webview give-way (current)";
+            note: root.web-note;
+            PanelsMock { frame-width: root.frame-width; frame-height: root.frame-height; native: false; }
+        }
+        GallerySection {
+            title: "Native sheet and stack (adopted kit)";
+            note: root.native-note;
+            PanelsKitFrame { frame-width: root.frame-width; frame-height: root.frame-height; scenario: root.scenario; }
+        }
+    }
+    if root.frame-width < 600px: HorizontalLayout {
+        alignment: start;
+        spacing: 32px;
+        GallerySection {
+            width: 420px;
+            title: "Webview give-way (current)";
+            note: root.web-note;
+            PanelsMock { frame-width: root.frame-width; frame-height: root.frame-height; native: false; }
+        }
+        GallerySection {
+            width: 420px;
+            title: "Native sheet and stack (adopted kit)";
+            note: root.native-note;
+            PanelsKitFrame { frame-width: root.frame-width; frame-height: root.frame-height; scenario: root.scenario; }
+        }
+    }
+}
+
+// Outline the actual hit region a kit control reports, centred on its painted box.
+component HitOutline inherits Rectangle {
+    in property <length> painted-width;
+    in property <length> painted-height;
+    in property <length> hit-width;
+    in property <length> hit-height;
+    x: (root.painted-width - root.hit-width) / 2;
+    y: (root.painted-height - root.hit-height) / 2;
+    width: root.hit-width;
+    height: root.hit-height;
+    border-width: 1px;
+    border-color: Theme.accent.with-alpha(0.7);
+    background: Theme.accent.with-alpha(0.06);
+}
+
+component PhoneFrame inherits Rectangle {
+    in property <string> heading;
+    width: 390px;
+    height: 844px;
+    background: Theme.canvas;
+    border-width: 1px;
+    border-color: Theme.strong-line;
+    border-radius: 18px;
+    clip: true;
+    Rectangle {
+        y: 0px;
+        height: 24px;
+        background: Theme.sidebar;
+        GalleryLabel { x: 18px; text: "9:41 · safe area 24"; }
+    }
+    Rectangle {
+        y: 24px;
+        height: 56px;
+        background: Theme.sidebar;
+        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+        Text {
+            x: 16px;
+            text: root.heading;
+            font-family: Typography.ui-family;
+            font-size: 15px;
+            font-weight: Typography.group-weight;
+            color: Theme.text;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        y: 80px;
+        height: parent.height - 80px - 20px;
+        @children
+    }
+    Rectangle {
+        y: parent.height - 20px;
+        height: 20px;
+        background: Theme.sidebar;
+        Rectangle { width: 134px; height: 5px; border-radius: 3px; background: Theme.muted; }
+    }
+}
+
+// The webview phone shell (phone.css) sizes: painted reference mock-ups for comparison
+// only. The adopted native column renders the real kit.
+component WebButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> icon-only;
+    in property <length> h: 40px;
+    in property <length> font: 14px;
+    in property <length> pad: 14px;
+    height: root.h;
+    min-width: root.icon-only ? root.h : text.preferred-width + 2 * root.pad;
+    preferred-width: self.min-width;
+    border-radius: Metrics.control-radius;
+    background: root.primary ? Theme.primary : transparent;
+    border-width: root.primary ? 0px : 1px;
+    border-color: Theme.control-line;
+    text := Text {
+        text: root.label;
+        font-family: Typography.ui-family;
+        font-size: root.icon-only ? 20px : root.font;
+        font-weight: Typography.control-weight;
+        color: root.primary ? Theme.primary-text : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component WebField inherits Rectangle {
+    in property <string> text;
+    height: 44px;
+    border-radius: Metrics.control-radius;
+    border-width: 1px;
+    border-color: Theme.control-line;
+    background: Theme.field-surface;
+    Text {
+        x: 11px;
+        text: root.text;
+        font-family: Typography.ui-family;
+        font-size: 15px;
+        color: Theme.muted;
+        vertical-alignment: center;
+    }
+}
+
+component WebSegments inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current;
+    height: 40px;
+    border-radius: Metrics.segment-radius;
+    background: Theme.input-surface;
+    HorizontalLayout {
+        alignment: start;
+        padding: 2px;
+        spacing: 2px;
+        for option[i] in root.options: Rectangle {
+            border-radius: Metrics.segment-item-radius;
+            border-width: i == root.current ? 1px : 0px;
+            border-color: Theme.strong-line;
+            background: i == root.current ? Theme.canvas : transparent;
+            min-width: label.preferred-width + 24px;
+            label := Text {
+                text: option;
+                font-family: Typography.ui-family;
+                font-size: 14px;
+                color: i == root.current ? Theme.text : Theme.secondary;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component WebRow inherits Rectangle {
+    in property <string> icon;
+    in property <string> title;
+    in property <string> detail;
+    height: 40px;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        Text { text: root.icon; font-size: 14px; color: Theme.secondary; vertical-alignment: center; width: 16px; horizontal-alignment: center; }
+        VerticalLayout {
+            alignment: center;
+            Text { text: root.title; font-family: Typography.ui-family; font-size: 14px; color: Theme.text; }
+            if root.detail != "": Text { text: root.detail; font-family: Typography.ui-family; font-size: 13px; color: Theme.muted; }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; x: 36px; width: parent.width - 36px; background: Theme.line; }
+}
+
+component WebCheck inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> checked;
+    spacing: 8px;
+    VerticalLayout {
+        padding-top: 2px;
+        alignment: start;
+        Rectangle {
+            width: 14px;
+            height: 14px;
+            border-radius: Metrics.checkbox-radius;
+            border-width: 1px;
+            border-color: root.checked ? Theme.primary : Theme.secondary;
+            background: root.checked ? Theme.primary : transparent;
+            Text { text: root.checked ? "✓" : ""; color: Theme.check-stroke; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
+    Text { text: root.label; font-family: Typography.ui-family; font-size: 13px; color: Theme.text; }
+}
+
+component WebSwitch inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> checked;
+    spacing: 7px;
+    VerticalLayout {
+        alignment: center;
+        min-height: 24px;
+        Rectangle {
+            width: 30px;
+            height: 18px;
+            border-radius: 9px;
+            background: root.checked ? Theme.accent : Theme.control-line;
+            Rectangle {
+                x: root.checked ? 14px : 2px;
+                y: 2px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: #ffffff;
+            }
+        }
+    }
+    Text { text: root.label; font-family: Typography.ui-family; font-size: 12px; color: Theme.secondary; vertical-alignment: center; }
+}
+
+export component ConceptPhonePage inherits GalleryPage {
+    title: "Concept 2 · ADOPTED, native-only · phone controls at 390 × 844";
+    subtitle: "Left: the webview phone shell sizes (painted reference, not kit components). Right: the real kit with touch-layout: true, the owner-approved enlarged controls, with each control's reported 44 px hit region outlined. A pointer layout keeps the webview sizes.";
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 40px;
+        GallerySection {
+            title: "Webview phone shell (reference)";
+            note: "Painted 32 / 40 / 44 px buttons, 36 px segments, 44 px field, 40 px rows, 14 px check box, 30 × 18 switch; 12–15 px labels.";
+            PhoneFrame {
+                heading: "Task actions";
+                VerticalLayout {
+                    alignment: start;
+                    padding: 16px;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 10px;
+                        WebButton { label: "Small"; h: 32px; font: 13px; pad: 12px; }
+                        WebButton { label: "Standard"; }
+                        WebButton { label: "⋯"; icon-only: true; h: 44px; }
+                    }
+                    HorizontalLayout { alignment: start; WebButton { label: "Approve plan"; primary: true; h: 44px; } }
+                    HorizontalLayout { alignment: start; WebSegments { options: ["List", "Board", "Graph"]; current: 0; } }
+                    WebField { text: "Message"; }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 24px;
+                        WebCheck { label: "Notify me"; checked: true; }
+                        WebSwitch { label: "Auto"; checked: true; }
+                    }
+                    VerticalLayout {
+                        WebRow { icon: "↗"; title: "Open pull request"; }
+                        WebRow { icon: "⧉"; title: "Copy task ID"; }
+                        WebRow { icon: "✕"; title: "Stop the task"; }
+                    }
+                }
+            }
+        }
+        GallerySection {
+            title: "Adopted native kit, touch layout";
+            note: "Every painted control at least 44 px: buttons 44, segments 44, field 48, rows 52, 22 px check box, 48 × 28 switch; 15–16 px labels. Outlines show each control's reported hit region.";
+            PhoneFrame {
+                heading: "Task actions";
+                VerticalLayout {
+                    alignment: start;
+                    padding: 16px;
+                    spacing: 14px;
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 10px;
+                        Rectangle {
+                            width: small.width;
+                            height: small.height;
+                            small := KitButton { width: self.preferred-width; label: "Small"; size: ControlSize.small; touch-layout: true; variant: ButtonVariant.line; }
+                            HitOutline { painted-width: small.width; painted-height: small.height; hit-width: small.hit-width; hit-height: small.hit-height; }
+                        }
+                        Rectangle {
+                            width: standard.width;
+                            height: standard.height;
+                            standard := KitButton { width: self.preferred-width; label: "Standard"; touch-layout: true; variant: ButtonVariant.line; }
+                            HitOutline { painted-width: standard.width; painted-height: standard.height; hit-width: standard.hit-width; hit-height: standard.hit-height; }
+                        }
+                        Rectangle {
+                            width: icon.width;
+                            height: icon.height;
+                            icon := KitIconButton { width: self.preferred-width; label: "More"; icon: "⋯"; touch-layout: true; }
+                            HitOutline { painted-width: icon.width; painted-height: icon.height; hit-width: icon.hit-width; hit-height: icon.hit-height; }
+                        }
+                    }
+                    Rectangle {
+                        width: large.width;
+                        height: large.height;
+                        large := KitButton { width: self.preferred-width; label: "Approve plan"; size: ControlSize.large; touch-layout: true; variant: ButtonVariant.primary; }
+                        HitOutline { painted-width: large.width; painted-height: large.height; hit-width: large.hit-width; hit-height: large.hit-height; }
+                    }
+                    KitSegmented {
+                        label: "View";
+                        touch-layout: true;
+                        options: [{ id: "list", label: "List" }, { id: "board", label: "Board" }, { id: "graph", label: "Graph" }];
+                        current-id: "list";
+                    }
+                    Rectangle {
+                        height: field.height;
+                        field := KitField { width: parent.width; placeholder: "Message"; touch-layout: true; }
+                        HitOutline { painted-width: field.width; painted-height: field.height; hit-width: field.hit-width; hit-height: field.hit-height; }
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 24px;
+                        Rectangle {
+                            width: check.width;
+                            height: check.height;
+                            check := KitCheckbox { width: self.preferred-width; height: self.preferred-height; label: "Notify me"; caption: "Notify me"; checked: true; touch-layout: true; }
+                            HitOutline { painted-width: check.width; painted-height: check.height; hit-width: check.hit-width; hit-height: check.hit-height; }
+                        }
+                        Rectangle {
+                            width: toggle.width;
+                            height: toggle.height;
+                            toggle := KitSwitch { width: self.preferred-width; height: self.preferred-height; label: "Auto"; caption: "Auto"; checked: true; touch-layout: true; }
+                            HitOutline { painted-width: toggle.width; painted-height: toggle.height; hit-width: toggle.hit-width; hit-height: toggle.hit-height; }
+                        }
+                    }
+                    VerticalLayout {
+                        KitRow { icon: "↗"; title: "Open pull request"; touch-layout: true; }
+                        KitRow { icon: "⧉"; title: "Copy task ID"; touch-layout: true; }
+                        KitRow { icon: "✕"; title: "Stop the task"; touch-layout: true; }
+                    }
+                }
+            }
+        }
+    }
+}

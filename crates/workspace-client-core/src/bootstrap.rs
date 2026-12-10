@@ -1,0 +1,629 @@
+//! Selection-free startup shared by the native shells.
+//!
+//! The shell owns the handle and the event-loop dispatch. This module owns the
+//! background store, persisted data, and the lifetime of one transport session.
+
+use crate::{
+    client::{
+        ClientError, ClientEvent, ClientInbox, ClientReply, ClientRequest, RequestId, SubmitError,
+        SubscriptionId, WorkspaceClient,
+    },
+    diff::ChangeSet,
+    model::{
+        ConnectionInfo, ConnectionState, ExecutionKey, Machine, MachineId, MachineKind, Project,
+        ProjectKey, ReadIdentity, ReadScope, StoreInput,
+    },
+    nav::{
+        router::{href_of, Route},
+        tabs::{TabList, FRESH_HREF},
+    },
+    persist::{
+        local_drafts::LocalDrafts,
+        prefs::Preferences,
+        storage::{FileStorage, Storage},
+    },
+    store::{
+        unseen::{LegacySeen, UnseenState},
+        StoreChanges, WorkspaceStore,
+    },
+    transport::RuntimeClient,
+};
+use std::{collections::HashSet, io, path::PathBuf, thread};
+use tokio::sync::{mpsc, watch};
+use workspace_protocol::read::HistoryFollowRequest;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupState {
+    Unpaired,
+    PairingSelectionRequired,
+    Unavailable,
+    Connection(ConnectionInfo),
+}
+
+/// Delivered from one producer in order. A shell must enqueue, not wait for
+/// its UI thread (the UI thread joins the producer at shutdown).
+pub enum Event {
+    State(StartupState),
+    Machines(ChangeSet<MachineId, Machine>),
+    Projects(ChangeSet<ProjectKey, Project>),
+    Store(Box<StoreChanges>),
+    MachineReadsStarted {
+        new_connection: bool,
+    },
+    /// The batch drained; only an accepted project registry confirms whether it is empty.
+    MachineReadsFinished {
+        registry_read: bool,
+    },
+    /// The stream of the latest [`Bootstrap::follow_execution`] is ready, for that
+    /// execution. A follow replaced before its stream was ready is not reported; the
+    /// transport keeps one stream and ends a replaced one with `HistoryEnded`.
+    HistoryReady(SubscriptionId, ExecutionKey),
+    HistoryEnded(SubscriptionId, Option<ClientError>),
+    /// The transport did not admit the follow of this execution (its request queue was
+    /// full or closed): no stream opens for it, and the shell may ask again.
+    FollowNotAdmitted(ExecutionKey, SubmitError),
+    /// The transport did not admit the next frame of this stream; it stays open and
+    /// the shell may pull again.
+    FrameNotAdmitted(SubscriptionId, SubmitError),
+    /// The answer to [`Bootstrap::read_settings`]: the machine's settings read model
+    /// (`config.read`), or why it was not read. A failure here is the settings page's
+    /// own and is not also reported as `RequestFailed`.
+    Settings(Result<serde_json::Value, ClientError>),
+    RequestFailed(ClientError),
+    SubmitFailed(SubmitError),
+    StoreRejected,
+    PersistenceUnavailable,
+    Address(String),
+}
+
+enum Command {
+    Refresh,
+    ReadSettings,
+    Read(ClientRequest),
+    Unsubscribe(SubscriptionId),
+    Visit(Route),
+    Step(isize),
+}
+
+struct Session {
+    machine: MachineId,
+    name: String,
+    kind: MachineKind,
+    client: RuntimeClient,
+    inbox: ClientInbox,
+}
+
+pub struct Bootstrap {
+    commands: mpsc::Sender<Command>,
+    stop: watch::Sender<bool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Bootstrap {
+    #[cfg(all(target_os = "linux", feature = "local"))]
+    pub fn local(
+        data_dir: PathBuf,
+        config: crate::transport::LocalConfig,
+        dispatch: impl FnMut(Event) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start(data_dir, dispatch, |_| {
+            let machine = MachineId::from("local");
+            let (client, inbox) = config
+                .start(machine.clone())
+                .map_err(|_| StartupState::Unavailable)?;
+            Ok(Session {
+                machine,
+                name: "This computer".into(),
+                kind: MachineKind::Local,
+                client,
+                inbox,
+            })
+        })
+    }
+
+    #[cfg(all(unix, feature = "remote"))]
+    pub fn paired(
+        config: crate::transport::RemoteConfig,
+        dispatch: impl FnMut(Event) + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::start(config.state_dir.clone(), dispatch, |data| {
+            let pairs = config
+                .saved_pairs()
+                .map_err(|_| StartupState::Unavailable)?;
+            let saved = data._prefs.get("cw.ws.machine");
+            let (machine, name) = choose_pair(&pairs, saved.as_str())?.clone();
+            let remote = config
+                .start(machine.clone())
+                .map_err(|_| StartupState::Unavailable)?;
+            Ok(Session {
+                machine,
+                name,
+                kind: MachineKind::Remote,
+                client: remote.client,
+                inbox: remote.inbox,
+            })
+        })
+    }
+
+    fn start(
+        data_dir: PathBuf,
+        mut dispatch: impl FnMut(Event) + Send + 'static,
+        open: impl FnOnce(&ClientData) -> Result<Session, StartupState> + Send + 'static,
+    ) -> io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let (commands, receive) = mpsc::channel(16);
+        let (stop, stopped) = watch::channel(false);
+        let worker = thread::Builder::new()
+            .name("workspace-app-state".into())
+            .spawn(move || {
+                let Ok(mut data) = ClientData::open(data_dir) else {
+                    dispatch(Event::State(StartupState::Unavailable));
+                    dispatch(Event::PersistenceUnavailable);
+                    return;
+                };
+                let session = match open(&data) {
+                    Ok(session) => session,
+                    Err(state) => {
+                        dispatch(Event::State(state));
+                        return;
+                    }
+                };
+                if data.load_unseen(&session.machine).is_err() {
+                    dispatch(Event::PersistenceUnavailable);
+                }
+                runtime.block_on(run(session, data, receive, stopped, dispatch));
+            })?;
+        Ok(Self {
+            commands,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    fn send(&self, command: Command) -> Result<(), SubmitError> {
+        self.commands
+            .try_send(command)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => SubmitError::Full,
+                mpsc::error::TrySendError::Closed(_) => SubmitError::Closed,
+            })
+    }
+
+    pub fn refresh(&self) -> Result<(), SubmitError> {
+        self.send(Command::Refresh)
+    }
+
+    pub fn open_project(&self, project: ProjectKey) -> Result<(), SubmitError> {
+        self.send(Command::Read(ClientRequest::Board { project }))
+    }
+
+    /// Hydrates settled product facts for one execution, including its current result.
+    pub fn read_execution_facts(&self, execution: ExecutionKey) -> Result<(), SubmitError> {
+        self.send(Command::Read(ClientRequest::SettledProjectFacts {
+            scope: ReadScope::Execution(execution),
+        }))
+    }
+
+    /// Reads the connected machine's settings once; the answer arrives as
+    /// [`Event::Settings`], also when the transport cannot take the read now. A read
+    /// already out is not asked again.
+    pub fn read_settings(&self) -> Result<(), SubmitError> {
+        self.send(Command::ReadSettings)
+    }
+
+    /// The transport reports when the explicit stream is ready. The desktop
+    /// caller pulls frames one at a time; the phone profile retains its refusal.
+    pub fn follow_execution(&self, execution: ExecutionKey) -> Result<(), SubmitError> {
+        let request = HistoryFollowRequest {
+            project_id: execution.task.project.project_id.to_string(),
+            task_id: execution.task.task_id.to_string(),
+            execution_id: execution.execution_id.to_string(),
+            generation: None,
+            cursor: None,
+            limit: 100,
+        };
+        self.send(Command::Read(ClientRequest::FollowHistory {
+            execution,
+            request,
+        }))
+    }
+
+    pub fn next_history_frame(&self, subscription: SubscriptionId) -> Result<(), SubmitError> {
+        self.send(Command::Read(ClientRequest::NextHistoryFrame {
+            subscription,
+        }))
+    }
+
+    pub fn stop_following(&self, subscription: SubscriptionId) -> Result<(), SubmitError> {
+        self.send(Command::Unsubscribe(subscription))
+    }
+
+    /// Address changes are local. They never imply a project or execution read.
+    pub fn navigate(&self, route: Route) -> Result<(), SubmitError> {
+        self.send(Command::Visit(route))
+    }
+
+    pub fn back(&self) -> Result<(), SubmitError> {
+        self.send(Command::Step(-1))
+    }
+
+    pub fn forward(&self) -> Result<(), SubmitError> {
+        self.send(Command::Step(1))
+    }
+
+    pub fn shutdown(mut self) -> thread::Result<()> {
+        self.stop_and_join()
+    }
+
+    fn stop_and_join(&mut self) -> thread::Result<()> {
+        self.stop.send_replace(true);
+        self.worker.take().map_or(Ok(()), thread::JoinHandle::join)
+    }
+}
+
+impl Drop for Bootstrap {
+    fn drop(&mut self) {
+        let _ = self.stop_and_join();
+    }
+}
+
+#[cfg(all(unix, feature = "remote"))]
+fn choose_pair<'a>(
+    pairs: &'a [(MachineId, String)],
+    saved: Option<&str>,
+) -> Result<&'a (MachineId, String), StartupState> {
+    match pairs {
+        [] => Err(StartupState::Unpaired),
+        [only] => Ok(only),
+        _ => pairs
+            .iter()
+            .find(|(id, _)| Some(id.as_str()) == saved)
+            .ok_or(StartupState::PairingSelectionRequired),
+    }
+}
+
+struct ClientData {
+    storage: FileStorage,
+    _prefs: Preferences<FileStorage>,
+    // Draft records are loaded by explicit keys, never enumerated at startup.
+    _drafts: LocalDrafts<FileStorage>,
+    tabs: TabList,
+    unseen: UnseenState,
+}
+
+const TAB_KEY: &str = "native.tabs.v1";
+
+impl ClientData {
+    fn open(root: PathBuf) -> io::Result<Self> {
+        let storage = FileStorage::new(root.join("state"))?;
+        let stored = storage
+            .get(TAB_KEY)?
+            .and_then(|value| serde_json::from_str(&value).ok());
+        Ok(Self {
+            storage,
+            _prefs: Preferences::new(FileStorage::new(root.join("prefs"))?),
+            _drafts: LocalDrafts::new(FileStorage::new(root.join("drafts"))?),
+            tabs: TabList::start(stored, FRESH_HREF),
+            unseen: UnseenState::default(),
+        })
+    }
+
+    fn load_unseen(&mut self, machine: &MachineId) -> io::Result<()> {
+        if let Some(value) = self.storage.get(&format!("native.unseen.v1:{machine}"))? {
+            self.unseen
+                .set_legacy(machine.clone(), LegacySeen::decode(&value));
+        }
+        Ok(())
+    }
+
+    fn navigation(&mut self, command: Command, dispatch: &mut impl FnMut(Event)) {
+        let tab = self.tabs.active;
+        let before = self.tabs.encode();
+        match command {
+            Command::Visit(route) => self.tabs.visit(tab, href_of(&route), false),
+            Command::Step(by) => self.tabs.step(tab, by),
+            _ => unreachable!("not a navigation command"),
+        }
+        let after = self.tabs.encode();
+        if after == before {
+            return;
+        }
+        if self
+            .storage
+            .set(
+                TAB_KEY,
+                &serde_json::to_string(&after).expect("serializable tabs"),
+            )
+            .is_err()
+        {
+            dispatch(Event::PersistenceUnavailable);
+        }
+        if let Some(active) = after.tabs.into_iter().find(|row| row.id == tab) {
+            dispatch(Event::Address(active.href));
+        }
+    }
+}
+
+async fn run(
+    mut session: Session,
+    mut data: ClientData,
+    mut commands: mpsc::Receiver<Command>,
+    mut stop: watch::Receiver<bool>,
+    mut dispatch: impl FnMut(Event),
+) {
+    let mut store = WorkspaceStore::default();
+    let mut generation = None;
+    let mut connected = false;
+    let mut pending = HashSet::new();
+    let mut registry_read = false;
+    // The settings read out now, so its answer goes to `Event::Settings`.
+    let mut settings_read: Option<RequestId> = None;
+    // The latest history follow submitted on this connection, its execution and the
+    // stream it opened. Readiness of an earlier follow and frame pulls for any other
+    // stream are stale: the transport keeps one stream and ends the one it replaces.
+    let mut follow: Option<(RequestId, ExecutionKey, Option<SubscriptionId>)> = None;
+    // History frames out now: a frame cancelled because its stream was replaced or
+    // stopped is not a read failure (`HistoryEnded` reports the stream's end).
+    let mut frames: HashSet<RequestId> = HashSet::new();
+    // Keep at most one board outside the bounded command queue while the
+    // transport is full. Continue draining replies and honour shutdown.
+    let mut pending_board = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopping| *stopping) => break,
+            event = session.inbox.recv() => match event {
+                Some(ClientEvent::Connection { generation: next, info, .. }) => {
+                    let machine = &session.machine;
+                    let was_connected = connected && generation == Some(next);
+                    connected = info.state == ConnectionState::Connected;
+                    generation = Some(next);
+                    dispatch(Event::State(StartupState::Connection(info.clone())));
+                    if store.snapshot().machines.get(machine).is_none() {
+                        let input = StoreInput::Machine {
+                            read: ReadIdentity {
+                                scope: ReadScope::Machine(machine.clone()), connection_generation: next,
+                                order: 0, service_generation: None, version: None, high_watermark: None,
+                            },
+                            machine: Box::new(Machine {
+                                id: machine.clone(), name: session.name.clone(), kind: session.kind,
+                                connection: info, capabilities: None, facts: None,
+                            }),
+                        };
+                        apply_input(&mut store, input, &mut dispatch);
+                    } else {
+                        machine_rows(store.set_connection(machine, next, info), &mut dispatch);
+                    }
+                    if !connected || !was_connected {
+                        pending.clear();
+                        registry_read = false;
+                        settings_read = None;
+                        follow = None;
+                        frames.clear();
+                    }
+                    if connected && !was_connected {
+                        pending = read_machine(&session, true, &mut dispatch);
+                    }
+                }
+                Some(ClientEvent::Reply { request, read, result }) if settings_read == Some(request) => {
+                    settings_read = None;
+                    if generation == Some(read.connection_generation) {
+                        dispatch(Event::Settings(match result {
+                            Ok(ClientReply::MachineSettings(value)) => Ok(value),
+                            Ok(_) => Err(ClientError::InvalidMessage),
+                            Err(error) => Err(error),
+                        }));
+                    }
+                }
+                Some(ClientEvent::Reply { request, read, result }) if generation == Some(read.connection_generation) => {
+                    let frame = frames.remove(&request);
+                    let latest_follow = follow.as_ref().is_some_and(|(id, _, _)| *id == request);
+                    match result {
+                        Ok(ClientReply::Projects(rows)) => match store.apply_registry(&read, rows) {
+                            Ok(changes) => {
+                                registry_read |= pending.contains(&request);
+                                if !changes.is_empty() {
+                                    dispatch(Event::Projects(changes));
+                                }
+                            }
+                            Err(_) => dispatch(Event::StoreRejected),
+                        },
+                        Ok(ClientReply::Capabilities(caps)) => match store.apply_capabilities(&read, caps) {
+                            Ok(changes) => machine_rows(changes, &mut dispatch),
+                            Err(_) => dispatch(Event::StoreRejected),
+                        },
+                        Ok(ClientReply::MachineOverview(overview)) => match store.apply_machine_overview(&read, overview) {
+                            Ok(changes) => machine_rows(changes, &mut dispatch),
+                            Err(_) => dispatch(Event::StoreRejected),
+                        },
+                        Ok(ClientReply::Store(input)) => apply_input(&mut store, *input, &mut dispatch),
+                        Ok(ClientReply::Subscribed(id)) => {
+                            if let Some((_, execution, stream)) = follow.as_mut().filter(|_| latest_follow) {
+                                *stream = Some(id);
+                                dispatch(Event::HistoryReady(id, execution.clone()));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(ClientError::Cancelled) if frame => {}
+                        Err(error) => dispatch(Event::RequestFailed(error)),
+                    }
+                    if pending.remove(&request) && pending.is_empty() {
+                        dispatch(Event::MachineReadsFinished { registry_read: std::mem::take(&mut registry_read) });
+                    }
+                }
+                Some(ClientEvent::Subscription { input, .. }) => apply_input(&mut store, *input, &mut dispatch),
+                Some(ClientEvent::SubscriptionEnded { subscription, error }) => {
+                    if let Some((_, _, stream)) = follow.as_mut().filter(|(_, _, s)| *s == Some(subscription)) {
+                        *stream = None;
+                    }
+                    dispatch(Event::HistoryEnded(subscription, error));
+                }
+                Some(_) => {}
+                None => {
+                    if connected {
+                        dispatch(Event::State(StartupState::Unavailable));
+                    }
+                    break;
+                }
+            },
+            result = async {
+                session.client.submit_board_when_ready(pending_board.as_ref().unwrap()).await
+            }, if pending_board.is_some() => {
+                pending_board = None;
+                if result.is_err() {
+                    dispatch(Event::RequestFailed(ClientError::Unavailable {
+                        reason: "Workspace client is no longer accepting requests".into(),
+                    }));
+                }
+            },
+            command = commands.recv(), if pending_board.is_none() => match command {
+                Some(Command::Refresh) if connected && pending.is_empty() => pending = read_machine(&session, false, &mut dispatch),
+                Some(Command::Refresh) if !connected => dispatch(Event::RequestFailed(ClientError::Disconnected)),
+                Some(Command::Refresh) => {} // A refresh is already pending.
+                Some(Command::ReadSettings) if !connected => {
+                    dispatch(Event::Settings(Err(ClientError::Disconnected)));
+                }
+                Some(Command::ReadSettings) if settings_read.is_some() => {}
+                Some(Command::ReadSettings) => {
+                    let request = ClientRequest::MachineSettings { machine: session.machine.clone() };
+                    match session.client.try_submit(request) {
+                        Ok(id) => settings_read = Some(id),
+                        // The page waits for this answer: say why it was not read.
+                        Err(error) => dispatch(Event::Settings(Err(not_admitted(error)))),
+                    }
+                }
+                Some(Command::Read(ClientRequest::Board { project })) => {
+                    pending_board = Some(project);
+                }
+                Some(Command::Read(ClientRequest::FollowHistory { execution, request })) => {
+                    let submitted = ClientRequest::FollowHistory { execution: execution.clone(), request };
+                    match session.client.try_submit(submitted) {
+                        Ok(id) => follow = Some((id, execution, None)),
+                        Err(error) => dispatch(Event::FollowNotAdmitted(execution, error)),
+                    }
+                }
+                Some(Command::Read(ClientRequest::NextHistoryFrame { subscription })) => {
+                    // A pull for a stream that is no longer the latest follow's would only
+                    // be refused as closed; its end (or the new stream) is on its way.
+                    if follow.as_ref().is_some_and(|(_, _, stream)| *stream == Some(subscription)) {
+                        match session.client.try_submit(ClientRequest::NextHistoryFrame { subscription }) {
+                            Ok(id) => {
+                                frames.insert(id);
+                            }
+                            Err(error) => dispatch(Event::FrameNotAdmitted(subscription, error)),
+                        }
+                    }
+                }
+                Some(Command::Read(request)) => {
+                    if let Err(error) = session.client.try_submit(request) {
+                        dispatch(Event::SubmitFailed(error));
+                    }
+                }
+                Some(Command::Unsubscribe(id)) => {
+                    if let Err(error) = session.client.try_unsubscribe(id) {
+                        dispatch(Event::SubmitFailed(error));
+                    }
+                }
+                Some(command) => data.navigation(command, &mut dispatch),
+                None => break,
+            }
+        }
+    }
+    drop(session.inbox);
+    if session.client.shutdown_and_join().is_err() {
+        dispatch(Event::State(StartupState::Unavailable));
+    }
+}
+
+/// Why the transport did not take a request, in the shell's words.
+fn not_admitted(error: SubmitError) -> ClientError {
+    ClientError::Unavailable {
+        reason: match error {
+            SubmitError::Full => "The machine is busy and did not answer in time. Try again.",
+            SubmitError::Closed => "Workspace client is no longer accepting requests",
+            SubmitError::Unsupported => "This client cannot make that request.",
+        }
+        .into(),
+    }
+}
+
+fn read_machine(
+    session: &Session,
+    new_connection: bool,
+    dispatch: &mut impl FnMut(Event),
+) -> HashSet<RequestId> {
+    dispatch(Event::MachineReadsStarted { new_connection });
+    let machine = &session.machine;
+    let mut pending = HashSet::new();
+    for request in [
+        ClientRequest::Capabilities {
+            machine: machine.clone(),
+        },
+        ClientRequest::Projects {
+            machine: machine.clone(),
+        },
+        ClientRequest::MachineOverview {
+            machine: machine.clone(),
+        },
+    ] {
+        match session.client.try_submit(request) {
+            Ok(id) => {
+                pending.insert(id);
+            }
+            Err(error) => dispatch(Event::SubmitFailed(error)),
+        }
+    }
+    if pending.is_empty() {
+        dispatch(Event::MachineReadsFinished {
+            registry_read: false,
+        });
+    }
+    pending
+}
+
+fn machine_rows(changes: ChangeSet<MachineId, Machine>, dispatch: &mut impl FnMut(Event)) {
+    if !changes.is_empty() {
+        dispatch(Event::Machines(changes));
+    }
+}
+
+fn apply_input(store: &mut WorkspaceStore, input: StoreInput, dispatch: &mut impl FnMut(Event)) {
+    match store.apply(input) {
+        Ok(mut changes) => {
+            machine_rows(std::mem::take(&mut changes.machines), dispatch);
+            // An accepted board or history page is also a read completion, even with no
+            // row changes (a conversation with nothing said yet has been read).
+            if changes.board.is_some()
+                || changes.history.is_some()
+                || changes.rows_changed()
+                || !changes.effects.is_empty()
+            {
+                dispatch(Event::Store(Box::new(changes)));
+            }
+        }
+        Err(_) => dispatch(Event::StoreRejected),
+    }
+}
+
+#[cfg(all(test, unix, feature = "remote"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_never_picks_among_paired_machines_without_a_valid_saved_choice() {
+        let pairs = [("one".into(), "One".into()), ("two".into(), "Two".into())];
+        assert_eq!(choose_pair(&[], None), Err(StartupState::Unpaired));
+        assert_eq!(choose_pair(&pairs[..1], None), Ok(&pairs[0]));
+        assert_eq!(
+            choose_pair(&pairs, None),
+            Err(StartupState::PairingSelectionRequired)
+        );
+        assert_eq!(
+            choose_pair(&pairs, Some("forgotten")),
+            Err(StartupState::PairingSelectionRequired)
+        );
+        assert_eq!(choose_pair(&pairs, Some("two")), Ok(&pairs[1]));
+    }
+}

@@ -1,0 +1,209 @@
+// The native kit gallery window. Compiled only by the `gallery` example
+// (cargo run --features spike --example gallery); the library and its tests
+// never build it. The concepts page lives in its own module.
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { MotionTokens } from "../motion.slint";
+import { InputModality, InputScope } from "../focus.slint";
+import { MarkdownBridge, MarkdownDocument, MarkdownRow, MarkdownCell, MarkdownHit, MarkdownLink }
+    from "../markdown/index.slint";
+import { KitMenuEntry, KitDialog, KitSheet, KitCopyId, KitDialogText } from "../kit/overlays/index.slint";
+import { ControlSize, ButtonVariant, KitButton, KitRow } from "../kit/controls/index.slint";
+import { GallerySwatch, GalleryCodeLine } from "parts.slint";
+import { TokensPage, TypePage, ControlsPage, SurfacesPage, OverlaysPage, CopyPage,
+         ModalBackdropPage, ContentPage } from "pages.slint";
+import { ConceptPanelsPage, ConceptPhonePage } from "concepts.slint";
+import { ParityPage } from "parity.slint";
+import { ParitySurfacesPage, ParityDialogPage, ParityPhonePage } from "parity-surfaces.slint";
+import { TouchPage } from "touch.slint";
+import { MotionPage } from "motion.slint";
+
+export { Theme, Typography, MotionTokens, InputModality, MarkdownBridge, MarkdownDocument,
+         MarkdownRow, MarkdownCell, MarkdownHit, MarkdownLink, GallerySwatch, GalleryCodeLine,
+         KitMenuEntry }
+
+export component GalleryWindow inherits Window {
+    // tokens, type, type-150, controls, surfaces, overlays, copy, copy-edge, dialog,
+    // sheet, content, touch, concept-panels, concept-phone, parity, parity-surfaces,
+    // parity-dialog, parity-phone.
+    in property <string> page: "tokens";
+    in property <string> parity-markdown;
+    out property <Point> edge-at: { x: edge-copy.x + 14px, y: edge-copy.y + 14px };
+    // The parity page's state: base, kbd-button, kbd-field or ptr-button.
+    in property <string> parity-state: "base";
+    out property <Point> parity-pointer-at: parity.pointer-at;
+    in property <string> stamp;
+    in property <length> concept-width: 1280px;
+    in property <[GallerySwatch]> swatches;
+    in property <[GalleryCodeLine]> code-lines;
+    in property <string> code-path;
+    in property <string> markdown-source;
+    callback find-entry([KitMenuEntry], int, int, string) -> int;
+    out property <Point> copied-at: copy.copied-at;
+    out property <Point> manual-at: copy.manual-at;
+
+    public function prepare() {
+        if (root.page == "controls") { controls.focus-demo(); }
+        else if (root.page == "surfaces") { surfaces.focus-field(); }
+        else if (root.page == "overlays") { overlays.open-menu(); }
+        else if (root.page == "parity") { parity.prepare(); }
+        else if (root.page == "concept-panels") { panels.scenario = true; }
+    }
+    public function select-markdown(from: int, to: int) { content.select-demo(from, to); }
+    // Starts every transition of the motion page (a change of what each one shows).
+    public function play-motion() { motion.play(); }
+
+    private property <length> concept-height: root.concept-width < 600px ? 900px : 1040px;
+    title: "Cortex native kit gallery: " + root.page;
+    width: root.page == "tokens" ? 1180px
+        : root.page == "type" || root.page == "type-150" ? 1100px
+        : root.page == "controls" ? 1340px
+        : root.page == "surfaces" ? 1300px
+        : root.page == "overlays" ? 1080px
+        : root.page == "copy" || root.page == "copy-edge" ? 1000px
+        : root.page == "touch" ? 390px
+        : root.page == "parity-surfaces" || root.page == "parity-dialog" ? 900px
+        : root.page == "parity-phone" ? 390px
+        : root.page == "dialog" ? 900px
+        : root.page == "sheet" ? 390px
+        : root.page == "content" ? 1140px
+        : root.page == "concept-panels" ? max(1000px, root.concept-width + 48px)
+        : root.page == "parity" ? 900px
+        : root.page == "motion" ? 900px
+        : 940px;
+    height: root.page == "tokens" ? 860px
+        : root.page == "type" ? 720px
+        : root.page == "type-150" ? 860px
+        : root.page == "controls" ? 820px
+        : root.page == "surfaces" ? 1000px
+        : root.page == "overlays" ? 720px
+        : root.page == "copy" || root.page == "copy-edge" ? 300px
+        : root.page == "touch" ? 700px
+        : root.page == "parity-surfaces" ? 720px
+        : root.page == "parity-dialog" ? 640px
+        : root.page == "parity-phone" ? 600px
+        : root.page == "dialog" ? 560px
+        : root.page == "sheet" ? 720px
+        : root.page == "content" ? 760px
+        : root.page == "concept-panels" ? root.concept-height
+        : root.page == "parity" ? 640px
+        : root.page == "motion" ? 640px
+        // The phone frame (844 px) sits under a title and a three-line note.
+        : root.page == "concept-phone" ? 1080px
+        : 1020px;
+    background: Theme.canvas;
+    forward-focus: scope;
+
+    scope := InputScope {
+        tokens := TokensPage { visible: root.page == "tokens"; swatches: root.swatches; stamp: root.stamp; }
+        type-page := TypePage { visible: root.page == "type" || root.page == "type-150"; scaled: root.page == "type-150"; stamp: root.stamp; }
+        controls := ControlsPage { visible: root.page == "controls"; stamp: root.stamp; }
+        surfaces := SurfacesPage { visible: root.page == "surfaces"; stamp: root.stamp; }
+        overlays := OverlaysPage {
+            visible: root.page == "overlays";
+            active: root.page == "overlays";
+            stamp: root.stamp;
+            find-entry(e, at, step, prefix) => { return root.find-entry(e, at, step, prefix); }
+        }
+        copy := CopyPage {
+            visible: root.page == "copy" || root.page == "copy-edge";
+            stamp: root.stamp;
+            viewport-width: root.width;
+            viewport-height: root.height;
+        }
+        TouchPage { visible: root.page == "touch"; stamp: root.stamp; }
+        ModalBackdropPage { visible: root.page == "dialog" || root.page == "sheet"; sheet: root.page == "sheet"; stamp: root.stamp; }
+        content := ContentPage {
+            visible: root.page == "content";
+            stamp: root.stamp;
+            markdown-source: root.markdown-source;
+            code-lines: root.code-lines;
+            code-path: root.code-path;
+        }
+        panels := ConceptPanelsPage { visible: root.page == "concept-panels"; frame-width: root.concept-width; stamp: root.stamp; }
+        ConceptPhonePage { visible: root.page == "concept-phone"; stamp: root.stamp; }
+        parity := ParityPage {
+            visible: root.page == "parity";
+            active: root.page == "parity";
+            state: root.parity-state;
+            find-entry(e, at, step, prefix) => { return root.find-entry(e, at, step, prefix); }
+        }
+        ParitySurfacesPage { visible: root.page == "parity-surfaces"; markdown-source: root.parity-markdown; }
+        ParityDialogPage { visible: root.page == "parity-dialog"; }
+        ParityPhonePage { visible: root.page == "parity-phone"; }
+        motion := MotionPage { visible: root.page == "motion"; stamp: root.stamp; }
+    }
+    // A copy button near the bottom-right corner: its fallback popover flips above
+    // the button and shifts left to stay inside the window.
+    edge-copy := KitCopyId {
+        visible: root.page == "copy-edge";
+        x: root.width - 52px;
+        y: root.height - 44px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        object-id: "task-724e";
+        viewport-width: root.width;
+        viewport-height: root.height;
+        write-clipboard(id) => { return false; }
+    }
+    // The parity dialog: the kit's default 560 px panel, the webview .dlg width.
+    KitDialog {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: root.page == "parity-dialog";
+        in-view: root.page == "parity-dialog";
+        title: "Discard the draft?";
+        VerticalLayout {
+            spacing: 12px;
+            KitDialogText { text: "The draft has unsent changes. Discarding cannot be undone."; }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                KitButton { label: "Cancel"; variant: ButtonVariant.line; size: ControlSize.large; }
+                KitButton { label: "Discard"; variant: ButtonVariant.danger; size: ControlSize.large; }
+            }
+        }
+    }
+    // Modals mount at the window layer, as the kit requires.
+    KitDialog {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: root.page == "dialog";
+        in-view: root.page == "dialog";
+        title: "Discard the draft?";
+        preferred-panel-width: 420px;
+        VerticalLayout {
+            spacing: 12px;
+            Text {
+                text: "The draft has unsent changes. Discarding cannot be undone.";
+                wrap: word-wrap;
+                color: Theme.secondary;
+                font-family: Typography.ui-family;
+                font-size: 13px;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                KitButton { label: "Cancel"; variant: ButtonVariant.line; size: ControlSize.large; }
+                KitButton { label: "Discard"; variant: ButtonVariant.danger; size: ControlSize.large; }
+            }
+        }
+    }
+    // The public KitSheet as shipped; its content slot is reported in the gallery README.
+    // Mounted only on its page: its children currently render outside the sheet.
+    if root.page == "sheet": KitSheet {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        open: true;
+        safe-bottom: 20px;
+        title: "Task actions";
+        KitRow { icon: "↗"; title: "Open pull request"; touch-layout: true; }
+        KitRow { icon: "⧉"; title: "Copy task ID"; touch-layout: true; }
+        KitRow { icon: "✕"; title: "Stop the task"; touch-layout: true; }
+    }
+}

@@ -1,0 +1,10 @@
+// Motion compositions: each one starts its transition from a change of what it
+// shows (identity, order, docked state, slot), never from a timer. Lists pair
+// KitListItemMotion with the Rust `MotionListModel` (src/kit/motion.rs).
+// Content switches (page, tab, status) use KitContentTransition and the tab
+// strip; dialogs, menus and sheets carry their own open/close motion.
+export { MotionKind, MotionMode, MotionTokens, MotionClock, MotionTransition } from "../../motion.slint";
+export { KitContentTransition } from "../overlays/transitions.slint";
+export { KitListItemMotion } from "list-item.slint";
+export { KitPanelDock } from "panel-dock.slint";
+export { KitBoardCrossing } from "board-crossing.slint";

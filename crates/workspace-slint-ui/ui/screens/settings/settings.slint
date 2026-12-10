@@ -1,0 +1,645 @@
+// The Orchestration settings' Defaults page (orchestration.tsx falls back to `Defaults`,
+// orch-defaults.tsx) in its frame (orch-shared.tsx `Shell`): the context lane (the
+// machine and its connection, or the Section choice on a narrow page), the profile lane,
+// the status lane only while the webview would show one (the machine is offline), then
+// the scrolling page: the title
+// and lead, Needs attention (only while nothing is chosen), Default preset, Coordinator,
+// Language, New tasks and the Exact default route. Sizes and colours follow the
+// webview's settings surfaces (mockup-styles.css `.set-main`, `.srow`; workspace.css
+// `.set-ctx`, `.set-prof`, `.set-in`, `.ws-adv`; page-surfaces.css `.set-in .surface`,
+// `.set-in .srow`, the Charter page title and group headings) through the kit's
+// settings layout and controls.
+//
+// The native app reads these values but cannot save them yet, so every control is off
+// with its reason (the webview's read-only rule: each control keeps its value and says
+// why it cannot change). That reason alone adds no lane above the page.
+//
+// Motion (DESIGN.md "Native app motion"): the first read shows the kit skeleton, which
+// stops under reduced motion; values change only when the page reads them again.
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { StatusKind, StatusStyles } from "../../status.slint";
+import { KitButton, ControlSize, ButtonVariant, KitEmpty, KitSkeleton, SkeletonKind,
+         KitSettingsForm, KitSettingsSection, KitSettingsRow, KitSegmented, KitSwitch, KitPick,
+         KitOption, KitSizing } from "../../kit/controls/index.slint";
+import { KitScroller } from "../../kit/overlays/index.slint";
+
+// What the page shows: the read is out, it failed, or the values.
+export enum SettingsState { loading, failed, ready }
+
+// Everything the Defaults page shows. An empty `effort-id`, `auto-id` and so on leaves
+// its segmented control without a current option. `read-only-reason` is the reason every
+// control is off; empty when they can be used. `status` is the status lane's words
+// (orch-shared.tsx `Shell` status items), empty for no lane.
+export struct SettingsView {
+    state: SettingsState,
+    title: string,
+    lead: string,
+    failure: string,
+    read-only-reason: string,
+    status: string,
+    // The profile lane: the active profile's name, empty for none.
+    profile-name: string,
+    // Nothing is chosen for new tasks: Needs attention and the Status row say so.
+    unbound: bool,
+    unbound-text: string,
+    // Default preset: the Apply preset row's words.
+    preset-note: string,
+    // Coordinator.
+    has-coordinator: bool,
+    model-label: string,
+    effort-id: string,
+    effort-note: string,
+    efforts: [KitOption],
+    auto-id: string,
+    auto-options: [KitOption],
+    has-auto: bool,
+    adaptive: bool,
+    coordinator-models: string,
+    coordinator-models-action: string,
+    // Language.
+    language-id: string,
+    languages: [KitOption],
+    // New tasks.
+    mode-id: string,
+    modes: [KitOption],
+    checkout-id: string,
+    checkouts: [KitOption],
+    // Exact default route: the route's model, empty when none is saved.
+    route-model: string,
+}
+
+// `.set-in .surface`: the group's rows under a 1 px line, on the page background.
+component SettingsSurface inherits VerticalLayout {
+    Rectangle { height: 1px; background: Theme.line; }
+    @children
+}
+
+// A lane above the page (`.set-ctx.l-toolbar`, `.set-prof`): 24 px in, 12 px words in
+// the secondary ink, its bottom line.
+component SettingsLane inherits Rectangle {
+    in property <length> lane-height: 36px;
+    min-height: root.lane-height;
+    background: Theme.canvas;
+    @children
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+}
+
+// `.st` with its 12 px icon: the connection or the profile state, a word, never colour alone.
+component SettingsStateWord inherits HorizontalLayout {
+    in property <string> word;
+    in property <StatusKind> kind;
+    in property <bool> plain;
+    spacing: 5px;
+    alignment: start;
+    VerticalLayout {
+        alignment: center;
+        if root.plain: Rectangle {
+            width: 12px;
+            height: 12px;
+            Rectangle { y: 5.5px; x: 3px; width: 6px; height: 1px; background: Theme.muted; }
+        }
+        if !root.plain: Path {
+            width: 12px;
+            height: 12px;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            commands: "M 2.5 8 A 5.5 5.5 0 0 1 13.5 8 A 5.5 5.5 0 0 1 2.5 8 Z M 5.5 8.2 L 7.3 10 L 10.5 6.5";
+            stroke: StatusStyles.for-kind(root.kind).color;
+            stroke-width: 1.5px * 12 / 16;
+            stroke-line-cap: round;
+        }
+    }
+    Text {
+        text: root.word;
+        font-family: Typography.ui-family;
+        font-size: Typography.cap-size;
+        color: root.plain ? Theme.secondary : StatusStyles.for-kind(root.kind).color;
+        vertical-alignment: center;
+    }
+}
+
+export component SettingsScreen inherits Rectangle {
+    in property <SettingsView> view;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    // The machine the settings are for and its connection (the context lane).
+    in property <string> machine-name: "This computer";
+    in property <bool> connected;
+    out property <length> offset: scroller.offset;
+    callback retry-requested();
+
+    public function scroll-to(offset: length) {
+        scroller.scroll-to(offset);
+    }
+
+    private property <string> off: root.view.read-only-reason;
+    // workspace.css: a settings page 560 px wide or narrower (the phone) puts each
+    // control on the line below its name and description.
+    private property <bool> narrow: root.width <= 560px;
+    // `.l-tight-only` / `.l-tight-hide`: a tight page shows the Section choice in place
+    // of the machine's name.
+    private property <bool> tight: root.width < 720px;
+    // `.ws-adv`: Exact default route stays open while it holds a value.
+    private property <bool> route-open: root.view.route-model != "";
+
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: "Settings";
+
+    // Placed, not sized from: the page's width decides the lanes' content, so the
+    // lanes must not feed back into the page's own size.
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        // The context lane (`Context` in orch-shared.tsx).
+        SettingsLane {
+            accessible-role: groupbox;
+            accessible-label: "Machine and project";
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                spacing: 8px;
+                alignment: start;
+                if root.tight: VerticalLayout {
+                    alignment: center;
+                    KitPick {
+                        width: 150px;
+                        label: "Section";
+                        value-text: root.view.title;
+                        disabled-reason: "Choose another section in the sidebar.";
+                        touch-layout: root.touch-layout;
+                    }
+                }
+                if !root.tight: Text {
+                    text: root.machine-name;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.cap-size;
+                    font-weight: Typography.control-weight;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                SettingsStateWord {
+                    word: root.connected ? "Connected" : "Offline";
+                    kind: root.connected ? StatusKind.okay : StatusKind.idle;
+                }
+            }
+        }
+        // The profile lane (`ProfileBar`): the active profile and its state, then Save to
+        // profile and Save as new at the end; off with the page's reason.
+        if root.view.state == SettingsState.ready: SettingsLane {
+            lane-height: 40px;
+            accessible-role: groupbox;
+            accessible-label: "Profile";
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 6px;
+                padding-bottom: 6px;
+                spacing: 6px;
+                // `.l-compact-hide`: the caption gives way on a tight page.
+                if !root.tight: Text {
+                    text: "Profile";
+                    font-family: Typography.ui-family;
+                    font-size: Typography.cap-size;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    // `.set-prof :is(.pick, .chip, .btn)`: 28 px (deviation 10 on touch).
+                    KitPick {
+                        width: 140px;
+                        height: root.touch-layout ? Metrics.touch-field : 28px;
+                        label: "Profile";
+                        value-text: root.view.profile-name;
+                        empty-text: "No profile";
+                        disabled-reason: root.off;
+                        touch-layout: root.touch-layout;
+                    }
+                }
+                if root.view.profile-name == "": SettingsStateWord {
+                    word: "No profile";
+                    plain: true;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    KitButton {
+                        height: root.touch-layout ? Metrics.touch-button : 28px;
+                        label: "Save to profile";
+                        size: ControlSize.small;
+                        variant: ButtonVariant.line;
+                        enabled: false;
+                        disabled-reason: root.off != "" ? root.off : "No profile is active";
+                        touch-layout: root.touch-layout;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    KitButton {
+                        height: root.touch-layout ? Metrics.touch-button : 28px;
+                        label: "Save as new…";
+                        size: ControlSize.small;
+                        variant: ButtonVariant.line;
+                        enabled: root.off == "";
+                        disabled-reason: root.off;
+                        touch-layout: root.touch-layout;
+                    }
+                }
+            }
+        }
+        // The status lane (`StatusLane`), only for a status the webview shows there.
+        if root.view.state == SettingsState.ready && root.view.status != "": SettingsLane {
+            lane-height: Metrics.strip-min-height;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.view.status;
+            HorizontalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 9px;
+                padding-bottom: 9px;
+                Text {
+                    text: root.view.status;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.section-size;
+                    color: Theme.secondary;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+
+        scroller := KitScroller {
+            vertical-stretch: 1;
+            label: root.view.title;
+            inline-gap: 0px;
+            block-gap: 0px;
+            touch-layout: root.touch-layout;
+
+            form := KitSettingsForm {
+                page-surface: true;
+
+                // `.page-h`: the Charter page title (21 px, 1.3) and the 14 px lead 4 px
+                // below it, at most 68 characters wide, at the form's start edge.
+                VerticalLayout {
+                    spacing: 4px;
+                    title := Text {
+                        text: root.view.title;
+                        color: Theme.text;
+                        font-family: Typography.prose-family;
+                        font-size: Typography.page-title-size;
+                        font-weight: Typography.control-weight;
+                        letter-spacing: -0.005 * Typography.page-title-size;
+                        line-height-factor: KitSizing.line-factor(1.3 * Typography.page-title-size, self.font-metrics.ascent, self.font-metrics.descent);
+                        wrap: word-wrap;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: self.text;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        Text {
+                            // 68ch of the 14 px detail size.
+                            max-width: 68 * 0.55 * Typography.detail-size;
+                            text: root.view.lead;
+                            color: Theme.secondary;
+                            font-family: Typography.ui-family;
+                            font-size: Typography.detail-size;
+                            line-height-factor: KitSizing.line-factor(1.5 * Typography.detail-size, self.font-metrics.ascent, self.font-metrics.descent);
+                            wrap: word-wrap;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: self.text;
+                        }
+                    }
+                }
+
+                if root.view.state == SettingsState.loading: KitSkeleton {
+                    kind: SkeletonKind.list;
+                    label: "Loading the settings…";
+                    in-view: root.in-view;
+                }
+
+                // One compact block with its one action (Concept E empty and failure states).
+                if root.view.state == SettingsState.failed: KitEmpty {
+                    message: root.view.failure;
+                    action-label: "Try again";
+                    action-available: true;
+                    touch-layout: root.touch-layout;
+                    action-requested => { root.retry-requested(); }
+                }
+
+                // Needs attention: only while nothing is chosen for new tasks.
+                if root.view.state == SettingsState.ready && root.view.unbound: KitSettingsSection {
+                    title: "Needs attention";
+                    count: "1";
+                    page-surface: true;
+                    touch-layout: root.touch-layout;
+                    SettingsSurface {
+                        KitSettingsRow {
+                            page-surface: true;
+                            first: true;
+                            title: "Coordinator not bound: " + root.view.unbound-text;
+                        }
+                    }
+                }
+
+                if root.view.state == SettingsState.ready: KitSettingsSection {
+                    title: "Default preset";
+                    hint-label: "default preset";
+                    hint: "The bundled default preset supplies routing.json, defaults.json and disabled MCP examples in mcp-servers.json. Apply creates only absent files; it never replaces existing settings or profiles. Reset replaces only routing.json and defaults.json after private backups.";
+                    page-surface: true;
+                    touch-layout: root.touch-layout;
+                    SettingsSurface {
+                        KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            first: true;
+                            title: "Apply preset";
+                            description: root.view.preset-note;
+                            KitButton {
+                                label: "Apply preset";
+                                size: ControlSize.small;
+                                variant: ButtonVariant.line;
+                                enabled: false;
+                                disabled-reason: root.off;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                        KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            title: "Reset to default";
+                            description: "Replaces routing and defaults with the preset, after a warning. A backup of each file is kept.";
+                            KitButton {
+                                label: "Reset to default…";
+                                size: ControlSize.small;
+                                variant: ButtonVariant.line;
+                                enabled: false;
+                                disabled-reason: root.off;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                    }
+                }
+
+                if root.view.state == SettingsState.ready: KitSettingsSection {
+                    title: "Coordinator";
+                    hint-label: "coordinator";
+                    page-surface: true;
+                    touch-layout: root.touch-layout;
+                    SettingsSurface {
+                        KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            first: true;
+                            title: "Model";
+                            description: "The agent you talk to. Enabled, available models, grouped by engine.";
+                            recommendation: "A strong general model; it plans and checks the work.";
+                            KitPick {
+                                width: 240px;
+                                label: "Main model";
+                                value-text: root.view.model-label;
+                                empty-text: "Choose a model";
+                                disabled-reason: root.off;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                        if root.view.has-coordinator: KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            title: "Effort";
+                            description: root.view.effort-note;
+                            KitSegmented {
+                                label: "Effort";
+                                options: root.view.efforts;
+                                current-id: root.view.effort-id;
+                                in-settings-row: true;
+                                disabled-reason: root.off;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                        KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            title: "Auto routing";
+                            description: "Instead of one model, new tasks start with Auto: the runtime picks the coordinator's model and effort by the strategy below. Off keeps the model above for every new task.";
+                            KitSegmented {
+                                label: "Auto routing for new tasks";
+                                options: root.view.auto-options;
+                                current-id: root.view.auto-id;
+                                in-settings-row: true;
+                                disabled-reason: root.off;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                        if root.view.has-auto: KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            title: "Adaptive escalation";
+                            description: "Upgrade the coordinator during the task when it needs more.";
+                            KitSwitch {
+                                label: "Adaptive escalation for new tasks";
+                                checked: root.view.adaptive;
+                                enabled: root.off == "";
+                                disabled-reason: root.off;
+                                show-reason: false;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                        KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            title: "Coordinator models";
+                            description: root.view.coordinator-models;
+                            KitButton {
+                                label: root.view.coordinator-models-action;
+                                size: ControlSize.small;
+                                variant: ButtonVariant.line;
+                                enabled: false;
+                                disabled-reason: "This page is not in the native app yet.";
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                        // Status (`coordinatorResolution`): the native app shows only the
+                        // case it can tell from the read, nothing chosen.
+                        if root.view.unbound: KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            title: "Status";
+                            description: "What this resolves to now.";
+                            HorizontalLayout {
+                                spacing: 5px;
+                                Text {
+                                    text: "✕";
+                                    font-size: Typography.cap-size;
+                                    color: StatusStyles.for-kind(StatusKind.danger).color;
+                                    vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                                Text {
+                                    text: root.view.unbound-text;
+                                    font-family: Typography.ui-family;
+                                    font-size: Typography.cap-size;
+                                    color: StatusStyles.for-kind(StatusKind.danger).color;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.view.state == SettingsState.ready: KitSettingsSection {
+                    title: "Language";
+                    hint-label: "language";
+                    hint: "Language of replies, plans and reports. Automatic follows the language of your message. Recommended: Automatic, or Russian to always get Russian.";
+                    page-surface: true;
+                    touch-layout: root.touch-layout;
+                    SettingsSurface {
+                        KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            first: true;
+                            title: "Language of replies";
+                            description: "Replies, plans and reports. Automatic follows the language of your message. It does not guarantee the language of model replies.";
+                            recommendation: "Automatic, or Russian to always get Russian.";
+                            KitSegmented {
+                                label: "Language";
+                                options: root.view.languages;
+                                current-id: root.view.language-id;
+                                in-settings-row: true;
+                                disabled-reason: root.off;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                    }
+                }
+
+                if root.view.state == SettingsState.ready: KitSettingsSection {
+                    title: "New tasks";
+                    page-surface: true;
+                    touch-layout: root.touch-layout;
+                    SettingsSurface {
+                        KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            first: true;
+                            title: "Access mode";
+                            description: "What engine tools may do without asking. In every mode a command can read anything your account can read.";
+                            KitSegmented {
+                                label: "Access mode";
+                                options: root.view.modes;
+                                current-id: root.view.mode-id;
+                                in-settings-row: true;
+                                disabled-reason: root.off;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                        KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            title: "Checkout for new tasks";
+                            description: "Preselected in New task. You choose each time.";
+                            KitSegmented {
+                                label: "Default checkout";
+                                options: root.view.checkouts;
+                                current-id: root.view.checkout-id;
+                                in-settings-row: true;
+                                disabled-reason: root.off;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                    }
+                }
+
+                // `.ws-adv` Exact default route: a 26 px, 13 px disclosure in the secondary
+                // ink; open, the recommendation and the route's rows.
+                if root.view.state == SettingsState.ready: VerticalLayout {
+                    spacing: 10px;
+                    adv := Rectangle {
+                        height: root.touch-layout ? Metrics.touch-target : 26px;
+                        accessible-role: button;
+                        accessible-label: "Exact default route";
+                        accessible-expandable: true;
+                        accessible-expanded: root.route-open;
+                        accessible-action-default => {
+                            if (root.view.route-model == "") { root.route-open = !root.route-open; }
+                        }
+                        HorizontalLayout {
+                            spacing: 5px;
+                            alignment: start;
+                            VerticalLayout {
+                                alignment: center;
+                                Path {
+                                    width: 12px;
+                                    height: 12px;
+                                    viewbox-width: 16;
+                                    viewbox-height: 16;
+                                    commands: root.route-open ? "M 4 6 L 8 10 L 12 6" : "M 6 4 L 10 8 L 6 12";
+                                    stroke: adv-hit.has-hover ? Theme.text : Theme.secondary;
+                                    stroke-width: 1.5px * 12 / 16;
+                                    stroke-line-cap: round;
+                                }
+                            }
+                            Text {
+                                text: "Exact default route";
+                                font-family: Typography.ui-family;
+                                font-size: Typography.section-size;
+                                color: adv-hit.has-hover ? Theme.text : Theme.secondary;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+                        adv-hit := TouchArea {
+                            clicked => {
+                                if (root.view.route-model == "") { root.route-open = !root.route-open; }
+                            }
+                        }
+                    }
+                    if root.route-open: Text {
+                        text: "Recommended: Leave this off and use the coordinator above.";
+                        font-family: Typography.ui-family;
+                        font-size: Typography.cap-size;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
+                    if root.route-open && root.view.route-model == "": SettingsSurface {
+                        KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            first: true;
+                            title: "Use an exact route";
+                            description: "Pins new tasks to one connection and model. It changes if the connection is registered again.";
+                            KitButton {
+                                label: "Use an exact route";
+                                size: ControlSize.small;
+                                variant: ButtonVariant.line;
+                                enabled: false;
+                                disabled-reason: root.off;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                    }
+                    if root.route-open && root.view.route-model != "": SettingsSurface {
+                        KitSettingsRow {
+                            page-surface: true;
+                            stacked: root.narrow;
+                            first: true;
+                            title: "Model";
+                            description: "An exact route changes if a connection is registered again.";
+                            KitPick {
+                                width: 240px;
+                                label: "Route model";
+                                value-text: root.view.route-model;
+                                disabled-reason: root.off;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

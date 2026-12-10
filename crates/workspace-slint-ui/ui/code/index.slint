@@ -1,0 +1,67 @@
+// File-view lines only; Markdown fences deliberately do not use this component.
+import { Theme } from "../tokens.slint";
+export { Theme }
+
+export component HighlightedLine inherits Rectangle {
+    in property <[string]> texts;
+    in property <[string]> classes;
+    in property <[string]> prefixes;
+    in property <string> plain-text;
+    in property <length> font-size: 12px;
+    // Scroll containers can use the native caret position to keep it in view.
+    callback caret-moved(Point);
+    background: transparent;
+    height: measure.preferred-height;
+    width: measure.preferred-width;
+    // Slint rounds Text's preferred width up to a logical pixel. Measure
+    // prefixes instead of summing rounded token widths, and centre the
+    // rounding interval to keep each boundary within half a logical pixel.
+    measure := Text {
+        visible: false;
+        text: root.plain-text;
+        font-family: "JetBrains Mono";
+        font-size: root.font-size;
+    }
+    for token[i] in root.texts: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        prefix := Text {
+            visible: false;
+            text: root.prefixes[i];
+            font-family: "JetBrains Mono";
+            font-size: root.font-size;
+        }
+        run := Text {
+            x: i == 0 ? 0px : prefix.preferred-width - 0.5px;
+            width: self.preferred-width;
+            height: root.height;
+            text: token;
+            font-family: "JetBrains Mono";
+            font-size: root.font-size;
+            vertical-alignment: center;
+            accessible-role: none;
+            color: root.classes[i] == "tok-k" ? Theme.syntax-keyword :
+                root.classes[i] == "tok-s" ? Theme.syntax-string :
+                root.classes[i] == "tok-f" ? Theme.syntax-function :
+                root.classes[i] == "tok-c" ? Theme.syntax-comment :
+                root.classes[i] == "tok-n" ? Theme.syntax-number :
+                root.classes[i] == "tok-t" ? Theme.syntax-type : Theme.text;
+        }
+    }
+    // Native input owns selection and clipboard handling; the coloured runs remain visible.
+    TextInput {
+        width: parent.width;
+        height: parent.height;
+        text: root.plain-text;
+        read-only: true;
+        cursor-position-changed(position) => { root.caret-moved(position); }
+        font-family: "JetBrains Mono";
+        font-size: root.font-size;
+        color: transparent;
+        vertical-alignment: center;
+        accessible-role: text;
+        accessible-label: root.plain-text;
+    }
+}

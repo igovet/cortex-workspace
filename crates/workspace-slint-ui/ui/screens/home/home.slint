@@ -1,0 +1,578 @@
+// Home (home.tsx `Home`): the Needs you list, where each task or sprint waiting on the
+// owner appears once with what it waits for, where and how long, then the machine's
+// projects with what works, waits and is in review in each. Sizes and colours follow
+// the webview: mockup-styles.css `.home`, `.home-in`, `.need`, `.tr`, `.tr.th`;
+// page-surfaces.css (flat surfaces under a 1 px line, serif section titles, 24 px
+// between sections); layout.css `.l-sect`; workspace.css `.l-sect .more` and the
+// 860 px and 560 px container rules.
+//
+// A page 560 px wide or narrower reads a Needs you line in three: kind and age, the
+// question, then where it comes from. Its projects table keeps the project, Working,
+// Needs you and Review columns and the way in, as the webview's phone-width pane does.
+// A touch layout uses the enlarged 52 px rows (deviation 10). Each row is a single
+// press target that fills the row, so no two targets overlap. The section heads are
+// 44 px tall on a touch layout, so that the Inbox link's 44 px target stays inside
+// its head (deviation 1, Rhythm).
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { InputModality, FocusLine } from "../../focus.slint";
+import { KitEmpty, KitSkeleton, SkeletonKind, KitHitArea, StatusKind,
+         StatusStyles } from "../../kit/controls/index.slint";
+import { KitScroller } from "../../kit/overlays/index.slint";
+import { ShellIcons, ShellGlyph } from "../../shell/icons.slint";
+import { ShellTiles } from "../../shell/sidebar.slint";
+
+// What the Needs you section shows: its first read is still out, or the list.
+export enum HomeState { loading, ready }
+
+// One Needs you line (`NeedRow`). `key` names the task or sprint for the host; `icon`
+// is a ShellIcons mark coloured by `tone`; `place` is the project and task or sprint;
+// `age` is how long it waits ("waiting 5m") or how long ago it changed.
+export struct HomeNeed {
+    key: string,
+    kind: string,
+    icon: string,
+    tone: StatusKind,
+    ask: string,
+    place: string,
+    age: string,
+}
+
+// One project line (`ProjectLine`). Counts are empty when zero (the webview's `.none`).
+// `spoken` is the row's whole accessible description.
+export struct HomeProject {
+    key: string,
+    name: string,
+    tile: string,
+    tile-index: int,
+    working: string,
+    needs: string,
+    review: string,
+    sprints: string,
+    worktrees: string,
+    activity: string,
+    spoken: string,
+}
+
+// Everything Home shows besides its lists.
+export struct HomeView {
+    state: HomeState,
+    needs-count: int,
+    project-count: int,
+    empty-message: string,
+    loading-label: string,
+}
+
+// `.l-sect` on Home: the serif section title, its count and one link at the end.
+component HomeSection inherits Rectangle {
+    in property <string> title;
+    in property <int> count;
+    in property <string> link;
+    in property <bool> touch-layout;
+    callback link-activated();
+
+    height: root.touch-layout ? Metrics.touch-target : Typography.fit(Metrics.section-height);
+    HorizontalLayout {
+        padding-left: Metrics.inset;
+        padding-right: Metrics.inset;
+        spacing: 8px;
+        // `.home-in .l-sect-t`: 500 19 px Charter at 1.3.
+        Text {
+            text: root.title;
+            font-family: Typography.prose-family;
+            font-size: Typography.subheading-size;
+            font-weight: Typography.control-weight;
+            color: Theme.text;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.title + ", " + root.count;
+        }
+        // `.l-sect > .n`.
+        Text {
+            text: root.count;
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            color: Theme.muted;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+            accessible-role: none;
+        }
+        // `.l-sect .more`: a quiet link.
+        if root.link != "": Rectangle {
+            horizontal-stretch: 0;
+            width: root.touch-layout ? max(Metrics.touch-target, link-text.preferred-width) : link-text.preferred-width;
+            accessible-role: button;
+            accessible-label: root.link;
+            accessible-action-default => { root.link-activated(); }
+            link-text := Text {
+                text: root.link;
+                font-family: Typography.ui-family;
+                font-size: root.touch-layout ? Typography.content-size : Typography.cap-size;
+                horizontal-alignment: center;
+                color: link-hit.has-hover && !root.touch-layout ? Theme.text : Theme.secondary;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            link-key := FocusScope {
+                focus-on-click: false;
+                key-pressed(event) => {
+                    InputModality.observe-key(event.text);
+                    if (event.text == Key.Return || event.text == " ") {
+                        root.link-activated();
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            FocusLine { focused: link-key.has-focus; }
+            link-hit := KitHitArea {
+                touch-layout: root.touch-layout;
+                painted-width: parent.width;
+                painted-height: parent.height;
+                clicked => { root.link-activated(); }
+            }
+        }
+    }
+}
+
+// A pressable line of a Home surface: the 1 px line above it, hover, the focus line,
+// Return or Space, and one press target the size of the row.
+component HomeRow inherits Rectangle {
+    in property <bool> touch-layout;
+    in property <string> spoken;
+    in property <string> description;
+    out property <bool> hovered: !root.touch-layout && hit.has-hover;
+    out property <bool> has-focus: key.has-focus;
+    callback activated();
+
+    background: root.hovered ? Theme.hover-surface : transparent;
+    accessible-role: button;
+    accessible-label: root.spoken;
+    accessible-description: root.description;
+    accessible-action-default => { root.activated(); }
+
+    Rectangle { y: 0px; height: 1px; background: Theme.line; }
+    @children
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    FocusLine { focused: key.has-focus; border-radius: Metrics.control-radius; }
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.width;
+        painted-height: root.height;
+        down => { key.focus(); }
+        clicked => { root.activated(); }
+    }
+}
+
+// The kind of a Needs you line: its mark and word in the tone's colour.
+component NeedKind inherits HorizontalLayout {
+    in property <HomeNeed> need;
+    in property <bool> touch-layout;
+    spacing: 6px;
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: 0;
+        ShellGlyph {
+            icon: ShellIcons.for-mark(root.need.icon);
+            size: Metrics.icon-size;
+            ink: StatusStyles.for-kind(root.need.tone).color;
+        }
+    }
+    Text {
+        text: root.need.kind;
+        font-family: Typography.ui-family;
+        font-size: root.touch-layout ? Typography.ui-size : Typography.cap-size;
+        color: StatusStyles.for-kind(root.need.tone).color;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+// `.need`: kind (132 px), the question, where (up to 280 px) and age (76 px) on one
+// 44 px line; on a narrow page the three-line form of the 560 px rule.
+component NeedRow inherits Rectangle {
+    in property <HomeNeed> need;
+    in property <bool> narrow;
+    in property <bool> touch-layout;
+    callback activated();
+
+    min-height: root.touch-layout ? Metrics.touch-row : Typography.fit(44px);
+    HomeRow {
+        spoken: root.need.kind + ": " + root.need.ask;
+        description: root.need.age == "" ? root.need.place : root.need.place + ", " + root.need.age;
+        touch-layout: root.touch-layout;
+        activated => { root.activated(); }
+        VerticalLayout {
+            alignment: center;
+            padding-left: Metrics.inset;
+            padding-right: Metrics.inset;
+            padding-top: root.narrow ? 10px : 0px;
+            padding-bottom: root.narrow ? 10px : 0px;
+            spacing: 4px;
+            if !root.narrow: HorizontalLayout {
+                spacing: 10px;
+                NeedKind {
+                    width: 132px;
+                    need: root.need;
+                    touch-layout: root.touch-layout;
+                }
+                Text {
+                    text: root.need.ask;
+                    font-family: Typography.ui-family;
+                    font-size: root.touch-layout ? Typography.reading-size : Typography.section-size;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    accessible-role: none;
+                }
+                Text {
+                    width: min(280px, max(0px, (root.width - 2 * Metrics.inset) * 0.3));
+                    text: root.need.place;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.cap-size;
+                    color: Theme.secondary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                Text {
+                    width: 76px;
+                    text: root.need.age;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.cap-size;
+                    color: Theme.muted;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+            if root.narrow: HorizontalLayout {
+                spacing: 10px;
+                NeedKind {
+                    horizontal-stretch: 1;
+                    need: root.need;
+                    touch-layout: root.touch-layout;
+                }
+                Text {
+                    horizontal-stretch: 0;
+                    text: root.need.age;
+                    font-family: Typography.ui-family;
+                    font-size: root.touch-layout ? Typography.ui-size : Typography.cap-size;
+                    color: Theme.muted;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+            if root.narrow: Text {
+                text: root.need.ask;
+                font-family: Typography.ui-family;
+                font-size: root.touch-layout ? Typography.reading-size : Typography.section-size;
+                color: Theme.text;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+            if root.narrow: Text {
+                text: root.need.place;
+                font-family: Typography.ui-family;
+                font-size: root.touch-layout ? Typography.ui-size : Typography.cap-size;
+                color: Theme.secondary;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+// The project table's column widths (`.tr` grid columns for the table's width).
+// `mode` 0 is the full table, 1 drops Worktrees (860 px or narrower) and 2 keeps the
+// project, Working, Needs you, Review and the way in (560 px or narrower).
+struct HomeColumns {
+    mode: int,
+    gap: length,
+    project: length,
+    working: length,
+    needs: length,
+    review: length,
+    sprints: length,
+    worktrees: length,
+    activity: length,
+    open: length,
+}
+
+// One table cell: a count or a word, elided to its column.
+component HomeCell inherits Text {
+    in property <bool> touch-layout;
+    font-family: Typography.ui-family;
+    font-size: root.touch-layout ? Typography.ui-size : Typography.section-size;
+    color: Theme.text;
+    vertical-alignment: center;
+    overflow: elide;
+    accessible-role: none;
+}
+
+// `.tr.th`: the table's 30 px head row in 12 px muted words.
+component ProjectHead inherits Rectangle {
+    in property <HomeColumns> columns;
+    height: Typography.fit(30px);
+    accessible-role: none;
+    HorizontalLayout {
+        padding-left: Metrics.inset;
+        padding-right: 4px;
+        spacing: root.columns.gap;
+        for cell[i] in [
+            { text: "Project", width: root.columns.project, shown: true },
+            { text: "Working", width: root.columns.working, shown: true },
+            { text: "Needs you", width: root.columns.needs, shown: true },
+            { text: "Review", width: root.columns.review, shown: true },
+            { text: "Sprints", width: root.columns.sprints, shown: root.columns.mode < 2 },
+            { text: "Worktrees", width: root.columns.worktrees, shown: root.columns.mode < 1 },
+            { text: "Last activity", width: root.columns.activity, shown: root.columns.mode < 2 },
+            { text: "", width: root.columns.open, shown: true },
+        ]: Text {
+            visible: cell.shown;
+            width: cell.shown ? cell.width : 0px;
+            text: cell.text;
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            color: Theme.muted;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+}
+
+// `.tr.ws-tr`: tile and name, the counts, the running sprint, worktrees, the last
+// activity and the way in; the whole row opens the project's board.
+component ProjectRow inherits Rectangle {
+    in property <HomeProject> project;
+    in property <HomeColumns> columns;
+    in property <bool> touch-layout;
+    callback activated();
+
+    height: root.touch-layout ? Metrics.touch-row : Typography.fit(38px);
+    HomeRow {
+        spoken: root.project.name;
+        description: root.project.spoken;
+        touch-layout: root.touch-layout;
+        activated => { root.activated(); }
+        HorizontalLayout {
+            padding-left: Metrics.inset;
+            padding-right: 4px;
+            spacing: root.columns.gap;
+            HorizontalLayout {
+                width: root.columns.project;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 5px;
+                        background: ShellTiles.wash(root.project.tile-index);
+                        accessible-role: none;
+                        Text {
+                            text: root.project.tile;
+                            font-family: Typography.ui-family;
+                            font-size: 11px;
+                            font-weight: Typography.group-weight;
+                            color: ShellTiles.ink(root.project.tile-index);
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                }
+                HomeCell {
+                    text: root.project.name;
+                    font-weight: Typography.control-weight;
+                    touch-layout: root.touch-layout;
+                    horizontal-stretch: 1;
+                }
+            }
+            HomeCell {
+                width: root.columns.working;
+                text: root.project.working;
+                touch-layout: root.touch-layout;
+            }
+            HomeCell {
+                width: root.columns.needs;
+                text: root.project.needs;
+                color: StatusStyles.for-kind(StatusKind.warning).color;
+                touch-layout: root.touch-layout;
+            }
+            HomeCell {
+                width: root.columns.review;
+                text: root.project.review;
+                touch-layout: root.touch-layout;
+            }
+            if root.columns.mode < 2: HomeCell {
+                width: root.columns.sprints;
+                text: root.project.sprints;
+                touch-layout: root.touch-layout;
+            }
+            if root.columns.mode < 1: HomeCell {
+                width: root.columns.worktrees;
+                text: root.project.worktrees;
+                touch-layout: root.touch-layout;
+            }
+            if root.columns.mode < 2: HomeCell {
+                width: root.columns.activity;
+                text: root.project.activity;
+                color: Theme.muted;
+                touch-layout: root.touch-layout;
+            }
+            // `.ib` with the arrow: drawn only; the row itself is the press target.
+            Rectangle {
+                width: root.columns.open;
+                ShellGlyph {
+                    icon: ShellIcons.arrow-right;
+                    size: Metrics.icon-size;
+                    ink: Theme.muted;
+                }
+            }
+        }
+    }
+}
+
+// The Home page.
+export component HomeScreen inherits Rectangle {
+    in property <HomeView> view;
+    in property <[HomeNeed]> needs;
+    in property <[HomeProject]> projects;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    out property <length> offset: scroller.offset;
+    // The page reads at the 560 px rule (webview `@container page (max-width: 560px)`).
+    out property <bool> narrow: root.width <= 560px;
+    // `.home-in`: at most 1240 px, centred.
+    out property <length> inner-width: min(1240px, scroller.content-width);
+    private property <HomeColumns> columns: root.table-columns(root.inner-width);
+    out property <int> table-mode: root.columns.mode;
+    callback need-opened(string);
+    callback project-opened(string);
+    callback inbox-requested();
+
+    public function scroll-to(offset: length) { scroller.scroll-to(offset); }
+
+    pure function table-columns(table: length) -> HomeColumns {
+        // `.tr`: padding 0 4 px 0 12 px.
+        let inner = max(0px, table - Metrics.inset - 4px);
+        if (table <= 560px) {
+            // minmax(0, 1fr) 52 64 44 44 with 4 px between.
+            return {
+                mode: 2, gap: 4px, project: max(0px, inner - 204px - 16px), working: 52px,
+                needs: 64px, review: 44px, sprints: 0px, worktrees: 0px, activity: 0px, open: 44px,
+            };
+        }
+        if (table <= 860px) {
+            // minmax(160, 2fr) 72 84 64 minmax(96, 1.1fr) 104 32 with 8 px between.
+            let medium = max(0px, inner - 356px - 48px);
+            return {
+                mode: 1, gap: 8px, project: max(160px, medium * 2 / 3.1), working: 72px, needs: 84px,
+                review: 64px, sprints: max(96px, medium * 1.1 / 3.1), worktrees: 0px, activity: 104px,
+                open: 32px,
+            };
+        }
+        // minmax(180, 2fr) 72 84 64 minmax(120, 1.1fr) minmax(112, 1fr) 104 32.
+        let wide = max(0px, inner - 356px - 56px);
+        return {
+            mode: 0, gap: 8px, project: max(180px, wide * 2 / 4.1), working: 72px, needs: 84px,
+            review: 64px, sprints: max(120px, wide * 1.1 / 4.1), worktrees: max(112px, wide / 4.1),
+            activity: 104px, open: 32px,
+        };
+    }
+
+    background: Theme.canvas;
+    accessible-role: groupbox;
+    accessible-label: "Home";
+
+    // `.home`: 24 px above and below, 24 px at the sides (16 px on a narrow page).
+    scroller := KitScroller {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        label: "Home";
+        inline-gap: root.narrow ? 16px : 24px;
+        block-gap: 24px;
+        touch-layout: root.touch-layout;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                width: root.inner-width;
+                spacing: 24px;
+                // Needs you.
+                VerticalLayout {
+                    HomeSection {
+                        title: "Needs you";
+                        count: root.view.needs-count;
+                        link: "Inbox";
+                        touch-layout: root.touch-layout;
+                        link-activated => { root.inbox-requested(); }
+                    }
+                    if root.view.state == HomeState.loading: VerticalLayout {
+                        padding-top: 8px;
+                        KitSkeleton {
+                            kind: SkeletonKind.list;
+                            label: root.view.loading-label;
+                            in-view: root.in-view;
+                        }
+                    }
+                    if root.view.state == HomeState.ready && root.needs.length == 0: Rectangle {
+                        Rectangle { y: 0px; height: 1px; background: Theme.line; }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            alignment: start;
+                            KitEmpty {
+                                message: root.view.empty-message;
+                                touch-layout: root.touch-layout;
+                            }
+                        }
+                    }
+                    if root.view.state == HomeState.ready: VerticalLayout {
+                        for need in root.needs: NeedRow {
+                            need: need;
+                            narrow: root.narrow;
+                            touch-layout: root.touch-layout;
+                            activated => { root.need-opened(need.key); }
+                        }
+                    }
+                }
+                // Projects.
+                VerticalLayout {
+                    HomeSection {
+                        title: "Projects";
+                        count: root.view.project-count;
+                        touch-layout: root.touch-layout;
+                    }
+                    VerticalLayout {
+                        Rectangle { height: 1px; background: Theme.line; }
+                        ProjectHead { columns: root.columns; }
+                        for project in root.projects: ProjectRow {
+                            project: project;
+                            columns: root.columns;
+                            touch-layout: root.touch-layout;
+                            activated => { root.project-opened(project.key); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

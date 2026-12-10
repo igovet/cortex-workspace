@@ -1,13 +1,287 @@
 # ACP orchestration
 
-> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed.
+Workers receive recent question and answer pairs in their assignment constraints. Clipped previews are marked incomplete. When verification requires an observation only the owner can make, request it through a structured question. A localized final answer can identify each retained check by its exact name and supply a translated display label.
 
+> Runtime ownership, tool admission and synthesis are grounded in the Rust sources linked below. Detailed behavior without a Rust source or versioned observation remains unverified.
 
-Cortex is the incoming ACP agent and the owner of orchestration. ACP transports
-messages and sessions; the models propose plans, solve assignments and synthesize
+Cortex is the owner of orchestration. Its [native driver](../../../crates/workspace-service/src/native_driver.rs) runs the shared [Core lifecycle](../../../crates/cortex-core/src/lifecycle.rs), and [the tool catalogue](../../../crates/cortex-engine/src/schema.rs) defines the available model operations. The models propose plans, solve assignments and synthesize
 results. The runtime chooses what executes and whether the task can complete.
 See [verification status](../../project/verification.md) for retained test evidence
 and its automated evidence limits.
+
+On a request for changes, the runtime compares the reviewer’s outcome IDs with the accepted plan. A deferred outcome explicitly marked undelivered and assigned to no execution node goes to the coordinator with the review report. Outcomes scheduled after verification keep their existing order. The coordinator can ask for an owner decision while independent repairs run. If ordinary planning suffices, the turn can end without a question. Once repairs and any open question settle, the coordinator receives the outcome IDs and completed work before another full review.
+
+A successful GitHub dispatch records a submission. The workflow’s remote result is a separate observation. For a repeat of the same direct dispatch, the owner sees the earlier receipt and a run ID when the complete, hash-bound output identifies it. A matching watch receipt can also show the exit status and observed step counts. A missing run ID stays unknown. Status reads remain available while deciding whether to dispatch again.
+
+For defect work the coordinator carries the observed failure and expected behavior into the assignment. Investigators trace the cause, implementers repair the responsible component, and independent reviewers check whether the original trigger can recur and whether neighboring valid behavior is preserved. A temporary mitigation is reported as such. An unsuccessful attempt supplies evidence for the next diagnosis.
+
+A test-first baseline (a regression that must fail before the fix) is a node marked `test_first_baseline` (see [test-first baseline nodes](#test-first-baseline-nodes)) whose check passes only when the expected failure holds. Its worker runs the test through the runtime's assertion helper `scripts/expect-failure.sh`, which executes the inner command, requires the expected nonzero exit and the named failure text, prints the retained output, and exits 0 only then; the helper run is an ordinary check, while an inverted inline shell (`! cmd`) or a bare nonzero run is not one. The script exits nonzero when the inner run passes or fails differently, so neither a premature pass nor another failure is accepted. The raw failing run is never the baseline's passed check: the `open_failed_check` refusal names this route. The source fix and the later passing regression stay separate dependent nodes, so the planned sequence needs no coordinator handoff.
+
+## Adaptive orchestration
+
+A request is either asking for an answer (an analysis, an investigation, a reply
+text, a check of a server) or for changes (code, files, configuration, a deploy).
+The runtime treats the two differently from the plan on; see
+[answer plans](#answer-plans).
+
+A bounded informational answer uses Direct, including a comparison of known
+material the coordinator can inspect under its existing read permissions. A
+reopened Direct answer can be clarified the same way if the runtime matches
+the exact closed answer and finds no plan, worker or attributed write. A Direct
+answer does not close the task: it stays [answered](#answered-tasks). Rework of
+planned changes requires a fresh plan. A
+validated plan with one routine execution node uses Fast with targeted checks
+(related-check selection and early checks: [task lifecycle](../task-lifecycle/index.md#related-checks-and-early-checks)).
+Multi-node work uses Collaborative with checks covering the integration points.
+Sensitive scope, explicit high complexity, a consultant or at least six execution
+nodes select Deep. Authentication and authorization names are recognized from path
+components such as `auth` and `authorization`. Routine authorship documentation
+edits can use Fast. Permission paths select Deep. Depth sets review and verification expectations.
+A consultation requires a
+separate escalation for an unresolved decision or a dedicated recovery step.
+The coordinator proposes
+executable checks for the affected surfaces.
+
+## Bounded recovery and typed ownership
+
+When a worker reports a failure that belongs to another role, the runtime records
+the failed node, assignment and plan revision and opens a dedicated, authenticated
+handoff-coordinator turn. Independent ready or running nodes can continue. A
+handoff can retry the failed node once within its current scope, including a
+repair created by independent review. If the repair needs a write outside that
+scope or the node is read-only, the coordinator can record the needed paths
+and reason for ordinary planning. An unsupported or repeatedly unsuccessful handoff returns
+to the ordinary coordinator recovery path rather than retrying indefinitely. A
+handoff turn that ends without the required runtime action is treated as
+unsettled, not as success.
+
+Plan outputs are typed and have one owner execution node. Legacy plans with one
+producer remain readable through inferred ownership; plans with missing, duplicate
+or unknown owners are refused before dispatch. The owning node's assignment brief
+contains only its declared output obligations, so a later consumer can depend on a
+specific published version rather than on an ambiguous worker report.
+
+Review findings are checked against the task's current nodes and recorded scopes.
+Unknown nodes, missing file targets for source changes and paths outside the assigned scope produce a correctable refusal. A finding about missing execution evidence can identify the assignment that owes the observations. Cross-cutting findings are
+allocated to every affected branch; an unassignable finding keeps the task on the
+coordinator recovery path with the original verdict retained.
+
+Runtime waits are durable, typed projections (node, plan revision, assignment,
+reason, next actor, resume condition and recheck time). They are derived from the
+store for capacity, provider limits, owner decisions/questions, file conflicts and
+external outages. A restart rereads the projection; it does not replay an unknown
+effect or make an unobserved wait look complete.
+Workspace presents the detailed wait projection in Work details; the conversation
+keeps actionable owner questions and decisions visible without a persistent
+technical wait list.
+
+`PLAN_ACCEPTED` and `PLAN_AMENDED` record the selected depth. An amended
+graph, a replacement plan or newly observed high review risk can raise it.
+Newly observed high review risk adds high-risk review guidance and records the
+increase in `STRATEGY_ESCALATED`. A smaller later graph preserves the retained
+depth. Changed results normally require independent review and final
+verification. [Closing after verification](#closing-after-verification) is an
+explicit owner decision, not a way to approve new work.
+
+## Review a completed outcome independently
+
+An explicitly bound GitHub issue action can become ready while unrelated execution
+continues. Cortex schedules an independent reviewer after the outcome’s producer
+settles and the runtime can attribute its changed files. The scoped verdict binds
+those exact files, the accepted outcome statement and the producer’s retained
+result. An overlapping writer prevents the action. If integration changes a
+reviewed byte, Cortex schedules a replacement scoped review before authorizing the
+action. Final release review still covers the full result.
+
+## Pipelined node review
+
+In a plan with several execution nodes, an accepted node whose changed files the
+runtime can attribute is reviewed by an independent reviewer while other nodes are
+still executing (`NODE_REVIEW_QUEUED`). The review uses the node's own changed
+files, its report and its objective, binds the digest of exactly those files, and
+takes a worker slot and the usual write-conflict holds like any other worker. A
+node review is queued only when it can run in parallel: the last node to finish
+and every node of a single-node plan (Fast) are covered by the final review alone,
+so no task is reviewed twice back to back. Review-repair and other runtime-created
+nodes are not node-reviewed. The packet of a node review includes the early-check
+report of the task (passed, failed or not run, with reasons); it is never a
+verification pass.
+
+A node review that requests changes about only that node's own files returns that
+node, and only that node, to a worker with the findings (`NODE_REVIEW_SETTLED`
+with disposition `reexecute`, `ASSIGNMENT_RETRIED`); no replan or review-cycle
+repair is created. At most two such re-executions run per node and plan revision.
+A cross-cutting finding, a finding outside the node's files, an inconclusive
+verdict, a node whose dependents already started and an exhausted limit stay with
+the final review (disposition `deferred`).
+
+The final review remains mandatory and is the integration review. Its packet adds
+`node_reviews`: `retained` lists approved, independent node reviews whose files are
+byte-for-byte unchanged since approval (their files carry `node_review_approved`,
+and the bytes their reviewer read completely count as already read), and
+`review_again` lists nodes whose files changed after approval, nodes run again and
+verdicts that were not approvals. The final review still binds every task file and
+still reads every predecessor report; it re-reads only files without a retained
+approval, and judges the cross-node integration.
+
+## Step size
+
+The runtime owns step size. Each worker session re-reads the task capsule and
+reports, so many tiny steps cost more than the work itself. A step is a
+coherent deliverable one worker session can finish, and the `plan_submit`
+`tasks` description tells the coordinator to split only for independent
+parallel work or a different role or access class.
+
+At plan acceptance the runtime normalizes the submitted graph
+deterministically, after validation has passed and before typed outputs are
+bound. It fuses two nodes into one assignment when all of these hold:
+
+- they have the same role, competencies, read-only flag and routing
+  (`complexity`, with omitted and `normal` alike, `work_kind`, `provider`,
+  `model`);
+- neither is marked `isolate` (the optional boolean on a `plan_submit` task: the
+  coordinator wants that task as its own worker session);
+- both are small: their combined objectives stay under 3,500 characters and
+  neither names a long external wait (waiting for CI, a deployment, polling or
+  a soak);
+- they deliver the same outcomes, or one or both deliver none, so outcomes stay
+  separable for scope reduction, review and completion;
+- their declared paths overlap on a specific path (the root scope `.` does not
+  count), or one strictly feeds the other: the later node depends only on the
+  earlier and nothing else consumes the earlier;
+- neither carries required reports, visual evidence or a test-first marker;
+- no other dependency path connects them (the merge never creates a cycle), and
+  their typed outputs do not collide.
+
+A merged node keeps the upstream id, the union of scope paths, `delivers`,
+typed outputs, competencies and `context` (a union that would exceed the
+context bounds keeps the nodes apart), the union of outside dependencies, and the
+objectives in order. It stands for at most 3 submitted nodes and 8 scope
+paths, so merging never builds a giant node. Independent nodes with disjoint
+paths stay parallel, nodes of different roles or access classes never merge,
+and a node id of the plan in force is never merged, so retained work keeps its
+node. Review and verification are runtime-owned and are never merged away.
+
+Fusion never applies to an answer plan, a sprint planning task or a sprint
+member with a declared deliverable contract, and never to review or
+verification stages (they are runtime-owned and not plan nodes). The fused
+objective lists the original steps in order, each under its plan node id, and
+the plan's verification still carries every check, so the fused result's
+checks include both nodes'. Outcomes stay mapped to the original ids: each
+record has `steps` (original node id with its `delivers`), the fused
+assignment's brief carries `fused_from.plan_nodes`, and the worker reports each
+step under its id. Independent review then reviews the fused result like any
+node.
+
+The fusion is recorded: the `PLAN_NODES_FUSED` event and `fused_nodes` in
+`PLAN_ACCEPTED` name each fused node and the submitted ids it replaced, and
+the `plan_submit` reply carries `nodes_fused_by_runtime`. Depth (Fast,
+Collaborative, Deep) is chosen from the plan as submitted, not from the merged
+graph.
+
+## Host capability preflight
+
+At service start the runtime probes once whether nested unprivileged sandbox
+startup works (an unprivileged `bwrap` that launches a second one; exit code
+only) and refreshes it at each task start, caching it with the other host facts
+(`nested_sandbox`: `available`, `denied`, `not_installed`; the owner-action
+recheck can rerun it by name). The fact is in the coordinator's capsule
+(`environment.facts`) and, once observed, `command_run` and `outside_command`
+descriptions state it. When it is `denied`, a worker `command_run` that
+explicitly starts `bwrap`, `bubblewrap` or `unshare` is refused at once with
+`nested_sandbox_unavailable` (no launch, no wasted turn); the capsule's
+recovery note tells the planner to leave such checks to `verification`, which
+the runtime runs. A suite that starts bubblewrap internally cannot be
+recognized from its argv; the host fact and the existing `nested_sandbox_denied`
+receipt hint cover it. An unobserved, timed-out or missing probe never routes
+anything.
+
+## Worker context and predecessor digest
+
+A worker should know what it needs on its first turn instead of rediscovering
+it. Each plan node may carry an optional `context` object, advertised in the
+`plan_submit` schema: `files` (path, optional line range, why), `facts`,
+`decisions` taken that the worker must respect, and `avoid` (areas not to touch
+or explore). The runtime bounds it at plan acceptance (12 files, 12 facts, 8
+decisions, 8 avoid items, 6000 characters in total, with per-item limits) and
+refuses an oversize context with `invalid_plan_context`, naming the exact
+field, limit and actual size. The context carries no authority: the node scope
+still decides what may change.
+
+The assignment brief leads with `coordinator_context`, then
+`predecessor_digest`, then every other field in key order; the leading part is
+identical across retries and refills of one node, which keeps a provider's
+prompt-cache prefix intact. The digest is built by the runtime from retained
+records for each completed direct predecessor: its summary, outcome, the files
+the runtime observed it change (line counts are not recorded; the digest says
+so), the checks that did not pass, and the report to read on demand. A digest
+never replaces the report and is not a read.
+
+Required reports (`required_reports`) keep their exact read accounting, bound
+to the worker's own channel, attempt and report edition. At dispatch the runtime
+delivers each whole required report as a runtime-built digest (at most 1 500
+characters, with section headings and character ranges) and records a receipt
+that counts as reading it, except for the essential sections the digest names;
+those pages, and the pages of a plan-specified section, are read for the worker
+through `read_report` on its channel and listed in `required_reports_delivered`.
+The first `result_submit` therefore does not meet `required_reports_unread`.
+Delivery is bounded (16 000 characters of pages); whatever it does not reach
+stays listed and required, and the full report text stays available through
+`read_report`.
+
+## Size of a worker's first turn
+
+A worker's brief and capsule are bounded so its first turn is fast and cheap
+(typically at most 12 KB and 15 KB). The brief delivers the owner's messages
+once: the newest three whole, older ones as ids with a one-line summary, a size
+and a digest, readable with `read_source` `steering:<id>:constraint`. The
+worker capsule does not repeat them: owner messages, constraints, event history,
+answered questions and other attempts are ids with one-line summaries; nodes the
+worker does not depend on carry status and report ids only; the plan summary
+holds the plan in force; the original goal is a preview with a source reference.
+A capsule above its typical size drops the sections a worker least needs to
+counts and carries `capsule_budget` (`truncated: true`, the original character
+count, the dropped sections and where to read them). The worker's own objective
+is never reduced.
+
+## Risk-based review
+
+A coordinator plan can contain up to 64 steps. Scheduling counts these steps
+separately from the reviewer and the fixes created by a review. A full-size
+plan follows the same review, rework and verification cycle as a smaller one.
+
+The runtime classifies the task's attributed paths, plan complexity and visible
+change size. Security, permissions, storage migrations, and concurrency paths
+raise risk. Large change sets and incomplete change attribution also get the
+expanded review. A completely observed docs or test-only change covering
+up to four files and 8 KiB of reviewable content gets a
+packet limited to the task's paths and at most two change-requesting review
+cycles across the lineage. Standard and high-risk review retain the ordinary
+cycle limits. High-risk review asks for separate checks of applicable boundary,
+failure, rollback and concurrent behavior, plus the integration evidence.
+Relevant surrounding files remain available under the existing read policy.
+Models can raise the plan's stated complexity. The runtime retains the highest
+observed risk across replans and rebindings.
+
+The read-only timing view groups started review cycles by their recorded
+risk. Older cycles without a classification appear as unobserved. See
+[timing observations](../observability/index.md).
+
+Repair review packets include the outstanding verification commands from earlier attempts. Reviewers check claims about excluded tests against the applicable build configuration or test listing and disclose gaps. Final verification uses its existing command evidence rules.
+
+A failed worker check identifies its original command receipt. Retrieve the
+recorded argv and working directory from `command_status` or the original
+`outside_command` receipt before rerunning it. A bounded shell setup followed by a single check can establish a
+passing receipt, including a PATH export followed by `exec` of the check.
+Closure still requires the same command identity and a passing run bound to
+the submitted checkout or unchanged work set. For an inline shell the runtime
+cannot verify as a check, submit the original receipt as failed and describe the
+exact exit-zero rerun in the report instead of citing it as passed. The runtime
+can close that failure's history, but a separate direct check is needed to
+prove the result. Status 1 from a printing grep
+or Git grep, ordinary diff, or `git diff --no-index --check` is an
+observation. It is neither a pass nor a worker failure that needs repair.
+Quiet searches and explicit Git diff assertions keep their exit-status checks.
 
 ## Runtime-composed synthesis
 
@@ -17,16 +291,195 @@ runtime can compose metadata plus attributed report-summary quotations and
 complete without a coordinator reconciliation turn. Any open evidence gap,
 pending decision/input, repair or historical replan uses the ordinary coordinator
 path. No-change review waivers also retain that path. The runtime does not infer
-semantic conclusions from reports or translate quoted summaries.
+semantic conclusions from reports or translate quoted summaries. Its own
+result prose and disclosure labels follow the effective owner language, including
+Russian inferred from the original request when the setting is Automatic. The
+runtime-owned pipeline body uses the same language for new editions; internal
+catalogue titles and summaries, status codes and quoted evidence keep their
+original wording.
 
 See [runtime-composed lifecycle](../task-lifecycle/index.md#runtime-composed-synthesis)
 for exact eligibility, atomicity, recovery and display limits. The distinct
 `SYNTHESIS_RUNTIME_COMPOSED` event identifies this mechanism; it does not invent
-a coordinator turn or token observation. A decline instead records a
-metadata-only `SYNTHESIS_RUNTIME_DECLINED` event with a deterministic reason
-code (see [runtime-composed lifecycle](../task-lifecycle/index.md#runtime-composed-synthesis)
-and [observability's cohort aggregates](../observability/index.md)); eligibility
-itself is unchanged.
+a coordinator turn or token observation. Ineligible results continue through coordinator reconciliation.
+
+## Review after a replan or reopen
+
+After a worker failure, a replacement plan can retain the original accepted
+reports for steps whose definitions and prerequisites are unchanged. The
+runtime checks the report, its original attempt and completion, and whether
+its checkout settled. It dispatches the remaining work, then gives the
+retained reports to a new independent reviewer to check against current
+inputs. Worker check receipts, typed outputs and authorized outcome actions
+follow their own evidence paths. Runtime verification still runs on the
+current plan.
+
+The review packet lists paths changed against the current execution baseline and paths recorded by this task across its plans. For each listed task write, the packet identifies its latest event, node and plan revision. A matching SHA-256 confirms the currently observed bytes. A mismatch calls for a fresh read. A missing comparison or incomplete baseline remains explicit. The reviewer examines the objective and material changes. Each listed file is marked `required` when this task changed it (see [review of the task's own changes](#review-of-the-tasks-own-changes)); approval and verification bind those files' bytes (the whole checkout only when the task changed more than 20,000 files).
+
+## Review of the task's own changes
+
+A shared checkout holds other actors' uncommitted work: the owner's edits, other
+tasks, other tools. The execution-baseline difference lists all of it, so a
+review that had to read every listed file, and a binding to the whole checkout,
+were refused or re-bound by changes no worker of the task made (owner store
+2026-11-20: a packet of 121 changed files, 83 of them unrelated, three reviews
+refused `review_file_coverage_required` for up to 32 unrelated files, and one
+`review_project_revision_changed` from an unrelated edit). Review now covers the
+task's own changes.
+
+**Attribution.** A file has a writer from this task when:
+
+- a gateway file tool of one of the task's channels wrote, edited, moved or
+  deleted it (`NATIVE_PROJECT_WRITTEN`, `NATIVE_PROJECT_CHANGED`, across plans);
+- it changed while one of the task's commands ran. Around every writable
+  `command_run` and every owner-confirmed `outside_command`, the host lists the
+  checkout's dirty deliverable paths before launch and after the process ended
+  (`git status --porcelain=v2 -z --untracked-files=all --no-renames`: tracked
+  changes and untracked files, never Git-ignored ones, each with its status
+  record plus size, mtime, ctime, mode and inode; a folder outside any repository
+  is walked instead). Clean files are neither visited nor hashed. The paths whose
+  entry differs are recorded on the command's `NATIVE_COMMAND_FINISHED`
+  observation (`changed_paths`, `changed_paths_complete`,
+  `crates/workspace-service/src/native_change_set.rs`). A read-only `command_run`,
+  `project_git` (read-only status, diff and history), a runtime verification run (deliverable
+  files mounted read-only) and a payload that provably never started record an
+  empty, complete list without listing;
+- it changed during a turn of a writing worker whose engine could change files
+  without a receipt. The same listings bracket each such turn
+  (`NATIVE_WRITER_TURN_STARTED`, `NATIVE_WRITER_TURN_CHANGES`; `NATIVE_TURN_SETTLED`
+  carries `writer`). codex-acp (`workspace-write`) and OpenCode can write inside
+  their own sandbox without asking, so every writing turn of theirs counts
+  (`native_mutation: true`); Claude Code runs with its native shell and file tools
+  disallowed and asks for every other tool, so its turn counts only when the
+  runtime allowed a request in it other than a Cortex gateway tool or a read.
+
+A path that changed during a command or a counted turn is attributed to that
+node even when another actor changed it at the same time: attribution is
+conservative, never narrowed by guessing who made a concurrent edit. The packet
+names the writer in `by`, marks the file `required: true`, and counts
+`changed_files.required`; `change_boundary.command_changed_paths` counts the paths
+attributed this way.
+
+**Coverage.** `review_coverage_missing_tx` asks only for required files. Every
+other changed file stays listed with `required: false` as context, with the
+packet's guidance that it has no writer from this task, and is never a missing
+item, an outside-read-scope item (`outside_read_scope` lists required files only)
+or a `Changed files without reviewable text` limit. A listing longer than the
+packet's 200 entries keeps the task's own changes first; `more.required` counts
+the required files beyond the list, and only those become the `Changed files
+beyond the review list` limit. Deletions, ignored files, binary, image and opaque
+content, long-line segment coverage and `review_lines` ranges are handled as
+before, for required files.
+
+**Binding.** The host records the packet's binding with the recorded packet
+(`REVIEW_PACKET.binding`, not in the reviewer's brief) before the review starts:
+
+- `{"kind": "task_files", "paths": [...]}`: every required path. `REVIEW_STARTED`
+  (`binding: "task_files"`), each re-binding, the verdict's `review_digest` and
+  final verification and completion bind a digest of those paths' current states
+  only: content hash and mode, link target or `absent`, identified by the host at
+  each observation (`EvidenceSnapshot.task_files`; past a 256 MiB hashing budget a
+  file is identified by its metadata including ctime). An edit of a required file,
+  by anyone, still refuses the verdict with `review_project_revision_changed` and
+  re-binds, and after approval still refuses verification with
+  `verification_review_revision_changed` and schedules a fresh review. An edit of
+  any other file neither refuses nor re-binds a review and does not invalidate an
+  approval or a verification. A bound file whose state the host did not supply
+  makes the binding unavailable (`review_revision_unavailable`), never satisfied.
+- `{"kind": "checkout", "reason": ...}`: the whole checkout, exactly as before.
+  This is the conservative fallback whenever attribution is incomplete: a command
+  or counted turn since the baseline without a complete change record (a receipt
+  or turn from an earlier build, `command_without_change_record`,
+  `turn_without_change_record`; a listing that failed, `listing_failed`, or
+  exceeded its bounds, `too_many_paths` at 200,000 dirty paths or 64 MiB of
+  listing, `too_many_changed_paths` past 5,000 changed paths in one run; a nested
+  checkout, `nested_checkout`; a run settled without listings after a restart,
+  `settled_without_listing`; an unknown outcome, `outcome_unknown`,
+  `turn_outcome_unknown`; a command or turn started and never settled,
+  `command_unsettled`, `turn_unsettled`). The packet then sets
+  `changed_files.attribution_complete: false` with `attribution.reason`. The
+  required set stays the task's recorded changes and the review binds only those
+  files; unattributed files stay context, and `attribution.note` tells the
+  reviewer so (owner store 2026-11-21: one
+  writer turn with an unknown outcome had made all 197 changed files of a dirty
+  checkout required, 92 of them other actors' work). A task-file
+  set past 20,000 paths also binds the whole checkout (`too_many_task_files`) while
+  requiring only the task's files. A packet recorded by an earlier build has no
+  binding and binds the whole checkout.
+
+Verification compares the same binding: `VERIFICATION_PASSED.revision_digest` and
+each runtime check's `revision_digest` are the approving review's binding, and
+`checkout_digest` records the whole checkout the commands ran in (it is what a
+worker's check receipt, the presented result identity and an owner's check rerun
+compare). The runtime still runs the plan's verification commands against the
+real checkout, so a breakage another actor's change causes still fails there.
+
+The raw runtime command event binds owner reruns to the checkout digest
+observed before and after the command. An immutable snapshot must also carry
+that digest. A stopped check can therefore be rerun while a task awaits the
+owner, with its exact argv and source. A changed checkout or superseded check
+receipt makes the rerun request stale.
+
+The guarantee and its limit are exact. Approval and verification certify that the
+bytes of every file this task wrote or changed are the reviewed bytes, and that
+the plan's commands passed on the checkout as it was when they ran. They do not
+certify other actors' concurrent changes: those were not reviewed, and a checkout
+that also contains them was verified, not reviewed. Attribution sees what the
+listings see: a path changed and restored to the same status record and metadata
+within one run, a Git-ignored file and the inside of a nested checkout are
+invisible (a nested checkout makes the record incomplete); between two turns of a
+writing worker no listing runs, so an engine-native background process that
+outlives its turn and changes a file before the next turn is not attributed.
+Very large dirty checkouts make attribution incomplete rather than slow: past the
+listing bounds above the review falls back to the whole checkout, and an
+observation of the whole checkout keeps its own bounds.
+
+**Scheduling leases.** Before a review enters and until its verdict commits,
+the scheduler leases the literal checkout-relative paths in a complete,
+authoritative review-file binding. Tasks with disjoint review inputs can proceed
+in parallel. When attribution is incomplete, or a legacy review has no
+file-level binding, the lease conservatively covers the checkout root. Runtime
+verification and reconciliation keep their full-checkout hold because their
+commands and evidence can depend on the whole project. A plan using only the
+explicit offline container route can verify a sealed snapshot while a live writer
+continues. Canonical reconciliation still requires the full checkout hold and
+exact source match. [Shared offline verification](../../project/shared-verification.md)
+
+An eligible writer from another ordinary
+Workspace task can start in a temporary Git worktree while the shared checkout
+is held. On its next scheduling pass, Workspace also reconsiders tasks that
+were already waiting for file access. The isolated writer starts from the
+shared commit and a snapshot of supported uncommitted files, including files
+outside its write scope that it may need to read. Dirty input count and total
+size do not gate scheduling. The writer retains its declared scope. The
+destination lease is checked again before integration, so starting the writer
+leaves the files under review or verification intact. When a canonical writer
+starts first, Workspace can admit an eligible independent reviewer in a
+read-only Git snapshot. The final review binding must still match the intended
+checkout before verification or acceptance can rely on it.
+
+The snapshot is a private copy of the project's Git-visible files and its index,
+recorded with a digest of every copied file (`REVIEW_WORKTREE_BOUND`). A review
+that runs in it never takes the write holds of other tasks and never waits for
+their writers. Capture does not need the project to stand still. A file another
+writer changes while it is copied is read again, and only a file that keeps
+changing fails the capture. Afterwards the project may keep changing outside the
+reviewed task's declared scope: those files and the project's own index are not
+part of what is reviewed, so the snapshot stays valid. A change under the task's
+declared scope, or to the Git head, refuses the snapshot
+(`review_worktree_source_changed`). At the start of the review the destination
+must still equal the snapshot at every file the review binds: the task's own
+files, or the whole checkout when the review binds the whole checkout, which
+therefore stays sensitive to any concurrent writer. If the destination cannot be
+observed because it changed while it was read, the runtime observes it again
+instead of abandoning the snapshot. Drift of a bound file still invalidates the
+review as described under [review of the task's own changes](#review-of-the-tasks-own-changes).
+Without a snapshot (a project that is not a Git repository, a revision whose
+snapshot was already abandoned, sprint planning or a private handoff review) the
+review waits as before, and a queued review keeps priority over new writers on
+its files, so waiting writers cannot starve it. The reconciler removes a snapshot
+once its review no longer runs and the copy is still byte-for-byte what was
+captured; a copy it cannot prove untouched is retained.
 
 ## Reviewer verification reuse
 
@@ -56,15 +509,15 @@ Two aliases of one runtime command cannot verify two checks of one result.
 Failure-closure ordering uses the original runtime execution start, not the later
 alias request, so returning an old receipt cannot masquerade as a new rerun.
 
-This is observation reuse, not final acceptance: speculative checks remain
-candidates until the existing controller credits the approving reviewer and
-unchanged digest. Independent diff analysis, review approval, worker teardown,
+This is observation reuse, not final acceptance. Independent diff analysis, review approval, worker teardown,
 mandatory verification and synthesis gates are unchanged. No storage-format or
-permission change is introduced. Source: `orchestration/reviewer_verification.py`,
-`orchestration/gateway.py`, `orchestration/controller.py` and
-`delegation/evidence.py` below `src/cortex_runtime/`.
+permission change is introduced. Implemented in `crates/cortex-core/src/lifecycle` and the `workspace-service` native host.
 
 ## Plan submission and coordinator polling
+
+When an owner answers a coordinator question, the service records the answer and the need to resume planning in one transaction. The service checks pending resumptions again after a restart. A question with several required answers becomes eligible once all of its answers are recorded.
+
+A coordinator turn that only reads, repeats a refused submission or goes silent is ended by the runtime's per-turn bounds and counts toward the three-turn no-progress limit; see [what bounds every wait](../failures-and-cancellation/index.md#what-bounds-every-wait).
 
 Plan task `scope` is a write reservation used to schedule overlapping writers,
 not a read-access list. Reading needs no scope; writing tasks must not list
@@ -77,6 +530,15 @@ and glob syntax is preserved. Plan admission, scope requests, access grants and
 comparisons of older stored reservations share that identity. This does not
 resolve symlinks or add a filesystem security boundary.
 
+`plan.outcomes` (1–32 items) names every required result of the original goal and
+the owner's later messages; each task lists the outcomes it delivers (`delivers`), an
+outcome no task delivers carries `deferred` with its reason, and a replan or steering
+amendment keeps every outcome with the same id and statement (or names it by id alone,
+and the runtime fills the recorded statement; the capsule and `task_get_context` list
+the outcomes in force verbatim in `plan_summary.outcomes`). The review checks the work
+against those outcomes and the verbatim goal, and the task completes only when every
+outcome is done; see [the original goal decides
+completion](../task-lifecycle/index.md#the-original-goal-decides-completion).
 
 The advertised `plan_submit` contract requires `plan.tasks` to contain 1–64 items and
 `plan.verification` to contain 1–16 items; empty arrays are rejected. A
@@ -108,12 +570,25 @@ routing settings. Unknown-stage failures remain uncertain, never a guessed
 rollback. Preserve the original request and key for reconciliation; see
 [MCP tool errors](../failures-and-cancellation/index.md#mcp-tool-errors).
 
+Before a new native proposal is accepted, the runtime rechecks the latest
+recorded file and directory observations for the same checkout, including
+reads made before an owner wait. Direct or inline batched `project_read`
+observations qualify when they came from the coordinator or from an exactly
+bound completed read-only execution specialist. Stable file identities avoid
+rereading the contents. Older path-bearing records and replaced files can be
+rehashed within a bounded budget. Changed or unobservable paths refuse the
+proposal with `plan_inputs_changed` so the coordinator can read them again.
+The refusal lists the paths with ready `read_batch` arguments (at most eight
+reads per call). The runtime retains the owed paths with the task, so a
+replacement coordinator's capsule carries `plan_inputs_owed`: the paths not yet
+read again since the refusal, the ones that were, and the same read arguments.
+The record is cleared when a proposal passes the freshness check.
+
 After accepting a plan, `plan_submit` tells the coordinator that its workers
 are starting and to end the turn rather than poll. The runtime does not wait
 for that turn to end: once the coordinator's next tool or text update shows the
 task in `PLAN_READY`, a runtime thread records the execution baseline, moves
-the task to `EXECUTING` and dispatches the dependency-ready nodes
-(`orchestration.controller._start_execution_early`). That thread and the
+the task to `EXECUTING` and dispatches the dependency-ready nodes. That thread and the
 controller loop share one per-task lock, so the start and the first
 reservations happen once. A planning turn that ends with an error after its
 plan has already started does not block the running plan.
@@ -123,36 +598,78 @@ unchanged-state receipt instead of resending the plan and nodes. The hint is
 advisory; the runtime does not force a model to end its turn. Worker dispatch
 timing remains at the turn boundary.
 
-`orchestration/state.py` stores task state, original goal, plan revision, dependency
-nodes, structured results, events and request receipts in `.cortex/cortex.sqlite3`.
+The store (`crates/cortex-core`) holds task state, original goal, plan revision, dependency
+nodes, structured results, events and request receipts in the project's [private home SQLite store](../../project/storage.md#where-the-database-lives-and-how-it-moves).
 State changes and their events commit together. A plan is validated for exact fields,
 known roles, unique node names, existing dependencies, cycles, bounded scope and
 verification commands. Verification commands run as literal argv without a shell, so plan submission rejects command substitution, backticks, redirection, pipes, shell operators and standalone parentheses; use a documented project command or script instead. Each new plan node requires a `model` recommendation (`auto`, engine id, or `engine/model`) and may include `model_reason`; neither field grants dispatch authority. JSON `null` for an optional node field (`model_reason`, `complexity`, `work_kind`) is treated as omitted; a required field sent as `null` is still refused. An `invalid_arguments` refusal for a field sent at the wrong level (for example `verification` inside a task or beside `plan`) names the advertised location, such as `arguments.plan.verification`, instead of only telling the model to omit it. The runtime computes tier and effort and revalidates policy and availability. See [automatic routing](../routing-and-fallback/index.md#automatic-worker-routing-tiers-model-hints-and-ranking).
 
-`orchestration/controller.py` drives planning, execution, independent review,
+The native host drives planning, execution, independent review,
 verification and synthesis. Only dependency-ready nodes are reserved for execution.
-Reservations commit before provisioning. A single chat session (the ACP session
-and task it drives) can run at most four workers at once across all engines,
-roles and connections. The scheduler claims only as many dependency-ready nodes
-as that session has free slots; remaining nodes stay `pending`. Atomic capacity
-reservation enforces the same session-wide ceiling. A connection's validated
-`max_concurrent_sessions` (default 4, configurable from 1 through 64) can only
-lower that session's worker share on that connection; it neither raises the
-four-worker session cap nor pools unused slots across chat sessions.
-Coordinator reservations do not consume worker slots and retain their own
-per-connection limit. A worker queued for available session or connection
-capacity waits in bounded periods (`capacity_queue_timeout_seconds`, 600 s);
-cancellation ends the wait at once. A finished worker continues to occupy its
+Reservations commit before provisioning. The scheduler claims dependency-ready
+nodes within any configured per-task ceiling. Ready workers queue for memory
+headroom and the selected connection's available capacity. See
+[worker scheduling](../task-lifecycle/index.md#worker-scheduling) for the host
+setting and ranking from retained duration measurements. A connection's
+validated `max_concurrent_sessions` setting ranges from 1 through 64.
+Coordinator reservations do not consume worker slots. A claimed worker whose
+engine connection has no free slot waits locally. The task view shows the warning
+`waiting_for_engine_capacity` with the reason "Waiting for an engine connection
+slot" (`NATIVE_WORKER_CAPACITY_WAITING`, closed by
+`NATIVE_WORKER_CAPACITY_WAIT_ENDED`). The worker wakes when a slot's release is
+confirmed (and on a one-second recheck) and is admitted in the scheduler's claim
+order for that connection. The authority check, slot check and reservation are
+one store transaction, so two contenders can never take the same slot. This wait
+has no timeout of its own; it lasts while the task's authority stands. An owner
+pause, stop, cancellation or service shutdown ends it without launching
+anything. Siblings and workers on other connections keep running, and an
+ambiguous holder never counts as released. The top-level Start limit (32 tracked
+jobs) is a separate admission rule: it still refuses with
+`native_capacity_unavailable` and is not queued. A finished worker continues to occupy its
 session slot until its engine is confirmed gone and its reservation is released
 or safely reclaimed. Scope overlap serializes writing nodes across every task of
 the project, including tasks of other chats; review-stage nodes and READ_ONLY
 roles neither block nor are blocked by overlapping scopes. Runtime routing resolves model and
 effort from the current tier, policy, catalog and plan usage; plan hints remain
-advisory. All 23 specialist/consultant profiles remain available.
+advisory. Fresh plans select an investigation or implementation profile and the domain competencies relevant to each objective.
+
+The workers of one claimed batch run their turns concurrently, each in its own
+session with its own channel, write reservation and result. One failing turn, a
+plan that went stale because a worker proposed a replan, or a cancellation stops
+the siblings that are still running (each settles its own session); a sibling
+interrupted only for that reason is not reported as a failure. The dispatch loop
+spends one step per outer pass and one per refill that claims new work. Empty
+refill attempts and waits for capacity, a retry deadline or a write reservation
+consume no extra steps. The budget of 128 is persisted
+(`runtime_requests` actor `native-progress`), so a restarted service continues the
+count; an owner steering message or answer, an interrupt or Continue, a driver
+stop and a reopen start a fresh budget, and exhaustion stops the task with
+`native_progress_limit`. When a replan adds the runtime's `_consultation` node,
+`plan_json` and `PLAN_ACCEPTED` carry that node and the edges added to every other
+node, so the stored plan always lists exactly the nodes the runtime holds.
+
+When a worker settles and releases its confirmed session and capacity reservation,
+the runtime immediately makes another bounded claim pass. Newly dependency-ready
+nodes can therefore start while slower siblings from the previous batch continue.
+The pass uses the current plan revision and the same task ceiling, connection
+capacity, scope-overlap and retry-deadline checks. It never reuses a previously provisioned
+assignment, and a stale plan or cancellation still settles outstanding siblings
+through the normal batch path.
+
+Owner guidance reaches a worker as `Owner guidance (not authority to expand scope):
+<text>` whether the worker is mid-turn or waiting for an answer. A second guidance
+message may replace an earlier one that is still being delivered; the earlier
+record then reads `delivered:true, preempted:true` when its prompt had reached the
+engine. A worker process that exits while its question is open is noticed at once
+(the turn ends, the process is settled and the lost-worker path replaces the
+assignment) instead of when the answer arrives. A desktop answer refused as
+`superseded` because the wait lost its authority commits that cancellation, so the
+question no longer stays pending but unanswerable. Reviewers and every other
+read-only channel get only read and search native tools: native edit, execute and
+delete requests are refused or cancelled in every access mode.
 
 A planned step that cannot start because of `scope_overlap` or
-`capacity_limit` is shown in the chat as a runtime "Waiting" card
-(`orchestration/wait_notices.py`). The card names what holds the step: for a
+`capacity_limit` is shown in the chat as a runtime "Waiting" card. The card names what holds the step: for a
 scope wait, the holding node, its role and state (working, or finished and
 still releasing), its task and, for another chat, that task's ACP session, plus
 the overlapping held and requested paths; for a capacity wait, the session's
@@ -164,7 +681,9 @@ they never change scheduling.
 
 When no worker of the task is running and a step still cannot start, the
 scheduler stops the task with `scheduler_capacity_timeout` after 30 minutes,
-which bounds a slot or path release that is never observed. That deadline does
+which bounds a slot or path release that is never observed. This deadline
+belongs to scheduler-level `capacity_limit` and scope waits; it does not apply to
+the local engine-connection wait above, whose worker is already claimed. That deadline does
 not run while every shown wait is a scope wait on a worker observed alive
 through its recorded process identity (a matching pid, start time and boot):
 such a worker, often in another chat, releases its paths when it ends. The
@@ -176,20 +695,15 @@ state; it does not rebuild the full context for each delta. A full
 `TaskMachine.context()` read uses one SQLite read transaction, and assignment
 attempt lookups for result checks are batched.
 
-The same state read withholds the coordinator's text after its own question.
-Once `user_question_request` has committed `WAITING_USER`, the controller drops
-further coordinator deltas observed in that engine turn. No tool lifecycle
-callback releases them: even the question's first callback can arrive after a
-post-question rewrite, so a new id is not evidence of pre-question ordering.
-Text received before the commit (including its buffered redactor tail) and text
-in later turns after the answer are still shown. The runtime renders the question
-itself. The conservative boundary can also omit genuine pre-question details
-that the adapter delivers only after the commit; the callbacks cannot distinguish
-them from a rewrite. Final-only turn text is likewise withheld when the question
-was observed or the task is still `WAITING_USER`, rather than replayed unsplit.
-This is display filtering, not engine cancellation or a history rewrite. The coordinator's
-question receipt also carries a `next` hint telling the model to end the turn without
-further text; like the plan and context hints, that hint is advisory.
+The coordinator includes the context for each decision in the question itself,
+with the consequences beside the choices. That text commits with
+`user_question_request` and is available when the owner opens the form, including
+after a restart. Cortex Workspace can still record separate
+planning prose received after the question. The usual coordinator-chat language
+check applies. A standalone acknowledgement that only says the coordinator asked
+how to continue is omitted when it follows a question published in the same turn.
+Messages with separate progress or evidence stay visible. The question receipt
+tells the coordinator to end the turn without a separate announcement.
 
 While workers run, an unchanged database change fingerprint skips the expensive
 scheduler pass. Worker completion and runtime notifications can wake it sooner;
@@ -201,6 +715,14 @@ nodes are ordered by longest remaining dependency chain, with original row
 order as the tie-breaker. Retry-history reads are batched per claim. A change
 missed by the fingerprint can therefore wait up to the 2-second reconciliation
 interval.
+
+### Tool calls that succeed first and recover silently
+
+A coordinator tool call should be accepted on its first attempt, and a refused call is corrected without telling the owner.
+
+- **First attempt.** `plan_submit` advertises a complete, schema-valid example whose outcome is covered by a task's `delivers`. Its description and the `delivers` property say that every id in `plan.outcomes` needs a task that lists it (or `deferred`), and that every task states `model`, `competencies`, `scope` and `dependencies`. The cause of the most common avoidable refusal, a forgotten `delivers`, is this cross-reference between two parts of the plan, which a field schema cannot express.
+- **Specific corrections.** Every refusal the plan tools can return carries its `code`, the `field` it concerns and a hint naming the exact correction (competencies, roles, verification, scope, dependencies, `model_reason`, the live-amendment codes and the routing lock). A full `steer_plan` replacement is told to retain existing routing exactly and to give a new task only `model: "auto"`; a targeted `changes.upsert_tasks` entry carries no routing field. Correctable refusals add `next`: correct the call and send it again now, with no chat message. Enforcement does not change; only the report does.
+- **Silent recovery.** The coordinator skill and every coordinator prompt tell the model not to write chat text after an error. The runtime also keeps such text out of the owner's feed: coordinator chat prose written after a failed tool call and before the next tool call is held, and the next call drops it (for example "Removing work_kind and retrying" or "Need to add delivers"). A turn that ends without another call, or prose longer than a short retry note, is shown unchanged, so a real explanation is never lost. Worker streams are not filtered.
 
 ### Coordinator prompt context
 
@@ -236,8 +758,31 @@ including result replays, are then refused as `channel_revoked`; the durable
 result receipt remains available to runtime recovery without republishing.
 Lingering engines still consume
 capacity until their exit is confirmed, so a full session or connection can
-queue the reviewer. Review remains independent and digest-bound; MCP revocation
-does not intercept native filesystem edits, which still invalidate the review
+queue the reviewer. Review independence is checked against the recorded routes. The reviewer's route
+is chosen to run on a different model than the execution nodes of the same plan
+revision, and preferably on a different engine, whenever the usable routes offer
+one. When no other model is available, or an owner pin or request fixes the model,
+the review proceeds and carries an explicit warning: the route decision records
+`independence.status = "warning"`, the review result carries `review_independence`
+with the same status, the runtime records a `REVIEW_INDEPENDENCE_WARNING` event, and
+the task facts show a warning for that review. A reviewer recorded on the same model
+without that warning is refused as `review_not_independent`; a review whose routes
+were not recorded (for example a task in flight across an upgrade) is stored with
+`review_independence.status = "unverified"` and shown with the same warning event and
+task-facts warning, never as a silent field. Such a warning is shown on the result card; it does not by itself make the result
+unacceptable (the accept gate still needs approval, current verification and an unchanged
+project folder). In the Workspace owner gate for a native task, once the runtime's own
+verification of the current revision passed on the unchanged folder, a worker's or
+reviewer's self-reported `unverified` or `not_run` check is a visible note on the result,
+not an open check: it needs no acknowledgement and does not block Accept. Self-reported
+`failed` checks, policy-blocked checks, failed or missing runtime verification and a
+missing approval still block (`crates/workspace-service/src/machine/task_facts_work.rs`). A withdrawn probe that completion accepted is omitted again when its withdrawal is re-derived from the run's recorded output (kept under the channel that ran it, its stored file still hashing to the recorded digest), and a check that still blocks is named in the reason.
+For a command assigned to final verification, the result and automatic sprint use the same test for a current matching receipt. An optional live qualification remains visible as a limitation. A required live qualification keeps its evidence requirement, even when it has no command.
+A project-folder sprint task's "unchanged" is judged on the files it recorded writing,
+because the later tasks of its sprint write the same folder. Independently of routes, a reviewer attempt
+that is also an execution attempt of the task is refused as `review_not_independent`.
+Review remains independent and digest-bound; MCP revocation
+does not intercept native filesystem edits; a writing turn's edits are attributed to the task and invalidate the review
 binding. A late engine failure, timeout or cancellation does not replace an
 accepted result or authorize a retry of that completed node. Verification and
 final completion gates are unchanged, including confirmed absence of live worker
@@ -246,29 +791,61 @@ sessions at completion.
 Retried nodes and fix nodes are covered because the decision
 compares the whole project, not individual worker claims. No model argument or
 hint can waive review; `EXECUTING → VERIFYING` is refused without the runtime's own
-record. A review result binds to the project digest recorded in `REVIEW_STARTED`.
-If the project changed while the review ran, for example because another writer
-edited the same checkout, `result_submit` refuses the verdict with
+record. A review result binds to the digest recorded in `REVIEW_STARTED`: the
+task's own files' states, or the whole checkout when the task changed too many files
+([review of the task's own changes](#review-of-the-tasks-own-changes)).
+If what the review binds changed while it ran, for example because another writer
+edited one of the task's files, `result_submit` refuses the verdict with
 `review_project_revision_changed` before publishing anything. It then records a new
 `REVIEW_STARTED` for the current digest (`rebound_from`, `rebind`,
 `refused_request_key`). The reviewer re-checks the changes and submits with a new
 request_key. The refused request_key never records a verdict
 (`review_resubmit_required`). After `MAX_REVIEW_REBINDS` (3) re-bindings, a further
-change is refused as `review_project_revision_unstable`. Before this, the binding
+change is refused as `review_project_revision_unstable` and recorded as
+`REVIEW_REVISION_UNSTABLE` with the observed digest; nothing is re-bound while the
+project keeps changing between submissions. A submission that finds the same digest
+as the previous unstable refusal (nothing changed in between) re-binds the review to
+that state (`REVIEW_STARTED` with `after_unstable: true`) and is refused
+`review_project_revision_changed`, so the reviewer re-reads what changed and the
+next submission on that state is accepted. A key refused as unstable never records
+a verdict either. Earlier, nothing was recorded past the budget, so every later
+submission was compared with the stale binding and the review could never clear.
+Final verification and completion certify exactly the reviewed binding. With a
+task-file binding they certify the task's own files, not the rest of the checkout,
+which no review saw; the plan's commands still run against the real checkout. Each of these reaches the
+reviewer as a correctable `isError` result naming the code, `field` `request_key`
+and a hint to re-check the change and resubmit with a fresh key. Before this, the binding
 was never refreshed, so one change refused every later submission of that review.
 The refusal names the other Cortex task when one of that project's writing workers
 made the change.
 
-When the project changed after the review and the change came from another Cortex
-task's writer in the same project (`state.foreign_project_writers`: a write
-operation or command of a non-read-only role since the review bound its revision),
-verification (including its ordinary preflight) or completion no longer stops for the user. The runtime records
-`PROJECT_CHANGED_BY_OTHER_TASK` (the other task ids), clears the synthesis, adds a
-new review cycle on the current revision and says so in one chat line; review and
-verification then run again. An unattributed change, or one past
-`MAX_REVIEW_CYCLES`, still stops with `verification_review_revision_changed` or
-`completion_project_revision_changed` (observed 2026-10-22: one task's edit
-invalidated another's verified completion three seconds before it finished).
+A change by another actor outside the task's own files is charged to the runtime,
+never to the reviewer. It can refuse a review only when the review binds the whole
+checkout (attribution was incomplete). When no writer of this task changed a file
+since the review first bound its revision, the re-binding and unstable records carry
+`drift: "external"`, and `review::checkout_drift_tx` returns the evidence for the
+reviewer's assignment. A review that then fails is classified `external_outage`
+(`rule: checkout_drift`) with a time-only wait (`probe: timer`, host
+`project-checkout`): the runtime waits with the usual backoff, without model calls,
+and reviews again, without a rung of the strategy ladder and without a review cycle.
+A task-file binding re-binds only when one of the task's own files changed, which the
+reviewer must re-read, so it never counts as external.
+
+Completion compares the retained verification fingerprint and a fresh observation
+against the binding that authorized verification. Another task or an independent
+process can change that observation without a write recorded for this task.
+`completion_project_revision_changed` retains the failed comparison, binding
+scope, available expected and observed fingerprints, and references to the
+binding and verification records. When retained file states can be compared,
+the record includes a bounded list of changed project-relative paths; an
+aggregate checkout digest alone cannot identify paths or the writer. If a check's
+sealed source no longer matches the checkout, the record identifies that check
+and the sealed-source comparison, even if the task-file binding still matches.
+
+The existing stop policy still applies. The coordinator's recovery context
+carries the comparison so it can refresh the affected review or checks when
+their inputs are known, without treating stale evidence as valid or claiming
+that unrelated work caused the drift.
 
 A review that requests changes without structured findings, on a plan with more than
 one implementing task, goes back to the coordinator (`RETURNED_TO_COORDINATOR`,
@@ -276,11 +853,200 @@ one implementing task, goes back to the coordinator (`RETURNED_TO_COORDINATOR`,
 prompt tells it to read the review report and plan fixes by the roles that own the
 affected files. Blind fixes once sent application code to a devops task.
 APPROVE proceeds
-to verification; REQUEST_CHANGES creates fix nodes followed by a fresh reviewer;
-BLOCK stops acceptance. Three unsuccessful review cycles block further automatic
+to verification when its `goal_coverage` reports every plan outcome delivered; an
+approval of a stage that leaves an outcome undelivered returns the task to its
+coordinator (`REVIEW_GOAL_NOT_MET`, `goal_not_met`) without any verification.
+REQUEST_CHANGES creates fix nodes followed by a fresh reviewer;
+BLOCK, which names the confirmed problems as findings, stops acceptance and goes
+back to the coordinator to address them. INCOMPLETE, which names in `not_covered`
+each part of the change the review cannot cover itself, with its dead-end
+`blocker` (`missing_access`, `owner_decision`, `other_role_work`,
+`tool_unavailable`) and why, is neither an approval nor a block. The reviewer
+finishes its own review first: `result_submit` refuses, before publication and
+with the exact items in `missing`, an INCOMPLETE part without a valid blocker
+(`review_coverage_unfinished`), a required changed regular file (the task's own change) it has not read completely
+in its current bytes (`review_file_coverage_required`; a line longer than one
+`project_read` segment counts once its segments were followed with `next_column`
+to its end, and a file's `review_lines` ranges end at its last line as
+`project_read` counts lines, so a final line break adds no unreadable line), a required predecessor report
+(its packet's `predecessor_reports`) without a linked chain of direct reads
+from the beginning of its exact immutable edition through the last page
+(`review_predecessor_reports_required`) and a BLOCK without
+findings (`review_block_findings_required`); the review stays the one running
+assignment and the same session continues. A later review round reads only what
+changed since an earlier one: a listed file that an earlier completed review of
+the same task read completely (or through all of its own packet's `review_lines`)
+at exactly the current `current_sha256` counts as read, and the packet marks it
+`reviewed_before: true` with `reviewed_before_guidance`; any change produces new
+bytes that need a fresh read. The earlier read also counts when its review assignment
+was lost and replaced by the runtime (an `ASSIGNMENT_RETRIED` of a review node names
+the replaced assignment as `previous_assignment`; reads of replaced execution
+assignments never count). The one exception is a file named in the `files` of the
+previous review's findings: the packet marks it `previous_finding: true`, it is not
+`reviewed_before` and it must be read again even at unchanged bytes. A review still
+happens in every round; only reads of identical bytes are retained. The file-coverage refusal is a chance to
+read, never a loop: after two `review_file_coverage_required` refusals of the same
+review assignment the next result is recorded, but an approval that still leaves
+required files unread is never recorded as an approval: the runtime records it as
+INCOMPLETE (`review_partial_coverage: true`, the reviewer's own verdict kept as
+`reviewer_verdict`, a `REVIEW_PARTIAL_COVERAGE` event) with a `not_covered` item
+naming the unread files, under the `tool_unavailable` blocker, so the task does not
+advance to verification. The `unverified` runtime check `Changed files the reviewer
+did not read` still discloses them. The INCOMPLETE routing then applies: one
+follow-up review slice covers the unread files (the lineage's earlier refusals do
+not excuse them in that slice), and a slice that again leaves them unread goes to
+the owner, whose accept-as-is decision is the explicit scope exception that lets
+the task continue with the files disclosed as unverified. The same holds for
+required changed files beyond the packet's individual list (200 files) once the
+task's own files are known; the follow-up packet lists the files no earlier
+completed review read first, so a large change is reviewed in slices. A count of
+unattributed changes beyond the list stays a disclosed limit only (owner store
+2026-11-21: one review was refused five times for 32 small generated SVG files and
+the task waited on the owner). A coverage refusal also delivers: its `inline_reads` holds the current pages of the missing changed files (continuing after the lines this channel already read, at most about 64 KB per refusal, never a protected path or a file outside the reviewer's read scope), read on the reviewer's channel and recorded exactly as the same `project_read` would be, so the next identical submission passes; a `review_predecessor_reports_required` refusal delivers the required reports through their last page the same way (the `REPORT_PAGE_READ` receipt). A `read_batch` page is cut to fit the batch's inline item bound so a batched read always records its coverage. The count belongs to the review lineage and the file's exact
+bytes, not to one assignment: refusals of every review assignment of the task since
+it was last reopened (reassignments, later review cycles and later plan revisions
+alike) count together per path and `current_sha256`, so once a file's bytes were
+named in two refusals, or an approval already disclosed them as unread, no later
+review of the task is required to read those bytes again; they are disclosed the
+same way (`settled_unread_tx`, `crates/cortex-core/src/lifecycle/completion.rs`;
+owner store 2026-11-21: three assignments were each refused twice for the same 32
+files). Changed bytes are a new file to read. The refusal hint points to
+`read_batch`, up to eight inline `project_read` items per call. An accepted INCOMPLETE
+never leads to verification by itself. Any findings start their fixes first, a
+`cross_cutting` one included (it takes the conservative fix of every plan task;
+before, an INCOMPLETE review with a cross-cutting finding skipped its fixes, went to
+verification and lost the finding). Otherwise `REVIEW_DEAD_END_ROUTED` records the
+blocked parts. When every blocked part not already decided by the owner is one the
+reviewer's tools cannot reach (`tool_unavailable`), one follow-up review of the same
+revision is narrowed to those parts (`REVIEW_RERUN`: a new review node whose
+objective lists them and asks for another approach, routed away from the earlier
+reviewers' models). When the follow-up meets the same dead end, the parts are routed
+as `owner_decision` dead ends, so the coordinator asks the owner whether to close
+them as is. Only the owner's decision makes such parts disclosed unverified limits
+(`REVIEW_LIMIT_DISCLOSED` with `owner_authorized: true`, the review result marked
+`review_limit_owner_authorized`): an `owner_decision` part the owner
+already decided, in this plan revision or an earlier one since the newest reopen or
+owner message: its reason cites an owner question that was answered, or an earlier
+review routed the same item as an `owner_decision` dead end and an owner answer
+followed. The same item is recognised after rewording: the same item name without
+the reviewer's detail, or only file names the decided items already named (one item
+for three generated files split into one item per file). It becomes a disclosed
+limit (`Review did not read …`, with `LOOP_BROKEN` naming the earlier answer), not
+another question (owner store 2026-11-21: ten identical questions after the owner
+chose to close as is, the last ones after the decided item had been split per file); or
+any review dead end after the owner answered the runtime's loop question with
+`accept_unverified`. Only such a review binds verification and completion like an
+approval; one the runtime disclosed without the owner (a store from an earlier build)
+does not. Otherwise the task continues with `review_incomplete`
+on the next rung of the strategy ladder, in every run mode, and a dead end that
+repeats on the same item takes the `reassign` rung ([no-stop
+policy](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)). A decided
+owner item is skipped when that stop is classified, so it never becomes an `ask_owner`
+continuation either.
+
+An incomplete review that failed on its own local diagnostic can get one fresh
+assignment in the same revision. The runtime requires a complete failed
+observation from that assignment on the unchanged submission binding. The retry
+uses the current review packet and asks for a different way to obtain the missing
+evidence. The failed observation remains in history. A confirmed implementation
+finding, blocked required file, external access problem, owner decision, or
+changed review binding follows its existing route.
+
+A private recording and transcript handoff can register their exact paths for
+word-for-word comparison. The review packet offers the check after the runtime
+observes both files in a complete checkout snapshot. If the check is unavailable,
+Workspace asks whether to keep it required or continue the private handoff without
+it. The selected exclusion applies to that check, those files and that snapshot.
+Supplemental review keeps other outstanding items and the result discloses the
+comparison as not run. Existing coverage, verification and publication controls
+still apply.
+
+A fix and review round
+continues only on progress: when a REQUEST_CHANGES review finds the reviewed bytes
+unchanged after the assigned repairs for the previous review completed, or the same findings (files and
+fix, with case and spacing normalized) as the previous review of the task, also when
+that review belongs to an earlier plan revision, the runtime records
+`REVIEW_NO_PROGRESS` (`previous_revision`, `across_revisions`, the findings `key`)
+and `LOOP_OBSERVED` (`kind: review_findings`, with how many reviews of the task
+returned those findings) and stops once with `review_no_progress`, a continuation
+that changes approach, instead of another round. A supplemental review held to
+complete coverage can find work to repair on the same bytes. The review-cycle budget belongs to
+the reviewed work across plans. A fresh budget is available when an independent
+approval and runtime verification precede a recorded owner decision that returns
+the task to planning. The next execution must begin at the verified checkout.
+It must then have a fresh independent review with a finding on a required change
+outside the verified stage's declared work. Findings from the earlier work
+retain their budget. Ordinary replans and checkout drift preserve the budget.
+The `review_cycle` still numbers the reviews and fixes of one revision. Low-risk work has a two-cycle per-revision limit and a two-round
+lineage limit. Standard and high risk allow three cycles per revision. From the
+third change-requesting review in their lineage, a further round needs a finding
+with previously unseen files and normalized fix. Twelve change-requesting rounds
+exhaust that lineage budget. The runtime stops with
+`review_cycle_limit` (`LOOP_OBSERVED`, `kind: review_cycle`, with both counts).
+The per-revision limit is about the same problem coming back, not about the number of
+reviews: when the review that would reach it raises a finding no earlier review of the
+lineage raised, the runtime records `REVIEW_CYCLE_RESET` (`revision`, `base`: the
+counter value at the reset) and the fix round goes ahead. The limit then compares
+`review_cycle - base`, while `review_cycle` itself keeps numbering reviews and fixes
+so node ids stay unique. Identical findings still stop as `review_no_progress`, and the
+lineage budget above bounds the total.
+Counting findings instead had stopped a task whose reviews each found one different
+problem (owner store 2026-11-22). Before this, each continuation's new plan started a fresh budget, and
+one task ran nine review-cycle ladders with eighteen change requests (owner store
+2026-11-21). Every reviewer's assignment
+carries a `review_packet`: the files the reviewed work changed (path, change kind,
+the plan node that wrote it; at most 200, the rest counted by folder), built from
+the difference between the execution baseline's per-file manifest and the folder
+now plus the writes the sessions recorded, never from Git alone, with
+`complete: false` when only recorded writes were available (changed Git-ignored
+files are not deliverable: they only add an `ignored_files` note); the predecessor
+reports with their size and page count, split into the required reports of this
+review's round (`predecessor_reports`) and optional context (`optional_reports`:
+earlier rounds, work without recorded writes, earlier plans; see
+[roles and delegation](../roles-and-delegation/index.md)); and the review's read scope, checked to
+cover every required changed file. The runtime claims the reviewer before
+reading the checkout and computing line ranges. That preparation leaves the
+project writer available for other tasks. It checks the current assignment,
+packet inputs and file identities at publication and rebuilds a stale packet
+before dispatch. A change set the host could not enumerate never makes
+approval impossible: the required listed files must still be read completely, and an
+approval then carries an `unverified` runtime check (`REVIEW_CHANGE_SET_LIMITED`)
+that the final result discloses under Not verified, telling the owner to inspect
+the folder. A listed file whose current bytes (exactly those of its
+`current_sha256`) have no reviewable text is not a missing read either: the packet
+marks it `review_content` `binary` (not UTF-8, or containing NUL), `image` (a
+recognised raster image, or an SVG: text that opens with `<svg`, an XML prolog or
+a comment and names `<svg` within its first 4 KiB), or
+`opaque` (encoded or minified text of at least 8 KiB whose lines average over 1,000
+bytes, or whose lines are all base64-like), or `bulk` (text whose required bytes, its
+`review_lines` ranges or else the whole file, exceed 64 KiB, about eight
+`project_read` pages, such as large generated data; the packet then adds
+`review_content_guidance`), and a read of such bytes that found no text proves the
+same. A `bulk` file the review did not read completely is disclosed as the
+`unverified` runtime check `Changed files too large to require a complete read`. Unless the review read it completely (an image through a
+direct `project_read`, which shows it), an approval carries the `unverified` runtime
+check `Changed files without reviewable text` naming those paths, disclosed the same
+way. Every binary read records hash-bound coverage of its bytes, single or in
+`read_batch`, and so does a direct image read; a batched image read records nothing,
+because the batch refuses image replies (`batch_multimodal_unsupported`) and the
+image never reaches the model. A batched text page larger than the batch's inline
+item bound (which the batch defers) records nothing and claims only the coverage
+recorded before it (`coverage_recorded: false`); before this, the page reported the
+coverage it would have added.
+Three unsuccessful review cycles on the same problem block further automatic
 work. The loop never treats an ordinary final model message as a worker result.
 
 ### Reviewer handoff
+
+The reviewer can ask `read_capsule` for current file-coverage status before
+submitting a verdict. Follow the returned cursor to page through the listed
+paths. Reads bound to current bytes come first, and prior same-byte coverage
+remains usable. The status distinguishes changed files, deletions, directories,
+scope limits and historical paths without a file version in the packet. Only
+coverage for the whole packet can establish that every listed requirement is
+current and read. Read outstanding paths in bounded `project_read` pages. The
+status view records no file reads. The runtime rechecks coverage and binding
+independently when it receives the verdict.
 
 Reviewers default to publishing their complete Markdown report inline with
 `result_submit`. The same immutable publication and shared decision brief apply;
@@ -296,7 +1062,7 @@ Before the existing git status/diff, the runtime adds a metadata-only
   not asserted to bind to the reviewed digest.
 - Exact planned verification argv, labelled as planned, not passing evidence.
   The runtime itself runs that exact argv, authoritatively, on the approved
-  digest, or credits an eligible speculative run after approval; the reviewer
+  digest after approval; the reviewer
   should not re-run the same argv solely to duplicate it, and never records it
   as its own deferred or not-run check, since the runtime closes it from its
   own receipt. Matching deferred checks close only through complete passing
@@ -329,43 +1095,126 @@ The retained block still reports its omitted entries; it is not a complete
 inventory when truncated. This context does not replace independent analysis,
 targeted checks or final runtime verification.
 
-Source: `orchestration/reviewer_handoff.py`, `controller.py`,
-`worker_brief.py`, and `state.py`. Focused regressions:
-`tests/test_reviewer_handoff.py`.
+Implemented in `crates/cortex-core/src/lifecycle/review.rs` and the `workspace-service` native host.
 
 ### Coordinator return budget
 
-A failed worker (`worker_failed`), a lost worker whose retries are used up, or a review that requests changes without findings on a plan with several implementers (`review_changes_without_findings`) returns the task to the coordinator instead of stopping. The runtime records `RETURNED_TO_COORDINATOR`, revokes the worker channels, cancels the live assignments and moves through RECOVERING to PLANNING. `MAX_COORDINATOR_RETURNS` (3, `orchestration/state.py`) bounds these returns. The count covers `RETURNED_TO_COORDINATOR` events after the task's latest `PLAN_ACCEPTED`, `USER_ANSWER_RECEIVED` or `USER_STEERING` event. An accepted plan or explicit user guidance therefore renews the allowance, and failures in earlier plan revisions do not exhaust later work. A second bound, `MAX_AUTONOMOUS_COORDINATOR_RETURNS` (6), counts returns since the user last spoke (`USER_STEERING`, `USER_ANSWER_RECEIVED` or `WORKER_USER_ANSWER_RECEIVED`), across plan revisions. A new plan alone does not renew it, so a coordinator that answers every return with another plan of failing work stops for the user instead of looping. The boundaries are event ids, so existing stores need no migration.
+A failed worker (`worker_failed`), a worker the owner stopped when nothing else can run (`worker_stopped_by_owner`), a lost worker whose retries are used up, or a review that requests changes without findings on a plan with several implementers (`review_changes_without_findings`) returns the task to the coordinator instead of stopping. The runtime records `RETURNED_TO_COORDINATOR`, revokes the worker channels, cancels the live assignments and moves through RECOVERING to PLANNING. `MAX_COORDINATOR_RETURNS` bounds these returns. The count covers `RETURNED_TO_COORDINATOR` events after the task's latest `PLAN_ACCEPTED`, `USER_ANSWER_RECEIVED` or `USER_STEERING` event. An accepted plan or explicit user guidance therefore renews the allowance, and failures in earlier plan revisions do not exhaust later work. A second bound, `MAX_AUTONOMOUS_COORDINATOR_RETURNS` (6), counts returns since the user last spoke (`USER_STEERING`, `USER_ANSWER_RECEIVED` or `WORKER_USER_ANSWER_RECEIVED`), across plan revisions. A new plan alone does not renew it, so a coordinator that answers every return with another plan of failing work stops for the user instead of looping. The boundaries are event ids, so existing stores need no migration. A sprint plan review that requests changes returns the plan with reason `plan_review_requested_changes`. Completion of a planning task weighs only the newest plan review; earlier, superseded plan reviews and their checks do not count, and a plan review records no execution-route independence warning.
 
-When either allowance is exhausted, the return is refused. A worker failure or an exhausted lost-worker retry then moves the task to BLOCKED through the usual stop handling, which may ask the user a stop question. A review without findings instead falls through to the conservative fallback fixes described under [targeted review fixes](#targeted-review-fixes).
+When either allowance is exhausted, the return is refused. A worker failure or an exhausted lost-worker retry then becomes a continuation on the strategy ladder (no-stop policy): the next attempt escalates its route, consults, or hands the work to another role; the owner is not asked. A review without findings instead falls through to the conservative fallback fixes described under [targeted review fixes](#targeted-review-fixes).
+
+An owner-stopped worker or reviewer (its node is `cancelled` and a `WORKER_STOPPED_BY_OWNER` event follows the latest return to the coordinator) does not end the task. Cancellations the runtime makes itself when it returns to the coordinator carry no such event, so they never trigger another return. The stopped worker's open question is cancelled with it. Independent siblings keep running. Once no node is running and none is runnable, the runtime returns the task to the coordinator with the reason `worker_stopped_by_owner`, so it can replan or finish. Dependents of the stopped node never start silently: the return cancels them with the other unfinished nodes. When the return allowance is exhausted, the stop question says in plain words that a worker was stopped and the remaining planned work depends on it or has nothing left to run; it never shows an internal code.
+
+An explicit [coordinator stop](../steering-and-questions/index.md#stop-a-worker-to-replan) pauses new claims and returns to ordinary planning after the running siblings and the stopped attempt's managed effects settle. It is not a worker failure or an accepted result, and it uses the same bounded coordinator return.
 
 For a worker failure, the controller first waits for every running or pending independent sibling to finish, so the coordinator or the user sees all results before the decision. Repeated returns without a new boundary stay bounded. Several accepted revisions can still follow one another over a task's lifetime, but only up to the autonomous bound between user inputs.
 
 ### Targeted review fixes
 
+A follow-up review packet records which required files changed bytes since the
+previous review's confirmed reads. It links the earlier review and report and
+records the old and current hashes. Required files with matching read evidence
+remain covered. Files with missing or ambiguous evidence follow the normal
+coverage rules.
+
+A reviewer that requests changes may cite a failing check as its finding. That
+review is recorded as completed and starts a fix cycle; it needs no
+`assignment_outcome=failed`, which stays reserved for a review that itself failed. An
+APPROVE that cites an open failed check is still refused, and an explicit
+`assignment_outcome=failed` still fails the review.
+
 A reviewer may add optional structured `findings` to a REQUEST_CHANGES result:
-each names one original plan task (`node`), the `files` the fix changes, the
-`fix` itself and whether the problem is `cross_cutting`. The field is offered and
-accepted only on a review assignment (`reviewer_only_findings` otherwise) and is
-ignored with any other verdict. `TaskMachine.add_fix()` confines fixes to the named
+each names a plan task (`node`), the `files` the fix changes, the `fix` itself
+and whether the problem is `cross_cutting`. The field is offered and accepted
+only on a review assignment (`reviewer_only_findings` otherwise) and is ignored
+with any other verdict. Ordinary implementation findings require files within
+the task's current effective scope. The review packet lists the effective repair scopes for the current plan. When a path falls outside the named scope, the refusal identifies a matching node if the scope has a unique owner. Shared paths can belong to several nodes. A reviewer can cite supporting paths in `evidence_files`. Those references stay with the finding and grant no write access. A finding may reference an original plan
+task or a recorded fix that maps to its current original branch. A historical
+task reference without a current node is usable only when the listed files map
+to one unique current scope; otherwise it follows the ordinary conservative
+scope fallback. Unknown references are refused, including on retries.
+
+The review packet lists eligible execution nodes and their report IDs in `evidence_finding_targets` for the current plan revision. A reviewer can describe an unfinished goal in the report. When missing work prevents coverage, the reviewer can submit `INCOMPLETE` and name the behaviour, blocker and reason in `not_covered`.
+
+For missing execution evidence, the reviewer can submit a finding with
+`type="evidence"`, the producing execution node and `files=[]`. For example,
+the reviewer can ask for each message sent in a device test, its complete
+reply and the outcome for that case. An optional `report_ref` or `check_id`
+must match the named node's recorded result. A check name shared by two
+entries requires a unique receipt. When only observations are missing, an
+investigator receives the request with read-only project access. When the
+same branch also requires a code repair, the worker collects the requested
+observations after the repair. The follow-up report goes to independent review.
+
+Sprint plan findings name a key from the exact submitted plan, and sprint
+revision findings name a member or new key from the exact submitted changes;
+these proposal-level findings may have an empty `files` list, while any listed
+paths must be safe relative paths. A sprint plan or revision reviewer requesting
+changes must submit at least one valid structured finding. If none are submitted,
+the runtime refuses the result before publication with
+`sprint_review_findings_required` and keeps the review session open for correction.
+Unsafe file paths are also refused on retries. The ordinary review packet lists
+current and retained references from its own evidence. Follow-up reviewers receive
+the previous structured findings with their original node and revision, the
+repairs already scheduled, and the current plan nodes that can receive the
+finding. The current nodes are resolved again against the new scopes after a
+plan revision.
+`TaskMachine.add_fix()` confines fixes to the named
 tasks only when every finding names a task of the accepted plan, is
 `cross_cutting: false`, and lists only files the runtime itself finds inside that
 task's scope (the same path rules and scope matcher as the gateway). Each such
-fix receives only its own findings and the review's `report_ref`, and depends on
+fix receives its own findings and the review's `report_ref`. The worker repairs
+the cause, checks nearby uses of the same mechanism within the assigned scope,
+and reports changed paths, sibling locations checked, verification and findings
+that remain open. The next independent review starts with the repair reports,
+previous findings, open coverage and files that still need verified coverage at
+their current bytes. Each fix depends on
 the review plus the fixes of the selected tasks it transitively depended on in
 the plan, so related fixes keep the plan's order. When findings are omitted or empty and there are multiple implementing tasks,
 the runtime returns to the coordinator to plan the remedy while its return
-budget remains (see [coordinator return budget](#coordinator-return-budget)). Otherwise, absent findings or unconfinable findings (an unknown
-task, a cross-cutting finding, a file outside the scope or findings too long
-for one objective) produce the conservative fix of every original plan task
+budget remains (see [coordinator return budget](#coordinator-return-budget)). Otherwise, absent findings or unconfinable findings (a cross-cutting finding,
+a file outside the scope or findings too long for one objective) produce the
+conservative fix of every original plan task
 with the review summary. These broad fallback fixes
 retain the original plan's direct dependency edges: each fix depends on the
 review and on generated fixes for its direct plan parents. Independent branches
 remain parallel. It never infers a contract change; a reviewer marks one
 `cross_cutting`. `REVIEW_CHANGES_REQUESTED` records
-`targeted` and the `fallback` reason. The three-cycle ceiling is unchanged.
+`targeted` and the `fallback` reason. The risk-specific review budget still applies.
 
-**Fix role.** A fix node never keeps a read-only source role. The runtime replaces a role in its `READ_ONLY` class (for example reviewer, architect, UX designer, consultant or auditor) with a writing specialist chosen from the original node's effective scope: `worker-technical-writer` when every path is under `docs/` or is a Markdown file, `worker-qa-engineer` when every path is under `tests/`, and `worker-backend-dev` for any other scope, including mixed and whole-project scopes. A writing role is kept unchanged. The fix keeps that effective scope exactly, so a finding cannot widen it, and the choice does not read the finding's prose. The same selection applies to targeted and fallback fixes (`fix_role` in `orchestration/state.py`). The review after the fixes remains a fresh reviewer assignment.
+**Review repairs.** New file repairs use the General writing profile and keep the
+original node's effective scope. The runtime chooses documentation or testing
+competencies when all named files match. For product files on a testing,
+documentation or read-only node, it chooses implementation competencies from
+those paths. Other fixes inherit the original domain and route context. A
+retained legacy author or fix keeps its recorded assignment identity. The
+runtime starts a fresh independent reviewer after the repairs.
+
+### Execution failure repair
+
+When a writing execution worker submits a failed assignment with an open,
+verified failed check, its first submission receives repair guidance. The same
+attempt can fix the code and rerun the exact command within its authorized
+scope. If the failure persists, the worker may publish the failed result and
+the runtime returns it to the coordinator within the existing recovery limits.
+Read-only workers report the failure for a writing assignment.
+
+A published execution failure with a verified open check survives a replan.
+Completion requires a later verified pass of the same intent on the current
+revision, bound to the reviewed digest: a worker check with the same argv and
+working directory (on any profile, `command_run` or `outside_command`), a worker
+check passed under the same check name, or, for a project command, a complete
+final verification receipt with the same argv and working directory. The
+original failure remains in its report. An unresolved prior project check sends the
+task back to the coordinator once (`unresolved_prior_worker_check`); after that one
+continuation, a prior check that is still neither rerun nor superseded is
+disclosed instead of blocking completion. A worker's own diagnostic probe from an
+earlier failed revision is disclosed at once, without that continuation (owner store
+2026-11-22: returning one cost a whole plan revision): `PRIOR_WORKER_CHECK_DISCLOSED` records
+it as an `unverified` runtime limit naming its revision, node and whether it was
+the worker's own diagnostic probe (an inline `python -c` or `sh -c` script, a
+`git status` or `git diff` scope probe) or a project check. It is never recorded
+as passed. The coordinator has no tool to retract a prior probe with a reason.
 
 Worker results bind to a published report owned by the exact provisioned attempt.
 The result receipt retains a content digest.
@@ -397,7 +1246,7 @@ not a `tool_call_ref`. The response does not expose command-receipt
 `exit_code`/`complete` fields. To check a Git invariant, run a meaningful
 exit-status check such as `git diff --check` through `command_run`.
 The advertised `result_submit` schema carries
-this contract in its property descriptions; `delegation.evidence.assess_check`
+this contract in its property descriptions; `assess_check`
 enforces it.
 
 A worker result must contain `report`, a required top-level plain string: the
@@ -430,8 +1279,13 @@ For a verified pass, copy `tool_call_ref` from a completed, exit-0
 later passing rerun; workers do not submit it. A missing or weak receipt does
 not become a pass merely because its string has the right shape or a worker
 also supplies `checks[].command`. That argv is
-accepted as descriptive text on a passed or failed check but omitted from the
-retained accepted check; only the gateway receipt establishes the run. Reviewers
+accepted as descriptive text on a passed or failed check; only the gateway receipt
+establishes the run. Neither submission nor completion compares it with the
+receipt's argv, so a verified pass whose description differs (an abbreviated
+inline script, say) does not hold completion. Results retained by earlier builds
+with such text complete the same way, and a result an earlier build held in
+recovery for only that reason (`completion_worker_check_unverified`) is checked
+again on the next start. Reviewers
 must send `verdict` as `APPROVE`, `REQUEST_CHANGES` or `BLOCK` (the lowercase
 spellings are normalized); other workers must omit it. Malformed submissions
 report the exact argument field path and accepted form where available.
@@ -451,74 +1305,79 @@ gateway receipt that is:
    that inline cut never affects verification, and `read_large_output` pages the
    complete retained bytes;
 4. recorded with its `argv`, and that command is not a trivial stand-in (below);
-5. cited by no earlier check of the same result (one command, one check).
+5. cited by no earlier check of the same result (one command, one check);
+6. bound to the submitted work (`revision_binding`, see
+   [check history](#check-history-and-current-outcome)): the whole checkout was
+   unchanged from launch to exit and is the submitted one, or the run's work set was
+   unchanged from launch to exit and is unchanged at submission. Otherwise
+   `evidence_gap: "revision_mismatch"`.
 
-**Trivial-command rule** (`delegation.evidence.trivial_command`). After leading
+A passed claim whose receipt no longer binds names why in the refusal. When a
+retained work-set observation exists but is stale (or its files changed while the
+command ran), `open_failed_check` shows that recorded scope and says it is stale or
+moved, instead of "no work-set scope was recorded", which is kept only for a receipt
+that truly has none. The observation is diagnostic context only and never verifies a
+check (`work_set_observation` in `crates/cortex-core/src/lifecycle/worker_checks.rs`).
+When `trivial_command` is caused by the program word of an inline `sh`/`bash` check
+(a `~` path such as `~/.cargo/bin/cargo`, or another expansion), the refusal names that
+word and asks for the absolute path in the same `umask NNN && timeout ... <program>`
+form (`unsupported_program_word`); the command still ran and its receipt is kept. The
+`command_run` and `outside_command` schemas state the same restriction.
+When the cited command is an inline `sh`/`bash` script that chains several checks
+(two or more commands besides `umask`/`cd`/`export`/`set`, joined by `&&`, `;`, `|`,
+`||` or a newline), one receipt cannot verify any of them: the downgraded check's
+blocker and the `check_blocker_required` refusal name the individual checks (program
+and first operand only) and show the split, one argv per check each cited on its own
+check (`compound_checks`, `compound_checks_diagnostic`). A plan whose
+`verification` holds such a script is refused as `verification_compound_command`
+with the same correction; the `command_run`, `outside_command` and `result_submit`
+schemas carry a split example.
+
+**Trivial-command rule** (`trivial_command` in
+`crates/cortex-core/src/lifecycle/completion.rs`). After leading
 `NAME=value` assignments and the launchers `env`, `timeout`, `nice`, `nohup`,
 `command`, `exec` and `time` are removed, a command is trivial when nothing is
 left; when its program basename is a no-op, printer, listing, file read or search
-(`pwd`, `ls`, `echo`, `printf`, `cat`, `head`, `tail`, `tee`, `grep`, `rg`, `find`,
-`true`, `test`, `cd`, `env`, `which`, `stat`, `wc`, `sort` and the rest of
-`TRIVIAL_PROGRAMS`); when it is a read-only `git` subcommand (`status`, `log`,
+(`pwd`, `ls`, `echo`, `printf`, `cat`, `head`, `tail`, `tee`, `find`,
+`true`, `cd`, `env`, `which`, `stat`, `wc`, `sort` and the rest of that
+list); when it is a `grep`, `egrep`, `fgrep` or `rg` that is not quiet (no `-q`,
+`--quiet` or `--silent`), names no pattern, or asks for help, the version or a file
+listing; when it is a `test` with no operand or a `[` without operands and a closing
+`]`; when it is a read-only `git` subcommand (`status`, `log`,
 `show`, `branch`, `rev-parse`, `ls-files`, `remote`, `config`, `describe`) or
 `git diff` without `--check`, `--exit-code` or `--quiet`; or when it is a
-`sh`/`bash`/`dash`/`zsh`/`ksh` `-c` script whose exit status cannot come from a
-nontrivial command. For a script, its last command decides: a trivial last command
-masks everything before it unless joined by `&&` (also `;`/newline under `set -e`
-or `-e`, and `|` under `set -o pipefail`); `exit`, `exit $?` and `|| exit N`
-(N nonzero) pass the previous status through, `exit 0` masks it; an unparsable
-script is trivial. So `pytest || true`, `pytest; echo done` and
-`pytest | tail -5` are trivial, while `cd web && npm test` and
-`set -o pipefail; pytest | tee log` are not.
-
-One status-capture form is proved and is not trivial:
-`CHECK > log 2>&1; code=$?; tail -n 40 log; exit $code`. Every condition must
-hold: an `sh`, `bash` or `dash` `-c` script (not `zsh` or `ksh`, and no `+`
-shell option) of simple commands only, with no grouping, background job,
-compound command, `!`, here-document, command, arithmetic or process
-substitution, backslash, backtick or `#`; every word, checked with its quotes,
-in a deliberately small literal grammar: command heads and redirection targets
-are unquoted letters, digits and `_./:,+@%=-`, single-quoted text or
-double-quoted text without `$`, and other arguments may add only a plain `$NAME`
-or `${NAME}` (unquoted or double-quoted). Any other expansion is outside the
-proof, wherever it appears (before or after the capture, in a printer argument
-or a redirection target): every other `${...}` form (an array subscript such as
-`${x[code=0]}` or a substring offset such as `${x:code=0}` evaluates arithmetic
-that assigns the captured variable in Bash), `$1`, `$@`,
-`$$`, `$'...'`, `$"..."`, `$(...)`, unquoted glob, brace and tilde
-characters, and unbalanced quotes. Some harmless forms (such as `echo "$(date)"`
-or `tail ~/log`) are rejected with them; single-quoted text stays literal and is
-accepted. No assignment-prefixed commands (including `x=1 trap ...`, Bash
-`x+=1 trap ...` or `X=value CHECK`; use direct argv instead), only standalone
-assignments; no leading numeric command words (including a file descriptor
-before a redirection, such as `2>log CHECK`); no `eval`, `source`, `.`, `exec`, `trap`, `alias`, `shopt`,
-`readonly`, `declare`, `typeset`, `local`, `unset`, `read`, `let`, `mapfile`,
-`getopts`, `builtin`, `command`, `enable` or `return`, and `exit` only as the
-final command; `set` only as leading `-e`/`-u`/`-x`/`-o pipefail` options; a
-lowercase variable other than `_`, assigned exactly once by the standalone word
-`NAME=$?` or `NAME="$?"` after `;` or a newline, with the identifier and equals
-sign unquoted (quoted whole words and quoted identifiers are not assignments);
-the commands before it, taken as a script of
-their own, are not trivial; only printing and reading commands from the trivial
-list (except `cd`, `env`, `export`, `printf`, `set` and `type`) run
-between the assignment and the final `exit $NAME`, which follows them after
-`;`, a newline or `&&`. All intervening `printf` forms are excluded, including
-harmless literal formats: Bash `%n` writes a character count to a shell variable,
-and `-v` assigns a variable even when the option comes from a plain `$NAME`
-argument. Literal-word checks alone cannot prove these commands read-only;
-use `echo`/`tail` wrappers or direct check argv instead. Any other script that ends with `exit $VARIABLE` stays
-unverified with `evidence_gap: "status_variable_unproven"`, for example a
-reassigned or conditionally assigned variable, `|| true` or a pipeline without
-`pipefail` before the capture, a non-printing command (such as `cp`) between
-capture and exit, an expansion outside the literal grammar, or a trivial
-captured command. No exact rerun of such an argv can verify; run the check
-command directly as argv (for example `["python3", "-m", "pytest", "-q"]`)
-instead. This is a bounded recognizer, not a shell parser or a shell security
-boundary; direct argv is always the simpler route, because the gateway retains
-the complete output anyway. Anything else (a test runner, linter,
-type checker, build or project script) may verify a check. The rule does not prove
-that a nontrivial command tests *the named* check (for example an inline
-`python3 -c` program); that correspondence is the independent reviewer's
+`zsh`/`ksh` `-c` script, or an `sh`/`bash`/`dash` `-c` script outside one recognized
+form. That form is setup commands followed by exactly one simple command, joined by
+`;` or `&&`: setup is any number of `umask NNN` (three or four octal digits),
+`export NAME=value...`, `cd DIR` and `set` with only `-e`, `-u`, `-x` or
+`-o pipefail`; the last command is then classified like direct argv. The script may
+contain only words of unquoted letters, digits and `_./:,+@%=-~*?^`, single-quoted
+text, double-quoted text and plain `$NAME`/`${NAME}` expansions. A pipe, `||`, a
+single `&`, a redirection, grouping, a subshell, a newline, a comment, a backslash,
+a backtick, command or process substitution, `$'...'` and every other `$` form make
+the script trivial, as do an empty command (`;;`, a trailing `;`), unbalanced
+quotes, and a last command whose program word holds an expansion, glob or tilde
+(other than a leading `$HOME/` when the script does not assign `HOME`) or is a
+shell keyword or code-running builtin (`if`, `for`, `while`, `coproc`, `eval`,
+`source`, `.`, `trap`, `alias`, `umask`, `wait` and the like). The exit status of
+such a script is therefore the last command's, or a failing `&&` setup command's,
+never a masking one's. So `bash -c "umask 022; cargo test --locked"`,
+`sh -c "umask 022 && cd web && npm test"` and
+`bash -c 'umask 022; exec timeout 900 "$HOME/.cargo/bin/cargo" test'` verify,
+while `pytest || true`, `pytest; echo done`, `pytest | tail -5`,
+`cargo test > log 2>&1` and `umask 022` alone are trivial. A file test or a
+quiet search is an assertion, not a stand-in: `test -f notes/a.txt`,
+`[ -s out ]` and `grep -q alpha notes/a.txt` exit nonzero when the result is
+wrong, so a plan whose result is a file's presence or content may verify with
+them (2026-11-25: such a plan was refused although no other check existed),
+while `grep alpha notes/a.txt` and `rg needle src` stay trivial. Before this, every
+inline script was trivial, and the `umask 022` this repository requires pushed
+workers' checks into exactly that form. This is a bounded recognizer, not a shell
+parser or a shell security boundary; direct argv is always the simpler route,
+because the gateway retains the complete output anyway. Anything else (a test
+runner, linter, type checker, build or project script) may verify a check. The
+rule does not prove that a nontrivial command tests *the named* check (for example
+an inline `python3 -c` program); that correspondence is the independent reviewer's
 judgement, and the reviewer sees the exact `argv` in the receipt.
 
 Engine-native tool calls (the engine's own shell, read, edit or search tools) are
@@ -537,70 +1396,97 @@ check is always kept as `failed`. A new submission containing an open failure
 is refused with `open_failed_check` before anything is recorded or published,
 unless the worker explicitly sends `assignment_outcome: "failed"` to submit an
 intentional failed assignment. The refusal leaves the channel active and its
-request key reusable. Its correction
-(`delegation.evidence.explain_open_failure`) names the failed receipt, a
-bounded command identity (program, argv word count, argv SHA-256 prefix, cwd and
-profile, never the argv, script or output), the relevant later run and its
-actual gap, and distinguishes: no later run of the same identity; a later run
-that failed too or has no established result; a passing latest run no check
-cites, or cites without verification; a same-name pass of a different argv
-(which never closes the failure); a failed claim without a verified failing
-receipt; an unrecorded later run; and an argv whose exit-0 run can never verify
-(`trivial_command` or `status_variable_unproven`). It recommends an exact rerun
-only when one can close the failure; otherwise only the explicit failed
-assignment remains. The result receipt returned to the worker includes `node_status` and lists
-every check's recorded `outcome` with its `claimed_outcome`/`evidence_gap`, and
-`closed_by` for a closed failure (below).
-`evidence_gap` codes: `tool_call_ref_missing`, `tool_call_ref_unknown`,
-`foreign_attempt`, `ref_already_cited`, `not_a_command`,
-`engine_command_unverifiable`, `receipt_missing`, `ambiguous_ref`,
-`call_incomplete`, `nonzero_exit`, `zero_exit` (a failed claim citing exit 0),
-`result_missing`, `result_truncated`, `command_unrecorded`, `trivial_command`,
-`status_variable_unproven`, `later_run_failed`, `later_run_unresolved` (below).
+request key reusable. Its `missing` items name each open check by its name and
+`tool_call_ref`, the gap that keeps it open and what closes it
+(`worker_checks::open_items`), naming a program and receipt references, never argv
+text or output: `no_passing_rerun` (no later run of the same argv, cwd and
+profile), `later_run_unresolved` or `later_run_failed` (the latest rerun has no
+complete result, or failed too), `rerun_not_cited` (the latest rerun passed but no
+check cites it and it did not observe the exact submitted checkout; a rerun the runtime observed passing on the exact checkout closes the failure itself, recorded `flaky: true`, `closed_as: "runtime_observed_rerun"`, never as a passed check). A passed check citing the exact rerun (same argv, cwd and checkout) closes the failure whatever its name, and a later command run with no recorded identity (killed, no receipt) does not block that closure when a recorded passing rerun observed the exact checkout. A failed run an earlier submission cited and this one omits is carried over by the runtime as a failed check (closed by the exact rerun when one exists) instead of being refused. A failed run whose own recorded output names project files that all were written by other assignments or tasks, none in this assignment's work set, is attributed by the runtime (`attributed_to: "other_work"`, `foreign_failure` with the named paths and writers; `worker_checks::attribute_foreign`): it stays a failed run in the record, is disclosed, and no longer blocks the result or completion, but it is never a pass of this assignment's own check. Evidence the runtime cannot establish (no recorded work set, output not inline and complete, a named file nobody else wrote) attributes nothing. Neither marker can be supplied by a model. The other open-check items: `rerun_named_differently`, `rerun_<gap>` (the cited passing rerun
+does not verify, for example `rerun_revision_mismatch` when it observed neither the
+submitted checkout nor an unchanged work set, with that remedy rather than advice to
+rerun what already passed), `later_run_unrecorded`, `nonzero_exit` and
+`later_run_failed` for a passed claim kept as failed, and the gap of a failed claim
+without a verified failing receipt. `omitted_failed_check` likewise names each
+omitted receipt with its program and exit code. Only the explicit failed
+assignment remains when nothing can close the failure. The result receipt returned
+to the worker includes `node_status` and lists every check's recorded `outcome`
+with its `claimed_outcome`/`evidence_gap`, and `closed_by` for a closed failure
+(below).
+`evidence_gap` codes (`assess` in `crates/cortex-core/src/lifecycle/worker_checks.rs`):
+`tool_call_ref_missing`, `tool_call_ref_unknown`, `ref_already_cited`,
+`ambiguous_ref`, `call_incomplete`, `nonzero_exit`, `zero_exit` (a failed claim
+citing exit 0), `command_unrecorded`, `trivial_command`, `revision_mismatch`,
+`later_run_failed`, `later_run_unresolved` (below).
 
-### Speculative verification during review
+### Verification runs after approval
 
-Once the capacity-checked reviewer is running and `REVIEW_STARTED` binds its
-assignment to a project digest, the controller may run the plan's verification
-commands concurrently. There is at most one speculative command sequence at a
-time per task turn; it creates no engine session or extra worker reservation. Reviewer
-capacity and the four-worker/per-connection limits are unchanged; a pending,
-capacity-queued reviewer does not start speculation. Commands use the same
-verification sandbox and retained-output path as ordinary verification: only
-git-ignored project directories and private scratch are writable, and the real
-runtime store remains inaccessible.
+Verification is not run concurrently with review. The native driver starts the
+plan's verification commands only after an independent APPROVE on the exact plan
+revision, reviewer assignment and project digest, and after worker teardown is
+confirmed. A failed command on that approved digest follows the coordinator
+repair path and repair limit; it is never softened into a diagnostic pass. A
+REQUEST_CHANGES, replan, rebound review or digest drift means verification runs
+for the new approved binding.
 
-A speculative result is candidate evidence, not a `VERIFICATION_PASSED` or
-`VERIFICATION_FAILED` event. After APPROVE and confirmed worker teardown, credit
-requires the same plan revision, reviewer assignment and digest, complete
-commands and a fresh unchanged-project observation. Credit and the existing
-authoritative verification event commit together. A failed command on that
-approved digest follows the existing coordinator repair path and repair limit;
-it is never softened into a diagnostic pass.
+The runner records `CHECK_EXECUTION_STARTED` for each literal command before
+launch. This neutral execution marker is diagnostic metadata, not a
+`VERIFICATION_*` lifecycle event; it cannot close a deferred check without
+authoritative passing verification on the approved digest. Closure binds
+execution and the gap author to that same current digest, regardless of
+publication ordering.
 
-REQUEST_CHANGES, replan, a rebound review or digest drift discards the candidate.
-Verification runs again for the new approved binding; a run that itself changes
-the digest is stale. A change after approval cannot authorize verification on
-an unreviewed digest: the existing review-revision gate still applies.
-Stopping/disconnecting/ending the controller turn cancels and joins its owned
-sequence, killing the running subprocess group. Interrupted candidates cannot
-pass. Restart recovery reruns ordinary verification rather than replaying
-speculative diagnostic events. Metadata-only `SPECULATIVE_VERIFICATION_*`
-events record start, finish, discard and credit; command output stays in the
-private retained-output store, not in those events. The runner records
-`CHECK_EXECUTION_STARTED` for each literal command before launch. This neutral
-execution marker is diagnostic metadata, not a `VERIFICATION_*` lifecycle event;
-it cannot close a deferred check without authoritative passing verification on
-the approved digest. Closure binds execution and the gap author to that same
-current digest, regardless of publication or credit ordering. Discarded or stale
-candidates never close gaps.
+### Automatic repair of failed verification
+
+In an Automatic sprint, a failed final verification returns the task to bounded
+planning with the failed command identities retained in runtime evidence. The
+coordinator must keep every failed or unresolved command in the repair plan.
+The runtime runs the repaired assignment and the exact verification command
+again, preserving the original failed receipt and requiring a later complete
+passing receipt before completion. Omitting a failed command is refused. The
+repair budget is bounded by the existing verification-repair limit, after which
+the task pauses with the failure and evidence exposed to the owner. Automatic
+continuation never turns a missing, failed, truncated or unobservable check into
+a pass and never waives independent review, permissions or final verification.
+An outcome caused by the verifier's environment (an incomplete run, exit 126 or 127,
+a full disk, or a failure of a command a worker passed identically on the same
+checkout) can be transient. The runtime retries a transient outcome once,
+rechecks it after 1, 2, 5 and 10 minutes, then asks the owner one
+question (see the verifier environment in
+[task lifecycle](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)).
+If an earlier command in the same run has already produced a genuine failure,
+that receipt goes to repair together with the environmental diagnostic.
+Commands that have yet to run remain required. A failed verification carries
+its `failure_key` for the strategy ladder.
+
+#### Repeated failing scenario: diagnosis before the next fix
+
+A failed command is identified by its argv, its exit code and the scenario that failed
+inside it (`failure_scenarios` on `VERIFICATION_FAILED`: the failing test name from
+`test <name> ... FAILED`, TAP `not ok` or `FAIL` lines with the normalized panic message
+of that test, or the `test-fast: stage=` or `restart-failure: deadline` marker when no
+test is named). Process ids, durations, temporary paths and hashes are masked, so the
+same test failing with another process id is the same failure, while another test of
+the same command is a separate one (the strategy ladder fingerprint carries the scenario
+too). The history is the whole task and survives new plans, retries and continuations.
+The second failure of one scenario records `VERIFICATION_DIAGNOSIS_REQUIRED`; the next
+accepted plan then starts with a runtime-owned read-only `_diagnose` worker
+(`worker-debugger`, like `_consultation`) that every other task of the plan depends on.
+It reproduces the scenario on the main host at the checked-out revision and records the
+state at failure time (process table, children and open files, scratch directory, log
+tails) before any fix is chosen, and reports what held the scenario or that nothing was
+observed (`VERIFICATION_DIAGNOSIS_ASSIGNED`). A scenario is diagnosed once; later
+failures of it continue through the strategy ladder with the report available. The
+coordinator capsule shows the open requirement as `verification_failure.diagnosis_required`.
+A command whose output names no scenario keeps the plain argv and exit-code identity and
+owes no diagnosis.
 
 ### Check history and current outcome
 
 A long attempt often runs the same check several times: it fails, the worker
 fixes the code, and the rerun passes. The runtime keeps that run history
 separate from each check's current outcome
-(`delegation.evidence.current_outcomes`, over `command_history`, the
+(`current_outcomes`, over `command_history`, the
 attempt's gateway command runs in `TOOL_AUTHORIZED` order).
 
 Verification subprocess output is streamed from its temporary file into the
@@ -608,17 +1494,97 @@ private large-output store, preserving the complete bytes. The tool event
 carries a bounded tail excerpt and the output record ID, rather than the full
 log. The excerpt is display-only; the retained output remains the complete
 verification evidence. Existing exit-code, interruption and project-integrity
-checks still determine whether verification passes.
+checks still determine whether verification passes. Each retained verification
+receipt (`retain_check_tx`) keeps, besides `complete` and `exit_code`, the run's
+`failure` (for example `timeout`, `command_signalled` or an unavailable sandbox) and
+`signal` from the runtime's own output receipt of the same run, null when that
+receipt names none; `VERIFICATION_FAILED` carries them to the coordinator and the
+task's pipeline document, and the owner's stop notice names the failure with the
+exit code. Earlier receipts kept only `complete` and `exit_code`, so a timed-out
+command read as a bare "no exit code".
+
+A verification command the kernel stopped inside its own memory budget (see
+[host memory and heavy commands](../task-lifecycle/index.md#host-memory-and-heavy-commands))
+is recorded as `failure: command_out_of_memory` with `complete: false`. The runtime
+classifies it as the environmental reason `out_of_memory` (the host ran out, not the
+reviewed work): one identical rerun, then the environment wait and the owner question,
+never a replan of the work.
 
 A command's **identity** is its operation, exact `argv` and effective `cwd`;
 `command_run` also includes its profile: `restricted` (a Guarded writing worker), `development`
 (a host-writable writing worker in Development or Auto) or `read_only` (read-only roles and automatic
 verification). Guarded writer commands run in the task's working tree; Development may select another `cwd`.
+Eligible Development/Auto writer commands may use a non-private canonical host
+`cwd`; that is distinct from an explicit `outside_command`.
 An `outside_command` identity also retains its profile, `outside_confirmed`. Closure compares exact argv/cwd across `command_run` and `outside_command` in either direction; the approved outside route necessarily has a different profile. Within one operation the profile must still match. Both receipts retain their original operation/profile. This exception does not grant permission to run either command. Legacy `command_run` receipts without `cwd` map only to the task root and
 restricted profile. An `outside_command` receipt records its `cwd` too. A receipt without
 `argv` (or an `outside_command` receipt without `cwd`) has no identity and
 matches nothing. A run the gateway rejected before executing it
-(`TOOL_REJECTED`) is not history.
+(`TOOL_REJECTED`) is not history. Neither is a call the runtime settled as
+provably never launched (`settled`, `launched:false`, `outcome:"not_started"`,
+failure `command_not_started`: its payload never left sandbox preparation): it
+does not keep an earlier failure open and is not a later run of the same command
+(`never_launched` in `crates/cortex-core/src/lifecycle/worker_checks.rs`). A settled
+call with an unknown outcome still counts as an unrecorded later run.
+
+**Revision binding.** A passed run must have checked the work it is cited for. The
+check's `revision_binding` says which guarantee holds:
+
+- `{"kind": "checkout"}`: the whole checkout's digest (every deliverable file,
+  tracked or untracked, not Git-ignored) was the same before launch and after
+  exit (`revision_digest` on the receipt) and equals the digest observed at
+  submission. The check ran against exactly the submitted project.
+- `{"kind": "work_set", "work_set": [...], "digest": ...}` (ordinary commands and confirmed outside commands run inside the project):
+  the checkout changed during or after the run, but the run's **work set** did
+  not. The work set is taken in the transaction that records the command's start:
+  the assignment's declared scope entries plus every path that assignment's own
+  tools (`project_write`, `project_edit`, `project_delete`, `project_mkdir`)
+  recorded so far, across its attempts (`worker_checks::work_set_tx`). The host
+  hashes the set's deliverable files (Git-listed tracked and untracked files under
+  each entry, plus each literal entry, with mode and link targets;
+  `crates/workspace-service/src/native_work_set.rs`) before launch and again once
+  the process ended and its receipt settled, and retains both
+  (`NATIVE_CHECK_WORK_SET`). A pass binds this way only when both observations are
+  equal, the set hashes the same at submission, the record belongs to the
+  submitting assignment, and that assignment's tools wrote nothing outside the set
+  since the run started. Completion re-establishes the binding from the retained
+  record and the recorded result.
+
+Without either, the pass is kept unverified with `revision_mismatch`. The work-set
+binding exists because a shared checkout has concurrent writers: an Automatic
+sprint runs other tasks' writers in the same folder, and a check that passed
+against the worker's own unchanged files was refused every time another task
+saved a file anywhere (in one owner store, an exact rerun passed three times while
+another task wrote Rust files elsewhere, and the attempt was replanned).
+
+Its limits are exact. It proves that the files of this assignment's declared scope
+and its own tool writes are byte-for-byte what the check ran against. It does not
+prove that files outside the work set were the same: a test that reads another
+task's files, a shared dependency or generated code may pass against a state that
+no longer exists, and the binding does not show that. Changes this assignment's
+own commands (a formatter, a code generator) made outside its scope are not in the
+work set either; a change inside it that was reverted to identical bytes within
+the run is invisible, as it is for the checkout digest, and Git-ignored files are
+outside both digests. No work set is recorded for a scope of the whole project
+(`.`, `**`, an entry with no literal directory such as `*.md`), more than 256
+entries, a nested checkout in the set, or more
+than 20,000 files or 256 MiB; such a run binds only to the whole checkout, as
+before. In a plain folder every entry must be an existing named regular file.
+A directory, pattern, missing file or unreadable entry prevents binding the set.
+The outside supervisor retains both digests before publishing its terminal status,
+so a background settler can import the original observations after restart. None of this
+weakens what is accepted later: the independent review binds the task's own files
+(or the whole checkout when there are too many of them), and final runtime
+verification runs the plan's commands against the real checkout while that binding
+holds, so a cross-task breakage still fails there.
+
+An evidence auditor can compare an individual verified check in a retained
+same-task execution report with the current files. The comparison uses the
+receipt's original checkout or work-set binding. It returns `same`,
+`changed` or `insufficient`. The latter covers a missing binding and
+an incomplete current observation. The comparison can establish that the
+files still match even when a textual diff would be truncated. The test
+outcome and the overall outcome of the earlier assignment remain distinct.
 
 - **A failure stays in the result.** A `failed` check is always recorded as
   `failed`. It stops failing the assignment only when it is **closed**: its
@@ -630,6 +1596,18 @@ matches nothing. A run the gateway rejected before executing it
   unrecorded. The closed check then carries `closed_by` with the closing
   `tool_call_ref`, in the node result, the `worker_result` event and the
   receipt.
+- **An unproved inline shell can close its failed history, not verify a check.**
+  Cite the original receipt as `failed`. Describe the rerun in the report; do
+  not cite it as `passed`. The latest exact rerun must have a unique receipt
+  with exit zero and intact complete output, and it must bind to the submitted
+  checkout or an unchanged work set. An unknown later command still blocks
+  closure when only a work-set binding is available. The runtime derives
+  `closed_by`, `closed_as: "runtime_observed_inline_rerun"` and the rerun binding;
+  it keeps the original check failed in history and creates no passed check.
+  `rerun_trivial_command` points to this citation route when the inline rerun
+  was cited as a pass, and `inline_rerun_unbound` asks for a newly bound rerun
+  when closure could not be established. Use a direct command to verify the
+  real check. Review and final verification are unchanged.
 - **A mistyped command line is not a failed check.** When a run's own output
   shows the check never started because its command line was mistyped (a usage,
   unknown-option or file-not-found error for the command itself), the worker does
@@ -644,7 +1622,7 @@ matches nothing. A run the gateway rejected before executing it
   `result_submit` retains, in its own transaction, each gateway receipt it
   cites as a passed or failed check that is a verified failed run of the
   attempt or a run of the attempt without a result yet (a
-  `CHECK_FAILURE_PRESENTED` runtime event; `delegation.evidence.record_presented_failures`).
+  `CHECK_FAILURE_PRESENTED` runtime event; `record_presented_failures`).
   Refused submissions count. A later submission must cite each retained
   receipt that is now a verified failure again with outcome `passed` or
   `failed`, also with `assignment_outcome: "failed"`; otherwise it is refused
@@ -657,8 +1635,15 @@ matches nothing. A run the gateway rejected before executing it
   `open_failure` also re-derives the omission when a result is recorded.
 - **An own exploratory probe can be withdrawn.** A failed check of the worker's own probe whose failure was expected or uninformative (a 404 for a resource that should not exist, a throwaway diagnostic) may carry `probe_withdrawn: <reason>`. It must cite its real nonzero, verified receipt; the submitted outcome stays `failed` as history, the current outcome is `retracted` with `retracted_by: probe_withdrawn`, never `passed`, and reviewers see the reason. A project test, lint, type check or build failure must never be withdrawn. One cited 404 probe once turned an approving review into a failed assignment (2026-10-22).
 - **An own-probe invocation error can be retracted.** A standalone `python` or `python3 -c` probe that the worker wrote, with only `-B`, `-I` or `-S` flags, may fail with a Python syntax error, a regex or assertion error from a literal `re` pattern, or a statically provable wrong literal-data expectation. Its complete retained output must show that error, and the probe must not import `pytest` or `unittest`. Such a failed check may carry `invocation_error: {corrected_by, reason}`. `corrected_by` must name a `passed` check of the same result with the same name, a verified receipt of the same attempt, the same operation, cwd and profile, a different argv, and a later order than the failure. No later run may be unrecorded, or be of the failed identity and not pass, and each correction is cited by exactly one check. A syntax correction may change the probe freely if it still parses. A regex correction may change exactly one pattern literal; every other assertion and product call must stay the same. A literal-data correction may change exactly one expected literal in an equality assertion, with the rest of the AST unchanged. The original comparison must be statically false, all corrected comparisons true, and complete output must show a `<string>` `AssertionError`. This shape allows only single-assignment bindings, literal values, earlier bindings and unary `len`, `sorted`, `sum`, `min`, `max`, `all`, `any`, `abs`; no imports, IO, product calls or dynamic execution. Probes are bounded to 8,192 source characters and this literal-data shape to 256 AST nodes. Other languages and unprovable expectations remain ineligible, rather than trusting the worker to waive a failure. The submitted outcome stays `failed` as history, the receipt carries the runtime-derived `retracted_by`, and the current outcome is `retracted`, never `passed`. A retracted check does not fail the node, and both receipts stay in the command history. The reason is an attributed claim for independent review; the runtime does not judge whether the product is correct. Test, lint, build and other project-command failures, and runtime verification, cannot be retracted. A submission whose `invocation_error` is not eligible is refused with `invalid_check_retraction` before anything is recorded.
+- An optional `gh run view ID --json ...` query refused for the unsupported `runNumber` field can be superseded by a verified passing query changing only that field to `number`. Retained push and dispatch output must identify the repository, branch and run. When the push abbreviates the commit, an earlier status observation must independently match the full SHA and run identity. The final status must report completed success. The original error remains failed history. This rule does not apply to a command required by the plan or to runtime verification.
 - **A supported correction supersedes a mistaken invocation.** A check may carry `command_correction: {corrected_by, reason}` instead of `invocation_error` when its own command was mistyped. The `corrected_by` receipt must be a `passed` check of the same name, with a different argv, in the same attempt, operation, cwd and profile, and later than the failure, under the same binding and output gates as the own-probe retraction below. Eligible mistakes are the standalone `python`/`python3` probe errors listed below and a direct Python script's argparse startup error: exit code 2, complete output consisting only of argparse usage and an `unrecognized arguments` or `the following arguments are required` error. The correction must keep the interpreter, its flags and the script path, and may change the arguments. The failed check stays `failed` as history with the runtime-derived `superseded_by`, its current outcome is `superseded`, and the original argv never passes. Shell and module wrappers are not eligible. Real project test, lint and build failures, and runtime verification, cannot be superseded.
 - **Whole-tree whitespace diagnostics can be attributed to siblings.** A direct whole-worktree `git diff --check` (exit code 2) whose complete output names only paths reserved by non-review writing sibling nodes of the same plan revision, including siblings that already finished, is recorded as `not_attributable` with those sibling node identities. The original outcome stays `failed` in the history, and a `not_attributable` current outcome is not an open failure. Any unrecognized diagnostic line, path outside those reservations, path in this attempt's own scope, explicit successful own gateway write, read-only or other-revision node, or runtime verification keeps the failure open. The attribution is coordination evidence for the reviewer and does not establish that the working tree is clean.
+- **An independent reviewer can assess a corrected driver.** A worker can name
+  the criterion, explain why the original driver failed and cite a verified
+  passing run of a corrected driver on the current checkout. The reviewer
+  considers each failed receipt and its proposed replacement. The result
+  preserves the original failures and the reviewer's decision. Other criteria
+  still require their own evidence.
 - **Ambiguity keeps it open.** A rerun with a different `argv` or `cwd`, a
   weak or uncited pass, a failure without its own verified receipt, a later
   run of the same command that failed or has no established result, or an
@@ -670,11 +1655,15 @@ matches nothing. A run the gateway rejected before executing it
   `evidence_gap: "later_run_failed"` when that later run exited nonzero, or
   `unverified` with `later_run_unresolved` when the later run has no established
   result, even when the later run is not cited.
+- **Refusals name the missing evidence.** A claimed pass with an unknown or
+  ambiguous receipt names the receipt problem. A nonzero exit is reported
+  only when the runtime observed one in a retained receipt.
 - **The runtime re-derives closure.** `TaskMachine.record_result` (also on
-  recovery through `reconcile_results`) fails the node on any open failure
-  (`delegation.evidence.open_failure`). A stored `closed_by` counts only when
+  recovery through `reconcile_results`) fails the node on any open failure. A stored `closed_by` counts only when
   it equals the closing ref derived again from the runtime's own receipts, so a
   retained result without it, or with a forged one, still fails. A stored `retracted_by` is accepted the same way, only when it equals the retraction derived from the receipts.
+
+A reviewer may cite a failed fixture comparison and its later corrected invocation together. When the checkout and observed output match and only the final expected pair changed, the runtime retains the original assertion failure and records the revised expectation as unverified. Mandatory checks retain their own receipts.
 
 Runtime verification follows the same rule: completion requires the *latest*
 `VERIFICATION_PASSED`/`VERIFICATION_FAILED` event to be a pass for the current
@@ -682,6 +1671,11 @@ revision. A failed verification recorded after an earlier pass is the current
 outcome and blocks completion (`completion_verification_missing`). Earlier failed
 verification runs stay in the event history and still count toward the repair
 limit.
+
+If a later verification command hits an environment blocker after an earlier
+check has an observed failure, the runtime records both in the failed
+verification. It returns for repair without retrying the blocked command.
+The failed check, the blocked command and any unrun checks remain due.
 
 **Older results are never rewritten.** Stored node results, `worker_result`
 events and reports keep what an earlier runtime accepted. Reads through the task
@@ -697,7 +1691,7 @@ the gap declares a non-empty `command` as literal argv, a verified, still-curren
 `command_run` pass with exactly matching argv and the task's working
 tree as its effective cwd in the same plan revision closes it, including across
 nodes. The pass may come from the read-only profile, from the task's own writer profile (for a writing worker in
-Development or Auto, the host-writable profile), or from the Guarded writer profile (`restricted`); a host-writable
+Development or Auto, the `development` profile), or from the Guarded writer profile (`restricted`); a `development` profile
 pass never counts once the task is Guarded. A different cwd cannot substitute for that check. The runtime
 reads argv from the cited `tool_call_ref` receipt and keeps the task and attempt evidence
 checks.
@@ -720,9 +1714,9 @@ that runtime evidence. The runtime retains `closed_by` with the verification
 command reference in the node result, preserving the original disclosure and
 immutable report. Context and synthesis rederive closure from evidence, never
 trust a stored `closed_by`. Failed, pending, ambiguous, missing-start, stale or
-truncated evidence keeps the gap open. Speculative verification can close a
-reviewer's later-recorded gap only after authoritative credit on the same approved
-and current digest; diagnostic starts or discarded candidates cannot close it. A
+truncated evidence keeps the gap open. A
+reviewer's later-recorded gap closes only through authoritative verification on the same approved
+and current digest; diagnostic starts cannot close it. A
 same-name passing check in the original node or one of its later fix nodes does
 not override a different or missing command. For a legacy gap without a
 command, the compatibility rule allows a same-name passing check in that node's
@@ -732,8 +1726,8 @@ close a command-bearing gap by argv alone. Every remaining synthesis
 `not_verified` item requires the gap's exact check name and a nonblank concrete
 blocker.
 Command verification runs literal argv in the read-only host profile
-(`sandbox.readonly_command`) in every access mode. The host and HOME are read-only except
-the tool-cache allowlist; scratch and `/tmp` are private or writable; the command has its own
+ in every access mode. The host and HOME are read-only except
+the tool-cache allowlist; the scratch below the project's `.tmp` is private and writable (the system `/tmp` is not); the command has its own
 PID namespace; the protected control plane is read-only and the task store is masked; only
 the project's git-ignored directories (caches, builds, installed dependencies) are writable.
 The check records the `read_only` profile. Credentials are filtered from the environment,
@@ -748,16 +1742,30 @@ no shell); `plan_submit` needs at least one task and at least one verification c
 Submission rejects shell syntax before any work starts. The coordinator may call
 `verification_submit` only after a runtime verification failed and the work itself is
 correct: it replaces the verification commands and verifies again without redoing the
-reviewed work. Wrong code requires a new plan. A revision that is shorter than the
-failed run and no longer contains a command that failed records it in
-`VERIFICATION_REVISED.dropped_failed`. The runtime accumulates these obligations
-across later repairs until the next accepted plan. Completion requires either a
+reviewed work. Wrong code requires a new plan. Any failed command of the failed
+run that the revision no longer contains, whatever the list length, is recorded
+in `VERIFICATION_REVISED.dropped_failed`. Ordinary repair plans carry every
+unresolved final-verification argv into the next revision. Completion requires either a
 complete passing runtime verification of the exact removed argv or an answer to
 a task-global question asked after that removal (`completion_dropped_failed_check`;
 the planning prompt tells the coordinator to ask which way to go). Answers to
 older questions, unknown questions and worker-local questions do not acknowledge
-removals. A one-for-one corrected command is not a new removal and cannot erase
-an earlier one.
+removals. A one-for-one corrected command is a replacement, so the failed command is
+recorded as dropped too, and cannot erase an earlier removal. The policy does not rest
+on recognizing weak commands: only the same argv (a re-run) clears a failed check. Any
+different command that replaces it, however strong or weak, leaves the failed command
+as an open obligation, so the task cannot complete until the exact command passes or the
+owner answers a task-global question asked after the replacement. A retry reply,
+worker-local answer or a new ordinary plan does not waive the obligation. As an
+extra signal, a
+new command that the plan did not already contain and that the evidence classifier
+treats as checking nothing (`true`, `:`, `echo ...`, `sh -c ...`) is refused outright as
+`verification_trivial_replacement`. At plan acceptance, a plan whose verification
+contains such a command is refused as `verification_trivial_command`. Plan verification
+refusals identify the first rejected `plan.verification` index and list independent
+failing indexes with stable reason codes, without including command arguments. The
+shared syntax validator provides the same indexed detail for `verification_submit`;
+its existing replacement rules remain unchanged.
 Twice a desktop placement check that failed only for environment reasons was removed
 and the task completed on lint and unit tests while the popup it should have checked
 still moved (2026-10-20/22). Runtime verification runs in one fixed sandbox; the
@@ -768,8 +1776,7 @@ Reconciliation no longer asks for `replan_request` only to close retained `not_r
 `unverified` checks; the coordinator lists each in `not_verified` with its blocker and
 replans for verification only when the user asked for that check or an unverified changed
 surface puts the requested result at real risk. Evidence-only replans made one task take
-8 revisions (2026-10-22). The `SYNTHESIS_RUNTIME_DECLINED` diagnostic no longer reports
-`review_not_approved` when the runtime waived review for an unchanged project.
+8 revisions (2026-10-22).
 
 Completion of planned work requires current completed nodes, an approving review
 (or the runtime's `REVIEW_NOT_REQUIRED` record for an unchanged project), complete passing
@@ -778,12 +1785,14 @@ live or unknown worker session. Runtime pipeline editions project the durable st
 the pipeline is one newest-first Markdown file and other reports remain immutable.
 
 For a simple informational question, the coordinator reads relevant files and
-submits an answer without a plan or workers. The runtime transitions through
-ANSWER_READY and validates the exact answer receipt before completion. Any plan
-revision, node or worker provisioning disallows this path. There are three
-exceptions. First, the user answered a runtime stop question, or a question
+submits an answer without a plan or workers. The runtime records the answer and
+leaves the task [answered](#answered-tasks); it does not complete or close it.
+Any plan revision, node or worker provisioning disallows this path unless the
+plan was an [answer plan](#answer-plans). There are three
+exceptions for work that was planned as changes. First, the user answered a runtime stop question, or a question
 asked after verification, by choosing to finish. Second, a new user message
-reopened a task that had reached `COMPLETED`, and since that `TASK_REOPENED`
+reopened a task that had reached `COMPLETED` through ordinary steering (not
+Workspace's **Return for rework**), and since that `TASK_REOPENED`
 event no plan was accepted, no assignment or replan was created, no node is
 pending or running, and no worker was provisioned outside an earlier
 assignment. Third, a user message was applied after the current revision's
@@ -799,28 +1808,109 @@ answer; before this, it ended blocked with
 `structured_proposal_missing`. Once a reopened task accepts a new plan, that
 revision again needs its review and verification. The PLANNING prompt offers
 `answer_submit` only when the runtime would accept it. Project mutations stay
-unavailable to the coordinator. A direct answer never reaches the review stage,
-and planned work that changes the project keeps the full review gate.
+unavailable to the coordinator. A direct informational answer never reaches the
+review stage.
 
-Paseo hides thinking and protocol bookkeeping (including wait) in chat and worker
-panels, live and on replay. Meaningful MCP operations, private-store tool cards,
-CUA calls and generic/titleless tool updates retain readable, expandable details. Logical tool IDs remain stable across lifecycle updates and replay.
-Credential redaction remains; a downstream terminal reference cannot be relayed as
-if it belonged to the incoming client's terminal namespace. Only actually exposed
-engine events can be forwarded—absent native events are never fabricated.
-Each worker has one timeline card with a fixed event budget of at most 13 updates,
-whatever its tool count, output or duration. Its complete activity lives in the
-durable Workers panel history, not in host timeline events. The coordinator's
-own tool cards share one per-task budget: after 150 distinct calls, further
-calls are counted on a single aggregate card, and failures keep their own card
-for another 50 calls. User questions and permission requests are never folded. See
-[bounded ACP event projections](../observability/index.md#bounded-acp-event-projections).
+### Answer plans
+
+`plan_submit` carries `plan.deliverable`, `answer` or `changes` (the default). A
+request whose deliverable is information that the coordinator cannot establish
+with its own read tools, for example facts from a stage server over read-only
+SSH, is planned as `answer`. The runtime records the deliverable with the
+accepted plan and owns what follows:
+
+- Every worker of the plan is read-only: the runtime marks each node read-only,
+  so there is no write reservation, no `project_write`, `project_edit`,
+  `project_delete` or `project_mkdir` and no `outside_write`. Reads and the
+  commands the task's access mode already allows (for example read-only
+  `outside_command` over SSH) stay available. `plan.verification` is `[]`.
+- No independent review, verification, synthesis or report runs, because the
+  plan changes nothing. When the last worker finishes, the runtime records
+  `ANSWER_PLAN_FINISHED` and returns the task to the coordinator with the
+  workers' reports.
+- The coordinator then answers with `answer_submit`, which is accepted after an
+  answer plan once every worker finished. The answer must list in
+  `not_verified` what the reports could not establish.
+- One more answer plan for the same question is accepted only with
+  `plan.missing_piece`, which names what the first could not establish. A third
+  is refused (`answer_plan_replan_limit`) and the coordinator is told to answer
+  from what is known. The count restarts when the owner writes again.
+- When a read-only worker of the last allowed answer plan failed (every node
+  ended and at least one failed), `answer_submit` is accepted on the grounds
+  `answer_plan_partial` instead of leaving the coordinator in a dead end. The
+  answer must list each failed node id in `not_verified` (an unlisted one is
+  refused `synthesis_gaps_undisclosed`) and the runtime appends the usual "Not
+  verified" section. A failure in the first answer plan keeps the ordinary route
+  (a second answer plan) and the direct answer stays refused.
+- A plan for `changes` that follows an answer starts from the goal: it carries
+  none of the answer plan's outcomes and has every gate (independent review,
+  verification, synthesis).
+
+A request that asks for an answer and for changes is planned as `changes`.
+
+### Answered tasks
+
+An accepted answer, whether Direct or from an answer plan, leaves the task open
+and idle instead of completing it. The runtime commits, in one transaction, the
+`ANSWER_SUBMITTED` record, the answer in the conversation, a `TASK_ANSWERED`
+record and the state `WAITING_USER` with the blocker `answer_delivered`. This
+reuses the existing owner-wait state rather than adding a lifecycle state: the
+projection already maps it to the `waiting` phase and the runtime schedules
+nothing for it (no coordinator, workers, review or verification, and no
+driver polling). The answer is not certified, so nothing about it is a result to
+accept or a task to close.
+
+Workspace shows an answered task as waiting for the owner (needs attention, wait
+reason `answer_delivered`, "Answered, waiting for your reply"), never as
+completed. The owner's next message continues the same task through the
+ordinary steering path (the state is not a boundary, so the message restarts the
+coordinator with it). A follow-up question may be answered again with
+`answer_submit` and `informational: true`; a follow-up that asks for changes gets
+a fresh plan with `deliverable` `changes` and full review and verification.
+
+### Closing after verification
+
+When Cortex asks whether to close after independent review and runtime checks
+have passed, an explicit choice to close applies to the current work only.
+Cortex compares the approved review and the verified checkout with the current
+checkout. When they match, it closes without another review or verification
+run. After an edit, it names the paths it could identify and the prior result
+and check receipts affected by the change. It reruns checks with changed or
+unknown inputs. It can reuse a direct `/usr/bin/cmp -- FILE FILE` or
+`/usr/bin/diff -- FILE FILE` result whose two regular input files have matching
+retained identities. File paths resolved through symlinks and advisory command
+scopes cannot establish reuse. Cortex discloses changes outside the previous
+independent review and any unresolved checks. A failed rerun follows the
+ordinary repair path, subject to the two dispositions below.
+
+When an exact owner choice to close as is is already bound to this task and
+revision, the runtime may close without asking the owner again if complete,
+non-truncated failed checks are on files still matching the prior approved
+review and no ordered delivery remains. It retains and names the failed
+commands; this is an owner-authorized unverified close, never a successful
+verification or a peer's result.
+
+For other failed verification runs, a command may be handed to a peer only when
+complete, non-truncated evidence ties its failure to recent observed bytes from
+one uniquely matching active task on the same project, checkout and branch,
+outside the source task's own writes and scopes. All unresolved commands must
+be attributable before any transfer is committed. The recipient gets the exact
+argv as a required check in its existing plan and must run and pass it itself;
+the sender's failure receipt is not a pass and is never copied as the recipient's
+result. Ambiguous history or prose alone cannot establish peer ownership.
+
+An ordinary reply, a request to continue, or a request for new changes does not
+authorize this exception. Unresolved checks still appear in the final answer.
+The close decision does not certify later changes for a release or a dependent
+handoff that requires independent approval.
+
+Meaningful MCP operations, private-store tool cards, CUA calls and generic/titleless tool updates retain readable, expandable details. Logical tool IDs remain stable across lifecycle updates and replay. Credential redaction remains; a downstream terminal reference cannot be relayed as if it belonged to the incoming client's terminal namespace. Only actually exposed engine events can be forwarded—absent native events are never fabricated. Each worker has one timeline card with a fixed event budget of at most 13 updates, whatever its tool count, output or duration. Its complete activity lives in the durable Workers panel history, not in host timeline events. The coordinator's own tool cards share one per-task budget: after 150 distinct calls, further calls are counted on a single aggregate card, and failures keep their own card for another 50 calls. User questions and permission requests are never folded. See [bounded ACP event projections](../observability/index.md#bounded-acp-event-projections).
 
 Engine processes run in the engine jail, whose launch-time writable project
 mount for a writing worker can be broader than its runtime-declared assignment
 scope; native subagents are disabled. The runtime gateway checks current
 channel authority and declared assignment scope before each operation,
-contains commands and external MCP servers with bubblewrap, and retains exact
+contains Guarded/Development commands and external MCP servers with Landlock, and retains exact
 receipts. Worker access requests extend declared writer reservations only, not
 the OS jail. See [permissions and containment](../permissions-and-containment/index.md).
 
@@ -834,15 +1924,52 @@ routes only when decomposition must change; unavailable evidence remains an
 explicit report limitation. The runtime does not classify arbitrary question
 prose with keyword heuristics, and a question or answer never grants access.
 
-Each worker turn receives `user_question_language` (`en` or `ru`) derived
-from the same selected language/automatic language resolution used by the
-coordinator. The advertised question contract requires the question and every
-option, including batch members, in that language. Worker-facing briefs,
-reports and other communication remain English. Ordinary, recovery, answer and
-fallback turns refresh this directive. Strings are relayed verbatim to structured
-forms or text fallback; there is no runtime translation or deterministic
-natural-language validation. Automated scripted tests prove directive delivery
-and string transport, not arbitrary model compliance.
+A worker `ask_question` or coordinator `user_question_request` reuses an
+ordinary owner answer only when the question text, optional topic, and ordered
+option labels and details match exactly in the same task. The source question
+and option positions govern matching for localized worker questions. Older
+scalar questions without retained scope need a fresh answer. Only answers since
+the newest reopen or owner message are eligible. Skill proposals keep their own
+rules.
+
+The runtime records `LOOP_BROKEN` (`kind: owner_question`) for each reused
+answer and returns it in `answers` with its original batch position. If all
+members already have answers, the reply is `outcome: refused` with
+`error: question_already_answered` and no new wait. A mixed batch opens only
+its fresh questions and resumes after the owner answers all of them. The
+continuation carries fresh and reused answers in request order.
+
+An obstacle the owner already settled is not raised again. A stop's or review's
+owner decision that repeats one the owner answered in any revision since the
+newest reopen or owner message (its text cites the answered question, names only
+the same files, or uses mostly the same words) opens no second
+`OWNER_DECISION_REQUIRED` and no `ask_owner` continuation: it is classified
+`technical` (`rule: owner_decision_answered`) with the owner's answer in its detail,
+and the result carries the disclosed `unverified` runtime check `Owner
+decision applied: …`. This rule applies to the stop and review paths only. For a
+failed execution node, the first `owner_decision` on a subject opens
+`OWNER_DECISION_REQUIRED` and triggers a coordinator decision. If the same subject
+recurs on the same node and revision after a retry based on either the owner's answer
+or the coordinator's decision, it is classified `technical` (`rule:
+owner_decision_repeated`) without a new trigger. The runtime matches the full
+normalized blocker text; for older records without a subject digest it falls back
+to the display summary. Missing access whose owner action for the same service was
+resolved or dismissed twice (`ACCESS_REPEAT_LIMIT`) opens no third action: the
+failure is `technical` (`rule: access_repeats`) and the node's result discloses
+`Access to <service> not available`. Both record `LOOP_BROKEN` (`action:
+disclosed_limit`). A rate limit (an HTTP 429 or a rate-limit phrase in the worker's
+words, the recorded texts or a service command's output) is an outage for any host
+and beats a missing-access reading of the same evidence: a built-in endpoint is
+rechecked as before, any other host gets a time-only wait (`probe: timer`) that ends
+after its backoff (`EXTERNAL_WAIT_ENDED` reason `backoff_elapsed`) and retries the
+node without contacting the host. "Disk quota exceeded" is not a rate limit.
+
+Every worker brief carries `user_question_language: en`. The worker writes
+questions, options, explanations and all other authored messages in English.
+The owner-facing question uses the current chat language and retains the
+meaning and option order of the worker's original question. The coordinator's
+own questions use the selected chat language directly. Exact commands, paths,
+identifiers and source quotations retain their original text.
 
 The route registers an assignment-local wait and returns promptly. The worker ends its turn without publishing an incomplete
 result. Once a real answer is recorded, the runtime sends it as the next prompt
@@ -854,6 +1981,14 @@ selection. Stop, cancellation, replan, ownership changes or loss of the owning
 session can cancel or orphan a wait; a lost process may require replacement
 rather than seamless continuation.
 
+On restart or adoption from an earlier host, the runtime preserves the current
+worker question across retry. When the replacement for the same node asks the
+same question with the same options, it receives the recorded answer even if
+the owner answered before that worker started.
+If the previous worker's exit is still unconfirmed, Cortex retains the answer.
+Once the service observes the exit and settles outstanding effects, it resumes
+the interrupted execution or review phase and delivers the answer on the new channel.
+
 A recovered, current-epoch worker channel can lack retained engine-session
 metadata. Ordinary tools remain available under their normal authority checks.
 Its question then uses the existing task-global `WAITING_USER` fallback and
@@ -863,7 +1998,10 @@ Access requests still require a retained session for their decision continuation
 
 Without active node waits, the execution/review scheduler skips question delivery
 and access reconciliation, reusing its single-snapshot context and cheap change
-fingerprint. Periodic idle passes remain write-free. A current running node
+fingerprint. A live worker with an open access wait is an exception: its persisted
+`retry_at` is rechecked by the same waiting session when due, so an active-writer
+conflict cannot leave the worker parked after its timer. Periodic idle passes remain
+write-free. A current running node
 conservatively reserves its declared paths even before an assignment binding
 exists; stale unbound revisions do not hold those paths indefinitely.
 
@@ -873,13 +2011,52 @@ request automatically only when all paths pass safety and role checks, queued
 and applied owner deny-write restrictions, and current writer-reservation
 checks. Existing grants and plan scope remain unchanged; no partial grant occurs.
 A refusal parks only that assignment for a runtime decision continuation, never
-a user access question. Active-writer conflicts get three runtime rechecks after
-delays of 1, 2 and 4 seconds (module-level, test-injectable
-`RETRY_DELAYS_SECONDS`); deadlines and attempt indices persist in wait events.
-The scheduler reconciles due checks without sleeping under a database lock.
+a user access question. Ordinary writer conflicts wait one second before their
+first recheck and four seconds between unchanged rechecks. Those rechecks
+leave the original wait event intact until the decision changes.
+The live worker session wakes and reconciles the wait
+without sleeping under a database lock. A due wait is therefore processed even
+when the task has no other runnable node.
 Scheduling can deliver a check later than its deadline; there is no catch-up
 busy loop. A successful check grants transactionally and continues the same
-healthy session. An exhausted conflict cycle returns a runtime denial.
+healthy session. A queued review yields on a scope expansion from the same
+assignment whose existing reservation holds up its admission. Active review
+inputs and competing writer reservations still apply. The expanded scope is
+checked again before review enters. If workers hold files that each other
+needs, the runtime returns an `access_deadlock` decision so a worker can change
+course.
+An access request blocked by a live writer can name the holding task, assignment
+and requested paths that overlap. The holder sees the waiting assignment when
+it reads the first page of that exact text file through its own channel.
+Both views require a shared checkout, project binding and owner. They carry
+reservation metadata only and never add write authority. The waiter resumes
+through the existing access decision once the holder releases the file and
+the request clears the policy checks again. The owner can open the holding
+task from the file wait and see which step holds the path. Workspace shows the
+latest open wait. For a review-entry wait it rechecks the blocking task and
+displays the paths that currently overlap, clearing the notice when review can proceed.
+A step waiting for another sprint member to settle its work shows the peer task
+in the sprint queue. Its own requested paths stay out of the notice.
+
+Through `shared_file_coordination`, the waiting worker can ask the exact holder
+whether the file interface will change or when to recheck. The holder can pull
+its inbox and select a structured reply, which the waiter can read from its own
+inbox. Cortex binds both sides to their current attempts and keeps the exchange
+with the waiting task. Clarifications use fixed questions and answers. They start
+no model turn and leave the reservation in place. The existing access decision still controls
+when the worker can write.
+
+When independent assignments cannot use separate checkouts for an overlapping
+file, Cortex can appoint a single writer and give the other assignment a
+proposal scope for that file. That worker can keep working on its independent
+paths and submit a concrete proposed edit through `shared_file_coordination`.
+The writer can discover an incoming proposal on the first direct text read of
+the file, read it during the active turn, and take responsibility for the
+change. The receipt records responsibility only. The writer must still make
+and verify the change under its own authority. Cortex retains an outstanding
+proposal for the coordinator if either original attempt is no longer available,
+or if the writer can no longer edit that path. The coordinator can retrieve
+the original proposal and its assignment identities during its next normal turn.
 Private/non-canonical/unsafe paths, owner deny-write policy and read-only roles
 return runtime denials immediately, without retries. Authority loss cancels or
 orphans the continuation.
@@ -893,11 +2070,10 @@ After denial the worker may use an allowed alternative, issue a new logical
 access request when conditions change, or use scope/replan for a replacement
 decomposition; it must not replay a refused action.
 
-These declared-scope extensions coordinate runtime writers; they do not
-dynamically remount or widen the OS jail. In the current launch boundary,
-ordinary writing workers already have whole-project write authority, and
-native-tool actions remain subject to existing jail, role and owner-policy
-boundaries. The logical wait fences Cortex gateway writes, command starts and
+A granted extension reserves additional paths to coordinate parallel writers.
+The ordinary assignment reservation is not a gateway write boundary. It does not
+remount or widen the OS jail, command mounts or read scope, and native-tool actions
+remain subject to existing jail, role and owner-policy boundaries. The logical wait fences Cortex gateway writes, command starts and
 publication while active, but is not a universal freeze of arbitrary native
 edits. See [permissions and containment](../permissions-and-containment/index.md).
 
@@ -912,7 +2088,8 @@ answer, ids, timestamps and answering session, is visible to later workers and
 the reviewer through `list_sources`/`read_source` and the recovery capsule's
 constraints (see [input history](../input-history-and-replay/index.md#answered-questions)).
 Lost workers are retried only after their absence is confirmed, and an
-uncertain action receipt prevents replay. A worker failure about the work is
+uncertain action receipt prevents replay (a receipt settled with an observed
+end, such as an owner stop, or that provably never launched, is not uncertain). A worker failure about the work is
 retried at most twice. A lost worker, or one whose engine crashed or would not
 start, falls under the [transient-failure retry window](../failures-and-cancellation/index.md#transient-engine-failures).
 The delay before each retry grows to at most a minute, and retries stop only
@@ -925,19 +2102,171 @@ stops the work under its own name and is never retried. See
 [routing and fallback](../routing-and-fallback/index.md#automatic-worker-routing-unavailable-routes). Coordinator, worker and review turns have no runtime total or idle kill
 deadline; a stalled engine receives an adapter nudge rather than being killed. Scope reservations remain occupied until engine termination
 is observed. A task waiting for another task's capacity remains pending with a
-bounded wait. Senior escalation (`escalation_request`, the only consultant route) inserts a
+bounded wait. Runtime-detected plan risk and an accepted senior escalation can insert a
 read-only consultant routed automatically by the runtime. The runtime builds that
 consultant's packet from the reports the escalation names and the escalated revision's
-reports; a plan that names the consultant is refused. Three accepted automatic replans since the latest user message or
-answer and three review cycles bound the respective loops; exhausted limits require
-user input or a new plan, and any user message or completed question answer restores
+reports; a plan that names the consultant is refused. Three accepted automatic replans for one
+unresolved coordinator handoff since the latest user message or answer and the risk-specific
+review cycle budget bound the respective loops; a changed handoff is new evidence, while an
+exhausted limit requires user input. Any user message or completed question answer restores
 the replan budget. Worker-local answers emit `WORKER_USER_ANSWER_RECEIVED` in the
 answer transaction; a batch resets the budget only once all its answers are
 recorded. Runtime access decisions never count as user input.
+
+Materialized sprint coordinators can inspect their authenticated dependency
+graph with `sprint_graph` and read a member's bounded durable outcome and
+published reports with `sprint_task_result`. The runtime supplies direct
+predecessor/dependent context at coordinator start and keeps these reads within
+the current sprint. The coordinator reads and validates prerequisite evidence
+before handing the worker verified facts and source references in its bound
+objective or pointing it to project files within its assignment. A worker
+objective that directly instructs a call to a coordinator-only sprint read is
+refused before dispatch. Each card has its own execution. Assignment-level
+`predecessor_reports` remain scoped to the work graph within one execution.
+The report catalogue and report pages distinguish reports
+bound by ID and digest to a completed assignment of the current plan revision
+from earlier bindings and unbound publications. Reading through the last page
+confirms the retained report content. The coordinator checks whether that
+content delivers the inputs it needs. A checkout availability result covers
+only paths with recorded file evidence. Queue readiness follows task
+dispositions, including eligible owner decisions, independently of these
+report and checkout observations.
+
+### Coordination between tasks
+
+A Workspace coordinator can use `peer_coordination` to discover current
+executions in its project, narrow the list by sprint, and read a bounded
+summary of a particular task's objective, blocker and active assignments.
+It can send a question or information to that task and reply to a particular
+message. The runtime binds the sender to its authenticated coordinator
+channel and carries the source task, attempt and message ID into the recipient's
+prompt. A reply refers to the original message ID. Repeating an identical
+request on the same channel returns its recorded receipt.
+
+The recipient can consider this context while its own work is in progress.
+Owner decisions, permission requests and a manually paused task remain under
+owner control. The worker's `shared_file_coordination` tool continues to
+support its narrow questions about an exact reservation.
+
+For a conflicting checkout reservation, the waiting coordinator can ask the
+holder to yield. The holder may accept or decline. After acceptance the
+scheduler waits for the holding assignment and its effects to settle before
+admitting work on overlapping paths. It checks access again at admission.
+Once the beneficiary releases the files, the holder's eligible work can
+continue under the ordinary scheduler.
+
+### Sprint impact checks after an owner change
+
+When the owner changes a running sprint member (an owner message delivered to
+its coordinator, an owner rework request, or an owner answer to a coordinator or
+worker question) while other members are still unstarted drafts, the runtime
+records `SPRINT_IMPACT_CHECK_REQUIRED` and refuses the task's completion with
+`sprint_impact_pending` until its coordinator records a verdict. A worker's
+replan or scope request is not such a change. The coordinator's next planning or
+reconciling turn names the trigger; it reads the drafts with `sprint_graph`
+`include: "pending_descriptions"` and calls the coordinator-only
+`sprint_revision_submit` (`unchanged`, or `revise` with draft updates, new drafts
+and cancellation proposals). The service validates a revision under the machine
+lock against the live graph, then the runtime schedules a mandatory independent
+fresh review (`_sprint_revision_review_N`, at most three reviewed revisions per
+trigger before the owner decides) that never binds the task's own review,
+verification or completion. An approved revision is applied by the runtime in an
+Automatic sprint and waits for the owner's Apply or Reject in a Hybrid or Manual
+sprint; cancellation proposals are only shown. Drafts a pending revision changes
+do not start (`sprint_revision_pending`); Workspace shows them as **Waits for a sprint revision**
+with Start off, from the revision itself even when the order was read before it, and the owner's
+card shows each change as before and after with Apply and Reject. If a confirmed
+draft version no longer matches an unapplied owner proposal, that proposal is
+inapplicable and releases its holds. Started, finished or archived tasks
+and the approved plan are never written. Details:
+[re-checking the sprint after an owner change](../../cortex-workspace/local-task-execution.md#re-checking-the-sprint-after-an-owner-change).
 
 ## Timing diagnostics
 
 The runtime records metadata-only startup, first-update and changing scheduler
 wait observations. They do not alter dependency, scope, capacity, review or
-release decisions. Use the [read-only phase timeline](../observability/index.md#orchestration-phase-measurement)
-to analyze delays; missing historical evidence is not inferred.
+release decisions. The former phase timeline reader was removed (see [removed readers](../observability/index.md#removed-python-era-readers)); missing historical evidence is not inferred.
+
+## Typed sprint dependencies
+
+A sprint plan can declare named outputs and the inputs that consume them. An
+input names a direct predecessor and matches its declared name, version and
+kind exactly. A plan with a missing declaration is refused before its drafts
+are created. Existing dependencies without typed inputs retain their previous
+settlement rules.
+
+An execution worker publishes named evidence with its immutable report.
+A Markdown output identifies the report itself. A JSON output carries a
+complete object of up to 8 KiB alongside that report. The runtime checks the
+publication receipt, the accepted worker result, the report bytes and the
+current independent approval and verification. The independent reviewer
+assesses whether the content satisfies the objective. The consumer's
+coordinator can retrieve the exact declaration through `sprint_task_result`.
+
+An evidence review finding can use an explicit `republish` array when collecting
+observations also requires a corrected typed artifact. The named execution node
+must already own every listed output. Cortex sends the exact observation back
+to the execution node that produced the result. The original result and its
+receipts remain available alongside the new evidence. Cortex schedules a
+separate publisher for the explicitly requested typed replacements. That
+publisher reads both reports and receives ownership only for the listed outputs.
+The evidence continuation publishes observations under its own attempt identity.
+A repair finding cannot use `republish`.
+
+A reviewer who asks for a document repair need not repeat the typed output claim. A runtime-created review repair (`_fix_<cycle>_<producer>` scheduled by a recorded `REVIEW_CHANGES_REQUESTED`) that publishes exactly an output the plan still binds to its completed original producer, or to one of that producer's earlier repairs, receives that authority from this lineage when it calls `write_report`: the binding moves to the repair and `TYPED_OUTPUT_AUTHORITY_RESOLVED` records the source and the outputs, so the corrected report is the authoritative deliverable and no stale-publication review cycle follows. Any other claim keeps the `deliverable_output_wrong_node` refusal: an output bound to an unrelated node, an undeclared output, a sibling or evidence collector, a repair of another producer, and an output that another repair of the same producer still has open (a concurrent replacement). A replay finds the output already owned.
+
+When a completed repair could not publish an output owned by its original producer, an independent review can identify the stale producer report as its sole blocking evidence finding. The runtime matches the report to the recorded ownership conflict and assigns a publisher for that exact output. The publisher reads the prior report and the completed repair report. Publication and result acceptance both check the selected prior report ID, digest and output identity. Waiting consumers resolve the new report after review and verification.
+
+A refusal of a review repair's typed publication is raised to the coordinator immediately. When a runtime-created `_fix_` repair was refused an output (its lineage cannot be verified, or another node or open repair holds it) and still does not own it when it submits its result, the runtime does not accept the untyped copy as a completed repair that review would then find stale: it records the attempt as failed with an `other_role_work` blocker naming the output (the result report stays published) and raises `HANDOFF_COORDINATOR_REQUIRED` through the existing handoff. The coordinator's handoff answer for the output records `deliverable_output_requires_producer` and the task returns to planning with the exact outputs to bind, as before. The escalation is recorded once per assignment (a recorded `HANDOFF_COORDINATOR_FALLBACK` for it ends it), a repair whose authority later resolves is not escalated, and evidence collectors, siblings and unrelated claims keep the plain `deliverable_output_wrong_node` refusal.
+
+### Test-first baseline nodes
+
+A plan task may set the optional boolean `test_first_baseline` (additive; omitted means false; the advertised `plan_submit` and `steer_plan` task schema describes it). It marks a node that adds a regression and must show it failing before the source fix that a dependent node makes. The runtime adds a `test_first_baseline` object to that node's assignment: the guidance and the path of its assertion helper, `scripts/expect-failure.sh` (shipped in the runtime payload and resolved against the service's runtime root, so it also works in a project with no `scripts/` folder). The helper is `expect-failure.sh [--exit STATUS] --match TEXT [--match TEXT]... -- COMMAND [ARGS...]`: it runs the command, prints its complete output, and exits 0 only when the command failed (with `STATUS` exactly when given) and its output contains every `--match` text; it exits 1 when the command passed or failed differently, and 2 on a usage error such as no `--match`, so an unspecified failure never satisfies a baseline. The worker cites that helper run as the node's passed check. A raw nonzero run is still refused with `open_failed_check`, whose correction now names this helper. The source fix and the later passing regression remain separate dependent nodes with their own checks.
+
+A typed prerequisite with missing, ambiguous, altered or stale evidence holds
+the consumer. A manual close cannot supply this evidence. Reopening or
+replanning the producer invalidates earlier evidence until the producer
+publishes and clears the same review and verification gates again. A running
+consumer keeps its original binding. Once the producer has repaired the
+output, the consumer needs a fresh execution plan to adopt the new binding.
+
+At a planning continuation, the coordinator can deliver an evidenced Direct answer for an eligible informational request or assign collection of missing observations. Recovery guidance asks the coordinator to check an earlier worker's prerequisites against current owner decisions and provider requirements. An unavailable verification sandbox is reported as an infrastructure failure.
+
+For an ordinary task awaiting its first plan, the first coordinator turn that ends without recording a plan, answer or question gets one corrective continuation. If the second turn also ends without a result, the runtime opens a single question. Reconnecting to the conversation and automatic session replacement preserve the count. New owner input can resume the same task.
+
+During final reconciliation the coordinator submits its result through the synthesis tool. The native session withholds its ordinary draft chat text while keeping tool activity, owner questions and replies to active steering visible. The runtime publishes the accepted result once. Recorded check names retain their original wording, and the coordinator supplies the explanation in the selected chat language.
+
+## Early execution dependencies
+
+A worker can signal a dependency while it still has independent work to do.
+The signal records completed work, what the worker needs, the evidence for the
+blocker, how to verify the result and the exact next action. The coordinator
+uses a scoped turn to link an existing execution step, reuse its published
+result or add one producer through active-plan validation. The runtime binds
+the decision to the exact wait and validates the combined graph, including
+earlier dependency signals. The plan revision and the issued worker brief
+stay in force.
+
+A worker that reaches the blocker can record a checkpoint. The runtime
+reconciles command receipts and observes the worker process exit before
+releasing the slot. This lets the producer run even with a one-worker limit.
+The parked node can resume when the producer's accepted result is available
+and its checkout effects are settled. The runtime delivers the result to a
+healthy live session or restores the checkpoint in a fresh attempt of the same
+node. The worker receives the exact producer report reference and the retained
+verification criteria. The restored worker can page the complete command outputs
+referenced by its checkpoint using `read_large_output`. A restored isolated checkout keeps the observed
+checkpoint. Scoped producer file reads verify canonical content before
+returning it to the worker.
+
+Idempotent requests record the signal, checkpoint and decision transactionally.
+A missing decision keeps the node parked. After an unresolved decision turn,
+the runtime admits one scoped coordinator repair for the same plan, graph and
+owner input. It can reuse a producer or add a step that verifies the missing
+prerequisite. The repair uses the existing checkpoint and dependencies, so
+independent work can continue. After a repair ends without a decision, the
+same task coordinator receives the checkpoint again once the process has settled.
+Retries start one minute apart and back off to thirty minutes. A new owner message or a changed
+graph lets the runtime reconsider the dependency. Earlier parked checkpoints
+with a recorded unresolved decision are eligible for the same repair.
+A failed producer follows the existing recovery path.

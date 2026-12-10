@@ -1,0 +1,721 @@
+{
+  "board": {
+    "projection": {
+      "protocol": {
+        "major": 2,
+        "mapping": 2
+      },
+      "projectId": "fixture-project",
+      "generation": "fixture-generation",
+      "highWatermark": "3",
+      "version": "3",
+      "data": {
+        "type": "board",
+        "value": {
+          "items": [
+            {
+              "taskId": "fixture-task",
+              "description": "Description for Changed task",
+              "title": "Changed task",
+              "titleAvailability": "ready",
+              "version": "3",
+              "executionId": "fixture-execution",
+              "phase": "result",
+              "runtimeState": "COMPLETED",
+              "executionState": "finished",
+              "waitReason": null,
+              "lastConfirmedAt": "2026-01-02T03:04:05Z",
+              "coordinatorRoute": null,
+              "warnings": []
+            },
+            {
+              "taskId": "another-task",
+              "description": "Description for Nearby task",
+              "title": "Nearby task",
+              "titleAvailability": "ready",
+              "version": "3",
+              "executionId": "another-execution",
+              "phase": "result",
+              "runtimeState": "COMPLETED",
+              "executionState": "finished",
+              "waitReason": null,
+              "lastConfirmedAt": "2026-01-02T03:04:05Z",
+              "coordinatorRoute": null,
+              "warnings": []
+            }
+          ],
+          "nextCursor": null,
+          "highWatermark": "3"
+        }
+      }
+    },
+    "boardProduct": {
+      "tasks": {
+        "fixture-task": {
+          "projectId": "fixture-project",
+          "executionId": "fixture-execution",
+          "status": "ready_to_merge",
+          "targetBranch": "main",
+          "checkout": {
+            "kind": "worktree",
+            "branch": "topic",
+            "path": "/fixture/project-topic",
+            "id": "fixture-worktree",
+            "cleanupRetryReady": false
+          },
+          "conflict": "conflict",
+          "dependencies": [],
+          "workspaceDigest": "changed-digest",
+          "merge": {
+            "conflictId": "fixture-conflict",
+            "gitState": "stopped",
+            "finished": false,
+            "freshChecks": {
+              "state": "not_requested",
+              "revision": "3"
+            },
+            "files": [
+              {
+                "path": "a.txt",
+                "blocks": [
+                  {
+                    "id": "fixture-block",
+                    "choice": null
+                  }
+                ]
+              }
+            ]
+          },
+          "acceptance": {
+            "version": "7",
+            "digest": "accepted-digest",
+            "automatic": false,
+            "at": 1767323045250,
+            "open": {
+              "failed": 0,
+              "not_run": 0,
+              "unverified": 1
+            }
+          }
+        },
+        "another-task": {
+          "projectId": "fixture-project",
+          "executionId": "another-execution",
+          "status": "review",
+          "targetBranch": "main",
+          "dependencies": [],
+          "conflict": "none"
+        }
+      },
+      "sprints": [
+        {
+          "id": "planning",
+          "projectId": "fixture-project",
+          "title": "Planning",
+          "description": "A planning conversation",
+          "planningTaskId": "fixture-task",
+          "runMode": "manual",
+          "planning": "question",
+          "taskIds": [],
+          "targetBranch": "main",
+          "checkout": {
+            "kind": "worktree",
+            "shared": false
+          },
+          "plan": null,
+          "materializedVersion": null,
+          "queueState": "idle",
+          "pauseReason": null,
+          "conversation": [
+            {
+              "kind": "message",
+              "text": "A note with the original input",
+              "at": 1767323045000,
+              "attachments": [
+                {
+                  "name": "sample.txt",
+                  "mimeType": "text/plain",
+                  "size": 5,
+                  "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                }
+              ]
+            },
+            {
+              "kind": "question",
+              "text": "Which scope?",
+              "options": [
+                "One",
+                "Both"
+              ],
+              "at": 1767323045100
+            },
+            {
+              "kind": "answer",
+              "text": "One",
+              "at": 1767323045222,
+              "attachments": [
+                {
+                  "name": "sample.txt",
+                  "mimeType": "text/plain",
+                  "size": 5,
+                  "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "Only one scope was selected"
+            },
+            {
+              "kind": "event",
+              "text": "Planning restarted",
+              "at": 1767323045300
+            },
+            {
+              "kind": "question",
+              "text": "Which folder?",
+              "options": [
+                "Here"
+              ],
+              "at": 1767323045456
+            }
+          ]
+        },
+        {
+          "id": "unchanged-sprint",
+          "projectId": "fixture-project",
+          "title": "Nearby sprint",
+          "description": "A planning conversation",
+          "planningTaskId": null,
+          "runMode": "manual",
+          "planning": "planning",
+          "taskIds": [],
+          "targetBranch": "main",
+          "checkout": {
+            "kind": "worktree",
+            "shared": false
+          },
+          "plan": null,
+          "materializedVersion": null,
+          "queueState": "idle",
+          "pauseReason": null,
+          "conversation": []
+        }
+      ],
+      "hasGit": true,
+      "messages": [],
+      "drafts": {},
+      "comments": {}
+    }
+  },
+  "facts": {
+    "product": {
+      "tasks": {
+        "fixture-task": {
+          "projectId": "fixture-project",
+          "executionId": "fixture-execution",
+          "status": "ready_to_merge",
+          "targetBranch": "main",
+          "checkout": {
+            "kind": "worktree",
+            "branch": "topic",
+            "path": "/fixture/project-topic",
+            "id": "fixture-worktree",
+            "cleanupRetryReady": false
+          },
+          "conflict": "conflict",
+          "dependencies": [],
+          "workspaceDigest": "changed-digest",
+          "merge": {
+            "conflictId": "fixture-conflict",
+            "gitState": "stopped",
+            "finished": false,
+            "freshChecks": {
+              "state": "not_requested",
+              "revision": "3"
+            },
+            "files": [
+              {
+                "path": "a.txt",
+                "blocks": [
+                  {
+                    "id": "fixture-block",
+                    "choice": null
+                  }
+                ]
+              }
+            ]
+          },
+          "result": {
+            "kind": "work",
+            "version": 2,
+            "sourceVersion": "7",
+            "summary": "Changed a file",
+            "digest": "accepted-digest",
+            "warnings": [
+              "workspace_drift"
+            ],
+            "acceptanceAvailable": false,
+            "checks": [
+              {
+                "name": "Manual inspection",
+                "kind": "manual",
+                "outcome": "not_run",
+                "detail": "Inspect manually",
+                "blocking": false
+              },
+              {
+                "name": "Verification",
+                "kind": "automated",
+                "outcome": "unverified",
+                "detail": "Missing dependency",
+                "technicalReason": "verification_executable_unavailable"
+              }
+            ]
+          },
+          "acceptance": {
+            "version": "7",
+            "digest": "accepted-digest",
+            "automatic": false,
+            "at": 1767323045250,
+            "open": {
+              "failed": 0,
+              "not_run": 0,
+              "unverified": 1
+            }
+          },
+          "reviewActions": {
+            "accept": false,
+            "reason": "The workspace changed",
+            "unblockAction": "request_changes",
+            "acknowledgeOpenChecks": true,
+            "workspaceChanged": true
+          },
+          "integrationFacts": {
+            "targetBranch": "main",
+            "alreadyInTarget": false,
+            "sameBranch": false,
+            "commitAvailable": false,
+            "pending": false
+          }
+        },
+        "another-task": {
+          "projectId": "fixture-project",
+          "executionId": "another-execution",
+          "status": "review",
+          "targetBranch": "main",
+          "dependencies": [],
+          "conflict": "none",
+          "result": {
+            "kind": "answer",
+            "version": 1,
+            "sourceVersion": "8",
+            "summary": "An answer",
+            "digest": "answer-digest",
+            "checks": [],
+            "acceptanceAvailable": true
+          },
+          "workspaceDigest": "answer-digest",
+          "reviewActions": {
+            "accept": true,
+            "acknowledgeOpenChecks": false
+          }
+        }
+      },
+      "sprints": [
+        {
+          "id": "planning",
+          "projectId": "fixture-project",
+          "title": "Planning",
+          "description": "A planning conversation",
+          "planningTaskId": "fixture-task",
+          "runMode": "manual",
+          "planning": "question",
+          "taskIds": [],
+          "targetBranch": "main",
+          "checkout": {
+            "kind": "worktree",
+            "shared": false
+          },
+          "plan": null,
+          "materializedVersion": null,
+          "queueState": "idle",
+          "pauseReason": null,
+          "conversation": [
+            {
+              "kind": "message",
+              "text": "A note with the original input",
+              "at": 1767323045000,
+              "attachments": [
+                {
+                  "name": "sample.txt",
+                  "mimeType": "text/plain",
+                  "size": 5,
+                  "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                }
+              ]
+            },
+            {
+              "kind": "question",
+              "text": "Which scope?",
+              "options": [
+                "One",
+                "Both"
+              ],
+              "at": 1767323045100
+            },
+            {
+              "kind": "answer",
+              "text": "One",
+              "at": 1767323045222,
+              "attachments": [
+                {
+                  "name": "sample.txt",
+                  "mimeType": "text/plain",
+                  "size": 5,
+                  "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                }
+              ]
+            },
+            {
+              "kind": "note",
+              "text": "Only one scope was selected"
+            },
+            {
+              "kind": "event",
+              "text": "Planning restarted",
+              "at": 1767323045300
+            },
+            {
+              "kind": "question",
+              "text": "Which folder?",
+              "options": [
+                "Here"
+              ],
+              "at": 1767323045456
+            }
+          ]
+        },
+        {
+          "id": "unchanged-sprint",
+          "projectId": "fixture-project",
+          "title": "Nearby sprint",
+          "description": "A planning conversation",
+          "planningTaskId": null,
+          "runMode": "manual",
+          "planning": "planning",
+          "taskIds": [],
+          "targetBranch": "main",
+          "checkout": {
+            "kind": "worktree",
+            "shared": false
+          },
+          "plan": null,
+          "materializedVersion": null,
+          "queueState": "idle",
+          "pauseReason": null,
+          "conversation": []
+        }
+      ],
+      "comments": {
+        "fixture-task": [
+          {
+            "id": "comment-1",
+            "path": "a.txt",
+            "line": 2,
+            "text": "Explain this change",
+            "sent": false,
+            "attachments": [
+              {
+                "name": "sample.txt",
+                "mimeType": "text/plain",
+                "size": 5,
+                "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "workers": []
+  },
+  "repo": {
+    "projectId": "fixture-project",
+    "hasGit": true,
+    "openBranch": "main",
+    "defaultBranch": "main",
+    "remote": "https://example.invalid/repository",
+    "tree": [
+      "a.txt"
+    ],
+    "sources": {
+      "a.txt": "old\n"
+    },
+    "commits": [],
+    "branches": [
+      {
+        "name": "main",
+        "where": "",
+        "task": null,
+        "ahead": 0,
+        "behind": 0
+      },
+      {
+        "name": "topic",
+        "where": "",
+        "task": "fixture-task",
+        "ahead": 2,
+        "behind": 1
+      }
+    ],
+    "fetchedAt": null,
+    "taskDiffs": {
+      "fixture-task": {
+        "files": [
+          {
+            "path": "a.txt",
+            "status": "M",
+            "add": 1,
+            "del": 1,
+            "hunks": [
+              {
+                "header": "@@ -1 +1 @@",
+                "staged": false,
+                "lines": [
+                  {
+                    "kind": "del",
+                    "old": 1,
+                    "new": null,
+                    "text": "old"
+                  },
+                  {
+                    "kind": "add",
+                    "old": null,
+                    "new": 1,
+                    "text": "new"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "reason": null
+      }
+    },
+    "checkouts": [
+      {
+        "id": "fixture-project:main",
+        "projectId": "fixture-project",
+        "kind": "main",
+        "branch": "main",
+        "path": "/fixture/project",
+        "taskId": null,
+        "label": "Project folder",
+        "base": "main",
+        "upstream": "",
+        "ahead": 0,
+        "behind": 0,
+        "behindOf": {},
+        "files": [],
+        "draft": "",
+        "sources": {},
+        "updateConflict": null
+      },
+      {
+        "id": "fixture-worktree",
+        "projectId": "fixture-project",
+        "kind": "worktree",
+        "branch": "topic",
+        "path": "/fixture/project-topic",
+        "taskId": "fixture-task",
+        "label": null,
+        "base": "main",
+        "upstream": "origin/topic",
+        "ahead": 2,
+        "behind": 1,
+        "behindOf": {
+          "main": 1
+        },
+        "files": [
+          {
+            "path": "a.txt",
+            "status": "M",
+            "add": 1,
+            "del": 1,
+            "hunks": [
+              {
+                "header": "@@ -1 +1 @@",
+                "staged": false,
+                "lines": [
+                  {
+                    "kind": "del",
+                    "old": 1,
+                    "new": null,
+                    "text": "old"
+                  },
+                  {
+                    "kind": "add",
+                    "old": null,
+                    "new": 1,
+                    "text": "new"
+                  }
+                ]
+              }
+            ],
+            "stage": "unstaged"
+          }
+        ],
+        "draft": "",
+        "sources": {
+          "a.txt": "new\n"
+        },
+        "updateConflict": null,
+        "operation": {
+          "kind": "rebase",
+          "conflicts": [
+            "a.txt"
+          ]
+        },
+        "pullHandoffAvailable": true,
+        "pullResolution": {
+          "state": "available"
+        }
+      }
+    ]
+  },
+  "history": {
+    "type": "native_history_page",
+    "projectId": "fixture-project",
+    "taskId": "fixture-task",
+    "executionId": "fixture-execution",
+    "generation": "fixture-generation",
+    "fromCursor": null,
+    "throughSequence": "3",
+    "page": {
+      "items": [],
+      "nextCursor": null,
+      "highWatermark": "0",
+      "tailCursor": "nt1.fixture",
+      "decisionRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "decisions": {
+      "items": [
+        {
+          "kind": "question",
+          "decisionId": "decision-1",
+          "questionId": "question-1",
+          "batchId": null,
+          "executionId": "fixture-execution",
+          "acpSessionId": "fixture-session",
+          "scope": "task",
+          "askedBy": "coordinator",
+          "prompt": "Which scope?",
+          "description": "Choose what to include",
+          "createdAt": "2026-01-02T03:04:05Z",
+          "answeredAt": "2026-01-02T03:04:06Z",
+          "answerText": "One",
+          "answerAttachments": [
+            {
+              "name": "sample.txt",
+              "mimeType": "text/plain",
+              "size": 5,
+              "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            }
+          ],
+          "options": [
+            {
+              "optionId": "one",
+              "label": "One",
+              "detail": "Start with one",
+              "recommended": true
+            }
+          ],
+          "version": "3",
+          "ownerEpoch": "1",
+          "requirementRevision": "1",
+          "status": "answered",
+          "allowedOperations": []
+        }
+      ],
+      "nextCursor": null,
+      "highWatermark": "3",
+      "decisionRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "overview": {
+    "name": "Fixture machine",
+    "version": "1.0.6",
+    "retentionDays": 17,
+    "diskMb": 3.7,
+    "ghAvailable": false
+  },
+  "directories": {
+    "query": "fixture",
+    "home": "/fixture",
+    "entries": [
+      {
+        "path": "/fixture/project",
+        "git": true
+      }
+    ],
+    "complete": true
+  },
+  "folders": {
+    "overview": {
+      "truncated": false,
+      "entries": [
+        {
+          "path": "vendor",
+          "dir": true,
+          "ignored": true
+        }
+      ]
+    },
+    "folders": [
+      {
+        "dir": "",
+        "entries": [
+          {
+            "name": "a.txt",
+            "dir": false,
+            "ignored": false,
+            "link": false
+          }
+        ],
+        "more": 7,
+        "exact": false
+      }
+    ]
+  },
+  "automaticFinishes": {
+    "committed": {
+      "status": "done",
+      "work": "merged",
+      "integration": {
+        "method": "commit",
+        "targetBranch": "main",
+        "automatic": true,
+        "committed": true
+      }
+    },
+    "alreadyInTarget": {
+      "status": "done",
+      "work": "merged",
+      "integration": {
+        "method": "commit",
+        "targetBranch": "main",
+        "automatic": true,
+        "committed": false
+      }
+    }
+  },
+  "report": {
+    "reportId": "r_0123456789ab",
+    "title": "Fixture result",
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "markdown": "F",
+    "totalCharacters": 14,
+    "nextCursor": "c-next",
+    "partial": true
+  }
+}

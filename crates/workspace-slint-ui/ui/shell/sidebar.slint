@@ -1,0 +1,646 @@
+// The sidebar's list below its destinations (`.sb-scroll` in frame.tsx, sidebar-e.css):
+// pinned tasks, the Projects / Active work switch and the project tree with sprints and
+// their tasks nested under them, unseen marks and "All N". The host builds the rows
+// (apps/cortex-workspace-slint-desktop/src/shell/sidebar.rs); this file draws them.
+// Pointer rows keep the webview's 30 px; a touch layout uses the kit's enlarged rows
+// (deviation 10).
+import { Theme, Metrics, Typography } from "../tokens.slint";
+import { InputModality, FocusLine } from "../focus.slint";
+import { StatusKind, StatusStyles } from "../status.slint";
+import { KitSkeleton, SkeletonKind, KitHitArea } from "../kit/controls/index.slint";
+import { KitScroller } from "../kit/overlays/index.slint";
+import { ShellIcons, ShellGlyph } from "icons.slint";
+
+// `setting` is a Settings page link (`.nav.snav`, `.nav.snav.sub` when `nested`) and
+// `machine` the Settings sidebar's machine line (`.ws-set-machine`).
+export enum ShellSideKind { loading, heading, pinned, view-head, empty, project, sprint, task, all,
+    setting, machine }
+
+// One row of the list. `spoken` is the row's whole accessible name; `word` is the
+// status word a sprint shows (a task keeps it in `spoken` only, as the webview does).
+// `tone` is the row mark's status colour (`st-ok`, `st-run`, ...; empty for the row's ink).
+export struct ShellSideRow {
+    kind: ShellSideKind,
+    title: string,
+    spoken: string,
+    word: string,
+    warn: bool,
+    working: bool,
+    current: bool,
+    unseen: bool,
+    nested: bool,
+    expanded: bool,
+    expandable: bool,
+    tile: string,
+    tile-index: int,
+    icon: string,
+    tone: string,
+}
+
+// The nine project tile colours (`.t1` .. `.t9`).
+export global ShellTiles {
+    public pure function base(i: int) -> color {
+        return i == 0 ? #3e8a50 : i == 1 ? #4f5fc4 : i == 2 ? #c0443a : i == 3 ? #6f7a2a
+            : i == 4 ? #2f78b5 : i == 5 ? #b0662a : i == 6 ? #2c8a82 : i == 7 ? #7a4fb8 : #b8456f;
+    }
+    // `.sidebar-e .mono-tile`: the colour as ink over a 16 % (24 % dark) wash; dark ink
+    // is mixed 55 % with white.
+    public pure function ink(i: int) -> color {
+        return Theme.dark ? base(i).mix(#ffffff, 0.55) : base(i);
+    }
+    public pure function wash(i: int) -> color {
+        return base(i).with-alpha(Theme.dark ? 0.24 : 0.16);
+    }
+}
+
+// `.sb-new`: the 6 px mark of a change not opened yet (8 px on a touch layout).
+component ShellNewMark inherits Rectangle {
+    in property <bool> touch-layout;
+    width: root.touch-layout ? 8px : 6px;
+    height: self.width;
+    border-radius: self.width / 2;
+    background: Theme.bright-accent;
+    accessible-role: none;
+}
+
+// A pressable row: hover and current surfaces, the focus line, Return or Space.
+component ShellPressRow inherits Rectangle {
+    in property <bool> current;
+    in property <bool> touch-layout;
+    in property <string> spoken;
+    in property <string> description;
+    out property <bool> hovered: hit.has-hover && !root.touch-layout;
+    out property <bool> has-focus: key.has-focus;
+    callback activated();
+
+    border-radius: 7px;
+    background: root.current ? Theme.selected-surface : root.hovered ? Theme.hover-surface : transparent;
+    accessible-role: button;
+    accessible-label: root.spoken;
+    accessible-description: root.current ? "Current page" : root.description;
+    accessible-action-default => { root.activated(); }
+
+    @children
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    FocusLine { focused: key.has-focus; border-radius: 7px; }
+    hit := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+        clicked => { root.activated(); }
+    }
+}
+
+// A bare icon button of the sidebar (`.sidebar-e :is(.proj-x, .sb-foot > .ib,
+// .sb-view-head > .ib)`): the faint ink, the full ink and the hover surface under the
+// pointer. A control the native app cannot run yet stays focusable and says why.
+export component ShellBareIcon inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <float> box: 16;
+    in property <float> line: 1.5;
+    in property <length> size: 28px;
+    in property <length> glyph: 16px;
+    in property <bool> enabled: true;
+    in property <string> disabled-reason;
+    // The page the control opens is on view (`aria-current`).
+    in property <bool> selected;
+    // `.panel-t`: no hover surface, the `--panel-off` ink, `--panel-on` while `pressed`.
+    in property <bool> quiet;
+    in property <bool> pressed;
+    out property <bool> has-focus: key.has-focus;
+    callback activated();
+    public function focus-control() { key.focus(); }
+
+    width: root.size;
+    height: root.size;
+    border-radius: 7px;
+    background: root.selected ? Theme.selected-surface
+        : hit.has-hover && root.enabled && !root.quiet ? Theme.hover-surface : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-description: root.enabled ? "" : root.disabled-reason;
+    accessible-action-default => { if (root.enabled) { root.activated(); } }
+
+    ShellGlyph {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        icon: root.icon;
+        box: root.box;
+        line: root.line;
+        size: root.glyph;
+        ink: root.quiet ? (root.pressed ? Theme.panel-on : Theme.panel-off)
+            : hit.has-hover && root.enabled ? Theme.text : Theme.muted;
+        opacity: root.enabled ? 1 : 0.5;
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    FocusLine { focused: key.has-focus; border-radius: 7px; }
+    hit := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+        clicked => { if (root.enabled) { root.activated(); } }
+    }
+}
+
+// `.sidebar-e .sb-view-head .seg`: the tab-strip track (8 px radius, 2 px inset) with
+// 24 px, 13 px choices 10 px wide of their words; the chosen one on the raised surface
+// in the full ink, the other in the faint ink. A touch layout paints the kit's 44 px
+// segments with 15 px words (deviation 10). Each choice is its own Tab stop.
+component ShellViewChoice inherits Rectangle {
+    in property <string> label;
+    in property <bool> chosen;
+    in property <bool> touch-layout;
+    callback activated();
+
+    height: root.touch-layout ? Typography.fit(Metrics.touch-segment) : Typography.fit(24px);
+    min-width: words.preferred-width + 20px;
+    preferred-width: self.min-width;
+    border-radius: 6px;
+    background: root.chosen ? Theme.raised : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.chosen;
+    accessible-action-default => { root.activated(); }
+
+    words := Text {
+        text: root.label;
+        font-family: Typography.ui-family;
+        font-size: root.touch-layout ? Typography.content-size : Typography.section-size;
+        color: root.chosen || hit.has-hover ? Theme.text : Theme.muted;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    FocusLine { focused: key.has-focus; border-radius: 6px; }
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.width;
+        painted-height: root.height;
+        clicked => { root.activated(); }
+    }
+}
+
+component ShellViewSwitch inherits Rectangle {
+    in property <string> current-id;
+    in property <bool> touch-layout;
+    callback selected(string);
+
+    border-radius: 8px;
+    background: Theme.tab-strip;
+    min-width: row.preferred-width;
+    preferred-width: row.preferred-width;
+    height: row.preferred-height;
+    accessible-role: groupbox;
+    accessible-label: "Sidebar view";
+    row := HorizontalLayout {
+        padding: 2px;
+        spacing: 0px;
+        ShellViewChoice {
+            label: "Projects";
+            chosen: root.current-id != "active";
+            touch-layout: root.touch-layout;
+            activated => { root.selected("projects"); }
+        }
+        ShellViewChoice {
+            label: "Active work";
+            chosen: root.current-id == "active";
+            touch-layout: root.touch-layout;
+            activated => { root.selected("active"); }
+        }
+    }
+}
+
+// `.proj-x`: Show or Hide the tasks of a project. With a pointer it shows only while
+// its row is hovered or focused (`row-active`), or while it is itself.
+component ShellChevron inherits Rectangle {
+    in property <bool> expanded;
+    in property <string> name;
+    in property <bool> touch-layout;
+    in property <bool> row-active;
+    callback toggled();
+
+    width: root.touch-layout ? Metrics.touch-target : 26px;
+    border-radius: 7px;
+    opacity: root.row-active || hit.has-hover || key.has-focus ? 1 : 0;
+    background: hit.has-hover && !root.touch-layout ? Theme.hover-surface : transparent;
+    accessible-role: button;
+    accessible-label: (root.expanded ? "Hide tasks of " : "Show tasks of ") + root.name;
+    accessible-expandable: true;
+    accessible-expanded: root.expanded;
+    accessible-action-default => { root.toggled(); }
+
+    ShellGlyph {
+        icon: root.expanded ? ShellIcons.chevron-down : ShellIcons.chevron-right;
+        size: root.touch-layout ? 14px : 12px;
+        ink: Theme.muted;
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Return || event.text == " ") {
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    FocusLine { focused: key.has-focus; border-radius: 7px; }
+    hit := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+        }
+        clicked => { root.toggled(); }
+    }
+}
+
+// One row of the list.
+export component ShellSideRowView inherits VerticalLayout {
+    in property <ShellSideRow> item;
+    in property <bool> touch-layout;
+    in property <string> view-id;
+    in property <bool> in-view: true;
+    callback activated();
+    callback toggled();
+    callback view-selected(string);
+
+    private property <length> row-height: root.touch-layout ? Metrics.touch-row : Typography.fit(30px);
+    // `.sb-row-state > .i`: `st-run` while working, the accent for what waits on the owner
+    // (`.sb-row-state > .i.st-warn`), else the fact's tone; a toneless mark takes the
+    // row's ink. Pinned and sprint marks are `.faint`.
+    private property <color> mark-ink: root.item.working ? StatusStyles.for-kind(StatusKind.running).color
+        : root.item.warn ? Theme.accent
+        : root.item.kind == ShellSideKind.pinned || root.item.kind == ShellSideKind.sprint ? Theme.muted
+        : root.item.tone == "st-ok" ? StatusStyles.for-kind(StatusKind.okay).color
+        : root.item.tone == "st-run" ? StatusStyles.for-kind(StatusKind.running).color
+        : root.item.tone == "st-warn" ? StatusStyles.for-kind(StatusKind.warning).color
+        : root.item.tone == "st-bad" ? StatusStyles.for-kind(StatusKind.danger).color
+        : root.item.tone == "st-merge" ? StatusStyles.for-kind(StatusKind.merged).color
+        : root.item.tone == "st-idle" ? StatusStyles.for-kind(StatusKind.idle).color : Theme.secondary;
+
+    // The list is not read yet.
+    if root.item.kind == ShellSideKind.loading: KitSkeleton {
+        kind: SkeletonKind.list;
+        label: root.item.title;
+        in-view: root.in-view;
+    }
+    // `.sb-h`: 30 px (40 px on a touch layout), 12 px muted words.
+    if root.item.kind == ShellSideKind.heading: Rectangle {
+        height: root.touch-layout ? 40px : 30px;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.item.title;
+        Text {
+            x: 8px;
+            y: 6px;
+            height: parent.height - 6px;
+            text: root.item.title;
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            color: Theme.muted;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    // `.sidebar-e .sb-view-head`: the Projects / Active work switch and Sort projects
+    // (14 px 4 px 4 px 10 px, pulled 8 px out to the start and 2 px in at the end).
+    if root.item.kind == ShellSideKind.view-head: HorizontalLayout {
+        padding-top: 14px;
+        padding-bottom: 4px;
+        padding-left: 2px;
+        padding-right: 2px;
+        spacing: 2px;
+        min-height: root.touch-layout ? 62px : 48px;
+        ShellViewSwitch {
+            current-id: root.view-id;
+            touch-layout: root.touch-layout;
+            selected(id) => { root.view-selected(id); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        // The webview's Sort projects menu (m-sort); the native app has no menu for it yet.
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ShellBareIcon {
+                label: "Sort projects";
+                icon: ShellIcons.sort;
+                size: root.touch-layout ? Metrics.touch-target : 30px;
+                enabled: false;
+                disabled-reason: "Sorting projects is not in the native app yet.";
+            }
+        }
+    }
+    // `.ws-side-empty`.
+    if root.item.kind == ShellSideKind.empty: Text {
+        text: root.item.title;
+        font-family: Typography.ui-family;
+        font-size: Typography.cap-size;
+        color: Theme.muted;
+        wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.item.title;
+        accessible-live-region: polite;
+    }
+    // `.proj`: tile, name, the unseen mark and the Show/Hide tasks chevron, which shows
+    // only while the row is hovered or holds focus (`.proj-wrap:not(:hover)
+    // :not(:focus-within) .proj-x { opacity: 0 }`).
+    if root.item.kind == ShellSideKind.project: HorizontalLayout {
+        height: root.row-height;
+        padding-top: 2px;
+        spacing: 0px;
+        project-row := ShellPressRow {
+            horizontal-stretch: 1;
+            current: root.item.current;
+            touch-layout: root.touch-layout;
+            spoken: root.item.spoken;
+            activated => { root.activated(); }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 6px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 5px;
+                        background: ShellTiles.wash(root.item.tile-index);
+                        accessible-role: none;
+                        Text {
+                            text: root.item.tile;
+                            font-family: Typography.ui-family;
+                            font-size: 11px;
+                            font-weight: Typography.group-weight;
+                            color: ShellTiles.ink(root.item.tile-index);
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                }
+                Text {
+                    text: root.item.title;
+                    font-family: Typography.ui-family;
+                    font-size: root.touch-layout ? Typography.ui-size : Typography.ui-size;
+                    font-weight: root.item.unseen ? Typography.group-weight : Typography.control-weight;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    accessible-role: none;
+                }
+                if root.item.unseen: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ShellNewMark { touch-layout: root.touch-layout; }
+                }
+            }
+        }
+        if root.item.expandable: ShellChevron {
+            expanded: root.item.expanded;
+            name: root.item.title;
+            touch-layout: root.touch-layout;
+            row-active: project-row.hovered || project-row.has-focus;
+            toggled => { root.toggled(); }
+        }
+        if !root.item.expandable: Rectangle { width: root.touch-layout ? Metrics.touch-target : 26px; }
+    }
+    // `.task-row` (in a sprint 12 px deeper), `.task-row` of a sprint, and a pinned task.
+    // `.task-row-actions > .task-row`: 34 px in (46 px in a sprint, 8 px pinned) and 34 px
+    // from the end, where the webview keeps the row's menu button.
+    if root.item.kind == ShellSideKind.task || root.item.kind == ShellSideKind.sprint
+        || root.item.kind == ShellSideKind.pinned: task-row := ShellPressRow {
+        height: root.row-height;
+        current: root.item.current;
+        touch-layout: root.touch-layout;
+        spoken: root.item.spoken;
+        activated => { root.activated(); }
+        HorizontalLayout {
+            padding-left: root.item.kind == ShellSideKind.pinned ? 8px : root.item.nested ? 46px : 34px;
+            padding-right: 34px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                // `.i-working` is a filled 5.2 px dot (r 2.6 in the 16 px box).
+                if root.item.icon == "working": Rectangle {
+                    width: 14px;
+                    height: 14px;
+                    Rectangle {
+                        width: 14px * 5.2 / 16;
+                        height: self.width;
+                        border-radius: self.width / 2;
+                        background: root.mark-ink;
+                    }
+                }
+                if root.item.icon != "working": ShellGlyph {
+                    icon: ShellIcons.for-mark(root.item.icon);
+                    box: ShellIcons.box-of(root.item.icon);
+                    line: ShellIcons.line-of(root.item.icon);
+                    size: 14px;
+                    ink: root.mark-ink;
+                }
+            }
+            Text {
+                text: root.item.title;
+                font-family: Typography.ui-family;
+                font-size: Typography.ui-size;
+                font-weight: root.item.unseen ? Typography.group-weight : Typography.regular-weight;
+                color: root.item.current || root.item.unseen || task-row.hovered ? Theme.text : Theme.secondary;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+            if root.item.kind == ShellSideKind.sprint && root.item.word != "": Text {
+                text: root.item.word;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: root.item.warn ? Theme.accent : Theme.muted;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+                accessible-role: none;
+            }
+            if root.item.unseen: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                ShellNewMark { touch-layout: root.touch-layout; }
+            }
+        }
+    }
+    // `.nav.snav` (Settings): icon and words 30 px tall, 10 px in, `.sub` pages 34 px in
+    // without an icon; the count after the words.
+    if root.item.kind == ShellSideKind.setting: setting-row := ShellPressRow {
+        height: root.touch-layout ? Metrics.touch-row : Typography.fit(30px);
+        current: root.item.current;
+        touch-layout: root.touch-layout;
+        spoken: root.item.spoken;
+        activated => { root.activated(); }
+        HorizontalLayout {
+            padding-left: root.item.nested ? 34px : 10px;
+            padding-right: 10px;
+            spacing: 10px;
+            if !root.item.nested: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                ShellGlyph {
+                    icon: ShellIcons.for-name(root.item.icon);
+                    box: ShellIcons.box-of(root.item.icon);
+                    line: ShellIcons.line-of(root.item.icon);
+                    size: root.touch-layout ? Metrics.phone-icon-size : 16px;
+                    ink: Theme.muted;
+                }
+            }
+            Text {
+                text: root.item.title;
+                font-family: Typography.ui-family;
+                font-size: Typography.ui-size;
+                color: root.item.current || setting-row.hovered ? Theme.text : Theme.secondary;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+            if root.item.word != "": Text {
+                text: root.item.word;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: Theme.muted;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+                accessible-role: none;
+            }
+        }
+    }
+    // `.nav.ws-set-machine`: the machine the settings are for, its chooser mark and its
+    // connection. The native app has one machine, so the line chooses nothing.
+    if root.item.kind == ShellSideKind.machine: Rectangle {
+        height: root.touch-layout ? Metrics.touch-row : Typography.fit(30px);
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.item.spoken;
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                ShellGlyph {
+                    icon: ShellIcons.laptop;
+                    box: 24;
+                    line: 1.6;
+                    size: 14px;
+                    ink: Theme.muted;
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                horizontal-stretch: 1;
+                Text {
+                    text: root.item.title;
+                    font-family: Typography.ui-family;
+                    font-size: Typography.ui-size;
+                    color: Theme.secondary;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 0;
+                    accessible-role: none;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ShellGlyph { icon: ShellIcons.chevrons-v; size: 12px; ink: Theme.muted; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Text {
+                text: root.item.word;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                color: root.item.working ? StatusStyles.for-kind(StatusKind.okay).color
+                    : StatusStyles.for-kind(StatusKind.idle).color;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+                accessible-role: none;
+            }
+        }
+    }
+    // `.task-row.all`: "All N", 13 px, 56 px in, in the faint ink.
+    if root.item.kind == ShellSideKind.all: ShellPressRow {
+        height: root.row-height;
+        touch-layout: root.touch-layout;
+        spoken: root.item.spoken;
+        activated => { root.activated(); }
+        Text {
+            x: 56px;
+            width: max(0px, parent.width - self.x - 10px);
+            text: root.item.title;
+            font-family: Typography.ui-family;
+            font-size: Typography.section-size;
+            color: Theme.muted;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+}
+
+// The scrolling list (`.sb-scroll`: 0 8 px 12 px).
+export component ShellSideList inherits KitScroller {
+    in property <[ShellSideRow]> rows;
+    in property <string> view-id;
+    in property <bool> in-view: true;
+    callback row-activated(int);
+    callback row-toggled(int);
+    callback view-selected(string);
+
+    label: "Projects and tasks";
+    inline-gap: 8px;
+    block-gap: 0px;
+    narrow: true;
+
+    for row[i] in root.rows: ShellSideRowView {
+        item: row;
+        touch-layout: root.touch-layout;
+        view-id: root.view-id;
+        in-view: root.in-view;
+        activated => { root.row-activated(i); }
+        toggled => { root.row-toggled(i); }
+        view-selected(id) => { root.view-selected(id); }
+    }
+    Rectangle { height: 12px; }
+}

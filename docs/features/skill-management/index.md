@@ -1,9 +1,14 @@
 # Commands and project skill management
 
-> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed.
+> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
 
 Cortex advertises `/skill-management <request>` as an ACP session command. It accepts one text block beginning with the exact command name. A request such as `/skill-management create a release-notes skill`, `/skill-management revise .agents/skills/release-notes`, or `/skill-management import https://example.com/skills/review` enters the skill-management workflow. Ordinary prose, a command with a longer prefix, or a multi-block prompt does not activate it. Clients that display ACP commands can expose it in their command picker; typing the exact command is also recognized by Cortex.
+
+In the [Workspace composer](../../cortex-workspace/local-task-execution.md#file-mentions-commands-and-skills-in-a-message),
+typing the exact `/skill-management` token highlights it without adding it to
+the project skill picker or changing the text. A highlight alone does not run
+anything.
 
 ## Runtime retention command
 
@@ -26,7 +31,7 @@ For creation, revision, and import, the intended source of truth is:
 └── SKILL.md
 ```
 
-Keep the skill directory, frontmatter name, and referenced paths consistent. Add supporting references or scripts only when needed and keep them inside the skill directory. A real Codex project can discover skills below `.agents/skills`; current Codex documentation describes scanning from the working directory through the repository root. Claude Code discovers project skills below `.claude/skills`. With the default unified prompt, Cortex lists these skills and reads their exact session-listed paths through MCP `read_skill`; the engines' native catalogs are disabled. When the unified prompt is disabled, Claude's native skill discovery is enabled. The guarded link exposes the same project directory to either discovery path:
+Keep the skill directory, frontmatter name, and referenced paths consistent. Add supporting references or scripts only when needed and keep them inside the skill directory. Cortex supplies a startup catalogue to native sessions that can read project files and serves published entries through MCP `read_skill`. The guarded link also keeps the skill available to standalone Claude Code tooling. See [project skills](../unified-system-prompt/index.md#project-skills).
 
 ```text
 .claude/skills/<name> -> ../../.agents/skills/<name>
@@ -52,7 +57,7 @@ The operation requires a writing assignment, but no particular declared scope: w
 
 The coordinator may propose one reusable project skill when retained reports show the same procedure more than once. It explains the cases and the benefit in its message, then asks through the durable question protocol: `user_question_request` with a `skill_proposal` (name, action `create` or `update`, purpose, and 2 to 5 distinct report ids, each with a one-line case) and exactly two explicit, action-matched options. For creation, use `Create the skill` / `Not now` or `Создать навык` / `Не сейчас`; for update, use `Update the skill` / `Not now` or `Обновить навык` / `Не сейчас`. The runtime also accepts the corresponding explicit `Approve creating/updating the skill` / `Decline creating/updating the skill` pairs in English and Russian. Reversed, mixed, or ambiguous labels are rejected before the question is stored. The question is persisted before the user sees it, and the task waits in `WAITING_USER` as for any coordinator question. A proposal is possible only while planning or reconciling, so it never interrupts running workers.
 
-Before the question exists, the runtime (`orchestration/skill_proposals.py`) checks:
+Before the question exists, the runtime checks:
 
 - each report id names an ordinary published report of this project store (not a pipeline or source); it keeps a bounded snapshot (id, task, title, case) with the question;
 - the action matches the project: `create` needs no entry at `.agents/skills/<name>`, `update` needs a real skill directory with a regular `SKILL.md`;
@@ -60,14 +65,19 @@ Before the question exists, the runtime (`orchestration/skill_proposals.py`) che
 
 The user sees the runtime's own evidence list with the report ids and titles, followed by the coordinator's question and the two options. The decision is derived only from the recorded answer after the stored pair has passed the same action-matched label check: the approving option (or `1` in the text fallback) approves and the declining option (or `2`) declines. An older stored question with unsafe labels remains `unclear`, including if its answer is `1`; restart cannot turn its visible refusal into approval. Case, surrounding whitespace, and repeated spaces are ignored. Anything else, including free text such as "yes, but...", is `unclear` and never approves. The runtime records `SKILL_PROPOSAL_DECIDED` in the same transaction that resumes the task after the answer. An answer that arrived before a restart is applied once by the next runtime.
 
-- **Approved.** The next planning turn receives the `/skill-management` request the approval stands for, with the same workflow instruction the explicit command uses. The work then follows the normal plan, scope, review and verification path, including the whole-project scope needed for `project_skill_link`.
+- **Approved.** The next planning turn receives the `/skill-management` request the approval stands for, with the same workflow instruction the explicit command uses. The work follows the normal plan, scope, review and verification path. Plan for both the source skill and the Claude link paths if both need changes.
 - **Declined or unclear.** The runtime writes nothing to the project. The coordinator is told not to create, update or link that skill and not to propose it again. It can close the task with a short answer. The user can still run `/skill-management <request>` explicitly.
 
 Existing files never start a proposal. The runtime cannot inspect a model's intent, so it does not block a plan that ignores the decision; the instruction, the recorded decision, the plan, and the mandatory independent review are the controls for that.
 
+The additive Rust incoming adapter implements the same proposal consent path
+through `cortex_core::lifecycle::skill_proposals`, including durable decisions
+and the skill-management planning handoff. This is not yet full native authoring
+tool or installed-client parity; see [native runtime](../../project/native-runtime.md#coordinator-questions-and-skill-proposals).
+
 ## Bundled core skills and project extras
 
-The Cortex package ships its own shared skills; a target project does not create them. These include the coordinator-only `requirements-intake` and `design-workflow` guidance and the worker-only `design-*` skills, which are readable only by their stage owners. Their provenance and the design workflow are described in [requirements intake](../requirements-intake/index.md) and [UI/UX design workflow](../design-workflow/index.md#bundled-design-skills). Project-specific procedures are added with `/skill-management` as described above. A session-listed project skill is read by its exact path through `read_skill`, and it can take precedence over a bundled design skill when applicable, as the design workflow instructs.
+The Cortex package ships its own shared skills, including the coordinator-only `requirements-intake` and `design-workflow` guidance and the worker-only `design-*` skills, which are readable only by their stage owners. Their provenance and the design workflow are described in [requirements intake](../requirements-intake/index.md) and [UI/UX design workflow](../design-workflow/index.md#bundled-design-skills). Project-specific procedures are added with `/skill-management` as described above. For a project skill request, the model uses only the startup catalogue of its current checkout and asks the owner when the request is ambiguous. A listed project skill is read by name or path through `read_skill`. A bundled Cortex ID of the same name still selects the role-approved bundled entry, so the project skill is read by path. A project skill can take precedence over a bundled design skill when applicable, as the design workflow instructs.
 
 ## Checks and evidence
 

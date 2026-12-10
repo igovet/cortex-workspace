@@ -1,0 +1,665 @@
+// Choice controls: checkbox (.chk / .ck), switch (.sw / Sw), radio card (.rc),
+// segmented control (.seg / Seg), stepper (.stepper / Stepper) and toggle chips
+// (.tier / Tiers). Ported from mockup-styles.css, workspace.css and settings-kit.tsx.
+//
+// Like the webview's Chk and Sw, a choice never flips itself: it reports the requested
+// value through `toggled` / `selected` and shows whatever its owner sets, so a refused
+// change snaps back.
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { InputModality, FocusLine } from "../../focus.slint";
+import { MotionTokens } from "../../motion.slint";
+import { StatusStyles, StatusStyle, StatusKind } from "../../status.slint";
+import { KitHitArea, KitTouchSlot } from "hit.slint";
+import { KitSizing, ControlSize } from "basic.slint";
+
+// One option of a segmented control or a menu-like choice. `off` is the reason the
+// option cannot be used; empty means it can.
+export struct KitOption { id: string, label: string, icon: string, off: string }
+
+// .ws-why: the short reason a control cannot be used, on the row beside it.
+export component KitReason inherits Text {
+    color: Theme.muted;
+    font-family: Typography.ui-family;
+    font-size: Typography.cap-size;
+    vertical-alignment: center;
+    wrap: word-wrap;
+}
+
+// A 14 px box. With a caption it is the .ck row (box, 8 px, 13/18 text) and the whole
+// row takes the press, as the wrapping <label> does; without one it is the bare .chk.
+// On a touch layout (native-only, owner-approved enlarged phone controls) the box is
+// 22 px, 12 px from a 16 px caption that is centred on it.
+export component KitCheckbox inherits Rectangle {
+    in property <string> label;
+    in property <string> caption;
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <string> disabled-reason;
+    in property <bool> show-reason: true;
+    in property <bool> touch-layout: false;
+    in property <length> hit-room-inline: 1000px;
+    in property <length> hit-room-block: 1000px;
+    out property <bool> focus-shown: focus-line.shown;
+    out property <length> hit-width: hit.width;
+    out property <length> hit-height: hit.height;
+    out property <length> box-size: touch-layout ? Metrics.touch-checkbox : Metrics.checkbox-size;
+    callback toggled(bool);
+    public function focus-control() { key.focus(); }
+
+    min-width: content.min-width;
+    preferred-width: content.preferred-width;
+    min-height: content.min-height;
+    preferred-height: content.preferred-height;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-label: label != "" ? label : caption;
+    accessible-enabled: enabled;
+    accessible-description: enabled ? "" : disabled-reason;
+    accessible-action-default => { if (root.enabled) { root.toggled(!root.checked); } }
+
+    content := HorizontalLayout {
+        spacing: root.touch-layout ? Metrics.touch-check-gap : Metrics.check-gap;
+        alignment: start;
+        VerticalLayout {
+            padding-top: root.caption != "" && !root.touch-layout ? 2px : 0px;
+            alignment: root.touch-layout ? center : start;
+            box := Rectangle {
+                width: root.box-size;
+                height: root.box-size;
+                border-radius: root.touch-layout ? Metrics.touch-checkbox-radius : Metrics.checkbox-radius;
+                border-width: 1px;
+                border-color: root.checked ? Theme.primary : Theme.secondary;
+                background: root.checked ? Theme.primary : transparent;
+                opacity: root.enabled ? 1 : 0.5;
+                if root.checked: Path {
+                    x: 1px; y: 1px;
+                    width: root.box-size - 2px; height: self.width;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    commands: "M 2.5 6.5 L 5 9 L 9.5 3.5";
+                    stroke: Theme.check-stroke;
+                    stroke-width: root.touch-layout ? 2.4px : 1.8px;
+                    accessible-role: none;
+                }
+                focus-line := FocusLine {
+                    x: -2px; y: -2px; width: parent.width + 4px; height: parent.height + 4px;
+                    border-radius: parent.border-radius + 2px;
+                    focused: key.has-focus;
+                }
+            }
+        }
+        if root.caption != "": Text {
+            text: root.caption;
+            color: Theme.text;
+            font-family: Typography.ui-family;
+            font-size: root.touch-layout ? Typography.reading-size : Typography.section-size;
+            vertical-alignment: root.touch-layout ? center : top;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+        if root.show-reason && !root.enabled && root.disabled-reason != "": KitReason {
+            text: root.disabled-reason;
+            accessible-role: none;
+        }
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == " ") {
+                root.toggled(!root.checked);
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.caption != "" ? root.width : root.box-size;
+        painted-height: root.caption != "" ? root.height : root.box-size;
+        room-inline: root.hit-room-inline;
+        room-block: root.hit-room-block;
+        enabled: root.enabled;
+        down => { key.focus(); }
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+// The 30 x 18 switch (.sw). Its desktop press target is 30 x 24 (the hidden input reaches
+// 3 px above and below the track); the caption (.sw-l) takes presses too. On a touch
+// layout (native-only, owner-approved enlarged phone controls) the track is 48 x 28 with
+// a 22 px knob, 12 px from a 16 px caption.
+export component KitSwitch inherits Rectangle {
+    in property <string> label;
+    in property <string> caption;
+    in property <string> description;
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    in property <string> disabled-reason;
+    in property <bool> show-reason: true;
+    in property <bool> touch-layout: false;
+    in property <length> hit-room-inline: 1000px;
+    in property <length> hit-room-block: 1000px;
+    out property <bool> focus-shown: focus-line.shown;
+    out property <length> knob-x: knob.x;
+    out property <length> hit-width: hit.width;
+    out property <length> hit-height: hit.height;
+    out property <length> track-width: touch-layout ? Metrics.touch-switch-width : Metrics.switch-width;
+    out property <length> track-height: touch-layout ? Metrics.touch-switch-height : Metrics.switch-height;
+    // The painted target height: the track on a touch layout, the 24 px input on the desktop.
+    private property <length> target-height: touch-layout ? track-height : Metrics.switch-target-height;
+    private property <length> knob-size: touch-layout ? Metrics.touch-switch-knob-size : Metrics.switch-knob-size;
+    private property <length> knob-inset: touch-layout ? Metrics.touch-switch-knob-inset : Metrics.switch-knob-inset;
+    private property <length> knob-travel: touch-layout ? Metrics.touch-switch-knob-travel : Metrics.switch-knob-travel;
+    callback toggled(bool);
+    public function focus-control() { key.focus(); }
+
+    min-width: content.min-width;
+    preferred-width: content.preferred-width;
+    min-height: content.min-height;
+    preferred-height: content.preferred-height;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-label: label != "" ? label : caption;
+    accessible-enabled: enabled;
+    accessible-description: !enabled && disabled-reason != "" ? disabled-reason : description;
+    accessible-action-default => { if (root.enabled) { root.toggled(!root.checked); } }
+
+    content := HorizontalLayout {
+        spacing: root.touch-layout ? Metrics.touch-switch-label-gap : Metrics.switch-label-gap;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            min-height: root.target-height;
+            track := Rectangle {
+                width: root.track-width;
+                height: root.track-height;
+                border-radius: root.track-height / 2;
+                background: root.checked ? Theme.accent : Theme.control-line;
+                opacity: root.enabled ? 1 : 0.45;
+                knob := Rectangle {
+                    x: root.knob-inset + (root.checked ? root.knob-travel : 0px);
+                    y: root.knob-inset;
+                    width: root.knob-size;
+                    height: root.knob-size;
+                    border-radius: root.knob-size / 2;
+                    background: #ffffff;
+                    // transition: transform .12s (ease); none with reduced motion.
+                    animate x { duration: Theme.reduced-motion ? 0ms : MotionTokens.quick; easing: ease; }
+                }
+                focus-line := FocusLine {
+                    x: -2px; y: -2px; width: parent.width + 4px; height: parent.height + 4px;
+                    border-radius: root.track-height / 2 + 2px;
+                    focused: key.has-focus;
+                }
+            }
+        }
+        if root.caption != "": Text {
+            text: root.caption;
+            color: root.touch-layout ? Theme.text : Theme.secondary;
+            font-family: Typography.ui-family;
+            font-size: root.touch-layout ? Typography.reading-size : Typography.cap-size;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        if root.show-reason && !root.enabled && root.disabled-reason != "": KitReason {
+            text: root.disabled-reason;
+            accessible-role: none;
+        }
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == " ") {
+                root.toggled(!root.checked);
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.caption != "" ? root.width : root.track-width;
+        painted-height: max(root.target-height, root.height);
+        y: (root.height - self.painted-height) / 2 - self.grow-y;
+        room-inline: root.hit-room-inline;
+        room-block: root.hit-room-block;
+        enabled: root.enabled;
+        down => { key.focus(); }
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+// A radio card (.rc): ring, title and detail. A danger card tints when chosen.
+export component KitRadioCard inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> checked: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <string> disabled-reason;
+    in property <bool> touch-layout: false;
+    in property <length> hit-room-inline: 1000px;
+    in property <length> hit-room-block: 1000px;
+    out property <bool> focus-shown: focus-line.shown;
+    out property <bool> hovered: !touch-layout && hit.has-hover;
+    callback chosen();
+    public function focus-control() { key.focus(); }
+
+    private property <StatusStyle> danger-style: StatusStyles.for-kind(StatusKind.danger);
+    min-height: content.min-height;
+    preferred-height: content.preferred-height;
+    min-width: content.min-width;
+    border-width: 1px;
+    border-radius: Metrics.card-radius;
+    border-color: checked && danger ? danger-style.color.with-alpha(0.45)
+        : checked || hovered ? Theme.control-line : Theme.strong-line;
+    background: checked ? (danger ? danger-style.tint : Theme.selected-surface) : transparent;
+    accessible-role: radio-button;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-label: title;
+    accessible-description: !enabled && disabled-reason != "" ? disabled-reason : detail;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.chosen(); } }
+
+    content := HorizontalLayout {
+        padding-top: 10px;
+        padding-bottom: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        VerticalLayout {
+            padding-top: 2px;
+            alignment: start;
+            Rectangle {
+                width: Metrics.radio-size;
+                height: Metrics.radio-size;
+                border-radius: Metrics.radio-size / 2;
+                border-width: root.checked ? Metrics.radio-checked-border : 1px;
+                border-color: root.checked ? (root.danger ? root.danger-style.color : Theme.text) : Theme.secondary;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-family: Typography.ui-family;
+                font-size: Typography.section-size;
+                font-weight: Typography.control-weight;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+            if root.detail != "": Text {
+                text: root.detail;
+                color: Theme.secondary;
+                font-family: Typography.ui-family;
+                font-size: Typography.cap-size;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+        }
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == " " || event.text == Key.Return) {
+                root.chosen();
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.width;
+        painted-height: root.height;
+        room-inline: root.hit-room-inline;
+        room-block: root.hit-room-block;
+        enabled: root.enabled;
+        down => { key.focus(); }
+        clicked => { root.chosen(); }
+    }
+    focus-line := FocusLine {
+        x: -2px; y: -2px; width: root.width + 4px; height: root.height + 4px;
+        border-radius: Metrics.card-radius + 2px;
+        focused: key.has-focus;
+    }
+}
+
+// One segment; see KitSegmented.
+component KitSegment inherits Rectangle {
+    in property <KitOption> option;
+    in property <bool> current;
+    in property <bool> tall;
+    in property <bool> in-settings-row;
+    in property <bool> touch-layout;
+    in property <string> group-reason;
+    out property <bool> focus-shown: focus-line.shown;
+    out property <bool> hovered: !touch-layout && hit.has-hover;
+    out property <length> hit-width: hit.width;
+    out property <length> hit-height: hit.height;
+    callback chosen(string);
+    public function focus-control() { key.focus(); }
+
+    private property <string> off: option.off != "" ? option.off : group-reason;
+    // In a settings row (.srow .ctl > .seg > * { height: 100% }) a segment takes its
+    // content height: an 18 px line and its 1 px border.
+    // A touch layout paints 44 px segments (native-only; the webview phone shell is 36 px).
+    height: Typography.fit(touch-layout ? Metrics.touch-segment : in-settings-row ? 20px
+        : tall ? Metrics.control-standard : Metrics.control-compact);
+    // On a touch layout a segment is at least a 44 px square target.
+    min-width: max(content.min-width, touch-layout ? self.height : 0px);
+    preferred-width: max(content.preferred-width, touch-layout ? self.height : 0px);
+    border-width: 1px;
+    border-radius: Metrics.segment-item-radius;
+    border-color: current ? Theme.strong-line : transparent;
+    background: current ? Theme.canvas : transparent;
+    accessible-role: radio-button;
+    accessible-checkable: true;
+    accessible-checked: current;
+    accessible-label: option.label;
+    accessible-enabled: off == "";
+    accessible-description: off;
+    accessible-action-default => { if (root.off == "") { root.chosen(root.option.id); } }
+
+    // CSS padding plus the 1 px border, which a Slint border does not add to the width.
+    content := HorizontalLayout {
+        padding-left: root.touch-layout ? 12px
+            : (root.tall ? Metrics.tall-segment-padding : Metrics.compact-control-padding) + root.border-width;
+        padding-right: self.padding-left;
+        spacing: Metrics.control-gap;
+        alignment: root.touch-layout ? LayoutAlignment.center : LayoutAlignment.stretch;
+        if root.option.icon != "": Text {
+            text: root.option.icon;
+            font-size: Metrics.icon-size;
+            color: root.current || root.hovered ? Theme.text : Theme.secondary;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        Text {
+            text: root.option.label;
+            color: root.current || root.hovered ? Theme.text : Theme.secondary;
+            font-family: Typography.ui-family;
+            font-size: root.touch-layout ? Typography.content-size : root.tall ? Typography.section-size : Typography.cap-size;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == " " || event.text == Key.Return) {
+                if (root.off == "") { root.chosen(root.option.id); }
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.width;
+        painted-height: root.height;
+        // KitSegmented reserves the inline room (KitTouchSlot); the block reach
+        // passes over the track's inset, where nothing else takes presses.
+        down => { key.focus(); }
+        clicked => { if (root.off == "") { root.chosen(root.option.id); } }
+    }
+    focus-line := FocusLine {
+        x: -2px; y: -2px; width: root.width + 4px; height: root.height + 4px;
+        border-radius: Metrics.segment-item-radius + 2px;
+        focused: key.has-focus;
+    }
+}
+
+// .seg (Seg in settings-kit.tsx): one choice among a few, each its own Tab stop as in the
+// webview. Exposed to assistive technology as a radio group with radio buttons.
+// On a touch layout (native-only, owner-approved) each segment keeps its painted size
+// and the gap between segments widens from 2 px to max(2 px, the two segments' hit
+// reaches), so every segment takes presses over a full, non-overlapping 44 px; the
+// track grows by that widening. A pointer layout keeps the webview's 2 px gap.
+export component KitSegmented inherits Rectangle {
+    in property <string> label;
+    in property <[KitOption]> options;
+    in property <string> current-id;
+    in property <bool> tall: false;
+    // Set when the control sits in a KitSettingsRow (Seg in settings-kit.tsx inside
+    // .srow .ctl), where the webview's row rule makes the segments 20 px tall.
+    in property <bool> in-settings-row: false;
+    in property <bool> touch-layout: false;
+    in property <string> disabled-reason;
+    callback selected(string);
+
+    height: content.preferred-height;
+    min-width: content.min-width;
+    preferred-width: content.preferred-width;
+    border-radius: Metrics.segment-radius;
+    background: Theme.input-surface;
+    accessible-role: radio-group;
+    accessible-label: label;
+    accessible-description: disabled-reason;
+    accessible-enabled: disabled-reason == "";
+
+    content := HorizontalLayout {
+        padding: Metrics.segment-inset;
+        spacing: root.touch-layout ? 0px : Metrics.segment-gap;
+        for option in root.options: KitTouchSlot {
+            touch-layout: root.touch-layout;
+            gap: Metrics.segment-gap;
+            reserve-block: false;
+            KitSegment {
+                option: option;
+                current: option.id == root.current-id;
+                tall: root.tall;
+                in-settings-row: root.in-settings-row;
+                touch-layout: root.touch-layout;
+                group-reason: root.disabled-reason;
+                chosen(id) => { root.selected(id); }
+            }
+        }
+    }
+}
+
+// A stepper button: square, no own border; see KitStepper.
+component KitStepButton inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> available: true;
+    in property <string> reason;
+    in property <bool> touch-layout;
+    out property <bool> hovered: !touch-layout && hit.has-hover;
+    out property <bool> focus-shown: focus-line.shown;
+    callback step();
+    width: Typography.fit(Metrics.control-standard);
+    height: Typography.fit(Metrics.control-standard);
+    background: hovered ? Theme.hover-surface : transparent;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: available;
+    accessible-description: reason;
+    accessible-action-default => { if (root.available) { root.step(); } }
+    Text {
+        text: root.glyph;
+        color: root.hovered ? Theme.text : Theme.secondary;
+        font-size: Metrics.icon-size;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == " " || event.text == Key.Return) {
+                if (root.available) { root.step(); }
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.width;
+        painted-height: root.height;
+        // The value column between buttons leaves at least 62 px, so
+        // their extensions (at most 8 px here) never meet.
+        down => { key.focus(); }
+        clicked => { if (root.available) { root.step(); } }
+    }
+    focus-line := FocusLine {
+        x: 1px; y: 1px; width: root.width - 2px; height: root.height - 2px;
+        focused: key.has-focus;
+    }
+}
+
+// .stepper (Stepper): fewer, the value, more. The buttons stay focusable at the limits
+// and say so (aria-disabled); the group is a spin box for assistive technology.
+export component KitStepper inherits Rectangle {
+    in property <string> label;
+    in property <int> value;
+    in property <string> suffix;
+    in property <int> minimum: 0;
+    in property <int> maximum: 100;
+    in property <string> disabled-reason;
+    in property <bool> touch-layout: false;
+    callback changed-value(int);
+
+    private property <bool> can-less: disabled-reason == "" && value > minimum;
+    private property <bool> can-more: disabled-reason == "" && value < maximum;
+    private property <string> shown: suffix != "" ? value + " " + suffix : "" + value;
+    height: Typography.fit(Metrics.control-standard) + 2px;
+    min-width: content.min-width;
+    preferred-width: content.preferred-width;
+    border-width: 1px;
+    border-color: Theme.control-line;
+    border-radius: Metrics.control-radius;
+    accessible-role: spinbox;
+    accessible-label: label;
+    accessible-value: shown;
+    accessible-value-minimum: minimum;
+    accessible-value-maximum: maximum;
+    accessible-value-step: 1;
+    accessible-enabled: disabled-reason == "";
+    accessible-description: disabled-reason;
+    accessible-action-increment => { if (root.can-more) { root.changed-value(root.value + 1); } }
+    accessible-action-decrement => { if (root.can-less) { root.changed-value(root.value - 1); } }
+
+    content := HorizontalLayout {
+        padding: 1px;
+        KitStepButton {
+            label: "Fewer: " + root.label;
+            glyph: "−";
+            available: root.can-less;
+            reason: root.disabled-reason;
+            touch-layout: root.touch-layout;
+            step => { root.changed-value(root.value - 1); }
+        }
+        Rectangle {
+            min-width: Metrics.stepper-value-width;
+            Rectangle { x: 0; width: 1px; background: Theme.strong-line; }
+            Rectangle { x: parent.width - 1px; width: 1px; background: Theme.strong-line; }
+            Text {
+                x: 6px;
+                width: parent.width - 12px;
+                text: root.shown;
+                color: Theme.text;
+                font-family: Typography.ui-family;
+                font-size: Typography.section-size;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        KitStepButton {
+            label: "More: " + root.label;
+            glyph: "+";
+            available: root.can-more;
+            reason: root.disabled-reason;
+            touch-layout: root.touch-layout;
+            step => { root.changed-value(root.value + 1); }
+        }
+    }
+}
+
+// A pressed/unpressed toggle (.tier button): 24 px, 4 px corners, its state in words
+// for assistive technology (aria-pressed maps to a checkable button).
+export component KitToggleChip inherits Rectangle {
+    in property <string> label;
+    // The full spoken name, e.g. "Models: Light" (the visible label is only "Light").
+    in property <string> spoken-label;
+    in property <bool> pressed: false;
+    in property <string> disabled-reason;
+    in property <bool> touch-layout: false;
+    in property <length> hit-room-inline: 1000px;
+    in property <length> hit-room-block: 1000px;
+    out property <bool> focus-shown: focus-line.shown;
+    out property <bool> hovered: !touch-layout && hit.has-hover;
+    out property <length> hit-width: hit.width;
+    out property <length> hit-height: hit.height;
+    out property <bool> hit-crowded: hit.crowded;
+    callback toggled(bool);
+    public function focus-control() { key.focus(); }
+
+    private property <bool> available: disabled-reason == "";
+    height: Typography.fit(Metrics.chip-height);
+    min-width: content.min-width;
+    preferred-width: content.preferred-width;
+    border-width: 1px;
+    border-radius: Metrics.tier-radius;
+    border-color: pressed ? Theme.strong-line : Theme.control-line;
+    background: pressed ? Theme.selected-surface : transparent;
+    accessible-role: button;
+    accessible-checkable: true;
+    accessible-checked: pressed;
+    accessible-label: spoken-label != "" ? spoken-label : label;
+    accessible-enabled: available;
+    accessible-description: disabled-reason;
+    accessible-action-default => { if (root.available) { root.toggled(!root.pressed); } }
+
+    content := HorizontalLayout {
+        padding-left: Metrics.tier-padding;
+        padding-right: Metrics.tier-padding;
+        Text {
+            text: root.label;
+            color: root.pressed || root.hovered ? Theme.text : Theme.muted;
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    key := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == " " || event.text == Key.Return) {
+                if (root.available) { root.toggled(!root.pressed); }
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    hit := KitHitArea {
+        touch-layout: root.touch-layout;
+        painted-width: root.width;
+        painted-height: root.height;
+        room-inline: root.hit-room-inline;
+        room-block: root.hit-room-block;
+        down => { key.focus(); }
+        clicked => { if (root.available) { root.toggled(!root.pressed); } }
+    }
+    focus-line := FocusLine {
+        x: -2px; y: -2px; width: root.width + 4px; height: root.height + 4px;
+        border-radius: Metrics.tier-radius + 2px;
+        focused: key.has-focus;
+    }
+}

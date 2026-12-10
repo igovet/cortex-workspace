@@ -1,0 +1,2666 @@
+//! Admission for runtime-owned launches. A permit is not an OS memory limit.
+use cortex_core::{
+    channels, lifecycle, ownership, store::executor::StoreExecutor, CoreError, CoreResult,
+};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    future::Future,
+    io,
+    os::linux::net::SocketAddrExt,
+    os::unix::net::{SocketAddr, UnixDatagram},
+    path::{Component, Path},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+const MAX_SLOTS: u8 = 8;
+/// Ceiling of the automatic heavy command slot count; the slots actually offered follow the
+/// host's available memory, cores and pressure at each admission.
+const DEFAULT_AUTO_MAX: u8 = 6;
+/// What one build or test suite is assumed to need beyond the heavy floor, and the cores it
+/// is assumed to use. Both are budgets for admission, not limits on the command.
+const COMMAND_SLOT_KIB: u64 = 2 * 1024 * 1024;
+const COMMAND_SLOT_CPUS: usize = 2;
+
+fn pressure_avg10(sample: &str, kind: &str) -> Option<f64> {
+    let mut fields = sample
+        .lines()
+        .map(str::split_whitespace)
+        .find_map(|mut fields| (fields.next()? == kind).then_some(fields))?;
+    fields
+        .find_map(|field| field.strip_prefix("avg10="))?
+        .parse::<f64>()
+        .ok()
+        .filter(|value| (0.0..=100.0).contains(value))
+}
+
+// Combine each level independently: an unlimited service may be throttled by
+// its own memory.high or by a parent shared with other active projects.
+fn cgroup_memory(stat: &str, root: &Path) -> Option<Memory> {
+    let relative = stat.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let relative = Path::new(relative);
+    if relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut group = root.join(relative);
+    if !group.is_dir() {
+        return None;
+    }
+    let mut memory = Memory::default();
+    loop {
+        if let Ok(pressure) = fs::read_to_string(group.join("memory.pressure")) {
+            memory.merge_pressure(&pressure);
+        }
+        let mut cap = None;
+        for name in ["memory.max", "memory.high"] {
+            let maximum = fs::read_to_string(group.join(name));
+            match maximum {
+                Ok(maximum) if maximum.trim() == "max" => {}
+                Ok(maximum) => {
+                    if let Ok(maximum) = maximum.trim().parse::<u64>() {
+                        cap = Some(cap.map_or(maximum, |earlier: u64| earlier.min(maximum)));
+                    } else {
+                        memory.limit_unreadable = true;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => memory.limit_unreadable = true,
+            }
+        }
+        if let Some(maximum) = cap {
+            let current = fs::read_to_string(group.join("memory.current"))
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok());
+            let inactive_file = fs::read_to_string(group.join("memory.stat"))
+                .ok()
+                .and_then(|stats| {
+                    stats
+                        .lines()
+                        .find_map(|line| line.strip_prefix("inactive_file "))
+                        .and_then(|bytes| bytes.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            if let Some(current) = current {
+                let kib = maximum.saturating_sub(current.saturating_sub(inactive_file)) / 1024;
+                memory.available_kib =
+                    Some(memory.available_kib.map_or(kib, |earlier| earlier.min(kib)));
+            } else {
+                memory.limit_unreadable = true;
+            }
+        }
+        if group == root {
+            break;
+        }
+        group.pop();
+    }
+    Some(memory)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Memory {
+    limit_unreadable: bool,
+    pressure_hold: bool,
+    some_avg10: Option<f64>,
+    available_kib: Option<u64>,
+    full_avg10: Option<f64>,
+}
+
+impl Memory {
+    fn merge_pressure(&mut self, text: &str) {
+        for (field, kind) in [
+            (&mut self.some_avg10, "some"),
+            (&mut self.full_avg10, "full"),
+        ] {
+            if let Some(value) = pressure_avg10(text, kind) {
+                *field = Some(field.map_or(value, |prior| value.max(prior)));
+            }
+        }
+    }
+
+    fn parse(meminfo: &str, pressure: &str) -> Self {
+        let kib = |key| {
+            let mut fields = meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix(key))?
+                .split_whitespace();
+            let value = fields.next()?.parse().ok()?;
+            (fields.next()? == "kB").then_some(value)
+        };
+        Self {
+            available_kib: kib("MemAvailable:"),
+            full_avg10: pressure_avg10(pressure, "full"),
+            some_avg10: pressure_avg10(pressure, "some"),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Host {
+    memory: Memory,
+    cpus: usize,
+    cpu_pressure: Option<f64>,
+}
+
+impl Host {
+    fn read() -> Self {
+        let mut memory = Memory::parse(
+            &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+            &fs::read_to_string("/proc/pressure/memory").unwrap_or_default(),
+        );
+        let cgroup = fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|stat| cgroup_memory(&stat, Path::new(CGROUP_ROOT)));
+        if let Some(group) = cgroup {
+            memory.full_avg10 = memory
+                .full_avg10
+                .into_iter()
+                .chain(group.full_avg10)
+                .reduce(f64::max);
+            memory.some_avg10 = memory
+                .some_avg10
+                .into_iter()
+                .chain(group.some_avg10)
+                .reduce(f64::max);
+        }
+        if let Some(remaining) = cgroup.and_then(|m| m.available_kib) {
+            memory.available_kib = Some(
+                memory
+                    .available_kib
+                    .map_or(remaining, |host| host.min(remaining)),
+            );
+        }
+        let mut host = Self {
+            memory,
+            ..Self::default()
+        };
+        if cgroup.is_some_and(|group| !group.limit_unreadable) {
+            // Linux available_parallelism considers CPU affinity and cgroup quotas.
+            host.cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            host.cpu_pressure = fs::read_to_string("/proc/pressure/cpu")
+                .ok()
+                .and_then(|sample| pressure_avg10(&sample, "some"));
+        }
+        host
+    }
+
+    fn sample() -> Self {
+        Self::sample_with_cache(true)
+    }
+
+    fn sample_engine() -> Self {
+        Self::sample_with_cache(false)
+    }
+
+    fn sample_with_cache(reuse: bool) -> Self {
+        static ADMISSION: Mutex<PressureAdmission> = Mutex::new(PressureAdmission::new());
+        let mut admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        if !reuse {
+            admission.cached = None;
+        }
+        admission.sample(Instant::now(), Limits::host(), Self::read)
+    }
+
+    fn parallel_slots(
+        self,
+        reserve_kib: u64,
+        per_slot_kib: u64,
+        cpus_per_slot: usize,
+        ceiling: u8,
+    ) -> usize {
+        if self.cpu_pressure.is_none_or(|value| value >= 25.0)
+            || self.memory.full_avg10.is_none_or(|value| value >= 1.0)
+        {
+            return 1;
+        }
+        let Some(available) = self.memory.available_kib else {
+            return 1;
+        };
+        let by_memory = (available.saturating_sub(reserve_kib) / per_slot_kib)
+            .clamp(1, ceiling.into()) as usize;
+        by_memory.min((self.cpus / cpus_per_slot).clamp(1, ceiling.into()))
+    }
+}
+
+impl Host {
+    /// Heavy command slots from what this host has now: available memory above the heavy
+    /// floor in [`COMMAND_SLOT_KIB`] units, cores in [`COMMAND_SLOT_CPUS`] units, never above
+    /// `ceiling`. A missing measurement leaves one slot. Sustained memory stalls collapse the
+    /// budget to one slot, except that stalls below 5% do not while 20 GiB is available
+    /// (the same relaxation as the launch gates). CPU pressure scales the budget down in
+    /// steps instead of dropping it to one: it halves from 25% and falls to one at 60%.
+    fn command_slots(self, reserve_kib: u64, ceiling: u8) -> u8 {
+        let (Some(available), Some(cpu), Some(stall)) = (
+            self.memory.available_kib,
+            self.cpu_pressure,
+            self.memory.full_avg10,
+        ) else {
+            return 1;
+        };
+        let ample = available >= AMPLE_KIB;
+        if stall >= if ample { 5.0 } else { 1.0 } {
+            return 1;
+        }
+        let ceiling = usize::from(ceiling).max(1);
+        let by_memory = (available.saturating_sub(reserve_kib) / COMMAND_SLOT_KIB) as usize;
+        let by_cpu = self.cpus / COMMAND_SLOT_CPUS;
+        let budget = by_memory.min(by_cpu).clamp(1, ceiling);
+        let scaled = if cpu >= 60.0 {
+            1
+        } else if cpu >= 25.0 {
+            budget.div_ceil(2)
+        } else {
+            budget
+        };
+        scaled.max(1) as u8
+    }
+}
+
+/// Shared by all launch paths and project stores in this service. PSI's avg10
+/// already reports sustained stalls; latch on entry, require a quiet window
+/// before reopening. Concurrent waiters reuse the same sample.
+struct PressureAdmission {
+    cached: Option<(Instant, Host)>,
+    held: bool,
+    quiet_since: Option<Instant>,
+}
+
+impl PressureAdmission {
+    const fn new() -> Self {
+        Self {
+            cached: None,
+            held: false,
+            quiet_since: None,
+        }
+    }
+
+    fn sample(&mut self, now: Instant, limits: Limits, read: impl FnOnce() -> Host) -> Host {
+        if let Some((at, host)) = self.cached {
+            if now.duration_since(at) < Duration::from_secs(1) {
+                return host;
+            }
+        }
+        let mut host = read();
+        let m = host.memory;
+        // Stalls with plenty of memory available come from swap-in of idle programs, not from a
+        // shortage new work would deepen: hold for stalls only when available memory is short.
+        let ample = m
+            .available_kib
+            .is_some_and(|kib| kib >= limits.heavy_kib.saturating_mul(4).max(AMPLE_KIB));
+        if (!ample
+            && (m.full_avg10.is_some_and(|p| p >= 5.0) || m.some_avg10.is_some_and(|p| p >= 20.0)))
+            || m.full_avg10.is_some_and(|p| p >= 25.0)
+            || m.available_kib.is_some_and(|kib| kib < limits.heavy_kib)
+        {
+            self.held = true;
+            self.quiet_since = None;
+        } else if self.held {
+            let quiet = (ample || m.full_avg10.is_none_or(|p| p < 1.0) && m.some_avg10.is_none_or(|p| p < 5.0))
+                && m.full_avg10.is_none_or(|p| p < 25.0)
+                && m.available_kib.is_none_or(|kib| kib >= limits.heavy_kib);
+            if quiet {
+                self.held = now.duration_since(*self.quiet_since.get_or_insert(now))
+                    < Duration::from_secs(10);
+            } else {
+                self.quiet_since = None;
+            }
+        }
+        host.memory.pressure_hold = self.held;
+        self.cached = Some((now, host));
+        host
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Work {
+    Engine,
+    /// Known low-footprint direct executables and read-only Git queries.
+    Light,
+    /// Interpreter scripts, shell wrappers and other programs that are not known to be a
+    /// build or a test suite. They keep the heavy memory floor but never take a heavy slot.
+    Standard,
+    /// Compilers, package-manager scripts, build tools and test runners.
+    Heavy,
+}
+
+/// Programs that never need more than a few megabytes and finish in moments.
+const LIGHT_PROGRAMS: &[&str] = &[
+    "rg", "grep", "egrep", "fgrep", "cat", "ls", "pwd", "printf", "echo", "true", "false", "test",
+    "[", "stat", "wc", "head", "tail", "sort", "uniq", "cut", "tr", "diff", "cmp", "sha256sum",
+    "sha1sum", "sha512sum", "md5sum", "b3sum", "basename", "dirname", "realpath", "readlink",
+    "which", "whoami", "date", "uname", "id", "env", "file", "jq", "find", "sed", "awk", "xxd",
+    "od", "less", "tree", "du", "df", "ps", "nproc", "free",
+];
+
+/// Compilers, build systems and test runners: the work that really needs memory and cores.
+const HEAVY_PROGRAMS: &[&str] = &[
+    "cargo", "rustc", "rustdoc", "clippy-driver", "cc", "gcc", "g++", "c++", "clang", "clang++",
+    "ld", "make", "gmake", "cmake", "ninja", "meson", "bazel", "gradle", "gradlew", "mvn", "ant",
+    "go", "tsc", "vite", "webpack", "rollup", "esbuild", "turbo", "nx", "next", "jest", "vitest",
+    "mocha", "playwright", "cypress", "pytest", "tox", "nox", "dotnet", "swift", "swiftc",
+    "flutter", "dart", "docker", "podman", "buildah", "blender", "slint-compiler", "tauri",
+    "wasm-pack", "trunk", "xcodebuild", "msbuild", "npm", "pnpm", "yarn", "npx", "bun", "bunx",
+    "deno", "pip", "pip3", "uv", "poetry", "gem", "bundle", "composer", "apt", "apt-get", "dpkg",
+];
+
+/// Git subcommands that only read the repository.
+const GIT_READ_ONLY: &[&str] = &[
+    "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file", "rev-list",
+    "describe", "blame", "grep", "merge-base", "check-ignore", "diff-tree", "diff-files",
+    "diff-index", "show-ref", "name-rev", "symbolic-ref", "var", "shortlog", "whatchanged",
+    "for-each-ref", "count-objects", "check-attr", "version",
+];
+
+/// npm-family subcommands that only print information.
+const PACKAGE_READ_ONLY: &[&str] = &[
+    "--version", "-v", "version", "help", "ls", "list", "config", "view", "info", "root", "prefix",
+    "bin", "whoami", "ping", "outdated", "audit", "pack", "explain", "why", "docs", "search",
+];
+
+fn program_name(token: &str) -> &str {
+    Path::new(token)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(token)
+}
+
+/// Strips wrappers that only prepare an environment or a limit for the real program.
+fn unwrap_command(argv: &[String]) -> &[String] {
+    let mut rest = argv;
+    for _ in 0..4 {
+        let Some(first) = rest.first() else { break };
+        let skip = match program_name(first) {
+            "env" => rest[1..]
+                .iter()
+                .position(|a| !(a.starts_with('-') || a.contains('=')))
+                .map(|i| i + 1),
+            "time" | "command" | "exec" | "nohup" | "ionice" | "nice" | "stdbuf" => rest[1..]
+                .iter()
+                .position(|a| !a.starts_with('-') && !a.chars().all(|c| c.is_ascii_digit()))
+                .map(|i| i + 1),
+            "timeout" => rest[1..]
+                .iter()
+                .position(|a| {
+                    !a.starts_with('-')
+                        && !a.starts_with(|c: char| c.is_ascii_digit())
+                })
+                .map(|i| i + 1),
+            _ => None,
+        };
+        match skip {
+            Some(index) => rest = &rest[index..],
+            None => break,
+        }
+    }
+    rest
+}
+
+/// The Git subcommand after global options (`-C <dir>`, `-c <k=v>` take a value).
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                args.next();
+            }
+            flag if flag.starts_with('-') => {}
+            name => return Some(name),
+        }
+    }
+    None
+}
+
+fn script_names_heavy_program(script: &str) -> bool {
+    script
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.')))
+        .any(|word| HEAVY_PROGRAMS.contains(&word))
+}
+
+impl Work {
+    /// Only real builds, compilers and test suites are heavy. Known low-footprint programs
+    /// are light and everything else is standard. An environment wrapper (`env`, `time`,
+    /// `timeout`, `nice`) is classified by the program it runs; a shell or interpreter
+    /// command string is heavy only when it names a heavy program. Arguments of other
+    /// programs are not parsed.
+    pub(super) fn command(argv: &[String]) -> Self {
+        let argv = unwrap_command(argv);
+        let Some(program) = argv.first().map(|p| program_name(p)) else {
+            return Self::Standard;
+        };
+        let sub = || {
+            argv[1..]
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(String::as_str)
+        };
+        match program {
+            "git" => match git_subcommand(&argv[1..]) {
+                Some(name) if GIT_READ_ONLY.contains(&name) => Self::Light,
+                Some("clone" | "gc" | "repack" | "fetch" | "pull" | "submodule" | "worktree"
+                    | "lfs") => Self::Heavy,
+                _ => Self::Standard,
+            },
+            "npm" | "pnpm" | "yarn" | "npx" | "bun" | "bunx" | "deno" | "pip" | "pip3" | "uv"
+            | "poetry" | "gem" | "bundle" | "composer" | "apt" | "apt-get" | "dpkg" => {
+                match sub() {
+                    Some(name) if PACKAGE_READ_ONLY.contains(&name) => Self::Light,
+                    None if argv[1..].iter().any(|a| PACKAGE_READ_ONLY.contains(&a.as_str())) => {
+                        Self::Light
+                    }
+                    _ => Self::Heavy,
+                }
+            }
+            "bash" | "sh" | "zsh" | "dash" => {
+                let script = argv[1..]
+                    .iter()
+                    .position(|a| a == "-c" || a == "-lc" || a == "-ic")
+                    .and_then(|i| argv.get(i + 2));
+                match script {
+                    Some(script) if script_names_heavy_program(script) => Self::Heavy,
+                    Some(_) => Self::Standard,
+                    // A script file is unknown content.
+                    None => Self::Standard,
+                }
+            }
+            "python" | "python3" | "node" | "ruby" | "perl" | "php" => {
+                if program.starts_with("python")
+                    && argv.windows(2).any(|w| {
+                        w[0] == "-m" && matches!(w[1].as_str(), "pytest" | "tox" | "nox" | "build")
+                    })
+                {
+                    Self::Heavy
+                } else {
+                    Self::Standard
+                }
+            }
+            name if LIGHT_PROGRAMS.contains(&name) => Self::Light,
+            name if HEAVY_PROGRAMS.contains(&name) => Self::Heavy,
+            _ => Self::Standard,
+        }
+    }
+}
+
+/// Available memory that counts as plenty whatever the stall figures say (20 GiB).
+const AMPLE_KIB: u64 = 20 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct Limits {
+    critical_kib: u64,
+    heavy_kib: u64,
+    slots: Option<u8>,
+    auto_max: u8,
+}
+
+impl Limits {
+    fn host() -> Self {
+        fn number(name: &str, min: u64, max: u64) -> Option<u64> {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|n| (min..=max).contains(n))
+        }
+        let critical = number("CORTEX_MEMORY_CRITICAL_MIB", 64, 1_048_576).unwrap_or(512);
+        let heavy = number("CORTEX_MEMORY_HEAVY_MIB", 64, 1_048_576).unwrap_or(1536);
+        Self {
+            critical_kib: critical * 1024,
+            heavy_kib: heavy.max(critical) * 1024,
+            slots: number("CORTEX_HEAVY_COMMAND_LIMIT", 1, MAX_SLOTS.into()).map(|n| n as u8),
+            auto_max: number("CORTEX_HEAVY_COMMAND_AUTO_MAX", 1, MAX_SLOTS.into())
+                .map_or(DEFAULT_AUTO_MAX, |n| n as u8),
+        }
+    }
+
+    fn pressure(self, sample: Memory, work: Work) -> Option<&'static str> {
+        let ample = sample
+            .available_kib
+            .is_some_and(|kib| kib >= self.heavy_kib.saturating_mul(4).max(AMPLE_KIB));
+        if sample.full_avg10.is_some_and(|avg| avg >= if ample { 25.0 } else { 10.0 })
+            || sample
+                .available_kib
+                .is_some_and(|available| available < self.critical_kib)
+        {
+            return Some("memory_critical");
+        }
+        if work != Work::Light && sample.pressure_hold {
+            return Some("memory_headroom");
+        }
+        let floor = match work {
+            Work::Light => self.critical_kib,
+            Work::Engine | Work::Standard | Work::Heavy => self.heavy_kib,
+        };
+        sample
+            .available_kib
+            .filter(|&available| available < floor)
+            .map(|_| "memory_headroom")
+    }
+
+    fn heavy_slots(self, host: Host) -> u8 {
+        self.slots
+            .unwrap_or_else(|| host.command_slots(self.heavy_kib, self.auto_max))
+    }
+}
+
+/// Budget for concurrent members of one queue-driven sprint.
+/// A missing pressure signal leaves a single admission slot. Active members
+/// keep running when the budget contracts.
+pub(super) fn sprint_task_limit() -> usize {
+    sprint_limit(Limits::host(), Host::sample())
+}
+
+fn sprint_limit(limits: Limits, host: Host) -> usize {
+    if limits.pressure(host.memory, Work::Engine).is_some() {
+        return 0;
+    }
+    const PER_TASK_KIB: u64 = 2 * 1024 * 1024;
+    host.parallel_slots(limits.heavy_kib, PER_TASK_KIB, 2, 4)
+}
+
+/// A Linux abstract socket is a kernel-owned lock, shared by Cortex processes
+/// for this UID without touching a project, channel, HOME, or lock file.
+/// The kernel releases it when the last descriptor closes.
+pub(super) struct Permit {
+    _slot: Option<UnixDatagram>,
+    launch: Option<Launch>,
+}
+
+fn bind_slot(namespace: &str, name: &str) -> CoreResult<Option<UnixDatagram>> {
+    let address = SocketAddr::from_abstract_name(format!("{namespace}.{name}"))?;
+    match UnixDatagram::bind_addr(&address) {
+        Ok(socket) => Ok(Some(socket)),
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn try_admit(
+    source: impl FnOnce() -> Host,
+    limits: Limits,
+    work: Work,
+    namespace: &str,
+) -> CoreResult<Result<Permit, &'static str>> {
+    // Serialize the measurement and start across services of this user.
+    // The next startup sees a fresh sample after the last engine handshake.
+    let slot = if work == Work::Engine {
+        let Some(slot) = bind_slot(namespace, "engine.0")? else {
+            return Ok(Err("engine_start_slot"));
+        };
+        Some(slot)
+    } else {
+        None
+    };
+    let sample = source();
+    if let Some(reason) = limits.pressure(sample.memory, work) {
+        return Ok(Err(reason));
+    }
+    if work == Work::Heavy {
+        let Some(_decision) = bind_slot(namespace, "command.admission")? else {
+            return Ok(Err("heavy_command_slot"));
+        };
+        // Count occupied slots across the entire range. A running command in
+        // a higher slot still counts after the dynamic budget contracts.
+        let mut active = 0;
+        let mut slot = None;
+        for index in 0..MAX_SLOTS {
+            match bind_slot(namespace, &format!("command.{index}"))? {
+                Some(candidate) if slot.is_none() => slot = Some(candidate),
+                Some(_) => {}
+                None => active += 1,
+            }
+        }
+        if active >= limits.heavy_slots(sample) {
+            return Ok(Err("heavy_command_slot"));
+        }
+        return Ok(Ok(Permit {
+            _slot: slot,
+            launch: None,
+        }));
+    }
+    Ok(Ok(Permit {
+        _slot: slot,
+        launch: None,
+    }))
+}
+
+/// Heavy slots in use and offered, read under the admission lock. `None` while another
+/// admission decision holds the lock.
+fn slot_usage(namespace: &str, limits: Limits, host: Host) -> Option<(usize, u8)> {
+    let _decision = bind_slot(namespace, "command.admission").ok()??;
+    let mut active = 0;
+    for index in 0..MAX_SLOTS {
+        match bind_slot(namespace, &format!("command.{index}")) {
+            Ok(Some(_)) => {}
+            _ => active += 1,
+        }
+    }
+    Some((active, limits.heavy_slots(host)))
+}
+
+/// A refused heavy admission names how many slots are held and offered, so the owner sees
+/// slot usage in the wait and in the time breakdown.
+fn slot_wait(code: &'static str, namespace: &str, limits: Limits) -> WaitReason {
+    if code != "heavy_command_slot" {
+        return code.into();
+    }
+    match slot_usage(namespace, limits, Host::sample()) {
+        Some((active, offered)) => {
+            let mut reason = WaitReason::new(
+                code,
+                format!("{active} of {offered} heavy command slots in use"),
+            );
+            reason.observations = json!({"slots_in_use":active,"slots_offered":offered});
+            reason
+        }
+        None => code.into(),
+    }
+}
+
+const SAMPLE_CYCLE: Duration = Duration::from_millis(250);
+const COMMAND_RECOVERY: Duration = Duration::from_secs(2);
+const COMMAND_ADMISSION_BOUND: Duration = Duration::from_secs(30);
+const STARTUP_RESERVE_KIB: u64 = 128 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Destination {
+    group: Option<String>,
+    configured_max: Option<u64>,
+}
+
+impl From<&crate::native_command_scope::Placement> for Destination {
+    fn from(placement: &crate::native_command_scope::Placement) -> Self {
+        Self {
+            group: placement.group.clone(),
+            configured_max: placement.configured_max(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HardLimit {
+    Missing,
+    Malformed,
+    Unbounded,
+    Finite { bytes: u64, current: Option<u64> },
+}
+
+impl HardLimit {
+    fn read(path: &Path) -> Self {
+        match fs::read_to_string(path.join("memory.max")) {
+            Ok(raw) if raw.trim() == "max" => Self::Unbounded,
+            Ok(raw) => raw
+                .trim()
+                .parse()
+                .map_or(Self::Malformed, |bytes| Self::Finite {
+                    bytes,
+                    current: fs::read_to_string(path.join("memory.current"))
+                        .ok()
+                        .and_then(|current| current.trim().parse().ok()),
+                }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Malformed,
+        }
+    }
+
+    fn known(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Finite {
+                bytes,
+                current: Some(current),
+            } => Some((bytes, current)),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Malformed => "malformed_or_unreadable",
+            Self::Unbounded => "unbounded",
+            Self::Finite { current: None, .. } => "current_unknown",
+            Self::Finite { .. } => "finite",
+        }
+    }
+}
+
+fn high_events(path: &Path) -> Option<u64> {
+    fs::read_to_string(path)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("high ")?.trim().parse().ok())
+}
+
+#[derive(Clone, Debug)]
+struct ControlGroup {
+    level: usize,
+    limit: HardLimit,
+    pressure: [Option<f64>; 2],
+    high: [Option<u64>; 2],
+}
+
+#[derive(Clone, Debug)]
+struct CommandSample {
+    host_headroom: Option<u64>,
+    host_pressure: [Option<f64>; 2],
+    groups: Vec<ControlGroup>,
+    configured_max: Option<u64>,
+}
+
+fn command_pressure(text: &str) -> [Option<f64>; 2] {
+    [pressure_avg10(text, "full"), pressure_avg10(text, "some")]
+}
+
+fn cgroup_relative(group: &str) -> Option<&Path> {
+    let relative = Path::new(group.strip_prefix('/')?);
+    relative
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        .then_some(relative)
+}
+
+fn command_sample(
+    root: &Path,
+    destination: &Destination,
+    meminfo: &str,
+    pressure: &str,
+) -> CommandSample {
+    let mut groups = Vec::new();
+    if let Some(path) = destination.group.as_deref().and_then(cgroup_relative) {
+        let mut dir = root.join(path);
+        let mut level = usize::from(destination.configured_max.is_some());
+        loop {
+            groups.push(ControlGroup {
+                level,
+                limit: HardLimit::read(&dir),
+                pressure: command_pressure(
+                    &fs::read_to_string(dir.join("memory.pressure")).unwrap_or_default(),
+                ),
+                high: ["memory.events.local", "memory.events"]
+                    .map(|file| high_events(&dir.join(file))),
+            });
+            if dir == root {
+                break;
+            }
+            dir.pop();
+            level += 1;
+        }
+    }
+    CommandSample {
+        host_headroom: Memory::parse(meminfo, pressure).available_kib,
+        host_pressure: command_pressure(pressure),
+        groups,
+        configured_max: destination.configured_max,
+    }
+}
+
+impl CommandSample {
+    fn read(destination: &Destination) -> Self {
+        command_sample(
+            Path::new(CGROUP_ROOT),
+            destination,
+            &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+            &fs::read_to_string("/proc/pressure/memory").unwrap_or_default(),
+        )
+    }
+
+    fn observations(&self, previous: Option<&Self>) -> Value {
+        let groups: Vec<_> = self
+            .groups
+            .iter()
+            .map(|g| {
+                let prior =
+                    previous.and_then(|sample| sample.groups.iter().find(|p| p.level == g.level));
+                let growth = |index: usize| {
+                    g.high[index]?
+                        .checked_sub(prior?.high[index]?)
+                        .filter(|delta| *delta > 0)
+                };
+                json!({"ancestor_depth":g.level,"hard_limit":g.limit.label(),
+                "high_local_delta":growth(0),"high_hierarchical_delta":growth(1)})
+            })
+            .collect();
+        json!({"host_mem_available_kib":self.host_headroom,
+            "configured_scope_max_bytes":self.configured_max,
+            "destination_or_ancestry_observed":!self.groups.is_empty(),"groups":groups})
+    }
+
+    fn pressures(&self) -> impl Iterator<Item = (Option<usize>, [Option<f64>; 2])> + '_ {
+        std::iter::once((None, self.host_pressure))
+            .chain(self.groups.iter().map(|g| (Some(g.level), g.pressure)))
+    }
+
+    fn reason(&self, limits: Limits, work: Work, startup_kib: u64) -> Option<WaitReason> {
+        let label = |depth: Option<usize>| match depth {
+            None => "host".to_owned(),
+            Some(0) => "destination cgroup".to_owned(),
+            Some(depth) => format!("cgroup ancestor {depth}"),
+        };
+        let thresholds = if work == Work::Light {
+            [10.0, 40.0]
+        } else {
+            [5.0, 20.0]
+        };
+        let pressure = self
+            .pressures()
+            .flat_map(|(depth, raw)| {
+                raw.into_iter().enumerate().filter_map(move |(kind, avg)| {
+                    let value = avg?;
+                    let threshold = thresholds[kind];
+                    (value >= threshold).then_some((depth, kind, value, threshold))
+                })
+            })
+            .max_by(|a, b| (a.2 / a.3).total_cmp(&(b.2 / b.3)));
+        if let Some((depth, kind, value, threshold)) = pressure {
+            let metric = ["full", "some"][kind];
+            return Some(WaitReason::new(
+                "memory_psi",
+                format!(
+                    "Memory PSI at {}: {metric} {value:.2}% ≥ {threshold:.0}%",
+                    label(depth),
+                ),
+            ));
+        }
+        let bounded = self
+            .groups
+            .iter()
+            .filter_map(|g| {
+                let (bytes, current) = g.limit.known()?;
+                Some((label(Some(g.level)), bytes, current))
+            })
+            .chain(
+                self.configured_max
+                    .map(|bytes| ("configured command scope".to_owned(), bytes, 0)),
+            );
+        let headroom = self
+            .host_headroom
+            .map(|kib| ("host".to_owned(), kib))
+            .into_iter()
+            .chain(
+                bounded
+                    .clone()
+                    .map(|(name, bytes, current)| (name, bytes.saturating_sub(current) / 1024)),
+            )
+            .min_by_key(|(_, kib)| *kib);
+        let floor = if work == Work::Light {
+            limits.critical_kib
+        } else {
+            limits.heavy_kib
+        };
+        let reserve = floor + startup_kib;
+        if let Some((name, kib)) = headroom.filter(|(_, kib)| *kib < reserve) {
+            return Some(WaitReason::new(
+                "memory_reserve",
+                format!(
+                    "Memory at {name}: {:.1} MiB available, {:.1} MiB reserve",
+                    kib as f64 / 1024.0,
+                    reserve as f64 / 1024.0,
+                ),
+            ));
+        }
+        if let Some((name, used)) = bounded
+            .filter(|(_, bytes, _)| *bytes > 0)
+            .map(|(name, bytes, current)| (name, current as f64 * 100.0 / bytes as f64))
+            .filter(|(_, used)| *used >= 95.0)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            return Some(WaitReason::new(
+                "memory_hard_limit",
+                format!("Memory at {name}: {used:.1}% of hard limit (95% launch threshold)",),
+            ));
+        }
+        None
+    }
+
+    fn quiet(&self) -> bool {
+        self.pressures().all(|(_, [full, some])| {
+            full.is_none_or(|value| value < 1.0) && some.is_none_or(|value| value < 5.0)
+        })
+    }
+}
+
+#[derive(Clone)]
+struct WaitReason {
+    code: &'static str,
+    detail: String,
+    observations: Value,
+}
+
+impl WaitReason {
+    fn new(code: &'static str, detail: String) -> Self {
+        Self {
+            code,
+            detail,
+            observations: Value::Null,
+        }
+    }
+}
+
+impl From<&'static str> for WaitReason {
+    fn from(code: &'static str) -> Self {
+        Self::new(code, code.into())
+    }
+}
+
+#[derive(Default)]
+struct Recovery {
+    last: Option<String>,
+    quiet_since: Option<Instant>,
+}
+
+impl Recovery {
+    fn evaluate(
+        &mut self,
+        now: Instant,
+        sample: &CommandSample,
+        limits: Limits,
+        work: Work,
+        reserved: u64,
+    ) -> Option<WaitReason> {
+        if let Some(reason) = sample.reason(limits, work, reserved) {
+            // A finishing startup reservation is not persistent memory pressure.
+            if reserved == 0 || sample.reason(limits, work, 0).is_some() {
+                self.last = Some(reason.detail.clone());
+                self.quiet_since = None;
+            }
+            return Some(reason);
+        }
+        if let Some(last) = &self.last {
+            let stable = if sample.quiet() {
+                now.duration_since(*self.quiet_since.get_or_insert(now)) >= COMMAND_RECOVERY
+            } else {
+                self.quiet_since = None;
+                false
+            };
+            if !stable {
+                return Some(WaitReason::new(
+                    "memory_recovering",
+                    format!("Waiting for stable memory readings (2 s); last measurement: {last}",),
+                ));
+            }
+        }
+        self.last = None;
+        self.quiet_since = None;
+        None
+    }
+}
+
+struct SampleCycle {
+    destination: Destination,
+    measured: Option<(Instant, CommandSample)>,
+    observations: Value,
+    recovery: [Recovery; 2],
+}
+
+impl SampleCycle {
+    fn new(destination: Destination) -> Self {
+        Self {
+            destination,
+            measured: None,
+            observations: Value::Null,
+            recovery: Default::default(),
+        }
+    }
+
+    fn measure(&mut self, now: Instant, fresh: bool, read: impl FnOnce() -> CommandSample) {
+        if fresh
+            || self
+                .measured
+                .as_ref()
+                .is_none_or(|(then, _)| now.duration_since(*then) >= SAMPLE_CYCLE)
+        {
+            let sample = read();
+            self.observations = sample.observations(self.measured.as_ref().map(|(_, old)| old));
+            self.measured = Some((now, sample));
+        }
+    }
+}
+
+fn with_cycle<T>(destination: &Destination, f: impl FnOnce(&mut SampleCycle) -> T) -> T {
+    // At most an inherited target and a scope parent per service. Actual scope leaves
+    // are short lived and are read without entering this cache.
+    static CYCLES: Mutex<[Option<SampleCycle>; 2]> = Mutex::new([None, None]);
+    let mut cycles = CYCLES.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = &mut cycles[usize::from(destination.configured_max.is_some())];
+    if entry
+        .as_ref()
+        .is_none_or(|entry| &entry.destination != destination)
+    {
+        *entry = Some(SampleCycle::new(destination.clone()));
+    }
+    f(entry.as_mut().unwrap())
+}
+
+struct Launch {
+    placement: crate::native_command_scope::Placement,
+    startup: Option<UnixDatagram>,
+}
+
+fn try_command_launch(
+    placement: &crate::native_command_scope::Placement,
+    limits: Limits,
+    work: Work,
+    namespace: &str,
+    cycle: &mut SampleCycle,
+    sample: impl FnOnce() -> CommandSample,
+) -> CoreResult<Result<Launch, WaitReason>> {
+    let slot = bind_slot(namespace, "command.launch")?;
+    if work != Work::Light && slot.is_none() {
+        return Ok(Err(WaitReason::new(
+            "command_launch_cycle",
+            "Waiting for a fresh memory sample after another launch (128 MiB startup reserve)"
+                .into(),
+        )));
+    }
+    let submitting_heavy = work != Work::Light;
+    let reserved = if submitting_heavy || slot.is_some() {
+        0
+    } else {
+        STARTUP_RESERVE_KIB
+    };
+    // A light command never holds the shared startup lease.
+    let startup = if submitting_heavy {
+        slot
+    } else {
+        drop(slot);
+        None
+    };
+    let now = Instant::now();
+    // Refresh on each new heavy cycle, even following another service process.
+    // Pressure retries and light reads share the periodic samples.
+    let index = usize::from(submitting_heavy);
+    cycle.measure(
+        now,
+        submitting_heavy && cycle.recovery[index].last.is_none(),
+        sample,
+    );
+    let sample = &cycle.measured.as_ref().unwrap().1;
+    if let Some(mut reason) = cycle.recovery[index].evaluate(now, sample, limits, work, reserved) {
+        reason.observations = cycle.observations.clone();
+        return Ok(Err(reason));
+    }
+    Ok(Ok(Launch {
+        placement: placement.clone(),
+        startup,
+    }))
+}
+
+impl Permit {
+    pub(super) fn placement(&self) -> Option<&crate::native_command_scope::Placement> {
+        self.launch.as_ref().map(|launch| &launch.placement)
+    }
+
+    pub(super) fn released(&mut self) {
+        let Some(launch) = self.launch.take() else {
+            return;
+        };
+        let Some(startup) = launch.startup else {
+            return;
+        };
+        let destination = Destination::from(&launch.placement);
+        // Keep only this short reservation after release, never a lifetime slot.
+        // On refusal before release the descriptor is dropped with the permit.
+        tokio::spawn(async move {
+            tokio::time::sleep(SAMPLE_CYCLE).await;
+            // The common parent now accounts for the command's usage. The next
+            // command also reads its exact destination before payload release.
+            with_cycle(&destination, |cycle| {
+                cycle.measure(Instant::now(), true, || CommandSample::read(&destination));
+            });
+            drop(startup);
+        });
+    }
+}
+
+struct Notice {
+    executor: Arc<StoreExecutor>,
+    task: String,
+    id: String,
+    ended: bool,
+}
+
+impl Notice {
+    fn end(&self) -> CoreResult<tokio::sync::oneshot::Receiver<CoreResult<()>>> {
+        let (task, id) = (self.task.clone(), self.id.clone());
+        self.executor.write(move |db| {
+            lifecycle::event_tx(
+                db,
+                &task,
+                "NATIVE_RESOURCE_WAIT_ENDED",
+                json!({"wait_id":id}),
+            )?;
+            Ok(())
+        })
+    }
+
+    async fn finish(mut self) -> CoreResult<()> {
+        receive(self.end()?).await?;
+        self.ended = true;
+        Ok(())
+    }
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        if !self.ended {
+            // Cancellation can drop the awaiting tool or turn. The update is
+            // queued on the owned writer; its receiver need not remain live.
+            let _ = self.end();
+        }
+    }
+}
+
+async fn receive<T>(receiver: tokio::sync::oneshot::Receiver<CoreResult<T>>) -> CoreResult<T> {
+    receiver
+        .await
+        .map_err(|_| CoreError::Refused("native_host_closed"))?
+}
+
+/// Environment variable that gives one process its own admission namespace. The slots are
+/// otherwise shared by every Cortex process of this user, which is the point for the
+/// service; a test process or an isolated service sets it so that its heavy commands never
+/// queue behind unrelated work on the host (host memory and pressure gates still apply).
+pub const NAMESPACE_ENV: &str = "CORTEX_RESOURCE_NAMESPACE";
+
+fn namespace_for(euid: u32, private: Option<&str>) -> String {
+    let namespace = format!("cortex.resource.v1.{euid}");
+    match private {
+        // Only plain name characters reach the abstract socket address.
+        Some(suffix)
+            if !suffix.is_empty()
+                && suffix.len() <= 64
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) =>
+        {
+            format!("{namespace}.{suffix}")
+        }
+        _ => namespace,
+    }
+}
+
+fn admission_namespace() -> String {
+    let namespace = namespace_for(
+        unsafe { libc::geteuid() },
+        std::env::var(NAMESPACE_ENV).ok().as_deref(),
+    );
+    // Unit tests still contend within the process, but not with other test
+    // binaries or the running service for this user.
+    #[cfg(test)]
+    let namespace = format!("{namespace}.test.{}", std::process::id());
+    namespace
+}
+
+/// One physical shared verifier consumes one heavy slot, regardless of how many
+/// independently authorized tasks are attached to it. Its last consumer owns
+/// cancellation; no single task can stop another consumer's check.
+pub(super) async fn shared_command(
+    mut cancel: tokio::sync::watch::Receiver<bool>,
+) -> CoreResult<Permit> {
+    let namespace = admission_namespace();
+    let limits = Limits::host();
+    loop {
+        if *cancel.borrow() {
+            return Err(CoreError::Refused("owner_stopped"));
+        }
+        let retry = match try_admit(Host::sample, limits, Work::Heavy, &namespace)? {
+            Ok(permit) => {
+                if *cancel.borrow() {
+                    return Err(CoreError::Refused("owner_stopped"));
+                }
+                return Ok(permit);
+            }
+            Err("heavy_command_slot") => Duration::from_millis(250),
+            Err(_) => Duration::from_secs(1),
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(retry) => {},
+            changed = cancel.changed() => { if changed.is_err() { return Err(CoreError::Refused("owner_stopped")); } }
+        }
+    }
+}
+
+/// How long starting a new budgeted verification slice waits for memory headroom
+/// before it starts anyway (`native_command_budget`). The wait uses the same host
+/// observations as launch admission (`Limits::pressure` for heavy work: PSI stalls, the
+/// quiet window after a stall and the available-memory floors), so a build is never
+/// piled onto a host that is already stalling. It is bounded so verification can never
+/// wait forever on a host that stays busy: the slice's own memory limit and the
+/// aggregate budget still protect the service after the bound.
+pub(crate) const SLICE_HEADROOM_WAIT: Duration = Duration::from_secs(30);
+
+/// Wait, bounded by [`SLICE_HEADROOM_WAIT`], while the host reports memory pressure for
+/// heavy work. `None` when no wait was needed; otherwise how long it waited and the last
+/// pressure reason seen (the wait also ends when the caller cancels).
+pub(crate) async fn slice_headroom(
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> Option<(Duration, &'static str)> {
+    headroom_wait(
+        Limits::host(),
+        Host::sample,
+        SLICE_HEADROOM_WAIT,
+        Duration::from_millis(500),
+        cancel,
+    )
+    .await
+}
+
+async fn headroom_wait(
+    limits: Limits,
+    source: impl Fn() -> Host,
+    bound: Duration,
+    poll: Duration,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> Option<(Duration, &'static str)> {
+    let started = Instant::now();
+    let mut reason = None;
+    loop {
+        match limits.pressure(source().memory, Work::Heavy) {
+            None => break,
+            Some(seen) => reason = Some(seen),
+        }
+        if *cancel.borrow() || started.elapsed() >= bound {
+            break;
+        }
+        tokio::time::sleep(poll).await;
+    }
+    reason.map(|reason| (started.elapsed(), reason))
+}
+
+/// Existing authority is rechecked while queued and immediately after admission.
+/// No receipt claims a payload started while it was waiting.
+pub(super) async fn admit<F>(
+    executor: &Arc<StoreExecutor>,
+    task: &str,
+    assignment: Option<&str>,
+    epoch: i64,
+    work: Work,
+    authorize: impl Fn() -> F,
+) -> CoreResult<Permit>
+where
+    F: Future<Output = CoreResult<()>> + Send,
+{
+    let namespace = admission_namespace();
+    let limits = Limits::host();
+    wait_for_admission(executor, task, assignment, epoch, authorize, || {
+        let source = if work == Work::Engine {
+            Host::sample_engine
+        } else {
+            Host::sample
+        };
+        try_admit(source, limits, work, &namespace)
+            .map(|admitted| admitted.map_err(|code| slot_wait(code, &namespace, limits)))
+    })
+    .await
+}
+
+pub(super) fn worker_memory_pressure() -> Option<&'static str> {
+    Limits::host().pressure(Host::sample().memory, Work::Engine)
+}
+
+#[cfg(test)]
+pub(super) fn fixture_worker_memory_pressure(available_kib: u64) -> Option<&'static str> {
+    Limits::host().pressure(
+        Memory {
+            available_kib: Some(available_kib),
+            ..Memory::default()
+        },
+        Work::Engine,
+    )
+}
+
+pub(super) async fn wait_for_worker_memory<F>(
+    executor: &Arc<StoreExecutor>,
+    task: &str,
+    assignment: &str,
+    epoch: i64,
+    authorize: impl Fn() -> F,
+    pressure: impl Fn() -> Option<&'static str>,
+) -> CoreResult<()>
+where
+    F: Future<Output = CoreResult<()>> + Send,
+{
+    wait_for_admission(executor, task, Some(assignment), epoch, authorize, || {
+        Ok(pressure().map_or(Ok(()), Err))
+    })
+    .await
+}
+
+async fn wait_for_admission<T, F, R>(
+    executor: &Arc<StoreExecutor>,
+    task: &str,
+    assignment: Option<&str>,
+    epoch: i64,
+    authorize: impl Fn() -> F,
+    try_launch: impl Fn() -> CoreResult<Result<T, R>>,
+) -> CoreResult<T>
+where
+    F: Future<Output = CoreResult<()>> + Send,
+    R: Into<WaitReason>,
+{
+    let mut notice: Option<(Notice, &'static str)> = None;
+    loop {
+        authorize().await?;
+        match try_launch()? {
+            Ok(permit) => {
+                if let Some((notice, _)) = notice.take() {
+                    notice.finish().await?;
+                }
+                authorize().await?;
+                return Ok(permit);
+            }
+            Err(reason) => {
+                let reason = reason.into();
+                let code = reason.code;
+                if notice.as_ref().is_none_or(|(_, last)| *last != code) {
+                    if let Some((notice, _)) = notice.take() {
+                        notice.finish().await?;
+                    }
+                    let id = crate::native_effects::identity()?;
+                    let wait = Notice {
+                        executor: executor.clone(),
+                        task: task.into(),
+                        id: id.clone(),
+                        ended: false,
+                    };
+                    let (task, assignment) = (task.to_owned(), assignment.map(str::to_owned));
+                    receive(executor.write(move |db| {
+                        let (_, revision) = lifecycle::domain::task_tx(db, &task)?;
+                        lifecycle::event_tx(
+                            db,
+                            &task,
+                            "NATIVE_RESOURCE_WAITING",
+                            json!({
+                                "wait_id":id, "assignment_ref":assignment, "owner_epoch":epoch,
+                                "revision":revision, "reason":code,
+                                "detail":(reason.detail != code).then_some(reason.detail),
+                                "measurements":reason.observations
+                            }),
+                        )?;
+                        Ok(())
+                    })?)
+                    .await?;
+                    notice = Some((wait, code));
+                }
+                let interval = if matches!(
+                    code,
+                    "heavy_command_slot"
+                        | "command_launch_cycle"
+                        | "memory_psi"
+                        | "memory_reserve"
+                        | "memory_hard_limit"
+                        | "memory_recovering"
+                ) {
+                    SAMPLE_CYCLE
+                } else {
+                    Duration::from_secs(1)
+                };
+                tokio::time::sleep(interval).await;
+            }
+        }
+    }
+}
+
+pub(super) async fn channel(
+    executor: &Arc<StoreExecutor>,
+    credential: &channels::Credential,
+    identity: &channels::Identity,
+    mode: &str,
+    work: Work,
+) -> CoreResult<Permit> {
+    admit(
+        executor,
+        &identity.task,
+        identity.assignment.as_deref(),
+        identity.epoch,
+        work,
+        || async {
+            let (c, mode) = (credential.clone(), mode.to_owned());
+            receive(executor.read(move |db| {
+                let active = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+                if cortex_core::access::current(db, &active.task)? != mode {
+                    return Err(CoreError::Refused("channel_or_access_changed"));
+                }
+                Ok(())
+            })?)
+            .await
+        },
+    )
+    .await
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct CommandFence {
+    identity: channels::Identity,
+    mode: String,
+    revision: i64,
+    scopes: Vec<String>,
+    denials: Vec<String>,
+}
+
+impl CommandFence {
+    fn read(db: &rusqlite::Connection, credential: &channels::Credential) -> CoreResult<Self> {
+        use rusqlite::OptionalExtension;
+        let identity =
+            channels::authenticate(db, &credential.channel_id, credential.secret(), true)?;
+        let task = &identity.task;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT scope_json FROM runtime_nodes WHERE task_id=? AND assignment_ref=?",
+                (task, &identity.assignment),
+                |row| row.get(0),
+            )
+            .optional()?;
+        let scopes = cortex_core::scheduler::policy::effective_scope_tx(
+            db,
+            task,
+            identity.assignment.as_deref(),
+            raw.as_deref().unwrap_or("[]"),
+        )?;
+        let mode = cortex_core::access::current(db, task)?;
+        let (_, revision) = lifecycle::domain::task_tx(db, task)?;
+        let denials = crate::native_commands::denials(db, task)?;
+        Ok(Self {
+            identity,
+            mode,
+            revision,
+            scopes,
+            denials,
+        })
+    }
+
+    pub(super) async fn capture(
+        executor: &StoreExecutor,
+        credential: &channels::Credential,
+        expected: &channels::Identity,
+        mode: &str,
+    ) -> CoreResult<Self> {
+        let c = credential.clone();
+        let fence = receive(executor.read(move |db| Self::read(db, &c))?).await?;
+        if fence.identity != *expected || fence.mode != mode {
+            return Err(CoreError::Refused("channel_or_access_changed"));
+        }
+        Ok(fence)
+    }
+
+    pub(super) fn check_tx(
+        &self,
+        db: &rusqlite::Connection,
+        credential: &channels::Credential,
+    ) -> CoreResult<()> {
+        if Self::read(db, credential)? != *self {
+            return Err(CoreError::Refused("channel_or_access_changed"));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check(
+        &self,
+        executor: &StoreExecutor,
+        credential: &channels::Credential,
+    ) -> CoreResult<()> {
+        let (fence, c) = (self.clone(), credential.clone());
+        receive(executor.read(move |db| fence.check_tx(db, &c))?).await
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static COMMAND_NAMESPACE_FIXTURE: String;
+}
+
+#[cfg(test)]
+pub(super) fn hold_command_cycle_for_test(namespace: &str) -> UnixDatagram {
+    bind_slot(namespace, "command.launch").unwrap().unwrap()
+}
+
+/// The broker signal is command-local and remains bound to the same request
+/// while the outside route performs the original request in its monitor.
+pub(super) fn check_wire_launch(
+    request: Option<&cortex_engine::broker::CommandRequest>,
+) -> CoreResult<()> {
+    match request.and_then(cortex_engine::broker::CommandRequest::refusal) {
+        Some(code) => Err(CoreError::Refused(code)),
+        None => Ok(()),
+    }
+}
+
+async fn wait_wire_launch_closed(
+    request: Option<cortex_engine::broker::CommandRequest>,
+) -> &'static str {
+    match request {
+        Some(request) => request.wait_until_closed().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_cancellation(mut cancel: Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(cancel) = &mut cancel {
+        if cancel.wait_for(|pending| *pending).await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+pub(super) async fn command_channel<F>(
+    executor: &Arc<StoreExecutor>,
+    identity: &channels::Identity,
+    argv: &[String],
+    placement: &crate::native_command_scope::Placement,
+    payload_pid: Option<u32>,
+    wire_cancel: Option<cortex_engine::broker::CommandRequest>,
+    owner_cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    authorize: impl Fn() -> F,
+) -> CoreResult<Permit>
+where
+    F: Future<Output = CoreResult<()>> + Send,
+{
+    let namespace = admission_namespace();
+    let limits = Limits::host();
+    #[cfg(test)]
+    let namespace = COMMAND_NAMESPACE_FIXTURE
+        .try_with(Clone::clone)
+        .unwrap_or(namespace);
+    let work = Work::command(argv);
+    let planned = Destination::from(placement);
+    let destination = payload_pid
+        .and_then(crate::native_command_scope::observed_group)
+        .filter(|group| cgroup_relative(group).is_some())
+        .map_or_else(
+            || planned.clone(),
+            |group| Destination {
+                group: Some(group),
+                configured_max: None,
+            },
+        );
+    let local = Mutex::new(SampleCycle::new(destination.clone()));
+    let waiting = wait_for_admission(
+        executor,
+        &identity.task,
+        identity.assignment.as_deref(),
+        identity.epoch,
+        authorize,
+        || {
+            let decide = |cycle: &mut SampleCycle| {
+                try_command_launch(placement, limits, work, &namespace, cycle, || {
+                    CommandSample::read(&destination)
+                })
+                .map(|result| {
+                    result.map(|mut launch| {
+                        if payload_pid.is_none() {
+                            // This first gate allows supervisor preparation, not payload
+                            // release. Slow preparation cannot hold the startup lease.
+                            launch.startup.take();
+                        }
+                        Permit {
+                            _slot: None,
+                            launch: Some(launch),
+                        }
+                    })
+                })
+            };
+            if destination == planned {
+                with_cycle(&destination, decide)
+            } else {
+                decide(&mut local.lock().unwrap_or_else(|e| e.into_inner()))
+            }
+        },
+    );
+    tokio::select! {
+        biased;
+        code = wait_wire_launch_closed(wire_cancel) => Err(CoreError::Refused(code)),
+        _ = wait_cancellation(owner_cancel) => Err(CoreError::Refused("owner_stopped")),
+        result = tokio::time::timeout(COMMAND_ADMISSION_BOUND, waiting) => {
+            result.map_err(|_| CoreError::Refused("command_admission_timeout"))?
+        },
+    }
+}
+
+pub(super) async fn launch_authority(
+    executor: &Arc<StoreExecutor>,
+    task: &str,
+    owner: &ownership::OwnerEpoch,
+    credential: &channels::Credential,
+) -> CoreResult<()> {
+    let (task, owner, c) = (task.to_owned(), owner.clone(), credential.clone());
+    receive(executor.write(move |db| {
+        ownership::check_tx(db, &task, &owner)?;
+        channels::authenticate(db, &c.channel_id, c.secret(), false)?;
+        Ok(())
+    })?)
+    .await
+}
+
+/// A short background fetch shares one permit across projects and never queues.
+/// Keep enough headroom to unpack incoming objects even when a build is active.
+fn try_background_fetch(host: Host, limits: Limits, namespace: &str) -> CoreResult<Option<Permit>> {
+    if limits.pressure(host.memory, Work::Heavy).is_some()
+        || host.memory.full_avg10.is_some_and(|avg| avg >= 1.0)
+        || host.cpu_pressure.is_some_and(|avg| avg >= 25.0)
+    {
+        return Ok(None);
+    }
+    Ok(bind_slot(namespace, "git.fetch")?.map(|slot| Permit {
+        _slot: Some(slot),
+        launch: None,
+    }))
+}
+
+pub(super) fn background_fetch() -> Option<Permit> {
+    try_background_fetch(Host::sample(), Limits::host(), &admission_namespace())
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+pub(super) fn background_fetch_for_test() -> Permit {
+    let namespace = format!(
+        "cortex.test.{}.{}",
+        std::process::id(),
+        crate::native_effects::identity().unwrap()
+    );
+    try_background_fetch(
+        Host {
+            memory: Memory {
+                available_kib: Some(12 * 1024 * 1024),
+                full_avg10: Some(0.0),
+                ..Memory::default()
+            },
+            cpus: 8,
+            cpu_pressure: Some(0.0),
+        },
+        Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
+        },
+        &namespace,
+    )
+    .expect("test background-fetch admission must be available")
+    .expect("test background-fetch slot must be available")
+}
+
+pub(super) fn auxiliary_engine() -> Result<Permit, &'static str> {
+    let namespace = admission_namespace();
+    try_admit(
+        Host::sample_engine,
+        Limits::host(),
+        Work::Engine,
+        &namespace,
+    )
+    .map_err(|_| "resource_admission_unavailable")?
+    .map_err(|reason| {
+        if reason == "engine_start_slot" {
+            "engine_start_busy"
+        } else {
+            "waiting_for_memory"
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engine_start_slot_is_acquired_before_sampling_resource_headroom() {
+        let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let start = || {
+            try_admit(
+                || sample(16, 0.0, 16, Some(0.0)),
+                limits,
+                Work::Engine,
+                &namespace,
+            )
+            .unwrap()
+        };
+        let startup = start().ok().unwrap();
+        assert!(matches!(
+            try_admit(
+                || panic!("a competing startup sampled before acquiring the lock"),
+                limits,
+                Work::Engine,
+                &namespace,
+            )
+            .unwrap(),
+            Err("engine_start_slot")
+        ));
+        drop(startup);
+        assert!(matches!(
+            try_admit(
+                || sample(1, 0.0, 16, Some(0.0)),
+                limits,
+                Work::Engine,
+                &namespace,
+            )
+            .unwrap(),
+            Err("memory_headroom")
+        ));
+        assert!(start().is_ok());
+    }
+
+    #[tokio::test]
+    async fn sleeping_monitor_does_not_hold_command_launch_admission() {
+        let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+        let placement = crate::native_command_scope::Placement::select(false);
+        let destination = Destination::from(&placement);
+        let mut cycle = SampleCycle::new(destination.clone());
+        let sample = || {
+            command_sample(
+                Path::new(CGROUP_ROOT),
+                &Destination {
+                    group: None,
+                    configured_max: None,
+                },
+                "MemAvailable: 19398656 kB\nCached: 18000000 kB\n",
+                "some avg10=0.00\nfull avg10=0.00\n",
+            )
+        };
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: 4,
+        };
+        let monitor = ["sh", "-c", "# docker monitor\nexec sleep 30"].map(str::to_owned);
+        let mut admit =
+            |work| try_command_launch(&placement, limits, work, &namespace, &mut cycle, sample);
+        let search = ["rg", "-n", "MemoryHigh", "scripts/build-dev-deb.sh"].map(str::to_owned);
+        let launch = admit(Work::command(&monitor)).unwrap().ok().unwrap();
+        let mut permit = Permit {
+            _slot: None,
+            launch: Some(launch),
+        };
+        let mut child = tokio::process::Command::new(&monitor[0])
+            .args(&monitor[1..])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            admit(Work::Heavy).unwrap().err().unwrap().code,
+            "command_launch_cycle"
+        );
+        assert!(
+            admit(Work::command(&search)).unwrap().is_ok(),
+            "direct rg on a shell file waited behind the sleeping monitor"
+        );
+        permit.released();
+        let second = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(launch) = admit(Work::Heavy).unwrap() {
+                    break launch;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("admission resumes after sampling while the monitor still sleeps");
+        assert!(child.try_wait().unwrap().is_none());
+        // A refusal after admission but before release drops the reservation
+        // immediately, without a payload or a startup window.
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if admit(Work::Heavy).unwrap().is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a refused launch must release its startup lease");
+        assert_eq!(
+            cycle.measured.as_ref().unwrap().1.host_headroom,
+            Some(19398656)
+        );
+        child.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_memory_admission_queues_and_resumes_without_a_start_event() {
+        let identity = crate::native_effects::identity().unwrap();
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert!(crate::hermetic::is_private_home(&home));
+        let limits = Limits {
+            critical_kib: 512,
+            heavy_kib: 1024,
+            slots: Some(1),
+            auto_max: 4,
+        };
+        let namespace = format!("cortex.test.{identity}");
+        let start = Instant::now();
+        let mut gate = PressureAdmission::new();
+        // Virtual timestamps advance only at explicit observations. Both
+        // real store queues consult this service-wide capacity sample.
+        let host = Arc::new(Mutex::new(
+            gate.sample(start, limits, || sample(16, 7.0, 16, Some(0.0))),
+        ));
+        let mut queued = Vec::new();
+        for (project, work) in [("alpha", Work::Engine), ("beta", Work::Heavy)] {
+            let root = home.join(format!("resource-{identity}-{project}"));
+            std::fs::create_dir(&root).unwrap();
+            let executor = tokio::task::spawn_blocking(move || {
+                Arc::new(StoreExecutor::open(crate::native_runtime::key(&root).unwrap()).unwrap())
+            })
+            .await
+            .unwrap();
+            let owner = receive(
+                executor
+                    .publication(|store| {
+                        lifecycle::TaskMachine::new(store).create("t", "Capacity", "owner")
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let (store, host, namespace) = (executor.clone(), host.clone(), namespace.clone());
+            let launch = tokio::spawn(async move {
+                wait_for_admission(
+                    &store,
+                    "t",
+                    None,
+                    owner.epoch,
+                    || async { Ok(()) },
+                    || try_admit(|| *host.lock().unwrap(), limits, work, &namespace),
+                )
+                .await
+            });
+            queued.push((executor, launch));
+        }
+        for (store, launch) in &queued {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let waiting = receive(store.read(|db| Ok(db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='NATIVE_RESOURCE_WAITING'",
+                        [],|row| row.get::<_,i64>(0))?)).unwrap()).await.unwrap();
+                    if waiting == 1 {break;}
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.unwrap();
+            assert!(!launch.is_finished());
+        }
+        let quiet = || sample(16, 0.0, 16, Some(0.0));
+        *host.lock().unwrap() = gate.sample(start + Duration::from_secs(1), limits, quiet);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(queued.iter().all(|(_, launch)| !launch.is_finished()));
+        *host.lock().unwrap() = gate.sample(start + Duration::from_secs(11), limits, quiet);
+        for (store, launch) in queued {
+            let _permit = tokio::time::timeout(Duration::from_secs(8), launch)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let counts = receive(store.read(|db| Ok(db.query_row(
+                "SELECT count(*) FILTER (WHERE type='NATIVE_RESOURCE_WAITING'),
+                 count(*) FILTER (WHERE type='NATIVE_RESOURCE_WAIT_ENDED'),count(*) FILTER (WHERE type='NATIVE_COMMAND_STARTED')
+                 FROM runtime_events WHERE task_id='t'", [],|row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,i64>(2)?)))?)).unwrap()).await.unwrap();
+            assert_eq!(counts, (1, 1, 0));
+        }
+    }
+
+    #[test]
+    fn isolated_sprint_budget_counts_cpu_memory_and_pressure() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        assert_eq!(sprint_limit(limits, sample(16, 0.0, 16, Some(0.0))), 4);
+        assert_eq!(sprint_limit(limits, sample(16, 0.0, 4, Some(0.0))), 2);
+        assert_eq!(sprint_limit(limits, sample(5, 0.0, 16, Some(0.0))), 1);
+        assert_eq!(sprint_limit(limits, sample(16, 1.0, 16, Some(0.0))), 1);
+        assert_eq!(sprint_limit(limits, sample(16, 0.0, 16, Some(30.0))), 1);
+        assert_eq!(sprint_limit(limits, sample(16, 0.0, 16, None)), 1);
+        assert_eq!(sprint_limit(limits, sample(1, 0.0, 16, Some(0.0))), 0);
+    }
+
+    fn sample(gib: u64, full_avg10: f64, cpus: usize, cpu_pressure: Option<f64>) -> Host {
+        Host {
+            memory: Memory {
+                available_kib: Some(gib * 1024 * 1024),
+                full_avg10: Some(full_avg10),
+                ..Memory::default()
+            },
+            cpus,
+            cpu_pressure,
+        }
+    }
+
+    #[test]
+    fn heavy_slot_budget_follows_headroom_pressure_and_explicit_limit() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        // Memory above the heavy floor in 2 GiB units, cores in pairs, the auto ceiling.
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(0.0))), 6);
+        assert_eq!(limits.heavy_slots(sample(16, 0.0, 8, Some(0.0))), 4);
+        assert_eq!(limits.heavy_slots(sample(9, 0.0, 32, Some(0.0))), 3);
+        assert_eq!(limits.heavy_slots(sample(2, 0.0, 32, Some(0.0))), 1);
+        // This host: 16 cores, about 18 GiB available.
+        assert_eq!(limits.heavy_slots(sample(18, 0.0, 16, Some(3.0))), 6);
+        // Memory stalls: any sustained stall closes the budget unless 20 GiB is available,
+        // where only a stall of 5% does.
+        assert_eq!(limits.heavy_slots(sample(16, 1.0, 16, Some(0.0))), 1);
+        assert_eq!(limits.heavy_slots(sample(64, 1.0, 32, Some(0.0))), 6);
+        assert_eq!(limits.heavy_slots(sample(64, 5.0, 32, Some(0.0))), 1);
+        // CPU pressure halves the budget from 25% and leaves one from 60%.
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(24.9))), 6);
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(25.0))), 3);
+        assert_eq!(limits.heavy_slots(sample(16, 0.0, 6, Some(30.0))), 2);
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(60.0))), 1);
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, None)), 1);
+        assert_eq!(limits.heavy_slots(Host::default()), 1);
+        assert_eq!(
+            Limits {
+                slots: Some(7),
+                ..limits
+            }
+            .heavy_slots(Host::default()),
+            7
+        );
+    }
+
+    #[test]
+    fn raised_auto_ceiling_still_tracks_resources_and_leaves_sprint_limit_unchanged() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: 8,
+        };
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(0.0))), 8);
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 10, Some(0.0))), 5);
+        assert_eq!(limits.heavy_slots(sample(12, 0.0, 32, Some(0.0))), 5);
+        assert_eq!(limits.heavy_slots(sample(64, 5.0, 32, Some(0.0))), 1);
+        assert_eq!(sprint_limit(limits, sample(64, 0.0, 32, Some(0.0))), 4);
+    }
+
+    #[test]
+    fn background_fetch_can_overlap_a_build_but_yields_to_another_fetch_or_host_pressure() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let namespace = format!(
+            "cortex.test.{}.{}",
+            std::process::id(),
+            crate::native_effects::identity().unwrap()
+        );
+        let quiet = || sample(12, 0.0, 8, Some(0.0));
+        let build = try_admit(quiet, limits, Work::Heavy, &namespace)
+            .unwrap()
+            .ok()
+            .unwrap();
+        let fetch = try_background_fetch(quiet(), limits, &namespace)
+            .unwrap()
+            .unwrap();
+        assert!(try_background_fetch(quiet(), limits, &namespace)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            try_admit(quiet, limits, Work::Heavy, &namespace)
+                .unwrap()
+                .err(),
+            Some("heavy_command_slot")
+        );
+        drop(fetch);
+        assert!(
+            eventually(|| try_background_fetch(quiet(), limits, &namespace).unwrap()).is_some()
+        );
+        drop(build);
+        for host in [
+            sample(1, 0.0, 8, Some(0.0)),
+            sample(12, 1.0, 8, Some(0.0)),
+            sample(12, 0.0, 8, Some(25.0)),
+        ] {
+            assert!(try_background_fetch(host, limits, &namespace)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn heavy_commands_share_capacity_across_budget_contraction() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let namespace = format!(
+            "cortex.test.{}.{}",
+            std::process::id(),
+            crate::native_effects::identity().unwrap()
+        );
+        // Four cores offer two slots; 3 GiB available above the floor offers one.
+        let ample = || sample(16, 0.0, 4, Some(0.0));
+        let constrained = || sample(3, 0.0, 4, Some(0.0));
+        let acquire =
+            |sample: fn() -> Host| try_admit(sample, limits, Work::Heavy, &namespace).unwrap();
+        let first = acquire(ample).ok().unwrap();
+        let second = acquire(ample).ok().unwrap();
+        assert_eq!(acquire(ample).err(), Some("heavy_command_slot"));
+        drop(first);
+        assert_eq!(acquire(constrained).err(), Some("heavy_command_slot"));
+        drop(second);
+        assert!(eventually(|| acquire(constrained).ok()).is_some());
+    }
+
+    #[test]
+    fn mixed_project_launches_wait_through_pressure_and_share_recovery() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: 4,
+        };
+        let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+        let start = Instant::now();
+        let mut admission = PressureAdmission::new();
+        let mut observe = |second: u64, full, some| {
+            admission.sample(start + Duration::from_secs(second), limits, || {
+                let mut h = sample(16, full, 16, Some(0.0));
+                h.memory.some_avg10 = Some(some);
+                h
+            })
+        };
+        let admit = |host, work| try_admit(|| host, limits, work, &namespace).unwrap();
+        let running = admit(observe(0, 0.0, 0.0), Work::Heavy).unwrap();
+        let pressured = observe(1, 0.5, 23.0);
+        assert!(admit(pressured, Work::Light).is_ok());
+        for (second, full, some) in [
+            (1, 0.0, 0.0),
+            (2, 0.0, 0.0),
+            (8, 1.1, 0.0),
+            (9, 0.0, 0.0),
+            (18, 0.0, 0.0),
+        ] {
+            let host = observe(second, full, some);
+            for work in [Work::Heavy, Work::Engine] {
+                assert!(matches!(admit(host, work), Err("memory_headroom")));
+            }
+            assert_eq!(sprint_limit(limits, host), 0);
+        }
+        let healthy = observe(19, 0.0, 0.0);
+        assert!(admit(healthy, Work::Engine).is_ok());
+        assert!(matches!(
+            admit(healthy, Work::Heavy),
+            Err("heavy_command_slot")
+        ));
+        assert!(sprint_limit(limits, healthy) > 0);
+        drop(running);
+        assert!(eventually(|| admit(healthy, Work::Heavy).ok()).is_some());
+        assert!(matches!(
+            admit(observe(20, 11.0, 12.0), Work::Light),
+            Err("memory_critical")
+        ));
+    }
+
+    #[test]
+    fn cgroup_memory_uses_the_tightest_ancestor_and_reclaimable_cache() {
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let identity = crate::native_effects::identity().unwrap();
+        let fixture = Fixture(std::env::temp_dir().join(format!("cortex-cgroup-{identity}")));
+        let root = &fixture.0;
+        fs::create_dir_all(root.join("parent/child")).unwrap();
+        fs::write(root.join("memory.max"), 8192.to_string()).unwrap();
+        fs::write(root.join("memory.current"), 4096.to_string()).unwrap();
+        fs::write(root.join("parent/memory.max"), 8192.to_string()).unwrap();
+        fs::write(root.join("parent/memory.current"), 7168.to_string()).unwrap();
+        fs::write(root.join("parent/memory.stat"), "inactive_file 1024\n").unwrap();
+        fs::write(root.join("parent/child/memory.max"), "max\n").unwrap();
+        assert_eq!(
+            cgroup_memory("0::/parent/child\n", root).map(|m| m.available_kib),
+            Some(Some(2))
+        );
+        assert_eq!(
+            cgroup_memory("0::/\n", root).map(|m| m.available_kib),
+            Some(Some(4))
+        );
+        fs::write(root.join("parent/memory.high"), "7168").unwrap();
+        fs::write(
+            root.join("parent/memory.pressure"),
+            "full avg10=6.25
+some avg10=12.0
+",
+        )
+        .unwrap();
+        fs::write(
+            root.join("parent/child/memory.pressure"),
+            "full avg10=1.0
+some avg10=24.0
+",
+        )
+        .unwrap();
+        let observed = cgroup_memory(
+            "0::/parent/child
+",
+            root,
+        )
+        .unwrap();
+        assert_eq!(observed.available_kib, Some(1));
+        assert_eq!(observed.full_avg10, Some(6.25));
+        assert_eq!(observed.some_avg10, Some(24.0));
+        fs::write(root.join("parent/child/memory.max"), "unreadable").unwrap();
+        let partial = cgroup_memory("0::/parent/child\n", root).unwrap();
+        assert!(partial.limit_unreadable);
+        assert_eq!(partial.full_avg10, Some(6.25));
+        assert_eq!(partial.available_kib, Some(1));
+        assert_eq!(
+            cgroup_memory("0::/absent\n", root).map(|m| m.available_kib),
+            None
+        );
+        assert_eq!(
+            cgroup_memory("0::/parent/../child\n", root).map(|m| m.available_kib),
+            None
+        );
+    }
+
+    #[test]
+    fn command_admission_uses_actual_hard_limits_and_pressure_with_hysteresis() {
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(std::env::temp_dir().join(format!(
+            "cortex-launch-cgroup-{}",
+            crate::native_effects::identity().unwrap()
+        )));
+        let root = &fixture.0;
+        fs::create_dir_all(root.join("app/command.scope")).unwrap();
+        fs::create_dir_all(root.join("app/service")).unwrap();
+        let write = |path, text| fs::write(root.join(path), text).unwrap();
+        let mib = |mib: u64| mib * 1024 * 1024;
+        let put_bytes =
+            |path: &str, count| fs::write(root.join(path), mib(count).to_string()).unwrap();
+        put_bytes("app/memory.max", 8192);
+        put_bytes("app/memory.current", 2000);
+        put_bytes("app/memory.high", 1024);
+        put_bytes("app/memory.stat", 1024);
+        write("app/memory.events.local", "high 20\n");
+        write("app/memory.events", "high 100\n");
+        write("app/command.scope/memory.max", "max\n");
+        write(
+            "app/service/memory.pressure",
+            "some avg10=97.50\nfull avg10=90.00\n",
+        );
+        put_bytes("app/service/memory.max", 256);
+        put_bytes("app/service/memory.current", 256);
+        let host = "MemAvailable: 19398656 kB\nCached: 18000000 kB\n";
+        let psi = "some avg10=0.00\nfull avg10=0.00\n";
+        let planned = Destination {
+            group: Some("/app".into()),
+            configured_max: Some(mib(6144)),
+        };
+        let observed = Destination {
+            group: Some("/app/command.scope".into()),
+            configured_max: None,
+        };
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: 4,
+        };
+        assert!(command_sample(root, &planned, host, psi)
+            .reason(limits, Work::Heavy, 0)
+            .is_none());
+        let earlier = command_sample(root, &observed, host, psi);
+        assert!(earlier.reason(limits, Work::Heavy, 0).is_none());
+        assert_eq!(earlier.groups[0].limit, HardLimit::Unbounded);
+        assert_eq!(earlier.groups[2].limit, HardLimit::Missing);
+
+        // These are post-growth observations of a shared ancestor, not a workload count.
+        put_bytes("app/memory.current", 7292);
+        write("app/memory.stat", "inactive_file 5000000000\n");
+        write("app/memory.events.local", "high 23\n");
+        write("app/memory.events", "high 110\n");
+        let later = command_sample(root, &observed, host, psi);
+        let mut recovery = Recovery::default();
+        let t = Instant::now();
+        let reason = recovery
+            .evaluate(t, &later, limits, Work::Heavy, 0)
+            .unwrap();
+        assert_eq!(reason.code, "memory_reserve");
+        assert_eq!(
+            reason.detail,
+            "Memory at cgroup ancestor 1: 900.0 MiB available, 1536.0 MiB reserve"
+        );
+        assert_eq!(
+            later.observations(Some(&earlier))["groups"][1]["high_local_delta"],
+            3
+        );
+        assert_eq!(
+            later.observations(Some(&earlier))["groups"][1]["high_hierarchical_delta"],
+            10
+        );
+        assert!(later
+            .reason(limits, Work::Light, STARTUP_RESERVE_KIB)
+            .is_none());
+
+        // Host memory and the other healthy observations remain usable with malformed telemetry.
+        write("app/command.scope/memory.max", "corrupt\n");
+        write(
+            "app/command.scope/memory.pressure",
+            "full avg10=NaN\nsome avg10=invalid\n",
+        );
+        let malformed = command_sample(root, &observed, "MemAvailable: NaN kB\n", "");
+        assert_eq!(malformed.host_headroom, None);
+        assert_eq!(malformed.groups[0].limit, HardLimit::Malformed);
+        assert_eq!(malformed.groups[0].pressure, [None, None]);
+        assert_eq!(
+            malformed.reason(limits, Work::Heavy, 0).unwrap().code,
+            "memory_reserve"
+        );
+
+        put_bytes("app/memory.current", 2000);
+        let healthy = command_sample(root, &observed, host, psi);
+        assert_eq!(
+            recovery
+                .evaluate(t + SAMPLE_CYCLE, &healthy, limits, Work::Heavy, 0)
+                .unwrap()
+                .code,
+            "memory_recovering"
+        );
+        assert!(recovery
+            .evaluate(
+                t + SAMPLE_CYCLE + COMMAND_RECOVERY,
+                &healthy,
+                limits,
+                Work::Heavy,
+                0
+            )
+            .is_none());
+
+        write("app/command.scope/memory.pressure", "full avg10=7.00\n");
+        let stalled = command_sample(root, &observed, host, psi);
+        assert_eq!(
+            stalled.reason(limits, Work::Heavy, 0).unwrap().detail,
+            "Memory PSI at destination cgroup: full 7.00% ≥ 5%"
+        );
+        assert!(stalled.reason(limits, Work::Light, 0).is_none());
+        let undersized = Destination {
+            configured_max: Some(mib(900)),
+            ..planned
+        };
+        assert_eq!(
+            command_sample(root, &undersized, host, psi)
+                .reason(limits, Work::Heavy, 0)
+                .unwrap()
+                .detail,
+            "Memory at configured command scope: 900.0 MiB available, 1536.0 MiB reserve"
+        );
+
+        put_bytes("app/memory.max", 65536);
+        put_bytes("app/memory.current", 63500);
+        write("app/command.scope/memory.pressure", psi);
+        assert_eq!(
+            command_sample(root, &observed, host, psi)
+                .reason(limits, Work::Heavy, 0)
+                .unwrap()
+                .code,
+            "memory_hard_limit"
+        );
+    }
+
+    /// Run `attempt` until it yields `Some`, for at most five seconds. A released slot is a
+    /// closed socket, but a process forked by a parallel test still holds a copy of it until
+    /// it executes, so a bind right after a release can fail (a probe with other threads
+    /// forking saw a rebind fail in about four of ten rounds). The service's own waiters retry
+    /// every few hundred milliseconds for the same reason.
+    fn eventually<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+        let started = Instant::now();
+        loop {
+            if let Some(value) = attempt() {
+                return Some(value);
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_private_namespace_separates_slots_from_the_host_wide_ones() {
+        let shared = namespace_for(1000, None);
+        assert_eq!(shared, "cortex.resource.v1.1000");
+        let private = namespace_for(1000, Some("test.4242"));
+        assert_ne!(private, shared);
+        // A heavy command of the private namespace is admitted while the shared slot is held.
+        let held = bind_slot(
+            &format!("{shared}.unit.{}", std::process::id()),
+            "command.0",
+        )
+        .unwrap()
+        .unwrap();
+        let name = format!("{private}.unit.{}", std::process::id());
+        let own = bind_slot(&name, "command.0").unwrap();
+        assert!(
+            own.is_some(),
+            "the private namespace must not see the shared holder"
+        );
+        drop((held, own));
+        // Unusable suffixes fall back to the shared namespace rather than a malformed address.
+        for bad in ["", "a b", "x/y", &"z".repeat(65)] {
+            assert_eq!(namespace_for(1000, Some(bad)), shared, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn host_memory_admission_policy_and_missing_metrics() {
+        let limits = Limits {
+            critical_kib: 512,
+            heavy_kib: 1024,
+            slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let sample = |available| {
+            Memory::parse(
+                &format!("MemAvailable: {available} kB\nSwapFree: 0 kB\n"),
+                "some avg10=90.00 avg60=4.00\nfull avg10=0.25 avg60=0.00\n",
+            )
+        };
+        assert_eq!(
+            limits.pressure(sample(511), Work::Light),
+            Some("memory_critical")
+        );
+        assert_eq!(
+            limits.pressure(sample(512), Work::Engine),
+            Some("memory_headroom")
+        );
+        assert_eq!(
+            limits.pressure(sample(1023), Work::Heavy),
+            Some("memory_headroom")
+        );
+        assert_eq!(limits.pressure(sample(1024), Work::Heavy), None);
+        assert_eq!(
+            limits.pressure(Memory::parse("", "full avg10=10.00 total=0"), Work::Light),
+            Some("memory_critical")
+        );
+        assert_eq!(
+            limits.pressure(Memory::parse("MemAvailable: unknown\n", ""), Work::Heavy),
+            None
+        );
+        let swapped = Memory::parse("MemAvailable: 600 kB\nSwapFree: 100 kB\n", "");
+        assert_eq!(
+            limits.pressure(swapped, Work::Engine),
+            Some("memory_headroom")
+        );
+    }
+
+    #[test]
+    fn host_memory_admission_serializes_heavy_commands_and_releases_slots() {
+        let limits = Limits {
+            critical_kib: 512,
+            heavy_kib: 1024,
+            slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let namespace = format!(
+            "cortex.test.{}.{}",
+            std::process::id(),
+            crate::native_effects::identity().unwrap()
+        );
+        let sample = || Host {
+            memory: Memory {
+                available_kib: Some(1024),
+                ..Memory::default()
+            },
+            ..Host::default()
+        };
+        let low = || Host {
+            memory: Memory {
+                available_kib: Some(32),
+                ..Memory::default()
+            },
+            ..Host::default()
+        };
+        assert_eq!(
+            try_admit(low, limits, Work::Heavy, &namespace)
+                .unwrap()
+                .err(),
+            Some("memory_critical")
+        );
+        let permit = try_admit(sample, limits, Work::Heavy, &namespace)
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            try_admit(sample, limits, Work::Heavy, &namespace)
+                .unwrap()
+                .err(),
+            Some("heavy_command_slot")
+        );
+        let search = Work::command(&[
+            "rg".into(),
+            "-n".into(),
+            "fixture".into(),
+            "build.sh".into(),
+        ]);
+        assert!(search == Work::Light);
+        assert!(try_admit(sample, limits, search, &namespace)
+            .unwrap()
+            .is_ok());
+        drop(permit);
+        assert!(
+            eventually(|| try_admit(sample, limits, Work::Heavy, &namespace)
+                .unwrap()
+                .ok())
+            .is_some()
+        );
+        assert!(
+            Work::command(&[
+                "bash".into(),
+                "-lc".into(),
+                "umask 022; timeout 60 ~/.cargo/bin/cargo test -j2".into()
+            ]) == Work::Heavy
+        );
+        // A shell that names no build tool is not a build.
+        assert!(
+            Work::command(&["sh".into(), "-c".into(), "sleep 1; printf ok".into()])
+                == Work::Standard
+        );
+    }
+
+    fn work(command: &str) -> Work {
+        Work::command(&command.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn only_builds_compilers_and_test_suites_are_heavy() {
+        for light in [
+            "rg -n x src",
+            "grep -q x file",
+            "test -s episodes/readiness.json",
+            "[ -f x ]",
+            "git status --short",
+            "git -C /repo diff --check",
+            "git log -1",
+            "git rev-parse HEAD",
+            "/usr/bin/sha256sum a b",
+            "npm --version",
+            "npm ls --depth=0",
+            "env FOO=1 grep x y",
+            "timeout 30 rg x",
+            "time ls",
+        ] {
+            assert_eq!(work(light), Work::Light, "{light}");
+        }
+        for heavy in [
+            "cargo test -p workspace-service",
+            "/home/u/.cargo/bin/cargo build --release",
+            "rustc main.rs",
+            "npm run verify",
+            "npm test",
+            "pnpm install",
+            "npx vitest run",
+            "make -j4",
+            "pytest -q",
+            "python3 -m pytest tests",
+            "docker build .",
+            "git clone https://example.test/r.git",
+            "env RUST_LOG=1 cargo test",
+            "timeout 600 cargo test --locked",
+            "nice -n 15 cargo build",
+            "blender -b scene.blend",
+        ] {
+            assert_eq!(work(heavy), Work::Heavy, "{heavy}");
+        }
+        for standard in [
+            "python3 -I scripts/check_registry.py docs/x.md",
+            "python3 -B -m unittest discover",
+            "node scripts/writing-check.mjs check episodes",
+            "node --check a.mjs",
+            "bash dist/gate/verify.sh --baseline",
+            "git commit -m x",
+            "ffmpeg -i a b",
+            "some-unknown-tool",
+            "",
+        ] {
+            assert_eq!(work(standard), Work::Standard, "{standard}");
+        }
+        assert_eq!(
+            Work::command(&["bash".into(), "-c".into(), "cd x && npm run build".into()]),
+            Work::Heavy
+        );
+        assert_eq!(
+            Work::command(&[
+                "bash".into(),
+                "-lc".into(),
+                "umask 022; timeout 60 ~/.cargo/bin/cargo test".into()
+            ]),
+            Work::Heavy
+        );
+        assert_eq!(
+            Work::command(&["bash".into(), "-c".into(), "cd x && node a.mjs".into()]),
+            Work::Standard
+        );
+    }
+
+    #[test]
+    fn standard_and_light_commands_never_wait_for_a_full_set_of_heavy_slots() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let namespace = format!("test.standard.{}", std::process::id());
+        let quiet = || sample(64, 0.0, 32, Some(0.0));
+        let build = try_admit(quiet, limits, Work::Heavy, &namespace)
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            try_admit(quiet, limits, Work::Heavy, &namespace).unwrap().err(),
+            Some("heavy_command_slot")
+        );
+        for other in [Work::Standard, Work::Light] {
+            assert!(try_admit(quiet, limits, other, &namespace).unwrap().is_ok());
+        }
+        // A standard command keeps the heavy memory floor.
+        let low = || sample(1, 0.0, 32, Some(0.0));
+        assert_eq!(
+            try_admit(low, limits, Work::Standard, &namespace).unwrap().err(),
+            Some("memory_headroom")
+        );
+        assert!(try_admit(low, limits, Work::Light, &namespace).unwrap().is_ok());
+        // The refused heavy admission reports the slots in use and offered.
+        let reason = slot_wait("heavy_command_slot", &namespace, limits);
+        assert_eq!(reason.detail, "1 of 1 heavy command slots in use");
+        assert_eq!(reason.observations["slots_in_use"], 1);
+        // Dropping the permit frees the slot at once.
+        drop(build);
+        assert!(eventually(|| try_admit(quiet, limits, Work::Heavy, &namespace).unwrap().ok()).is_some());
+    }
+
+    /// A new budgeted slice waits while the host reports memory pressure for heavy work,
+    /// for at most the bound, and starts at once on a host with headroom.
+    #[tokio::test]
+    async fn a_new_slice_waits_for_memory_headroom_within_a_bound() {
+        let limits = Limits {
+            critical_kib: 512,
+            heavy_kib: 1024,
+            slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let host = |available| Host {
+            memory: Memory {
+                available_kib: Some(available),
+                ..Memory::default()
+            },
+            ..Host::default()
+        };
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        let poll = Duration::from_millis(2);
+        // Headroom: no wait is recorded.
+        assert_eq!(
+            headroom_wait(limits, || host(4096), Duration::from_secs(5), poll, &cancel).await,
+            None
+        );
+        // Pressure that never lifts: the wait ends at its bound with the last reason.
+        let started = Instant::now();
+        let (waited, reason) = headroom_wait(
+            limits,
+            || host(100),
+            Duration::from_millis(40),
+            poll,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason, "memory_critical");
+        assert!(waited >= Duration::from_millis(40), "{waited:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Pressure that lifts: the slice starts as soon as the host recovers.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let recovering = || {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            host(if n < 3 { 800 } else { 4096 })
+        };
+        let (waited, reason) =
+            headroom_wait(limits, recovering, Duration::from_secs(5), poll, &cancel)
+                .await
+                .unwrap();
+        assert_eq!(reason, "memory_headroom");
+        assert!(waited < Duration::from_secs(5));
+        // A cancelled caller stops waiting at once.
+        let (stop, cancelled) = tokio::sync::watch::channel(true);
+        let began = Instant::now();
+        assert!(headroom_wait(
+            limits,
+            || host(100),
+            Duration::from_secs(30),
+            poll,
+            &cancelled
+        )
+        .await
+        .is_some());
+        assert!(began.elapsed() < Duration::from_secs(5));
+        drop(stop);
+    }
+}

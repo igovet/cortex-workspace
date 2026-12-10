@@ -1,0 +1,582 @@
+//! The real actions behind an OpenCode Code Mode `execute` step.
+//!
+//! OpenCode (2.x) sends one `tool_call` of kind `other`, titled `<role>: execute`, whose
+//! `rawInput.code` is a script. The actions that matter are Cortex gateway calls the script
+//! makes (`tools.cortex.project_read(...)`, `command_run`, ...), which reach the runtime on
+//! the worker's channel while the step is open. Display history never receives them as steps
+//! of their own, so the step is annotated here with the calls it made:
+//!
+//! 1. calls the runtime recorded on the step's channel between the step's first and last
+//!    update (commands, report reads, project writes and edits), `source: "linked"`;
+//! 2. calls named with literal arguments in the script itself, `source: "script"`, for the
+//!    tools the runtime does not record per call (reads, searches, listings) or when nothing
+//!    could be linked.
+//!
+//! Display only: nothing here is authority, and nothing is evaluated.
+use super::{field, history::shell_word};
+use crate::CoreResult;
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{json, Map, Value};
+
+/// Calls one step lists; a script that makes more is cut and says so.
+const MAX_CALLS: usize = 12;
+/// Longest text one call field keeps (characters).
+const MAX_TEXT: usize = 300;
+/// How much of a script is read for calls.
+const MAX_SCAN: usize = 60_000;
+/// Tools the runtime records one event for per call; a script mention of these is only used
+/// when no event could be linked.
+const RECORDED: [&str; 5] = [
+    "command_run",
+    "outside_command",
+    "read_report",
+    "project_write",
+    "project_edit",
+];
+
+/// Whether this merged update is a Code Mode wrapper: kind `other`, titled `execute`
+/// (after the role the runtime prefixes).
+pub(super) fn is_script(u: &Value) -> bool {
+    let kind = field(u, "kind").or_else(|| field(u, "tool_kind"));
+    let title = field(u, "title").unwrap_or("");
+    kind == Some("other") && title.rsplit(": ").next().map(str::trim) == Some("execute")
+}
+
+fn script_code(u: &Value) -> Option<String> {
+    let raw = u
+        .get("rawInput")
+        .or_else(|| u.get("raw_input"))
+        .or_else(|| u.get("input"))?;
+    let parsed;
+    let raw = match raw.as_str() {
+        Some(s) => {
+            parsed = serde_json::from_str::<Value>(s).ok()?;
+            &parsed
+        }
+        None => raw,
+    };
+    field(raw, "code").map(str::to_owned)
+}
+
+/// The calls of a Code Mode step, in the order they were made. Empty for a script that made
+/// no Cortex call (pure computation).
+pub(super) fn calls(db: &Connection, session: &str, u: &Value) -> Vec<Value> {
+    let parsed = script_code(u).map(|c| parse_script(&c)).unwrap_or_default();
+    let terminal = matches!(field(u, "status"), Some("completed" | "failed"));
+    // A display read must never fail because the runtime tables are absent or unreadable.
+    let linked = field(u, "toolCallId")
+        .and_then(|call| linked(db, session, call, terminal).ok())
+        .unwrap_or_default();
+    let mut out = linked;
+    let has_linked = !out.is_empty();
+    for call in parsed {
+        let tool = call["tool"].as_str().unwrap_or("");
+        if has_linked && RECORDED.contains(&tool) {
+            continue;
+        }
+        if out.last() != Some(&call) {
+            out.push(call);
+        }
+    }
+    out.truncate(MAX_CALLS);
+    out
+}
+
+fn linked(db: &Connection, session: &str, call: &str, terminal: bool) -> CoreResult<Vec<Value>> {
+    let attempt = call.split(':').next().unwrap_or("");
+    let Some(task) = db
+        .query_row(
+            "SELECT task_id FROM acp_host_sessions WHERE session_id=?",
+            [session],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+    else {
+        return Ok(vec![]);
+    };
+    let window: (Option<String>, Option<String>) = db.query_row(
+        "SELECT min(created_at),max(created_at) FROM host_updates WHERE session_id=? AND json_valid(update_json) AND json_extract(update_json,'$.toolCallId')=?",
+        (session, call),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (Some(from), last) = window else {
+        return Ok(vec![]);
+    };
+    let until = terminal.then_some(last).flatten();
+    let Some(channel) = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.channel_id') FROM runtime_events WHERE type='NATIVE_SESSION_CONFIGURED' AND task_id=? AND json_extract(payload_json,'$.engine_session_ref') LIKE ? ORDER BY id DESC LIMIT 1",
+            (&task, format!("native:{attempt}:%")),
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+    else {
+        return Ok(vec![]);
+    };
+    let mut stmt = db.prepare(
+        "SELECT type,payload_json FROM runtime_events WHERE task_id=?1 AND type IN ('NATIVE_COMMAND_STARTED','REPORT_PAGE_READ','NATIVE_PROJECT_WRITTEN') AND created_at>=?2 AND (?3 IS NULL OR created_at<=?3) AND json_extract(payload_json,'$.channel_id')=?4 ORDER BY id LIMIT 200",
+    )?;
+    let rows = stmt
+        .query_map((&task, &from, &until, &channel), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out: Vec<Value> = vec![];
+    for (kind, payload) in rows {
+        let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+        let entry = match kind.as_str() {
+            "NATIVE_COMMAND_STARTED" => {
+                let argv = match p["argv"].as_array() {
+                    Some(a) => Some(a.clone()),
+                    None => field(&p, "ref").and_then(|r| finished_argv(db, &task, r)),
+                };
+                let mut e = json!({"tool":"command_run","source":"linked"});
+                if let Some(text) = argv.and_then(|a| argv_text(&a)) {
+                    e["command"] = json!(clip(&text));
+                }
+                e
+            }
+            "REPORT_PAGE_READ" => {
+                let mut e = json!({"tool":"read_report","source":"linked"});
+                if let Some(id) = field(&p, "report_id") {
+                    e["ref"] = json!(clip(id));
+                }
+                e
+            }
+            _ => {
+                let tool = match field(&p, "operation") {
+                    Some(t @ ("project_write" | "project_edit")) => t,
+                    _ => "project_write",
+                };
+                let mut e = json!({"tool":tool,"source":"linked"});
+                if let Some(path) = field(&p, "path") {
+                    e["path"] = json!(clip(path));
+                }
+                e
+            }
+        };
+        if out.last() != Some(&entry) {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
+/// The argv a finished command receipt retained, for a start event that did not carry it.
+fn finished_argv(db: &Connection, task: &str, command_ref: &str) -> Option<Vec<Value>> {
+    let payload: String = db
+        .query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type IN ('NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED') AND coalesce(json_extract(payload_json,'$.receipt.tool_call_ref'),json_extract(payload_json,'$.ref'))=? ORDER BY id DESC LIMIT 1",
+            (task, command_ref),
+            |r| r.get(0),
+        )
+        .ok()?;
+    let p: Value = serde_json::from_str(&payload).ok()?;
+    p["receipt"]["argv"].as_array().cloned()
+}
+
+fn argv_text(argv: &[Value]) -> Option<String> {
+    let words: Option<Vec<String>> = argv.iter().map(|v| v.as_str().map(shell_word)).collect();
+    words.filter(|w| !w.is_empty()).map(|w| w.join(" "))
+}
+
+fn clip(s: &str) -> String {
+    let mut text: String = s.chars().take(MAX_TEXT).collect();
+    if s.chars().count() > MAX_TEXT {
+        text.push('…');
+    }
+    text
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// A string literal starting at `chars[i]` (a quote), as its text and the index after it.
+/// A template literal with an interpolation is not a literal.
+fn string_literal(chars: &[char], i: usize) -> Option<(String, usize)> {
+    let quote = *chars.get(i)?;
+    if !matches!(quote, '"' | '\'' | '`') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut j = i + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => {
+                j += 1;
+                match chars.get(j)? {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    c => out.push(*c),
+                }
+            }
+            '$' if quote == '`' && chars.get(j + 1) == Some(&'{') => return None,
+            c if c == quote => return Some((out, j + 1)),
+            c => out.push(c),
+        }
+        j += 1;
+    }
+    None
+}
+
+fn skip_ws(chars: &[char], mut i: usize) -> usize {
+    while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+        i += 1;
+    }
+    i
+}
+
+/// The index after one expression that starts at `i`: up to a top-level `,` or the closing
+/// `}` or `]` of the enclosing literal.
+fn skip_value(chars: &[char], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '"' | '\'' | '`' => {
+                i = match string_literal(chars, i) {
+                    Some((_, next)) => next,
+                    // A template with an interpolation: skip to its closing backtick.
+                    None => {
+                        let quote = chars[i];
+                        let mut j = i + 1;
+                        while j < chars.len() && chars[j] != quote {
+                            j += if chars[j] == '\\' { 2 } else { 1 };
+                        }
+                        j + 1
+                    }
+                };
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The literal arguments of an object-literal call `({ key: "value", ... })` that starts at
+/// `i` (the `{`), by the names a row reads its target from.
+fn literal_arguments(chars: &[char], mut i: usize) -> Map<String, Value> {
+    let mut out = Map::new();
+    i += 1;
+    while i < chars.len() {
+        i = skip_ws(chars, i);
+        match chars.get(i) {
+            None | Some('}') => break,
+            Some(',') => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let key = if let Some((s, next)) = string_literal(chars, i) {
+            i = next;
+            s
+        } else {
+            let start = i;
+            while chars.get(i).is_some_and(|c| is_ident(*c)) {
+                i += 1;
+            }
+            if i == start {
+                // Spread or computed key: not a literal.
+                i = skip_value(chars, i + 1);
+                continue;
+            }
+            chars[start..i].iter().collect()
+        };
+        i = skip_ws(chars, i);
+        if chars.get(i) != Some(&':') {
+            // Shorthand `{ path }`: the value is a variable, not a literal.
+            continue;
+        }
+        i = skip_ws(chars, i + 1);
+        let end = skip_value(chars, i);
+        let target = match key.as_str() {
+            "path" | "file_path" | "filePath" => Some("path"),
+            "command" => Some("command"),
+            "argv" => Some("argv"),
+            "query" | "pattern" => Some("query"),
+            "report_id" | "report_ref" | "skill" | "draft_id" | "source_ref" => Some("ref"),
+            _ => None,
+        };
+        if let Some(target) = target {
+            if target == "argv" {
+                if chars.get(i) == Some(&'[') {
+                    let mut words = vec![];
+                    let mut j = skip_ws(chars, i + 1);
+                    while let Some((word, next)) = string_literal(chars, j) {
+                        words.push(Value::String(word));
+                        j = skip_ws(chars, next);
+                        if chars.get(j) == Some(&',') {
+                            j = skip_ws(chars, j + 1);
+                        }
+                    }
+                    if chars.get(j) == Some(&']') {
+                        if let Some(text) = argv_text(&words) {
+                            out.insert("command".into(), json!(clip(&text)));
+                        }
+                    }
+                }
+            } else if let Some((text, next)) = string_literal(chars, i) {
+                if skip_ws(chars, next) >= end && !text.trim().is_empty() {
+                    out.insert(target.into(), json!(clip(&text)));
+                }
+            }
+        }
+        i = end;
+    }
+    out
+}
+
+/// Calls named in a script: `tools.<server>.<tool>(` with their literal arguments, or the
+/// code-mode discovery helper `search({ query: "..." })`. Not evaluated: a call behind a
+/// condition may not have run, so these are labels, not receipts.
+pub(super) fn parse_script(code: &str) -> Vec<Value> {
+    let chars: Vec<char> = code.chars().take(MAX_SCAN).collect();
+    let mut out: Vec<Value> = vec![];
+    let word = |i: usize, w: &str| -> bool {
+        let n = w.chars().count();
+        chars.len() >= i + n
+            && chars[i..i + n].iter().copied().eq(w.chars())
+            && (i == 0 || !(is_ident(chars[i - 1]) || chars[i - 1] == '.'))
+    };
+    let ident = |mut i: usize| -> Option<(String, usize)> {
+        let start = i;
+        while chars.get(i).is_some_and(|c| is_ident(*c)) {
+            i += 1;
+        }
+        (i > start).then(|| (chars[start..i].iter().collect(), i))
+    };
+    let mut i = 0;
+    while i < chars.len() && out.len() < MAX_CALLS {
+        // Strings and comments hold no calls of the script's own.
+        match chars[i] {
+            '"' | '\'' | '`' => {
+                i = string_literal(&chars, i).map_or(i + 1, |(_, next)| next);
+                continue;
+            }
+            '/' if chars.get(i + 1) == Some(&'/') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        let mut found: Option<(String, String, usize)> = None;
+        if word(i, "tools") {
+            let j = skip_ws(&chars, i + 5);
+            if chars.get(j) == Some(&'.') {
+                if let Some((server, j)) = ident(skip_ws(&chars, j + 1)) {
+                    let j = skip_ws(&chars, j);
+                    if chars.get(j) == Some(&'.') {
+                        if let Some((tool, j)) = ident(skip_ws(&chars, j + 1)) {
+                            let j = skip_ws(&chars, j);
+                            if chars.get(j) == Some(&'(') {
+                                found = Some((server, tool, j + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        } else if word(i, "search") {
+            let j = skip_ws(&chars, i + 6);
+            if chars.get(j) == Some(&'(') {
+                found = Some((String::new(), "tools_discover".into(), j + 1));
+            }
+        }
+        let Some((server, tool, after)) = found else {
+            i += 1;
+            continue;
+        };
+        let at = skip_ws(&chars, after);
+        let args = if chars.get(at) == Some(&'{') {
+            literal_arguments(&chars, at)
+        } else {
+            Map::new()
+        };
+        let mut call = Map::new();
+        call.insert("tool".into(), json!(tool));
+        if !server.is_empty() && server != "cortex" {
+            call.insert("server".into(), json!(server));
+        }
+        call.insert("source".into(), json!("script"));
+        call.extend(args);
+        let call = Value::Object(call);
+        if out.last() != Some(&call) {
+            out.push(call);
+        }
+        i = after;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_calls_are_named_with_their_literal_arguments() {
+        let code = r#"
+            const a = await tools.cortex.project_read({ path: "src/a.rs", limit: 40 });
+            const b = await tools.cortex.project_search({query: 'fn main', path: dir});
+            // await tools.cortex.project_delete({ path: "no.txt" });
+            const c = await tools . cortex . command_run({ argv: ["cargo", "test", "-p", "x y"] });
+            const d = await tools.cortex.read_report({ report_id: "r_0123456789ab" });
+            const e = await tools.codebase.search_code({ pattern: `a${1}` });
+        "#;
+        let calls = parse_script(code);
+        let tools: Vec<_> = calls.iter().map(|c| c["tool"].as_str().unwrap()).collect();
+        assert_eq!(
+            tools,
+            [
+                "project_read",
+                "project_search",
+                "command_run",
+                "read_report",
+                "search_code"
+            ]
+        );
+        assert_eq!(calls[0]["path"], "src/a.rs");
+        assert_eq!(calls[1]["query"], "fn main");
+        assert!(
+            calls[1].get("path").is_none(),
+            "a variable is not a literal"
+        );
+        assert_eq!(calls[2]["command"], "cargo test -p 'x y'");
+        assert_eq!(calls[3]["ref"], "r_0123456789ab");
+        assert_eq!(calls[4]["server"], "codebase");
+        assert!(calls[4].get("query").is_none());
+    }
+
+    #[test]
+    fn a_pure_script_names_no_call() {
+        assert!(parse_script("const x = [1,2,3].map(n => n * 2);\nreturn x;").is_empty());
+        assert!(
+            parse_script("const s = 'tools.cortex.project_read({})'; return s.search('x');")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_discovery_helper_is_named() {
+        let calls = parse_script(
+            r#"const found = await search({query: "read_capsule", limit: 10}); return found;"#,
+        );
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["tool"], "tools_discover");
+        assert_eq!(calls[0]["query"], "read_capsule");
+    }
+
+    fn runtime() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE acp_host_sessions(session_id TEXT, task_id TEXT);
+             CREATE TABLE host_updates(session_id TEXT, seq INTEGER, update_json TEXT, created_at TEXT);
+             CREATE TABLE runtime_events(id INTEGER PRIMARY KEY, task_id TEXT, type TEXT, actor TEXT, payload_json TEXT, created_at TEXT);
+             INSERT INTO acp_host_sessions VALUES ('s','r');
+             INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES
+              ('r','NATIVE_SESSION_CONFIGURED','x','{\"channel_id\":\"ch_1\",\"engine_session_ref\":\"native:xa_1:ses_x\"}','2026-12-10T22:00:00+00:00'),
+              ('r','NATIVE_COMMAND_STARTED','x','{\"channel_id\":\"ch_1\",\"ref\":\"native-command:a\",\"argv\":null}','2026-12-10T22:00:02+00:00'),
+              ('r','NATIVE_COMMAND_FINISHED','x','{\"receipt\":{\"tool_call_ref\":\"native-command:a\",\"argv\":[\"git\",\"status\",\"--short\"]}}','2026-12-10T22:00:03+00:00'),
+              ('r','REPORT_PAGE_READ','x','{\"channel_id\":\"ch_1\",\"report_id\":\"r_aaaaaaaaaaaa\"}','2026-12-10T22:00:04+00:00'),
+              ('r','NATIVE_PROJECT_WRITTEN','x','{\"channel_id\":\"ch_1\",\"operation\":\"project_edit\",\"path\":\"src/a.rs\"}','2026-12-10T22:00:05+00:00'),
+              ('r','NATIVE_COMMAND_STARTED','x','{\"channel_id\":\"ch_other\",\"ref\":\"native-command:z\",\"argv\":[\"rm\"]}','2026-12-10T22:00:05+00:00'),
+              ('r','NATIVE_COMMAND_STARTED','x','{\"channel_id\":\"ch_1\",\"ref\":\"native-command:late\",\"argv\":[\"after\"]}','2026-12-10T22:00:30+00:00');",
+        )
+        .unwrap();
+        for (seq, at, status) in [
+            (1, "2026-12-10T22:00:01+00:00", "pending"),
+            (2, "2026-12-10T22:00:06+00:00", "completed"),
+        ] {
+            db.execute(
+                "INSERT INTO host_updates VALUES ('s',?,?,?)",
+                (
+                    seq,
+                    format!("{{\"toolCallId\":\"xa_1:call-1\",\"status\":\"{status}\"}}"),
+                    at,
+                ),
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    fn step(code: &str) -> Value {
+        json!({"kind":"other","title":"worker-code-reviewer: execute","status":"completed",
+            "toolCallId":"xa_1:call-1","rawInput":{"code":code}})
+    }
+
+    #[test]
+    fn runtime_calls_on_the_channel_inside_the_step_are_linked_in_order() {
+        let db = runtime();
+        let u = step("const r = await tools.cortex.project_read({ path: \"b.txt\" });\nawait tools.cortex.command_run({ argv: [\"git\", \"status\", \"--short\"] });");
+        assert!(is_script(&u));
+        let calls = calls(&db, "s", &u);
+        let shown: Vec<String> = calls
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}:{}",
+                    c["tool"].as_str().unwrap(),
+                    c["command"]
+                        .as_str()
+                        .or(c["ref"].as_str())
+                        .or(c["path"].as_str())
+                        .unwrap_or("")
+                )
+            })
+            .collect();
+        // Linked first (commands, reports, writes), then the unrecorded tool named in the script;
+        // the script's own command_run mention is dropped because the runtime's event stands for it.
+        assert_eq!(
+            shown,
+            [
+                "command_run:git status --short",
+                "read_report:r_aaaaaaaaaaaa",
+                "project_edit:src/a.rs",
+                "project_read:b.txt"
+            ]
+        );
+        assert_eq!(calls[0]["source"], "linked");
+        assert_eq!(calls[3]["source"], "script");
+    }
+
+    #[test]
+    fn a_script_nothing_could_be_linked_to_falls_back_to_its_literal_calls() {
+        let db = Connection::open_in_memory().unwrap();
+        let u = step("await tools.cortex.project_read({ path: \"only.txt\" });");
+        let calls = calls(&db, "s", &u);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["path"], "only.txt");
+    }
+
+    #[test]
+    fn a_script_with_no_call_has_none_and_is_still_a_script() {
+        let db = Connection::open_in_memory().unwrap();
+        let u = step("return [1,2,3].reduce((a, b) => a + b, 0);");
+        assert!(is_script(&u));
+        assert!(calls(&db, "s", &u).is_empty());
+        let native = json!({"kind":"execute","title":"worker-x: execute"});
+        assert!(!is_script(&native), "a native shell call is not a wrapper");
+    }
+}

@@ -1,0 +1,860 @@
+/* The feed takes the unused height even when the conversation has only one turn. */
+.task-body.task-conversation-column { display: flex; flex-direction: column; }
+.task-conversation-column > .task-conversation { flex: 1 1 0; min-height: 0; }
+
+.task-conversation {
+  --conversation-column: 44rem;
+  --conversation-gutter: 24px;
+  background: var(--bg-canvas);
+}
+
+.task-conversation .timeline {
+  margin-inline: 0;
+  padding-inline: 0;
+  overflow-y: auto;
+  scrollbar-gutter: auto;
+  scrollbar-width: thin;
+}
+
+
+.task-conversation .tl-in {
+  max-width: var(--conversation-column);
+  padding: 8px var(--conversation-gutter) 24px;
+  gap: 12px;
+}
+
+.conversation-actions {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.task-conversation .ws-earlier .ws-edge-strip > button {
+  position: static;
+  display: block;
+  width: auto;
+  height: auto;
+  margin-inline: auto;
+  margin-block: 0;
+  padding-inline: 10px;
+  min-height: 30px;
+  border-radius: 8px;
+  overflow: visible;
+  clip-path: none;
+  font-size: 13px;
+  color: var(--fg-3);
+}
+
+.task-conversation .ws-earlier .ws-edge-strip > button:hover {
+  color: var(--fg);
+  background: var(--bg-hover);
+}
+
+.task-conversation .ws-earlier .ws-edge-strip .ws-skel-rows {
+  display: none;
+}
+
+.task-conversation :is(.mine, .brief) {
+  align-self: flex-end;
+  max-width: min(80%, 34rem);
+  border: 0;
+  border-radius: 18px;
+  padding: 10px 16px;
+  background: var(--bg-input);
+  color: var(--fg);
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.task-conversation .brief { padding: 0; background: transparent; }
+.task-conversation .brief-body { padding: 10px 16px; border-radius: 18px; background: var(--bg-input); }
+.task-conversation .brief .meta {
+  justify-content: flex-end;
+  margin: 5px 6px 0;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+
+.task-conversation .brief .meta > .ws-copy-src { margin-inline-start: 0; }
+
+.task-conversation .mine-meta {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+  margin-inline-end: 6px;
+  font-size: 12px;
+}
+
+.task-conversation .conversation-reply {
+  min-width: 0;
+  margin-block: 4px;
+}
+
+.task-conversation .conversation-author {
+  margin-bottom: 6px;
+  font: 550 12px/1.3 var(--font);
+  color: var(--fg-3);
+  letter-spacing: .02em;
+}
+
+.task-conversation .conversation-author time { font-weight: 400; margin-inline-start: 6px; }
+
+.task-conversation :is(.ai, .rcard-b) {
+  color: var(--fg);
+  font: var(--t-content)/1.6 var(--font);
+}
+
+.task-conversation .ws-result-copy :not(pre) > code {
+  padding: .15em .35em;
+  font: .84em/1 var(--mono);
+  background: var(--bg-input);
+}
+
+.task-conversation .conversation-reply .ws-msg-tools {
+  margin-top: 6px;
+}
+
+.task-conversation .conversation-reply .ai .ws-result-copy > p { margin: 0 0 .65em; }
+.task-conversation .conversation-reply .ai .ws-result-copy :is(ul, ol) { margin: .2em 0 .7em; padding-inline-start: 1.3em; }
+.task-conversation .conversation-reply .ai .ws-result-copy li { margin: .15em 0; }
+/* The last block of a message adds no margin of its own below it: the message's spacing belongs to its container. */
+.task-conversation .conversation-reply .ai .ws-result-copy > :last-child { margin-bottom: 0; }
+.ws-result-copy > :last-child { margin-bottom: 0; }
+.task-conversation .conversation-reply .ws-msg-tools:not(.end) .ws-copy-btn { height: 28px; padding: 0; margin: 0 0 0 -6px; line-height: 1.5; }
+
+.task-conversation .ws-copy-btn:focus-visible,
+.task-conversation .conversation-reply:hover .ws-copy-btn,
+.task-conversation .conversation-reply-latest .ws-copy-btn {
+  opacity: 1;
+}
+
+.task-conversation .fold-h .fold {
+  flex: 0 1 auto;
+  margin-inline-start: -8px;
+  padding-inline: 8px;
+  gap: 6px;
+  background: transparent;
+  color: var(--fg-3);
+}
+
+.task-conversation .fold-h .fold:hover {
+  color: var(--fg);
+  background: var(--bg-hover);
+}
+
+.task-conversation .fold-block > .steps {
+  margin-inline-start: 6px;
+  border-inline-start: 1px solid var(--line);
+}
+
+.task-conversation .step-row {
+  gap: 10px;
+  font-size: 13px;
+}
+
+.task-conversation .step-t {
+  color: var(--fg);
+  font: 12.5px/1.55 var(--mono);
+}
+
+.task-conversation .step-sub :is(.args, .ws-out) {
+  padding: 10px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--bg-input);
+  font: 12.5px/1.55 var(--mono);
+}
+
+.task-conversation [data-question-form]:not(.dc-done) {
+  margin-block: 32px 16px;
+  padding-inline-start: 24px;
+  border: 0;
+  border-inline-start: 2px solid var(--accent);
+  border-radius: 0;
+  background: transparent;
+}
+
+.task-conversation [data-question-form] :is(.dc-h, .dc-member-source) {
+  color: var(--accent);
+  padding: 0;
+  font: 600 11.5px/1.3 var(--font);
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+
+.task-conversation [data-question-form] .dc-h > .i-question { display: none; }
+.task-conversation [data-question-form] .dc-h { flex-wrap: wrap; }
+.task-conversation [data-question-form] .dc-member-source { margin-top: 8px; }
+
+.task-conversation [data-question-form] .dc-h .r {
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.task-conversation [data-question-form] .dc-n {
+  padding: 8px 0 0;
+}
+
+.task-conversation [data-question-form] .dc-panel + .dc-panel {
+  margin-block-start: 16px;
+  border-color: var(--line);
+}
+
+.task-conversation [data-question-form] .dc-q {
+  font: 600 var(--t-reading)/1.4 var(--font);
+  margin-block: 6px 8px;
+  padding: 0;
+  letter-spacing: -.005em;
+}
+
+.task-conversation .dc-q p { font-weight: inherit; }
+
+.task-conversation .dc-context { margin: 0 0 12px; color: var(--fg-2); overflow-wrap: anywhere; font: 400 var(--t-content)/1.5 var(--font); }
+.task-conversation .dc-context .ws-result-copy { font: inherit; }
+
+.task-conversation .ws-dc-targets {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 4px 12px;
+  padding: 0 0 8px;
+}
+
+.task-conversation .ws-dc-targets :is(a, button),
+.task-conversation .ws-dc-targets > span {
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.task-conversation .ws-dc-targets :is(a, button) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: auto;
+  min-height: 30px;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-size: 13px;
+}
+
+.task-conversation [data-question-form] .dc-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0;
+  margin-block-end: 8px;
+}
+
+.task-conversation [data-question-form] .opt {
+  position: relative;
+  display: block;
+  width: calc(100% + 24px);
+  max-width: none;
+  margin: 0 0 0 -12px;
+  padding: 10px 12px 10px 44px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  border-color: transparent;
+  min-height: 44px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.task-conversation [data-question-form] .opt :is(.t, .sub) {
+  display: block;
+  white-space: normal;
+}
+
+.task-conversation [data-question-form] .opt .t {
+  font-size: var(--t-content);
+  line-height: 1.5;
+  font-weight: 500;
+}
+
+.task-conversation [data-question-form] .opt .sub {
+  margin-block-start: 1px;
+  color: var(--fg-2);
+  font-size: 13px;
+}
+
+.task-conversation [data-question-form] .opt .ws-dc-rec {
+  margin-inline-start: 6px;
+  color: var(--fg-3);
+  font: 400 12px/1.5 var(--font);
+}
+
+.task-conversation [data-question-form] :is(.opt[aria-checked="true"], .ws-ask-selected) .t {
+  color: var(--accent);
+}
+
+.task-conversation [data-question-form] .dc-opts .opt + .opt { margin-block-start: 0; }
+
+.task-conversation [data-question-form] .opt:hover {
+  background: var(--bg-hover);
+}
+
+.task-conversation [data-question-form] .opt .n {
+  position: absolute;
+  inset: 13px auto auto 12px;
+  display: grid;
+  place-items: center;
+  height: 16px;
+  border: 1.5px solid var(--fg-3);
+  border-radius: 50%;
+  font-size: 0;
+}
+
+.task-conversation [data-question-form] :is(.opt[aria-checked="true"], .ws-ask-selected) .n {
+  border-color: var(--accent);
+}
+
+.dc-radio-dot, .task-conversation [data-question-form] .dc-option-number { display: none; }
+
+.task-conversation [data-question-form] :is(.opt[aria-checked="true"], .ws-ask-selected) .dc-radio-dot {
+  display: block;
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.dc-selection {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 8px;
+  white-space: normal;
+}
+
+.dc-selection > [aria-live], .dc-selection-size {
+  grid-area: 1 / 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dc-selection-size, .dc-choice-empty { visibility: hidden; }
+
+.task-conversation .dc-selection .w500 { font-weight: 550; }
+
+.dc-clear-choice {
+  grid-area: 1 / 2;
+}
+
+.task-conversation [data-question-form] .dc-answer {
+  margin: 0;
+  border: 0;
+  background: transparent;
+}
+
+.task-conversation [data-question-form] .dc-answer > .mc-effect {
+  height: auto;
+  min-height: 30px;
+  display: grid;
+  align-content: center;
+  padding: 0;
+  margin-block: 0 8px;
+  font: 400 13px/1.5 var(--font);
+  overflow: visible;
+  white-space: normal;
+}
+
+.qa.qa-settled, .dc.dc-done > .qa.qa-settled, .dc > .qa.qa-settled {
+  display: flex; flex-direction: column; align-items: flex-end; width: 100%; min-width: 0;
+  padding: 0; border: 0; border-radius: 0; background: transparent; overflow-wrap: anywhere;
+}
+.qa-settled .qa-a { margin: 0; font: 400 15px/1.5 var(--font); }
+.qa-meta { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin: 5px 6px 0; color: var(--fg-3); font: 400 12px/1.5 var(--font); }
+.qa-meta .qa-toggle { padding: 0; margin-left: 4px; font: inherit; color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.qa-meta .qa-toggle:hover { color: var(--fg); }
+.qa-settled .qa-context { align-self: stretch; margin: 8px 0; color: var(--fg-2); font: 400 14px/1.5 var(--font); }
+.qa-settled .qa-q { color: var(--fg); font-weight: 550; }
+.qa-context > :not(:first-child) { margin-top: 8px; }
+.qa-context ul { padding-inline-start: 18px; }
+.qa-context li + li { margin-top: 4px; }
+.qa-context li > div { color: var(--fg-2); font-size: 13px; }
+
+.task-conversation [data-question-form] .dc-answer > .mc-field {
+  background: var(--bg-raised);
+  border-radius: 12px;
+}
+
+.task-conversation [data-question-form] .dc-answer > .mc-field > :is(textarea, .mc-mirror) {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.task-conversation [data-question-form] .dc-answer > .mc-field > textarea {
+  background: transparent;
+  resize: vertical;
+}
+
+.task-conversation [data-question-form] .dc-answer > .mc-field > .mc-mirror { border-color: transparent; }
+.task-conversation [data-question-form] .dc-answer > .mc-field > textarea:focus { border-color: var(--line-strong); }
+.task-conversation [data-question-form] .dc-answer > .mc-field > textarea::placeholder {
+  font-kerning: auto;
+  font-variant-ligatures: normal;
+  font-feature-settings: normal;
+}
+
+.task-conversation [data-question-form] .dc-answer > .mc-field > textarea:not(:disabled) {
+  min-height: 72px;
+}
+
+.task-conversation [data-question-form] .dc-answer .c-bar {
+  flex-wrap: wrap;
+  overflow: visible;
+  padding: 12px 0 0;
+}
+
+.task-conversation [data-question-form] .dc-answer .c-bar > .c-end {
+  position: static;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  margin-inline-start: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.task-conversation [data-question-form] .dc-answer .c-bar > .c-end::before {
+  content: none;
+}
+
+.composer.mc .mc-send.mc-send-text {
+  width: auto;
+  padding-inline: 14px;
+  white-space: nowrap;
+}
+
+.task-conversation [data-question-form] .dc-answer .mc-send.mc-send-text { padding-inline: 16px; font: 550 14px/1.5 var(--font); }
+.task-conversation .dc-answer .dc-send-reason { font: 400 12px/1.5 var(--font); color: var(--fg-3); }
+.task-conversation [data-question-form] .dc-answer .c-bar { gap: 8px; }
+.task-conversation [data-question-form] .dc-answer .c-bar > .c-end { display: contents; }
+.task-conversation [data-question-form] .dc-answer .mc-send.mc-send-text { height: 32px; min-height: 32px; border: 0; border-radius: 8px; box-shadow: none; }
+.task-conversation [data-question-form] .dc-answer .mc-send[aria-disabled=true] { color: var(--fg-3); background: var(--bg-input); opacity: 1; }
+.task-conversation .dc-answer .mc-tools { gap: 2px; }
+html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 44px; height: 44px; }
+
+.dc-send-reason {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.task-panel.task-conversation .rcard {
+  margin-block: 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.task-conversation .rcard-h {
+  min-height: 0;
+  padding: 0 0 6px;
+  flex-wrap: wrap;
+  border: 0;
+}
+
+.task-conversation .rcard-title {
+  margin: 0;
+  font: 600 var(--t-subheading)/1.3 var(--font);
+}
+
+.ws-report-reader .dlg-h h2 {
+  overflow-wrap: anywhere;
+}
+
+.ws-report-reader .dlg-b {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ws-report-reader .ws-result-copy {
+  font: var(--t-content)/1.6 var(--font);
+}
+
+.task-conversation :is(.rcard-b, .rcard-note, .rv-outc) {
+  padding-inline: 0;
+  overflow-wrap: anywhere;
+}
+
+.task-conversation :is(.rv-card-f, .rv-checks, .rv-outc) {
+  border: 0;
+}
+
+.task-conversation .rv-card-f {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  height: auto;
+  margin-top: 10px;
+  padding-inline: 0;
+  overflow: visible;
+}
+
+.conversation-result-actions:empty { display: none; }
+.conversation-result-actions .rv-card-f {
+  margin: 0;
+  padding-block: 4px 8px;
+  border: 0;
+  background: transparent;
+}
+
+.conversation-result-actions .rv-card-f > .l-bar-start:only-child,
+.conversation-result-actions .rv-card-f > .l-bar-actions {
+  margin-inline-start: 0;
+}
+
+.task-conversation .rv-card-f > :is(.l-bar-start, .l-bar-actions) {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  overflow: visible;
+}
+
+.task-conversation .dock {
+  /* The composer's field is the message column's own width: the feed's thin scrollbar is 8 px, so the dock is that much wider and keeps
+     it as end padding, and both content boxes share one left and one right edge. */
+  max-width: calc(var(--conversation-column) + 8px);
+  padding: 0 calc(var(--conversation-gutter) + 8px) 12px var(--conversation-gutter);
+  border-block-start: 1px solid transparent;
+}
+
+/* The worker status, Plan and the team are the head of the composer surface: one line of fixed height, so a longer summary
+   or a larger count shortens its own text and never moves the field or the bar under it. */
+.task-conversation .dock .dock-surface .ws-team {
+  height: auto;
+  min-height: 32px;
+  flex-wrap: nowrap;
+  margin: 0 0 4px -6px;
+  padding: 0 0 4px;
+  gap: 8px;
+  border: 0;
+  border-block-end: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.task-conversation .dock .dock-surface .ws-team:last-child { margin-block-end: 0; padding-block-end: 0; border-block-end: 0; }
+.task-conversation .dock .dock-surface.mc-fold-surface {
+  padding: 8px 8px 6px 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--bg-raised);
+}
+/* Inside the composer surface the fold is not the timeline band: no band background and no outward margin, so the
+   control stays within the surface's padding on both sides (the start offset matches the head row above). */
+.task-conversation .dock .dock-surface.mc-fold-surface > .mc-fold { padding: 4px 0 0; margin: 0 0 0 -6px; background: transparent; }
+
+.task-conversation .dock > .ws-waiting {
+  margin: 0;
+  padding: 3px 4px;
+  color: var(--accent);
+}
+
+.task-conversation .dock .ws-team-all {
+  max-width: 40%;
+  min-width: 0;
+  margin-inline-start: auto;
+  height: auto;
+  min-height: 28px;
+  white-space: nowrap;
+  background: transparent;
+}
+
+.task-conversation .dock .ws-team-all:hover {
+  background: var(--bg-hover);
+}
+
+/* The task plan sits in the bar just above the composer: never over a message or the Latest control. */
+.task-conversation .dock .ws-plan-fab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-inline-start: auto;
+  min-height: 28px;
+  height: auto;
+  padding-inline: 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-raised);
+  font: 400 13px/1.5 var(--font);
+  white-space: nowrap;
+}
+.task-conversation .dock .ws-plan-fab:hover { background: var(--bg-hover); }
+.task-conversation .dock .ws-plan-fab + .ws-team-all { margin-inline-start: 0; }
+.ws-plan-fab-count { color: var(--fg-2); }
+html[data-shell="phone"] .task-conversation .dock .ws-plan-fab { min-height: 36px; }
+@container team (max-width: 360px) { .ws-plan-fab-label { display: none; } }
+
+.ws-plan-pop { width: min(520px, calc(100vw - 24px)); max-height: min(60vh, 520px); padding: 0; overflow: hidden auto; }
+.ws-plan-pop .wt-h { position: sticky; top: 0; z-index: 1; background: var(--bg-raised); }
+.ws-plan-pop-note { margin: 0; padding: 6px 12px; color: var(--fg-2); font-size: var(--t-sec); overflow-wrap: anywhere; border-bottom: 1px solid var(--line); }
+.ws-plan-pop-list { list-style: none; margin: 0; padding: 4px 0; }
+.ws-plan-pop-step {
+  display: grid;
+  grid-template-columns: 2.5ch minmax(0, 1fr) max-content;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: 400 13px/1.45 var(--font);
+  text-align: start;
+  cursor: pointer;
+}
+.ws-plan-pop-step:is(:hover, :focus-visible) { background: var(--bg-hover); }
+.ws-plan-pop-number { color: var(--fg-3); text-align: end; }
+.ws-plan-pop-title { min-width: 0; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.ws-plan-pop-step > .st { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-size: var(--t-cap); }
+html[data-shell="phone"] .ws-plan-pop-step { min-height: 44px; }
+
+/* A plan step in full: the dialog body scrolls; nothing in it is clamped. */
+.ws-plan-step-reader .dlg-b.ws-plan-step { gap: 14px; overflow-y: auto; overscroll-behavior: contain; -webkit-user-select: text; user-select: text; }
+.ws-plan-step-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--fg-2); }
+.ws-plan-step-meta > .st { display: inline-flex; align-items: center; gap: 4px; }
+.ws-plan-step-sec { min-width: 0; }
+.ws-plan-step-h { margin: 0 0 4px; font: 600 11.5px/1.3 var(--font); letter-spacing: .07em; text-transform: uppercase; color: var(--fg-3); }
+.ws-plan-step-objective, .ws-plan-step-sec { overflow-wrap: anywhere; }
+.ws-plan-step-list { margin: 0; padding-inline-start: 18px; display: grid; gap: 2px; }
+.ws-plan-step-list code { font: 12.5px/1.5 var(--mono); overflow-wrap: anywhere; }
+
+.task-conversation :is(.composer, .queue-h, .qrow, .mc-fold .btn) {
+  box-shadow: none;
+}
+
+.task-conversation .composer, .composer.mc.mc-chat {
+  border-color: var(--line);
+  border-radius: 16px;
+  background: var(--bg-raised);
+}
+
+.task-conversation .composer:focus-within, .composer.mc.mc-chat:focus-within {
+  border-color: var(--line-strong);
+}
+
+.composer.mc.mc-chat { padding: 8px 8px 6px 14px; }
+.composer.mc.mc-chat > .mc-effect { padding: 4px 0 0; }
+.composer.mc.mc-chat .mc-field > :is(textarea, .mc-mirror) { padding: var(--fenced-field-padding, 4px 0); font-size: 15px; line-height: 1.5; }
+.composer.mc.mc-chat .mc-field > textarea:not(:disabled) { min-height: 53px; }
+.composer.mc.mc-chat .c-bar { --ctl-h: 32px; padding: 0; margin-inline-start: -6px; gap: 2px; }
+.composer.mc.mc-chat .mc-tools, .composer.mc.mc-chat .c-end { gap: 2px; }
+/* Queued messages head the surface and scroll within a bounded height: a long queue grows upward to that bound, then scrolls. */
+.task-conversation .dock .queue { margin: 0 0 6px -6px; padding: 0 0 6px 6px; border-block-end: 1px solid var(--line); gap: 4px; max-height: 148px; overflow: hidden auto; overscroll-behavior: contain; }
+.task-conversation .dock .queue > .queue-h { position: sticky; top: 0; z-index: 1; background: var(--bg-raised); }
+.task-conversation .dock .queue :is(.queue-h, .qrow) { border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.task-conversation .dock .queue .qrow { --ctl-h: 24px; padding: 2px 0; min-height: 28px; gap: 10px; }
+.task-conversation .dock .qrow-t { color: var(--fg-2); }
+.task-conversation .ws-working, .task-conversation .dock :is(.ws-team-lead, .ws-team-lead .st, .ws-team-now, .ws-team-all, .ws-team-more, .qrow, .c-route .sel) { font: 400 13px/1.5 var(--font); }
+.task-conversation .dock .ws-team-lead {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: nowrap;
+  height: 28px;
+  padding: 0 8px;
+  gap: 10px;
+}
+.task-conversation .dock .ws-team-role {
+  flex: 0 1 auto;
+  min-width: 4ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Resource waits may contain a full measured diagnostic. Let it shrink inside the lead button;
+   the button keeps the complete label and opens the worker's activity. */
+.task-conversation .dock .ws-team-lead > .st { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-conversation .dock .ws-team-now { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-conversation .ws-team-live { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--run); }
+@media (prefers-reduced-motion: no-preference) { .task-conversation .ws-team-live { animation: ws-pulse .8s ease-in-out infinite alternate; } }
+.task-conversation .dock .ws-team-role,
+.task-conversation .dock .ws-team-lead > .st { font-weight: 550; }
+
+.composer.mc.mc-chat .c-bar > .c-route-combined { order: 0; flex: 1 1 0; flex-wrap: nowrap; gap: 5px; }
+.composer.mc.mc-chat .c-route-combined > .sel { min-width: 0; max-width: 100%; padding-inline: 5px; gap: 4px; flex-shrink: 1; }
+.composer.mc.mc-chat .c-route-combined .sel > :is(.sel-t, .i-chevron-down) { display: block; }
+.composer.mc.mc-chat .c-route-combined .sel > .sel-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-conversation .qrow-label { flex: none; color: var(--fg-3); }
+.task-conversation .qrow-end > .btn { border-color: transparent; background: transparent; box-shadow: none; }
+
+.composer.mc.mc-chat .mc-send {
+  border-radius: 50%;
+}
+
+.composer.mc.mc-chat .mc-send:not([aria-disabled="true"]),
+.task-conversation [data-question-form] .composer.mc .mc-send-text:not([aria-disabled="true"]) {
+  background: var(--fg);
+  color: var(--bg-canvas);
+}
+
+.task-conversation .ws-team-question { flex: 1; min-width: 0; color: var(--accent); font: 550 13px/1.5 var(--font); }
+.task-conversation .dock .mc-fold { padding: 4px 0 6px; }
+.task-conversation .dock .mc-fold .btn {
+  min-height: 30px; height: 30px; padding: 0 10px; font: 400 13px/1.5 var(--font); border: 0; border-radius: 8px;
+  background: transparent;
+  color: var(--fg-3);
+}
+
+.task-conversation .dock .mc-fold .btn:hover {
+  background: var(--bg-hover);
+  color: var(--fg);
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .task-conversation .ws-copy-btn {
+    opacity: 1;
+  }
+}
+
+@container page (max-width: 520px) {
+  .task-conversation {
+    --conversation-gutter: 16px;
+  }
+
+  .task-conversation .dock {
+    padding-inline: 12px;
+  }
+
+  .task-conversation :is(.mine, .brief) {
+    max-width: 88%;
+  }
+
+  .task-conversation [data-question-form]:not(.dc-done) {
+    padding-inline-start: 16px;
+  }
+}
+
+.task-conversation .rcard {
+  --row-pad-l: 0px;
+  --row-pad-r: 0px;
+  --row-detail-column: 2 / -1;
+  --row-detail-display: block;
+}
+
+.task-conversation .rcard .l-row-t {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.task-conversation .rcard :is(.l-sect, .rv-verification-note) {
+  padding-inline: 0;
+}
+
+.task-conversation .rcard .l-sect-t {
+  font: 600 11.5px/1.3 var(--font);
+  text-transform: uppercase;
+  letter-spacing: .07em;
+  color: var(--fg-3);
+}
+
+html[data-shell="phone"] .task-conversation .ws-dc-targets a {
+  min-height: 44px;
+}
+
+/* A message above a waiting form remains reachable when the form fills the feed. */
+.ws-latest-coordinator { min-height: 44px; text-align: left; }
+
+.task-conversation .ws-file-wait { align-items: flex-start; font-size: var(--t-detail); line-height: 1.5; }
+.ws-file-wait > .i { flex: none; margin-block-start: calc((1lh - 14px) / 2); }
+.ws-file-wait > div { min-width: 0; overflow-wrap: anywhere; }
+.ws-file-wait-heading { display: block; font-size: var(--t-row-title); color: var(--fg); font-weight: 600; }
+.ws-file-wait-path summary { cursor: pointer; color: var(--fg-2); width: fit-content; }
+.ws-file-wait-path code { white-space: normal; overflow-wrap: anywhere; }
+.ws-file-wait-path { font-size: var(--t-sec); line-height: 1.5; margin-top: 4px; overflow-wrap: anywhere; }
+.ws-file-wait-path ul { margin-block: 4px; padding-inline-start: 20px; }
+
+html[data-shell="phone"] .task-conversation :is(.mine, .brief) { font-size: var(--t-reading); line-height: 1.5; }
+html[data-shell="phone"] .composer.mc .mc-field > :is(textarea, .mc-mirror) { font-size: 16px; line-height: 1.5; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar, html[data-shell="phone"] .task-conversation .dock .queue .qrow { --ctl-h: 44px; }
+
+html[data-shell="phone"] .task-conversation .dock .mc-fold .btn { min-height: 44px; }
+html[data-shell="phone"] .task-conversation .dock { padding-block-end: calc(8px + var(--inset-bottom)); }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-route-combined { order: 0; flex: 1 1 0; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-route-combined:has(.c-hint) { min-width: 0; flex-direction: column; align-items: flex-start; gap: 0; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-route-combined .c-hint { align-self: stretch; white-space: normal; }
+html[data-shell="phone"] .task-conversation .dock .c-route-combined > .sel { max-width: 100%; min-width: 0; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end { padding: 0; position: static; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end::before { content: none; }
+html[data-shell="phone"] .task-conversation .dock .queue:has(.qrow[data-q]:only-child) { padding-block-end: 1px; }
+html[data-shell="phone"] .task-conversation .dock .qrow[data-q] { flex-wrap: nowrap; gap: 5px; }
+html[data-shell="phone"] .task-conversation [data-question-form] .dc-answer > .mc-effect { min-height: 44px; }
+html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text) {
+  background: transparent;
+  border: 0;
+  position: relative;
+  isolation: isolate;
+}
+html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text)::before {
+  content: ""; position: absolute; width: 32px; height: 32px; inset-inline-end: 0; border-radius: 50%; background: var(--fg); z-index: -1;
+}
+html[data-shell="phone"] .composer.mc.mc-chat .mc-send[aria-disabled="true"]::before { background: var(--bg-input); }
+.task-conversation .dock .ws-team-all > .tnum { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+html[data-shell="phone"] .task-conversation .dock :is(.ws-team-lead, .ws-team-all) { height: 40px; min-height: 40px; }
+.task-conversation [data-question-form] .opt .sub { line-height: 1.5; }
+
+.conversation-attempt, .conversation-verification { min-width: 0; color: var(--fg-2); }
+.attempt-head { position: relative; display: flex; align-items: center; min-height: 34px; }
+.attempt-toggle {
+  position: absolute; inset: 2px 0; width: 100%; display: flex; align-items: center; justify-content: flex-start;
+  padding-inline: 5px; background: transparent; color: var(--fg-2); border: 0; border-radius: 6px; cursor: pointer;
+}
+.attempt-toggle:hover { background: var(--bg-hover); }
+/* One line, one height. Name, engine and model, state and time never wrap or move each other: the state chip keeps its room,
+   and when the row is narrow the route gives way first, then the state, and the name last. */
+.attempt-caption {
+  position: relative; pointer-events: none; display: flex; flex-wrap: nowrap; align-items: center; width: 100%;
+  padding: 0 5px 0 28px; gap: 0 9px; font-size: 13px; line-height: 20px; height: 34px; min-width: 0; overflow: hidden;
+}
+.attempt-worker-link, .attempt-name { flex: 0 0 auto; max-width: 55%; min-width: 8ch; font-weight: 550; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.attempt-worker-link { pointer-events: auto; text-underline-offset: 3px; }
+.attempt-worker-link:hover, .attempt-worker-link:focus-visible { text-decoration: underline; }
+.attempt-route { flex: 0 6 auto; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.attempt-route:empty { display: none; }
+.attempt-caption .attempt-state { flex: 0 1 auto; min-width: 9ch; margin-inline-start: auto; font-size: 12px; text-align: end; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
+.attempt-duration { flex: none; min-width: 5ch; font-size: 12px; color: var(--fg-2); text-align: end; white-space: nowrap; }
+.attempt-duration:not(:empty)::before { content: "·"; margin-inline-end: 8px; }
+.attempt-doing { margin: 0 5px 4px 33px; height: 18px; font-size: 12px; line-height: 18px; color: var(--fg-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* The workers of one step as one card. */
+.conversation-team { min-width: 0; display: flex; flex-direction: column; padding: 4px 6px; border: 1px solid var(--line); border-radius: 8px; }
+.team-head { display: flex; align-items: center; gap: 0 8px; height: 26px; padding-inline: 5px; font-size: 12px; color: var(--fg-2); white-space: nowrap; }
+.team-title { font-weight: 600; color: var(--fg); }
+.team-count::before { content: "·"; margin-inline-end: 8px; }
+.team-working { margin-inline-start: auto; min-width: 11ch; text-align: end; }
+.conversation-team .conversation-attempt + .conversation-attempt { border-top: 1px solid var(--line); }
+.attempt-evidence { min-width: 0; margin: 3px 0 8px 11px; padding: 2px 0 2px 14px; border-inline-start: 1px solid var(--line); }
+.attempt-evidence .step { margin-block: 0; }
+.attempt-report { margin: 8px 0 4px; font-size: 14px; line-height: 1.5; color: var(--fg); overflow-wrap: anywhere; }
+.attempt-report > .lnk { margin-block-start: 4px; }
+.attempt-empty, .attempt-earlier { margin: 4px 0; font-size: 12px; color: var(--fg-2); }
+html[data-shell="phone"] .attempt-head { min-height: 44px; }
+/* A worker row on a phone stacks: its name and time on the first line, its state and route on the second, so nothing is cut to fit. */
+html[data-shell="phone"] .attempt-caption { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "name name time" "state route route"; align-items: baseline; gap: 1px 10px; height: auto; min-height: 44px; padding-block: 6px; align-content: center; }
+html[data-shell="phone"] .attempt-caption :is(.attempt-worker-link, .attempt-name) { grid-area: name; min-width: 0; }
+html[data-shell="phone"] .attempt-caption .attempt-duration { grid-area: time; min-width: 0; }
+html[data-shell="phone"] .attempt-caption .attempt-duration:not(:empty)::before { content: none; }
+html[data-shell="phone"] .attempt-caption .attempt-state { grid-area: state; flex: none; width: auto; min-width: 0; margin: 0; text-align: start; }
+html[data-shell="phone"] .attempt-caption .attempt-route { grid-area: route; min-width: 0; color: var(--fg-3); }
+
+/* Keep scrolled content clear of the mobile task header at every scroll position. */
+.ws-app:is([data-shell="phone"], [data-compact-web]) .task-conversation .timeline { margin-block-start: 10px; }
+
+/* Steadiness: regions that come and go keep their height, and what arrives rises in with opacity and a short translate only. */
+@keyframes ws-rise { from { opacity: 0; transform: translateY(6px); } }
+.mc-status-slot[data-active] { min-height: 36px; }
+.ws-status-slot[data-active] { min-height: 48px; }
+@media (prefers-reduced-motion: no-preference) {
+  .attempt-enter, .ws-status-slot > * { animation: ws-rise 160ms var(--ease-out) backwards; }
+}
+/* A phone's feed has an overlay scrollbar, so its composer keeps equal gutters. */
+html[data-shell="phone"] .task-conversation .dock, .ws-app[data-compact-web] .task-conversation .dock { padding-inline: var(--conversation-gutter); }

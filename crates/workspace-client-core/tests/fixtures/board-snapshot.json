@@ -1,0 +1,34 @@
+{
+  "projection": {
+    "protocol": {"major": 2, "mapping": 2},
+    "generation": "fixture-generation",
+    "projectId": "fixture-project",
+    "version": "3",
+    "highWatermark": "3",
+    "data": {
+      "type": "board",
+      "value": {
+        "items": [
+          {
+            "taskId": "fixture-task",
+            "description": "Fixture description",
+            "title": "Fixture title",
+            "titleAvailability": "ready",
+            "version": "3",
+            "executionId": null,
+            "phase": "draft",
+            "runtimeState": null,
+            "executionState": "not_started",
+            "waitReason": null,
+            "lastConfirmedAt": null,
+            "coordinatorRoute": null,
+            "warnings": []
+          }
+        ],
+        "nextCursor": null,
+        "highWatermark": "3"
+      }
+    }
+  },
+  "boardProduct": {"tasks": {}, "sprints": []}
+}

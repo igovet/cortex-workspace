@@ -1,0 +1,106 @@
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { InputModality } from "../../focus.slint";
+import { KitSizing } from "../controls/index.slint";
+
+// A single noninteractive window layer. The caller supplies the currently
+// hovered/focused trigger; margins, flips and placement are in layer coordinates.
+// For a clipped-label trigger, bind message to empty while the full label fits.
+export component KitTooltip inherits Rectangle {
+    in property <string> message;
+    in property <bool> hovered;
+    in property <bool> trigger-focused;
+    in property <bool> in-view: true;
+    in property <bool> touch-layout;
+    in property <length> pointer-x;
+    in property <length> pointer-y;
+    in property <length> anchor-x;
+    in property <length> anchor-top;
+    in property <length> anchor-bottom;
+    out property <bool> shown: ready && eligible && !dismissed;
+    out property <length> tip-x: box.x;
+    out property <length> tip-y: box.y;
+    out property <length> tip-width: box.width;
+    out property <length> tip-height: box.height;
+    out property <string> description: shown ? message : "";
+
+    private property <bool> anchored: trigger-focused && InputModality.keyboard;
+    private property <bool> eligible: !touch-layout && in-view && message != "" && (anchored || hovered);
+    private property <bool> ready;
+    private property <bool> dismissed;
+    private property <length> margin: 8px;
+
+    // Bind Escape, a scroll/window blur or resize owned by the host here. Press
+    // modality already dismisses via the shared pointer generation.
+    public function dismiss() {
+        dismissed = true;
+        ready = false;
+        delay.stop();
+    }
+
+    public function handle-escape() -> EventResult {
+        let was-shown = shown;
+        dismiss();
+        return was-shown ? EventResult.accept : EventResult.reject;
+    }
+
+    function arm() {
+        ready = false;
+        dismissed = false;
+        delay.stop();
+        if (eligible) { delay.start(); }
+    }
+
+    changed eligible => { arm(); }
+    changed message => { arm(); }
+    private property <int> pointer-generation: InputModality.pointer-generation;
+    changed pointer-generation => { dismiss(); }
+    init => { arm(); }
+
+    delay := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.stop();
+            root.ready = root.eligible;
+        }
+    }
+
+    box := Rectangle {
+        visible: root.shown;
+        width: min(words.preferred-width + 16px, max(0px, min(320px, root.width - 2 * root.margin)));
+        height: wrapped.preferred-height + 8px;
+        x: clamp(root.anchored ? root.anchor-x
+                : root.pointer-x + 12px + self.width > root.width - root.margin
+                    ? root.pointer-x - 12px - self.width : root.pointer-x + 12px,
+            root.margin, max(root.margin, root.width - root.margin - self.width));
+        y: clamp(root.anchored
+                ? (root.anchor-bottom + 6px + self.height > root.height - root.margin
+                    ? root.anchor-top - 6px - self.height : root.anchor-bottom + 6px)
+                : (root.pointer-y + 16px + self.height > root.height - root.margin
+                    ? root.pointer-y - 8px - self.height : root.pointer-y + 16px),
+            root.margin, max(root.margin, root.height - root.margin - self.height));
+        background: Theme.raised;
+        border-radius: Metrics.control-radius;
+        accessible-role: text;
+        accessible-label: root.message;
+        words := Text {
+            visible: false;
+            text: root.message;
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            accessible-role: none;
+        }
+        wrapped := Text {
+            x: 8px; y: 4px;
+            width: max(0px, parent.width - 16px);
+            height: self.preferred-height;
+            text: root.message;
+            font-family: Typography.ui-family;
+            font-size: Typography.cap-size;
+            line-height-factor: KitSizing.line-factor(Typography.cap-line-height, self.font-metrics.ascent, self.font-metrics.descent);
+            wrap: word-wrap;
+            color: Theme.text;
+            accessible-role: none;
+        }
+    }
+}

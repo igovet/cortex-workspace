@@ -1,0 +1,101 @@
+import { Metrics } from "../../tokens.slint";
+import { InputModality } from "../../focus.slint";
+
+// Touch-target arithmetic shared by the hit region and the layouts that reserve room
+// for it (owner-approved native-only A1: on a touch layout every control takes presses
+// over at least Metrics.touch-target in each direction without changing its paint).
+export global KitTouch {
+    // How far a full touch-target hit region reaches past a painted extent on each side.
+    public pure function extension(painted: length) -> length {
+        return max(0px, (Metrics.touch-target - painted) / 2);
+    }
+    // The gap two neighbouring controls need so their full hit regions do not overlap:
+    // the webview gap on a pointer layout; on a touch layout that gap widened just
+    // enough for both regions (never narrower than the webview gap).
+    public pure function gap(base: length, touch: bool, first: length, second: length) -> length {
+        return touch ? max(base, extension(first) + extension(second)) : base;
+    }
+    // One control's share of that gap on the side facing `other`: its own reach plus half
+    // of whatever the webview gap still needs beyond both reaches. Two facing shares add
+    // up to exactly gap(base, true, own, other).
+    public pure function share(base: length, own: length, other: length) -> length {
+        return extension(own) + max(0px, base - extension(own) - extension(other)) / 2;
+    }
+}
+
+// The press region of a painted control. On the desktop it is exactly the painted box,
+// as in the webview. On a touch layout it always grows to at least Metrics.touch-target
+// around the painted box without changing what is drawn: Slint routes presses to a child
+// outside its parent's bounds unless the parent clips.
+//
+// The growth is never capped. A dense row instead reserves the room in its layout
+// (KitTouchSlot / KitTouchRow, or KitTouch.gap), so neighbouring regions never overlap.
+// room-inline / room-block declare the room the owner reserved on each side; `crowded`
+// reports a touch layout whose reservation is smaller than the region it needs.
+//
+// Every press reports itself to InputModality, so the quiet focus line stays a
+// keyboard-only cue. `down` fires on that press for the control to take focus.
+export component KitHitArea inherits TouchArea {
+    in property <bool> touch-layout: false;
+    in property <length> painted-width;
+    in property <length> painted-height;
+    in property <length> room-inline: 1000px;
+    in property <length> room-block: 1000px;
+    out property <length> grow-x: touch-layout ? KitTouch.extension(painted-width) : 0px;
+    out property <length> grow-y: touch-layout ? KitTouch.extension(painted-height) : 0px;
+    out property <bool> crowded: touch-layout && (room-inline < grow-x || room-block < grow-y);
+    callback down();
+    x: -grow-x;
+    y: -grow-y;
+    width: painted-width + 2 * grow-x;
+    height: painted-height + 2 * grow-y;
+    accessible-role: none;
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down) {
+            InputModality.pointer-pressed();
+            root.down();
+        }
+    }
+}
+
+// Reserves layout room for one control's touch hit region. On a pointer layout it adds
+// nothing, so the row keeps its webview spacing. On a touch layout each side takes
+// KitTouch.share of the row gap against the neighbour on that side, so two slots side by
+// side are separated by exactly max(gap, reach + reach): the webview gap widened just
+// enough, also between controls of different sizes. previous-extent / next-extent give
+// the painted inline extent of the neighbours; left negative (the default) a neighbour is
+// taken to be the same size as this control, which is exact in a uniform row and at worst
+// wider than needed (never overlapping) in a mixed row. The control keeps its painted size.
+export component KitTouchSlot inherits HorizontalLayout {
+    in property <bool> touch-layout: false;
+    // The webview gap of the row (or column) this slot sits in.
+    in property <length> gap: 0px;
+    in property <length> block-gap: 0px;
+    // Painted inline extent of the control before / after this one in the row.
+    in property <length> previous-extent: -1px;
+    in property <length> next-extent: -1px;
+    // A slot inside a painted track (KitSegmented) reserves only the inline room.
+    in property <bool> reserve-block: true;
+    private property <length> own-extent: inner.preferred-width;
+    out property <length> reserved-start: touch-layout
+        ? KitTouch.share(gap, own-extent, previous-extent < 0px ? own-extent : previous-extent) : 0px;
+    out property <length> reserved-end: touch-layout
+        ? KitTouch.share(gap, own-extent, next-extent < 0px ? own-extent : next-extent) : 0px;
+    out property <length> reserved-block: touch-layout && reserve-block
+        ? max(KitTouch.extension(inner.preferred-height), block-gap / 2) : 0px;
+    padding-left: reserved-start;
+    padding-right: reserved-end;
+    padding-top: reserved-block;
+    padding-bottom: reserved-block;
+    inner := HorizontalLayout {
+        @children
+    }
+}
+
+// A row of controls with the webview gap on a pointer layout. On a touch layout wrap
+// each control in a KitTouchSlot with the same gap: the slots then carry the spacing.
+export component KitTouchRow inherits HorizontalLayout {
+    in property <bool> touch-layout: false;
+    in property <length> gap: Metrics.group-gap;
+    spacing: touch-layout ? 0px : gap;
+}

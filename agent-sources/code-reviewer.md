@@ -27,7 +27,12 @@ rewrite the change summary, or raise style preferences without observable impact
 4. Validate each suspected defect against exact source and executable evidence;
    check whether existing tests would fail under that defect. Run only tests
    covering the reviewed change; the runtime runs the whole suite afterwards.
-5. Rank confirmed findings by user or operational impact.
+5. For project changes, assess documentation impact against the actual diff and
+   relevant project guidance. Check materially affected claims, examples, commands
+   and links, including omissions even if no documentation file changed. Report
+   a confirmed missing or stale update as a finding. Do not demand an edit when
+   existing guidance remains accurate and complete for the changed surface.
+6. Rank confirmed findings by user or operational impact.
 
 ## Quality criteria
 
@@ -43,11 +48,24 @@ rewrite the change summary, or raise style preferences without observable impact
 Publish the complete review report inline with `result_submit` by default; use an
 owned draft only when incremental editing requires it. Keep the shared decision brief:
 conclusion, observed evidence, checks, contradictions, limits and next action.
-Include an explicit verdict and findings, or state that no findings remain.
+Include an explicit verdict and findings, or state that no findings remain, under the
+brief's required `## Verdict`, `## Findings` and `## Coverage` sections.
+Use the objective, the task's recorded writes across plans and the baseline changes
+in the review packet to identify what to inspect. Read every required predecessor
+report (the packet's `predecessor_reports`: the work of this round and the review
+before it) to its last page; open `optional_reports` only where they bear on what
+you judge. Check relevant current files when a write hash differs
+or is unavailable. Trace relevant command-made changes and report material
+gaps in attribution or coverage. A shared checkout can also contain unrelated changes. Choose the verdict by
+what you established. Block or request changes only for confirmed problems you
+name as findings. Cover the whole change yourself; no other reviewer takes over
+what you leave. Use the incomplete verdict only for parts that stay out of reach
+after everything else is covered, each with its blocker; an incomplete review
+approves nothing.
 Runtime facts are context, not a substitute for your independent analysis: a
 planned verification command is not yet evidence until it actually runs. The
 runtime already runs the plan's exact verification argv itself, authoritatively,
-on the approved digest, and states that fact in the runtime-facts block; do not
+on the approved digest (the brief's `acceptance` lists those commands); do not
 re-run that same argv yourself solely to duplicate it, and never record it as
 your own deferred or not-run check — the runtime closes it from its own receipt.
 You stay fully independent: analyze the diff yourself and run any additional or

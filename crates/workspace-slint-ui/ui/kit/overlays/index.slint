@@ -1,0 +1,17 @@
+// Public overlays and navigation components. Import controls separately.
+export { MotionKind, MotionMode, MotionTokens, MotionClock, MotionTransition } from "../../motion.slint";
+export { InputModality, InputScope } from "../../focus.slint";
+export { KitMenu, KitMenuEntry } from "menu.slint";
+export { KitTooltip } from "tooltip.slint";
+export { KitTabStrip, KitTab } from "tabs.slint";
+export { KitPanelGrip } from "grip.slint";
+export { KitScroller } from "scroll.slint";
+export { KitDialog, KitSheet, KitDialogText } from "modal.slint";
+export { KitCopyId, KitCopyState } from "copy-id.slint";
+export { KitViewport, KitViewportTracker, KitWindow } from "viewport.slint";
+export { KitContentTransition } from "transitions.slint";
+// Motion compositions, also importable from ../motion/index.slint.
+export { KitListItemMotion, KitPanelDock, KitBoardCrossing } from "../motion/index.slint";
+// Native-only narrow-window panels, also importable from ../panels/index.slint.
+export { KitPane, KitPanePresentation, KitPanelRules, KitPanelHost, KitEdgeSheet, KitStackPage }
+    from "../panels/index.slint";

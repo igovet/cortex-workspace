@@ -1,36 +1,50 @@
 # Cortex repository development
 
-Use `python3`. Runtime behavior belongs entirely below `./`.
+The product is Rust and contains no Python. Use the pinned Rust toolchain (`rust-toolchain.toml`) through `~/.cargo/bin/cargo` and run builds and tests under `umask 022`. Runtime behavior belongs entirely below `./`.
 Do not activate orchestration merely because this repository is named Cortex;
 only an explicit user selection activates the bundled orchestrator skill.
 
-Cortex is an incoming ACP v1 stdio agent (`src/cortex_acp.py`,
-`src/cortex_runtime/acp/`), not a plugin hosted inside another
-agent's process. See `docs/project/architecture.md` for the full section map.
+Cortex is the Cortex Workspace: the native desktop and Android apps over the
+local `workspace-service` runtime (the shipped Release package contains only
+`cortex-workspace` and `cortex-workspace-service`). Cortex is not an ACP agent
+and has no incoming ACP entry; it talks to the engine adapters
+(`claude-agent-acp`, `codex-acp`, OpenCode) over outgoing ACP. See
+`docs/project/architecture.md` for the full section map.
 The Codex-plugin/gateway harness (the MITM gateway, the pinned-dependency
 installer, native Codex profile registration, the lifecycle hook dispatcher, the
 Codex-native `_meta` adapter, and the `.codex-plugin/` manifest) is not part of
-the product. `SECURITY.md`'s "Current ACP boundary" describes the current security model.
+the product. `SECURITY.md`'s "Current Workspace service boundary" describes the current security model.
 Treat `docs/project/index.md`, `docs/features/index.md` and `SECURITY.md` as the current product references.
 Documentation never references tasks, assignments or task reports.
 
 The runtime owns the task lifecycle, dependency graph, scheduling, engine routes,
-permissions, mandatory independent review, verification and completion. Models
+permissions, mandatory independent review, verification and completion. Fast
+retains the current independent-review obligation when review is required. Models
 propose plans, analyze evidence and submit reports/results. Keep tool argument
 contracts in advertised schemas and property descriptions, never in skills or
 profile instructions. One narrow exception: the `codex-acp` tool cheat sheet
-(`src/cortex_runtime/delegation/codex_tool_cheat_sheet.py`) may restate required
+(`compose` in `crates/workspace-service/src/native_instructions.rs`) may restate required
 and optional fields, enum values, array item fields, schema-derived numeric/length
 bounds and an example call, because it is rendered mechanically from the live
-channel tool schemas (`channeled_base_tools()` plus `tool_definitions()`) at session start and appended only to `codex-acp`
+channel tool schemas (`schema::catalogue` in `crates/cortex-engine/src/schema.rs`) at session start and appended only to `codex-acp`
 sessions, whose code mode lists nested tools by name and description only. It
 is derived output, not authored prose: never hand-edit contract text into it,
-and it does not reintroduce model-driven delegation. Preserve all 23 profiles (22 specialists and the consultant)
-and their shared report protocol. Do not reintroduce model-driven delegation,
+and it does not reintroduce model-driven delegation. Generate only the five canonical worker
+profiles. Compose worker instructions from a base and the selected competency
+modules. Retained roles keep their original access classes, routing and shared
+report protocol. Do not reintroduce model-driven delegation,
 acceptance or compatibility routes. Model-originated mutations require dispatched,
 channel-verified MCP tools/call; runtime-owned state transitions and events commit
 transactionally. Release readiness is decided only by the checks listed in
 `docs/project/verification.md`; do not treat a checkout as releasable without them.
+
+New start and resume paths bind their own input to its task, attempt and turn,
+then use the existing scheduling, continuation and completion decisions. Add a
+separate decision only when the runtime must choose a different outcome. Before
+repeating work, record which input or requirement changed and which prior result
+that invalidated. Retain independent completed work and applicable review and
+verification evidence. When command delivery is uncertain, reconcile its
+recorded outcome before issuing another command.
 
 Throughout design, implementation, qualification, and live work, use only
 capabilities that are actually supported and observable in the currently installed
@@ -42,9 +56,76 @@ impossible; do not wait for or request a new host, synthesize evidence, claim a
 host enforced a boundary it did not, or mark an attempt accepted without real
 evidence. Tests and acceptance scenarios must themselves be executable today.
 
+Tasks finish without self-made blockers. The runtime records host facts at
+task start (GitHub CLI and native logins by exit code, passwordless or
+password-needed sudo, free space, display, Docker, Git state) into the
+coordinator's capsule; plan around them from the first turn instead of
+discovering them late, and treat a gap as a fact to work around, not a stop.
+Project rule files (`AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`,
+`.agents/`, `.claude/`, `docs/project/verification.md`) carry no default write
+protection: when the work needs a rule-file change, the runtime approves it like
+any other project file and the owner is not asked; only an explicit owner
+`deny-write: <path>` protects one. Reuse built
+packages; `build-deb` keeps only the newest two builds and caches per channel
+(`scripts/cortex-xtask.sh clean-builds`), and `target/` is cleaned only with an
+explicit `cargo clean`.
+
+### Temporary files from builds and verification
+
+The agent that starts a build, test or qualification run owns its cleanup,
+including work delegated to subagents. Before creating a large worktree,
+toolchain copy or compilation cache, check free space on the filesystem that
+backs the scratch directory. Reuse compatible inputs and retire a superseded
+run before creating its replacement.
+
+Orchestration never writes to the system `/tmp` or `/var/tmp`. For every project the
+runtime creates a private `.tmp` in the project folder, ignores it locally in
+`.git/info/exclude`, and points `TMPDIR`, `TMP`, `TEMP` and tool-specific temp
+variables of every command and session at a directory inside it. Scripts of this
+repository source `scripts/project-tmp.sh` (`project_tmp`, `project_scratch`). This
+repository's own test suites need a scratch outside every Git work tree (some assert
+a folder in no repository; the store refuses tmpfs), so `outside_git_scratch` and
+`cortex-xtask test-fast` use the caller's `TMPDIR` when it qualifies, otherwise
+`CORTEX_TEST_SCRATCH`, `$XDG_CACHE_HOME/cortex-scratch` or `~/.cache/cortex-scratch`, and
+otherwise keep the runtime's `.tmp` scratch. The owner-storage guards ignore a `.cortex` or
+`.cortex-dev` marker at an ancestor when the path continues through that ancestor's
+top-level `.tmp` or `.cache/cortex-scratch`
+(`cortex_core::project_tmp::path_in_scratch_of`); never the system temp.
+Do not create `.tmp` by hand.
+
+For disposable build and verification worktrees on a configured build mount, launch the complete run through `scripts/with-build-storage.sh --worktree COMMAND [ARG ...]`. Write its report and handoff evidence under `$CORTEX_BUILD_EVIDENCE`. In an existing checkout, `scripts/with-build-storage.sh ~/.cargo/bin/cargo ...` selects the shared compiler cache. Use the normal Dev/Release package launchers for archive builds.
+
+Give each run a private scratch directory and a separate private evidence
+directory. Set up cleanup at launch for success, failure and interruption.
+For detached jobs, bind cleanup to the job's lifetime. On restart, reconcile
+abandoned directories against the recorded job identity. Preserve the report,
+necessary diagnostic logs and any package needed for handoff or the next check.
+Verify retained package hashes before releasing the scratch copy.
+
+Once the last consumer finishes, remove that run's disposable worktrees,
+extracted packages, copied tools, dependencies and build outputs, including
+those under the project's `.tmp`. Check for remaining processes, mounts and
+dependent runs before removal. Use exact owned paths and unregister temporary
+Git worktrees with Git. Record the retained evidence path, reclaimed space
+and any still-active directory with its cleanup owner. `clean-builds` handles
+the package build tree; the launcher owns these additional directories.
+
+## Native app design rule
+
+The native Rust and Slint app (`crates/workspace-slint-ui` and the Slint desktop and
+Android apps) is built as well as it can be for a native app, not as a literal copy of
+the webview (`packages/workspace-ui`). The webview stays the reference for colours,
+sizes and spacing, and parity is kept wherever it is right. When a different native
+approach is better, do not adopt it silently: propose it to the owner through the
+question route with the current webview behaviour, the proposal, the reason and the
+consequences, and adopt it only after the owner explicitly approves. Document each
+approved deviation as native-only in `docs/cortex-workspace/native-design-system.md`.
+A proposal the owner has not decided stays a proposal and the webview behaviour applies.
+This binds every later task that touches the native app.
+
 ## Qualification evidence discipline
 
-Apply these rules to ACP qualification evidence:
+Apply these rules to qualification evidence:
 
 - Never invent, synthesize, or infer a passing result from an absent signal;
   an unsupported or unobservable signal is reported as such (`not_applicable`
@@ -61,22 +142,35 @@ Apply these rules to ACP qualification evidence:
 
 
 Use one real `pipeline.md` per task, newest edition first with older editions
-below. Other reports are immutable real Markdown files. Both published task
-documents and the SQLite metadata/relations index live under the one
-project-local `.cortex` store (`<project>/.cortex/cortex.sqlite3`, published
-document bodies under `<project>/.cortex/` alongside it); there is no
-`.codex/cortex` anywhere. `tests/test_package.py` asserts exactly one
-`.cortex/cortex.sqlite3` per project. Both the newest-first catalogue and
-report content use bounded cursor reads. Workers select relevant reports rather
-than reading everything.
+below. Other reports are immutable real Markdown files. Each logical project
+and channel has one private SQLite database and published Markdown tree under
+the channel's XDG state root (default release `~/.local/state/cortex/projects/`).
+Linked worktrees share that store. Workspace Dev has its own state root and
+never reads, imports or migrates the release store. The project-side `.cortex`
+and `.cortex-dev` directories retain a location marker for their channel.
+Both the newest-first catalogue and report content use bounded cursor reads.
+Workers select relevant reports. See [storage and recovery](docs/project/storage.md).
 
-When a normal writable `Store(..., initialize=True)` opens a project-local
-format-11 database, it automatically performs the verified format-11 to
-format-12 migration under the exclusive access lock and retains a private
-backup in `.migration-backups/`. A non-initializing inspection open
-(`initialize=False`) must remain non-mutating and report
-`legacy_storage_migration_required`; format 10 and unknown formats remain
-fail-closed and require the explicit migration tool where supported.
+
+When the Rust store (`crates/cortex-core`) opens a project-local format-11
+database with `Store::open(.., OpenMode::Initialize)`, it automatically performs
+the verified format-11 to format-12 migration under the exclusive access lock,
+retains a private backup in `.migration-backups/`, and relocates eligible legacy
+storage with a verified location marker. For a format-11 input,
+`OpenMode::InspectImmutable` and `LiveReadOnly` leave the store untouched and
+report `legacy_storage_migration_required`. Format 10 and unknown formats
+remain fail-closed (`unsupported_storage`). The format upgrade runs automatically
+and format backup restore remains a library operation. The service moves any
+project-local store, a format-12 one included, to the channel state root on
+activation and removes the project-side copy (no owner command returns a store to its checkout). Read-path indexes and planner statistics are in-format additions, not a
+format change: every `OpenMode::Initialize` open of a format-12 store creates a
+missing additive index inside its `BEGIN IMMEDIATE` install transaction and runs
+SQLite's bounded `PRAGMA optimize` under the exclusive access lock; read-only and
+inspection opens accept a store with or without them (see
+`docs/project/storage.md#runtime-indexes-and-offloaded-worker-activity`). Initialize never opens an existing database file with a plain
+descriptor (closing it would drop the process's POSIX locks and let another
+process delete the live WAL/SHM); see `create_private_database` in
+`crates/cortex-core/src/store/locks.rs`.
 
 Read relevant `docs/project/` and `docs/features/` pages before nontrivial work; they define the current
 product contract. Also read applicable `docs/project/` and `docs/features/`
@@ -88,153 +182,168 @@ host logs out of repository documents and diagnostics. Report unrun checks.
 
 For this release use semantic version 1.0.6. After any package payload
 edit, regenerate its complete content hash with
-`python3 -B scripts/cortex_package.py stamp` before release-sensitive checks.
+`scripts/cortex-xtask.sh package stamp` before release-sensitive checks.
 Run package, profile-generation and test checks sequentially in the same
-checkout. Use the smallest meaningful tests first. Source-only profile checks use
-`python3 -B scripts/generate_agent_profiles.py check` (the script takes one
-positional action, `check` or `write`; it has no `--check` or `--dry-run` flag).
+checkout. Before handing any desktop .deb to the owner, require the exact archive to pass the installed-package real-input gate in docs/project/verification.md, sequentially on disposable virtual screens, never in the owner’s session. Use the smallest meaningful tests first. Source-only profile checks use
+`scripts/cortex-xtask.sh profiles check` (it takes one positional action,
+`check` or `write`; `check-generated` runs the contract, instruction and profile
+checks together, and `package check` validates the stamp).
 
 ## Live and model-policy rules
 
-Real-client qualification uses a throwaway Zed profile, isolated Zed
-`HOME`/XDG directories, and a separate disposable project. Do not change the
-user's stable Zed settings or session. Codex and Claude use the user's existing
-production native accounts: the test Zed's Cortex agent entry overrides only
-its child process's `HOME` with the real user home while the Zed process and
-Cortex XDG config/state remain disposable. Do not create test engine accounts,
-copy credentials, or run an isolated engine login. Check native login status
-without printing credentials before relying on either engine.
+Codex and Claude use the user's existing production native accounts. Do not
+create test engine accounts, copy credentials, or run an isolated engine login.
+Check native login status without printing credentials before relying on either
+engine.
 
-Default verification is no-paid: targeted pytest, the Paseo plugin type-check
-and `npm --prefix integrations/paseo run test:*` scripts, and the no-paid smoke
-harness. No standing approval for paid live checks exists. Run a paid live check
-only when the owner explicitly requests it for the current work and names the
-mode: `cli` (headless, through the guarded Paseo CLI) or `desktop` (the Paseo
-Electron app). Without such a request, do not launch a paid model call or a
-live Paseo run; report each applicable live check as not run with the blocker
-"paid live check not requested by the owner". A request covers only the named
-mode and the work it names. Run requested paid checks only through
-the isolated dev Paseo setup: the permanent `~/.paseo-dev` daemon, its separate
-Electron profile at `~/.config/Paseo-dev`, a disposable project, and the Cortex
-runtime launched by that daemon from the explicit absolute checkout plugin path.
-Never use production `~/.paseo` or the production Cortex agent. Preserve the
-production-account rules above. Use only an explicit owner-selected route
-for a requested check, supported by current settings and observed host data;
-do not substitute or automatically escalate to another route. Heavy models
-remain prohibited in routine live qualification. Check native login
-status without printing credentials before relying on either engine.
+Default automated verification is no-paid: targeted `cargo test` runs, the
+workspace package scripts and the no-paid desktop smoke. The only standing paid approval is the one
+short light-model standalone Workspace Dev desktop scenario required below
+(`owner-answer-2026-11-29-dev-deb`). For every other paid live check, require an explicit owner request for the current work naming the
+mode and surface, and record its approval reference. Without that request,
+report each applicable live check as not run with the blocker "paid live check
+not requested by the owner". Approval covers only the named work, mode and
+surface.
+
+- **Standalone Cortex Workspace:** Run all functional checks of every change first
+  in the checkout web loop described in [verification](docs/project/verification.md#fast-workspace-web-loop),
+  with targeted no-paid tests, before any build. Build an archive only after they
+  pass, once, and reuse it; reproduce and fix a problem found in a build through
+  the web loop, not by rebuilding after each fix.
+  As a final step, build one fresh **Dev channel** desktop archive (`cortex-workspace-dev`)
+  only when the change affects packaging and package composition, the Tauri or native
+  desktop shell, installation, service startup or service integration, or the
+  owner asks for it. A service-internal or UI-only change does not by itself
+  trigger the archive; use focused tests and the web loop for it. When triggered,
+  pass the no-paid smoke and one short paid scenario on an owner-selected,
+  currently supported light-tier model, and install that same archive on the
+  owner's computer and leave it installed for inspection. Record the standing
+  approval as `owner-answer-2026-11-29-dev-deb`; it covers one short scenario
+  only, on the standalone Dev `desktop` surface. Follow the
+  [desktop procedure](docs/project/verification.md#standalone-cortex-workspace-desktop):
+  smoke supplies the exact-archive evidence for drive; both test by extraction
+  with real HOME, keyring and existing native/gh logins, private per-run Dev
+  XDG roots, private authenticated Xvfb for the required checks, and a
+  disposable project. The separate host installation must not require the
+  owner to type a sudo password. Never install, modify or restart the release
+  package or service, or use or change the owner's
+  projects, settings, registrations or stores during qualification. Observe
+  the real window with XTEST input and screenshots or recordings.
+
+On the standalone route, preserve the production-account rules above: no copied
+credentials, test accounts or engine login; check native login status without
+printing credentials. Use only an explicit owner-selected engine/model route
+supported by current settings and observed host data; do not substitute or
+automatically escalate. Heavy models remain prohibited in routine live
+qualification.
 
 The no-paid default automated suite
-(`PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest -q`, see
+(`scripts/cortex-xtask.sh test-fast`, see
 `docs/project/test-matrix.md`) cannot reach a paid engine and is not a
-substitute for live qualification. The only paid probes are
-`scripts/cortex_codex_probe.py` and `scripts/cortex_claude_probe.py`; both
-continue to require `--i-authorize-paid-call` and `--approval-ref`; run them
-only on an explicit owner request and pass a reference naming that request
-(for example `owner-request-<date>-cli`). `scripts/cortex_acp_smoke.py` is the no-paid
-startup smoke harness (schema-validated launch/protocol surface only, not GUI
-evidence).
+substitute for live qualification. Every paid live check requires an explicit
+owner request naming the mode and surface; pass a reference naming that request
+as its approval reference.
+
+The default runner runs its steps one at a time under GNU `timeout`
+(`--kill-after=5`; 900 s for build, 1140 s for cargo, and 600 s for npm), passes a 60-second per-test deadline to the Vitest suites, points
+`HOME`/`XDG_*` at a scratch directory and runs cargo `--locked --offline`.
+A missing prerequisite (cargo, npm, installed `node_modules`, GNU `timeout`)
+fails explicitly with exit 2. Do not run an unbounded whole-workspace test
+command. Targeted `cargo test` commands must also use GNU `timeout`; keep
+package, profile and test checks sequential.
 
 
 This release-verification obligation belongs to the owner of the Cortex
 change. Run live workloads against a separate isolated project, never against
 this checkout itself.
 
-## Paseo development and plugin safety
+### Model-led interactive testing
 
-Never update, reinstall, or otherwise modify the production Paseo installation,
-~/.paseo, or its cortex-acp plugin. All Paseo/plugin validation must use only the
-permanent dev instance at ~/.paseo-dev, its separate Electron profile
-~/.config/Paseo-dev, a distinct daemon endpoint, and a disposable project. Refresh
-that dev home only with python3 -B scripts/cortex_paseo_clone.py while its dev daemon
-is stopped; the production home is read-only to that utility. Before using an
-isolation flag or environment variable, verify it against the installed Paseo version
-and ACP bridge. Follow [the dev Paseo environment guide](docs/project/dev-environment.md).
-A read-only `/opt/Paseo/resources/bin/paseo --version` check on 2026-10-14 reported
-installed Paseo 0.11.2; CLI/isolation observations recorded for 0.10.x and 0.9.x are
-historical and do not qualify 0.11.2.
-A read-only `--version` check on 2026-10-16 reported installed Paseo 0.11.4, and its guarded CLI help matched the `run`, `send`, `wait` and `inspect` options recorded in the dated note of docs/project/dev-environment.md. This does not requalify 0.11.2 or the historical 0.10.x and 0.9.x observations.
-A read-only `--version` check on 2026-10-23 reported installed Paseo 0.12.0, and the guarded wrapper's `run`, `send`, `permit`, `wait` and `inspect` help each exited 0 with the options recorded in the dated note of docs/project/dev-environment.md. An owner-requested paid `cli` qualification that day, through the isolated `~/.paseo-dev` daemon and a disposable project, passed the lifecycle/review/verification, model-remark consent and question/answer resume scenarios. This qualifies CLI runtime/protocol behavior on 0.12.0 only: rendered desktop/GUI behavior was not run, and it does not requalify the 0.11.x, 0.10.x or 0.9.x observations.
-A read-only `--version` check on 2026-11-03 reported installed Paseo 0.15.0, and the guarded wrapper's `run`, `send`, `permit`, `wait` and `inspect` help each exited 0 with the options recorded in the dated note of docs/project/dev-environment.md (`send` also advertises `--behavior`, and `permit allow` supports `--input`). An owner-requested paid `cli` qualification that day, through the isolated `~/.paseo-dev` daemon and disposable projects, passed the lifecycle/review/verification, model-remark consent (on a Git-initialized fixture; an earlier non-Git fixture failure is recorded in the dated note) and question/answer resume scenarios. This qualifies CLI runtime/protocol behavior on 0.15.0 only: rendered desktop/GUI behavior was not run, and it does not requalify the 0.12.0, 0.11.x, 0.10.x or 0.9.x observations.
-Recheck the installed CLI/bridge and guarded wrapper before live use. Invoke python3 -B scripts/cortex_paseo_dev.py --
-...; it defaults to ~/.paseo-dev, rejects ~/.paseo, and blocks command-level endpoint
-overrides. If the installed build cannot be shown to isolate every required state and
-the daemon endpoint, do not launch Paseo or install the plugin; report the missing
-evidence.
+Live acceptance of a client (the desktop window, a web page or an editor) is
+operated by the testing model itself, step by step. At each step the model
+observes the real isolated client (a screenshot it actually views, plus window or
+store readback), chooses the next bounded action from that current state,
+performs it (one input command, one click, one typed value) and inspects the
+result. It diagnoses a deviation when it happens and never skips a required
+observation. An unattended shell script, scenario runner, timed sleep, auto-click
+flow or other playback must not stand in for the tester, and a long foreground
+wait is not testing. Supported helpers are allowed for isolation, launch,
+cleanup, single input commands, observation and evidence capture, and so are
+checklists. Deterministic unit, integration and no-paid smoke checks and the
+mandatory package and installed-package regressions are unchanged; they are not
+live acceptance and do not replace it. The fixed Auto runner
+(`scripts/qualify-dev-auto-driver.mjs`) is fixed check automation: its verdict is
+store evidence for that one scenario, never the model-led observation of the
+window.
 
-### Requested live modes: `cli` and `desktop`
+Current limit: `qualify-dev-deb.sh drive` runs one trusted foreground executable
+for up to 40 minutes and tears the private display down when it exits. It has no
+hold-open or attach mode, so a model cannot operate that window step by step
+through `drive` alone. This is a documented gap, not a waiver of the gate: report
+the interactive observation as not run until a supported mechanism exists, and
+keep the paid and archive-binding rules below unchanged.
 
-Both modes run only on an explicit owner request naming the mode (see above).
-In `cli` mode, drive a Cortex agent headlessly through the guarded wrapper
-(`run`, `send`, `permit`, `wait`, `inspect`) and check outcomes against the
-disposable project's `.cortex` store; it establishes runtime and protocol
-behavior, not rendered GUI behavior. In `desktop` mode, use the Electron app as
-described below. See the dev Paseo environment guide for the `cli` commands.
+### Standalone desktop testing procedure
 
-### Dev Paseo GUI verification
+Use the [binding verification procedure](docs/project/verification.md#standalone-cortex-workspace-desktop).
+Run from the checkout, as the owner. Use `outside_command` for qualification;
+the persistent installation requires an authorized full-host route. Set `archive`
+to the absolute path printed by the build.
 
-For a requested `desktop` check, use the persistent isolated dev home with the
-Paseo Electron Desktop application. The historically inspected Paseo 0.10.0 CLI help listed CLI commands but no web-client launch
-command. This does not establish whether a daemon-served UI exists. Use the
-Electron app connected to the isolated dev daemon for rendered behavior unless
-a supported alternative is independently verified. Until recovery is qualified for the deployed version, apply plugin updates between active tasks. A host SIGKILL without SIGTERM cannot be recorded; native engine actions have no retained command receipt. Outside a
-requested `cli` check, CLI use is secondary and covers daemon health, plugin
-registration and logs only.
+```bash
+# Host facts only (display, logins, sudo, Docker, free space, tools); never fails on a gap:
+bash scripts/qualify-dev-deb.sh probe
+# Build once; use the absolute archive path printed by the Dev builder:
+(umask 022; bash scripts/build-dev-deb.sh)
+# No-paid preflight on the exact archive:
+bash scripts/qualify-dev-deb.sh smoke --xvfb --archive "$archive"
+# After the installed-package gate passes, install on the owner host and leave installed:
+# For a local helper configured to require signed Dev packages, sign that exact archive first:
+# scripts/cortex-xtask.sh update-sign "$archive"
+env -u SUDO_ASKPASS bash scripts/qualify-dev-deb.sh install --archive "$archive"
+# One short paid light-model desktop scenario (approval: owner-answer-2026-11-29-dev-deb).
+# The driver is fixed check automation, not the model-led testing required above.
+# SMOKE_DIR is the evidence directory of the successful private-Xvfb smoke of this archive.
+bash scripts/qualify-dev-deb.sh drive --archive "$archive" --smoke-evidence "$SMOKE_DIR" -- /absolute/path/to/foreground-scenario-driver
+# Delete named stale Dev build pairs only after all checks finish:
+bash scripts/qualify-dev-deb.sh cleanup build-XXXXXXXX
+# Disk hygiene (keeps the newest per channel; also automatic after every successful build):
+scripts/cortex-xtask.sh clean-builds --dry-run
+```
 
-Before testing, install plugin dev dependencies and pass type-check:
+Smoke and drive extract with `dpkg-deb -x` into a private scratch directory,
+run the service and desktop under private Dev roots, and remove scratch at
+teardown. They do not register or test the owner-host installation. The install
+command uses `sudo -n` and needs existing noninteractive authorization for the
+machine's Cortex package helper or for apt. Only the separate manual
+`install --askpass` mode can open a password prompt.
+Use an authorized full-host route for installation; do not bypass host consent
+or change sudo policy. If noninteractive authorization is unavailable, record
+the failed or unrun installation rather than prompting for a password. Remove
+only stale build files, not the installed Dev package.
 
-~~~bash
-npm --prefix integrations/paseo ci
-npm --prefix integrations/paseo run typecheck
-npm --prefix integrations/paseo run test:activation
-npm --prefix integrations/paseo run test:steer
-~~~
+Drive always runs on a private authenticated Xvfb (never the owner's display);
+`--real-display` is for smoke only. Xvfb, xauth, mcookie, xdpyinfo, xdotool and xprop
+are required, and a missing one exits 1. View PR addresses are recorded as digests in
+`opener.sha256` and never handed to a browser (`--capture-opener` is accepted but
+unnecessary).
 
-Type-check failures block GUI testing. Always supply the plugin directory as a
-full absolute path during testing. The plugin is edited in isolated git worktrees,
-so its path changes between sessions. Resolve it from the current worktree root,
-for example:
+The launcher verifies the exact archive (package name, manifest SHA-256,
+bundled engines), extracts it without maintainer scripts and starts its service
+and desktop with private Dev XDG roots and the owner's real HOME, session bus
+and gh configuration. It unsets `CORTEX_ROUTING`. Smoke sends no task: it reads
+back machine settings, the observed light route and the matching portable
+default over the run's own socket, clicks the window and keeps a screenshot.
+Before paying, the driver repeats the settings and route/default readback on
+its own socket, confirms the route in the rendered app and checks native login
+by exit code without printing credentials. A desktop window does not qualify
+phone-width behavior; View PR needs an accepted task with a PR, Update needs
+`taskWorktrees`, and older pages need a long enough conversation.
 
-~~~bash
-python3 -B scripts/cortex_paseo_dev.py -- start --timeout 60 --json
-python3 -B scripts/cortex_paseo_dev.py -- plugin install "$PWD/integrations/paseo" --json
-python3 -B scripts/cortex_paseo_dev.py gui
-~~~
-
-For Xvfb environments use:
-
-~~~bash
-python3 -B scripts/cortex_paseo_dev.py gui --xvfb
-~~~
-
-The `gui` helper selects ~/.paseo-dev, the separate ~/.config/Paseo-dev Electron
-profile, binds remote debugging to 127.0.0.1 on a free port it selects by default
-(or the explicit `--port`), and removes ELECTRON_RUN_AS_NODE before launch. A
-busy explicit port fails before launch. It prints the selected DevTools URL and
-private DISPLAY when using --xvfb. With `--xvfb`, it starts a private Xvfb on a free display, sets that
-display only for the Electron child, and stops the Xvfb when the GUI exits; it never
-inherits the user desktop display in that mode. The wrapper passes the current
-worktree root to the dev daemon for the local plugin runtime. After the GUI check,
-stop the dev daemon:
-
-~~~bash
-python3 -B scripts/cortex_paseo_dev.py -- daemon stop --timeout 15 --json
-~~~
-
-In Paseo Desktop, inspect the rendered timeline and the specific UI behavior under
-test. CLI output, logs and CDP inspection alone do not establish a rendered GUI
-result. Use CLI through the guarded wrapper for secondary diagnostics, with the
-plugin path explicit when installing:
-
-~~~bash
-python3 -B scripts/cortex_paseo_dev.py -- status --json
-python3 -B scripts/cortex_paseo_dev.py -- plugin ls --json
-python3 -B scripts/cortex_paseo_dev.py -- logs <agent-id> --json
-~~~
-
-For retained-history checks, omit `--tail` and retain the exit status, output
-byte count, structural event count, safe first/last event identities and any
-explicit error. The currently installed Paseo's `logs --help` and retained-history behavior must be checked before
-relying on historical 0.9.2 observations; if completeness cannot be independently
-established, mark that check unverified. Do not store message bodies or raw logs in
-repository documents or reports.
+Environment problems are facts, not stops. For smoke and drive, exit 3 lists
+unobserved steps; a refused noninteractive install is a separate failure.
+Adapt where possible: use a private Xvfb, install what is missing,
+ask the owner to sign in through the question route while other work
+continues, or report the step as not run. Never present an unobserved step as
+a pass. Build an archive once and reuse it (`--archive newest`); do not rebuild
+packages repeatedly, and never write isolation infrastructure for a run.

@@ -1,11 +1,131 @@
 # Deterministic recovery capsules
 
-> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed.
+> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
 
-This page documents `src/cortex_runtime/recovery/capsule.py`
-and the `read_capsule` MCP tool (`delegation/mcp_tools.py`,
-`delegation/contracts.py`). A capsule is a **derived, rebuildable view**
+## Native retained-state capsule (current Rust runtime)
+
+The native coordinator, worker, reviewer, guidance and answer prompts carry a
+retained-state capsule built by `cortex-core/src/recovery_context.rs`. It is
+bounded by construction and never stops a task for size:
+
+- Every section has its own character budget and keeps its newest rows. Any
+  section that drops rows adds an entry to the top-level `clipping` array
+  (`section`, `total`, `included`, `omitted`, `omitted_which`, `how_to_read`),
+  so an omission is always visible and nothing is invented.
+- The numeric `id` of a `retained_decisions` entry is a correlation id only; every
+  entry carries `id_readable: false` and no read tool accepts it (`read_source`
+  takes only a `source_ref` from `list_sources` or a constraint id followed by
+  `:constraint`). Readable evidence is listed per entry in `evidence` as typed
+  references with the tool and its exact argument (`read_report` with `report_id`,
+  `read_large_output` with `large_output_id`, or an inline marker naming the
+  context section that already carries the bounded diagnostic, such as
+  `verification_failure`). Verification entries also carry a bounded
+  `checks_summary`. The top-level `event_reference_guide` states this rule. An
+  `invalid_source_ref` or `unknown_source_ref` refusal repeats it.
+- Per-call chatter is not restated in `retained_decisions`: per-command events
+  (`NATIVE_COMMAND_*`), per-permission events (`NATIVE_PERMISSION_REQUESTED`,
+  `NATIVE_PERMISSION_DECIDED`, `NATIVE_PERMISSION_AUTO_ALLOWED`,
+  `NATIVE_PERMISSION_CANCELLED`), report page reads (`REPORT_PAGE_READ`), external
+  tool calls (`EXTERNAL_TOOL_AUTHORIZED`, `EXTERNAL_TOOL_RESULT`), session
+  configuration (`NATIVE_ACCESS_MODE_CONFIRMED`, `NATIVE_SESSION_CONFIGURED`),
+  route selection (`NATIVE_ROUTE_SELECTED`), degenerate-turn records
+  (`NATIVE_TURN_DEGENERATE`), guidance, routing and delivery events. The list is
+  `NOISE` in `crates/cortex-core/src/recovery_context.rs`; a busy worker turn
+  therefore no longer pushes the plan, verification and answer decisions out of
+  the 6,000-character decision budget. The runtime finds the newest retained
+  decisions by event type and reads the matching payloads. `command_events_not_restated` counts the
+  command events up to 1,024. When more events exist,
+  `command_events_not_restated_is_lower_bound` is true. The separate
+  `unresolved_commands` section lists started commands without a recorded
+  outcome (marked "do not replay"). A matching finished or recovered event
+  must belong to the same task and follow the start in journal ID order. The
+  receipt reference takes precedence over a legacy top-level reference. A
+  recovery event can record that the outcome remains unknown. The journal
+  preserves that disposition, and an outcome must come from its retained
+  evidence.
+- Only a worker capsule carries `capacity` (its task's capacity reservations);
+  a coordinator capsule omits the section, which no coordinator decision uses.
+- The full capsule is sent once per context generation (session open, session
+  replacement, observed compaction). Later prompts in the same generation whose
+  engine confirmed the full capsule carry a one-line reference with the task
+  state and plan revision, saying whether the retained state changed since; the
+  model reads the current capsule with `read_capsule` (see
+  [context generations](../context-generations/index.md)).
+- Native reviewers receive a separate projection in place of the general task
+  history. It keeps the current review node and scope, packet edition and
+  binding event, predecessor report pointers, and retained owner constraints.
+  Oversized fields are marked as clipped. Use `read_capsule` for the complete
+  current packet and `read_large_output` when it is deferred. If the packet is
+  missing or stale the capsule says so and never substitutes an older packet.
+  The packet and its digest are evidence pointers, not authority or coverage.
+- The accepted plan is carried once. `plan_summary` holds node ids and a bounded
+  verification list; `PLAN_ACCEPTED` and `WORKER_COMPLETED`/`WORKER_FAILED`
+  decision rows are reduced to ids, and results live only in `current_nodes`.
+- `current_nodes` keeps every node's id, role, status, stage and assignment
+  exactly, and beside its result the result's `report_ref`, `verdict`,
+  `assignment_outcome` and report-structure marker, so clipping never cuts an
+  identifier. Objectives, scopes, dependency lists and results fall back through
+  shorter previews (with `size_chars` and `sha256`); at the last tier the result
+  prose is omitted (`result_omitted`, read the report by its `report_ref`) until
+  the whole list fits its budget, which is guaranteed for the 64-node,
+  8,000-character plan admission maximum. The recipient worker's own objective
+  is always complete.
+- `constraints` lists the owner's messages to a working task (`owner_steering`
+  rows, id `steering:<n>`, with their `deny_write`/`allow_write` paths and
+  delivery), newest first, together with any constraint rows a store of the
+  former runtime carries.
+- `owner_write_denials` lists the owner's `deny-write:` paths in force and
+  `rule_file_protection` default rule-file protections, always empty: rule files are
+  edited with the runtime's approval (see [rule files](../steering-and-questions/index.md#project-rule-files)).
+- `environment` carries the newest `ENVIRONMENT_PREFLIGHT` facts the runtime
+  recorded when the task started (bounded to 2,500 characters; `recorded:false`
+  when none exists): exit-code-only GitHub CLI, native Codex and Claude login
+  status, whether `sudo -n true` works (`passwordless`) or a password is needed
+  (`password_needed`, answered through the owner's password prompt), Docker,
+  whether nested unprivileged sandbox startup works (`nested_sandbox`: `available`,
+  `denied` or `not_installed`, from one exit-code-only two-level `bwrap` launch; when
+  `denied`, the runtime refuses an explicit `bwrap`/`unshare` worker `command_run`
+  with `nested_sandbox_unavailable`, the plan's runtime verification owns such
+  checks, and `command_run`/`outside_command` descriptions state the fact),
+  free space of the project volume and of the system temp directory (observation only; nothing is written there), display/session variables and the
+  project's Git branch, upstream and change counts. They are facts for planning,
+  never blockers. The preflight (`crates/workspace-service/src/native_preflight.rs`)
+  runs every probe in parallel within 3 seconds in total with stdin, stdout and
+  stderr closed (only `git status` output is read, bounded), caches host facts once
+  per service start and refreshes them at each task start; a probe that times out
+  reports its cached value with `stale_seconds`. The Codex and Claude CLIs are
+  asked only where their native login files already exist (the marker settings
+  reads); elsewhere the fact is `not_logged_in` with
+  `source: "no_native_login_files"` (or `unknown`, `native_home_unusable`)
+  without launching a CLI that would create its native home. The event is not
+  restated in `retained_decisions`.
+- A follow-up owner message is written to both the internal `native_*` session
+  and the ACP session so both histories display it; the capsule lists it once
+  (an internal copy is skipped when an identical ACP copy exists at the same
+  moment). A repeated message sent later is a separate message and stays.
+- A retained message or constraint text over 1,500 characters is carried as a
+  preview with `size_chars` and `sha256`; text equal to the goal becomes
+  `{"same_as":"original_goal"}` and a later repeat of a long text a sha256 reference,
+  so the goal is carried once. The original goal is exact up to 32,000 characters; a
+  longer one (a task may be as long as the 500,000-character wire cap) is a preview with
+  `size_chars`, `sha256` and `how_to_read` (`list_sources`, then `read_source`). Section budgets are strict (a row never exceeds
+  its section). Older constraints omitted from the capsule are never unreadable: the
+  `constraints` clipping notice lists their ids (`omitted_event_ids`, bounded, with
+  `index_complete`). To enumerate all constraints, call `list_sources` with
+  `constraint_after: "0"` and continue with `next_constraint_after` until null.
+  Use the returned `source_ref` to read the full text. When starting from
+  a capsule entry, append `:constraint` to the exact
+  ID and use `read_source` on this task's channel. Use the complete
+  `steering:<n>:constraint` ref for an owner steering row. Bare numeric IDs
+  name only eligible task events; refs from another task are refused.
+- The only refusal left (`coordinator_recovery_context_limit`) is for a capsule
+  that still exceeds the 120,000-character ceiling, which ordinary tasks cannot
+  reach: a message may be as long as the 500,000-character wire cap, but a long text is
+  carried as a bounded preview with its size and digest.
+
+This page documents the recovery capsule
+and the `read_capsule` MCP tool. A capsule is a **derived, rebuildable view**
 over already-durable state — never a second authoritative pipeline, and
 never a place a new fact is invented. Context-generation delivery uses this capsule on compaction and replacement.
 Runtime task state and DAG remain authoritative; compacted model text cannot
@@ -103,7 +223,7 @@ an explicit `{"status": "unavailable"|"unknown", "reason": "..."}` marker
    The same section also carries `answered_questions` (with
    `answered_question_count`): every question a real user answer resolved
    (`pending_questions` rows with `status='answered'` and `answer_source`
-   `text`/`elicitation`, see `acp.questions_store.answered_questions`), in
+   `text`/`elicitation`, see `answered_questions`), in
    the order asked, each with its exact `question_id`, `source_ref`
    (`<question_id>:answer`), `asked_by` (`runtime`/`coordinator`/`worker`),
    the question text and options as asked, the user's verbatim
@@ -133,7 +253,7 @@ an explicit `{"status": "unavailable"|"unknown", "reason": "..."}` marker
 5. **publications_and_checks** — coordinator: every assignment's retained
    `worker_result`(s) (summary, checks with their claimed/observed/
    contradicted `evidence` label already resolved by
-   `delegation.evidence`, report ref+digest) plus every coordinator
+   the runtime, report ref+digest) plus every coordinator
    decision; worker: only its own results and decisions.
 6. **drafts_and_open_actions** — open `pending_questions`, `ambiguous`
    capacity reservations, claimed-but-undelivered `task_events`
@@ -147,7 +267,7 @@ an explicit `{"status": "unavailable"|"unknown", "reason": "..."}` marker
    cancellation event for its own assignment (documented: no per-worker
    delivery cursor exists in this schema, so this is "everything", not "only
    what's new since last seen").
-8. **role_and_tool_access** — `role_id`, its canonical `portable.roles`
+8. **role_and_tool_access** — `role_id`, its canonical the runtime
    source path + sha256 (role *text* is never persisted or duplicated here
    — see below), `instruction_delivery` qualification from
    `delegation_provisioning`, and `allowed_mcp_tools` matching the complete
@@ -308,25 +428,24 @@ at the paginated `list_events`/`list_sources` tools for the rest.
 
 ## `read_capsule` MCP tool
 
-A shared, read-only operation (`delegation/contracts.py`'s
-`CAPSULE_OPERATIONS`, merged into both `COORDINATOR_OPERATIONS` and
-`WORKER_OPERATIONS`) with one optional `at_revision` field — no task id,
+A shared, read-only operation with one optional `at_revision` field — no task id,
 recipient selector, role, or assignment id is ever accepted as an
-argument. The recipient is always derived from the channel's own already-
-resolved identity (`ChannelContext.task_id`/`.role`/`.assignment_id`/
-`.attempt_id` — see `trusted_channel.resolve_channel`), so a channel can
-never read another task's or another role's/assignment's capsule; this is
-a structural refusal (the schema has no field to abuse), not a runtime
-check (`test_read_capsule_schema_accepts_no_task_or_recipient_selector`).
-A worker channel whose own `delegation_provisioning` row does not exist
-yet (assignment id not yet recorded) gets an explicit
-`capsule_unavailable` error rather than a wrong/empty capsule.
+argument. The recipient is always the authenticated channel itself (its task,
+role, stage, assignment and attempt), so a channel can never read another
+task's or another role's/assignment's capsule; the schema has no field to abuse.
+The native handler returns the same bounded capsule that prompt delivery builds
+(`recovery_context::snapshot_for`), plus `recipient` and the names of the tools
+served on that channel (`role_and_tool_access.tools`). A worker channel without a
+recorded assignment gets the `capsule_unavailable` tool error rather than a
+wrong or empty capsule. `at_revision` above the task's current source revision is
+the `at_revision_out_of_range` tool error. A capsule larger than one tool reply is
+returned whole through a `read_large_output` reference.
 
 ## Deferred work
 
 - Using a capsule to actually resume/deliver a coordinator or worker turn
   (full engine-context delivery) is covered by [context generations](../context-generations/index.md), not by the capsule itself.
-- `at_revision` only bounds the `constraints` section to a point in time;
+- `at_revision` only bounds the captured `sources` section to a point in time;
   every other section always reflects current durable state (a full
   point-in-time snapshot across every section is not implemented — this
   is a documented, not silent, limitation).

@@ -1,0 +1,243 @@
+// Concept E skeleton: the frameless title band, a sidebar, the conversation and the
+// composer. The real screens are ported later; this file proves the toolchain.
+
+import { Theme, Metrics, Typography } from "tokens.slint";
+import { FocusLine, InputModality, InputScope, PointerTracker } from "focus.slint";
+
+component BandButton inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> danger: false;
+    callback activated();
+    width: Metrics.titlebar-height;
+    height: Metrics.titlebar-height;
+    background: touch.has-hover ? (danger ? #c0392b : Theme.line) : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.activated();
+    }
+    Text {
+        text: root.glyph;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+    }
+    FocusLine { focused: focus.has-focus; border-radius: Metrics.control-radius; }
+    touch := PointerTracker {
+        clicked => {
+            root.activated();
+        }
+    }
+}
+
+component TitleBand inherits Rectangle {
+    in property <string> task-title;
+    in property <bool> maximized;
+    callback minimize-requested();
+    callback maximize-requested();
+    callback close-requested();
+    callback drag-requested();
+    height: Metrics.titlebar-height;
+    background: Theme.sidebar;
+    // The free part of the band moves the window and maximizes on a double click.
+    drag := TouchArea {
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                InputModality.pointer-pressed();
+                root.drag-requested();
+            }
+        }
+        double-clicked => {
+            root.maximize-requested();
+        }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 0px;
+        spacing: 8px;
+        Text {
+            text: root.task-title;
+            color: Theme.text;
+            vertical-alignment: center;
+            font-weight: 600;
+            overflow: elide;
+            accessible-role: text;
+            accessible-label: "Task title";
+        }
+        Rectangle { }
+        BandButton {
+            label: "Minimize";
+            glyph: "–";
+            activated => {
+                root.minimize-requested();
+            }
+        }
+        BandButton {
+            label: root.maximized ? "Restore" : "Maximize";
+            glyph: root.maximized ? "❐" : "□";
+            activated => {
+                root.maximize-requested();
+            }
+        }
+        BandButton {
+            label: "Close";
+            glyph: "✕";
+            danger: true;
+            activated => {
+                root.close-requested();
+            }
+        }
+    }
+}
+
+export component ConceptEWindow inherits Window {
+    in property <string> task-title: "Native Slint skeleton";
+    in property <bool> frameless: true;
+    in property <[string]> messages;
+    in-out property <string> draft;
+    in-out property <bool> window-maximized: false;
+    callback send-message(string);
+    callback minimize-requested();
+    callback maximize-requested();
+    callback close-requested();
+    callback drag-requested();
+
+    title: "Cortex Workspace";
+    default-font-family: Typography.ui-family;
+    // Android's Slint backend keeps its default font current with Configuration.fontScale.
+    // Leaving the Window default unset there lets rem see that live, logical-pixel size.
+    private property <bool> android-text-scale: Platform.os == OperatingSystemType.android;
+    private property <length> android-reference-font: android-text-scale ? 1rem : 14px;
+    default-font-size: android-text-scale ? 0px : Typography.ui-size;
+
+    function apply-android-text-scale() {
+        if (android-text-scale) {
+            Typography.text-scale = android-reference-font / 14px;
+        }
+    }
+
+    init => { apply-android-text-scale(); }
+    changed android-reference-font => { apply-android-text-scale(); }
+    no-frame: root.frameless;
+    background: Theme.canvas;
+    min-width: 480px;
+    min-height: 360px;
+    preferred-width: 1100px;
+    preferred-height: 720px;
+
+    forward-focus: input-scope;
+    PointerTracker { }
+    input-scope := InputScope {
+        VerticalLayout {
+            TitleBand {
+                task-title: root.task-title;
+                maximized: root.window-maximized;
+                minimize-requested => {
+                    root.minimize-requested();
+                }
+                maximize-requested => {
+                    root.maximize-requested();
+                }
+                close-requested => {
+                    root.close-requested();
+                }
+                drag-requested => {
+                    root.drag-requested();
+                }
+            }
+
+            HorizontalLayout {
+                Rectangle {
+                    width: 220px;
+                    background: Theme.sidebar;
+                    accessible-role: list;
+                    accessible-label: "Tasks";
+                    Text {
+                        x: 12px;
+                        y: 12px;
+                        text: "Tasks";
+                        color: Theme.muted;
+                    }
+                }
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Flickable {
+                        content-height: feed.preferred-height;
+                        feed := VerticalLayout {
+                            alignment: start;
+                            for message in root.messages: Rectangle {
+                                height: 28px;
+                                accessible-role: text;
+                                accessible-label: message;
+                                Text {
+                                    accessible-role: none;
+                                    text: message;
+                                    color: Theme.text;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        height: 36px;
+                        Rectangle {
+                            background: Theme.field-surface;
+                            border-color: Theme.control-line;
+                            border-width: 1px;
+                            border-radius: Metrics.control-radius;
+                            accessible-role: text-input;
+                            accessible-label: "Message";
+                            accessible-value: input.text;
+                            input := TextInput {
+                                accessible-role: none;
+                                x: 8px;
+                                width: parent.width - 16px;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                                text <=> root.draft;
+                                accepted => {
+                                    root.send-message(root.draft);
+                                }
+                            }
+                        }
+                        Rectangle {
+                            width: 72px;
+                            background: Theme.primary;
+                            border-radius: Metrics.control-radius;
+                            accessible-role: button;
+                            accessible-label: "Send";
+                            accessible-action-default => {
+                                root.send-message(root.draft);
+                            }
+                            Text {
+                                accessible-role: none;
+                                text: "Send";
+                                color: Theme.primary-text;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            PointerTracker {
+                                clicked => {
+                                    root.send-message(root.draft);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

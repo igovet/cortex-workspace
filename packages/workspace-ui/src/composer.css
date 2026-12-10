@@ -1,0 +1,74 @@
+/* The chat input card, shared by every chat composer (task, worker, side chat, Auto configuration, new task, phone).
+   Status capsule above (composer-status.css); one card; the bar below it: Attach, Voice and the model chip on the left, one
+   primary button on the right (Stop while it runs and the field is empty, Send with text, Resume while paused). */
+.composer.mc.mc-chat {
+  position: relative; padding: 12px 14px 10px; border-radius: var(--r-composer); border: 1px solid var(--line-strong); background: var(--bg-raised);
+  box-shadow: var(--elev-1); transition: border-color var(--motion-fast) var(--ease-out);
+}
+.composer.mc.mc-chat:focus-within { border-color: var(--line-strong); box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 18%, transparent), var(--elev-1); }
+.composer.mc.mc-chat .mc-field > :is(textarea, .mc-mirror) { font-family: var(--font); font-size: 15px; line-height: 1.5; }
+.composer.mc.mc-chat .mc-field > :is(textarea, .mc-mirror)::placeholder { color: var(--fg-3); }
+.composer.mc.mc-chat .mc-field > textarea:not(:disabled) { min-height: 52px; max-height: min(40vh, 280px); }
+/* Rows that have nothing to say take no room: no strip, margin or padding between the capsule and the field. */
+.composer.mc.mc-chat > :is(.ws-atts, .queue, .mc-effect, .micbar):empty { display: none; }
+.composer.mc.mc-chat > .ws-atts { padding: 0 0 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+.composer.mc.mc-chat > .ws-atts:empty { padding: 0; }
+
+/* The bar: attach, voice and the model chip on the left, one primary button on the right. */
+.composer.mc.mc-chat .c-bar { --ctl-h: 32px; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; min-height: 32px; margin: 10px 0 0; padding: 0; font: 400 13px/1.3 var(--font); color: var(--fg-2); }
+.composer.mc.mc-chat .mc-tools { display: flex; align-items: center; gap: 2px; flex: none; }
+.composer.mc.mc-chat .mc-tools .ib { position: relative; width: 32px; height: 32px; padding: 0; border-radius: 50%; color: var(--fg-3); }
+.composer.mc.mc-chat .mc-tools .ib:hover { color: var(--fg); }
+.composer.mc.mc-chat .c-bar .ib .i:not(.s12):not(.s14), .composer.mc.mc-chat .mc-tools .i { width: 18px; height: 18px; }
+.composer.mc.mc-chat .c-bar > .c-route { flex: 1 1 auto; min-width: 0; gap: 6px; container-type: normal; }
+/* The model and effort are one quiet chip. */
+.composer.mc.mc-chat .c-bar :is(.c-route-combined > .sel, .worker-delivery, .mc-fixed) {
+  height: auto; min-height: 24px; min-width: 0; max-width: 100%; padding: 2px 10px; gap: 4px; border: 1px solid var(--line); border-radius: var(--r-pill);
+  background: transparent; color: var(--fg-2); font: 400 12px/18px var(--font);
+}
+.composer.mc.mc-chat .c-route-combined > .sel:hover { background: var(--bg-hover); color: var(--fg); }
+.composer.mc.mc-chat .c-route-combined .sel-t { display: block; }
+.composer.mc.mc-chat .c-route-combined .i-chevron-down { width: 12px; height: 12px; }
+.composer.mc.mc-chat .c-bar > .c-end { display: flex; align-items: center; gap: 6px; flex: none; margin-inline-start: auto; }
+.composer.mc.mc-chat .c-end .ib:not(.mc-send) { width: 32px; height: 32px; border-radius: 50%; color: var(--fg-3); }
+
+/* One primary button; its role follows the state: Stop, Send, or a compact Resume. */
+.composer.mc.mc-chat .mc-send { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px; min-height: 32px; padding: 0; line-height: 0; border-radius: 50%; transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), opacity var(--motion-fast) var(--ease-out); }
+.composer.mc.mc-chat .mc-send.mc-send-text { width: auto; padding: 0 12px; gap: 6px; border-radius: var(--r-pill); font: 550 13px/1 var(--font); white-space: nowrap; }
+.composer.mc.mc-chat .mc-send .i { display: block; flex: none; margin: 0; width: 18px; height: 18px; }
+.composer.mc.mc-chat .mc-send.mc-send-text > .i { width: 14px; height: 14px; flex: none; }
+.composer.mc.mc-chat .mc-send .i-stop { width: 16px; height: 16px; }
+
+/* Dropping a file on the card. */
+.mc-drop {
+  position: absolute; inset: 0; z-index: 3; display: flex; align-items: center; justify-content: center; gap: 8px; pointer-events: none;
+  border-radius: inherit; border: 1.5px dashed color-mix(in srgb, var(--accent) 70%, var(--line-strong)); background: color-mix(in srgb, var(--bg-raised) 88%, var(--accent));
+  color: var(--fg); font: 550 14px/1.4 var(--font);
+}
+@media (prefers-reduced-motion: no-preference) { .mc-drop { animation: mc-status-in var(--motion-fast) var(--ease-out); } }
+
+/* Phone: 44-48 px touch targets by an invisible pad around the same 32 px visuals. The bar never scrolls: the chip gives way first. */
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar { overflow: visible; --ctl-h: 32px; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-route { order: 0; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end { position: static; padding: 0; background: none; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end::before { content: none; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar :is(.ib, .sel, .mc-send)::after { content: ""; position: absolute; inset: -8px -4px; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-route-combined > .sel { position: relative; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-route-combined > .sel::before { content: none; }
+
+/* Settings popovers carry mode descriptions that state security consequences: they get a wider column and up to four lines, never a cut sentence. */
+.pop-wide { max-width: min(360px, calc(100vw - 16px)); }
+.pop-wide .mi .sub { -webkit-line-clamp: 4; line-clamp: 4; }
+
+/* The model chip is the part of the bar that gives way: its words end in an ellipsis, and the buttons on the right keep
+   their size and their place inside the card at any width. */
+html:not([data-shell="phone"]) .composer.mc.mc-chat .c-route-combined > .sel { overflow: hidden; }
+html:not([data-shell="phone"]) .composer.mc.mc-chat .c-route-combined .sel-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html:not([data-shell="phone"]) .composer.mc.mc-chat .c-bar > :not(.c-route) { flex-shrink: 0; }
+/* Phone: nothing in the bar is cut and nothing scrolls. When the choices do not fit one line they wrap, the model reads
+   whole, and Queue and the round button stand at the right of the last line, inside the card's padding. */
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar { flex-wrap: wrap; overflow: visible; row-gap: 8px; padding-right: 0; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-route { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; row-gap: 6px; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-route > .sel { flex: none; max-width: 100%; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end { position: static; flex: none; margin-inline-start: auto; padding: 0; background: none; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end::before { content: none; }

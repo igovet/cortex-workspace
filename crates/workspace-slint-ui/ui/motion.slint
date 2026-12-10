@@ -1,0 +1,196 @@
+import { Theme } from "tokens.slint";
+
+export enum MotionKind {
+    panel-dock, panel-give-way, page-switch, tab-switch,
+    dialog, menu, sheet, list-insert, list-remove, list-reorder, status, board-crossing
+}
+export enum MotionMode { none, fade, travel }
+
+export global MotionTokens {
+    out property <duration> frame: 10ms;
+    out property <duration> quick: 120ms;
+    out property <duration> standard: 150ms;
+    out property <duration> panel: 180ms;
+    out property <duration> board: 280ms;
+    out property <duration> pending-delay: 150ms;
+    out property <duration> pending-sweep: 900ms;
+    out property <duration> reply-turn: 900ms;
+    out property <duration> working-turn: 2400ms;
+    out property <duration> pulse: 2000ms;
+    out property <duration> shimmer: 1200ms;
+    out property <int> turn-steps: 12;
+
+    // Hosts may suspend before losing their surface. The shared window also
+    // provides Slint's current visible/minimized state via window-hidden.
+    in-out property <bool> suspended: false;
+    callback window-hidden() -> bool;
+    // Gallery-only sample of pending motion at a fixed elapsed time.
+    // Negative restores the live clock. Production callers leave this unset.
+    in-out property <duration> preview-time: -1ms;
+
+    public pure function mode(kind: MotionKind) -> MotionMode {
+        if (Theme.reduced-motion) {
+            return kind == MotionKind.board-crossing || kind == MotionKind.panel-dock
+                || kind == MotionKind.panel-give-way || kind == MotionKind.list-reorder
+                ? MotionMode.none : MotionMode.fade;
+        }
+        return kind == MotionKind.page-switch || kind == MotionKind.tab-switch
+            || kind == MotionKind.status || kind == MotionKind.menu
+            ? MotionMode.fade : MotionMode.travel;
+    }
+
+    public pure function duration-for(kind: MotionKind) -> duration {
+        let mode = self.mode(kind);
+        if (mode == MotionMode.none) { return 0ms; }
+        if (Theme.reduced-motion || kind == MotionKind.menu) { return quick; }
+        if (kind == MotionKind.board-crossing) { return board; }
+        if (kind == MotionKind.panel-dock || kind == MotionKind.panel-give-way
+            || kind == MotionKind.sheet || kind == MotionKind.list-reorder) { return panel; }
+        return standard;
+    }
+
+    // CSS ease-in-out: cubic-bezier(0.42, 0, 0.58, 1).
+    // Solve the curve's x for its parameter, then evaluate its y.
+    pure function easing-step(t: float, x: float) -> float {
+        return t - ((0.52 * t - 0.78) * t * t + 1.26 * t - x)
+            / ((1.56 * t - 1.56) * t + 1.26);
+    }
+
+    public pure function ease-in-out(progress: float) -> float {
+        let x = clamp(progress, 0, 1);
+        let t = self.easing-step(self.easing-step(self.easing-step(x, x), x), x);
+        return t * t * (3 - 2 * t);
+    }
+}
+
+// Shares one lifecycle policy across timers, but keeps each lifetime local to
+// its element: a dropped repeater row cannot leave work registered globally.
+export component MotionClock inherits Rectangle {
+    in property <bool> active: false;
+    in property <bool> in-view: true;
+    in property <duration> interval: MotionTokens.frame;
+    out property <duration> elapsed: MotionTokens.preview-time >= 0ms
+        ? MotionTokens.preview-time : live-elapsed;
+    private property <duration> live-elapsed: 0ms;
+    private property <duration> last-tick;
+    private property <bool> seen-hidden: false;
+    private property <bool> ticking: active && in-view && !MotionTokens.suspended
+        && MotionTokens.preview-time < 0ms;
+    width: 0px;
+    height: 0px;
+
+    public function restart() {
+        live-elapsed = 0ms;
+        last-tick = animation-tick();
+        seen-hidden = MotionTokens.window-hidden();
+    }
+
+    changed ticking => {
+        if (ticking) {
+            last-tick = animation-tick();
+            seen-hidden = MotionTokens.window-hidden();
+        } else if (active && !seen-hidden && !MotionTokens.window-hidden()
+            && MotionTokens.preview-time < 0ms) {
+            // A visibility/suspension change can arrive between ticks. Save
+            // the visible fraction, especially when waiting for a long delay.
+            live-elapsed += animation-tick() - last-tick;
+        }
+    }
+
+    init => {
+        if (ticking) {
+            last-tick = animation-tick();
+            seen-hidden = MotionTokens.window-hidden();
+        }
+    }
+
+    Timer {
+        running: root.ticking;
+        interval: root.seen-hidden ? 100ms : max(1ms, root.interval);
+        triggered => {
+            // Do not advance on the first observation of a hidden or restored
+            // window. Hidden samples never invalidate the animated values.
+            let hidden = MotionTokens.window-hidden();
+            if (!hidden) {
+                let now = animation-tick();
+                if (!root.seen-hidden) {
+                    root.live-elapsed += now - root.last-tick;
+                }
+                root.last-tick = now;
+            }
+            root.seen-hidden = hidden;
+        }
+    }
+}
+
+// target is a scalar endpoint (e.g. 0/1 reveal and close, or a displacement).
+// revision is optional; change it only when replacing displayed content at
+// the same endpoint. Keep a closing/removed node mounted until !running.
+export component MotionTransition inherits Rectangle {
+    in property <MotionKind> kind: MotionKind.page-switch;
+    in property <float> target;
+    in property <int> revision;
+    in property <bool> in-view: true;
+    out property <MotionMode> mode: MotionTokens.mode(kind);
+    out property <duration> duration: MotionTokens.duration-for(kind);
+    out property <float> progress: !running ? 1 : min(1, clock.elapsed / duration);
+    out property <float> blend: MotionTokens.ease-in-out(progress);
+    out property <float> value: running ? start + (target - start) * blend : target;
+    // In reduced motion, moving geometry goes immediately to its endpoint.
+    // Bind opacity to value (reveal/close) or blend and 1-blend (cross-fade).
+    out property <float> travel-value: mode == MotionMode.travel ? value : target;
+    out property <bool> running: pending && duration > 0ms && clock.elapsed < duration;
+    private property <bool> ready: false;
+    private property <bool> pending: false;
+    private property <float> start;
+    private property <float> saved-target;
+    private property <int> saved-revision;
+    width: 0px;
+    height: 0px;
+
+    init => {
+        ready = true;
+        saved-target = target;
+        saved-revision = revision;
+    }
+
+    function update-target() {
+        if (!ready || (target == saved-target && revision == saved-revision)) {
+            return;
+        }
+        start = running ? start + (saved-target - start) * blend : saved-target;
+        saved-target = target;
+        saved-revision = revision;
+        clock.restart();
+        pending = duration > 0ms;
+    }
+
+    // Animate from an explicit value to the current target: an inserted row revealing
+    // from 0, or a moved element returning from its old offset. Callers call it only
+    // when what they show changed. With no duration (reduced motion) it lands at once.
+    public function start-from(from: float) {
+        start = from;
+        saved-target = target;
+        saved-revision = revision;
+        clock.restart();
+        pending = duration > 0ms && from != target;
+    }
+
+    // Land at the current target without animating (e.g. a different element took
+    // this place, so there is nothing to travel from).
+    public function settle() {
+        saved-target = target;
+        saved-revision = revision;
+        pending = false;
+    }
+
+    changed target => { update-target(); }
+    changed revision => { update-target(); }
+    changed running => { if (!running) { pending = false; } }
+
+    clock := MotionClock {
+        active: root.running;
+        in-view: root.in-view;
+        interval: min(MotionTokens.frame, root.duration - self.elapsed);
+    }
+}

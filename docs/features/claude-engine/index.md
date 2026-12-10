@@ -1,9 +1,87 @@
 # claude-agent-acp outgoing adapter
 
-> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed.
+> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
+## Current support: 0.107.0 (2026-11-16)
 
-## Current support: 0.97.0 (2026-10-27)
+<a id="current-support-01070-2026-11-16"></a>
+
+Exact **0.107.0** is registered alongside **0.97.0**, **0.88.0**, **0.87.0**
+and **0.78.0**. This installed adapter uses Claude Agent SDK **0.3.323** and
+ACP SDK **2.6.0**; Cortex still negotiates **ACP v1** (the real adapter
+answered `initialize` with `protocolVersion: 1`, no auth methods and added
+`auth.status`, `options`, `status` and `title` capabilities). Later releases
+0.107.1 and 0.107.2 exist, differ in several modules from 0.107.0 and are not
+registered.
+
+The package was reorganized (`dist/acp-agent.js` became `dist/v1/acp-agent.js`
+with a separate `dist/v2/` tree, which Cortex does not enable). The
+instruction channel is unchanged in behavior: `sessionSystemPrompt` in
+`dist/client-system-prompt.js` uses the spec `systemPrompt` if supplied, else
+the `_meta.systemPrompt` string override or preset-append object, else the
+Claude Code preset, and the result is the SDK `options.systemPrompt`. The
+options spread, disallowed tools, hooks and `_meta.claudeCode.toolName`
+for compaction and tool calls are unchanged in meaning. `toolName` on a permission
+request is still present only for MCP tools and subagent calls, as on 0.97.0.
+
+In the Rust native task path, Cortex sends strict MCP configuration via
+`_meta.claudeCode.options` and supplies separate named relays in
+`session/new.mcpServers`. The system prompt identifies
+`mcp__cortex__tools_discover` as Cortex-only. For external tools, use the exact
+engine-advertised identity and the external server's description and schema.
+An unavailable tool or server does not become a Cortex tool.
+
+The [unified system prompt](../unified-system-prompt/index.md#parts-in-order)
+opens and closes the prompt of delegated Claude execution workers and reviewers
+with a tool-calls-only rule: while work remains, no assistant text before,
+between or after tool calls, everything in tool arguments, and after the final
+tool call no text or one short sentence. The Claude coordinator and senior
+consultant do not receive it. Cortex sends its text as a plain
+`_meta.systemPrompt` string, which `sessionSystemPrompt` in
+`dist/client-system-prompt.js` passes through unchanged, so the SDK runs the
+CLI with a custom system prompt instead of the `claude_code` preset; the
+preset's "Text output" guidance ("Before your first tool call, state in one
+sentence what you're about to do. While working, give short updates…") is not
+sent. This is an instruction, not enforcement: read-only inspection of the
+installed 0.107.0 adapter, SDK 0.3.323 (`sdk.d.ts`) and Claude Code 2.1.323
+binary found no option that stops or limits assistant text alone. `outputStyle`
+and `viewMode: "focus"` only change preset sections or the transcript view,
+`tool_choice` is internal and not an SDK option (and is demoted to `auto` with
+extended thinking), and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` caps the whole reply,
+tool calls included. Interim assistant text, if generated, is still recorded in
+worker activity; it is never hidden.
+
+Behavior changes relevant to Cortex:
+
+- With no `permissions.defaultMode` in the user's settings the session now
+  starts in `auto` (when offered) instead of `default`. Cortex's native
+  sessions configure `mode` explicitly before any prompt and require the
+  confirmed value, so this is not relied on; observed on 0.107.0:
+  `session/set_config_option` for `mode`, `effort` and `model` each returned the
+  requested `currentValue`. A session that never configures `mode` would start
+  in `auto`.
+- Blob resources are now converted: text, PNG/JPEG/GIF/WebP images and PDFs are
+  decoded, other MIME types are skipped. Cortex sends each retained attachment in
+  the form the adapter reads (see
+  [Attachment retention](../../project/native-runtime.md#attachment-retention)).
+- Authentication status is now reported by the adapter (`auth.status`);
+  Cortex continues to use `claude auth status`, which is unchanged.
+
+No-paid observation with the real adapter, an isolated project and the owner's
+existing Claude login (`initialize`, `session/new` and set-config calls, no
+prompt): the same model list as 0.97.0 (`default`, `opus[1m]`,
+`claude-opus-5[1m]`, `claude-fable-5-1[1m]`, `claude-fable-5`,
+`claude-sonnet-5`, `haiku`, `claude-opus-4-8`, `claude-opus-4-7`,
+`claude-opus-4-6`, `claude-sonnet-4-6`), the same `effort` values (`default`,
+`low` to `max`), the same `fast` and `ultracode` on/off options and the same five
+modes. Model choices are the account's; the adapter version does not add models.
+
+The adapter's `default` entry is an alias that names no concrete model. Cortex never offers, lists, routes to or sends it: a refreshed catalogue drops it, the bundled preset has no entry for it, and a saved routing file or profile that still names it loads and is reported as no longer offered. Every route is a concrete model. A session that was configured on it before this change shows the engine's own name recorded with the session (for example "Default (Opus 5.5)"), or "Default (engine alias)" when none was recorded.
+This is not a paid model turn, tool-enforcement or rendered client evidence.
+
+## Previous support: 0.97.0 (2026-10-27)
+
+<a id="current-support-0970-2026-10-27"></a>
 
 Exact **0.97.0** is registered alongside **0.88.0**, **0.87.0** and **0.78.0**.
 This installed adapter uses Claude Agent SDK **0.3.310** and ACP SDK **2.0.2**;
@@ -30,12 +108,17 @@ uses `_meta.claudeCode.toolName=compact`, not the display title.
 No-paid tests inspect these exact installed sources and initialize the real
 adapter with empty isolated account/config directories, without a prompt.
 They do not prove model execution, effective native-tool enforcement,
-cancellation during real inference or GUI behavior. Discovery prefers the
-newest registered installation and retains all earlier registered versions
-for rollback. Incoming ACP startup and approved engine installations now advance
-existing connections to strictly newer approved owned installs, preserving accounts,
+cancellation during real inference or GUI behavior. Workspace discovery prefers its channel-local read-only bundle with Node 24.14.1,
+this adapter, SDK 0.3.310 and native parts; no npm/download is required. See
+[offline packaging](../../project/packaging.md#offline-workspace-engines) and the
+[2026-11-06 owner distribution-risk decision](../../project/bundled-engine-licenses.md#public-distribution-owner-risk-decision-2026-11-06).
+Public releases keep native-account login unchanged by owner choice, not recorded
+Anthropic permission; the Agent SDK authentication interpretation remains unresolved.
+Checkout discovery prefers the newest registered installation and retains all earlier registered versions
+for rollback. Service startup and approved engine installations now advance
+existing connections to newer approved owned installs, or relocate the same version to the verified Workspace bundle, preserving accounts,
 routes and model settings. The source path is
-`configuration.management.follow_approved_adapters`. There is no per-connection
+`follow_approved_adapters`. There is no per-connection
 pin; `CORTEX_ENGINE_FOLLOW=off` disables following for rollback. See
 [selection, private backups and rollback](../../configuration.md#approved-adapter-following-and-rollback).
 Selection is not a substitute for isolated live qualification.
@@ -93,8 +176,6 @@ routing policy, and pins/user-selected identities are never silently replaced.
 A different qualified version on the same connection does not inherit the
 refusal.
 
-
-
 <a id="current-support-0870-2026-10-07"></a>
 
 ### Haiku 5.5 catalog and effort evidence
@@ -121,14 +202,14 @@ The SDK lists old Haiku separately; the observed ACP picker only exposed
 the new alias. This is configuration/control evidence, not inference from
 the generic unknown-model effort fallback and not a paid inference result.
 
-The public preset and the owner's active `default` profile enable `haiku`
-with the same light tier, testing stretch, high→xhigh→max ladder, maximum,
+The public preset enables `haiku` with the same light-only tier (no
+`also_standard_for` testing override), high→xhigh→max ladder, maximum,
 preferences and request-name policy as `codex-acp/gpt-6-luna`.
 `seven_day_haiku` names that exact alias. Only the old exact
 `claude-agent-acp/claude-haiku-4-5-20251001` is denied; Cortex deny matching
 does not infer families. Existing owner settings are not silently replaced
-by installation; this production adoption was explicitly authorized and
-backed up. New sessions must use the refreshed install, not the original SDK.
+by installation, so the preset does not establish the policy of an existing
+profile. New sessions must use the refreshed install, not the original SDK.
 
 SDK 0.3.293's `sdk.mjs` `fT` still separates system/preset-append
 instructions from conversation input, and its initialize control payload
@@ -144,15 +225,7 @@ was sent; all owned discovery processes exited. As of 2026-10-07, a new owner-re
 
 ### Catalog refresh lifetime and deployed runtimes
 
-A prompt-free Claude refresh observes every model's own effort selector with
-one `session/set_config_option` each; on 2026-10-08 eleven models took about
-12 s (11.5 s of it in that observation). Paseo reads models from a Cortex ACP
-process it stops about a second after `session/new`. While the refresh started
-after `session/new` ran on a thread of that process, it was killed every time:
-the isolated dev Paseo's Refresh saved Codex and OpenCode catalogs but never a
-Claude one. It now runs in its own process session
-(`src/cortex_runtime/catalog/detached_refresh.py`, one refresh per connection
-at a time) and saves its snapshot after the requesting process has exited.
+A prompt-free Claude refresh observes every model's own effort selector with one `session/set_config_option` each; on 2026-10-08 eleven models took about 12 s (11.5 s of it in that observation).
 
 The picker also shows only models the effective routing enables. On the same
 date the dev profile's `routing.json` still carried the pre-Haiku policy (bare
@@ -160,13 +233,7 @@ date the dev profile's `routing.json` still carried the pre-Haiku policy (bare
 produced the six-model picker. It was updated to the current preset through
 `management.update_routing` after a private backup.
 
-A Cortex runtime deployed before the `<version>+sdk.<sdk>` build-name ordering
-in `connections/discovery.py` sorts `0.87.0+sdk.0.3.293` below `0.87.0`. Each
-start of such a runtime repoints the Claude connection back to the upstream
-install, whose SDK 0.3.287 resolves `haiku` to Haiku 4.5 with no effort
-choices, even though routing names `haiku` at Luna parity. The owner's
-production Paseo runtime was in that state on 2026-10-08; production sessions
-get Haiku 5.5 only after the current runtime is deployed there.
+A Cortex runtime deployed before the `<version>+sdk.<sdk>` build-name ordering in the connection discovery sorts `0.87.0+sdk.0.3.293` below `0.87.0`. Each start of such a runtime repoints the Claude connection back to the upstream install, whose SDK 0.3.287 resolves `haiku` to Haiku 4.5 with no effort choices, even though routing names `haiku` at Luna parity.
 
 ## Current runtime gateway policy
 
@@ -192,35 +259,48 @@ The installed 0.78.0/SDK 0.3.270 option paths are verified locally. That inspect
 and scripted protocol tests do not establish real-model or GUI qualification for
 the pinned version.
 
+## Tool names and pause teardown
+
+This engine reports a bare Cortex tool name (`project_edit`) as unavailable, and it rejects a
+call whose arguments are not valid JSON before Cortex sees it; neither change anything. Claude
+sessions are therefore told that every Cortex tool is called by its full engine name
+`mcp__cortex__<name>` and that an unparseable call is resent with valid escaping or split
+into smaller calls. The `project_edit` schema describes the escaping of quotes, backslashes
+and line breaks and carries a second example with quoted, multi-line code. Cortex cannot
+change the engine's own pre-dispatch messages. A malformed call still writes nothing, and the
+edit authorization checks are unchanged.
+
+When the host stops an engine deliberately (an owner pause, a service stop), it keeps reading
+and discarding the adapter's stdout until the process has exited, bounded by the supervised
+termination (SIGTERM, then SIGKILL after two seconds), instead of closing the pipe at once.
+The adapter's last writes while it terminates then never meet a closed pipe, so an expected
+pause no longer records an unhandled `EPIPE` and a nonzero exit. An unexpected transport
+break (the reader ends on its own, an invalid frame, a failed write) is still recorded as
+one.
+
 ## Pinned install requirements (manual recipe placeholder)
 
-Settings > Connections > Download engine installs the manifest-pinned claude-agent-acp into Cortex's owned engine root and needs no install record (see [engine install records](../../configuration.md#engine-install-records)). The recipe below implements **no installer** and is for an adapter installed outside Cortex. An operator who has
+Settings > Connections > Download engine installs the manifest-pinned claude-agent-acp into Cortex's owned engine root and needs no install record (see [engine install records](../../configuration.md#engine-install-records)). The record below describes an adapter installed outside Cortex (the former Python API for recording it was removed; the Rust runtime verifies the manifest-pinned or bundled install natively). An operator who has
 already installed claude-agent-acp by some other means (for example
-following Zed's own npx-based Custom Agent registration, or a manual `npm
-install @agentclientprotocol/claude-agent-acp`) records the resulting
-install as an `engine.claude_install.ClaudeAcpInstall`:
+through a manual `npm
+install @agentclientprotocol/claude-agent-acp`) would have recorded the resulting
+install as a `ClaudeAcpInstall`:
 
-```python
-from cortex_runtime.engine.claude_install import ClaudeAcpInstall, verify_install
-
-install = ClaudeAcpInstall(
-    node_binary="/usr/bin/node",                              # absolute, no symlink component
-    adapter_entry="/opt/claude-agent-acp/dist/index.js",       # absolute, no symlink component
-    package_json="/opt/claude-agent-acp/package.json",
-    package_version="0.78.0",                                  # must equal package.json's own "version"
-    package_json_sha256="<sha256 of package.json>",
-    adapter_entry_sha256="<sha256 of dist/index.js>",
-)
-verify_install(install)  # re-hashes/re-checks everything fresh; raises on any drift/untrust
+```text
+node_binary          absolute, no symlink component
+adapter_entry        absolute, no symlink component
+package_json         absolute path
+package_version      must equal package.json's own "version"
+package_json_sha256  sha256 of package.json
+adapter_entry_sha256 sha256 of dist/index.js
 ```
 
-Unlike `CodexAcpInstall`, there is no `bundled_codex_binary`-equivalent
+Unlike a Codex install record, there is no `bundled_codex_binary`-equivalent
 field: the pinned release bundles no separate spawned binary (the Claude
 Agent SDK is a pure JS/TS library loaded into the same Node process as
 `dist/index.js`). The same untrusted-location list codex-acp's own install
 uses applies verbatim (`$HOME/.local/share/zed/external_agents`,
-`$HOME/.local/share/app.codeg`, `$HOME/.config/app.codeg`) — both engines
-are observed installed under the identical Zed registry layout.
+`$HOME/.local/share/app.codeg`, `$HOME/.config/app.codeg`).
 
 `claude_install.launch_command_for(verified_install)` is always exactly
 `(node_binary, adapter_entry)`.
@@ -233,11 +313,11 @@ environ)` returns `(launch_command, pinned_engine_vars)`, where
 from codex-acp's own `{"CODEX_PATH", "NO_BROWSER"}`: this pinned release
 bundles no separate binary to pin an env var to. The connection's
 `CLAUDE_CONFIG_DIR` is already set generically for every `claude-agent-acp`
-connection by `connections.environment.build_process_env`'s
+connection by `build_process_env`'s
 `_ISOLATION_ENV_VAR` mapping — no per-launch escape hatch is
 required or accepted. Discovered connections reference the user's existing
 `~/.claude` directory; explicitly created native-account connections can
-still use a Cortex-owned directory. `connections.environment.build_process_env`'s
+still use a Cortex-owned directory. `build_process_env`'s
 `pinned_engine_vars` parameter remains validated as accepted **only** for
 `record.engine == "codex-acp"`; a caller must therefore never pass this
 function's `pinned_engine_vars` return value there for a claude-agent-acp
@@ -279,18 +359,16 @@ effort if offered, otherwise the nearest lower one, otherwise the nearest
 higher one. When the session offers no comparable effort, no effort is sent.
 Next, it confirms the `default` mode floor on the wire. That step is still
 confirm-or-fail: if the switched session no longer offers `mode`, the worker
-is refused. See `delegation.live_adapters
-.EngineSessionManagerAdapter._apply_worker_mode_floor` and
-`tests/test_delegation_worker_mode_floor.py`.
+is refused. 
 
 Fresh ACP sessions initialize Development for brokered writing-worker host
-commands. This leaves the Claude engine jail, disallowed native tools and worker
-mode floor unchanged; it is not bypassPermissions. Explicit Auto retains its
-separate offered-mode behavior. See [access modes and Docker limits](../permissions-and-containment/index.md#access-mode-development-guarded-and-auto).
+commands. No access mode changes the Claude session mode (`default`) or its
+disallowed native tools; Auto only lets the runtime approve a writing worker's
+remaining native requests without a card. See [access modes and Docker limits](../permissions-and-containment/index.md#access-mode-development-guarded-and-auto).
 
 ## Evidence status
 
-`engine.claude_adapter_acp.build_claude_evidence_status` returns a
+`build_claude_evidence_status` returns a
 `ClaudeEvidenceStatus` with three distinct fields — `selected`,
 `configuration_applied`, `execution_verified` — mirroring
 `CodexEvidenceStatus` exactly. `execution_verified` is always
@@ -317,30 +395,55 @@ no-paid startup-close regression; the transient live failure's discarded
 token bytes were not retained, so that individual case cannot be proved
 byte-for-byte after the fact.
 
-Every Cortex-created session at this pinned version, coordinator or worker,
-sends `strictMcpConfig: true`, empty `plugins`,
-`managedSettings.disableAllHooks`, `managedSettings.autoMemoryEnabled: false` (native
-auto-memory read and write is off), and disallows native subagents plus `Bash`,
-`Read`, `Edit`, `Write`, `Grep`, `Glob`, `Skill`, `NotebookEdit`, `EnterWorktree`,
-`ExitWorktree`, `PushNotification`, `EnterPlanMode`, `ExitPlanMode` and `TaskStop`
-through the Claude-specific SDK `disallowedTools` option. These six lifecycle tools
-belong to the runtime, not the model. `WebFetch` and `WebSearch` are not disallowed.
-MCP tools are not disallowed.
-The installed 0.78.0 and 0.81.2 option-forwarding paths are statically checked,
-and fake-wire tests check the emitted payload. The isolated CLI diagnosis
-observed a 0.81.2 session *before* this restriction with full MCP schemas and
-native Bash/Read/Edit still available. A new owner-requested live canary is
-needed to establish effective 0.81.2 enforcement. A session with role instructions
-sends the [unified system prompt](../unified-system-prompt/index.md) and the role text as
-one plain-string `systemPrompt`, replacing the `claude_code` preset, with
-`skills: []` and a `settings` layer that empties commit/PR attribution and turns
-off git instructions; a session without role instructions keeps the preset but
-still has native skills disabled. `settingSources` is not sent, so the adapter default (`user`,
-`project`, `local`) applies and Claude Code loads `CLAUDE.md`/`AGENTS.md`. The process runs in Cortex's engine jail, which bounds
-native tools to the assignment scope (see
-[containment](../permissions-and-containment/index.md)). A 2026-09-22 no-paid check started
-the installed adapter inside the jail and created a session; no model turn has
-yet been observed there.
+Every Claude session Cortex starts (coordinator, every worker profile, reviewers,
+sprint planning and short model texts) sends `session/new`
+`_meta.claudeCode.options`, which claude-agent-acp 0.107.0 merges into its SDK
+options (`userProvidedOptions`; its own `disallowedTools` are appended to ours):
+`allowDangerouslySkipPermissions: false`, so `bypassPermissions` is unavailable;
+`strictMcpConfig: true`, so only the MCP servers passed in `session/new` (the
+`cortex` relay and the owner-registered external servers the runtime attaches)
+start; empty `plugins` and `skills`; `disableAllHooks` and
+`autoMemoryEnabled: false` in both `settings` and `managedSettings`; deny rules
+`Read(./.cortex/**)`, `Read(./.cortex-dev/**)`,
+`Read(./.cortex-dev-owner.json)` and `Read(./.cortex-workspace-dev.json)` in
+`settings.permissions.deny` (no separate `Grep` or `Glob` rules), credential and key file `ask` rules in
+`settings.permissions.ask`; and `disallowedTools` with native `Bash`,
+`BashOutput`, `KillShell`, `KillBash`, `PowerShell`, `Edit`, `MultiEdit`, `Write`,
+`NotebookEdit`, `Skill`, the subagent and scheduling tools (`Agent`, `Task`,
+`Workflow`, `TeamCreate`, `TeamDelete`, `SendMessage`, `ScheduleWakeup`,
+`Monitor`, `CronCreate`, `CronDelete`, `CronList`, `RemoteTrigger`) and the
+lifecycle/outward tools (`EnterWorktree`, `ExitWorktree`, `PushNotification`,
+`EnterPlanMode`, `ExitPlanMode`, `TaskStop`, `Artifact`, `SendFeedback`). Native
+`Read`, `Grep`, `Glob`, `WebFetch` and `WebSearch` stay, and MCP tools are not
+disallowed. The list is in `crates/workspace-service/src/native_engine_policy.rs`;
+fake-wire tests (`native_sessions`, `worker_roles`) check the emitted payload.
+`settingSources: ["project"]` replaces the adapter default (`user`, `project`,
+`local`, which the adapter sets before merging these options): the owner's own
+Claude Code configuration (`~/.claude/settings.json`, `~/.claude/CLAUDE.md`) and
+their private per-project overrides (`.claude/settings.local.json`,
+`CLAUDE.local.md`) never reach a Cortex session, while the project's shared
+`.claude/settings.json` and its `CLAUDE.md`/`AGENTS.md` conventions still load;
+allow rules in the project settings still apply. The account e-mail that Claude
+Code adds to the session context comes from the native login, not from a
+settings file, so this option does not remove it.
+Role instructions reach the session in its prompt; no `systemPrompt` is sent.
+
+Every session runs in `default` mode, in every access mode and role. Claude
+Code runs native reads and searches inside the project without asking, except
+that `settings.permissions.ask` rules make it ask before reading a credential or
+key file name there (`.env*`, SSH key names, `*.pem`, `*.key`, token and secret
+names), and asks for everything else. The runtime answers each request by the
+access mode's decision table (see
+[native engines](../permissions-and-containment/index.md#native-engines)): Cortex
+private state follows the owner-card rule (Auto allows, Guarded and Development ask) except a write to a live store file, which is refused in every mode, Auto included (`cortex_live_store`); Auto allows the remaining requests and records
+the rule; Development allows reads outside the project and asks the owner for
+credential reads; Guarded asks the owner before reads outside the project,
+credential reads and web fetches. Read-only channels get only reads and web fetches (which follow the fetch rule above); their native edit, execute, delete and move requests are refused in every mode, Auto included (`read_only`). Claude has no
+native write tool in a Cortex session, so the write rows apply to it only if it
+ever sends such a request. The Claude process is not sandboxed. Whether a real
+turn lists no native `Bash`, `Edit` or `Write`, keeps the attached MCP servers
+reachable, asks before a read outside the project and honours the `ask` and deny
+rules has not been observed in a live run.
 
 `TaskCreate` and related plan tools are separate. This is a static and
 fake-wire-supported prevention mechanism, not a completed real-client
@@ -348,7 +451,7 @@ observation; the existing post-event refusal remains a defense if an engine
 ever emits a native subagent call despite the restriction. This change is
 independent of the observed Codex worker native-subagent attempt.
 
-`engine.instruction_delivery_registry.ClaudeAgentAcp0_78Delivery` is
+`ClaudeAgentAcp0_78Delivery` is
 **QUALIFIED** for exactly `("claude-agent-acp", "0.78.0")`, channel
 `session/new _meta.systemPrompt`. This reclassifies an earlier pass
 that had kept it UNSUPPORTED (a since-corrected, overly conservative
@@ -387,10 +490,10 @@ lead- and agent-verified 2026-09-17):
 Wiring path (registry → live_adapters → session_manager → wire `_meta`,
 a real runtime effect, never a paper-only registry entry):
 `ClaudeAgentAcp0_78Delivery.plan()` builds the payload via
-`engine.claude_adapter_acp.build_claude_session_new_meta`;
-`delegation.live_adapters._session_new_meta_for`/`EngineSessionManagerAdapter.
+`build_claude_session_new_meta`;
+`_session_new_meta_for`/`EngineSessionManagerAdapter.
 open()` resolve it per connection and pass it to
-`engine.session_manager.EngineSessionManager.create_session`'s additive
+`create_session`'s additive
 `session_new_meta` parameter, which sends it as that `session/new` call's
 own `_meta` field on the wire.
 
@@ -403,14 +506,11 @@ either; the flag remains available for any future engine whose channel is
 still UNQUALIFIED. Any *other*/unrecognized claude-agent-acp version remains UNSUPPORTED
 (`ClaudeAgentAcpUnrecognizedVersionDelivery`) and is still refused exactly
 as before — the evidence chain above was only confirmed against 0.78.0's
-own dist. `tests/test_engine_claude_coordinator_live_session.py` and
-`tests/test_engine_claude_coordinator_delegation_cycle.py` exercise and
-assert this real production path
-(`OrchestratingRuntime`/`EngineSessionManagerAdapter`) actually succeeding
+own dist. The former Python coordinator live-session and delegation-cycle tests exercised and
+asserted this real production path actually succeeding
 end to end (coordinator session negotiate/create with the real
 `_meta.systemPrompt` observed on the wire; delegate/worker-report/decide),
-and `tests/test_instruction_delivery_qualification.py` (updated by
-this same change) asserts the qualification directly, plus that an
+and the former Python qualification test asserted the qualification directly, plus that an
 unrecognized version/unknown engine still refuses a critical-rules role.
 
 **Still not live-executed**: no real turn has run through this channel. What a live
@@ -443,10 +543,9 @@ sandbox around what it instructs.
 ## Unavailable native features (honest statement)
 
 - **Native summarizer/compaction selection**: not exposed by either pinned
-  adapter's static `configOptions` surface
-  (`recovery.summarizer_policy.ADAPTER_SUMMARIZER_SUPPORT`); Cortex relies
+  adapter's static `configOptions` surface; Cortex relies
   on the deterministic recovery capsule instead.
-- **Compaction tier**: `AUTOMATIC` per `delegation.generations` (both
+- **Compaction tier**: `AUTOMATIC` per the runtime (both
   0.78.0 and 0.77.0 registered explicitly, plus a version-agnostic
   wildcard) — a reactive, never-preemptive tool_call/tool_call_update
   observation, not a controllable request.

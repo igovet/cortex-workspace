@@ -1,0 +1,202 @@
+import { Theme, Metrics, Typography } from "../../tokens.slint";
+import { InputModality, InputScope } from "../../focus.slint";
+import { KitIconButton, KitSizing } from "../controls/index.slint";
+import { MotionKind, MotionTransition } from "../../motion.slint";
+import { KitScroller } from "scroll.slint";
+
+// Body copy of a dialog (.dlg-b: 13 px on a 19 px line).
+export component KitDialogText inherits Text {
+    color: Theme.text;
+    font-family: Typography.ui-family;
+    font-size: Typography.section-size;
+    line-height-factor: KitSizing.line-factor(19px * Typography.text-scale, self.font-metrics.ascent, self.font-metrics.descent);
+    wrap: word-wrap;
+}
+
+// A viewport-sized Slint popup isolates keyboard traversal from the covered
+// screen. Put component content in the slot; the title names the surface.
+export component KitDialog inherits Rectangle {
+    in-out property <bool> open;
+    in property <string> title;
+    in property <string> close-label: "Close";
+    in property <length> preferred-panel-width: 560px;
+    // Zero lets the title and body choose their natural height, up to the window limit.
+    in property <length> preferred-panel-height;
+    in property <string> content-label: "Dialog content";
+    in property <length> safe-bottom;
+    in property <bool> dismiss-outside;
+    in property <bool> touch-layout;
+    in property <bool> in-view: true;
+    in property <bool> sheet;
+    out property <bool> presented: popup.is-open;
+    out property <bool> animating: motion.running;
+    callback dismissed();
+
+    private property <bool> finish-close: !open && !motion.running;
+    init => { if (open) { popup.show(); } }
+    changed open => {
+        if (open && !popup.is-open) { popup.show(); }
+    }
+    changed finish-close => {
+        if (finish-close && popup.is-open) { popup.close(); }
+    }
+    public function dismiss() {
+        if (open) {
+            open = false;
+            dismissed();
+        }
+    }
+
+    motion := MotionTransition {
+        kind: root.sheet ? MotionKind.sheet : MotionKind.dialog;
+        target: root.open ? 1 : 0;
+        in-view: root.in-view;
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        close-policy: no-auto-close;
+        forward-focus: modal-scope;
+
+        modal-scope := InputScope {
+            opacity: motion.value;
+            capture-key-pressed(event) => {
+                InputModality.observe-key(event.text);
+                if (!root.open) { return accept; }
+                if (event.text == Key.Escape) { root.dismiss(); return accept; }
+                return reject;
+            }
+
+            Rectangle { background: Theme.scrim; accessible-role: none; }
+            TouchArea {
+                accessible-role: none;
+                pointer-event(event) => {
+                    if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+                }
+                clicked => { if (root.sheet || root.dismiss-outside) { root.dismiss(); } }
+            }
+
+            panel := Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (root.sheet ? parent.height - self.height : (parent.height - self.height) / 2)
+                    + (1 - motion.travel-value) * (root.sheet ? 24px : 8px);
+                width: root.sheet ? parent.width : max(0px, min(root.preferred-panel-width, parent.width - 48px));
+                height: max(0px, min(root.preferred-panel-height > 0px ? root.preferred-panel-height
+                    : header.preferred-height + body.natural-height + 14px + (root.sheet ? root.safe-bottom : 0px),
+                    parent.height - (root.sheet ? 16px : 56px)));
+                background: Theme.raised;
+                border-width: 1px;
+                border-color: Theme.strong-line;
+                border-top-left-radius: root.sheet ? Metrics.sheet-radius : Metrics.dialog-radius;
+                border-top-right-radius: self.border-top-left-radius;
+                border-bottom-left-radius: root.sheet ? 0px : Metrics.dialog-radius;
+                border-bottom-right-radius: self.border-bottom-left-radius;
+                accessible-role: groupbox;
+                accessible-label: root.title;
+                accessible-expandable: true;
+                accessible-expanded: root.open;
+                accessible-enabled: root.open;
+                clip: true;
+
+                // Stop pointer delivery to the backdrop through the panel.
+                TouchArea {
+                    accessible-role: none;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down) { InputModality.pointer-pressed(); }
+                    }
+                }
+                // Inside the 1 px border, as dialog.dlg's box: .dlg-b's 14 px bottom padding
+                // less the body scroller's own 2 px block gap.
+                VerticalLayout {
+                    padding-top: 1px;
+                    padding-bottom: 13px + (root.sheet ? root.safe-bottom : 0px);
+                    header := HorizontalLayout {
+                        padding-left: Metrics.dialog-bar-padding;
+                        padding-right: Metrics.dialog-bar-padding;
+                        padding-top: 14px;
+                        padding-bottom: 8px;
+                        spacing: Metrics.group-gap;
+                        // .dlg-h h2: Charter 500 at the subheading size, 1.3 line height
+                        // (page-surfaces.css).
+                        Text {
+                            min-height: 1.3 * Typography.subheading-size;
+                            text: root.title;
+                            font-family: Typography.prose-family;
+                            font-size: Typography.subheading-size;
+                            font-weight: Typography.control-weight;
+                            letter-spacing: -0.005 * Typography.subheading-size;
+                            line-height-factor: KitSizing.line-factor(1.3 * Typography.subheading-size, self.font-metrics.ascent, self.font-metrics.descent);
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            // The h2 wraps (white-space: normal) rather than eliding.
+                            wrap: word-wrap;
+                            accessible-role: none;
+                            horizontal-stretch: 1;
+                        }
+                        // .dlg-h .ib { margin: -2px -4px -2px auto }: the 28 px button
+                        // overhangs its slot by 2 px above and below and 4 px toward the
+                        // panel's end, so the bar keeps the title's height. A touch layout
+                        // keeps the full button inside the padding.
+                        // align-items: center: the slot is centred on the title line.
+                        VerticalLayout {
+                          alignment: center;
+                          Rectangle {
+                            width: root.touch-layout ? close.preferred-width : close.preferred-width - 4px;
+                            height: root.touch-layout ? close.height : close.height - 4px;
+                            close := KitIconButton {
+                                width: self.preferred-width;
+                                y: (parent.height - self.height) / 2;
+                                label: root.close-label;
+                                icon-path: "M 4.5 4.5 L 11.5 11.5 M 11.5 4.5 L 4.5 11.5";
+                                touch-layout: root.touch-layout;
+                                enabled: root.open;
+                                activated => { root.dismiss(); }
+                            }
+                          }
+                        }
+                    }
+                    body := KitScroller {
+                        label: root.content-label;
+                        inline-gap: Metrics.dialog-bar-padding;
+                        block-gap: 2px;
+                        item-gap: Metrics.inset;
+                        touch-layout: root.touch-layout;
+                        vertical-stretch: 1;
+                        @children
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A wrapper rather than `inherits KitDialog`: children placed in a component that
+// inherits are added to the inherited root, not to its @children slot, so a sheet's
+// content rendered outside the sheet. This instance forwards them into the slot.
+export component KitSheet inherits Rectangle {
+    in-out property <bool> open <=> dialog.open;
+    in property <string> title <=> dialog.title;
+    in property <string> close-label <=> dialog.close-label;
+    in property <length> preferred-panel-height <=> dialog.preferred-panel-height;
+    in property <string> content-label <=> dialog.content-label;
+    in property <length> safe-bottom <=> dialog.safe-bottom;
+    in property <bool> touch-layout: true;
+    in property <bool> in-view <=> dialog.in-view;
+    out property <bool> presented: dialog.presented;
+    out property <bool> animating: dialog.animating;
+    callback dismissed <=> dialog.dismissed;
+    public function dismiss() { dialog.dismiss(); }
+
+    dialog := KitDialog {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        sheet: true;
+        touch-layout: root.touch-layout;
+        @children
+    }
+}

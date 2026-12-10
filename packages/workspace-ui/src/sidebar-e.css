@@ -1,0 +1,184 @@
+/* Workspace navigation, matching the compact variant E while retaining touch targets. */
+.sidebar-e .sb-top { padding: 8px 8px 0; border: 0; }
+/* The Workspace head: New task with Search and Settings on one line, then the four places as one row of tabs. */
+.sidebar-e .sb-head { display: flex; align-items: center; gap: 2px; }
+/* The New task button is a quiet secondary control (sb-new is the unseen-update mark of rows, never this button). */
+.sidebar-e .sb-newtask { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--r-ctl); background: var(--bg-raised); color: var(--fg); font: 500 13.5px/20px var(--font); text-decoration: none; }
+.sidebar-e .sb-newtask .i { color: var(--fg-2); }
+.sidebar-e .sb-newtask:hover { background: var(--bg-hover); }
+.sidebar-e .sb-newtask[aria-current="page"] { background: var(--bg-selected); }
+.sidebar-e .sb-newtask .kbd { margin-inline-start: auto; color: var(--fg-3); font: 400 12px/18px var(--font); visibility: hidden; }
+.sidebar-e .sb-newtask:is(:hover, :focus-visible) .kbd { visibility: visible; }
+.sidebar-e .sb-head > .ib { flex: none; width: 32px; height: 32px; color: var(--fg-3); }
+.sidebar-e .sb-head > .ib:hover { color: var(--fg); }
+.sidebar-e .sb-nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; margin-top: 6px; }
+.sidebar-e .nav.sb-tab { flex-direction: column; justify-content: center; gap: 1px; height: 42px; padding: 0 2px; font-size: 11px; line-height: 14px; text-align: center; }
+.sidebar-e .sb-tab-i { position: relative; display: inline-flex; }
+.sidebar-e .sb-tab-i > .i { width: 16px; height: 16px; }
+.sidebar-e .sb-tab .count { position: absolute; top: -7px; left: calc(100% + 1px); min-width: 14px; padding: 0 4px; border-radius: 7px; background: var(--bg-tab-strip); color: var(--fg-2); font: 600 10px/14px var(--font); text-align: center; font-variant-numeric: tabular-nums; }
+.sidebar-e .nav.sb-tab[aria-current="page"] .count { background: var(--bg-raised); color: var(--fg); }
+/* The list head: Projects / Active work with sort and Add project, always in view above the scrolling list. */
+.sidebar-e .sb-view-head { flex: none; gap: 2px; height: 36px; margin-top: 4px; padding: 2px 8px; border: 0; border-bottom: 1px solid var(--line); box-sizing: border-box; justify-content: flex-start; }
+.sidebar-e .sb-view-head .seg { flex: 1 1 auto; min-width: 0; gap: 0; padding: 2px; border-radius: 8px; background: var(--bg-tab-strip); }
+.sidebar-e .sb-view-head .seg > button { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; min-height: 24px; padding: 0 6px; font-size: 12px; line-height: 18px; gap: 0; border-radius: 6px; background: none; box-shadow: none; color: var(--fg-3); font-weight: 400; white-space: nowrap; }
+.sidebar-e .sb-view-head .seg > button { justify-content: center; text-align: center; border: 0; }
+.sidebar-e .sb-view-head .seg > [aria-pressed="true"] { background: var(--bg-raised); color: var(--fg); box-shadow: 0 0 0 1px var(--line); }
+.sidebar-e .sb-view-head > .ib { flex: none; width: 28px; height: 28px; color: var(--fg-3); }
+.sidebar-e .sb-view-head > .ib:hover { color: var(--fg); }
+.sidebar-e .sb-why { flex: none; margin-inline: 8px; }
+.sidebar-e { --r-ctl: 7px; }
+.sidebar-e .nav { min-width: 0; font-size: 14px; line-height: 21px; height: 30px; padding: 0 10px; color: var(--fg-2); }
+.sidebar-e .nav.sub { padding-inline-start: 34px; }
+.sidebar-e .nav > .i { color: var(--fg-3); }
+.sidebar-e .nav :is(.count, .kbd) { padding-left: 8px; color: var(--fg-3); font: 400 12px/18px var(--font); }
+.sidebar-e .sb-top > .nav:first-child { color: var(--fg); font-weight: 600; }
+.sidebar-e .sb-top > .nav:first-child .i { color: var(--fg); }
+.sidebar-e .nav .kbd { visibility: hidden; opacity: 1; }
+.sidebar-e .nav:is(:hover, :focus-visible) .kbd { visibility: visible; }
+.sidebar-e .sb-scroll { padding: 0 8px 12px; }
+.sidebar-e .sb-scroll > section { margin-inline-end: 10px; }
+.titlebar .crumbs a { color: var(--fg-3); }
+.titlebar .crumbs .sep { color: var(--line-strong); }
+.titlebar .crumbs .ws-title { font-weight: 600; }
+.titlebar .task-changes-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  color: var(--fg-3);
+  font-size: 13px;
+  line-height: 19.5px;
+  text-decoration: none;
+}
+.task-changes-toggle svg { width: 15px; height: 15px; }
+.task-changes-toggle b { color: var(--fg-2); font-weight: 550; font-variant-numeric: tabular-nums; }
+.titlebar .task-changes-toggle:hover, .task-changes-toggle:hover b { color: var(--fg); }
+.sidebar-e .proj-wrap { margin-top: 2px; }
+.sidebar-e .proj-wrap:not(:hover):not(:focus-within) .proj-x { opacity: 0; }
+.sidebar-e .proj { height: 30px; gap: 10px; padding-left: 10px; font-size: 14px; line-height: 21px; font-weight: 500; }
+.sidebar-e .proj > .trunc { flex: 0 1 auto; }
+.sidebar-e .mono-tile { font-size: 11px; line-height: 1; color: var(--tile-color); background: color-mix(in srgb, var(--tile-color) 16%, transparent); }
+[data-theme="dark"] .sidebar-e .mono-tile { color: color-mix(in srgb, var(--tile-color) 55%, white); background: color-mix(in srgb, var(--tile-color) 24%, transparent); }
+.sidebar-e .task-row-actions { position: relative; border-radius: var(--r-ctl); }
+.sidebar-e .task-row-actions:hover { background: var(--bg-hover); }
+.sidebar-e .task-row-actions:has(> .task-row[aria-current="page"]) { background: var(--bg-selected); }
+.sidebar-e .task-row-actions > .task-row { height: 30px; font-size: 14px; line-height: 21px; padding-left: 34px; padding-right: 34px; color: var(--fg-2); }
+.sidebar-e .task-row-actions > .task-row:is(:hover, [aria-current="page"]) { background: none; color: var(--fg); }
+.sidebar-e .task-row-actions > .task-row.in-sprint { padding-left: 46px; }
+/* Active work lists tasks flat: no tree indent, the project as a small caption under the title. */
+.sidebar-e .task-row-actions > .task-row.flat { padding-left: 10px; }
+/* A flat row is always two lines: the title, then one caption line "project, branch" cut with an ellipsis.
+   Its height is fixed (FLAT_ROW_HEIGHT in frame.tsx names the same 42px), whether or not a branch exists. */
+.sidebar-e .task-row-actions > .task-row.flat { height: 42px; }
+.sidebar-e .task-row.flat { grid-template-rows: 21px 15px; }
+.sidebar-e .sb-row-title > .sb-row-meta { grid-area: 2 / 2; display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; font-size: 12px; line-height: 15px; height: 15px; color: var(--fg-3); }
+.sidebar-e .sb-row-meta > .sb-row-project { flex: 0 1 auto; min-width: 0; max-width: 70%; font-size: 12px; line-height: 15px; }
+.sidebar-e .sb-row-meta > .task-branch { flex: 0 1 auto; min-width: 0; line-height: 15px; margin: 0; }
+/* The branch adds a row below the title. Both rows share the text column. */
+.sidebar-e .task-row:has(> .sb-row-title) {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  grid-template-rows: 21px;
+  align-content: center;
+  align-items: center;
+  gap: 0 8px;
+}
+.sidebar-e .task-row:has(> .sb-row-title > .task-branch) { grid-template-rows: 21px 15px; }
+.sidebar-e .task-row > .sb-row-title { display: contents; }
+/* Set the mark on the title’s first typographic line, including wrapped titles. */
+.sidebar-e .sb-row-state { flex: 0 0 14px; width: 14px; height: 21px; line-height: 21px; }
+.sidebar-e .sb-row-state > .i { vertical-align: middle; }
+.sidebar-e .task-row:has(> .sb-row-title) > .sb-row-state { grid-area: 1 / 1; align-self: start; }
+.sidebar-e .sb-row-title > .trunc { grid-area: 1 / 2; min-width: 0; line-height: 21px; }
+.sidebar-e .sb-row-title > .task-branch { grid-area: 2 / 2; line-height: 15px; }
+.sidebar-e .task-row:has(> .sb-row-title):has(> .sb-new) { grid-template-columns: 14px minmax(0, 1fr) auto; }
+.sidebar-e .task-row:has(> .sb-row-title) > .sb-new { grid-area: 1 / 3; }
+.sidebar-e .task-row-actions > .ib { position: absolute; right: 4px; width: 26px; height: 26px; opacity: 0; }
+.sidebar-e .task-row-actions:is(:hover, :focus-within) > .ib, .sidebar-e .task-row-actions > .ib[aria-expanded="true"] { opacity: 1; }
+.sidebar-e .sb-row-state > .i.st-warn { color: var(--accent); }
+.sidebar-e .proj .sig { margin-inline-end: 14px; font-size: 12px; line-height: 18px; }
+.sidebar-e .proj .sig[role="img"] { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.sidebar-e .proj .sig:has(.i-question) { color: var(--accent); }
+.sidebar-e .proj-x { margin-inline-start: -2px; }
+.sidebar-e :is(.proj-x, .sb-foot > .ib, .task-row-actions > .ib) { color: var(--fg-3); }
+.sidebar-e .task-row .sig:not(.sb-sprint-progress) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.sidebar-e .task-row.all { height: 30px; font-size: 13px; line-height: 1.5; padding: 0 10px 0 56px; gap: 10px; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .ib { opacity: 1; }
+html[data-shell="phone"] .sidebar-e .proj-wrap { grid-template-columns: minmax(0, 1fr) 40px; }
+html[data-shell="phone"] .sidebar-e .proj .sig { margin-inline-end: 0; }
+html[data-shell="phone"] .sidebar-e .proj-x { margin-inline-start: -4px; justify-content: end; padding-inline-end: 10px; }
+html[data-shell="phone"] .sidebar-e .nav, html[data-shell="phone"] .sidebar-e .proj, html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row, html[data-shell="phone"] .sidebar-e .task-row.all { height: 44px; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .ib { width: 44px; height: 44px; right: 0; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row { height: auto; min-height: 44px; padding-block: 6px; padding-right: 48px; }
+html[data-shell="phone"] .sidebar-e .task-row:has(> .sb-row-title) { grid-template-rows: auto; }
+html[data-shell="phone"] .sidebar-e .task-row:has(> .sb-row-title > .task-branch) { grid-template-rows: auto 15px; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row.flat { padding-left: 14px; height: 52px; }
+html[data-shell="phone"] .sidebar-e .task-row.flat { grid-template-rows: 21px 15px; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row[aria-current="page"] { color: var(--fg); }
+html[data-shell="phone"] .sidebar-e :is(.nav, .proj) { font-size: 14px; gap: 10px; }
+html[data-shell="phone"] .sidebar-e .sb-scroll > section { margin-inline-end: 0; }
+html[data-shell="phone"] .ws-phonebar { gap: 0; padding: 0 4px; }
+html[data-shell="phone"] .ws-phonebar .ws-phonebar-a { gap: 0; }
+html[data-shell="phone"] .ws-phonebar .ib .i { width: 16px; height: 16px; }
+html[data-shell="phone"] .work-phone-title { line-height: 24px; }
+html[data-shell="phone"] .work-phone-title > .trunc:first-child { font-size: 16px; font-weight: 600; }
+html[data-shell="phone"] .work-phone-title > .cap { font-size: 12px; line-height: 18px; }
+/* Android mounts the same Workspace inside a phone shell; its drawer follows the
+   reference width and leaves the rest of the viewport as a dismissible scrim. */
+html[data-shell="phone"] .ws-drawer-layer > .ws-drawer { width: var(--phone-drawer-width); border-right: 1px solid var(--line); }
+html[data-shell="phone"] .ws-drawer-h { height: 44px; padding: 0 8px 0 6px; gap: 2px; }
+html[data-shell="phone"] .ws-drawer-h > .ib { width: 44px; height: 44px; }
+html[data-shell="phone"] .ws-drawer .ws-machine-m { height: 100%; gap: 8px; padding: 0 8px; font-size: 14px; line-height: 21px; }
+html[data-shell="phone"] .ws-drawer .ws-machine-m-t > :first-child { font-weight: 600; }
+html[data-shell="phone"] .ws-machine-m-t { flex-direction: row; align-items: center; gap: 8px; }
+html[data-shell="phone"] .ws-machine-m-t > :last-child { margin-left: auto; }
+html[data-shell="phone"] .ws-drawer .ws-machine-m-t { flex-direction: row; }
+
+.sidebar-e .proj-x .i, html[data-shell="phone"] .ws-drawer .sidebar-e .proj-x .i { width: 14px; height: 14px; }
+html[data-shell="phone"] .ws-drawer .ws-machine-m-t > :first-child { line-height: 21px; }
+html[data-shell="phone"] .ws-drawer .ws-machine-m-t > :last-child { line-height: 18px; }
+.titlebar .machine > .i, html[data-shell="phone"] .ws-drawer .ws-machine-m > .i { color: var(--fg-3); }
+
+/* The list takes all the height the head and the foot leave; its project heads stay in view while their tasks scroll. */
+.sidebar-e .sb-scroll { padding-top: 2px; }
+.sidebar-e .proj-group { position: relative; }
+.sidebar-e .proj-group > .proj-wrap { position: sticky; top: 0; z-index: 1; margin-top: 0; background: var(--bg-sidebar); box-shadow: 0 -2px 0 var(--bg-sidebar); }
+.sidebar-e .proj-group > .proj-wrap:hover { background: linear-gradient(var(--bg-hover), var(--bg-hover)), var(--bg-sidebar); }
+.sidebar-e .proj-group > .proj-wrap:has(> .proj[aria-current="page"]) { background: linear-gradient(var(--bg-selected), var(--bg-selected)), var(--bg-sidebar); }
+.sidebar-e .proj { height: 32px; }
+.sidebar-e .task-row-actions > .task-row, .sidebar-e .task-row.all { height: 32px; }
+/* The foot is one slim line: the limits as micro-bars, then help. */
+.sidebar-e .sb-foot { flex: none; --ctl-h: 28px; gap: 2px; height: auto; min-height: 36px; padding: 0 4px 0 0; align-items: center; border-top: 1px solid var(--line); box-sizing: border-box; }
+.sidebar-e .sb-foot > .ib { flex: none; align-self: flex-end; margin-bottom: 4px; width: 28px; height: 28px; color: var(--fg-3); }
+/* One 18px line per engine in three columns (name, bar, value): the name is cut, the bar and value never are. */
+.sidebar-e .sb-foot > .sb-usage { flex: 1 1 auto; min-width: 0; overflow: hidden; align-self: stretch; display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: 2px; width: auto; padding: 5px 8px 5px 12px; border: 0; border-radius: var(--r-ctl); color: var(--fg-2); text-align: left; }
+.sidebar-e .sb-usage .um { display: grid; flex: none; min-width: 0; width: 100%; height: 18px; grid-template-columns: minmax(0, 1fr) 36px 34px; column-gap: 8px; align-items: center; font-size: var(--t-cap); line-height: 18px; }
+.sidebar-e .sb-usage .um > .un { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-e .sb-usage .um > .tnum { color: var(--fg-2); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sidebar-e .sb-usage .um > .bar { display: block; height: 3px; background: var(--limit-track); overflow: hidden; }
+.sidebar-e .sb-usage .um > .bar > i { display: block; height: 100%; background: var(--fg-3); }
+.sidebar-e .sb-usage .um.stale > .bar > i { opacity: .5; }
+.sidebar-e .sb-usage .um.stale > .tnum { color: var(--fg-3); }
+.sidebar-e .sb-usage .um.more { grid-template-columns: minmax(0, 1fr); color: var(--fg-3); }
+html[data-shell="phone"] .sidebar-e .nav.sb-tab { height: 48px; font-size: 12px; }
+html[data-shell="phone"] .sidebar-e .sb-newtask, html[data-shell="phone"] .sidebar-e .sb-head > .ib { height: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-head > .ib { width: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-view-head { height: 48px; }
+html[data-shell="phone"] .sidebar-e .sb-view-head > .ib { width: 44px; height: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-view-head .seg > button { min-height: 32px; font-size: 13px; }
+html[data-shell="phone"] .sidebar-e .proj, html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row, html[data-shell="phone"] .sidebar-e .task-row.all { height: 48px; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row { height: auto; min-height: 48px; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .ib { height: 48px; }
+html[data-shell="phone"] .sidebar-e .sb-foot { height: auto; min-height: 48px; --ctl-h: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-foot > .ib { width: 44px; height: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-foot > .ib > .i, html[data-shell="phone"] .sidebar-e .sb-view-head > .ib > .i, html[data-shell="phone"] .sidebar-e .sb-head > .ib > .i { width: 16px; height: 16px; }
+
+/* The archive's size is in its tooltip and page, not a badge: a three-digit count covered the label. */
+.sidebar-e .nav.sb-tab[data-tooltip="Archive"] .count { display: none; }
+
+html[data-shell="phone"] .sidebar-e .sb-foot > .ib { margin-bottom: 2px; }
+html[data-shell="phone"] .sidebar-e .sb-foot > .sb-usage { padding-block: 8px; }
+html[data-shell="phone"] .sidebar-e .sb-usage .um { height: 22px; line-height: 22px; }

@@ -1,0 +1,108 @@
+import { Theme, Metrics } from "../../tokens.slint";
+import { InputModality, FocusLine } from "../../focus.slint";
+import { KitHitArea } from "../controls/index.slint";
+
+export component KitPanelGrip inherits Rectangle {
+    in property <string> label: "Resize panel";
+    in property <bool> left-panel: true;
+    in property <length> panel-width;
+    in property <length> minimum;
+    in property <length> maximum: 1000px;
+    in property <length> initial-width: panel-width;
+    in property <bool> touch-layout;
+    in property <bool> enabled: true;
+    out property <bool> dragging;
+    out property <bool> has-focus: keys.has-focus;
+    out property <bool> focus-shown: line.shown;
+    out property <length> preview-width: dragging ? bounded(start-width + direction * delta) : panel-width;
+    callback resize-requested(length);
+
+    private property <int> direction: left-panel ? 1 : -1;
+    private property <length> start-width;
+    private property <length> start-x;
+    private property <length> delta;
+    width: 8px;
+    preferred-width: self.width;
+    accessible-role: slider;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-value: "\{panel-width / 1px}";
+    accessible-value-minimum: minimum / 1px;
+    accessible-value-maximum: max(minimum, maximum) / 1px;
+    accessible-value-step: left-panel ? 16 : 10;
+    accessible-action-set-value(value) => { if (enabled && value.is-float()) { resize-requested(bounded(value.to-float() * 1px)); } }
+    accessible-action-increment => { if (enabled) { resize-requested(bounded(panel-width + (left-panel ? 16px : 10px))); } }
+    accessible-action-decrement => { if (enabled) { resize-requested(bounded(panel-width - (left-panel ? 16px : 10px))); } }
+    forward-focus: keys;
+
+    pure function bounded(value: length) -> length {
+        return round(clamp(value, minimum, max(minimum, maximum)) / 1px) * 1px;
+    }
+
+    public function focus-control() { keys.focus(); }
+    public function cancel-drag() { dragging = false; }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        focus-lost(_) => { root.cancel-drag(); }
+        key-pressed(event) => {
+            InputModality.observe-key(event.text);
+            if (event.text == Key.Escape && root.dragging) {
+                root.cancel-drag();
+                return accept;
+            }
+            if (event.text == Key.Home || event.text == Key.End) {
+                InputModality.keyboard = true;
+                root.resize-requested(event.text == Key.Home ? root.minimum : max(root.minimum, root.maximum));
+                return accept;
+            }
+            if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                let step = root.left-panel ? 16px : event.modifiers.shift ? 40px : 10px;
+                let by = (event.text == Key.RightArrow ? 1 : -1) * root.direction;
+                root.resize-requested(root.bounded(root.panel-width + by * step));
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // Only the guide moves during the gesture; callers persist the actual
+    // panel width on release or keyboard adjustment, never on every move.
+    Rectangle {
+        visible: root.dragging;
+        x: (parent.width - self.width) / 2 + root.direction * (root.preview-width - root.start-width);
+        width: 2px;
+        background: Theme.accent;
+        accessible-role: none;
+    }
+    line := FocusLine { focused: keys.has-focus; }
+
+    hit := KitHitArea {
+        enabled: root.enabled;
+        mouse-cursor: ew-resize;
+        touch-layout: root.touch-layout;
+        painted-width: root.width;
+        painted-height: root.height;
+        pointer-event(event) => {
+            let at = self.absolute-position.x + self.mouse-x;
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                InputModality.pointer-pressed();
+                keys.focus();
+                root.start-x = at;
+                root.start-width = root.panel-width;
+                root.delta = 0px;
+                root.dragging = true;
+            } else if (event.kind == PointerEventKind.move && root.dragging) {
+                root.delta = at - root.start-x;
+            } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left && root.dragging) {
+                let by = at - root.start-x;
+                root.cancel-drag();
+                if (by != 0px) { root.resize-requested(root.bounded(root.start-width + root.direction * by)); }
+            } else if (event.kind == PointerEventKind.cancel) {
+                root.cancel-drag();
+            }
+        }
+        double-clicked => { root.resize-requested(root.bounded(root.initial-width)); }
+    }
+}

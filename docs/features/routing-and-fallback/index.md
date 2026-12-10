@@ -1,28 +1,61 @@
 # Automatic routing, mixed teams, and authorized fallback
 
-> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed.
-
+> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
 > **Current contract:** former built-in name/family/position-based model rules described in historical sections below are removed. Current automatic and coordinator routing requires explicit version-2 owner settings and observed catalog identities. See [settings-only routing](#settings-only-routing).
 
-The Paseo Routing editor keeps stored pins, automatic memberships, tiers and
-preferences when a model is switched off. They are configuration, not proof that
-a route is active: disabled references are marked with a warning and cannot be
-used under that file's rules. The pin's enabled-model choices omit denied or
-not-enabled models; re-enabling restores the choice without reconstructing
-preferences. Exact-id text fields remain available for explicit configuration
-repair, with the same disabled warning. Adding policy for a disabled identity
-requires re-enabling it first. Status describes the file being edited; a
-shadowing project or environment file is named separately because routing files
-are never merged. These are Settings-only changes, not dispatch policy changes.
+The additive Rust host now serves the native route menu and plan model-hint
+previews and performs settings-based worker selection with retained consent.
+Its static legacy consent matrices and preview/dispatch checks are described in
+[native runtime](../../project/native-runtime.md#native-routing-and-retained-consent).
+They cover request/selection grammar, source-bound effort and root instruction
+requirements; they do not qualify live accounts or installed-client cutover.
 
-The Paseo Routing editor offers cached per-model observed efforts for pins, floors, caps and ordered effort ladders. Unknown models use a marked global fallback; observed default-only models do not. Stored unsupported values are retained visibly, not rewritten. Conflicting connection observations are unknown. See [settings controls](../../configuration.md#manage-settings-in-paseo); dispatch policy and authorization remain unchanged.
+Workspace's explicit model-list refresh has a
+[read-only native prelaunch subset](../../configuration.md#native-prelaunch-catalog-refresh).
+With an existing private owner lock and qualified cached projection, an empty
+registry, wholly null/empty/relative launch commands, or qualified
+[OpenCode pre-probe rejections](../../configuration.md#opencode-pre-probe-rejection)
+return failed attempts and the cached catalog without starting an engine or
+publishing snapshots. The additional
+[launch-capable producer](../../configuration.md#native-launch-capable-catalog-producer)
+observes Codex/Claude direct commands, qualified two-argument Codex/Claude installs
+and native-account/API-key secret-file connections. It publishes immutable
+snapshots under the shared owner lock and revision fences. The exact-hash Codex
+2.3.0 bundle is patched and observed natively. Potentially usable OpenCode
+installs, unqualified Codex/Claude candidates, unsafe names/roots, missing locks
+and unqualified projections refuse the whole request before effects. OS-keyring
+API-key launches also refuse: the Rust host has no native OS keyring backend. Qualified
+Codex npm installs resolve nested/hoisted dependencies and overlay offline
+debug-model efforts after real ACP observation. Their catalog launcher uses the
+compiled Rust service as a native Linux shebang interpreter, not a shell or any
+other interpreter. Safe legacy artifacts migrate atomically without replay.
+Unsupported interpreter paths refuse; unqualified output refuses without replay.
+Keyring validation follows the same rule: stale-revision refusals remain native,
+and valid requests refuse. The comparisons that earlier covered this paragraph
+(62 and 39 and 32 recorded captures of the former Python provider) were frozen
+as golden outcomes; the Python provider can no longer be run. Installer/onboarding
+requests that were refused before any effect (unsupported or OpenCode
+`install_engine`; missing opt-in, invalid revision or name for `onboard_opencode`)
+are native. Pinned Codex/Claude installation (Settings **Download engine**) is
+native too; so is OpenCode onboarding when no OpenCode binary candidate exists
+(owner lock, revision check, then `opencode_not_found`). With a candidate,
+OpenCode discovery and onboarding refuse with `config_api_unavailable`, because
+the version probe must run in the OpenCode network-less namespace sandbox, which
+the Rust host does not provide. This neither completes Settings migration nor
+changes route authorization.
+
+They are configuration, not proof that a route is active: disabled references are marked with a warning and cannot be used under that file's rules. The pin's enabled-model choices omit denied or not-enabled models; re-enabling restores the choice without reconstructing preferences. Exact-id text fields remain available for explicit configuration repair, with the same disabled warning. Adding policy for a disabled identity requires re-enabling it first. Status describes the file being edited; a shadowing project or environment file is named separately because routing files are never merged. These are Settings-only changes, not dispatch policy changes.
+
+Unknown models use a marked global fallback; observed default-only models do not. Stored unsupported values are retained visibly, not rewritten. Conflicting connection observations are unknown.
 
 Cortex automatically selects worker engine, model, and effort from the runtime's
 current model catalog, task tier, work kind, routing policy and each engine's
 observed subscription plan usage; how often an engine was chosen before is not
-an input. The model may submit a routing recommendation in
-its plan. A recommendation alone is advisory. An explicit model choice
+an input. For execution work with selected competencies, complexity sets the starting
+automatic tier. Existing role-tier defaults apply when the selection is empty.
+[Adaptive worker profiles](../../project/adaptive-profiles.md).
+The model may submit a routing recommendation in its plan. A recommendation alone is advisory. An explicit model choice
 confirmed from the task's recorded user messages or answers has first priority
 on covered exact-route nodes in every tier, including retries and review fixes.
 It overrides pins, preferences, usage ranking, automatic membership and role-tier
@@ -30,13 +63,15 @@ caps, but never hard owner authorization or engine availability. Refusals are
 visible and never silently substitute another model. Effort remains supported
 and bounded by the configured per-model policy. `list_route_options` is a
 read-only snapshot for coordinators; dispatch validates current eligibility
-again.
+again. A recorded option with an added comment uses the option label for the
+route and effort. The comment remains in the answer, and any refusal recognized
+by the routing grammar still applies.
 
 The runtime-created mandatory review node has no plan hint. When a user message
 names a model for review or audit ("Ревью делай через sonnet", "за аудит отвечает
 Opus"), that model is its hint and routes as an explicit user request, ahead of pins
 and preferences (`auto_route.user_purpose_model_request`, applied in
-`orchestration.state.attempt_routing` to every node without an exact hint, by the
+`attempt_routing` to every node without an exact hint, by the
 role's purpose: review/audit, design/UI/UX, tests/QA, docs, security, accessibility,
 backend, frontend, devops/deploy, debugging, architecture, refactoring, planning). The
 newest user sentence naming that purpose decides; a refusal there, or two models for
@@ -45,6 +80,56 @@ which then lost to pins (2026-10-22). Without such a request its route comes fro
 
 1. an owner pin for `worker-code-reviewer`, its alias, or `*`;
 2. failing that, automatic ranking with the cross-provider review preference.
+
+Automatic review routing (`review_candidates` in
+`crates/workspace-service/src/native_routes/policy.rs`, used for every node whose
+work kind is `review`) keeps only the models the owner marked `preferred_for:
+review` (with their `preferred_when` condition) whenever one is usable: enabled,
+automatic, not blocked and not exhausted (below 100 % of its quota, or at 100 % with purchased credits available, see below). A mandatory review keeps its independent reviewer role and change binding when its preferred connection becomes unavailable.
+
+**Purchased credits.** A route at 100 % plan usage stays usable when the provider reports available credits for its connection (today only Codex reports this); with no credits, or an unknown credit state, it is blocked. The provider observation is read once per route decision, for usage and credits together, and only when a matching quota-limit event needs the credits or the usage reaches the decision. A quota-limit event (`provider_quota_limited`, `engine_quota_exhausted`) is superseded only by credits observed after it. Every other unexpired hold on the route (expired login, rate limit, outage) still blocks, and the route menu and automatic routing use the same hold decision.
+
+**Availability failover.** When every otherwise eligible preferred route has an observed outage, an exhausted quota, a provider hold or a confirmed expired login, automatic routing can select another enabled model on an authorized connection. Mandatory reviews apply the normal independence ranking to this fallback pool. Quality failures, hard denials and unsupported efforts do not open this pool. It must sit in the target tier; only when the target
+tier has none, one adjacent tier is allowed (flagship: deep; deep: standard;
+standard: deep, then light; light: standard), and a flagship-configured model
+never substitutes for a lower target. The audit records it as
+`availability_failover`, with target and fallback tiers and the unavailable
+listed routes, separate from escalation. If none qualifies, routing waits.
+
+The wildcard `*` pin does not bypass the work-kind list on either the normal or
+the escalated rung, nor for mandatory review and consultation; an off-kind `*`
+pin is ignored and selection proceeds from the listed models. When no model
+lists the work kind, the pin applies as before. Exact-role or alias pins, explicit user model requests
+and applicable `AGENTS.md`/`CLAUDE.md` grants remain explicit exceptions.
+Coordinator alternate selection is unchanged. The consultant has its own work kind,
+`consultation` (Settings label "Senior consultation"), used by no other role. It is
+routed only to models listed for `consultation`; while no model lists it, the
+consultant keeps using the `design` list so existing settings still work (Settings
+shows "uses Design list until set"). Without a listed model no consultation
+starts, and no availability substitute applies. Among the kept
+models, independence from the reviewed work's authors (the routes of the
+revision's execution nodes, each with the number of files its sessions recorded
+changing) applies in this order: a model different from every author
+(`different_from_all_authors`); else a model different from the dominant author,
+the node with the most changed files (ties: the first in plan order), preferring
+another engine than that author's (`different_from_dominant_author`); else the
+authors' own review model in a fresh session (`same_model_fresh_session`, also
+recorded as the review independence `mode`). A rerun after an incomplete review
+prefers a model no earlier review of the revision used. Quota and usage still
+decide among equally good candidates. Review effort starts at low, medium or high according to the work complexity and advances one step per rerun, always within the model's floor
+and maximum; plan nodes carry no effort hint. The rule, the authors, the dominant
+author, the kept routes and the effort target are recorded under
+`decision.review_route` on `NATIVE_ROUTE_SELECTED`, and the worker page shows why
+the reviewer got its model. A hinted model that review routing set aside reads
+`ignored:owner_preferred` or `ignored:review_independence`.
+
+An unscoped statement that only one model may do the work ("this work only by
+Opus", "делать ТОЛЬКО opus") is the owner's pin for the whole task: it applies to
+every stage, the mandatory independent review, audits and the consultant included,
+and is recorded as `user_model_request` (the pin wins over review independence).
+When the pinned route is temporarily unavailable the attempt waits for it; it is
+never routed elsewhere and the owner is not asked. A statement that names a work
+purpose ("Opus for design") keeps covering only that purpose.
 
 For a policy-only guarantee across the workload, the owner pins the reviewer
 role to the selected route. A recorded purpose-scoped request can also select
@@ -71,17 +156,16 @@ deny/provider authorization, unconfigured identities, engine unavailability and
 exhausted quota, which refuse visibly (`user_requested_route_unavailable`)
 without substitution (`auto_route.project_instruction_model_request` and
 `auto_route.project_instruction_route`, applied in
-`orchestration.state.attempt_routing` and the plan preview).
+`attempt_routing` and the plan preview).
 The runtime-created mandatory reviewer has no plan hint, but receives this same
 requirement. It overrides the opposite-provider review preference too. The live
 adapter resolves it at engine-open time, before capacity reservation or engine
-manager creation (`delegation.live_adapters.EngineSessionManagerAdapter.open`
+manager creation (the runtime
 and `_resolve_runtime_route`); an unavailable required model refuses rather than
 starting a different reviewer and relying on it to request replanning.
 
 - **Sources.** Only `AGENTS.md` and `CLAUDE.md` at the project root, the files the
-  runtime already hands workers as project rules
-  (`delegation.live_adapters.PROJECT_RULE_FILES`): regular, non-symlink UTF-8
+  runtime already hands workers as project rules: regular, non-symlink UTF-8
   files, read to the same 64 000-character bound. Nested copies, README files,
   reports, tool output and coordinator `model_reason` never count.
 - **Only the owner's version counts.** A task's own writing workers can edit these
@@ -182,9 +266,10 @@ rule naming a dotted identity, `All audits and reviews must use
 codex-acp/gpt-6.1-sol.`, still granted nothing and the mandatory reviewer ran
 on another model: the period inside `gpt-6.1-sol` split the rule into fragments
 that named no model. Labels without dots (Sol, Luna) were unaffected.
-Before a run, `python3 -B scripts/cortex_paseo_dev.py route-preflight --route
-ENGINE/MODEL[:EFFORT]` reads only the dev profile's routing policy and exits 1
-with a visible refusal for the following policy mismatches:
+The former dev-wrapper `route-preflight` (removed on 2026-11-16 without replacement) read only
+the dev profile's routing policy and refused for the following policy mismatches, which
+a requested run must still check by hand against the owner-selected settings
+before it starts:
 
 - `review_route_not_pinned`: no pin applies to the reviewer;
 - `review_route_pin_mismatch` or `review_effort_mismatch`: the applicable pin
@@ -194,9 +279,110 @@ with a visible refusal for the following policy mismatches:
 - `selected_effort_conflicts_with_policy`: execution or reviewer effort is
   outside configured policy even when the pin text matches.
 
-It never refreshes quota or connection data, never grants consent and never
-writes. Availability, quota and a task's ceiling are checked again at dispatch
-(`src/cortex_runtime/routing/stage_preflight.py`).
+The check never refreshed quota or connection data, never granted consent and never
+wrote. Availability, quota and a task's ceiling are checked again at dispatch.
+
+### Coordinator effort defaults
+
+The coordinator effort picker never offers an engine-default sentinel. Without
+an explicit choice, the coordinator uses the effort from machine Settings or
+Medium, narrowed to the closest level the selected model reports. Models with
+no concrete effort selector receive no effort parameter. This does not change
+automatic worker routing or explicit worker-effort policy.
+
+### Coordinator models and per-tier effort ranges
+
+The routing profile names the models that may coordinate in its own list,
+`coordinator_models`, apart from the worker tiers. Each entry is
+`{"engine": ..., "model": ..., "tiers": {<category>: {"min": effort, "max": effort}}}`:
+the categories are the tier names `flagship` (shown as Frontier), `deep`,
+`standard` and `light`, each with an inclusive effort range from `low`..`max`
+(`min` not above `max`). For example:
+
+```json
+"coordinator_models": [
+  {"engine": "claude-agent-acp", "model": "opus",
+   "tiers": {"flagship": {"min": "low", "max": "high"}}},
+  {"engine": "codex-acp", "model": "gpt-6.2-sol",
+   "tiers": {"deep": {"min": "xhigh", "max": "xhigh"},
+             "standard": {"min": "high", "max": "xhigh"},
+             "light": {"min": "medium", "max": "xhigh"}}}
+]
+```
+
+When the list is present, only an enabled, non-denied model listed there may
+be the coordinator: the Settings default, a task's or sprint's own choice, a
+coordinator pinned at task start, the no-stop alternate coordinator, the
+composer's route bar and the model picker all use that set. A
+model outside it is refused (`portable_coordinator_unavailable` for the
+default, `native_task_route_unavailable` for a task or pinned route), never
+substituted. The worker tiers and their `tier_efforts` do not change the
+coordinator; they apply to workers only.
+
+The coordinator's efforts are the union of its listed ranges, among the
+levels its route offers. A range one of whose bounds the route does not offer
+contributes nothing (the same `model_effort_policy_unsupported` rule as worker
+ranges), so a model whose every range is unsupported cannot coordinate. A
+saved, inherited or task effort outside the union moves to the nearest
+allowed level (the lower on a tie): the Settings default Medium becomes Xhigh
+for a model listed only on Deep at Xhigh. Only a level the route offers is
+moved: an effort the model does not support at all is refused
+(`unsupported_dependent_setting`), never substituted. A listed model whose
+route offers no effort setting may still coordinate, with no effort to
+constrain.
+
+Settings › Orchestration › **Coordinator models** (right after Defaults) edits the list: add a switched-on model, tick its categories, set the lowest and highest effort of each, remove it. The Defaults page shows the list under Coordinator with a link to it. Settings refuses to save an empty list, a model without a category, or an inverted or unknown range, and the runtime refuses an invalid file with `invalid_routing_overrides`. A profile stores the list with its routing section, so switching profiles switches it.
+
+A profile written before the list (no `coordinator_models` key) keeps the
+older rule: once any engine places a model in a worker tier, only an enabled,
+non-denied model with at least one tier may coordinate, at the union of its
+worker tier ranges (`tier_efforts`, or the floor-to-maximum levels of tiers
+without a range). A profile that places no model at all leaves the
+coordinator unconstrained. Settings offers **Start the list**, which seeds
+the list from what the worker tiers allow now, for review before saving.
+
+Each worker model's policy may carry `tier_efforts`, an effort range per tier
+it is placed in, for example `{"deep": {"min": "high", "max": "xhigh"},
+"standard": {"min": "medium", "max": "xhigh"}}`. On that tier the range
+replaces `effort_floor`, `max_effort` and the light-only `max` rule; tiers
+without a range keep the legacy floor and maximum. Both bounds must be levels
+the route offers, otherwise the route is refused with
+`model_effort_policy_unsupported`. Automatic worker routing takes the target for the work complexity (low, normal and high target low, medium and high respectively) and moves it into the
+range, the lower level on a tie. Settings validates ranges as it saves (`min`
+not above `max`, only placed tiers) and the runtime refuses an invalid file
+with `invalid_routing_overrides`.
+
+### Sprint task routes
+
+A sprint plan item may carry `complexity` (`low`, `normal` or `high`;
+omitted means normal), advertised in the `sprint_plan_submit` schema. When the
+owner chose no sprint model, creating the tasks from the plan picks each
+task's coordinator route in the runtime, never the model: complexity names a
+category (low: light, standard, deep; normal: standard, deep, light; high:
+flagship (Frontier), then deep when no Frontier model is usable). The models
+of that category come from `coordinator_models` (a profile without the list:
+the worker tiers). They are ranked by the same provider usage the worker
+ranking reads. A known usage reading below 95% comes first, lowest first,
+then unknown usage, then usable routes at 95% or more. Equal readings follow
+the coordinator list's order. Exhausted routes are skipped. The effort is the
+work complexity target (low, medium or high) moved
+into that model's range for the category.
+The task's draft settings receive the exact route id and effort, together
+with the sprint's mode and language, and the task record keeps
+`sprintRoute` (`routeId`, engine, model, tier, effort, complexity and used
+percent) for the board and plan views. An owner-chosen sprint model applies to
+every task instead. The new-sprint form always sends the model of the planning
+conversation; it is the sprint model for the tasks only when the owner picked a
+model there or later in the sprint's route bar (the sprint records
+`taskRoute: "sprint"`). Otherwise the form records `taskRoute: "automatic"` and
+each task gets its route by complexity. A sprint saved without `taskRoute`
+keeps the earlier rule (any saved model is the sprint model). When no listed model of those categories covers the
+task's complexity, the task stays an automatic one and is routed again when it is
+started (see the selection rule); a profile with no listed coordinator model at
+all leaves it on the owner's default coordinator with the sprint's access mode
+and language. The choice reads the usage
+known when the tasks are created; it does not refresh quota or reserve
+capacity.
 
 ### Explicit effort preservation
 
@@ -210,7 +396,7 @@ replaces the earlier selection; a newer model refusal revokes it. Conflicting
 efforts for the same model in one source refuse as ambiguous. State one exact
 model-and-effort selection rather than relying on distant prose.
 
-`routing.auto_route.user_model_request` binds the effort to the existing
+`user_model_request` binds the effort to the existing
 `source_ref`; no plan effort field is needed. `choose` preserves it within
 observed support and the configured model policy, including quality retries,
 infrastructure retries and review fixes. Deep-tier `high` is an automatic
@@ -239,8 +425,7 @@ The read-only stage preflight now checks execution and reviewer effort against
 policy, refusing `selected_effort_conflicts_with_policy` even when the reviewer
 pin text matches the requested route. It does **not** inspect live engine
 support, grant a user request, configure a coordinator, or prove specialist
-readiness. Check exact native confirmations at each stage; see
-[dev preflight](../../project/dev-environment.md#route-preflight-before-a-paid-cli-run).
+readiness. Check exact native confirmations at each stage.
 
 Critical roles require qualified instruction delivery for the exact engine
 version. Dispatch excludes unregistered Claude versions before engine launch.
@@ -249,7 +434,7 @@ unavailability and fences that task's engine/version across models and
 connections, rather than escalating to a different model on the same unusable
 adapter. An updated qualified version does not inherit the refusal. Existing
 authorization, pins and user-requested identities still apply; an unavailable
-pin is refused, not substituted. See [exact Claude support](../claude-engine/index.md#current-support-0880-2026-10-08). The owner-requested Desktop run on 0.88.0 (2026-10-08) is bounded evidence, not clean qualification: Desktop evidence.
+pin is refused, not substituted. See [exact Claude support](../claude-engine/index.md#previous-support-0880-2026-10-08). The owner-requested Desktop run on 0.88.0 (2026-10-08) is bounded evidence, not clean qualification: Desktop evidence.
 
 This automatic worker selection is separate from configured coordinator routes
 and from the explicitly authorized fallback path described below. Legacy
@@ -264,7 +449,13 @@ project routing/ceilings, MCP `command`/`args`/`env` installation definitions,
 and connection credentials. Saves are explicit: save to the selected profile
 or create a new one; ordinary settings writes do not automatically update a
 profile. Activation materializes the snapshot into the existing user backing
-files, with journaled recovery. States are `none`, `in_sync`, `modified`,
+files, with journaled recovery. Activation always succeeds on a machine that
+lacks something the profile names: an MCP server that is not configured, or a
+default route naming a connection that is not registered, is skipped for this
+machine with a quiet notice (`mcp_server_missing:<name>`,
+`route_connection_missing:<id>`) while the stored profile keeps the reference
+for a machine that has it, and a skipped reference never counts as a
+modification. States are `none`, `in_sync`, `modified`,
 `interrupted` and `unavailable`; modified activation requires an explicit
 discard choice or saving first. Format-1 routing-only profiles migrate on
 first mutation with a private verified backup and remain partial until saved
@@ -283,50 +474,70 @@ but grant no route: pins, deny, automatic membership, providers, tier,
 availability and quota rules remain controlling. Preferences cannot promote
 a model into a different tier. See [configuration](../../configuration.md#user-routing-profiles).
 
-The current install snapshot follows the refreshed saved default profile:
-explicit OpenCode denial and a `claude-agent-acp/opus[1m]` coordinator at medium effort.
-The 2026-10-27 sync adds `codex-acp/gpt-6.1-terra` to enabled and automatic
-membership for `standard` only, with medium-to-high effort and
-`preferred_for: [writing, testing, debugging]`. It also syncs the portable
-coordinator to production's Opus medium default. It adds no pin, ordered per-kind
-lists, request labels or quota-window mapping; installed route availability
-still gates selection. Preferences rank eligible candidates; they do not guarantee
-Terra selection. The same day's priority refinement makes Terra the sole
-unconditional standard-tier preference for testing, debugging and writing:
-remove these kinds from Sonnet/Sol `preferred_for`, and testing from Haiku/Luna
-while retaining their `also_standard_for` testing eligibility. This ranks Terra
-first in ordinary automatic selection, not by list order or a pin. Sol retains
-review preference. Missing, unavailable or exhausted Terra falls back to other
-eligible candidates; purpose preference yields when known usage is >=95% and
-more than 10 points worse than an available alternative. Provider preferences
-and hard eligibility still control. Normal-complexity technical writers remain
-light-tier; only standard-tier writing prefers Terra. This configuration and
-offline ranking change is not live qualification.
-The 2026-10-21 production routing refresh removes Opus from the `standard` tier:
-its configured tiers are now `flagship` and `deep` only. Standard-tier generic
-`design` and `implementation_frontend` work cannot select Opus, even with an
-exact coordinator hint (`ignored:tier_mismatch`). The UI/UX wording does not
-create a strict role pin or override tier eligibility.
-
-Opus retains the `opus`/`опус` request labels and its UI/UX condition, including
-frontend layout and styling (`implementation_frontend_design`); its
-`preferred_for` also regains `implementation_backend` and `implementation_frontend`.
-Sol's `preferred_for` gained `testing`, `investigation` and `writing` in that sync;
-the 2026-10-27 priority refinement removes testing, debugging and writing again. The latest
-refresh removes Sol's free-text condition (`preferred_when: null`), so its listed
-preferences apply without a route hint, including on quality retries. At equal
-quota and without a provider preference, unhinted standard-tier generic design
-and frontend work select Sol; quota pressure can still pass over that preference.
-Explicit frontend-design classification uses structured preferences on every
-attempt, independently of the conditional hint, and still prefers eligible Opus
-on its affinity engine. Other kinds require an exact matching hint for models
-that retain a non-null `preferred_when`; Sol is no longer conditional.
+The install snapshot uses the portable `claude-agent-acp/opus` coordinator at
+medium effort and explicitly denies `opencode/*`. Sonnet is standard and deep,
+Sol is deep, Terra is standard, and Opus and Astra are deep and flagship.
+Haiku is light and prefers investigation. Luna is light and standard and
+also lists implementation, testing and debugging. The `seven_day_sonnet` window maps to
+both Sonnet IDs, including the optional standard/light candidate `claude-sonnet-5`. Codex selection and Settings compare the account read with native and private rollouts and use the newest observation per window.
+Opus and Astra list frontend design implementation without a
+written condition. Frontend-design routing uses the structured preference on
+the affinity engine. Standard-tier plain design or
+frontend work cannot select Opus or Astra at that tier, even with an exact hint.
+Sol's listed preferences, including testing, debugging and writing,
+are unconditional. Provider, eligibility and quota rules still apply.
 See [affinity-bound frontend design](#affinity-bound-frontend-design) and the
 [fresh-install snapshot](../../configuration.md#fresh-install-owner-default-snapshot).
 
+## Model availability and plan pace
+
+The owner's [model availability](../../configuration.md#model-availability)
+marks providers and models **unlimited** and gives them daily **working hours** in
+the owner's local 24-hour time. Both are read at the same places that already
+decide a route (`native_routes/availability.rs`); with no rule in the file no
+decision differs from before.
+
+**Working hours.** A route outside its window is not a candidate of any new
+decision: automatic worker selection (including reviews and failover), the route
+menu, the automatic and sprint coordinator pools, the no-stop alternate
+coordinator, and auxiliary jobs. A coordinator whose model is outside its window
+moves at its next turn or start: a manual task takes its default coordinator, or
+the least used other qualified route that is open; an Auto task is re-decided
+through the shared availability decision. The refusal code is
+`model_outside_working_hours`, a blocked route like any unavailable one. Running
+sessions are never cut mid-turn; the change happens at the next dispatch or
+coordinator turn. An exact pin or a recorded user model request is not
+substituted: it waits for its window like for any other temporary
+unavailability (`pinned_route_unavailable`, `user_requested_route_unavailable`),
+as does a plan hint, which dispatch simply ignores when its model is closed. The
+Settings read still lists every enabled model, with a closed one marked.
+
+**Plan pace.** When one decision mixes unlimited routes with plan-limited ones,
+the pace of each limited plan orders them, ahead of the engine-affinity, history,
+cost and usage tie-breaks but behind pins, purposes, hints and the hot band. Pace
+is read from the plan's live weekly limit window and the consumption the machine
+journal observed (`cortex/routing-cost.jsonl`, 14 days):
+
+- remaining = 100% minus the percentage used; days left = until the window's
+  reset;
+- the expected use per day is the observed average (the increases of one window
+  epoch over the days observed, at least one full day, idle days included),
+  else the default share of a seven-day week, about 14%;
+- the plan is **ample** when its remaining percentage covers one more day at the
+  expected use and the expected use over the days left until the reset.
+
+An ample plan goes before the unlimited routes (it is spent before it resets);
+a plan that is not ample goes after them, and its unlimited competitors take the
+work. A plan with no observed weekly window is never demoted. The decision
+records `decided_by: plan_pace` when this separated the first two candidates.
+Settings shows each limited connection's used percentage, reset time, expected
+daily use, recent days and the recommendation. The automatic coordinator's pair
+selection applies the same order among the pairs that already meet the assessed
+requirement; it never admits or removes a pair.
+
 ## Affinity-bound frontend design
 
-`implementation_frontend_design` is affinity-bound in `routing.auto_route`.
+`implementation_frontend_design` is affinity-bound in `auto_route`.
 Initial attempts, quality retries, escalations and review fixes use the inherited
 work kind and only the effective affinity engine (Claude in the current preset).
 On that engine, eligible `preferred_for` routes remain preferred independently of
@@ -340,7 +551,8 @@ selects it at `deep` through the configured fallback order (light → standard �
 deep or standard → deep → light, respectively). This promotes the serving tier
 without waiting for a quality retry; it does not give Opus standard-tier membership.
 
-The preset's sole frontend-design preference is Opus. If it is unconfigured,
+Opus is the preset's sole Claude frontend-design preference; Astra lists that
+kind on Codex. If it is unconfigured,
 unavailable, automatically excluded, outside the task ceiling or exhausted,
 fallback first tries another eligible route on the same affinity engine
 (Claude in the preset). Only when that engine has no authorized, available,
@@ -368,30 +580,44 @@ constrained automatic decision, plus `affinity.cross_engine_fallback` (`true`
 only when no affinity-engine route was eligible at all). Other work kinds
 retain soft affinity and ordinary conditional-hint/retry rules.
 
-## Current preset: Haiku 5.5 and Luna
+## Current preset
 
-The installation preset now enables `claude-agent-acp/haiku` at full
-policy parity with `codex-acp/gpt-6-luna`: light tier, testing stretch,
-high/xhigh/max effort ladder, max ceiling, the same preferred work kinds,
-and null request names. Its exact quota label is `seven_day_haiku`.
+The installation preset copies the production routing settings, including
+preferences, quota windows and the coordinator model list.
+
+| Coordinator model | Categories and effort ranges |
+| --- | --- |
+| Claude `opus` | Flagship low to xhigh |
+| Codex `gpt-6.2-astra` | Flagship low to xhigh |
+| Codex `gpt-6.2-sol` | Deep high to xhigh, Standard medium to high, Light medium |
+| Claude `sonnet` | Deep high to xhigh, Standard medium to high, Light medium |
+
+The coordinator default is `claude-agent-acp/opus` at medium effort. The worker tiers and ranges are in
+[configuration](../../configuration.md#fresh-install-owner-default-snapshot).
+Existing installations keep their own files; **Reset to default preset**
+adopts the preset explicitly, with private backups.
+
+### Haiku 5.5 and Luna
+
+The preset puts Haiku at light with a high to max range and an investigation
+preference. Luna has light (high to xhigh) and standard (xhigh to max) ranges.
+Both keep the high/xhigh/max ladder. Haiku's exact quota label is `seven_day_haiku`.
 This alias is observed as Haiku 5.5 only in the independently inspected
 SDK 0.3.293 refresh; upstream adapter 0.87.0's SDK 0.3.287 resolves it to
 Haiku 4.5. See [catalog/effort evidence](../claude-engine/index.md#haiku-55-catalog-and-effort-evidence).
 
-The old exact `claude-agent-acp/claude-haiku-4-5-20251001` stays denied,
-while bare `haiku` is no longer denied. Denies remain exact identities,
-not family inference. The owner explicitly adopted the same addition in
-production routing and the active `default` profile after private backups.
+The versioned `claude-haiku-4-5-20251001` ID is not in the preset's enabled
+list. Enabling the bare `haiku` alias does not enable other Haiku IDs.
 Existing installations do not acquire the preset by runtime overlay;
 observed catalog support and all hard authorization checks still apply.
 No-prompt ACP configuration success does not establish paid model execution.
 
 ## Route profile: the authorized route set
 
-`configuration.policy.RouteProfile` (persisted per configuration revision
+`RouteProfile` (persisted per configuration revision
 in the new `configuration_route_extras` table — see
-`routing.store.insert_route_extras_tx`, written in the same transaction as
-`configuration.service.ConfigurationService.propose`'s own revision
+`insert_route_extras_tx`, written in the same transaction as
+the runtime's own revision
 insert) is one of:
 
 - **Default (single-route inheritance)** — `RouteProfile()`
@@ -407,14 +633,14 @@ insert) is one of:
   coordinator route when absent; an empty set
   for a role means that role may never be dispatched at all.
 
-`routing.authorization.allowed_routes_for_role` additionally narrows
+`allowed_routes_for_role` additionally narrows
 whatever the profile grants by the effective `PolicyCeiling.allowed_routes`
 at the same layer — a profile can name a route the ceiling has since
 tightened away, but it is never actually authorized. `propose()` itself
 also rejects, atomically, any profile that names a route outside the
 ceiling being written.
 
-`configuration.service.ConfigurationService.resolve_worker` is the
+`resolve_worker` is the
 authoritative role→route resolver: an `explicit_override` is only ever
 accepted when the override's route id is a member of the active
 revision's own stored route profile (narrowed by ceiling) — never a bare
@@ -423,44 +649,36 @@ revision's own stored route profile (narrowed by ceiling) — never a bare
 ## Per-attempt audit
 
 Every attempt — coordinator, worker, or fallback — that
-`delegation.live_adapters.EngineSessionManagerAdapter.open` actually opens
+the runtime actually opens
 is durably audited in the new `attempt_route_audit` table
-(`routing.store.record_attempt_audit`, called from `open`'s own
+(`record_attempt_audit`, called from `open`'s own
 `_record_route_audit`) with: `engine`, `connection_id`, `model` (the
 route's real model string — `configuration_route_extras.route_model`,
 never derivable from the opaque `route_id` fingerprint alone), a stable
-`params_fingerprint` (`routing.authorization.fingerprint_params`, a
+`params_fingerprint` (`fingerprint_params`, a
 sha256 over the sorted effort/mode/model-config/summarizer/other
 parameters), the `config_revision_id` this attempt used, a
 `decision` (`'authorized'` or `'fallback'`) plus a small JSON detail, and
 — only for a fallback attempt — `predecessor_attempt_id`, the attempt it
 replaces. Rows are append-only (`attempt_route_audit_no_update`/
 `_no_delete` triggers; deleted only via the existing task-retention path,
-see `cleanup.finish_deletions`). `routing.store.list_audit_for_task`/
+see `cleanup.finish_deletions`). `list_audit_for_task`/
 `list_audit_for_attempt` are the read side; a future capsule/audit-read
 surface is the natural next consumer — not added here to
 stay within their own scope.
 
-The audited `model` column stays the routing id/alias (`opus[1m]`,
-`default`, `gpt-5.6-luna`, ...) — it is the value pin/deny and every other
-routing decision key on, and it is never replaced. Alongside it,
-`_record_route_audit` calls the new
-`live_adapters._resolve_route_model_name(connection_id, model, environ)`,
-which reads this connection's latest cached catalog snapshot
-(`catalog.store.latest_connection_entries`) and resolves the identical
-real, engine-observed display name `acp.config_options.presented_entries`
-would show for a fresh `session/new` (`catalog.labels.presented_model_name`:
-the engine's own named `configOptions` entry, `default`'s own resolved
-description, or a deterministically decodable versioned id such as
-`claude-opus-5-5[1m]` → `Opus 5.5 (1M)`). When resolved, it is written into
-the audit's own `detail["model_name"]`; every display reader
-(`acp.orchestrating_runtime._delegation_route_label` for worker cards/ACP
-titles, and Paseo's `worker-history.ts`/`worker-display.ts` for the
-worker detail panel) prefers this resolved name over the bare id and,
-when it is absent (no cached snapshot, no matching entry, or no evidence
-beyond the alias itself), shows the routing id explicitly marked as an
-alias (`opus[1m] (alias)`) rather than presenting it as though it were the
-concrete model. Never a guessed version string.
+The audited `model` column stays the routing id/alias (`opus[1m]`, `default`, `gpt-5.6-luna`, ...) — it is the value pin/deny and every other routing decision key on, and it is never replaced. Alongside it, `_record_route_audit` calls the new `live_adapters._resolve_route_model_name(connection_id, model, environ)`, which reads this connection's latest cached catalog snapshot and resolves the identical real, engine-observed display name `presented_entries` would show for a fresh `session/new` (`presented_model_name`: the engine's own named `configOptions` entry, `default`'s own resolved description, or a deterministically decodable versioned id such as `claude-opus-5-5[1m]` → `Opus 5.5 (1M)`). Never a guessed version string.
+
+On the native runtime (`crates/workspace-service`), a worker's route is
+selected per dispatch and recorded as `NATIVE_ROUTE_SELECTED` before its session
+starts (`native_runtime.rs`). The session is then launched on that route's engine
+and configured with its model and parameters. Each `configure` reply must echo the
+exact value sent, or the start fails. Once configuration succeeds,
+`NATIVE_SESSION_CONFIGURED` records the engine, model and parameters
+(`native_sessions.rs`). The desktop's worker route is read only from that
+record of the worker's own channel (`worker_route` in `native_owner_controls.rs`).
+A worker therefore never displays the coordinator's model, and a worker without
+the record shows an unconfirmed route, not a stand-in.
 
 ## Pre-dispatch enforcement
 
@@ -480,7 +698,7 @@ authorizes an automatic alternate. Empty allowlists grant nothing; null/absent
 sets do not restrict their layer. Automated coverage is not live qualification.
 
 `EngineSessionManagerAdapter.open` calls `_authorize_dispatch` (via
-`routing.authorization.authorize_dispatch`) **before** `_reserve_capacity_
+`authorize_dispatch`) **before** `_reserve_capacity_
 blocking` (the atomic per-connection concurrency gate) and before
 any engine process is launched. It refuses, with a concrete
 `PortableError.code`, before any allocation/dispatch:
@@ -494,27 +712,26 @@ any engine process is launched. It refuses, with a concrete
   bundle.
 - `attempt_budget_exhausted` — `PolicyCeiling.limits['attempts']`, when
   tracked, has already been reached for the assignment
-  (`routing.store.count_task_attempts`, counted from the audit table
+  (`count_task_attempts`, counted from the audit table
   itself — every past attempt, authorized or fallback, counts).
 
-`delegation.capacity.reserve` atomically enforces a four-worker cap per chat
-session (the ACP session and task it drives), counting reservations across all
-engines and connections. The connection's `max_concurrent_sessions` limit
-(default 4, configurable from 1 through 64) can further restrict that session's
-workers on that connection; it cannot raise the session cap or combine capacity
-across sessions. Coordinator reservations are recorded but never limited: any
+The runtime atomically enforces an explicit per-task worker limit when configured,
+counting reservations across all engines and connections in that task. The
+connection's `max_concurrent_sessions` setting ranges from 1 through 64 and
+limits worker reservations on that connection. Workers also wait for memory
+headroom before starting. Coordinator reservations are recorded but never limited: any
 number of chat sessions' coordinators run at once on one connection, and they
-never take a worker slot. When capacity is full, a worker waits; the scheduler leaves excess
-ready nodes `pending` instead of claiming them as running.
+never take a worker slot. When the connection is full, a claimed worker waits for a slot. The scheduler
+leaves ready nodes over an explicit per-task ceiling `pending`.
 Only `PolicyCeiling.limits['attempts']` is enforced anywhere in the runtime
 (both pre-dispatch, via `authorize_dispatch`, and pre-fallback, via
 `authorize_fallback` — a fallback attempt is still an attempt, counted by
-the same `routing.store.count_task_attempts`). The `calls` and `tokens`
+the same `count_task_attempts`). The `calls` and `tokens`
 dimensions exist on `PolicyCeiling.limits` but are **not metered by
 anything in this codebase**: no counter anywhere increments them, so a
 ceiling naming them has no enforceable effect today. This is a precise,
 intentional gap, not a silent no-op disguised as coverage. The
-summarizer/budget tracking (`recovery.token_budget`/`budget_store`) is a
+summarizer/budget tracking (`token_budget`/`budget_store`) is a
 different, session-scoped context-window accounting mechanism, not a
 per-task dispatch/call counter, and is never conflated with these two
 ceiling dimensions. Introducing a real `calls`/`tokens` counter (and wiring
@@ -523,11 +740,11 @@ future work.
 
 ## Authorized fallback
 
-`routing.authorization.authorize_fallback` is the single fallback gate.
+`authorize_fallback` is the single fallback gate.
 It refuses, before anything is dispatched or reconciled:
 
 - **Hard denylist** — `cancellation`/`refusal`/`authorization_loss`/
-  `provider_restriction` (`configuration.policy.FALLBACK_HARD_DENYLIST`)
+  `provider_restriction`
   can never trigger fallback, regardless of any policy.
 - **Unknown failure class** — only `engine_failure` and
   `capacity_unavailable` (`configuration.policy.
@@ -546,17 +763,16 @@ It refuses, before anything is dispatched or reconciled:
 - **Cross-provider consent** — when the target connection's `provider`
   differs from the current one, a durable, unrevoked
   `fallback_consent_records` row for that exact target connection/provider
-  (`routing.store.record_consent`/`has_active_consent`) must already exist
+  (`record_consent`/`has_active_consent`) must already exist
   *in addition to* the `data_recipient_consent` policy flag — the boolean
   flag alone is necessary but never sufficient. Naming a data scope on
   that record is mandatory; no fallback ever infers scope from the fact
   that consent exists.
 - **Budget** — `fallback_policy.budget`, when set, counts only
-  `decision='fallback'` audit rows for the task
-  (`routing.store.count_fallback_attempts`); exhausting it refuses further
+  `decision='fallback'` audit rows for the task; exhausting it refuses further
   fallback attempts.
 
-`delegation.live_adapters.EngineSessionManagerAdapter.attempt_fallback` is
+`attempt_fallback` is
 the only production call site that ever opens a different route/connection
 for a task than its active configuration currently selects. It re-derives
 the active revision's ceiling/route-profile/current-connection fresh,
@@ -564,20 +780,22 @@ calls `authorize_fallback`, and — only on success — opens the new attempt
 via `open(..., launch={"route_override": {...}, "fallback_of":
 old_attempt_id, "fallback_failure_class": ...})`, which is audited with
 `decision='fallback'` and the predecessor link. Reconciling the old
-attempt (`recovery.coordinator_recovery`/
-`recovery.worker_reconciliation`) and rebuilding context canonically
+attempt (`coordinator_recovery`/
+`worker_reconciliation`) and rebuilding context canonically
 (recovery capsules — never vendor-opaque provider memory) remain the
 caller's own responsibility around this call, exactly as for any other
 replacement.
 
 ### Automatic trigger: `OrchestratingRuntime._attempt_worker_route_fallback`
 
-`acp.orchestrating_runtime.OrchestratingRuntime` wires the actual decision
+> Historical implementation. The symbols and algorithm below describe the retired runtime. For the current Rust decision path see [native routing and retained consent](../../project/native-runtime.md#native-routing-and-retained-consent).
+
+`OrchestratingRuntime` wires the actual decision
 point: a worker's own `EngineTurnFailed` (the classified
 `transport_eof`/`timeout_alive`/`poisoned`/generic engine-error kinds —
 never refusal, which is a `PromptOutcome.stop_reason`, not an exception), or a
 `capacity_timeout` `PortableError` from
-`delegation.provisioning.ProvisioningService.delegate`, can call
+the runtime, can call
 `_attempt_worker_route_fallback`, unless the failure is a runtime teardown. A worker whose engine a teardown killed (a host disconnect, daemon shutdown, or the cleanup of a coordinator turn that ended with an unhandled error) is recorded as transport loss for recovery and receives no fallback. That handler:
 
 1. Reads the active configuration revision's ceiling/route-profile/route-
@@ -588,18 +806,18 @@ never refusal, which is a `PromptOutcome.stop_reason`, not an exception), or a
    `fallback_policy.allowed_target_routes`, excluding the current route
    and any route this revision never recorded resolvable details for).
 3. Reconciles the old attempt first (
-   `recovery.worker_reconciliation._best_effort_terminate`/
+   `_best_effort_terminate`/
    `_revoke_worker_channel` — best-effort process termination and trusted-
    channel revocation) and issues a **fresh worker channel** bound to the
    new attempt id (a channel is never valid for a different attempt;
    A prior finding: cross-connection fallback needs its own
    channel-issuance path, closed here via `trusted_channel.issue_channel_tx`,
-   the same primitive `delegation.provisioning._step_channel` uses for a
+   the same primitive `_step_channel` uses for a
    first-time delegation).
 4. Calls `SessionRuntime.attempt_fallback` (`authorize_fallback` runs
    inside it); on success, updates `delegation_provisioning.attempt_id`/
    `engine_session_ref` for this delegation's idempotency key so
-   `delegation.completion.gate`'s existing coordinator-ref↔attempt-id
+   the runtime's existing coordinator-ref↔attempt-id
    bridge resolves the fallback attempt's own worker-facing events
    (`worker_result`/`worker_question`, always keyed by attempt id) exactly
    as it would for the original attempt — never a second, parallel
@@ -619,8 +837,7 @@ configuration behind it), the caller's own plain
 `engine_failure:<kind>` message is the only one written, preserving every
 pre-existing failure-reporting behavior byte-for-byte.
 
-See `tests/test_orchestrating_runtime_routing_fallback.py` for the
-fake-engine, real-`ConfigurationService`-revision coverage: an authorized
+The former Python fake-engine, real-configuration-revision coverage (not ported) covered: an authorized
 engine-failure fallback opening a second route with both attempts audited
 and linked; refusal never triggering fallback (open-call count asserted);
 cross-provider fallback refused before any session for the target
@@ -630,7 +847,7 @@ coordinator's own selection changes mid-task.
 
 ## Automatic worker routing: tiers, model hints, and ranking
 
-`routing.auto_route.choose` picks the role's tier (`ROLE_TIERS`, shifted by
+the runtime picks the role's tier (`ROLE_TIERS`, shifted by
 the planned `complexity` and by escalation), then a model of that tier (the
 nearest other tier when none is usable), then an effort.
 
@@ -652,23 +869,25 @@ cheaper; high moves stronger). On escalation, the runtime normally advances the 
 `flagship` is reserved for escalation. A retry caused by an infrastructure failure
 (`engine_failure`, `transport_failure`) or by a worker lost to a runtime restart or host disconnect
 (`worker_lost`) does not escalate; other retries, including a retry with no recorded failure class, do. Ordinary standard-tier testing
-retries and review fixes retain the standard candidate pool described below;
-other standard-tier retries escalate normally. If no usable candidate exists in the
-requested tier, the configured fallback order searches other tiers. Explorer
-remains light at every complexity and escalation; because its tier cannot rise,
-escalation raises its effort one supported step (normally low to medium; on
-Luna, high to xhigh).
+retries and review fixes keep the standard pool (Sonnet and Sol in the preset;
+Haiku and Luna do not stretch into it); other standard-tier retries
+escalate normally. If no usable candidate exists in the
+requested tier, the configured fallback order searches other tiers. Planner,
+general, technical writer and explorer request light, standard and deep for
+low, normal and high complexity respectively. Explorer's corresponding
+escalated tiers are standard, deep and flagship.
 
 Models are grouped into light, standard, deep, and flagship; the owner may
 place one model in several tiers (`models.<engine>.tiers` as a list), which
 makes it a candidate of each and runs it at the effort of the tier it was
 chosen for. An unavailable
 role tier searches the nearest tier permitted by policy; flagship is never a
-starting tier except for a node the user explicitly asked to run on it. Haiku is excluded from automatic selection by default, but
-`auto_allow` can opt in a model or `engine/model`; `deny` and `providers` still
-apply. Setup writes the default user `routing.json`, `{"deny": ["gpt-5.5",
-"haiku"]}`, whose bare `haiku` token denies every Haiku id and alias
-everywhere (see [configuration](../../configuration.md#routing-rules)). A pin is
+starting tier except for a node the user explicitly asked to run on it. The
+bundled preset enables the bare Haiku alias at light. The versioned Haiku 4.5
+identity is outside its enabled set. A bare `haiku` token in `deny` would deny
+every Haiku id and alias everywhere (see [configuration](../../configuration.md#routing-rules)).
+OpenCode routes stay out of automatic selection unless `auto_allow` lists the
+exact `opencode/<provider>/<model>` route. A pin is
 strict and has priority over automatic selection.
 
 `enabled` is the per-engine list of models Cortex may use at all (Settings >
@@ -681,11 +900,11 @@ Models.
 
 Weaker models do light work and stronger models do hard work: a task never
 runs on a stronger tier than its own because another engine lacks a model in
-that tier. With Haiku auto-excluded, the light tier has only Codex Luna, so
-light work (explorer, planner, technical writer, general, and low-complexity
-work) runs on Luna even when a Claude plan has more room. This single-engine
-light tier is accepted; `auto_allow` for Haiku in `routing.json` is the
-owner's lever for letting Claude take light work. The rank falls back to
+that tier. The preset's light tier holds two models, Haiku (Claude) and Luna
+(Codex), so light work (including low-complexity planning, general work and
+technical writing, and low- or normal-complexity exploration) can run on either
+engine, subject to quota, usage and preference. The preset also places Luna
+directly in standard. The rank falls back to
 another tier only when **no** engine has a usable model in the task's tier
 (`_FALLBACK_ORDER`). Rank version 3 briefly added a stronger model from the
 other engine as a `cross_tier` candidate; that was removed in rank version 4,
@@ -695,9 +914,10 @@ readable.
 ### Owner-configured models: selection, tiers and policy
 
 Every name-keyed rule in this section -- the family and line tier tables, the
-Haiku and optional-engine exclusions, the flagship effort ceiling, the Luna
-rule and the Russian request spellings -- is only a built-in default
-(`routing.model_policy`). The owner overrides it per engine and per exact
+Haiku and optional-engine exclusions, the flagship effort ceiling and the
+Russian request spellings -- describes defaults from the earlier ranker.
+The current runtime uses exact configured model identities; stretch eligibility
+is never inferred from a model name. The owner overrides it per engine and per exact
 model id with the `models` key of `routing.json` (reference:
 [configuration](../../configuration.md#routing-rules)); with no `models` key
 every routing decision is the same as before rank version 8.
@@ -725,7 +945,27 @@ every routing decision is the same as before rank version 8.
   ladder holding `max` permits `max` outside the light tier),
   `also_standard_for` (work kinds for which a light model is also a
   standard-tier candidate: the stretch rule below), `preferred_for` (work
-  kinds the owner prefers this model for: rank key `purpose` below),
+  kinds the owner allows this model for. Strict work-kind routing: once any
+  model in the effective settings lists a node's work kind, automatic
+  selection (normal and escalated rung, quality retries and fix nodes) takes
+  only models that list it; an untagged model is not a generalist for that
+  kind. The pool is widened to unlisted models only by the availability
+  failover (exhausted quota, expired login, provider hold or provider-side route failure; an
+  enabled, authorized automatic-list model, including for mandatory review). If no listed model is
+  usable the runtime refuses with the visible reason
+  `no_model_listed_for_work_kind` (naming the work kind and tier) in the
+  `NATIVE_WORKER_ROUTE_BLOCKED` audit event and waits instead of retrying.
+  The task's pause reason names it for the owner: a blocked mandatory review
+  reads as `no_model_listed_for_review` ("No model may review this work. Add
+  Review to a model's Preferred work in Settings › Engines and models"), any
+  other kind as `no_model_listed_for_work_kind`; both link to that settings
+  page, and the task resumes by itself once a listed model is usable. Its
+  "Last attempts hit" list starts again at that resume.
+  When no model lists the kind at all, the previous behavior holds: the
+  ordinary eligible tier pool serves regular workers (audit `owner_list_exists:
+  false`, `mode: no_owner_list`). Among the listed models it is also rank key
+  `purpose` below. Retry diversification and stretch work only inside this
+  authorized pool; a sole usable listed model is reused),
   `preferred_when` (an owner-written condition that makes that preference
   conditional on the coordinator naming the route; see `purpose` below) and
   `request_names` (extra spellings for the
@@ -743,7 +983,7 @@ per kind), `role_work_kinds`, `preferred` (only auto-eligible routes per
 `stretch` (each light model with a stretch rule: `effort_floor`, `efforts` by
 work, `standard_work_kinds`, `standard_candidate_roles`). The `plan_submit`
 node schema and the orchestrator's `worker-routing` reference name no model
-or engine preference; `tests/test_no_hardcoded_model_names.py` guards that.
+or engine preference; the former Python guard test for this was removed.
 An exact hint may name a route whose model id holds `/` or `,`
 (`opencode/<provider>/<model>`; a model id can also contain `,`).
 
@@ -760,11 +1000,12 @@ eligibility, not authorization or tier. It is persisted in plan JSON and survive
 retry/fix derivation; absent an override, the actual fix role supplies the default.
 Plan hint previews and route audits report the effective classification.
 
-The default preset places Astra only in flagship and lists frontend-with-design
-only in Opus's `preferred_for`. Opus's conditional preference still requires
-the coordinator's exact route hint, and quality escalation still ignores such
-conditions. This is not a strict ban on other models, nor an automatic promotion
-from the light tier. Existing version-2 files and profiles accept legacy
+The default preset places Astra and Opus in flagship and deep. Both list
+frontend-with-design in `preferred_for`; only Opus is on the default Claude
+affinity engine. Frontend design uses the structured preference independently
+of the free-text condition. For ordinary work kinds the condition still
+requires an exact route hint, which is ignored on quality escalation.
+`preferred_for` does not grant tier membership. Existing version-2 files and profiles accept legacy
 `implementation` preferences, stretch allowances and affinity: effective reads
 expand it to all three new kinds without rewriting saved files. Editable source
 rules remain unexpanded so unrelated Settings saves preserve legacy entries.
@@ -777,7 +1018,7 @@ configured tier**, not just flagship. Planned exact-route nodes carry the exact
 model hint; a request for a role's purpose can also cover an unhinted node,
 including mandatory review. Model-authored text is never consent. Authorization
 comes only from user-authored text the runtime itself recorded for the same
-task (`routing.auto_route.user_model_request`):
+task:
 
 - every `source_revisions` body of the task -- the initial request and each
   later user message or steer the host delivered (`list_sources` entries,
@@ -948,7 +1189,7 @@ historical family field holds the exact identity.
 
 Hard deny/disabled/provider/route-profile/recipient authorization, a missing
 observed identity or tier/effort policy, engine unavailability and 100% exhausted
-quota refuse with user_requested_route_unavailable and a concrete corrective
+quota (with no purchased credits available) refuse with user_requested_route_unavailable and a concrete corrective
 reason before dispatch. There is no ordinary-tier substitution. Failure
 fallback also refuses a different model identity; an authorized alternate
 connection offering the same exact engine/model can still qualify.
@@ -993,7 +1234,7 @@ An exact stretch-model hint serves standard work only when the configured
 work-kind allowance permits it, both at plan submission and dispatch.
 
 Only the newest version of each model family per engine is routed
-automatically (`routing.auto_route.superseded_routes`). Family and version
+automatically. Family and version
 come from the engine-confirmed model id (`gpt-6-luna` → luna 6,
 `claude-opus-4-8` → opus 4.8). For a versionless alias, they come from the
 engine's display name for the same family (`opus[1m]`, "Opus 5.5" → opus 5.5).
@@ -1010,7 +1251,7 @@ an exact `engine/model` route label from `list_route_options`. A non-`auto`
 recommendation requires a short `model_reason`; it is optional for `auto`. This is a recommendation only. A model hint is
 considered only within the runtime-computed tier (except a
 [user-requested route](#user-requested-flagship-route)) and cannot
-override pin, deny, providers, availability, or the 100% quota exclusion. A hint from another tier is recorded as `ignored:tier_mismatch`;
+override pin, deny, providers, availability, or the 100% quota exclusion (a route at 100% with purchased credits available is not excluded). A hint from another tier is recorded as `ignored:tier_mismatch`;
 using `auto` delegates all selection to ranking. Legacy stored plans without
 `model` retain their old `provider` preference behavior; new plans use `model`.
 
@@ -1037,6 +1278,23 @@ reports both outcomes before dispatch: `preview_status`
 `ignored:pinned`; the audit includes the reason and status. Older audit rows
 may carry `ignored:engine_overused` from the removed count balance.
 
+### Escalation scope and runtime-created nodes (native)
+
+A node is routed as escalated only when the same node id was already dispatched in
+the same plan revision (a retry); `NATIVE_ROUTE_SELECTED` records the `revision`, and
+an earlier revision that reused the id, or a later review cycle (the cycle is part of
+the `_review_N` and `_fix_N_*` ids), starts with ordinary routing. Fix and review
+nodes never appear among the plan's tasks, so the runtime stores their routing fields
+beside the accepted plan (`plan_json.routing`, replaced with every accepted plan): a
+fix node inherits `complexity`, `work_kind`, `provider`, `model` and `model_reason`
+from the node it fixes, and a review node routes as `review` work at the highest
+complexity of the nodes it reviews, with no provider or model hint.
+
+A reviewer's route avoids the models of the execution nodes it judges (and prefers
+another engine) whenever the usable routes offer one; see
+[orchestration](../orchestration/index.md#coordinator-return-budget) for the recorded
+independence facts and the warning when no other model is available.
+
 ### Within-tier rank order
 
 Route choice depends on the task (role tier, complexity, work-kind engine
@@ -1044,7 +1302,7 @@ affinity, coordinator hint) and on each engine's subscription plan usage.
 How often an engine was chosen before is **not** an input: frequency is not
 evidence of fit, so there is no count-based balance, window or in-flight
 count. Hard exclusions are applied before ranking: unavailable routes, `deny`,
-`providers`, superseded older versions, strict pins, and quota at 100%. Among
+`providers`, superseded older versions, strict pins, and quota at 100% without purchased credits. Among
 eligible candidates the rank criteria are, first difference wins:
 
 1. Honoured legacy provider preference for a stored pre-model plan (ignored
@@ -1075,14 +1333,26 @@ eligible candidates the rank criteria are, first difference wins:
    so no affinity or diversification preference moves a hot route ahead of a
    non-hot one. Unknown usage is never treated as hot.
 5. On escalation, an engine other than the one whose attempt fell short.
-6. Engine affinity (effective work-kind suitability). Built-in defaults
+6. Warm session: a route that can continue a saved engine session of an earlier
+   node this node depends on, reads the report of, or replaces (see
+   [session continuation](../failures-and-cancellation/index.md)) ranks ahead of
+   engine affinity, cost and plan usage. It only breaks a tie among routes that
+   already passed every rule above (owner rules, tier, effort, availability,
+   quota band, review independence): it never admits a route, changes a tier or
+   an effort, or overrides a pin, an owner request or a hint. The route must
+   match the saved session's engine, model and effort and, with the model
+   catalogue's window, leave room for the new brief. The decision records
+   `warm_session` (`kind`, `from_assignment`, `context_tokens`, `context_basis`), or
+   `warm_session.available: false` when sessions were warm but no eligible route
+   matched.
+7. Engine affinity (effective work-kind suitability). Built-in defaults
    (`WORK_KIND_ENGINES`): backend implementation, frontend without design and
    operations lean to `codex-acp`; frontend implementation with UI design,
    investigation, review, design, writing, planning and analysis lean to
    `claude-agent-acp`; debugging and testing are neutral. `routing.json`
    `engine_affinity` overrides it per work kind (see
    [configuration](../../configuration.md#routing-rules)).
-7. Plan usage, only as the last tie-breaker (rank version 15): among
+8. Plan usage, only as the last tie-breaker (rank version 15): among
    candidates equal on every step above, the lower exact used percentage
    wins, whenever every compared usage is known. Rank versions 13 and 14
    instead ranked a plan at least 10 points (`USAGE_MARGIN`) less used ahead
@@ -1101,10 +1371,10 @@ eligible candidates the rank criteria are, first difference wins:
    disappear from the observed catalog or are filtered out by hard
    eligibility, usage still compares nothing (`usage.scope` `none`). This
    does not make an unavailable or ineligible preferred route executable.
-8. Stable engine order.
+9. Stable engine order.
 
 `decided_by` names the first of these keys (`preference`, `purpose`, `hint`, `quota`,
-`diversify`, `affinity`, `used_percent`, `engine_order`) that
+`diversify`, `warm_session`, `affinity`, `used_percent`, `engine_order`) that
 separated the chosen candidate from the runner-up, or `only_candidate`; a pin
 records `pin`. It is never `balance`. The runner-up can be another model on
 the same engine, in which case `engine_order` is the usual answer.
@@ -1176,7 +1446,7 @@ render. These fields are evidence of runtime decisions, not proof of
 the exact observed live surface.
 
 The worker card title and each `pipeline.md` assignment line show a one-line
-summary of the recorded decision (`routing.decision_display`): engine, model,
+summary of the recorded decision: engine, model,
 effort, tier (`light→standard` when the routed model's tier differs from the
 task's), hint status when a hint was given, `by <decided_by>`, and the chosen
 plan's usage (`usage 42%` or `usage unknown`). On a card the line is at most
@@ -1198,19 +1468,7 @@ standalone word, so `gpt-6-luna.v2` or `vendor/gpt-6-luna` stay other identities
 audit the owner assigned to Opus once ran on Sol because neither rule existed
 (2026-10-22).
 
-Only recorded current user messages and verbatim user answers authorize routes.
-A terminated host-imported `<chat-history-summary>` is excluded from authorization:
-the installed Paseo formatter joins unescaped multiline entries with a newline,
-so a literal `[User]` inside assistant or tool output cannot be distinguished
-from a real turn. The summary is an attribution barrier: older grants cannot
-survive potentially hidden refusals, and no user revocation is invented from
-ambiguous text. Restate a model request or refusal outside that summary.
-An unterminated literal opening tag is ordinary user text, so it cannot erase
-a subsequent refusal (`auto_route._user_authored`). Emphasis that forbids substitution
-("без замены другой моделью", "without substitution", "no substitutes") is
-stripped before matching; it does not itself turn a bare mention into a request.
-The split subjunctive "что бы" counts like "чтобы". Coordinator `model_reason`
-text never participates in authorization, even if it says the user requires the model.
+Only recorded current user messages and verbatim user answers authorize routes. The summary is an attribution barrier: older grants cannot survive potentially hidden refusals, and no user revocation is invented from ambiguous text. Restate a model request or refusal outside that summary. An unterminated literal opening tag is ordinary user text, so it cannot erase a subsequent refusal (`auto_route._user_authored`). Emphasis that forbids substitution ("без замены другой моделью", "without substitution", "no substitutes") is stripped before matching; it does not itself turn a bare mention into a request. The split subjunctive "что бы" counts like "чтобы". Coordinator `model_reason` text never participates in authorization, even if it says the user requires the model.
 
 A variant suffix is not part of a model's name: without configured `request_names`,
 "opus" names `opus[1m]` (a one-word id without a suffix, such as `haiku`, is matched as
@@ -1248,20 +1506,20 @@ cannot establish an explicitly requested effort match. A dispatch audit is not
 native configuration confirmation.
 
 Notices are recorded once per attempt as `MODEL_HINT_IGNORED_SHOWN` by
-`orchestration.route_notices`, under the existing transaction and recovery
+`route_notices`, under the existing transaction and recovery
 boundary. Duplicate audit rows and repeated controller calls do not duplicate
 notices; no previous audit or notice is rewritten. This presentation changes
 neither route choice nor authorization, eligibility or effort floors.
 
 ## Automatic worker routing: unavailable routes
 
-Automatic worker routing (`routing.auto_route.choose`, called from
+Automatic worker routing (the runtime, called from
 `EngineSessionManagerAdapter._resolve_runtime_route` for every worker attempt
 that no mixed-team profile or fallback has already routed) skips any route
-that `routing.availability` records as unavailable. This is separate from the
+that the runtime records as unavailable. This is separate from the
 fallback above: nothing here re-opens a *running* attempt on another
 route. A failed worker's node is retried through the ordinary
-`orchestration.recovery.retry_lost` path, and its **next** attempt is routed
+`retry_lost` path, and its **next** attempt is routed
 without the failed route.
 
 What is recorded, and only from real evidence:
@@ -1274,7 +1532,7 @@ What is recorded, and only from real evidence:
 | worker `open()` | `WorkerModeNotConfirmed` (see `claude-agent-acp-adapter.md`) | `configuration_not_confirmed` | that model |
 | worker `open()`, engine launch/`initialize`/`session/new` | `EngineTransportClosed`, `EngineTimeout` or `OSError` | `engine_start_failed` | whole connection |
 
-`engine.failure_classification.route_failure` decides the first three rows
+`route_failure` decides the first three rows
 from the structured fields alone. Message text such as "You've hit your
 usage limit" is never matched, so an unrelated error can't read as
 exhaustion. A cancellation, a capacity wait, a policy refusal, an
@@ -1292,7 +1550,7 @@ see an exhausted account.
 Expiry works like this:
 
 - For quota and rate limits, the reset time the engine itself reported is used
-  (`connections.quota.resets_at`: the most-used open window's `resets_at`).
+  (`resets_at`: the most-used open window's `resets_at`).
   Codex reads it from its rollouts; Claude merges its adapter's
   `rate_limit_event` with a lazy, zero-cost read of the Claude Code CLI's own
   local `/usage` command (see `docs/features/token-and-plan-usage/index.md`'s "Claude
@@ -1312,7 +1570,8 @@ Choosing and refusing:
   model's tier. Selection otherwise follows the usual tier fallback order, so
   the next usable route may be another provider.
 - The existing rule still applies: a route whose engine-reported plan window
-  is at 100% is never chosen.
+  is at 100% is never chosen, unless the provider reports purchased credits
+  for that connection (see Purchased credits above).
 - When routes are configured but none is usable, `choose` raises
   `no_available_route` (non-retryable). Its remediation names every
   unavailable route, with the reason and expiry. It never silently falls
@@ -1334,7 +1593,30 @@ Choosing and refusing:
     (possibly excluded) route -- that fallback only applies when nothing is
     engine-confirmed at all.
 
-Retries (`orchestration.recovery.retry_lost`):
+Temporary provider holds (native host):
+
+- Separate from the `ROUTE_UNAVAILABLE` records above, the native service keeps
+  an in-memory hold per engine adapter, connection and model (all efforts of that
+  model) when a typed provider refusal arrives before any work began: Claude
+  `errorKind=rate_limit` or Codex `usageLimitExceeded`/`rateLimitExceeded`, with
+  optional validated integer `retryAfterSeconds` or `resetsAt`. Only the class,
+  numeric code and timing are kept, never provider text. Free-text messages,
+  bare HTTP numbers, authentication, billing, account-hold and model errors
+  are not holds.
+- The affected worker shows `waiting_for_provider_capacity` (rate or quota
+  reason), holds no process or slot, and retries the same route in a fresh
+  channel after the later of the reported reset and a growing backoff (5 s,
+  doubling to 5 min). One launch probes an expired hold; a success clears it and
+  a repeat refusal extends it. Release requires the refused process to be
+  confirmed settled.
+- It never substitutes a model or route, does not change admission, dependency
+  order, owner pause or acceptance, and does not use up ordinary retries.
+  Cancellation, pause and stop end the wait without launching. A model on the
+  same connection that is not held stays eligible. The local connection-slot wait
+  (`waiting_for_engine_capacity`) and the 32-job Start refusal
+  (`native_capacity_unavailable`) are different rules.
+
+Retries:
 
 - A routing refusal (`no_available_route`, `pinned_route_unavailable`,
   `invalid_routing_overrides`, `route_denied`) is never retried. It becomes the
@@ -1350,7 +1632,7 @@ Retries (`orchestration.recovery.retry_lost`):
   id, not by error text) is retried with `route_failure=true` on the
   `ASSIGNMENT_RETRIED` event. Such a retry:
   - does not use up the two ordinary retries (`MAX_ATTEMPT_RETRIES`);
-  - does not escalate the model tier (`orchestration.state.attempt_routing`),
+  - does not escalate the model tier,
     because no model fell short;
   - is bounded by `MAX_ROUTE_RETRIES` (6).
 - A retry whose failure class is `engine_failure`, `transport_failure` or
@@ -1360,8 +1642,7 @@ Retries (`orchestration.recovery.retry_lost`):
   minutes (see [transient engine failures](../failures-and-cancellation/index.md#transient-engine-failures)).
 - A retry whose failure class is `engine_failure` or `transport_failure` (a crash,
   EOF or poisoned session) does not raise the model tier either. Only quality
-  causes, or retries with no failure class, escalate, as before
-  (`orchestration.state.attempt_routing`, `_INFRASTRUCTURE_RETRY_CLASSES`).
+  causes, or retries with no failure class, escalate, as before.
 
 Known limits:
 
@@ -1374,16 +1655,16 @@ Known limits:
   nothing here reads.
 - A Claude usage-limit turn whose SDK reports no error kind carries no
   `errorKind`, so it is not recorded. The adapter's `rate_limit_event` with
-  `status: rejected` still sets that window to 100% (`connections.quota.observe`),
+  `status: rejected` still sets that window to 100%,
   which already keeps the account from being chosen; the CLI-read `/usage`
   windows (above) also converge on the same 100% within their own TTL.
 - Records are per project store: another project's first attempt on an
   exhausted account still fails once before it records the route.
 
-See `tests/test_route_availability.py` (classification, expiry, retry
-accounting, named refusals), `tests/test_auto_route.py` (exclusion without
+The former Python suites (not ported) covered classification, expiry, retry
+accounting, named refusals, exclusion without
 tier movement, cross-provider pick, the reset of the most-used window,
-`providers` validation and filtering) and `tests/test_auto_route_delegation.py`
+`providers` validation and filtering and
 (real provisioning over fake engines: exhausted provider skipped, a dispatch
 failure recorded and the next delegation opened on the other provider, a
 codex-shaped `usageLimitExceeded` turn recorded until its engine-reported
@@ -1410,15 +1691,429 @@ with each route named, deny/pin/providers interaction, expiry).
   never overwritten or deleted outside the standard task-retention path);
   the pre-fallback route stays visible in the same task's audit history.
 
-See `tests/test_routing_policy.py` (pure policy/store unit coverage) and
-`tests/test_delegation_routing_dispatch.py` (real
-`EngineSessionManagerAdapter` + fake-engine-subprocess integration: mixed
+The former Python suites (not ported) covered pure policy/store units and a
+fake-engine-subprocess integration: mixed
 engines in one task, the same model name on two connections with no
 credential crossover, a live selection change mid-task leaving the
 running attempt's audited route unchanged, an unauthorized/unavailable
 route refused before dispatch, consent denial refusing a cross-provider
 fallback before any data transfer, an exhausted attempt budget, and
 concurrent allocation at a connection's own limit).
+
+## Coordinator Auto routing
+
+A task's coordinator can run in **Auto** mode instead of on a fixed model. Auto is a
+routing mode, not a model alias. The task keeps its mode (`auto`, a routing
+strategy and an adaptive-escalation flag) separately from the route Cortex
+resolved for it, so both survive a restart. The resolved route records engine,
+model, effort, tier, task type, reason codes, classification confidence and the
+source of the decision. Workspace shows these under the coordinator control and
+in Run details.
+
+Auto changes nothing about precedence. Owner policy, explicit user model
+requests, pins, project-instruction model requirements, availability and quota
+rules all apply first, and Auto chooses only among the routes they leave. A
+manual task keeps its chosen model and effort exactly as before.
+
+### Classification
+
+Before the first coordinator turn, the task description is classified by the
+`task_classification` [auxiliary model](../../configuration.md#auxiliary-models)
+job. The default is Automatic: the same light-route choice the other auxiliary
+jobs use, which never promotes to a heavier model. One tool-free call returns a
+closed JSON object:
+
+- `intent`, one of `implementation`, `debugging`, `architecture`, `design`,
+  `review`, `investigation`, `operations`, `testing`, `writing`, `planning`,
+  `analysis`, `consultation`, `other`;
+- seven scores from 0 to 4: `reasoning`, `scope`, `uncertainty`,
+  `coordination`, `architectural_impact`, `regression_risk`, `verification`;
+- `confidence` from 0 to 1, the classifier's own estimate and not a
+  probability;
+- up to six `reason_codes` from a closed vocabulary. Unknown codes are dropped.
+
+The classifier never sees models, quotas or settings and does not choose a
+model. Its input is the task description plus the names and sizes (never the
+contents) of up to 20 attachments, sent to the account of the selected
+auxiliary route, in a disposable tool-free session. A reply with an unknown intent, a missing or out-of-range score or an
+out-of-range confidence is rejected as `classifier_invalid`.
+
+To avoid delaying a start:
+
+- a short plain edit request (up to 160 characters, no attachments, no risk
+  vocabulary) is classified Light without any model call (`fast_path`);
+- when the title job and the classification job resolve to the same route, one
+  call answers both. It runs when the draft is named, before Start, with the
+  title job's budget, and it also carries the attachment names and sizes; Start
+  then finds the answer in the cache. Otherwise a separate call runs in the
+  admission job after Start has been acknowledged, so the UI and the store are
+  not held;
+- a valid classification is cached for unchanged input (description,
+  attachments, classifier route and prompt version; 256 entries);
+- the call has a 20-second budget and runs outside the store's transactions. A
+  warm light-route call takes about 6 to 7 seconds from launch to answer. Every
+  short text (title, classification, translation) takes the one engine-start slot
+  of the host user for its engine's start, so a call that finds it taken waits for
+  it, for up to half its budget and at most 10 seconds, instead of failing the
+  other call;
+- if no classification arrives, the target is Standard at medium effort, or Deep at
+  high effort when adaptive escalation is off because a wrong guess could not be
+  corrected. The fallback is never Frontier and never the owner's default
+  coordinator. If the Auto pool has no selectable pair at all (every allowed pair is
+  held or unavailable), Start is refused with `auto_route_unavailable` and nothing is
+  started. A pool whose pairs do not reach the requirement of a task that is still
+  unassessed does not refuse it (the task may be Light): Start records a provisional
+  route, but a route whose selection does not cover its requirement never runs. Once
+  the task is classified, a decision that finds no route, or only a pair below the
+  assessed requirement, is recorded with the classification (an unresolved decision:
+  no route, or the strongest pair marked `covers: false`) and the task stops on
+  `auto_route_unavailable`: it never runs on the provisional route, on that
+  insufficient pair or on the saved manual coordinator. A task that is running and
+  finds no covering route at a coordinator turn stops on the same reason. In both
+  cases the decision is made again on the holds then in force, from the recorded
+  classification and without classifying again, when the task is continued. A manual
+  pin recorded under an Auto task's settings (starting rework of a closed, unexecuted
+  Auto draft once did) is not a resolution of the policy and never runs the task: the
+  rework Start is decided by the same Start decision as a new task.
+  The record names a safe
+  category of the miss, never an engine message: `classifier_no_route` (no auxiliary route), `classifier_launch_failed`
+  (the route could not be launched), then the engine call's own category:
+  `classifier_engine_failed` (an ACP request to the engine failed),
+  `classifier_engine_unavailable` (the engine could not be started: no hardened
+  launcher, no read-only mode, no private directory), `classifier_engine_busy` (the
+  start slot stayed taken for the whole wait, or the host had no memory headroom),
+  `classifier_permission_requested`, `classifier_tool_call` (the session tried to
+  use a tool), `classifier_model_refused` (the turn did not end normally),
+  `classifier_no_answer`, `classifier_timeout`, `classifier_invalid` (the answer was
+  unusable), or `classifier_unavailable` (the provisional resolution made before
+  any classification was tried). A resolution made from a real classification
+  carries none of them. Builds before this split recorded every engine category as
+  one `classifier_engine_error`; it is still read from older records and never
+  written. The Run details row shows the category in words (for example "Safe
+  route: classifier engine busy").
+
+### Tier and effort
+
+The policy is deterministic Rust. It folds the scores into one composite
+difficulty (reasoning weighs most; one extreme reasoning or architectural score
+is never averaged away) and maps it to a target tier: Light, Standard, Deep or
+Frontier (profile key `flagship`). Deep is a real target tier. The target effort
+is chosen separately: low for Light, medium for Standard, high for Deep and
+Frontier, raised one step for high uncertainty or low confidence and lowered one
+step for a clear task. `xhigh` is targeted only for the hardest reasoning under
+the Quality strategy, and `max` is never targeted. Frontier needs a peak score of
+4 in reasoning or architectural impact (or 3 with high uncertainty) and
+confidence of at least 0.6. Otherwise the target is held at Deep.
+
+### The selection rule
+
+Every automatic choice of a model and effort follows one rule: the coordinator at
+Start and after its classification, a strategy change, an escalation, an
+availability fallback, and automatic worker and review routing.
+
+1. List the permitted pairs of the owner's configuration.
+2. Filter: owner restrictions and pins, unexpired availability holds, exhausted
+   providers (a plan at 100 % is not exhausted while observed provider credits
+   cover it), the nominal capability floor, and for an escalation the strict
+   increase over the running pair.
+3. What remains and reaches the requirement is the sufficient set.
+4. If every pair compared has an observed cost, take the cheapest cost per
+   first-pass success (costs within 10 % are equal, the lower effort wins).
+5. Otherwise take the lowest sufficient pair.
+6. Local history only orders pairs that passed the filters; it never lets a pair
+   past one.
+7. When the sufficient set is empty the strongest pair is still recorded, marked
+   `sufficient: false`, so the assessed requirement is kept; it is a record, not a
+   route. A first resolution authorizes its route only when that pair covers the
+   requirement itself (`covers`: the requirement without Quality's extra margin,
+   which is a preference and not a need). Nothing starts on a pair that does not
+   cover it.
+
+Sprint planning chooses a task's starting route with the same rule from its
+declared complexity, but it has no retained availability evidence at planning time.
+The route is therefore revalidated when the member's coordinator starts: an
+automatic coordinator never starts on a route that is out of quota or that a
+retained availability hold applies to. The task's settings keep what the runtime
+chose for it (`sprintRoute`: origin `automatic` and the declared complexity), next
+to the model and effort. When such a member's route is held, exhausted or no longer
+allowed, at its next coordinator turn or when it is recovered, it is decided again
+on the retained holds with that complexity as the capability floor: the cheapest
+allowed route that still covers it takes over (recorded as an availability move), and
+when none does the turn stops with the route's own typed reason (or
+`auto_route_unavailable`) instead of running on a weaker or unpriced alternate. A
+member for which no listed route covers its complexity when its tasks are created (the
+pool exists but is too weak, or every provider is exhausted) is still an automatic
+member: its task keeps `sprintRoute` (origin and complexity) among its saved defaults,
+without a route. It is decided on its complexity at dispatch, on the holds then in
+force, and until a covering route exists the queue holds it (`start_refused`, which
+the queue lifts by itself when a route appears); it never starts on the owner's
+default coordinator. Only a profile with no listed coordinator model at all leaves
+the task on the owner's default coordinator. An explicit sprint model, and any owner
+edit of the task's settings, carries no `sprintRoute` and keeps the manual behavior.
+
+### Cheapest sufficient route
+
+The target becomes a required capability. Each selectable model and effort pair
+has a capability derived from the owner's own tier placement: the highest tier
+whose coordinator effort range for that model contains the effort, plus a rank
+for the effort (`max` adds cost but no capability over `xhigh`). No capability is
+built in per model name. Among pairs whose capability covers the requirement,
+Auto picks the cheapest. A cheaper model at a higher effort can therefore beat a
+flagship at a low effort when it is sufficient, and cannot when it is not. Every
+sufficient pair competes, including several efforts of one model: measured cost
+is not forced to grow with effort, and local routing history can make a stronger
+effort the cheaper one per first-pass success. A model's lowest sufficient effort
+always competes (it is the cold-start choice), counted separately for its
+flagship-class pairs and its other pairs when the owner placed one route in both,
+so a flagship pair never hides a sufficient pair of a lower class; a higher sufficient effort
+competes once its own cost is observed, and costs within 10 % count as equal, so
+the lower effort wins a tie. A higher effort without an observed cost cannot be
+compared and does not take part.
+
+A flagship pair is chosen only under a guard: when no other pair is sufficient,
+when the user named it, when it is at least 25 % cheaper on fully observed cost
+on a Deep or harder task while its plan usage is below 80 % (never under Fast),
+or, under Quality, on a hard task (composite difficulty of 2.5 or more). In every
+other case a sufficient non-flagship pair is chosen. A pair at or above 95 % plan
+usage ranks last; a route whose hot plan is covered by provider credits is not
+ranked on usage at all.
+
+**Cost.** Relative cost is the observed consumption of the provider's weekly
+limit window per model and effort. The service keeps a private machine-level
+journal (`cortex/routing-cost.jsonl` under the state root, outside every project
+store) of finished prompts and weekly-window readings. It attributes the
+window's increase between two readings to the prompts of a single model in that
+interval. A model's figure becomes available only after at least 8 attributable
+intervals over 2 days with at least 5 percentage points of increase, and an
+effort needs 8 prompts for its mean token count. The evidence window is 14 days.
+The result is a within-engine relative consumption share, not a price, and no
+price is assumed. Percentages are quantised and usage outside Cortex adds noise.
+
+**Cold start.** Without calibrated cost, selection uses an ordinal prior with no
+numbers: the tier the owner placed the pair in, then the effort order, then plan
+usage, then configured order. Observed cost and the prior are never mixed within
+one comparison. Automatic worker and review routing follows the same
+principle. A model and effort pair that cannot reach the role's requirement never
+competes with one that can. When every sufficient pair has an observed cost, the
+pairs of all permitted tiers compete, so a cheaper model at a higher effort in
+another tier can win over the tier's own default; cost is a bucketed comparison
+ahead of plan usage. Within each model the effort is chosen the same way as for
+the coordinator: the lowest sufficient effort at cold start, otherwise the
+sufficient effort with the lowest observed cost per first-pass success (an effort
+that history shows keeps needing rework gives way to one that does not). The lowest sufficient effort stands when its
+cost is not observed; it is never replaced by a lower, insufficient one. Pairs of
+one model placed in several tiers compete across those tiers like pairs of
+different models, but only when every sufficient pair of every compared model
+has an observed cost. "Every sufficient pair" means every sufficient effort of the
+model on each placement, not only the winner of each placement: a priced winner
+among unpriced sufficient efforts was decided at cold start and does not make its
+placement fully observed. Without full observation (cold start) only the first tier of
+the owner's order that holds a sufficient pair competes. Explicit pins, owner
+requirements, availability and the failover pool are unchanged.
+
+### Strategies
+
+| Strategy | Effect |
+| --- | --- |
+| Fast | Lowers the required capability by one, only for a confident (0.75 or more) classification with regression risk of 2 or less and architectural impact of 3 or less. |
+| Balanced (default) | The cheapest sufficient route, as above. |
+| Quality | Raises the required capability by one and targets `xhigh` for the hardest reasoning. |
+
+### Auto as the default and in the chat
+
+Auto can be the coordinator of every new task instead of a concrete model. It
+is kept as `autoCoordinator` (strategy and adaptive escalation) in the
+Workspace-owned part of the user defaults, and a new task starts with that Auto
+choice. It is set in Settings, Orchestration, Defaults, Coordinator (Auto
+routing: Off, Fast, Balanced or Quality, plus Adaptive escalation), or from the
+coordinator model menu with "Use Auto for new tasks"; while it is the default,
+a strategy or escalation change made in that menu is kept as the default too.
+Off removes it and new tasks use the model above it again.
+
+Once the runtime has resolved the coordinator, the task's composer shows one
+line naming the model and effort Auto is using, for example "Auto (Balanced) is
+using 6 Sol, Extra high", and it follows a later escalation. The menu groups
+its settings under their own titles (Coordinator, Routing strategy, Auto
+options, Manual: coordinator model, Access mode, Message language) with a
+divider between groups.
+
+### Auto for sprints
+
+The same Auto choice is offered when a sprint is created (the model menu of the
+new-sprint form, headed "Manual: planning model" and "Default routing
+strategy"), starts from the saved Auto default exactly like a task, and is
+kept on the sprint as `settings.coordinator` (mode `auto`). The sprint's
+planning task then starts as an Auto task: the runtime resolves its coordinator
+at Start, and the saved model stays only the manual fallback.
+The planning conversation shows the saved Auto strategy and the resolved model
+and effort once the runtime records them. The planning settings menu changes
+the sprint's default strategy and escalation before its tasks are created.
+
+Tasks created from the plan, at creation and through an approved sprint
+revision, are Auto tasks too. They pin no model and carry `coordinator` (mode
+`auto`, the sprint's adaptive escalation) in their saved settings, and the
+runtime resolves each one's coordinator when it starts. The sprint coordinator
+picks the strategy per task through the `complexity` it declares in the plan:
+`low` runs Fast, `normal` Balanced and `high` Quality. A plan item that leaves
+`complexity` out uses the strategy chosen for the sprint, including when a
+reviewed revision adds the item. The Board and task composer show the inherited
+Auto strategy before Start. An Auto sprint never
+applies the per-complexity tier routing of the owner's profile, and
+`taskRoute` is ignored for it. A sprint without Auto behaves as before.
+
+### Adaptive escalation
+
+With adaptive escalation on, the route can be raised during the task. The
+coordinator only requests; the runtime decides.
+
+- The coordinator-only tool `coordinator_route_request` asks to raise effort on
+  the same model, to switch to a more capable model, or to move to a named tier,
+  with a reason and one to eight evidence references. Its argument contract lives
+  in the tool schema. Evidence is required only for the Frontier tier and for a
+  repeated model or tier request, and only a reference that names a report
+  published in this task or the assignment of a worker that returned a result in
+  it counts; an unresolved or foreign reference counts for nothing. A key reused
+  with different arguments is refused (`request_key_conflict`), and the decision
+  is recorded only if the task's route and settings are still the ones it was
+  decided on (otherwise `state_changed`).
+- Runtime triggers: three refused plan submissions since the last accepted plan
+  (two under Quality), two failed verifications since the last pass, and the
+  no-stop ladder reaching `escalate_route`, and a contradiction between verified
+  results: one worker's verified passing check and another worker's verified,
+  unclosed failing check of the same name at the same observed checkout digest.
+  Disagreement in prose, an unverified claim, a different digest or name, and a
+  single worker's own retries never trigger. Each contradiction triggers once. A
+  low-confidence classification lowers each threshold by one.
+- Every escalation must strictly raise capability, uses the same cheapest
+  sufficient rule and flagship guard, and is limited to two capability-raising
+  changes per task. The nominal capability floor (the requirement, and one more
+  than the running pair for an escalation) is a filter applied before anything is
+  ranked: a pair below it never competes, so local routing history, which may
+  count a pair one level short as sufficient, only orders the pairs that passed
+  it. It can neither hide an adequate fallback or a real effort increase nor
+  select a pair that is below the requirement. Refusals carry a code: `limit_reached`, `evidence_missing`
+  (a Frontier request, or a repeated model or tier request, without evidence),
+  `route_unavailable`, `route_available`, `not_an_escalation`,
+  `already_at_ceiling`, `quota_exhausted_for_target`, `no_sufficient_route`,
+  `owner_pinned_route` (a manual task), `escalation_disabled` and
+  `request_pending`.
+- An accepted request is decided again at the start of the next turn against the
+  task's current settings, exact running route, provider limits and retained
+  availability holds. The decision keeps the holds it was made on, and the write
+  that records it requires the same holds in the same transaction: a hold that
+  appears (or expires) while the decision is made means the decision is dropped
+  and made again on the holds the store has, so a route that just became
+  unavailable is never pinned. The same applies to a runtime trigger, an
+  availability move and a refusal, and to the decision the tool
+  `coordinator_route_request` records when it is called. It is applied only if it
+  still stands: switching adaptive
+  escalation off, a changed strategy, a route that moved or ran out, or a
+  target that became unavailable closes it with a runtime refusal, and
+  availability is then looked at on the state the refusal produced (closing the
+  request moves the task state), so a fallback found at that checkpoint is
+  pinned for the same turn.
+- A change is applied only at the start of the next coordinator turn, never in
+  the middle of one. The next turn opens a fresh engine session on the new route
+  and receives the task state through the existing recovery capsule and context
+  generation. Each change is recorded with its reason (`source` `escalation`) and
+  is shown with the task.
+- Availability fallback is separate: if the running route is no longer
+  selectable, Auto moves to the cheapest route that meets the same requirement
+  without raising the tier (`source` `availability`). The running route is
+  identified by its exact route id, so the same model on another account is a
+  different route; exhausted providers and retained holds (authentication,
+  rate limit, outage) make a route unselectable. If nothing that is left meets the
+  unchanged requirement, the route stays and `no_adequate_fallback` is recorded;
+  a weaker route never takes over silently.
+- The same decision serves every moment an Auto coordinator cannot run on its
+  route: a login refused before work (the failed account is ruled out for that
+  decision), a model ruled out as degenerate, a no-stop reassignment, and a pin
+  whose route is no longer allowed. The recorded requirement stays the capability
+  floor, retained holds are filtered first, and the pin is recorded against the
+  task state and holds it was decided on. A pin that no longer resolves never falls
+  through to the task's manual model, which no automatic rule filtered: when no
+  allowed route keeps the requirement the task stops with `auto_route_unavailable`.
+  The same holds for an Auto task that has no resolved route of its own: its saved
+  manual model is never used in its place, and `auto_route_unavailable` is a route
+  block, so the task pauses on it and is resolved again when the holds change.
+  A manual task keeps its own alternate (which still skips a route a retained
+  hold applies to). A coordinator that was refused because a retained hold applies
+  to it is moved with that hold's own scope: a hold on one model rules out that
+  model only, so a sibling model of the same account that covers the requirement can
+  take over. Only a failure observed at the provider itself (authentication, an
+  unreachable connection) rules out the whole connection for the decision.
+- Auto resolves before the task's manual choice, so a stale manual fallback never
+  stops a Start that Auto can serve. A task that is switched to Auto while running,
+  or whose first classification never finished, is classified and resolved at its
+  next coordinator turn (the pin of a manual period or of an earlier Auto period is
+  never reused), and a changed strategy chooses the first route again from the
+  stored classification as long as no escalation happened. A classification result
+  is committed only if the task's settings did not change meanwhile. The first
+  resolution at Start (provisional and after the classification) decides on the
+  retained holds too and is recorded only while they are unchanged. The checkpoint
+  resolves and reselects on the same hold-bound input as an escalation: a route a
+  retained hold applies to loses to a viable replacement, and the pin is recorded
+  only while the holds are still the ones it was decided on (otherwise it is
+  decided again).
+
+Sprint planning uses the same coordinator selection from a task's declared
+complexity (low is Light, normal is Standard, high is Deep), so high sprint
+complexity no longer starts on a flagship.
+
+### Routing history
+
+When a task reaches a final state, Cortex records what each coordinator, worker
+and review route achieved in the project store, keyed by role, task type, engine,
+model and effort: first-pass success, rework, review and verification failures,
+escalations, duration and tokens. See
+[storage](../../project/storage.md#routing-history). The policy reads the decayed
+first-pass rate (30-day half-life) of a pair for the same task type, but only
+with at least 8 effective observations. A pair whose shrunk rate is 0.6 or lower
+counts as one capability level lower. A non-flagship pair one level short of the
+strategy's requirement counts as sufficient only with at least 20 observations and a
+rate of 0.9 or higher, and only when it still reaches the assessed requirement
+itself: the nominal floor (the requirement without Quality's extra preference point,
+but with a discount a strategy took) is a filter applied before history orders
+anything, so in practice history can serve Quality's extra point but never puts a pair
+below the assessed requirement in service, whether the route is chosen for a new task,
+a sprint member, an escalation or an availability move. The recorded `covers` always
+describes the pair that was actually selected. When no pair reaches the requirement,
+the strongest one is recorded without history and never runs.
+Cost is then compared per first-pass success. History never overrides owner
+policy, explicit requests, pins, availability or quota rules or the flagship
+guard, never empties the set of sufficient routes, and without history the
+choice is exactly the cold start. Tokens and duration are recorded but not yet
+used for selection.
+
+A failure of the infrastructure is not evidence about the route that happened to
+run. When a task is moved to `FAILED`, the runtime classifies the blocker against
+the task's retained evidence (a session the engine could not start, an owner stop,
+a restart, a worker failure caused only by infrastructure) and writes a validated
+infrastructure `failure_class` on that terminal state-change event. History reads
+the class from that event, so such an ending counts as cancelled and not as a
+capability failure. A blocker that is not an infrastructure stop, for example an
+uncertified answer, carries no class and still counts against the route.
+
+### Provider credits
+
+A provider whose plan usage is at 100 % is not excluded when it has observed,
+sufficient credits, and its plan percentage is not compared: it is neither hot
+nor unknown, it neither wins nor loses on usage, and equal routes follow the
+configured order. Every automatic path shares this rule. Every routing decision
+(coordinator Auto and its escalation, automatic worker and review routes, the menu
+and previews, sprint routes, short-text routes) and every projection (resolver
+loaders, Settings, listings, auth views) reads only the cached credit and usage
+evidence and never waits on or calls a provider. Evidence older than 900 s is
+unknown and covers nothing, so an aged route is excluded exactly as without credits
+(fail closed). A selection pass reads each connection's evidence once and judges all
+models of that account on one clock, and typed holds are applied before usage is read.
+Only the Workspace service's background pass renews the evidence: it asks for an
+authenticated read at start and every 60 seconds, reads each connection at most once
+per 5 minutes, and so renews a healthy Workspace's evidence well before the 900 s
+expiry, independently of the Settings screen. With no Workspace service running, covering credits lapse after
+900 s. See
+[provider credits](../token-and-plan-usage/index.md#provider-credits-and-plan-usage) and
+[renewal of credit evidence](../token-and-plan-usage/index.md#renewal-of-credit-evidence).
 
 ## Settings-only routing
 
@@ -1479,7 +2174,111 @@ supersede the historical family recognition examples above.
 
 The public policy/model-settings-default.json is validated install-only data. Fresh installation creates only missing owner settings without replacement. Existing settings/profiles require explicit preview/apply migration against exact checked revisions and profile-specific candidate data; see [model-policy migration](../../project/packaging.md#model-policy-installation-and-explicit-migration). Unknown or ambiguous portable coordinator bindings remain unavailable diagnostics; no substitute account or route is selected.
 
-
 ### Settings-only quota applicability
 
 Model-window associations are optional `quota_windows` settings, never a built-in family/version substring table. Exact per-engine labels map to `models: null` (shared), exact model lists, or an explicit empty exclusion list; duplicate labels are refused. Unmapped windows conservatively apply to every model, including exhausted windows; no numeric evidence remains unknown rather than zero. The same effective first-existing routing file governs route menus, automatic selection and failure reset lookup. Invalid reset policy cannot erase a genuine engine refusal: availability retains its bounded default expiry. Provider time/cache/authentication algorithms are unchanged; ranking compares plan usage whenever every candidate's usage is known. See [exact field, diagnostics and migration semantics](../../configuration.md#exact-quota-window-associations). The route menu includes `quota_window_policy` with effective rules and its conservative-unmapped decision, while raw status remains provider evidence.
+
+## Short model texts: cheapest model of the least-used connection
+
+Task titles, Commit and squash messages, and outgoing Push summaries are not
+worker dispatches and do not pass through role tiers or role consent grants.
+Each uses at most one model route: among routes allowed for automatic choice (enabled, not denied,
+listed in `auto`, with a tier placement) on Claude or Codex native connections,
+each connection offers its cheapest model by tier (`light`, then `standard`,
+`deep`, `flagship`; equal tiers by model id), and the connection whose plan
+limit is least used wins. The plan reading is the same one ranking uses (the
+highest used percentage of the connection's live windows, honouring
+`quota_windows`). Connections with a reading below 95 % come first, lowest
+first; then those without a reading, which is unknown and never zero; then those
+at or above 95 %. Equal keys keep the fixed order Claude, then Codex, then
+connection id. A model with no tier placement has no known cost and is never
+chosen. The chosen route runs one prompt in a minimal ACP engine session
+launched exactly as the route's engine sessions are (for Codex only through
+Cortex's verified native launcher), read-only, with no MCP servers and every
+permission denied. When it fails, times out or returns nothing usable, a
+fallback text is used and no other route is tried.
+The choice and its reason are in the service's `short-text.log`; see
+[short model texts](../../cortex-workspace/local-task-execution.md#short-model-texts).
+
+## Session slots and requests per minute
+
+Settings, Orchestration, Availability gives every provider (an engine, or one
+OpenCode provider such as `opencode/openkodo`) and every model two optional
+limits, both unlimited by default and stored in `model-availability.json` as
+`maxSlots` and `rpm`:
+
+- **Max slots** is the most model sessions open at once. A session is every engine
+  session the service starts: chat and coordinator sessions, workers, hand-off and
+  recovery sessions, side chats and short auxiliary texts. It holds one slot from
+  admission until it ends and counts against the engine rule, the OpenCode
+  provider rule and the model rule that carry a limit, so a provider cap bounds all
+  its models together (for example 20 for a plan with 20 concurrent requests).
+- **Requests per minute** is the most prompts sent to the model in any sliding 60
+  seconds, counted the same way.
+
+A full target never fails the work: a session waits before it takes any other
+capacity, and a request waits for the window to free. A waiting worker shows the
+existing "waiting for engine capacity" state with reason `provider_slot_limit`,
+and Settings shows the live use (in use of max, waiting, requests in the last
+minute). Limits are enforced across all tasks and projects of one service, are
+re-read at each admission and request, and an unreadable settings document
+refuses admission rather than ignoring a limit. The process-wide counts are in
+memory: a service restart starts empty and engine sessions of a previous process
+are not counted. Wire 1.29 adds the optional `maxSlots` and `rpm` fields to the
+availability rule.
+
+### Automatic limits
+
+The owner does not have to type the limits. The effective value of each field is
+the manual `maxSlots`/`rpm` when set, else the value the service found out, else
+unlimited; an empty field means automatic. Settings states which source applies
+for each limited provider: `manual`, `auto: 20 from plan Go`, or
+`auto: 6 learned from rate-limit errors`.
+
+- **Plan tier.** OpenKodo's usage response carries the account's plan name in
+  `plan`. The usage reader keeps the last name it saw and the service maps it to the
+  concurrent-request limit OpenKodo publishes: Lite 5, Go 20, Pro 40, Max 200
+  (`PLAN_TIERS` in `crates/workspace-service/src/native_slots/auto.rs`, source
+  `https://openkodo.ai/pricing`, read 2026-12-10). An unknown or absent plan maps to
+  nothing. OpenKodo publishes no requests-per-minute figure, so none is derived.
+- **Learned ceiling.** The engines hide HTTP headers behind ACP, so response headers
+  and bare 429 codes are not observable. What is observable is the engine's typed
+  rate-limit refusal (Codex `rateLimitExceeded`, Claude `rate_limit`); quota
+  refusals are not rate signals. On one, the provider's concurrency ceiling drops to
+  the sessions then open (two or more), or its per-minute ceiling to the requests of
+  the last minute (a single session). Refusals within 30 seconds are one burst. A
+  ceiling regains one slot every five minutes (one request per minute every minute)
+  and is forgotten after 24 hours without a signal; with a plan tier the lower of
+  the two applies. Ceilings persist per provider in `learned-limits.json` of the
+  service's state folder and survive a restart; a damaged file only forgets them.
+  OpenCode providers other than a plan-tier provider learn nothing, because the
+  OpenCode adapter's rate-limit errors are not typed and are never inferred from
+  prose.
+
+Providers with no plan and no signal stay unlimited. Session and request counts of
+every provider are kept even while unlimited, so a learned ceiling is measured from
+real use.
+
+## Auto configuration
+
+The machine-level [settings assistant](../settings-assistant/index.md) picks its own model with this section's coordinator
+selection (`RouteResolver::assistant_route`): the owner's goal maps to a strategy (minimal spend: `fast`, balance:
+`balanced`, quality first: `quality`) and a declared complexity, on the machine's routing alone. It then writes
+`routing`, `model_availability`, `auxiliary_models` and `user_defaults` through the same save path as Settings.
+
+## Settings profiles per project, sprint and task
+
+A saved profile (Settings > Orchestration > Profiles) stores the routing, defaults and session-limit sections of the owner settings. The **global default profile is the machine's active profile**: activating it writes its sections into the owner files, so work that names no profile simply reads those files. A task may instead run under another profile.
+
+**Resolution, first match wins:** the task's own profile, the sprint's profile (a sprint hands its profile to every task created from it, and a task may still pick its own), the project's profile, then the global default. A project stores either "same as the global default" (no profile, the default) or an explicit profile id (Project settings > Settings profile, or Profiles > Project defaults). Changing the global default therefore moves exactly the projects that follow it; a project on an explicit profile is unaffected.
+
+**Snapshot, not live-follow.** When a task or sprint is saved with a profile (its own pick, its sprint's, or its project's explicit one) the service pins it: the profile's routing, `defaults` map and per-connection session limits are copied into `<config>/cortex/profile-snapshots/<sha256>.json` (private, content-addressed) and the task keeps `settings.profile = {id, digest}`. Later edits of the profile never change a task that has started, and the snapshot survives deleting the profile. **Re-apply profile** (task or sprint) pins the profile's current content again; for a running task it takes effect from the next use. A task that follows the project's global default is not pinned: it reads the machine files, like every task before this feature. A reference without a digest, or whose snapshot is missing or altered, is refused (`task_profile_unpinned`, `task_profile_snapshot_missing`, `task_profile_snapshot_invalid`); it never falls back to the live profile.
+
+**What a task's profile controls.** Every route decision for the task reads its snapshot instead of the machine files: the coordinator route and pin, Auto routing and its strategy, escalation and availability moves, the worker and reviewer selection (`WorkerRouteContext.profile`), the routing rules (pins, enable and auto lists, tiers, coordinator models, quota windows, engine affinity), the coordinator and language defaults, and each connection's concurrent session limit. A project's own `routing.json` does not shadow an explicit profile. The owner ceiling and the MCP usage policy are not task-scoped and keep following the machine files. The scope is applied around each synchronous route decision (`profile_scope::scoped`), so it cannot leak between tasks.
+
+**Deleting a profile.** Deleting a profile that a project names is refused in the UI with the project names ("Choose another profile there first"); sprints and tasks do not block it because they keep their snapshot. If a project's profile is missing anyway (removed by hand), new work falls back to the global default and the project settings say so. Choosing a profile that does not exist for a task or sprint is refused with `profile_unknown`.
+
+**Where it is shown.** New task and sprint pickers (the profile menu beside Project and Sprint, defaulting to "Same as the project/sprint/global default (name)"), Project settings, the task's Run details (profile, its source, Change, Re-apply profile), the sprint toolbar (Profile, Re-apply; locked once the plan created tasks), and the Profiles page (which projects, sprints and tasks use each profile, and Project defaults).
+
+**Limits.** A task created without a settings object (for example by an external client) is not stamped, so it follows the global default even when its project names a profile. A profile section list that omits routing leaves the machine routing in place for that task.
+

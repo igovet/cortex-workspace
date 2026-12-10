@@ -1,11 +1,82 @@
 # Failures, cancellation, and disconnects
 
-> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed.
-
+> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
 Scope: crash/uncertain-outcome handling without duplicate mutation, hidden
 paid work, accidental rollback, or cleanup of user resources. It covers the
 permission bridge and binding registry, capacity, delivery ledger, questions and steering, process identity and recovery, isolated workspaces, and the route-profile fallback denylist.
+
+A worker that ends its turn after receiving a pending command reply or a `command_not_settled` refusal can receive up to two same-session follow-ups. Workspace waits for the supervised commands identified on that attempt and supplies their final receipts. This also covers a command that settles between the pending reply and the end of the turn. The command supervisor retains its original deadline. Missing terminal evidence blocks continuation.
+
+`command_wait` can also read a settled command receipt on the same channel,
+including a host command that ran without supervised waiting. It does not
+launch or restart anything. A nonzero exit is a recorded exit; a timeout, stop
+or signal is an incomplete command outcome. Both can be returned by a successful
+wait. A live host command still requires supervised waiting to park a worker.
+
+When retries are exhausted or the owner resumes, recovery can retire a delivery
+to a confirmed exited worker whose channel has been revoked. Recovery still
+requires evidence of the original command's settlement.
+
+Unstarted `command_run` and `outside_command` calls have one 240-second
+launch budget from receipt of the complete MCP frame, before the call waits
+for the serial lane. Permission, admission and preparation do not renew it.
+Cortex checks this budget at payload release and again immediately before
+executing the payload. This is separate from the requested post-launch
+execution timeout and from the shorter host admission wait.
+
+An exact MCP cancellation or closure of the relay's request stream revokes
+an uncommitted launch. The broker reads these signals even while it must
+defer delivery of a later mutation. When the input queue fills, the broker
+fences outstanding uncommitted command launches before pausing intake. The
+refusal identifies the queue limit as `command_ingress_overloaded_before_start`.
+The connection remains available for unrelated calls. A
+client-local timeout that leaves the relay open and sends no cancellation is
+not observable; the launch budget still applies. An expired request that
+reached command settlement is recorded as not started, with cause
+`command_request_expired_before_start`. A process already authorized for
+release keeps its own execution deadline and receipt; transport loss is not
+evidence that it had no effects. A delivered pending reply still refers to
+the same supervised request and does not reset either deadline.
+
+While a command waits (for host admission or an owner permission decision) the
+broker keeps reading the connection. Later serial work (commands, `project_write`,
+`project_edit`) is held in arrival order and starts only after the waiting
+command settles; independent reads, including a `read_batch` whose members are
+all unprotected relative project reads or other independent reads, are
+answered meanwhile. A `project_write` or `project_edit` carries its own request
+lifetime: an exact cancellation, an expired launch budget or the overload fence
+reaching it before its first file effect is a terminal refusal
+(`request_cancelled_before_effect`, `request_expired_before_effect`,
+`request_overloaded_before_effect`) recorded under its request key, and the file
+is not touched. A write that already committed keeps its terminal outcome, which
+a repeat of the same request key returns. The owner permission wait for a
+command observes the same cancellation and expiry: the open decision is
+withdrawn (`request_cancelled`, `request_expired`) and the command settles
+without launching. Owner permission checks for the original command are unchanged.
+
+Loss of the initialized Cortex MCP connection during a Codex prompt is
+recorded as `cortex_mcp_transport_closed` in the attempt's `prompt_failure`.
+The bounded `mcp_transport_close` field identifies how the broker connection
+ended, separately from the later ACP process shutdown.
+Worker recovery uses the existing transport-failure retry and waits for
+settlement and reconciliation of uncertain effects.
+
+Host command receipts distinguish a deadline (`timeout`) from a process-wait
+error (`wait_failed`). When the broker observes a signal ending the command,
+it records `process_signalled` and the signal number. None of these outcomes
+proves that the command had no effects; reconcile the receipt and current state
+before considering another run.
+
+## Closing a task with conflicting records
+
+Workspace shows **Not confirmed** when its saved execution records disagree.
+The owner can inspect them through **Open Diagnostics** or confirm **Close as
+is…**. Only the close disposition is recorded: no work is repeated, no process
+is stopped or resumed, and the conflicting evidence is kept. After restart,
+the task still shows **Closed by you · Not verified**, not a decision waiting
+for the owner. It is grouped under **Closed, not verified**, not **Done**, and
+cannot unblock a dependent task. See [Workspace task execution](../../cortex-workspace/local-task-execution.md#recorded-data-and-pending-questions).
 
 ## 1. Failure classification
 
@@ -18,12 +89,12 @@ short, already-captured string — never a scan of raw engine stdout/stderr,
 never a regex with backtracking risk. Unknown/ambiguous input is always
 `indeterminate`, never guessed as `engine_failure`.
 
-`acp.orchestrating_runtime.OrchestratingRuntime._process_new_events`'s
-worker-prompt-failure path calls `classify()` before considering a
+In the former runtime, `_process_new_events`'s
+worker-prompt-failure path called `classify()` before considering a
 fallback attempt; only `engine_failure` is
-`is_fallback_eligible()`. `routing.authorization.authorize_fallback`
+`is_fallback_eligible()`. `authorize_fallback`
 independently refuses any class outside
-`configuration.policy.KNOWN_FALLBACK_ELIGIBLE_CLASSES` (only
+`KNOWN_FALLBACK_ELIGIBLE_CLASSES` (only
 `engine_failure`/`capacity_unavailable`), so a rate-limit/auth-loss/
 provider-restriction reading of the same failure never reaches route/
 consent evaluation at all — two independent gates, not one.
@@ -39,14 +110,14 @@ host-connection-level markers (`broken_pipe`, `connection_reset`,
 
 A worker's Cortex MCP channel is separate from its engine process. When the
 brokered Cortex MCP server has already answered `tools/list` and then exits
-nonzero on its own, `engine.broker.McpBroker.readiness` reports
+nonzero on its own, the runtime reports
 `mcp_server_crashed`. The running prompt turn is cancelled and fails as
 `cortex_mcp_connection_failed:mcp_server_crashed`. That kind classifies as
 `indeterminate`, so it is never fallback-eligible. It is recorded as
 `assignment_failed` only when the assignment has no `worker_result` or
 `worker_question`, and it never gets the same-session completion follow-up,
 which could only ask for publication through the lost tools. The runtime's
-bounded retry (`orchestration.recovery.retry_lost`) then opens a fresh attempt,
+bounded retry then opens a fresh attempt,
 with a fresh server, only after it confirms the old attempt is absent. An
 uncertain action receipt or the retry limit returns the node to the coordinator
 instead. A clean exit (the engine closed its own client) and the runtime's own
@@ -81,7 +152,24 @@ and the route is recorded unavailable for automatic routing (see
 
 ### MCP tool errors
 
-The MCP server distinguishes a typed portable failure from an unexpected storage
+The native gateway reports every failed Cortex tool call by its stable code;
+enforcement does not depend on how a failure is reported. After the channel is
+authenticated, a handler failure is an `isError` tool result whose structured
+content carries `code`, the offending `field` when known and a short corrective
+`hint`, for example `request_key_conflict`, `gateway_write_conflict`,
+`invalid_scope`, `synthesis_gaps_undisclosed`
+(with the current gap names) or `pipeline_missing`. Authority failures stay
+JSON-RPC `-32001` refusals named `authority_refused: <code>` with
+`data: {code, retryable: false, hint}`: a channel that is no longer current, a
+tool not offered to the role or stage (`tool_not_offered`), a read-only role,
+an owner-protected path (`write_denied`) or a missing owner confirmation
+(`deletion_not_confirmed`). `result_submit` keeps its own split between
+correctable content refusals (tool errors) and named refusals. Arguments that do
+not match the advertised schema are `-32602 invalid_arguments` with a pointer to
+the live schema. Hints are fixed text; they never include another task's data, a
+path outside the project or a credential.
+
+The former Python MCP server distinguishes a typed portable failure from an unexpected storage
 exception. Its portable envelope retains a bounded identifier code, `category`,
 `retry_eligible` and `write_state`, with fixed, value-free guidance. It does not
 copy exception remediation/details or arbitrary fields, which can contain local
@@ -104,7 +192,7 @@ returns conservative `storage_error`; that label alone does not prove a disk
 outage or a commit outcome. Its public cause uses the exception class and a
 standard errno reason, never the exception-owned reason or filename.
 
-The no-paid scenario `tests/test_plan_error_classification.py` exercises real
+The former Python no-paid scenario exercised real
 policy validation through dispatch and stdio, controlled precommit/commit/reply
 faults, rollback, exact replay, key conflicts and concurrent identical requests.
 It observes transaction state in disposable stores. It neither diagnoses an
@@ -122,57 +210,188 @@ Without reconciliation, `decide` always refuses retry
 (`reconciliation_required_but_not_performed`); callers then record an
 `indeterminate` outcome rather than ever claiming exactly-once.
 
-This formalizes patterns already present in the codebase:
-`OrchestratingRuntime._attempt_worker_route_fallback` reconciles the old
-attempt (`lookup_owned`/`terminate_owned`, channel revocation) *before*
-opening a replacement session; `recovery.worker_reconciliation.reconcile`
-checks for an already-published `worker_result` before writing
-`recovery_worker_lost`, re-checked inside the same transaction as that
-write so a concurrently-published result always wins;
-`delegation.deliveries`/`delegation.provisioning` use idempotency keys for
-every durable publication. No blanket exactly-once guarantee is made
-anywhere for an external mutation whose fate cannot be observed.
+Replacement requires evidence that superseded work has settled. The Rust recovery path preserves unsettled effects as unknown and uses durable attempt and request identities. See [native recovery](../../../crates/workspace-service/src/native_recovery.rs).
 
 ### Transient engine failures
 
-An engine that fails for an infrastructure reason is retried automatically,
-and the chat shows each retry as it happens.
-`engine.retry_policy.windowed_retry` sets the timing. The first retry waits
-5 s, and each later wait doubles, up to 60 s. The work stops only after
-failures have kept repeating for 10 minutes (`RETRY_WINDOW_SECONDS`). A
-failure more than 10 minutes after the previous one starts a new streak.
+- **Coordinator launch.** The native host makes one rapid second attempt only
+  for a transport loss during configuration or access-mode setup before the
+  session is bound, and only after the first attempt is confirmed exited. A
+  final `coordinator_session_start_failed` follows the existing task recovery
+  strategies, not a separate timed retry window. See
+  [native session start failures](../recovery-and-replacement/index.md#native-session-start-failures).
+- **Coordinator turn.** If the reply to a dispatched turn is lost after it
+  advanced the task state or plan revision, or saved the final synthesis, the
+  runtime continues from that checkpoint without replaying the turn.
+  Otherwise `native_turn_outcome_unknown` continues on the current
+  approach. Without real progress, the third identical interruption starts a cooldown;
+  each recurrence schedules the next one. The first five waits are 5, 15, 30,
+  60 and 60 minutes. On the sixth series, the runtime records the reason and
+  asks the owner instead of scheduling another cooldown. The question survives
+  restart. Real progress such as a completed node or passed check resets the
+  series; accepting a new plan by itself does not. On resumption, the runtime
+  re-verifies uncertain effects rather than replaying the interrupted prompt.
+  See [the task lifecycle](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder).
+- **Workers.** In `retry_lost`, an assignment whose attempt ended for an
+  infrastructure reason (see [Why a worker attempt ended](#why-a-worker-attempt-ended))
+  is retried on the runtime's backoff. The `ASSIGNMENT_RETRIED` event records
+  `failure_class`, the observed `ending`, `failed_at`, `retry_not_before` and
+  `infrastructure_retry`. These retries never escalate the node, never take a
+  rung of the strategy ladder and never end in `worker_retry_limit`: a streak
+  longer than the 600 s window waits the longest ordinary delay (60 s), and a
+  node lineage (the node and its review fixes, in every plan revision since the
+  task was last reopened) has 6 ordinary infrastructure retries. After that the
+  node waits on a growing delay (5 minutes, doubling up to one hour;
+  `infrastructure_wait: true`, one `LOOP_BROKEN` with action
+  `infrastructure_wait`) and is retried by the runtime when the delay ends,
+  without a replan, or at once when the owner chooses Retry (`OWNER_RETRY_REQUESTED`
+  ends every pending delay of the task). A route failure (`capacity_unavailable`) is bounded the same
+  way. A full engine connection and a clearly typed temporary provider
+  rate/quota refusal are not failures at all: the worker waits
+  (`waiting_for_engine_capacity`, `waiting_for_provider_capacity`), is not
+  retried or counted, and restarts on the same route; cancellation, pause and stop
+  end the wait with nothing launched. Ambiguous, auth, billing and invalid-model
+  errors keep the failure path above. An owner pause (`owner_paused`) is
+  retried at once and not counted. A restart (`runtime_restart`) is retried at once
+  too and never counts toward the lineage budget, but it has its own bound: the
+  restarts of one node lineage since the task last made progress (`TASK_PROGRESS`),
+  was reopened or the owner chose Retry are counted (`restart_retry` on
+  `ASSIGNMENT_RETRIED`); after 3 the next restart waits like an exhausted lineage
+  (`infrastructure_wait`, one `LOOP_BROKEN`) and the owner is asked. At a service stop
+  the runtime records, once per running worker, what its retained copy changed and
+  the engine session it held (`ASSIGNMENT_CHECKPOINT_RECORDED`, `engine_session`);
+  the retry reports `observed_session: saved` when such a session is on record, and
+  the replacement continues it with `session/load` only when the engine advertised
+  `loadSession` and the route, checkout, role and instructions are unchanged (see
+  `session_resume`), after the recorded command outcomes are reconciled; otherwise it
+  starts fresh from the checkpoint. The service does not wait for a model turn to
+  reach a safe point: a turn cannot be held inside the stop bound, so the stop ends
+  it and the checkpoint carries what was recorded.
 
-- **Coordinator launch.** If the coordinator engine fails to start (stage
-  `engine_launch`), `OrchestratingRuntime._ensure_coordinator_retrying`
-  starts it again. The chat shows `⟳ The engine did not start (<cause>).
-  Retry N in X s…`. A later success shows `✓ The engine started after N
-  retries.`, and giving up shows `✗ The engine kept failing for N min …
-  Stopping.` before the usual `engine_launch` error. Each new start goes
-  through coordinator recovery, the same path a user's resend takes. Some
-  failures are never retried, because starting again cannot help:
-  - a structured route refusal (exhausted plan, rate limit, unavailable
-    model);
-  - a provider restriction, refusal or cancellation;
-  - a rejected configuration;
-  - a validation or authorization `PortableError`, such as a missing launch
-    command.
-- **Coordinator turn.** A coordinator turn can fail for an engine or
-  transport reason (a dead session, `engine_error`) before it streams text
-  or calls a tool. The controller then resends the same prompt, after
-  reopening the session if it died, and the chat shows `⟳ The coordinator's
-  engine failed before answering …`. A turn that already streamed or called
-  a tool may have acted, so it is not resent. It blocks as before.
-- **Workers.** In `orchestration.recovery.retry_lost`, an assignment that
-  failed with class `engine_failure`, `transport_failure` or `worker_lost`
-  is retried within the same window. This includes a worker engine that
-  would not start and recorded no route failure. These retries do not use
-  up `MAX_ATTEMPT_RETRIES`. The `ASSIGNMENT_RETRIED` event records
-  `failed_at`, `retry_not_before` and `infrastructure_retry`.
+  **Owner question after a persistent infrastructure failure.** When a worker node's
+  infrastructure budget is spent (6 ordinary retries of a lineage, 6 route failures, or
+  the restart cap) the runtime opens one owner question (`USER_QUESTION_REQUESTED` with
+  `runtime_infra`, dedup key `runtime:infra:...`) with fixed options it owns, no model
+  call: Retry now (`retry_now`: `OWNER_RETRY_REQUESTED` lifts every pending delay),
+  Pause the task (`pause`, the option's `after: pause`) and Close as is (`close_as_is`,
+  the owner's uncertified close). The task keeps its state, independent nodes run on and
+  the node keeps waiting on its growing delay. No second question opens while one is
+  open; after an answer, a further loss asks again. The answer is recorded as
+  `INFRASTRUCTURE_QUESTION_ANSWERED`. This is the only owner question the runtime words
+  itself (the guard `owner_question_requires_model_author` exempts exactly the payloads
+  that carry `runtime_infra`). A model that lost the same node lineage twice
+  is routed away from on the next dispatch (another model when one is usable,
+  preferably another engine) without raising the tier. A quality retry
+  (`result_refused`, `degenerate_turn`, `indeterminate`) escalates the node, and
+  after two quality retries of a node in one plan revision the next quality
+  failure stops with `worker_retry_limit` (a rung of the strategy ladder).
   `TaskMachine._ready_nodes` holds the node until its delay ends, with the
-  scheduler wait reason `retry_backoff`. The hold lives in the runtime
-  process, so an idle scheduler pass costs no extra read; a restarted
-  runtime retries the node at once. The chat shows that wait as a card
+  scheduler wait reason `retry_backoff`. The chat shows that wait as a card
   titled `Retry N: <node> — the worker's engine failed`.
+
+### When an engine declines a worker turn
+
+For an execution worker, a settled ACP `refusal` stops automatic attempts
+for that step. Codex ACP v1 can also send a safety warning as a standalone
+text update and return `end_turn`. Cortex recognizes only exact enrolled
+notices in the pinned adapter's anonymous warning format, on the active
+request's session during its first prompt. On a later prompt the legacy
+update has no turn ID: Cortex shows a possible warning without changing the
+ordinary continuation decision. Tool output, ordinary assistant items, quoted
+examples, split text and cancelled prompts do not qualify.
+
+Workspace shows the runtime's fixed notice in the main conversation. The
+text-only case does not confirm why the provider returned the warning.
+Cortex does not send its completion nudge, retry the held step or switch
+models to repeat it. Already running commands retain their receipts, and
+unknown effects still need reconciliation. Unrelated ready steps may continue;
+the coordinator receives the held step and the already recorded partial
+evidence. The observation does not submit a worker result or pass any check.
+
+### Why a worker attempt ended
+
+The current Rust prompt boundary in `crates/workspace-service/src/native_sessions.rs`
+retains a fixed initiating category for an unknown prompt outcome. Before managed
+shutdown, `native_runtime/turns.rs` captures it as optional `ending.prompt_failure`:
+`deadline`, `protocol`, `interrupted`, `rpc`, `provider_limit`, `io`, or `other`.
+This is separate from the observed exit or signal and transport close; `interrupted`
+can include an unanswered runtime cancellation, not just an observed close. The
+category is diagnostic only: it neither establishes effects nor changes retry
+eligibility. A partial writer change listing remains incomplete when the turn
+outcome is unknown; reconcile uncertain effects before retrying.
+
+When a worker attempt ends without an accepted result, the runtime records why
+(`ATTEMPT_ENDED`, and the attempt's `assignment_failed` event that `retry_lost`
+classifies): how the turn ended (the model ended it, the engine process exited,
+the owner stopped the worker, the service stopped, the task was interrupted,
+or a turn error code), the engine's exit status or signal, whether it exited
+before the host asked, the transport close reason, a runtime cancel of one of
+its permission requests under the read-only rule, the results it had refused
+(count and last code), and the last 400 characters of its already redacted
+stderr tail. No credential, argument or output text is kept.
+
+| Class | Recorded when | Kind |
+| --- | --- | --- |
+| `result_refused` | the model ended its turn after refused results and no accepted one | quality |
+| `degenerate_turn` | the turn tripped the degenerate-turn watchdog | quality |
+| `indeterminate` | the model ended its turn without submitting anything | quality |
+| `worker_lost` | the process vanished without the model ending its turn, the only refusals were for checkout changes, or the last submission was refused because the checkout kept changing | infrastructure |
+| `sandbox_unavailable` | the attempt's last command could not get a sandbox (`native_command_sandbox_unavailable`, `git_context_unavailable`) | infrastructure |
+| `owner_paused` | the owner stopped the worker or paused the task | infrastructure |
+| `runtime_restart` | the service stopped or restarted, or the driver was cancelled | infrastructure |
+| `transport_failure` | the turn ended with an unknown outcome or a transport error | infrastructure |
+| `engine_failure` | any other engine error | infrastructure |
+
+The infrastructure classes are `engine_failure`, `transport_failure`,
+`worker_lost`, `authorization_loss`, `capacity_unavailable`, `owner_paused`,
+`runtime_restart`, `sandbox_unavailable` and `verifier_environment`. An attempt
+with an accepted result records nothing.
+
+A store error inside a runtime transition (`storage_unavailable`) is none of
+these. The driver retries the transition from the unchanged state after 1, 3
+and 10 seconds. If it still fails, the task keeps its state (for example
+VERIFYING after an approved review) with the blocker
+`runtime_storage_transition_failed` and a `TASK_TRANSITION_HELD` event. Nothing
+is classified, no continuation is recorded and the task does not go back to
+planning.
+
+### Repeated refusals inside one attempt
+
+After an ordinary review encounters a recorded unstable revision, it can send
+a blocker-only `INCOMPLETE` submission with a fresh request key and named
+`not_covered` entries. The runtime keeps the report and the original instability
+observation and returns control to the coordinator. Verification and completion
+still need independently reviewed inputs. Findings, check claims and replacement
+decisions continue through the ordinary revision guard.
+
+A worker may correct a refused `result_submit` and submit again in the same
+turn. When the same correctable refusal (the same code and the same named items)
+reaches its second occurrence in one attempt, the runtime records the submission
+instead, with what stays open disclosed, and records `LOOP_BROKEN` (kind
+`result_refusal`). It never records a pass:
+
+- A check without a blocker is recorded as not run or unverified with a runtime
+  blocker; unread required predecessor reports (a review's) and unread required
+  reports of an execution worker are disclosed as an `unverified` runtime limit
+  (the result then carries the runtime-only `required_reports_waived` flag).
+- A review whose parts stay uncovered, that returned INCOMPLETE without naming
+  them, or that returned BLOCK without findings, is recorded INCOMPLETE with those
+  parts not covered (dead end `other_role_work`) and an `unverified` limit.
+- A failed check that stays open (`open_failed_check`, `omitted_failed_check`, an
+  invalid retraction or supersession) makes an execution assignment failed, with
+  the open check as its blocker (`other_role_work`; the omitted failed runs are
+  cited as failed), and an approving review INCOMPLETE. A failed outcome without a
+  dead end is recorded with one.
+
+Stricter bounds stay: two refusals for missing report sections or unread changed
+files, one repair offer for a failed check. A refusal for a checkout another
+writer keeps changing (`review_project_revision_*`, `review_resubmit_required`),
+a command that is still running (`command_not_settled`) and a malformed
+submission are never relieved this way and never count toward this limit.
+
+A correctable result refusal leaves the worker's running commands available on
+the same channel and with the same references. Once the result commits, the
+runtime stops any uncited commands still running on that attempt's channel.
 
 ### Native authentication loss
 
@@ -212,43 +431,21 @@ retry window also stop visibly. There is no automatic alternate route or
 escalation for this blocker. Restarting can repair stale in-memory account state;
 it does not guarantee renewal of an expired or revoked native login.
 
-### Opt-in native CLI login keepalive (outside the runtime)
+### Native CLI login keepalive (removed)
 
-`scripts/cortex_auth_keepalive.py` is a standalone operational script, not
-runtime behavior: the Cortex runtime never invokes it, and installing its
-optional `systemd --user` timer (`scripts/systemd/`) is a manual owner
-choice this repository never performs automatically. Run manually or on a
-timer, it checks, per engine, at most one zero-cost refresh-forcing command
-a prior investigation proved does not make a paid call; if no such command
-is proven for an engine it reports that engine `unsupported` rather than
-guessing one or falling back to a real model prompt. As of this writing no
-zero-cost refresh-forcing command is proven for either the installed
-Claude Code CLI or the installed Codex CLI (installed-CLI `--help` text
-describes status/login display only, never a proven refresh or
-persistence), so both engines currently report `unsupported`.
-
-It never reads, copies or prints a credential/token value, and never logs
-or persists a command's stdout/stderr (only the bare exit code is
-observed): a sanitized `engine`/`status` (`ok`/`needs-login`/`unsupported`/
-`error`)/`exit_code`/`detail` JSON line is all it prints. The process exits
-non-zero exactly when a configured engine reports `needs-login` or `error`,
-so a `systemd` timer surfaces a real re-login need in `journalctl` without
-ever attempting one itself. See `scripts/systemd/README.md` for the manual
-install/uninstall steps and `tests/test_auth_keepalive.py` for its
-mocked-subprocess coverage.
+The standalone login keepalive script and its optional `systemd --user` timer were Python-era tooling and were removed on 2026-11-16 without replacement. The runtime never performed a re-login on its own; a needed re-login is reported by the engine, and the owner re-authenticates the native CLI.
 
 ### Project scans outside the store's write lock
 
-Some write transactions decide on an observed project revision
-(`delegation.revision.capture_revision`): a review result binding, completion
+Some write transactions decide on an observed project revision: a review result binding, completion
 and answer checks, verification credit, synthesis, the execution baseline and
 the review waiver. Each one used to scan the project inside `BEGIN IMMEDIATE`;
 synthesis scanned at least four times. SQLite's write lock covers the whole
 database, so every other writer, including another chat's runtime on the same
 project, failed with `database is locked` once its 15 s busy timeout ran out.
 `TaskMachine` and `synthesis.complete` now scan once before the transaction
-(`orchestration.state.observed_project`,
-`delegation.revision.observation_snapshot`), and every capture of that root
+(`observed_project`,
+`observation_snapshot`), and every capture of that root
 inside the transaction returns that observation. The scan holds the
 project-change lock (`.cortex/.project-mutation.lock`, shared) until the
 transaction ends. A gateway file effect (`project_write`, `project_edit`,
@@ -262,45 +459,27 @@ Scheduler and lifecycle writes run through `Store.immediate_write`: event append
 
 The controller treats a storage-contention error (`database is locked` or `storage_busy`) raised during a turn as a transient failed pass. It waits from 0.5 s, doubling up to 10 s, on the turn's cancellation event, then resumes from durable state. The turn is not unwound, so running workers are not torn down for it. The controller re-raises the error after 900 s of contention, when the turn is cancelled, or when the host transport is lost. Contention met while reconciling results, completing the task or retrying a lost worker is re-raised as well, instead of becoming a `BLOCKED` stop or a coordinator return that cancels the siblings.
 
-A coordinator prompt that returned normally is not a failed engine call, even when recording its turn end is contended. Its bookkeeping writes (the `COORDINATOR_TURN_ENDED` event, the authorization-recovered mark, the delivered mark for the claimed events and the context-delivery confirmation) sit outside the prompt's failure handler. On contention they retry in place with the same backoff and one shared 900 s allowance (`orchestration.controller._StorageContention`), and the failure handler's own release, turn-end and delivery writes do too. Re-entering the pass instead would prompt the coordinator again. When the allowance is spent, the turn is cancelled or the transport is lost, the error ends the turn without a re-entry; it never becomes `coordinator_prompt_failed`, a `BLOCKED` stop or a sibling cancellation.
+A coordinator prompt that returned normally is not a failed engine call, even when recording its turn end is contended. Its bookkeeping writes (the `COORDINATOR_TURN_ENDED` event, the authorization-recovered mark, the delivered mark for the claimed events and the context-delivery confirmation) sit outside the prompt's failure handler. On contention they retry in place with the same backoff and one shared 900 s allowance, and the failure handler's own release, turn-end and delivery writes do too. Re-entering the pass instead would prompt the coordinator again. When the allowance is spent, the turn is cancelled or the transport is lost, the error ends the turn without a re-entry; it never becomes `coordinator_prompt_failed`, a `BLOCKED` stop or a sibling cancellation.
+
+### Obstacles: owner actions, decisions and waits
+
+Failures are classified into access, owner decision, external outage and technical (see [task lifecycle](../task-lifecycle/index.md)). What each class does while the task runs, verified against `crates/cortex-core/src/lifecycle/obstacles.rs`, its tests (`crates/cortex-core/tests/obstacles.rs`) and `crates/workspace-service/src/native_runtime.rs`:
+
+- **Owner decision, coordinator first.** The classification records `OWNER_DECISION_REQUIRED` and the durable `OWNER_DECISION_COORDINATOR_REQUIRED` trigger and parks the node. The idle obstacle wait and the live execution loop serve the trigger even after restart and while independent nodes run. The coordinator retries that node with `owner_decision_retry` or asks the owner with `user_question_request`. A failed, timed-out or decision-less turn records `OWNER_DECISION_CONSULTATION_UNRESOLVED` for ordinary recovery. An explicit owner's answer retries exactly the blocked node and stays attached to that assignment. [Owner decision blockers](../steering-and-questions/index.md#owner-decision-blockers)
+- **Access on a review node.** A reviewer blocked only by access is classified like a worker node (`park_review_access_tx`): its review node is parked with an owner action, its result stays attributable to the old assignment, and resolving the action retries that review with a fresh packet rather than pausing the whole task.
+- **Recheck schedule in the store.** The environment recheck of an open owner action is persisted as `OWNER_ACTION_RECHECK_SCHEDULED {id, attempt, next_check_at}` and read back by `claim_environment_rechecks_tx`, so the backoff survives a store reopen or service restart and a second claim at the same instant is empty. External waits keep `next_check_at` in `EXTERNAL_WAIT_STARTED` and `EXTERNAL_WAIT_RECHECKED`.
+- **Terminal closure.** When a task is cancelled, completed or otherwise reaches a terminal state, every open owner action is closed with `OWNER_ACTION_RESOLVED {by: task_terminal, state}`, every open external wait with `EXTERNAL_WAIT_ENDED {reason: task_terminal}` and open `pending_questions` are cancelled. This grants no access and is never recorded as a successful probe; a later environment claim for a terminal task returns nothing.
+- **No access card without a named service.** A missing-access claim that names no service, host or credential (for example a worker that could not obtain data) is classified `technical` (`blocker_missing_access_unnamed`) and stays in the task's own flow; an owner action always names a concrete service. An open owner action is shown inside its task's page (same card and actions) as well as in the floating stack, so Open task lands on it.
+- **Service-side rechecks.** `recheck_obstacles` (`native_runtime.rs`) runs due external waits through `probe_external` and the claimed environment actions through one preflight, without any model call. Covered by no-paid tests with a stand-in listener (down, then up) and a private D-Bus bus; no live-engine timer for task or coordinator elapsed time was exercised.
 
 ## 3. Cancellation (`session/cancel`)
 
-`session/cancel` interrupts the current turn, revokes current worker channels,
-terminates owned sessions and persists RECOVERING (paused: the next message
-continues the task; `/cortex-stop` closes it). When it pauses a non-terminal
-task, the turn ends with a localized `turn_paused` line saying so, plus
-`turn_paused_unknown_actions` with the number of worker actions this stop cut
-off mid-way (open receipts whose channel the stop revoked). It is distinct from a queued
-Paseo steer, which uses a concurrent configuration request and does not call
-`session/cancel`. On a Paseo session, a `session/cancel` followed by a
-`session/prompt` on the same session is steering rather than Stop: the cancelled
-coordinator turn ends at once, running workers continue (their cards stay running;
-see [worker cards across steering](../steering-and-questions/index.md#worker-cards-across-steering)),
-and the prompt is applied as steering. A lone cancel pauses the task only after a 5-second grace window with no
-following prompt (`DEFAULT_HOST_CANCEL_GRACE_SECONDS`); other clients pause at once. A deferred
-pause cannot write its `turn_paused` line into the cancelled turn, so the runtime shows a
-`turn_paused_earlier` notice, with the cut-off action count, at the start of the next turn. If the
-deferred pause itself fails, a `host_cancel_pause_failed` progress event records it, because the
-task may still be running. A prompt that answers a question on the held session also resolves the
-hold as steering.
-The cancellation path records `TURN_INTERRUPTED`, not
-`USER_STEERING`; `turn_interrupted` classifies as `cancellation` even when
-an adapter prefixes it with `engine_error`, and a cancelled worker never
-enters fallback routing. A worker whose engine open was still queued, or still
-starting, when its node was cancelled ends with `attempt` or `channel_revoked`.
-That worker gets only its `assignment_cancelled` event, never an
-`assignment_failed` as well. Its runtime node is durably `cancelled` first. A
-later user
-prompt can resume planning from durable state. That RECOVERING pass cancels
-only the assignments that were live at the stop (reason `replanning`); the work graph keeps an
-attempt that is already failed with its first reason and records no
-`work_attempt_sync_failed` for the repeat. It does not cancel unrelated tasks.
+`session/cancel` interrupts the current turn, revokes current worker channels, terminates owned sessions and persists RECOVERING (paused: the next message continues the task; `/cortex-stop` closes it). When it pauses a non-terminal task, the turn ends with a localized `turn_paused` line saying so, plus `turn_paused_unknown_actions` with the number of worker actions this stop cut off mid-way (open receipts whose channel the stop revoked). A lone cancel pauses the task only after a 5-second grace window with no following prompt (`DEFAULT_HOST_CANCEL_GRACE_SECONDS`); other clients pause at once. A deferred pause cannot write its `turn_paused` line into the cancelled turn, so the runtime shows a `turn_paused_earlier` notice, with the cut-off action count, at the start of the next turn. If the deferred pause itself fails, a `host_cancel_pause_failed` progress event records it, because the task may still be running. A prompt that answers a question on the held session also resolves the hold as steering. The cancellation path records `TURN_INTERRUPTED`, not `USER_STEERING`; `turn_interrupted` classifies as `cancellation` even when an adapter prefixes it with `engine_error`, and a cancelled worker never enters fallback routing. A worker whose engine open was still queued, or still starting, when its node was cancelled ends with `attempt` or `channel_revoked`. That worker gets only its `assignment_cancelled` event, never an `assignment_failed` as well. Its runtime node is durably `cancelled` first. A later user prompt can resume planning from durable state. That RECOVERING pass cancels only the assignments that were live at the stop (reason `replanning`); the work graph keeps an attempt that is already failed with its first reason and records no `work_attempt_sync_failed` for the repeat. It does not cancel unrelated tasks.
 
 `/cortex-stop` permanently marks the task CANCELLED before cleanup. It closes
 pending questions, fences late publications and cancels capacity-queued opens.
-A captured `/cortex-finish` command or explicit owner answer to close the task
-as-is uses the same cancellation cleanup, but also records `USER_FORCE_FINISHED`
+A captured `/cortex-finish` command or the Finish answer to a runtime stop question an earlier version stored (the runtime asks none now; see the [no-stop policy](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder))
+uses the same cancellation cleanup, but also records `USER_FORCE_FINISHED`
 with unfinished work. It is terminal `CANCELLED`, never verified `COMPLETED`.
 A worker opened concurrently with cancellation is closed before its first prompt.
 Reservations release only on observed process absence. Unknown engine liveness
@@ -309,28 +488,306 @@ updates are retained and replayed if the client disconnected before seeing them.
 
 ### Recovery cancels only live assignments
 
-Every path that stops or replans live work records the live set in the same transaction that cancels the pending and running nodes: `session/cancel` interruption, `propose_replan`, `return_to_coordinator` and both stop-question branches. Each writes a `LIVE_ASSIGNMENTS_CANCELLED` event naming the assignment references it cancelled. The RECOVERING step (`orchestration/controller.py`, `_recover`) reads the captures not yet settled, cancels and terminates exactly those assignments, and sweeps only the owned provisioning attempts whose idempotency keys match them. Completed and failed assignments, and any assignment an earlier recovery already settled, are not touched. A completed worker still settling its result is left to its own settlement.
+Every path that stops or replans live work records the live set in the same transaction that cancels the pending and running nodes: `session/cancel` interruption, `propose_replan`, `return_to_coordinator` and both stop-question branches. Each writes a `LIVE_ASSIGNMENTS_CANCELLED` event naming the assignment references it cancelled. The RECOVERING step reads the captures not yet settled, cancels and terminates exactly those assignments, and sweeps only the owned provisioning attempts whose idempotency keys match them. Completed and failed assignments, and any assignment an earlier recovery already settled, are not touched. A completed worker still settling its result is left to its own settlement.
+
+Recovery releases capacity only after it observes process settlement. The engine
+authority monitor closes the transport on revocation. For an exact pending
+worker reply after a committed result, it waits up to ten seconds while the
+owner epoch, plan revision, attempt, session and checkout remain current.
+Sessions with attached external MCP servers retain immediate termination.
+Broker calls and permission checks still require a live channel. The active
+prompt also supervises revocation and cancellation. A missing final reply
+leaves the turn outcome unknown and cannot complete its write attribution.
 
 The captures survive a restart in RECOVERING. The RECOVERING-to-PLANNING transaction writes `LIVE_CANCELLATIONS_SETTLED` for the captures it covered. If a live worker's termination is not confirmed, the task moves to BLOCKED with `replanning_worker_termination_unconfirmed`, and a later recovery rechecks the same captured attempts. A node cancelled by a stop recorded before captures existed is captured on its first recovery with reason `unrecorded` and handled the same way.
 
+### Degenerate model turns
+
+A model turn can stream unusable text instead of acting: replay its own prompt,
+loop on the same words, or write tens of kilobytes without a tool call. The
+runtime does not settle such a turn as an ordinary reply. Every agent message of
+a coordinator or worker turn streams through a watchdog
+(`degenerate` in `crates/workspace-service/src/native_sessions.rs`) with four
+text rules, and the turn's tool calls and silence add three more:
+
+| Rule | Trips when |
+| --- | --- |
+| `echo` | an agent message contains text only the runtime's own prompt carries: `Cortex retained-state recovery capsule`, `<system-reminder>` or `Runtime status:` |
+| `repetition` | a message of at least 1,000 characters repeats 30 % or more of its 16-character windows (sampled every 4 characters) |
+| `length` | one agent message reaches 16,000 characters with no tool call between its parts |
+| `refusal` | a runtime-driven turn ends with the ACP `refusal` stop reason |
+| `tool_loop` | the turn repeats one tool call without any change in the task: the same call (tool and arguments, apart from `request_key`) refused with the same code 4 times (16 for refusals that only say the world has not settled, such as `command_not_settled`, `review_resubmit_required`, `review_project_revision_changed`, `busy` and `storage_unavailable`), or returning the same result 12 times with no call new to the turn in between. Calls the gateway refuses against the advertised schema (`invalid_arguments`, `tool_not_offered`) count as refusals |
+| `tool_calls` | one turn makes more than 400 tool calls (coordinator) or 2,000 (worker) |
+| `silence` | a turn gets no engine update for 20 minutes while none of its tool calls is in flight (a long command in flight is not silence) |
+
+The last three rules live in `crates/workspace-service/src/native_turn_guard.rs`
+(`TurnLimits`: `REPEATED_REFUSAL_LIMIT`, `REPEATED_RESULT_LIMIT`,
+`COORDINATOR_CALL_CEILING`, `WORKER_CALL_CEILING`, `SILENCE_LIMIT`), count per
+turn (every new prompt starts the counts again) and need nothing but the calls the
+runtime already receives on the channel and `session/cancel`. Their
+`NATIVE_TURN_DEGENERATE` event adds the tool name and the count (`tool`, `count`;
+the seconds of silence for `silence`), never arguments or text. After a trip every
+further call of the turn is refused with `turn_tool_loop_limit` until the engine
+answers the cancel. From the trip on the turn is handled exactly like any other
+degenerate turn (below), so it counts as a turn without progress.
+
+The bounds come from retained production sessions: the largest ordinary message
+was 4,748 characters (one legitimate consultant message 13,121), the largest
+ordinary repeated-window share 0.045, and none of the markers appeared in seven
+days of ordinary agent text. Agent thoughts are not watched by the text rules, and a tool call only ends a message; the tool-call rules count calls, not text.
+
+On a trip the runtime records `NATIVE_TURN_DEGENERATE` (channel, session, role,
+the worker's node and plan revision, the rule, the engine message id, the message
+size and, for `repetition`, the share; never the text), sends `session/cancel`
+and gives the engine the same 25 seconds as a revoked worker before the turn
+ends with its outcome unknown and the session is terminated. Agent text that
+arrives after the trip is not added to the conversation. The turn is then
+retried once in a fresh engine session:
+
+- A coordinator turn that left the task's state and plan revision unchanged runs
+  again with the same prompt in a new session. A degenerate turn that still
+  changed the task (an accepted plan, a question) stands, and the driver
+  continues from that state.
+- A worker turn ends with its node still open and its session terminated, so the
+  lost-worker path (`ASSIGNMENT_RETRIED`, failure class `degenerate_turn`, a quality
+  class) replaces the assignment in a fresh session on an escalated route at the
+  next step.
+
+A degenerate turn never stops the task and never runs a third time on the same
+model. When the coordinator's retry degenerates too, the coordinator moves to
+another qualified model, preferably on another engine or account
+(`NATIVE_COORDINATOR_ESCALATED`; later coordinator turns stay there until the
+owner chooses a model again), and the turn runs there. Only when no other model
+qualifies, or that one degenerates as well, does the turn end with
+`native_turn_degenerate`, which the [no-stop policy](../task-lifecycle/index.md#no-stop-policy-and-the-strategy-ladder)
+records as a continuation on at least the `escalate_route` rung that again moves
+the coordinator to another model. A worker node that degenerates again is
+replaced each time on an escalated route (another model or engine than the
+previous attempt), and the lost-worker retries then continue on the strategy
+ladder. Direct `SessionDriver::prompt` callers outside the
+runtime's turn loop still see a `refusal` stop reason as an ordinary reply.
+
 ### Stopping one worker command
 
-Stopping a brokered gateway command is distinct from task or assignment
-cancellation. A user-originated `/cortex-kill` input, Paseo command-stop control,
-or owner-local CLI request targets one exact command reference and requires a
-reason. Cortex stores the request and the runner terminates that command's
-process group. The worker receives a structured `stopped_by_user` outcome and
-the reason, while the assignment remains active; the worker is instructed to
-continue without rerunning the same command unchanged. The command activity is a
-failure (not a successful command or a cancelled worker). A durable request
-acknowledgement is not proof of termination: confirmed termination is recorded
-only after kill and wait, while a command that exited first is recorded as a
-missed stop. An unresolved started-command record after a runtime crash is not
-proof that its operating-system process is still alive.
+Stopping a brokered gateway command is distinct from task or assignment cancellation. Cortex stores the request and the runner terminates that command's process group. The worker receives a structured `stopped_by_user` outcome and the reason, while the assignment remains active; the worker is instructed to continue without rerunning the same command unchanged. The command activity is a failure (not a successful command or a cancelled worker). A durable request acknowledgement is not proof of termination: confirmed termination is recorded only after kill and wait, while a command that exited first is recorded as a missed stop. An unresolved started-command record after a runtime crash is not proof that its operating-system process is still alive.
+
+### Close and Continue on a task with an unknown outcome
+
+**Close task** commits the owner's cancellation at admission. If an earlier
+attempt's process is still unconfirmed when the close finishes, the close is
+reported done anyway (receipt `processesUnconfirmed: true`, and
+`OWNER_TASK_RESOLVED` records `processes_unconfirmed`): the task is closed
+whatever that process did, so the window closes the card. Nothing claims the
+process exited; Delete keeps refusing `active_execution` until restart recovery
+settles it (see [recovery](../recovery-and-replacement/index.md#native-attempts-left-unconfirmed-by-an-earlier-host)).
+
+A paused task that a restart held with an unknown outcome (for example
+`native_session_outcome_unknown`) refuses a desktop message as `task_paused`.
+**Continue** resumes it as RECOVERING with that reason; when every owned
+process is confirmed gone (Resume refuses `native_shutdown_unconfirmed`
+otherwise) it then continues like an owner message: the coordinator is
+relaunched to replan from the retained state, instead of the task silently
+staying in RECOVERING with no driver.
+
+### What bounds every wait
+
+No coordinator state or wait is left to run without a bound or a visible owner
+state. The runtime's own bounds, in the order a stuck task meets them:
+
+| State or wait | What bounds it | Exit |
+| --- | --- | --- |
+| One coordinator or worker turn that acts without effect | `tool_loop`, `tool_calls` and `silence` above, and the text rules; every trip is a degenerate turn | the turn is cancelled and retried once in a fresh session, then on another model, then a continuation on an escalated rung |
+| PLANNING, RECONCILING, RECOVERING (coordinator turns) | 3 `NATIVE_COORDINATOR_CONTINUED` turns since the last `PLAN_ACCEPTED`, `VERIFICATION_*`, `REPLAN_REQUEST_ACCEPTED`, owner answer, owner steering, `AUTOMATIC_RESUMED` or `OWNER_TASK_RESUMED`; 128 runtime steps in all (`native_progress_limit`) | `coordinator_no_progress_limit`: the first sighting repairs, the second moves the coordinator to another model (`reassign`), the third is the runtime's own owner question (`LOOP_BROKEN` `ask_owner`, answers Continue / close as is, no model call). `native_progress_limit` is an owner stop question |
+| EXECUTING (waiting for workers) | each worker turn is bounded as above; a lost process ends the turn at once (transport close), a live but silent one after 20 minutes of silence; a slot or scope wait has the scheduler's 30-minute `scheduler_capacity_timeout` (not while the holder is observed alive) | the node is replaced on the lost-worker path (`ASSIGNMENT_RETRIED`), then the strategy ladder |
+| REVIEWING | reviewers are workers: the same bounds; a fix and review round ends on unchanged files or repeated findings (`review_no_progress`) | continuation on the next rung; the loop guard asks the owner when every rung was used |
+| VERIFYING | the runtime's own commands run until they exit (no time limit by design); an environment failure is rerun then waited | the owner's Stop ends a command; a check that fails the same way repeatedly reaches the loop guard |
+| WAITING_USER | the owner's question (its card and notification are the visible state); no model call while it is open | the owner's answer, Continue, close as is, or Stop |
+| Obstacle holds (access, external outage) | an owner action card or the runtime's recheck at 1, 2, 5, 10 and then every 30 minutes, without model calls | resolved by the owner or the recheck; the owner can dismiss |
+| Provider route, capacity and quota holds | a recorded hold with its own expiry or probe; a waiting worker shows `waiting_for_engine_capacity` | the hold ends by itself or the owner changes the route |
+| Infrastructure interruptions | 3 identical interruptions pause with back-off; a sixth coordinator-turn series asks the owner | resume after 5, 15, 30, then 60 minutes; the owner's answer |
+| Sprint impact check, revision review | a coordinator turn (bounded as above) and a mandatory independent review | the owner's Apply or Reject in Hybrid and Manual sprints |
+
+What no runtime bound ends: a verification or worker command that is still
+running (a hung command is visible as a running command; the owner's Stop ends it)
+and an unanswered owner question (by design the task waits for the owner). The
+engine's token use during one turn is reported only when the prompt ends, so no
+per-turn token budget can be enforced; the call, repetition and silence bounds
+stand in for it.
+
+### Continuing an interrupted worker
+
+When a worker attempt ends for an infrastructure reason (an owner pause, a
+service stop or restart, a vanished process, an engine or transport fault) and the
+node is retried, the replacement continues the same work instead of starting over.
+The runtime keeps the worker's isolated copy for `runtime_restart`, `owner_paused`
+and `worker_lost` retries (after the predecessor's process, channel and capacity
+are confirmed gone) and rebinds it to the replacement. The replacement's assignment
+brief carries `recovery_checkpoint`, built only from recorded state:
+`completed_commands` with their recorded exit or signal (never their output),
+`unsettled_commands` that have no recorded outcome, the count of recorded file
+operations, `reports_already_read`, a bounded summary of the changes in the kept
+copy (`changes_in_your_copy`, from `ASSIGNMENT_CHECKPOINT_RECORDED`), the recorded
+ending, and the rule not to rerun a command listed as completed. A second
+interruption keeps the earlier attempts' commands. A quality failure (a refused
+result, a degenerate turn) carries no checkpoint.
+
+When the engine supports it, the replacement also continues the predecessor's
+engine session instead of starting a new one (see
+[Continuing an engine session](#continuing-an-engine-session)); the checkpoint stays
+the brief the continuation receives. Otherwise the checkpoint is a new session with
+a runtime-built brief. Required reports must be read again by the replacement
+attempt; the result check binds reads to one attempt.
+
+### Continuing an engine session
+
+A worker's context is most of its cost, so an execution attempt continues the saved
+engine session (`session/load` on a new engine process) when its work continues,
+instead of re-reading everything in a fresh one. Nothing is kept alive: the process
+of the earlier attempt ends as before, and the engine reloads the session it saved.
+
+**Capability.** The client sends `session/load` only when that engine process's
+own `initialize` reply advertised `agentCapabilities.loadSession: true`. Bundled
+`codex-acp` 2.6.0 and `claude-agent-acp` 0.107.0 advertise it (their adapters take
+`sessionId`, `cwd` and `mcpServers`, and reply after replaying the history);
+OpenCode is not assumed. An absent or false value means a fresh session; no engine
+is hard-coded.
+
+**What is recorded.** `NATIVE_SESSION_CONFIGURED` carries the engine session id,
+engine, model, parameters, the working directory and checkout the session was
+created in, the worker profile, whether it was read-only, the assignment and a
+digest of its instructions.
+
+**When a session is continued.** Only for an execution worker, in these cases, each
+only when the saved session's engine, model, parameters, directory and checkout,
+profile, access class and instructions digest all equal the new attempt's, and the
+predecessor's channel is revoked:
+
+- `retry_checkpoint`: the node is retried after an infrastructure interruption, in
+  its kept copy; the `recovery_checkpoint` is the continuation prompt;
+- `review_repair`: the node is re-executed after its own independent review asked
+  for changes; the findings in `node_review_repair` are the continuation prompt;
+- `same_role_node`: the next node of the same plan revision overlaps the paths of a
+  node whose session just completed;
+- `dependency_node`: the holder of the latest completed execution node this node
+  depends on, from this or any earlier plan revision (a replan keeps finished nodes,
+  and their sessions stay with the assignment that ran them);
+- `required_report_node`: the holder of the completed node whose report this node
+  lists under `required_reports`;
+- `prior_revision_node`: the holder of the same node id completed in an earlier
+  revision, else of a node of the same role in the latest earlier revision that
+  completed one.
+
+The four node kinds share one context gate. The session's size is its engine's own
+context occupancy: the `used` tokens of the last `usage_update` the engine streamed
+in the session's latest turn that carried one (the last model request's tokens against
+the window it reports as `size`), stored with that turn's usage record
+(`contextUsed`, `contextSize`; `context_basis: reported`). It is at most 120,000
+tokens and, against the engine's `size` (else the route's model catalogue
+`context_window_tokens`, recorded in the route decision), small enough to leave the
+new brief (12,000 tokens assumed) and a fifth of the window free (`context_too_large`
+otherwise). The turn totals of a prompt reply (`totalTokens`, `cachedReadTokens`)
+are never used as the size: they add every model request of the turn, so Codex
+reports one context once per request. When the engine sent no occupancy and the
+catalogue has the window, the size is estimated from what was delivered to the
+session's attempts (four bytes a token), 56,000 tokens for the first recorded turn
+(the engine's own prompt and that turn's tool output) and 11,000 for each later one
+(`context_basis: estimated`; the constants are the medians of the stored reported
+usage: first turn 69,800 uncached input plus output tokens against 13,700 delivered
+tokens, later turns 10,900); with neither, the size is unknown and the session is not
+continued (`context_unknown`). Among the sessions that pass, the one
+configured most recently is continued. Route selection prefers a route that can
+continue such a session, never against the owner's rules
+([warm session](../routing-and-fallback/index.md)).
+
+The brief of a continued session adds `session_continuation`, saying that earlier
+turns are history only and that its tools and channel are new. A quality failure
+(refused result, degenerate turn) never continues a session.
+
+**One holder.** `NATIVE_SESSION_RESUME_CLAIMED` is written in the transaction that
+decides the continuation, once per saved session and holder: two attempts never load
+the same session, and an attempt that claimed one and failed does not offer it again.
+
+**Replay never acts.** The engine replays the saved history as `session/update`
+notifications ahead of its reply. The reader counts and drops them: they do not
+reach the event stream, no permission request made during the load reaches the
+policy (it is answered cancelled) and no command or tool call is made or re-run.
+Recorded command outcomes stay authoritative. The new attempt has a new channel,
+broker and relays supplied in the load request; the earlier channel is revoked, so
+nothing in the replayed history can act.
+
+**Fallback.** An unsupported capability, a changed route, a changed checkout, a
+refused load or an unsuitable session starts a fresh session with the checkpoint.
+A refused load (a JSON-RPC error reply) starts the fresh session in the same engine
+process; a load that fails any other way (timeout, transport loss) is an ordinary
+start failure and the start is not retried on the loaded session.
+
+**Measurement.** `NATIVE_SESSION_PATH` records, for each execution attempt, `path`
+(`resumed` or `fresh`), `reason` (`resumed`, `no_candidate`, `load_unsupported`,
+`route_changed`, `checkout_changed`, `role_changed`, `instructions_changed`,
+`load_refused`, `quality_failure`, `session_already_continued`, `context_too_large`,
+`context_unknown`, `predecessor_channel_active`, `no_saved_session`,
+`startup_retry`), the `kind` and `from_assignment` when resumed, whether the engine
+advertised `loadSession`, and the counts of replayed updates and requests
+(`replay_executed` is always 0). The task's time breakdown (`counts.sessionsResumed`,
+`sessionsFresh` and `freshReasons`, shown as "N of M sessions resumed") counts the
+attempts by path and, for fresh ones, by reason. `counts.capacityReasons` totals the
+capacity waits of the runtime's resource admission per recorded reason
+(`heavy_command_slot`, `memory_headroom`, ...) as a count and the time spent, so the
+heavy-command slot share of "Waiting for capacity" is visible.
+
+A service stop records the checkpoint of each running worker after the workers have
+ended and before the store closes (`ASSIGNMENT_CHECKPOINT_RECORDED` with
+`reason: service_stop`; bounded to 2 seconds, after which the replacement observes
+its copy itself). `OWNER_TASK_PAUSED` and `OWNER_TASK_RESUMED` carry
+`initiator`: `owner` (Workspace or the incoming client), `runtime` (a task created
+paused) or `service_stop` (a pause recorded with a `service-stop:` or
+`owner-upgrade-pause` key). Only an `owner` pause classes an attempt ending as
+`owner_paused`; events from before the field was added count as the owner's.
+
+### Service restarts
+
+A service restart is infrastructure, never the model's failure. When recovery
+finds a task that was planning, executing or reviewing, interrupted by the
+restart or left with an unknown session or effect outcome, and every process it
+owned is confirmed gone, the task resumes in the same state on the same rung of
+the strategy ladder, without a continuation or a new plan revision
+(`NATIVE_RECOVERY_RESUMED` with `restart_resume: true`):
+
+- effects the gone sessions left without a final receipt are settled once with
+  outcome `unknown` (`settled_by: runtime_reverify`, `RUNTIME_UNCERTAINTY_RECORDED`);
+- each attempt the restart ended without a result is recorded as
+  `runtime_restart`, so its node is retried at once, uncounted and not escalated;
+  the retry carries those effects (`reverify`) and the fresh attempt is told to
+  re-verify them from the files, Git state and receipts before redoing anything.
+
+Once orderly shutdown signals the runtime to stop, it claims no new wait
+deliveries. A claim already made belongs to the old session and is not replayed.
+Restart retires a claimed command wait as `command_continuation_interrupted`,
+not as an unconfirmed answer. An unclaimed command wait also loses its old
+delivery session, but is not marked as a claim. Both keep the exact command
+reference and use the matching receipt to describe the outcome. A recorded exit
+(including nonzero) stays an exit; incomplete or missing evidence does not
+establish an exit or what changed.
+If the command might still be running, recovery still waits for the existing
+command reconciliation. Replacement work can inspect the retained outcome for
+the same node and revision; it must verify uncertain effects before repeating
+anything. An actual interrupted answer delivery retains its separate
+[recovery protection](../recovery-and-replacement/index.md#worker-answer-deliveries-during-restart-recovery).
+
+A command receipt that is still unsettled, a process that is not confirmed gone,
+an open question or wait, an answer being delivered, a legacy start, a
+verification or a desktop control keep their own recovery rules. When restarts
+find the task at the same plan revision a fourth time without progress
+(`boot_recovery` loop key; `LOOP_OBSERVED` from the second), the task pauses
+instead (`AUTOMATIC_PAUSED`, `pause_kind: infrastructure`, `LOOP_BROKEN` with
+action `infrastructure_pause`) for the runtime's own recheck, without a model
+call. `NATIVE_RECOVERY_REQUIRED` is recorded once per restart burst: a restart
+that finds the task held for the same reason in the same state, with nothing
+recorded for it since, adds no event.
 
 ## Terminal resource cleanup
 
-`OrchestratingRuntime.start_prompt` and explicit `answer_question` turns check
+The native driver checks
 durable terminal state in their exit paths and invoke task-owned teardown for
 COMPLETED, FAILED and CANCELLED.
 It does not call the task cancellation transition for successful or failed work.
@@ -353,6 +810,11 @@ its outcome. Unconfirmed cleanup retains reservations/quarantine and a
 metadata-only `resource_cleanup` progress diagnostic; it is not successful exit
 evidence.
 
+When a submitted report revokes a worker channel, the transport can receive
+the exact pending ACP reply within the existing grace period. A failed
+assignment stays failed. Without an observed reply, the turn's file-change
+observation remains incomplete.
+
 `EngineProcess` retains the launched Linux session/group identity, waits for
 active group members as well as its reaped leader, and escalates TERM to KILL
 even when the leader exited first. Unreadable identity remains unknown and is not
@@ -366,127 +828,17 @@ in the error message as well as its data, since a host may discard data.
 Exception messages, credentials and raw logs are excluded. This identifies the
 observed failure, not the historical cause of a generic error.
 
-The incoming ACP process is connection-owned and may serve multiple sessions.
-It shuts down on host EOF/writer-close/SIGTERM; a prompt return alone does not
-authorize exiting the host connection. Local fake-process tests qualify teardown
-and writer reuse, not paid engine or rendered client behavior.
-
 ## 4. Disconnect
 
-The transport's reader EOF event signals that input ended, not that its
-disconnect callback finished. On the stdin-EOF path, `acp.agent.main` joins
-the reader before joining prompt workers and shutting down the runtime.
-This preserves recording/cancellation before process exit even when the EOF
-callback is still running. The writer-closed event likewise precedes its
-disconnect callback; on that path, `main` joins the writer before joining
-prompt workers and shutting down the runtime. SIGTERM runs its disconnect
-callback synchronously on the main thread. SIGTERM and writer-close must not
-join a reader blocked on still-open stdin.
+The service shuts down the runtime and waits for its owned jobs. Evidence left after abrupt process loss is reconciled by the next writable project owner. A lost engine turn is not replayed. See [runtime shutdown](../../../crates/workspace-service/src/native_runtime.rs) and [native recovery](../../../crates/workspace-service/src/native_recovery.rs).
 
-`acp.agent.Agent._handle_eof`/`handle_writer_closed` (host transport EOF or
-writer-closed) already invalidate every session's `cancel_event` and close
-the connection's `HostRequester` (resolving every pending host round trip —
-permission, elicitation, fs — as closed). The runtime adds
-`OrchestratingRuntime.disconnect_session(session_id)` (reached via
-`ProductionOrchestratingRuntime.disconnect`): invalidates the coordinator's
-own permission binding the same way `cancel` does, records a durable
-`progress` event naming what was paused/cancelled/unconfirmed, then runs
-the bounded owned-resource reaper (`engine.reaper.sweep`). No adapter
-currently supports a confirmed pause, so cancel is the correct default per
-the task's own "confirmed pause, else cancel" rule — never hidden
-continuing paid work.
-
-A disconnect cancels the in-flight engine turns, never the task's outcome.
-A Paseo plugin update restarts the plugin process and closes every open
-Cortex connection at once; Paseo then marks each open chat, including
-already completed ones, with `Provider connection closed`. That message is
-host-owned and cannot be suppressed from inside the plugin. Inside Cortex:
-
-- The disconnected task is marked before its turn is woken, so the
-  controller ends the turn without `policy.interrupt`: no
-  `TURN_INTERRUPTED`, no `turn_interrupted` assignment cancellation, and
-  task, node and assignment state stay as persisted. Only a user's cancel
-  pauses the task that way.
-- `OrchestratingRuntime.shutdown()` sets a teardown flag first. A worker
-  whose engine the teardown kills, even one whose turn event the
-  disconnect cannot reach, is not recorded as `engine_failure`, is not
-  routed to fallback and is not re-dispatched during teardown.
-- A coordinator turn that ends with an unhandled error tears down its workers the same way. The task is marked host-disconnected before its cancellation, so a worker that teardown kills is recorded as transport loss, never `engine_failure`, and gets no fallback. Its work stays as persisted for recovery.
-- The durable record is a `progress` event of kind `host_disconnected`
-  (`recovery.worker_reconciliation.record_host_disconnect`) with the exact `session_id`,
-  `task_id`, `coordinator_attempt_id`, each interrupted worker's
-  `node_id`/`assignment_ref`/`attempt_id`, each gateway action whose
-  receipt is still open (`unknown_outcome_actions`: operation,
-  `tool_call_ref`, attempt), the task state at disconnect, the runtime
-  package version and `history`: `complete`, `truncated` (more than 50
-  entries) or `unavailable:<error>`. A chat only restored by `session/load`
-  in this process, with no turn here, is recorded by the ACP agent with
-  `turn: no_turn_in_process`. `trigger` names what the process observed
-  first: `sigterm`, `stdin_eof` or `writer_closed`. In the isolated dev
-  Paseo 0.9.2, `plugin reload cortex-acp` produced `sigterm` (the load shim
-  forwards it); the record was written about 0.4 s after the reload began
-  and the process released its engines and exited before any SIGKILL.
-- Every worker launch also records the Cortex ACP process that owns it
-  (an `acp_host` row beside the worker's `attempt_process_registry` row).
-  When no signal reached the old process (SIGKILL, OOM), there is no
-  `host_disconnected` record; a later reader treats a worker with no
-  terminal event whose owning process is provably gone as interrupted. A
-  live or unidentifiable owner never qualifies, and the read writes nothing
-  (`recovery.worker_reconciliation.interrupted_attempts`).
-- Paseo 0.9.2 does not reload the session after a plugin reload and sends
-  nothing until the next prompt, so a worker card would otherwise keep its
-  last `running` status through a page reload. The plugin's card polls the
-  durable attempt status while the host shows it running and settles on
-  Interrupted (or any other settled status) without a new message; the
-  Pipeline panel reads the same projection.
-- After restart, persisted state is the authority. The next prompt runs
-  coordinator recovery: interrupted workers are recorded
-  `recovery_worker_lost`, and `retry_lost` retries a lost node at most
-  twice only after observed process absence and only when it owns no open
-  gateway receipt. A node that does is returned to the coordinator with
-  `lost_worker_action_outcome_unknown`; the coordinator's planning request
-  lists each such action and states that it was not re-run. The
-  gateway's own `request_key` fence still refuses a repeat of the same call.
-  A worker written off as `recovery_worker_lost`, and the replan
-  cancellation that follows, still displays as Interrupted, never as a
-  generic failure; the retry is a new card. The recovery turn sends no update
-  for a lost card the host already shows, because Paseo 0.9.2 renders an
-  update from a later turn as a second row.
-- A restarted runtime never re-dispatches a delegation request that
-  recovery already closed with `assignment_failed`/`assignment_cancelled`.
-- On `session/load`, while this session's latest `host_disconnected`
-  record has no later `user_message`, the agent appends one read-only,
-  localized notice after the replayed history (message id
-  `cortex-connection:<event id>`, `_meta.cortexConnectionNotice`), but only
-  when that disconnect interrupted something: a running worker or a worker
-  action in flight (open receipt on a still-open worker channel). A finished,
-  paused or idle chat reopens without it, and actions an earlier stop already
-  fenced are not re-counted. It states the saved task state (and that a
-  completed result is unchanged) and those two counts from the disconnect
-  record. External MCP calls to a tool the server lists in `read_only_tools`
-  are never counted as unknown outcomes. Loading writes nothing.
-
-Native engine tools are not gated per call, so a native edit or shell
-command in flight at the disconnect has no gateway receipt and cannot be
-listed as an unknown outcome; recovery still never replays the lost turn.
-The `plugin reload` path was exercised in the isolated dev Paseo 0.9.2 on
-2026-09-26 (see [verification status](../../project/verification.md)); until the
-deployed package carries it, apply plugin updates between active tasks.
-
-After the agent joins its prompt workers at daemon teardown, it also calls
-`ProductionOrchestratingRuntime.shutdown()` (and each cached
-`OrchestratingRuntime.shutdown()`). This closes the owned engine processes
-and releases confirmed capacity for an ordinary EOF or writer-close. A hard
-host kill can still leave an ambiguous registry row; the next
-`session/prompt` uses the existing cross-process recovery path, while
-`session/load` only applies the read-only card correction described in
-`input-history-and-replay.md`.
+Rendered behavior after a plugin reload remains unverified on the current client.
 
 ## 5. Session worker capacity and stale-slot reclamation
 
-One chat session (the ACP session and task it drives) runs at most four workers
-across engines and connections. The scheduler leaves excess dependency-ready
-nodes pending. Confirmed worker termination releases a reservation exactly
+A configured per-task worker ceiling applies across engines and connections.
+The scheduler leaves dependency-ready nodes over that ceiling pending. Claimed
+workers wait for memory headroom and an available slot on the chosen connection. Confirmed worker termination releases a reservation exactly
 once; conditional reservation transitions prevent a late ambiguous-state update
 from resurrecting a released slot. A slot is reclaimed only with evidence that
 the worker is gone: the owning adapter observed its process exit, the durable
@@ -520,6 +872,8 @@ itself launch/own.
 
 ## 7. Fault injection
 
+> Historical test points from the retired runtime. Their equivalents in Rust have not been verified.
+
 Fault-injection checkpoints `t028_*` (`_fault_injection.checkpoint`, same
 env-var-gated `os._exit(137)` mechanism):
 `t028_cancel_before_permission_invalidate`, `t028_disconnect_before_cancel`,
@@ -531,31 +885,11 @@ env-var-gated `os._exit(137)` mechanism):
 
 ## Tests
 
-`tests/test_t028_failures_cancellation_disconnects.py` covers
-classification (including the rate-limit/auth-loss/provider-restriction
-non-eligibility assertions), retry policy, reaper capacity/workspace
-sweeps (confirmed-only release, bounded/idempotent, user-file
-non-interference), and cancellation binding-invalidation forwarding.
-Existing fallback regression tests
-(`tests/test_orchestrating_runtime_routing_fallback.py`) continue to pass
-unchanged, confirming classification did not alter existing fallback
-eligibility for `transport_eof`/`timeout_alive`/`poisoned`.
-`tests/test_engine_retry_window.py` covers the transient-failure retry
-window: the policy itself, coordinator launch and turn retries with their
-chat lines, and the worker retry delay with its wait card.
-`tests/test_observation_outside_write_lock.py` covers scans outside the write
-lock and the project-change lock; `tests/test_sandbox_scan_visibility.py`
-covers the sandbox scan card and the home-directory refusal.
+The former Python suites covered classification (including the rate-limit/auth-loss/provider-restriction non-eligibility assertions), retry policy, reaper capacity/workspace sweeps (confirmed-only release, bounded/idempotent, user-file non-interference), cancellation binding-invalidation forwarding, the transient-failure retry window (the policy itself, coordinator launch and turn retries with their chat lines, and the worker retry delay with its wait card), scans outside the write lock and the project-change lock, and the sandbox scan card and home-directory refusal. Those suites were removed on 2026-11-16 and their coverage was not re-verified in the Rust suites (`cortex-core` scheduler/retry tests and `workspace-service` tests); treat these statements as carried over.
 
 ## Known limitations
 
-No adapter currently implements a confirmed engine-turn pause (only
-cancel); `OrchestratingRuntime.cancel`/`disconnect_session` are in-process
-only (a session started on a different, now-crashed Cortex process is not
-reachable this way — the reaper's cross-process capacity/workspace sweep is
-the durable fallback for that case, not a substitute for live
-cancellation). Live disconnect/kill-signal behavior against a real engine
-is not covered by the automated suite.
+Live disconnect and kill-signal behavior against real engines remains unverified here. The next owner uses durable recovery evidence for work left by a crashed process.
 
 Recovery dispatch excludes superseded and terminal delegation requests,
 including results bound through the exact provisioning attempt. An old
@@ -564,7 +898,6 @@ that changes its idempotency identity and creates an orphan worker. Such a
 request records `recovery_worker_lost`; the coordinator can issue a fresh
 explicit delegation.
 
-
 ## 5. Reload recovery limits
 
-A plugin disconnect is transport state, not task completion or failure. `host_disconnected` preserves the exact identities that exist, runtime package version, available-history status and any open gateway receipts; recovery consults the persisted task state after restart. An action with an open receipt remains unknown and is not automatically repeated. Paseo renders interrupted worker state through the title suffix because the installed ACP bridge drops `_meta` from `tool_call_update`. Until reload recovery is qualified for the deployed version, apply plugin updates between active tasks. A host `SIGKILL` without `SIGTERM` still bypasses disconnect recording; a later reader then identifies the interrupted worker from its provably gone owning process instead, which needs a readable `/proc` (an unreadable identity leaves the worker's status unchanged). Native engine actions lack the retained gateway receipt that permits exact outcome reconciliation.
+A plugin disconnect is transport state, not task completion or failure. `host_disconnected` preserves the exact identities that exist, runtime package version, available-history status and any open gateway receipts; recovery consults the persisted task state after restart. An action with an open receipt remains unknown and is not automatically repeated. Until reload recovery is qualified for the deployed version, apply plugin updates between active tasks. A host `SIGKILL` without `SIGTERM` still bypasses disconnect recording; a later reader then identifies the interrupted worker from its provably gone owning process instead, which needs a readable `/proc` (an unreadable identity leaves the worker's status unchanged). Native engine actions lack the retained gateway receipt that permits exact outcome reconciliation.

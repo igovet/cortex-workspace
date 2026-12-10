@@ -3,10 +3,10 @@
 Source: `skills/design-workflow/` (`SKILL.md` and `references/`), the five design
 specialist sources under `agent-sources/` (`ux-designer`, `frontend-dev`, `mobile-dev`,
 `qa-engineer`, `accessibility-auditor`), the `design-*` skill directories under
-`skills/`, and the registration in `src/cortex_runtime/portable/roles.py`.
+`skills/`, and the role registration (`profiles.json`).
 
 The design workflow is coordinator guidance that arranges existing roles. It adds no
-agent, no new profile, no MCP tool, no design store and no acceptance gate. The runtime
+agent, new profile, MCP tool or design store. The runtime
 still owns scheduling, permissions, independent code review, verification and
 completion. Intake that precedes design is described in
 [requirements intake](../requirements-intake/index.md).
@@ -65,7 +65,7 @@ independent review are explicit in the plan objectives and dependencies.
 | 5. Refine | The same implementation owner | Fixes, then recaptured and rechecked affected states. At most two planned refinement rounds; material findings still open afterwards go to a scope decision or replan. |
 
 Runtime code review is separate and mandatory; visual review supplements it and never
-replaces it. Read-only roles are listed in `orchestration.contracts.READ_ONLY`
+replaces it. Read-only roles are listed in `READ_ONLY`
 (`ux-designer` and `accessibility-auditor` among them).
 
 ## Visual quality gate and evidence
@@ -97,11 +97,40 @@ Evidence rules:
 - Missing evidence and unresolved material findings remain explicit blockers in the
   reported outcome. They are not turned into diagnostic passes.
 
+Put image capture and independent visual inspection in separate, dependent plan
+nodes. A read-only node can require up to eight exact checkout-relative PNG
+inputs in `visual_evidence`. Before launch the runtime reads the scoped files
+and checks that they contain decodable pixels within the 4 MiB aggregate
+budget (and 8,000,000 pixels per image; both limits are in the tool schema). Images
+that are each valid but together exceed the byte budget are refused as
+`visual_evidence_budget_exceeded`, never as unavailable evidence: the blocked event
+records the required and allowed bytes, the first image that crosses the limit and an
+exact split of the images into bounded batches (`budget.batches`, each within both
+limits; `budget.oversized` names an image that is over the byte limit by itself and
+cannot be batched). The same budget is checked when the plan is accepted
+(`plan_submit` and `steer_plan`): a node whose images that already exist exceed it is
+refused with the same code, the node id and the same diagnostic before any assignment
+is created. Acceptance and dispatch measure file sizes with one shared computation, so
+they cannot disagree. An image that a predecessor node captures later cannot be
+measured at acceptance and is checked at dispatch. The runtime does not split a node
+by itself; the coordinator submits one read-only inspection node per batch. It checks the selected engine's actual ACP image capability before
+opening the reviewer session. The first prompt carries these exact image
+blocks and the path, digest and size of each input. A later prompt in the same
+session refers to the images already sent. The runtime records the binding to
+the assignment and attempt. The binding records which inputs were prepared,
+and the reviewer still has to report what they inspected. Missing pixels or
+an unsupported route return the inspection for a repair plan. Existing
+combined assignments can keep successfully captured files and hand them to
+a separate read-only follow-up when inspection could not be performed.
+An individual `project_read` can return an image MCP block from the checkout
+after a capture. A batch returns image metadata and requests an individual read.
+If the engine cannot show the image block, keep the visual inspection unverified.
+
 ## Bundled design skills
 
 The five skills are shared Cortex package content under `skills/design-*/`. They are
 worker-only; coordinator channels cannot read them. Each is readable only by the roles in
-`DESIGN_SKILL_ROLES` (`src/cortex_runtime/portable/roles.py`), and backend workers and the
+`DESIGN_SKILL_ROLES`, and backend workers and the
 senior consultant do not receive them. The runtime does not gate their use; they are read
 on demand through `read_skill` when their trigger arises.
 
@@ -131,7 +160,7 @@ role-scoped package references under the same allowlist as its parent skill.
 Projects add their own procedures with `/skill-management`, described in
 [commands and project skill management](../skill-management/index.md). A project skill
 is created under `.agents/skills/<name>/` and listed to the session; it is read by its
-exact path through `read_skill`.
+name or path through `read_skill`.
 
 The design workflow asks workers to prefer an applicable session-listed project skill over
 a bundled one, subject to project instructions, authorization and the agreed brief. That
@@ -165,11 +194,9 @@ repository defect:
 
 1. Make the `playwright` entry's `command` and its matching `read_paths` entry point at a
    Node executable that exists. Either edit those two values by hand, keeping the existing
-   `args`, or re-run `python3 -B scripts/cortex_install_playwright_mcp.py` from the checkout.
-   The installer pins `@playwright/mcp` 0.0.81, probes the server, and needs an existing
-   pinned Playwright Chromium or Google Chrome; it does not download a browser. It
-   **replaces** `args` with its defaults (headless, isolated, Chromium), so a custom
-   configuration such as the `--extension` bridge mode is lost.
+   `args`. The former installer script (`cortex_install_playwright_mcp`, which pinned
+   `@playwright/mcp` 0.0.81 and replaced `args` with headless, isolated Chromium defaults)
+   was removed without replacement; edit the entry by hand.
 2. Refresh the deployed Cortex package so it includes the missing-path filter. Do this while
    no session is running.
 
@@ -181,7 +208,7 @@ Until both are done, browser evidence for the design workflow remains unverified
   reviewer behavior are model behavior; the runtime's controls are the plan, the mandatory
   independent review and verification.
 - Registration, access by role, package content and the presence of the design rules are
-  covered by `tests/test_portable_roles.py` and `tests/test_prompt_drift.py`. Rendered
+  covered by `scripts/cortex-xtask.sh profiles check` and `crates/cortex-xtask/tests/repo.rs`. Rendered
   design quality is not covered by any automated test in this repository.
 - Upstream licenses and provenance were checked at the commits named above; later upstream
   changes are not tracked.

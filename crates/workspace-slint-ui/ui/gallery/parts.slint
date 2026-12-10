@@ -1,0 +1,78 @@
+// Gallery chrome only: page frame, section headings and notes. Nothing in the
+// kit imports this directory; the gallery example compiles it separately.
+import { Theme, Metrics, Typography } from "../tokens.slint";
+
+export struct GallerySwatch { name: string, value: color, hex: string }
+export struct GalleryCodeLine { texts: [string], classes: [string], prefixes: [string], plain: string }
+
+export component GalleryNote inherits Text {
+    font-family: Typography.ui-family;
+    font-size: 12px;
+    color: Theme.muted;
+    wrap: word-wrap;
+}
+
+export component GalleryLabel inherits Text {
+    font-family: Typography.ui-family;
+    font-size: 11px;
+    color: Theme.muted;
+    vertical-alignment: center;
+}
+
+export component GallerySection inherits VerticalLayout {
+    in property <string> title;
+    in property <string> note;
+    alignment: start;
+    spacing: Metrics.group-gap;
+    Text {
+        text: root.title;
+        font-family: Typography.ui-family;
+        font-size: 13px;
+        font-weight: Typography.group-weight;
+        color: Theme.text;
+    }
+    if root.note != "": GalleryNote { text: root.note; }
+    @children
+}
+
+// A labelled cell: the caption sits under the sample so it never shifts the
+// sample's own geometry.
+export component GalleryCell inherits VerticalLayout {
+    in property <string> caption;
+    alignment: start;
+    spacing: 4px;
+    @children
+    GalleryLabel { text: root.caption; }
+}
+
+export component GalleryPage inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> stamp;
+    background: Theme.canvas;
+    VerticalLayout {
+        alignment: start;
+        padding: 24px;
+        spacing: 20px;
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    text: root.title;
+                    font-family: Typography.ui-family;
+                    font-size: 21px;
+                    font-weight: Typography.bold-weight;
+                    color: Theme.text;
+                }
+                GalleryLabel {
+                    text: root.stamp;
+                    horizontal-alignment: right;
+                    horizontal-stretch: 1;
+                }
+            }
+            GalleryNote { text: root.subtitle; }
+        }
+        @children
+    }
+}

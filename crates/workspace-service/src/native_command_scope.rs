@@ -1,0 +1,359 @@
+//! Memory isolation for supervised commands. Every command supervisor runs in its
+//! own transient systemd user scope, a sibling of the service's cgroup, so a runaway
+//! command is throttled or OOM-killed alone and never starves the service. Limits are
+//! generous fractions of the machine's RAM. Without a usable `systemd-run` the
+//! supervisor launches directly (previous behavior).
+use std::{path::Path, process::Command, sync::OnceLock};
+
+const SYSTEMD_RUN: &str = "/usr/bin/systemd-run";
+/// Reclaim pressure starts here: 60% of RAM.
+const HIGH_PERCENT: u64 = 60;
+/// Hard kill limit for the command alone: 75% of RAM.
+const MAX_PERCENT: u64 = 75;
+/// Commands yield CPU to the service (default weight 100) and run at nice 10.
+const COMMAND_CPU_WEIGHT: u32 = 20;
+const COMMAND_NICE: i32 = 10;
+
+pub(crate) fn mem_total() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = text
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    Some(kb * 1024)
+}
+
+/// The `systemd-run` arguments (before `--`) for one command scope.
+pub(crate) fn scope_args(mem_total: u64, service_unit: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--user",
+        "--scope",
+        "--collect",
+        "--quiet",
+        "--expand-environment=no",
+        // The supervisor must survive its payload being OOM-killed to report it.
+        "-p",
+        "OOMPolicy=continue",
+    ]
+    .map(String::from)
+    .to_vec();
+    // Under contention the service and the desktop get the CPU before any command.
+    args.push("-p".into());
+    args.push(format!("CPUWeight={COMMAND_CPU_WEIGHT}"));
+    args.push(format!("--nice={COMMAND_NICE}"));
+    args.push("-p".into());
+    args.push(format!("MemoryHigh={}", mem_total / 100 * HIGH_PERCENT));
+    args.push("-p".into());
+    args.push(format!("MemoryMax={}", mem_total / 100 * MAX_PERCENT));
+    if let Some(unit) = service_unit {
+        // Commands still end with the service, as they did inside its cgroup.
+        args.push("-p".into());
+        args.push(format!("BindsTo={unit}"));
+        args.push("-p".into());
+        args.push(format!("After={unit}"));
+    }
+    args
+}
+
+pub(crate) fn own_cgroup() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::to_owned)
+}
+
+pub(crate) fn service_unit() -> Option<String> {
+    let path = own_cgroup()?;
+    let leaf = path.rsplit('/').next()?;
+    (leaf.ends_with(".service") && !leaf.contains(['\'', ' '])).then(|| leaf.to_owned())
+}
+
+/// Placement selected once for both admission and the real supervisor spawn.
+#[derive(Clone, Debug)]
+pub(super) struct Placement {
+    scope: Option<(u64, Option<String>)>,
+    pub(super) group: Option<String>,
+}
+
+impl Placement {
+    pub(super) fn select(scoped: bool) -> Self {
+        if scoped {
+            if let Some(parent) = scope_parent() {
+                if let Some(total) = mem_total() {
+                    return Self {
+                        scope: Some((total, service_unit())),
+                        group: parent.clone(),
+                    };
+                }
+            }
+        }
+        Self {
+            scope: None,
+            group: own_cgroup(),
+        }
+    }
+
+    pub(super) fn configured_max(&self) -> Option<u64> {
+        self.scope
+            .as_ref()
+            .map(|(total, _)| total / 100 * MAX_PERCENT)
+    }
+
+    pub(super) fn launcher(&self, exe: &Path) -> Command {
+        let (memory, unit) = self
+            .scope
+            .as_ref()
+            .map_or((None, None), |(total, unit)| (Some(*total), unit.clone()));
+        launcher_with(exe, memory, unit)
+    }
+}
+
+/// Probe the same properties used to launch. When the scope is supported but
+/// its cgroup cannot be read, keep that placement and record the parent as unknown.
+/// The user manager (not the service's cgroup path) chooses the default slice.
+fn scope_parent() -> Option<&'static Option<String>> {
+    static AVAILABLE: OnceLock<Option<Option<String>>> = OnceLock::new();
+    AVAILABLE
+        .get_or_init(|| {
+            if !Path::new(SYSTEMD_RUN).exists() || std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+                return None;
+            }
+            let output = Command::new(SYSTEMD_RUN)
+                .args(scope_args(
+                    mem_total().unwrap_or(0),
+                    service_unit().as_deref(),
+                ))
+                .args([
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "cat /proc/self/cgroup 2>/dev/null || true",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()?;
+            output.status.success().then(|| {
+                let group = parse_group(std::str::from_utf8(&output.stdout).ok()?)?;
+                let parent = Path::new(&group).parent()?;
+                parent.to_str().map(str::to_owned)
+            })
+        })
+        .as_ref()
+}
+
+fn parse_group(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::to_owned)
+}
+
+pub(super) fn observed_group(pid: u32) -> Option<String> {
+    parse_group(&std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?)
+}
+
+fn launcher_with(exe: &Path, memory: Option<u64>, unit: Option<String>) -> Command {
+    let mut command = launcher_inner(exe, memory, unit);
+    lower_command_priority(&mut command);
+    command
+}
+
+/// The supervisor and everything it starts get the idle disk class (inherited across
+/// exec), so the service's own store and owner reads, which run at the session default,
+/// never queue behind a build or test. The direct fallback also gets nice 10.
+fn lower_command_priority(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    const IDLE: libc::c_long = 3 << 13;
+    // SAFETY: only async-signal-safe syscalls (ioprio_set, setpriority) between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::syscall(libc::SYS_ioprio_set, 1, 0, IDLE);
+            libc::setpriority(libc::PRIO_PROCESS, 0, COMMAND_NICE);
+            Ok(())
+        });
+    }
+}
+
+fn launcher_inner(exe: &Path, memory: Option<u64>, unit: Option<String>) -> Command {
+    match memory {
+        Some(total) => {
+            let mut command = Command::new(SYSTEMD_RUN);
+            command
+                .args(scope_args(total, unit.as_deref()))
+                .arg("--")
+                .arg(exe);
+            command
+        }
+        None => Command::new(exe),
+    }
+}
+
+/// Normal target for runtime-run verification commands. This is a preference, not
+/// a guarantee about which process the kernel will kill.
+const CHILD_OOM_SCORE_ADJ: i32 = 800;
+const MAX_OOM_SCORE_ADJ: i32 = 1000;
+
+fn child_oom_target(service: i32, child: i32) -> i32 {
+    CHILD_OOM_SCORE_ADJ
+        .max(service.saturating_add(1).min(MAX_OOM_SCORE_ADJ))
+        .max(child)
+}
+
+/// Best effort: leave the service unchanged and never lower the child's score.
+/// A missing, malformed or unwritable proc entry must not block launch.
+pub(crate) fn prefer_as_oom_victim(pid: u32) -> bool {
+    let read = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .trim()
+            .parse::<i32>()
+            .ok()
+    };
+    let path = format!("/proc/{pid}/oom_score_adj");
+    let Some(service) = read("/proc/self/oom_score_adj") else {
+        return false;
+    };
+    let Some(child) = read(&path) else {
+        return false;
+    };
+    apply_oom_target(service, child, |target| {
+        std::fs::write(path, target.to_string()).is_ok()
+    })
+}
+
+fn apply_oom_target(service: i32, child: i32, write: impl FnOnce(i32) -> bool) -> bool {
+    let target = child_oom_target(service, child);
+    target == child || write(target)
+}
+
+/// After a scoped command ends: `Some(peak bytes)` when the kernel OOM-killed a
+/// process in this command's own cgroup.
+pub(crate) fn oom_killed() -> Option<u64> {
+    let dir = Path::new("/sys/fs/cgroup").join(own_cgroup()?.trim_start_matches('/'));
+    if !dir.to_string_lossy().contains(".scope") {
+        return None;
+    }
+    let events = std::fs::read_to_string(dir.join("memory.events")).ok()?;
+    let kills = events
+        .lines()
+        .find_map(|l| l.strip_prefix("oom_kill "))?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    if kills == 0 {
+        return None;
+    }
+    let peak = std::fs::read_to_string(dir.join("memory.peak"))
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok());
+    Some(
+        peak.or_else(|| mem_total().map(|t| t / 100 * MAX_PERCENT))
+            .unwrap_or(0),
+    )
+}
+
+pub(crate) fn oom_message(bytes: u64) -> String {
+    format!(
+        "\nCortex: command out of memory ({:.1} GB); it was stopped alone, the task continues.\n",
+        bytes as f64 / 1e9
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_limits_are_generous_and_bound_to_the_service() {
+        let args = scope_args(100_000_000_000, Some("cortex-workspace.service")).join(" ");
+        assert!(args.contains("--user --scope --collect"));
+        assert!(args.contains("--expand-environment=no"));
+        assert!(args.contains("MemoryHigh=60000000000"));
+        assert!(args.contains("MemoryMax=75000000000"));
+        assert!(args.contains("OOMPolicy=continue"));
+        assert!(args.contains("CPUWeight=20") && args.contains("--nice=10"));
+        assert!(args.contains("BindsTo=cortex-workspace.service"));
+        assert!(!scope_args(1 << 30, None).join(" ").contains("BindsTo"));
+    }
+
+    #[test]
+    fn launcher_wraps_in_a_scope_or_falls_back_to_direct_launch() {
+        let exe = Path::new("/usr/bin/cortex-workspace-service");
+        let scoped = launcher_with(exe, Some(1 << 33), None);
+        assert_eq!(scoped.get_program(), SYSTEMD_RUN);
+        let args: Vec<_> = scoped
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args.last().map(String::as_str), exe.to_str());
+        assert!(args.iter().any(|a| a == "--"));
+        let direct = launcher_with(exe, None, None);
+        assert_eq!(direct.get_program(), exe);
+        assert_eq!(direct.get_args().count(), 0);
+    }
+
+    #[test]
+    fn a_runtime_run_child_is_preferred_as_the_oom_victim() {
+        let own_before = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let parent: i32 = own_before.trim().parse().unwrap();
+        if std::env::var_os("CORTEX_TEST_OOM_800").is_some() {
+            assert_eq!(parent, 800);
+        }
+        assert!(prefer_as_oom_victim(child.id()));
+        let adjust =
+            std::fs::read_to_string(format!("/proc/{}/oom_score_adj", child.id())).unwrap();
+        assert_eq!(
+            adjust.trim().parse::<i32>().unwrap(),
+            child_oom_target(parent, parent)
+        );
+        // The service's own value is untouched.
+        let own = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
+        assert_eq!(own, own_before);
+        child.kill().unwrap();
+        let _ = child.wait();
+        assert!(
+            !prefer_as_oom_victim(child.id()),
+            "a reaped process is not adjusted"
+        );
+    }
+
+    #[test]
+    fn inherited_800_is_preferred_in_disposable_process() {
+        if std::env::var_os("CORTEX_OOM_FIXTURE").is_some() {
+            std::fs::write("/proc/self/oom_score_adj", "800").unwrap();
+            a_runtime_run_child_is_preferred_as_the_oom_victim();
+            return;
+        }
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "native_command_scope::tests::inherited_800_is_preferred_in_disposable_process",
+            ])
+            .env("CORTEX_OOM_FIXTURE", "1")
+            .env("CORTEX_TEST_OOM_800", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn oom_target_respects_inheritance_and_ceiling() {
+        assert_eq!(child_oom_target(0, 0), 800);
+        assert_eq!(child_oom_target(800, 800), 801);
+        assert_eq!(child_oom_target(999, 999), 1000);
+        assert_eq!(child_oom_target(1000, 1000), 1000);
+        assert_eq!(child_oom_target(0, 900), 900);
+        assert!(!apply_oom_target(800, 800, |_| false));
+        assert!(apply_oom_target(0, 900, |_| panic!("must not lower score")));
+    }
+
+    #[test]
+    fn oom_message_names_the_size() {
+        assert!(oom_message(14_000_000_000).contains("out of memory (14.0 GB)"));
+    }
+}

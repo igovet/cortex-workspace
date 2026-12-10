@@ -1,0 +1,593 @@
+{
+  "format": 1,
+  "sources": {
+    "crates/workspace-service/machine_tools.py": "b8232d24f056283777303170c023dbd2cff760b0dc4d7bc458760ca83b9e6b36",
+    "src/cortex_runtime/configuration/management.py": "f035019940568b7b2881c7548e29f53a8e1ce0433eb5b7b1d2fc12e70f6ae8a2",
+    "src/cortex_runtime/connections/registry.py": "6c96df2025a2b3e73d81dbcfabb57f2d9fcd233c167b19b5684163c4986a1ce5",
+    "src/cortex_runtime/routing/defaults.py": "8cf60e6ad064d155ab26c52094680ea0ef5be89a18f505e8c50b0bf9da1562e0",
+    "policy/model-settings-default.json": "98b35c76f0bb8f9600d41fcd7c55d30e8a8c61b121d6c231d03b14df33ee0878",
+    "crates/workspace-service/tests/generate_config_reset_fixture.py": "33aeb4a3b7c357483c41c986eeb60a9bb2e6ce0b060583de7382093c33a125e2"
+  },
+  "stamp": "1800000000123456789",
+  "presetPayloadRefreshed": "1.0.6: preset-dependent literals and revisions refreshed for 38f2a6d63eeb1671498ae4e5bf2b7a0b2cc32d52aeff22e9870903a0c0f0a208; other expectations retain their original oracle provenance.",
+  "processNetworkAttempts": 0,
+  "cases": [
+    {
+      "name": "absent",
+      "initial": {},
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": true
+      },
+      "reply": {
+        "ok": true,
+        "result": {
+          "backups": {},
+          "changed": true,
+          "files": {
+            "defaults": {
+              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "status": "existing"
+            },
+            "mcp_servers": {
+              "revision": "absent",
+              "status": "absent"
+            },
+            "routing": {
+              "revision": "sha256:ec27e3be01688fbbc2dc98c8a83ce8c43b61967e71b73aff5b34c6633100f4a5",
+              "status": "existing"
+            },
+            "routing_profiles": {
+              "revision": "absent",
+              "status": "absent"
+            }
+          },
+          "revision": "sha256:f268561472efd02b7e1280b8839982117d585b19e42b2397a02be3f939b8efec",
+          "surface": "default_preset"
+        }
+      },
+      "files": {
+        ".gitignore": {
+          "content": "*\n",
+          "mode": 384
+        },
+        "connections.lock": {
+          "content": "",
+          "mode": 384
+        },
+        "defaults.json": {
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "mode": 384
+        },
+        "routing.json": {
+          "content": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\"\n          ]\n        },\n        \"opus\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ]\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"high\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\"\n          ],\n          \"preferred_when\": \"Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully.\"\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"gpt-6.1-terra\": \"standard\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": \"deep\"\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"testing\",\n            \"debugging\"\n          ]\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"tier_efforts\": {\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ]\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ]\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-sol\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    },\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"sonnet\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    }\n  ]\n}\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "name": "routing-only",
+      "initial": {
+        "routing.json": "{malformed Ω\n"
+      },
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": true
+      },
+      "reply": {
+        "ok": true,
+        "result": {
+          "backups": {
+            "routing": "$CONFIG/routing.json.cortex-backup-1800000000123456789"
+          },
+          "changed": true,
+          "files": {
+            "defaults": {
+              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "status": "existing"
+            },
+            "mcp_servers": {
+              "revision": "absent",
+              "status": "absent"
+            },
+            "routing": {
+              "revision": "sha256:ec27e3be01688fbbc2dc98c8a83ce8c43b61967e71b73aff5b34c6633100f4a5",
+              "status": "existing"
+            },
+            "routing_profiles": {
+              "revision": "absent",
+              "status": "absent"
+            }
+          },
+          "revision": "sha256:f268561472efd02b7e1280b8839982117d585b19e42b2397a02be3f939b8efec",
+          "surface": "default_preset"
+        }
+      },
+      "files": {
+        ".gitignore": {
+          "content": "*\n",
+          "mode": 384
+        },
+        "connections.lock": {
+          "content": "",
+          "mode": 384
+        },
+        "defaults.json": {
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "mode": 384
+        },
+        "routing.json": {
+          "content": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\"\n          ]\n        },\n        \"opus\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ]\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"high\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\"\n          ],\n          \"preferred_when\": \"Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully.\"\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"gpt-6.1-terra\": \"standard\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": \"deep\"\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"testing\",\n            \"debugging\"\n          ]\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"tier_efforts\": {\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ]\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ]\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-sol\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    },\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"sonnet\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    }\n  ]\n}\n",
+          "mode": 384
+        },
+        "routing.json.cortex-backup-1800000000123456789": {
+          "content": "{malformed Ω\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "name": "defaults-only",
+      "initial": {
+        "defaults.json": "[not-json\n"
+      },
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": true
+      },
+      "reply": {
+        "ok": true,
+        "result": {
+          "backups": {
+            "defaults": "$CONFIG/defaults.json.cortex-backup-1800000000123456789"
+          },
+          "changed": true,
+          "files": {
+            "defaults": {
+              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "status": "existing"
+            },
+            "mcp_servers": {
+              "revision": "absent",
+              "status": "absent"
+            },
+            "routing": {
+              "revision": "sha256:ec27e3be01688fbbc2dc98c8a83ce8c43b61967e71b73aff5b34c6633100f4a5",
+              "status": "existing"
+            },
+            "routing_profiles": {
+              "revision": "absent",
+              "status": "absent"
+            }
+          },
+          "revision": "sha256:f268561472efd02b7e1280b8839982117d585b19e42b2397a02be3f939b8efec",
+          "surface": "default_preset"
+        }
+      },
+      "files": {
+        ".gitignore": {
+          "content": "*\n",
+          "mode": 384
+        },
+        "connections.lock": {
+          "content": "",
+          "mode": 384
+        },
+        "defaults.json": {
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "mode": 384
+        },
+        "defaults.json.cortex-backup-1800000000123456789": {
+          "content": "[not-json\n",
+          "mode": 384
+        },
+        "routing.json": {
+          "content": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\"\n          ]\n        },\n        \"opus\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ]\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"high\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\"\n          ],\n          \"preferred_when\": \"Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully.\"\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"gpt-6.1-terra\": \"standard\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": \"deep\"\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"testing\",\n            \"debugging\"\n          ]\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"tier_efforts\": {\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ]\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ]\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-sol\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    },\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"sonnet\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    }\n  ]\n}\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "name": "existing",
+      "initial": {
+        "routing.json": "{}\n",
+        "defaults.json": "{}\n"
+      },
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": true
+      },
+      "reply": {
+        "ok": true,
+        "result": {
+          "backups": {
+            "defaults": "$CONFIG/defaults.json.cortex-backup-1800000000123456789",
+            "routing": "$CONFIG/routing.json.cortex-backup-1800000000123456789"
+          },
+          "changed": true,
+          "files": {
+            "defaults": {
+              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "status": "existing"
+            },
+            "mcp_servers": {
+              "revision": "absent",
+              "status": "absent"
+            },
+            "routing": {
+              "revision": "sha256:ec27e3be01688fbbc2dc98c8a83ce8c43b61967e71b73aff5b34c6633100f4a5",
+              "status": "existing"
+            },
+            "routing_profiles": {
+              "revision": "absent",
+              "status": "absent"
+            }
+          },
+          "revision": "sha256:f268561472efd02b7e1280b8839982117d585b19e42b2397a02be3f939b8efec",
+          "surface": "default_preset"
+        }
+      },
+      "files": {
+        ".gitignore": {
+          "content": "*\n",
+          "mode": 384
+        },
+        "connections.lock": {
+          "content": "",
+          "mode": 384
+        },
+        "defaults.json": {
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "mode": 384
+        },
+        "defaults.json.cortex-backup-1800000000123456789": {
+          "content": "{}\n",
+          "mode": 384
+        },
+        "routing.json": {
+          "content": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\"\n          ]\n        },\n        \"opus\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ]\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"high\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\"\n          ],\n          \"preferred_when\": \"Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully.\"\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"gpt-6.1-terra\": \"standard\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": \"deep\"\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"testing\",\n            \"debugging\"\n          ]\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"tier_efforts\": {\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ]\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ]\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-sol\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    },\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"sonnet\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    }\n  ]\n}\n",
+          "mode": 384
+        },
+        "routing.json.cortex-backup-1800000000123456789": {
+          "content": "{}\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "name": "no-change-still-backs-up",
+      "initial": {
+        "routing.json": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\"\n          ]\n        },\n        \"opus\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ]\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"high\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\"\n          ],\n          \"preferred_when\": \"Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully.\"\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"gpt-6.1-terra\": \"standard\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": \"deep\"\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"testing\",\n            \"debugging\"\n          ]\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"tier_efforts\": {\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ]\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ]\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-sol\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    },\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"sonnet\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    }\n  ]\n}\n",
+        "defaults.json": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n"
+      },
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": true
+      },
+      "reply": {
+        "ok": true,
+        "result": {
+          "backups": {
+            "defaults": "$CONFIG/defaults.json.cortex-backup-1800000000123456789",
+            "routing": "$CONFIG/routing.json.cortex-backup-1800000000123456789"
+          },
+          "changed": false,
+          "files": {
+            "defaults": {
+              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "status": "existing"
+            },
+            "mcp_servers": {
+              "revision": "absent",
+              "status": "absent"
+            },
+            "routing": {
+              "revision": "sha256:ec27e3be01688fbbc2dc98c8a83ce8c43b61967e71b73aff5b34c6633100f4a5",
+              "status": "existing"
+            },
+            "routing_profiles": {
+              "revision": "absent",
+              "status": "absent"
+            }
+          },
+          "revision": "sha256:f268561472efd02b7e1280b8839982117d585b19e42b2397a02be3f939b8efec",
+          "surface": "default_preset"
+        }
+      },
+      "files": {
+        ".gitignore": {
+          "content": "*\n",
+          "mode": 384
+        },
+        "connections.lock": {
+          "content": "",
+          "mode": 384
+        },
+        "defaults.json": {
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "mode": 384
+        },
+        "defaults.json.cortex-backup-1800000000123456789": {
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "mode": 384
+        },
+        "routing.json": {
+          "content": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\"\n          ]\n        },\n        \"opus\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ]\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"high\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\"\n          ],\n          \"preferred_when\": \"Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully.\"\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"gpt-6.1-terra\": \"standard\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": \"deep\"\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"testing\",\n            \"debugging\"\n          ]\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"tier_efforts\": {\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ]\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ]\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-sol\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    },\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"sonnet\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    }\n  ]\n}\n",
+          "mode": 384
+        },
+        "routing.json.cortex-backup-1800000000123456789": {
+          "content": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\"\n          ]\n        },\n        \"opus\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ]\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"high\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\"\n          ],\n          \"preferred_when\": \"Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully.\"\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"gpt-6.1-terra\": \"standard\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": \"deep\"\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"testing\",\n            \"debugging\"\n          ]\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"tier_efforts\": {\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ]\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ]\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-sol\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    },\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"sonnet\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    }\n  ]\n}\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "name": "other-sections-untouched",
+      "initial": {
+        "mcp-servers.json": "[broken",
+        "routing-profiles.json": "null",
+        "connections.json": "{not-read"
+      },
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": true
+      },
+      "reply": {
+        "ok": true,
+        "result": {
+          "backups": {},
+          "changed": true,
+          "files": {
+            "defaults": {
+              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "status": "existing"
+            },
+            "mcp_servers": {
+              "revision": "sha256:af035063bb96e3848cd647faef081c579c0648bae24a80f9ae2a633935da83c2",
+              "status": "existing"
+            },
+            "routing": {
+              "revision": "sha256:ec27e3be01688fbbc2dc98c8a83ce8c43b61967e71b73aff5b34c6633100f4a5",
+              "status": "existing"
+            },
+            "routing_profiles": {
+              "revision": "sha256:74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+              "status": "existing"
+            }
+          },
+          "revision": "sha256:f268561472efd02b7e1280b8839982117d585b19e42b2397a02be3f939b8efec",
+          "surface": "default_preset"
+        }
+      },
+      "files": {
+        ".gitignore": {
+          "content": "*\n",
+          "mode": 384
+        },
+        "connections.json": {
+          "content": "{not-read",
+          "mode": 384
+        },
+        "connections.lock": {
+          "content": "",
+          "mode": 384
+        },
+        "defaults.json": {
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "mode": 384
+        },
+        "mcp-servers.json": {
+          "content": "[broken",
+          "mode": 384
+        },
+        "routing-profiles.json": {
+          "content": "null",
+          "mode": 384
+        },
+        "routing.json": {
+          "content": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\"\n          ]\n        },\n        \"opus\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ]\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"high\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\"\n          ],\n          \"preferred_when\": \"Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully.\"\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"gpt-6.1-terra\": \"standard\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": \"deep\"\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"testing\",\n            \"debugging\"\n          ]\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"tier_efforts\": {\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ]\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ]\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-sol\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    },\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"sonnet\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    }\n  ]\n}\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "name": "caller-revision-ignored",
+      "initial": {},
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": true,
+        "expected_revision": false
+      },
+      "reply": {
+        "ok": true,
+        "result": {
+          "backups": {},
+          "changed": true,
+          "files": {
+            "defaults": {
+              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "status": "existing"
+            },
+            "mcp_servers": {
+              "revision": "absent",
+              "status": "absent"
+            },
+            "routing": {
+              "revision": "sha256:ec27e3be01688fbbc2dc98c8a83ce8c43b61967e71b73aff5b34c6633100f4a5",
+              "status": "existing"
+            },
+            "routing_profiles": {
+              "revision": "absent",
+              "status": "absent"
+            }
+          },
+          "revision": "sha256:f268561472efd02b7e1280b8839982117d585b19e42b2397a02be3f939b8efec",
+          "surface": "default_preset"
+        }
+      },
+      "files": {
+        ".gitignore": {
+          "content": "*\n",
+          "mode": 384
+        },
+        "connections.lock": {
+          "content": "",
+          "mode": 384
+        },
+        "defaults.json": {
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "mode": 384
+        },
+        "routing.json": {
+          "content": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\"\n          ]\n        },\n        \"opus\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ]\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"high\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\"\n          ],\n          \"preferred_when\": \"Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully.\"\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"gpt-6.1-terra\": \"standard\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": \"deep\"\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"testing\",\n            \"debugging\"\n          ]\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"tier_efforts\": {\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ]\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ]\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-sol\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    },\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"sonnet\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    }\n  ]\n}\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "name": "caller-paths-ignored",
+      "initial": {},
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": true,
+        "configRoot": "/not-authorized",
+        "project": "/not-authorized"
+      },
+      "reply": {
+        "ok": true,
+        "result": {
+          "backups": {},
+          "changed": true,
+          "files": {
+            "defaults": {
+              "revision": "sha256:d13988754e5e7ae92b6af8ecb8983ca4519e364a3e181c71c272edf90acfb214",
+              "status": "existing"
+            },
+            "mcp_servers": {
+              "revision": "absent",
+              "status": "absent"
+            },
+            "routing": {
+              "revision": "sha256:ec27e3be01688fbbc2dc98c8a83ce8c43b61967e71b73aff5b34c6633100f4a5",
+              "status": "existing"
+            },
+            "routing_profiles": {
+              "revision": "absent",
+              "status": "absent"
+            }
+          },
+          "revision": "sha256:f268561472efd02b7e1280b8839982117d585b19e42b2397a02be3f939b8efec",
+          "surface": "default_preset"
+        }
+      },
+      "files": {
+        ".gitignore": {
+          "content": "*\n",
+          "mode": 384
+        },
+        "connections.lock": {
+          "content": "",
+          "mode": 384
+        },
+        "defaults.json": {
+          "content": "{\n  \"defaults\": {\n    \"coordinator\": {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"parameters\": {\n        \"thought_level\": \"medium\"\n      }\n    },\n    \"language\": \"ru\"\n  }\n}\n",
+          "mode": 384
+        },
+        "routing.json": {
+          "content": "{\n  \"model_policy_version\": 2,\n  \"deny\": [\n    \"opencode/*\"\n  ],\n  \"enabled\": {\n    \"claude-agent-acp\": [\n      \"opus\",\n      \"haiku\",\n      \"sonnet\"\n    ],\n    \"codex-acp\": [\n      \"gpt-6.2-sol\",\n      \"gpt-6.2-astra\",\n      \"gpt-6-luna\",\n      \"gpt-6.1-terra\"\n    ],\n    \"opencode\": []\n  },\n  \"providers\": [\n    \"claude-agent-acp\",\n    \"codex-acp\"\n  ],\n  \"models\": {\n    \"claude-agent-acp\": {\n      \"auto\": [\n        \"opus\",\n        \"fable\",\n        \"claude-sonnet-5\",\n        \"haiku\",\n        \"sonnet\"\n      ],\n      \"tiers\": {\n        \"claude-sonnet-5\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"fable\": \"flagship\",\n        \"haiku\": \"light\",\n        \"opus\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"sonnet\": [\n          \"deep\",\n          \"standard\"\n        ]\n      },\n      \"policy\": {\n        \"claude-sonnet-5\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"preferred_for\": [\n            \"implementation_frontend\",\n            \"investigation\",\n            \"review\",\n            \"analysis\",\n            \"operations\",\n            \"writing\",\n            \"debugging\",\n            \"testing\",\n            \"design\",\n            \"planning\",\n            \"implementation_backend\"\n          ]\n        },\n        \"fable\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"preferred_for\": [\n            \"design\"\n          ],\n          \"request_names\": [\n            \"fable\",\n            \"фейбл\",\n            \"фэйбл\"\n          ]\n        },\n        \"haiku\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\"\n          ]\n        },\n        \"opus\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"opus\",\n            \"опус\"\n          ]\n        },\n        \"sonnet\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"high\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"debugging\",\n            \"planning\",\n            \"analysis\",\n            \"review\",\n            \"testing\",\n            \"writing\"\n          ],\n          \"preferred_when\": \"Use this model normally for all selected work types except implementation. For implementation work, use this model only if the Codex engine is unavailable or has already attempted the task and failed to complete it successfully.\"\n        }\n      }\n    },\n    \"codex-acp\": {\n      \"auto\": [\n        \"gpt-6.2-sol\",\n        \"gpt-6.2-astra\",\n        \"gpt-6-luna\",\n        \"gpt-6.1-terra\"\n      ],\n      \"tiers\": {\n        \"gpt-6-luna\": [\n          \"standard\",\n          \"light\"\n        ],\n        \"gpt-6.1-terra\": \"standard\",\n        \"gpt-6.2-astra\": [\n          \"flagship\",\n          \"deep\"\n        ],\n        \"gpt-6.2-sol\": \"deep\"\n      },\n      \"policy\": {\n        \"gpt-6-luna\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"effort_ladder\": [\n            \"high\",\n            \"xhigh\",\n            \"max\"\n          ],\n          \"tier_efforts\": {\n            \"light\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            },\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"xhigh\"\n            }\n          },\n          \"preferred_for\": [\n            \"investigation\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"testing\",\n            \"debugging\"\n          ]\n        },\n        \"gpt-6.1-terra\": {\n          \"effort_floor\": \"high\",\n          \"max_effort\": \"max\",\n          \"tier_efforts\": {\n            \"standard\": {\n              \"max\": \"max\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"testing\",\n            \"debugging\",\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"operations\",\n            \"review\",\n            \"design\",\n            \"planning\",\n            \"analysis\"\n          ]\n        },\n        \"gpt-6.2-astra\": {\n          \"effort_floor\": \"low\",\n          \"max_effort\": \"high\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"high\",\n              \"min\": \"low\"\n            },\n            \"flagship\": {\n              \"max\": \"xhigh\",\n              \"min\": \"high\"\n            }\n          },\n          \"preferred_for\": [\n            \"design\",\n            \"planning\",\n            \"implementation_frontend_design\",\n            \"consultation\",\n            \"writing\"\n          ],\n          \"request_names\": [\n            \"astra\",\n            \"астр\"\n          ]\n        },\n        \"gpt-6.2-sol\": {\n          \"effort_floor\": \"medium\",\n          \"max_effort\": \"xhigh\",\n          \"tier_efforts\": {\n            \"deep\": {\n              \"max\": \"xhigh\",\n              \"min\": \"medium\"\n            }\n          },\n          \"preferred_for\": [\n            \"implementation_backend\",\n            \"implementation_frontend\",\n            \"planning\",\n            \"review\",\n            \"operations\",\n            \"analysis\",\n            \"writing\",\n            \"debugging\",\n            \"testing\"\n          ]\n        }\n      }\n    }\n  },\n  \"quota_windows\": {\n    \"claude-agent-acp\": [\n      {\n        \"models\": [\n          \"opus\"\n        ],\n        \"window\": \"seven_day_opus\"\n      },\n      {\n        \"models\": [\n          \"sonnet\",\n          \"claude-sonnet-5\"\n        ],\n        \"window\": \"seven_day_sonnet\"\n      },\n      {\n        \"models\": [\n          \"fable\"\n        ],\n        \"window\": \"seven_day_fable\"\n      },\n      {\n        \"models\": [\n          \"haiku\"\n        ],\n        \"window\": \"seven_day_haiku\"\n      }\n    ]\n  },\n  \"coordinator_models\": [\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"opus\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-astra\",\n      \"tiers\": {\n        \"flagship\": {\n          \"min\": \"low\",\n          \"max\": \"xhigh\"\n        }\n      }\n    },\n    {\n      \"engine\": \"codex-acp\",\n      \"model\": \"gpt-6.2-sol\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    },\n    {\n      \"engine\": \"claude-agent-acp\",\n      \"model\": \"sonnet\",\n      \"tiers\": {\n        \"deep\": {\n          \"min\": \"high\",\n          \"max\": \"xhigh\"\n        },\n        \"standard\": {\n          \"min\": \"medium\",\n          \"max\": \"high\"\n        },\n        \"light\": {\n          \"min\": \"medium\",\n          \"max\": \"medium\"\n        }\n      }\n    }\n  ]\n}\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "name": "conflicting-ignore",
+      "initial": {
+        ".gitignore": "keep\n"
+      },
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": true
+      },
+      "reply": {
+        "code": "unsafe_storage",
+        "message": "$CONFIG/.gitignore already exists with unexpected content; refusing to overwrite it (it must contain exactly '*').",
+        "ok": false
+      },
+      "files": {
+        ".gitignore": {
+          "content": "keep\n",
+          "mode": 384
+        }
+      }
+    },
+    {
+      "name": "confirmation-False",
+      "initial": {},
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": false
+      },
+      "reply": {
+        "code": "confirmation_required",
+        "message": "Send confirm: true to replace both user preset files.",
+        "ok": false
+      },
+      "files": {}
+    },
+    {
+      "name": "confirmation-None",
+      "initial": {},
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": null
+      },
+      "reply": {
+        "code": "confirmation_required",
+        "message": "Send confirm: true to replace both user preset files.",
+        "ok": false
+      },
+      "files": {}
+    },
+    {
+      "name": "confirmation-1",
+      "initial": {},
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": 1
+      },
+      "reply": {
+        "code": "confirmation_required",
+        "message": "Send confirm: true to replace both user preset files.",
+        "ok": false
+      },
+      "files": {}
+    },
+    {
+      "name": "confirmation-'true'",
+      "initial": {},
+      "params": {
+        "action": "reset_default_preset",
+        "confirm": "true"
+      },
+      "reply": {
+        "code": "confirmation_required",
+        "message": "Send confirm: true to replace both user preset files.",
+        "ok": false
+      },
+      "files": {}
+    },
+    {
+      "name": "missing-confirm",
+      "initial": {},
+      "params": {
+        "action": "reset_default_preset"
+      },
+      "reply": {
+        "code": "confirmation_required",
+        "message": "Send confirm: true to replace both user preset files.",
+        "ok": false
+      },
+      "files": {}
+    }
+  ]
+}

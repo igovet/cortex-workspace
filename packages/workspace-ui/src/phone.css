@@ -1,0 +1,296 @@
+/* Phone rules are shell-scoped; the drawer styles also apply to the narrow desktop/web layout.
+   Phone sizes: buttons 40 px; icon buttons, rows, menu items, and inputs 44 px. */
+
+/* The page is as tall as what the on-screen keyboard leaves (--ws-vh from visualViewport), inside the system bars. */
+html[data-shell="phone"] { --phone-drawer-width: min(360px, 85%); --titlebar-h: 56px; --ctl-h: 40px; --ctl-h-dlg: 40px; --toolbar-h: 52px; --toolbar-h-sm: 44px; --bar-h: 56px; --bar-h-dlg: 60px; --bar-h-card: 48px; --section-h: 40px; --strip-min: 44px; }
+/* The phone's type scale: smaller than the desktop's, since the screen is read at arm's length and the shell applies the system font size
+   itself (the WebView's text zoom, set by the app). Line heights are tighter for lists. */
+html[data-shell="phone"] { --t-cap: 11.5px; --t-sec: 13px; --t-ui: 14px; --t-content: 15px; --t-reading: 15px; --t-row-title: 15px; --t-detail: 13px; --t-subheading: 18.5px; --t-page-title: 22px; --lh-ui: 1.4; --lh-prose: 1.5; --gutter: 16px; -webkit-tap-highlight-color: transparent; }
+/* The phone scale in effect sizes (the shell's text zoom is 1.07 at the default system font size): page title 24, section 20, body and row title 16, secondary 14, caption 12. */
+html[data-shell="phone"], html[data-shell="phone"] body { height: var(--ws-vh, 100%); }
+html[data-shell="phone"] body { padding: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left); box-sizing: border-box; overscroll-behavior: none; }
+html[data-shell="phone"] #root { height: 100%; }
+
+/* A finger scrolls the content itself, so no scrollbar is drawn and none takes room. The lists and pages were laid out with
+   that strip as part of their right margin, and an engine may or may not keep an unpainted strip, so each gets that margin
+   back as plain padding: the same space on both sides, whatever the engine does with scrollbars. */
+html[data-shell="phone"], html[data-shell="phone"] * { scrollbar-width: none; scrollbar-gutter: auto; }
+html[data-shell="phone"] ::-webkit-scrollbar { display: none; width: 0; height: 0; }
+html[data-shell="phone"] :is(.sb-scroll, .col-b, .wlist, .flist, .tree, .gscroll) { padding-right: 8px !important; }
+html[data-shell="phone"] :is(.home, .page, .create, .ready, .set-main, .launch) { padding-inline: 16px; margin-right: 0; }
+html[data-shell="phone"] :is(.d-scroll, .sp-scroll, .cf-scroll) { padding-right: 11px; }
+
+/* Title band: menu, optional Back, the title, and the primary action. No tabs, window buttons or drag region. */
+html[data-shell="phone"] .ws-phonebar { gap: 4px; padding: 0 8px 0 4px; -webkit-app-region: no-drag; }
+html[data-shell="phone"] .ws-phonebar-t { flex: 1 1 auto; min-width: 0; padding-left: 4px; font-size: 16px; font-weight: 500; }
+html[data-shell="phone"] .ws-phonebar-a { display: flex; align-items: center; gap: 4px; flex: none; }
+.ws-phonebar-t .work-phone-attention { color: var(--accent); }
+html[data-shell="phone"] .workspace { grid-template-columns: minmax(0, 1fr); }
+html[data-shell="phone"] .workspace > .sidebar { display: none; }
+
+/* Shared narrow navigation. The drawer's progress `--dp` (0 shut, 1 open) comes from its state (`data-state`) or, while a finger drags it,
+   from drawer-gesture.ts as an inline value; the panel's translation and the scrim's opacity are both derived from it, so a drag, a tap
+   and Back all move the same two properties (transform and opacity). A strip of backdrop stays tappable even on a phone. */
+.ws-drawer-layer { position: fixed; inset: 0; z-index: 40; --dp: 0; }
+.ws-drawer-layer[data-state="open"] { --dp: 1; }
+.ws-drawer-layer > .ws-scrim { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--scrim, rgba(0, 0, 0, .5)); opacity: var(--dp); }
+.ws-drawer-layer > .ws-drawer { position: absolute; inset: 0 auto 0 0; width: min(360px, 85%); display: flex; flex-direction: column; box-sizing: border-box; padding: var(--inset-top) 0 var(--inset-bottom) var(--inset-left); background: var(--bg-sidebar); border-radius: 0 16px 16px 0; box-shadow: var(--elev-3); transform: translateX(calc((var(--dp) - 1) * 100%)); will-change: transform; overscroll-behavior: contain; }
+.ws-drawer-layer[data-state="closed"]:not([data-dragging]) > .ws-drawer { box-shadow: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .ws-drawer-layer > .ws-drawer { transition: transform var(--motion-slow) var(--ease-emph-out), box-shadow var(--motion-slow) var(--ease-emph-out); }
+  .ws-drawer-layer > .ws-scrim { transition: opacity var(--motion-slow) var(--ease-emph-out); }
+  /* A shut drawer leaves a little faster than it comes, and without the lift of an opening one. */
+  .ws-drawer-layer[data-state="closed"] > .ws-drawer { transition-duration: var(--motion-base); transition-timing-function: var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15)); }
+  .ws-drawer-layer[data-state="closed"] > .ws-scrim { transition-duration: var(--motion-base); transition-timing-function: var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15)); }
+  /* Under a finger there is no easing at all: the panel is where the finger put it. */
+  .ws-drawer-layer[data-dragging] > :is(.ws-drawer, .ws-scrim) { transition: none; }
+}
+.ws-drawer-h { display: flex; align-items: center; gap: 4px; flex: none; box-sizing: border-box; height: var(--titlebar-h); padding: 0 8px 0 4px; border-bottom: 1px solid var(--line); }
+.ws-drawer .sb-scroll { overflow-x: hidden; }
+.ws-drawer .ws-resize { display: none; }
+.ws-drawer-layer > .ws-drawer > .sidebar { flex: 1 1 auto; display: flex; width: 100%; border-right: 0; }
+html[data-shell="phone"] .ws-machine-m { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; height: 100%; padding: 0 8px 0 4px; text-align: left; color: var(--fg); }
+html[data-shell="phone"] .ws-machine-m-t { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; line-height: 18px; }
+
+/* Touch sizes. */
+html[data-shell="phone"] .btn { height: 40px; padding: 0 14px; font-size: 14px; }
+html[data-shell="phone"] .btn-sm { height: 32px; padding: 0 12px; font-size: 13px; }
+html[data-shell="phone"] .btn-lg { height: 44px; }
+html[data-shell="phone"] .ib { width: 44px; height: 44px; }
+html[data-shell="phone"] .ib .i { width: 20px; height: 20px; }
+html[data-shell="phone"] .nav, html[data-shell="phone"] .snav { height: 44px; font-size: 15px; gap: 12px; }
+html[data-shell="phone"] .proj { height: 44px; font-size: 15px; }
+html[data-shell="phone"] .proj-wrap { grid-template-columns: minmax(0, 1fr) 44px; }
+html[data-shell="phone"] .proj-x { width: 44px; height: 44px; }
+html[data-shell="phone"] .task-row { height: 40px; font-size: 14px; }
+/* The unseen-change mark grows with the phone's type, so it still reads at arm's length. */
+html[data-shell="phone"] .sb-new { width: 8px; height: 8px; }
+html[data-shell="phone"] .inp, html[data-shell="phone"] select { height: 44px; font-size: 15px; }
+html[data-shell="phone"] textarea { font-size: 15px; }
+html[data-shell="phone"] .mi { min-height: 48px; font-size: 15px; gap: 14px; }
+/* Every menu icon is one size and one place, whatever size its caller drew it at. */
+html[data-shell="phone"] .mi > .i { width: 20px; height: 20px; flex: none; }
+html[data-shell="phone"] .seg > * { height: 36px; padding: 0 12px; font-size: 14px; }
+html[data-shell="phone"] .opt { min-height: 48px; }
+html[data-shell="phone"] .srow, html[data-shell="phone"] .need3, html[data-shell="phone"] .prow { min-height: 48px; }
+html[data-shell="phone"] .sb-foot { height: 52px; }
+html[data-shell="phone"] .sb-usage { min-height: 40px; }
+html[data-shell="phone"] .sb-h { height: 40px; }
+
+/* ---- Phone sheets ---------------------------------------------------------------------------------------------------------------
+   Menus, pickers, dialogs and panels that would not fit become one kind of bottom sheet: a handle, a shadow, a scrim that fades with
+   the drag, a slide in and out, and a finger-following drag (sheet-gesture.ts writes --sheet-dy, --sheet-rest, --sheet-progress and
+   --sheet-kb; only transform and opacity move). The same sheets stand in a narrow browser window (html[data-sheet-ui]).
+   A menu is a sheet across the bottom, edge to edge. The desktop nudge that keeps a menu inside the window (a translate) would
+   push such a sheet sideways off the screen, so it is switched off here. */
+html:is([data-shell="phone"], [data-sheet-ui]) {
+  --sheet-shadow: 0 -8px 24px rgba(0, 0, 0, .35);
+  /* A sheet dragged above its place (or sprung past it) would lift off the screen's bottom edge. A copy of its own fill, drawn
+     below it as a shadow (which its own overflow never clips), keeps that edge closed whatever the drag or the spring does. */
+  --sheet-fill-shadow: 0 240px 0 240px var(--sheet-fill, var(--bg-raised));
+}
+html[data-theme="light"]:is([data-shell="phone"], [data-sheet-ui]) { --sheet-shadow: 0 -8px 24px rgba(30, 29, 26, .14); }
+html:is([data-shell="phone"], [data-sheet-ui]) [popover]:popover-open { position: fixed; inset: auto 0 var(--sheet-kb, 0px) 0 !important; translate: none !important; width: auto !important; max-width: none !important; max-height: min(70vh, calc(var(--ws-vh, 100dvh) - var(--sheet-kb, 0px) - 24px)); margin: 0; padding-bottom: calc(8px + var(--inset-bottom)); border-radius: 20px 20px 0 0; overflow-y: auto; overscroll-behavior: contain; box-shadow: var(--sheet-shadow), var(--sheet-fill-shadow); transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); }
+html:is([data-shell="phone"], [data-sheet-ui]) dialog.dlg {
+  box-sizing: border-box;
+  width: calc(100% - var(--inset-left) - var(--inset-right));
+  max-width: none;
+  max-height: calc(var(--ws-vh, 100dvh) - var(--inset-top) - var(--inset-bottom) - var(--sheet-kb, 0px) - 24px);
+  margin: auto var(--inset-right) var(--sheet-kb, 0px) var(--inset-left);
+  padding-bottom: var(--inset-bottom);
+  border-radius: 20px 20px 0 0;
+  box-shadow: var(--sheet-shadow), var(--sheet-fill-shadow);
+}
+html:is([data-shell="phone"], [data-sheet-ui]) dialog.dlg[open] { transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); }
+/* The drag handle: a 36 x 4 bar with a 22 px grab zone, drawn above the first row and never scrolling away. */
+html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open])::before,
+.ph-sheet::before, .sidechat-sheet::before { content: ""; display: block; flex: none; position: sticky; top: 0; z-index: 1; width: 32px; height: 4px; margin: 8px auto 8px; border-radius: 2px; background: var(--line-strong); }
+.ph-sheet, .sidechat-sheet { --sheet-fill: var(--bg-canvas); transform: translateY(calc(var(--sheet-rest, 0px) + var(--sheet-dy, 0px))); box-shadow: var(--sheet-shadow, 0 -8px 24px rgba(0, 0, 0, .35)), var(--sheet-fill-shadow, 0 240px 0 240px var(--bg-canvas)); overscroll-behavior: contain; }
+.sidechat-sheet { --sheet-fill: var(--bg-raised); }
+.ph-sheet:focus, .sidechat-sheet:focus { outline: none; }
+.ph-sheet-layer .ws-scrim, .sidechat-sheet-scrim { opacity: calc(1 - var(--sheet-progress, 0)); }
+@media (prefers-reduced-motion: no-preference) {
+  /* Closed is below the screen, open is at rest: the open sheet starts from the closed place (@starting-style) and the leave slides back to it. A
+     browser without discrete transitions keeps the plain transform transition (the first declaration) and shows or hides at once. */
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg) {
+    transform: translateY(100%);
+    transition: transform var(--motion-base, 200ms) var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15));
+    transition: transform var(--motion-base, 200ms) var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15)), overlay var(--motion-base, 200ms) allow-discrete, display var(--motion-base, 200ms) allow-discrete;
+  }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open]) {
+    transition: transform var(--motion-slow, 280ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1));
+    transition: transform var(--motion-slow, 280ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)), overlay var(--motion-slow, 280ms) allow-discrete, display var(--motion-slow, 280ms) allow-discrete;
+  }
+  @starting-style {
+    html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open]) { transform: translateY(100%); }
+  }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)[data-sheet-dragging] { transition: none; }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)[data-sheet-leaving] { transition: transform var(--motion-base, 200ms) var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15)); }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)::backdrop {
+    opacity: calc(1 - var(--sheet-progress, 0));
+    transition: opacity var(--motion-base, 200ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)), overlay var(--motion-base, 200ms) allow-discrete, display var(--motion-base, 200ms) allow-discrete;
+  }
+  html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)[data-sheet-dragging]::backdrop { transition: none; }
+  @starting-style {
+    html:is([data-shell="phone"], [data-sheet-ui]) :is([popover]:popover-open, dialog.dlg[open])::backdrop { opacity: 0; }
+  }
+  /* Panels that exist only while open come in by keyframes: their leave is the gesture's slide (a swipe, a scrim tap, Escape). */
+  .ph-sheet, .sidechat-sheet { transition: transform var(--motion-slow, 280ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)); animation: cw-sheet-in var(--motion-slow, 280ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)); }
+  .ph-sheet[data-sheet-dragging], .sidechat-sheet[data-sheet-dragging] { transition: none; }
+  .ph-sheet[data-sheet-leaving], .sidechat-sheet[data-sheet-leaving] { transition: transform var(--motion-base, 200ms) var(--ease-emph-in, cubic-bezier(.3, 0, .8, .15)); }
+  .ph-sheet-layer .ws-scrim, .sidechat-sheet-scrim { animation: cw-sheet-fade var(--motion-base, 200ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)); transition: opacity var(--motion-base, 200ms) var(--ease-emph-out, cubic-bezier(.05, .7, .1, 1)); }
+  .ph-sheet-layer .ws-scrim:has(+ [data-sheet-dragging]), .sidechat-sheet-scrim:has(+ [data-sheet-dragging]) { transition: none; }
+}
+html:is([data-shell="phone"], [data-sheet-ui]) .ws-worker-pop .wp-h { top: 22px; }
+@keyframes cw-sheet-in { from { transform: translateY(100%); } }
+@keyframes cw-sheet-fade { from { opacity: 0; } }
+/* The scrim is the engine's backdrop for a menu or dialog; a panel's own scrim button above and the hit target below carry no colour. */
+html:is([data-shell="phone"], [data-sheet-ui]) :is([popover], dialog.dlg)::backdrop { background: var(--scrim); }
+
+/* The connection band under the title band. */
+html[data-shell="phone"] .ws-phone-conn { min-height: 44px; }
+
+/* The phone app's own root adds no box: the workspace inside it is laid out by the page grid (#root), as on the desktop. */
+.ph-app { display: contents; }
+/* The phone's own screens: first run, pairing, machines and the phone's settings. */
+.ph-screen { position: fixed; inset: 0; z-index: 30; display: flex; flex-direction: column; height: var(--ws-vh, 100%); padding: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left); box-sizing: border-box; background: var(--bg-canvas); color: var(--fg); }
+.ph-bar { display: flex; align-items: center; gap: 4px; flex: none; box-sizing: border-box; height: 56px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--line); }
+.ph-bar-t { flex: 1 1 auto; min-width: 0; padding-left: 4px; font-size: 16px; font-weight: 500; }
+.ph-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 14px; padding: 20px 16px; }
+.ph-body.center { justify-content: center; }
+.ph-body h1 { font-size: 22px; line-height: 28px; font-weight: 600; }
+.ph-foot { flex: none; display: flex; flex-direction: column; gap: 10px; padding: 12px 16px 16px; }
+.ph-foot .btn, .ph-wide { width: 100%; height: 48px; font-size: 15px; }
+.ph-steps { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.ph-steps li { display: flex; gap: 10px; align-items: flex-start; }
+.ph-steps .n { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 22px; height: 22px; border: 1px solid var(--line-strong); border-radius: 50%; font-size: 12px; color: var(--fg-2); }
+.ph-fpr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+.ph-fpr > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-ctl); }
+.ph-fpr code { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ph-field { display: flex; flex-direction: column; gap: 6px; }
+.ph-field .inp { width: 100%; height: 44px; font-size: 15px; box-sizing: border-box; }
+.ph-group { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.ph-row { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 6px 12px; border-bottom: 1px solid var(--line); text-align: left; color: var(--fg); width: 100%; box-sizing: border-box; }
+.ph-row:last-child { border-bottom: 0; }
+.ph-row-t { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; line-height: 18px; }
+.ph-row-v { flex: none; }
+.ph-h { display: flex; align-items: center; justify-content: space-between; height: 32px; font-size: var(--t-cap); color: var(--fg-3); }
+.ph-sheet-layer { position: fixed; inset: 0; z-index: 45; }
+.ph-sheet-layer .ws-scrim { position: absolute; inset: 0; width: 100%; height: 100%; background: var(--scrim, rgba(0, 0, 0, .32)); }
+.ph-sheet { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 4px; max-height: 80%; overflow-y: auto; padding: 8px 0 calc(16px + var(--inset-bottom)); border-radius: 20px 20px 0 0; background: var(--bg-canvas); }
+.ph-sheet .ph-row { border-bottom: 0; padding: 6px 16px; }
+.ph-sheet .ph-row[aria-current="true"] { background: var(--bg-selected); }
+.ph-sheet .ph-foot { padding-bottom: 0; }
+.ph-note { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: var(--r-ctl); background: var(--bg-input); font-size: 13px; line-height: 18px; color: var(--fg-2); }
+.ph-err { color: var(--danger); font-size: 13px; line-height: 18px; }
+.ph-logo { width: 48px; height: 48px; }
+.ph-edit { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.ph-edit .inp { flex: 1 1 auto; min-width: 0; height: 44px; font-size: 15px; }
+
+/* The composer bar is one row. Model, effort, settings, attach and voice scroll sideways under a fading edge that says there is
+   more; Queue and the plane never scroll and always stand at the right. */
+html[data-shell="phone"] .mc .c-bar { flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain; padding-right: 0; }
+/* The route is as wide as its choices, read whole: it is not sized by a container here, so no choice folds to its icon. */
+html[data-shell="phone"] .mc .c-bar > .c-route { order: -1; flex: 0 0 auto; flex-wrap: nowrap; container-type: normal; }
+html[data-shell="phone"] .mc .c-bar > .c-route > .sel { flex: none; max-width: none; }
+html[data-shell="phone"] .mc .c-bar > .mc-tools { flex: none; }
+html[data-shell="phone"] .mc .c-bar > .c-end { position: sticky; right: 0; z-index: 1; flex: none; flex-wrap: nowrap; margin-inline-start: auto; padding: 0 12px 0 4px; background: var(--mc-bg, var(--bg-raised)); }
+html[data-shell="phone"] .mc .c-bar > .c-end::before { content: ""; position: absolute; top: 0; bottom: 0; right: 100%; width: 28px; pointer-events: none; background: linear-gradient(to right, transparent, var(--mc-bg, var(--bg-raised))); }
+/* The menu section head holds a phone-size button: it is as tall as that button, never cutting it. */
+html[data-shell="phone"] .ws-drawer .sb-h { height: auto; min-height: 44px; padding-top: 0; padding-bottom: 0; }
+
+/* Phone-owned pages use the same quiet, flat surfaces as the workspace. */
+.ph-bar { background: var(--bg-canvas); }
+.ph-bar-t { font-weight: 600; }
+.ph-body { gap: 16px; padding: 24px 20px; }
+.ph-body h1 { margin: 0; font-family: var(--font); font-size: 26px; line-height: 1.2; font-weight: 600; letter-spacing: -.02em; }
+.ph-body p { line-height: 1.5; }
+.ph-body.center { gap: 20px; }
+.ph-foot { padding: 12px 20px 20px; }
+.ph-steps { gap: 16px; margin-top: 8px; }
+.ph-steps li { gap: 12px; line-height: 1.45; }
+.ph-steps .n { border-color: var(--line); background: var(--bg-input); }
+.ph-group { border-radius: 8px; }
+.ph-row { min-height: 56px; padding: 10px 14px; }
+.ph-row > .i { color: var(--fg-3); }
+.ph-row-t { gap: 3px; }
+.ph-h { height: auto; min-height: 24px; font-size: 12px; font-weight: 600; letter-spacing: .03em; }
+.ph-h + .ph-group { margin-top: -8px; }
+.ph-note { border: 1px solid var(--line); background: var(--bg-input); }
+.ph-sheet { border: 1px solid var(--line); border-bottom: 0; }
+.ph-fpr > div { background: var(--bg-input); }
+/* Pairing can be the first screen, before a machine workspace sets data-shell. */
+.ph-screen .ib { width: 44px; height: 44px; }
+.ph-screen .ib .i { width: 20px; height: 20px; }
+.ph-screen .btn { min-height: 40px; font-size: 14px; }
+.ph-screen .ph-foot .btn, .ph-screen .ph-wide { min-height: 48px; font-size: 15px; }
+
+[data-compact-web] .ws-phonebar { gap: 4px; padding: 0 8px 0 4px; }
+[data-compact-web] .ws-phonebar-t { flex: 1 1 auto; min-width: 0; padding-inline-start: 4px; font-size: 16px; }
+[data-compact-web] .ws-phonebar-a { display: flex; align-items: center; gap: 4px; flex: none; }
+[data-compact-web] .ws-phonebar .ib { min-width: 44px; min-height: 44px; }
+.compact-web-actions {
+  width: min(320px, calc(100vw - 20px));
+  max-height: min(75dvh, 590px);
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-ctl);
+  color: var(--fg);
+  background: var(--bg-raised);
+}
+.compact-web-actions::backdrop { background: transparent; }
+.compact-tab-row { display: flex; gap: 4px; }
+.compact-tab-row .compact-tab-name { justify-content: flex-start; flex: 1; min-width: 0; }
+.compact-tab-row [aria-current="page"] { background: var(--bg-selected); }
+.compact-tab-list > .btn { margin-block-start: 4px; }
+.compact-web-actions :is(.btn, .ib) { min-height: 36px; }
+.compact-web-commands { margin-block-start: 8px; padding-block-start: 8px; border-block-start: 1px solid var(--line); display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+/* The phone browses a checkout one pane at a time, in both project Code and the task drawer. */
+html[data-shell="phone"] .code-body {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+}
+html[data-shell="phone"] .code-body > :is(.side-pane, .ed) { flex: 1; border: 0; }
+html[data-shell="phone"] .code-body[data-file-open] > .side-pane,
+html[data-shell="phone"] .code-body:not([data-file-open]) > .ed { display: none; }
+html[data-shell="phone"] .work-dock-content > .task-panel:has(> .code-body) { min-height: 0; }
+html[data-shell="phone"] .code-body .etabs { height: auto; min-height: 44px; flex-wrap: wrap; padding: 0; }
+html[data-shell="phone"] .code-body .etab-tools { flex: 1 0 100%; padding: 4px 8px; }
+
+[data-sheet-scrim] { position: fixed; inset: 0; z-index: 2147483647; background: transparent; touch-action: none; }
+.sidechat-sheet-scrim { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 43; border: 0; background: var(--scrim); }
+
+/* Title band actions sit on the 16 px gutter and are no taller than the icon buttons beside them; on a project page "New task" is its icon,
+   which leaves the title its room. */
+html[data-shell="phone"] .ws-phonebar-a .btn { height: 36px; padding-inline: 12px; margin-inline-end: 4px; }
+html[data-shell="phone"] .ws-phonebar-a .btn[aria-label="New task"]:not(.board-queue-new) { width: 40px; padding: 0; justify-content: center; }
+html[data-shell="phone"] .ws-phonebar-a .btn[aria-label="New task"]:not(.board-queue-new) > span { display: none; }
+/* One indent per level in the menu: project, then its sprints and tasks, then a sprint's tasks (12 px apart on the same axis). */
+html[data-shell="phone"] .sidebar-e .nav.sub, html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row { padding-inline-start: 36px; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row.in-sprint { padding-inline-start: 48px; }
+/* The "Latest" pill floats at the right above the composer with a shadow, so it never sits over the start of a line it would hide. */
+html[data-shell="phone"] .dock > .pill-band { justify-content: flex-end; }
+html[data-shell="phone"] .pill-band > .new-pill { box-shadow: var(--elev-2); height: 32px; padding-inline: 12px; }
+
+/* Press ripple (ripple.ts): an overlay clipped to the pressed row or button, holding one circle that grows from the finger while
+   it fades. Transform and opacity only; the pressed element's own box is never touched. */
+.ws-ripple-host { position: fixed; z-index: 60; overflow: hidden; pointer-events: none; contain: strict; }
+.ws-ripple { position: absolute; border-radius: 50%; background: var(--fg); opacity: 0; transform: scale(.1); animation: ws-ripple 420ms var(--ease-out) forwards; will-change: transform, opacity; }
+@keyframes ws-ripple { 0% { transform: scale(.1); opacity: .16; } 70% { opacity: .1; } 100% { transform: scale(1); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .ws-ripple-host { display: none; } }
+
+/* The menu's rows share one height whatever they carry (a branch line, a question marker, a sprint's counter): projects, sprints
+   and tasks are 52 px, so the list keeps one rhythm and the row actions line up down the right edge. */
+html[data-shell="phone"] .ws-drawer .sidebar-e :is(.proj, .nav.sub, .task-row.all, .task-row-actions > .task-row) { box-sizing: border-box; height: 52px; min-height: 52px; padding-block: 0; }
+html[data-shell="phone"] .ws-drawer .sidebar-e .task-row-actions > .ib { height: 52px; }
+html[data-shell="phone"] .ws-drawer .sidebar-e .task-row:has(> .sb-row-title > .task-branch) { align-content: center; }
+
+/* Every settings screen of the phone wears one band: the app's own list and pages (.ph-bar) and the machine's pages (.ws-phonebar)
+   share height, inset, button size and a 16 px / 600 title, whichever side of the app they belong to. */
+html[data-shell="phone"] :is(.ph-bar, .ws-phonebar) { box-sizing: border-box; height: 56px; padding: 0 8px 0 4px; gap: 4px; }
+html[data-shell="phone"] :is(.ph-bar > .ib, .ws-phonebar .ib) { width: 44px; height: 44px; }
+html[data-shell="phone"] .ph-bar-t, html[data-shell="phone"] .ws-phonebar-t { padding-left: 4px; font-size: 16px; font-weight: 600; line-height: 24px; }

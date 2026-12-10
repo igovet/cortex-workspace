@@ -1,3 +1,110 @@
+# Decisions
+
+> Historical record. Module, test and script paths in this page that name `.py` files, `src/`, `tests/test_*.py` or the former Python scripts refer to the former Python runtime, which was removed on 2026-11-16; they are kept as dated history, no longer exist in the checkout and are not current commands. The behavior statements are unverified against the Rust runtime unless a Rust source path is given.
+## 2026-11-25 The original goal decides completion
+
+The owner approved making the task's goal, not only the stage a plan reached, the
+completion criterion. A plan names the goal's outcomes (`plan.outcomes`, each delivered
+by a task or deferred with its reason, kept through replans and steering); the reviewer
+judges the work against the verbatim goal, the owner's messages and those outcomes
+(`goal_coverage`), and an approved stage that misses one returns to the coordinator
+without verification. Workers report `objective_status`; a partial objective is only a
+dead-end failure. A synthesis or answer reports every outcome, one not done is refused
+(`completion_goal_not_met`, also in `complete_tx`), and `not_verified` holds only real
+check gaps (`not_verified_not_a_check`). An INCOMPLETE review never reaches
+verification: findings, cross-cutting ones included, are fixed; unreachable parts get
+one narrowed follow-up review, then the owner decides whether to close them as is, and
+only that decision lets the review bind like an approval. Plans accepted before this
+change keep working; the coordinator supplies their outcomes at its next plan or final
+result. See [the original goal decides completion](../features/task-lifecycle/index.md#the-original-goal-decides-completion)
+(`crates/cortex-core/src/lifecycle/plan.rs`, `reconciliation.rs`, `review.rs`, `completion.rs`).
+
+## 2026-11-23 Rule files are edited with the runtime's approval
+
+The owner decided that project rule files (`AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`,
+`GEMINI.md`, `.agents/`, `.claude/`, `docs/project/verification.md`) carry no default write
+protection: the owner must not be asked to permit an edit the work needs. The runtime approves
+it like any other project file (`lifecycle::steering::rule_file_protections` is empty); only an
+explicit owner `deny-write:` protects a path, and `allow-write:` in a message or an answer lifts
+it. This replaces the default protection recorded earlier.
+
+## 2026-11-18 Queued messages are sent by the service; denials can be lifted; delivery is confirmed
+
+The owner decided four follow-ups to the entry below. A desktop Queue message for a
+working task is sent by the Workspace service (window open or closed) at the next
+boundary of the coordinator's work, in queue order; it stays editable, movable and
+removable until the service takes it (`sending`, then `message_taken` on change);
+Send now still records it at once. A message to a task whose worker asked the owner a
+question is a boundary message too: the question stays open and answerable, and only
+a question of the coordinator itself keeps the restart delivery. The owner lifts their
+own `deny-write` denial with `allow-write: <path>` or with Remove on the task's Write
+denials list; a lift removes exactly that recorded path and grants nothing else. The
+desktop lists the denials in force and shows each owner message as taken from the
+queue, waiting for the coordinator's next step, or delivered with its time, from
+runtime facts read on the task's events.
+
+A message was recorded delivered when it was handed to a coordinator turn, so a
+service death before the engine's reply left it only in the capsule. It is now
+`STEERING_HANDED` at the hand-over and `STEERING_DELIVERED` once the engine's reply to
+the coordinator's prompt (`NATIVE_TURN_SETTLED`) is observed; an unconfirmed message
+is handed to the next coordinator turn again, marked repeated. Every message reaches at
+least one answered coordinator prompt and is recorded delivered once; it can reach the
+engine twice only when the engine received a prompt whose reply the service never saw.
+
+## 2026-11-17 An owner message never discards running work; deny-write is recorded again
+
+The former Python runtime queued an owner message (`policy.steer`) and applied it at
+the next planning boundary (`policy.apply_pending_steering`) while workers, review
+and verification kept running. The Rust desktop path
+(`admit_input` in `crates/cortex-core/src/workspace_control.rs`) instead recorded the
+message and then called `domain::interrupt_tx`, which cancelled every running node,
+wait and channel and moved the task to RECOVERING: any message to a working task
+discarded in-flight worker work, review or verification. The same admission wrote
+the steering payload as text, request and attachments only, so the denial readers
+(scheduler access policy, plan admission, scope requests, project writes and
+commands) never saw an owner `deny-write:` path.
+
+The owner decided that a message must not discard running work. A message to a
+working task (planning, a plan not yet started, execution, review, verification,
+reconciliation, with nothing open for the owner) is recorded with
+`"delivery":"boundary"` and interrupts nothing; `lifecycle::steering`
+(`crates/cortex-core/src/lifecycle/steering.rs`) applies it at the next boundary of
+the coordinator's work (`STEERING_APPLIED`, Python's event) and hands it to exactly
+one coordinator turn (`STEERING_DELIVERED`), in order, across restarts. The native
+host runs one coordinator turn at a time and never beside running workers, so a
+message sent while workers run reaches the coordinator when the runtime next runs
+it (normally reconciliation after verification). Stopping work stays an explicit
+owner action. A message to a task that waits for the owner, is held, paused or
+finished keeps the previous restart delivery. The desktop's Queue holds a message
+in the machine's queue until the owner sends it; that is unchanged.
+
+`deny-write:` parsing is Python's `parse_denials` (explicit directive, quoted or
+bare, wildcards skipped, normalized path parts, a path outside the project or a
+private path refuses the message with `gateway_path_denied`). The paths are stored
+in the steering event's `deny_write` field, the shape the readers already expected.
+Python's `denied_paths` counted a denial only once its message was applied at the
+boundary; by owner decision a denial now applies at once to every write not yet
+made, including later writes of workers already running. Python offered no way to
+lift a denial; on 2026-11-18 the owner decided to add one: `allow-write: <path>` in a
+message, or Remove on the task's Write denials list, lifts exactly that recorded denial
+and nothing else.
+
+## 2026-11-17 every coordinator chunk is recorded around its question
+
+In a Cortex Workspace conversation a coordinator message stopped mid-sentence.
+The stored message ended 4 ms before its question rows were committed, and no
+later chunk of it existed. The question's own tool-call rows were recorded about
+3 s after the question committed: the service records each display update in its
+own write transaction and fell behind the engine's stream, while the question
+committed over the MCP channel. The rest of the message was processed after the
+commit. The display recorder (`record` in `crates/workspace-service/src/native_activity.rs`) dropped
+every coordinator chunk while that coordinator channel had a
+`USER_QUESTION_REQUESTED` event newer than its last `COORDINATOR_ANSWER_CLAIMED`,
+which is the 2026-09-29 withholding rule below. That rule's stated trade-off
+(pre-question text delivered after the commit is omitted too) was the cause.
+
+The owner decided that the runtime does not hide or stop the coordinator's text around questions; the coordinator's instructions are the only mechanism against a rewrite after the question.
+
 ## 2026-10-14 orchestration audit decisions
 
 An owner-approved audit of the orchestration prompts and logic produced these
@@ -5,6 +112,9 @@ decisions. Each one states the owner's choice and what the code does now. Where
 the implementation is partial, the entry says so.
 
 ### Read-only roles and the command host profile
+
+This entry records the earlier command host profile. For the current native command
+view and verifier limits, see [the security boundary audit](security.md).
 
 Read-only roles (reviewer, auditor, explorer, architect) never receive a host-writable
 `command_run`. Their commands run through `sandbox.readonly_command`, in every access
@@ -46,8 +156,10 @@ releases a direct answer. Only an answer in the user's own words releases the qu
 
 An answer that closes planned work is certified before it becomes `COMPLETED`. If a work
 gate (review or verification) did not pass, the task ends `FAILED` with blocker
-`answer_not_certified:<gap>` and an `ANSWER_NOT_CERTIFIED` event. Informational answers,
-and follow-up answers after a reopened completed task, are unchanged.
+`answer_not_certified:<gap>` and an `ANSWER_NOT_CERTIFIED` event. A follow-up
+that relies on an existing review also checks its current binding before
+recording the answer. A changed binding keeps the task in planning. See
+[steering and questions](../features/steering-and-questions/index.md).
 
 ### User revocation of a model grant
 
@@ -72,6 +184,157 @@ whether that candidate's usage is known or unknown. This happens before engine a
 The rank key moved the hot flag to position four, and `RANK_VERSION` is 11. Rejected
 quota windows without a reset time expire after a bounded TTL, and a CLI window that stops
 being reported is pruned on the next successful refresh.
+
+### Purchased credits at 100% usage
+
+A route at or above 100% plan usage is normally unavailable (`quota_exhausted`). When the
+provider reports credits that are observed to be sufficient for the connection, the route
+stays usable and its plan percentage is not compared (it is neither hot nor unknown; see
+[provider credits](../features/token-and-plan-usage/index.md#provider-credits-and-plan-usage)).
+Today only Codex exposes this signal: the newest rollout `rate_limits.credits` object
+(`has_credits`, `unlimited`, `balance`) is read read-only beside the usage windows. The
+owner decided (2026-12-07) that purchased credits remove the 100% limit while they
+remain, after production routing showed Codex excluded at 100% although credits were
+left, so a lower-ranked model was always chosen. Credits are therefore sufficient when
+the provider reports `unlimited` together with `has_credits`, or `has_credits` with a
+finite positive balance (basis `balance`). Cortex keeps no credit floor (the earlier
+1.0 `MIN_CREDIT_BALANCE` was an unsupported guess and is removed) and invents no
+typical-task amount; a spent balance, an aged credit state, and a contradictory or
+malformed observation are no cover, so the plan's exhaustion applies. This replaces the
+earlier rule that treated a finite balance as `unestablished`. Claude exposes no credit
+signal.
+
+Credits decide usage-based eligibility only; they never lift a provider refusal. A
+`provider_quota_limited` or `engine_quota_exhausted` event, and the live hold of a typed
+`usageLimitExceeded` or `rateLimitExceeded` refusal, are typed provider refusals (never
+a usage percentage). The consultation of 2026-12-06 and the producer trace found no
+rollout-line time that proves the provider observed its credits after a refusal: the
+bundled Codex client (0.166.0) can copy earlier credits into a newer snapshot, and the
+rollout writer dates the line when it writes it. Rollout-credit supersession of
+refusals, which an earlier revision applied in the durable `blocked` filter, the live
+`held` filter, managed admission and the reservation recheck, was therefore removed
+end to end. A refusal ends by expiry and the existing single probe in every path
+(`blocked`, `held` in `policy.rs`; `Attempt::admit` and `ReservationGate::lock_ready` in
+`native_route_hold.rs`), and every other unexpired hold (expired login, outage) keeps
+blocking as before. The rate-then-quota and late-probe counterexamples had only the
+credit-triggered slot removal as their bypass, so they no longer have one: the hold
+keeps the later deadline of its refusals and the probe settles only its own hold.
+The rollout scan keeps each plan window and the credit signal separately, from the
+newest record that reports each within one applicable limit scope, ordered by parsed
+record time and never by file modification time (which only bounds the files read).
+Exhaustion is decided per window, not per selected scope: a window is dropped on its
+own only when expired or out of range, and dropping one never erases another. Every
+live window at 100% from a rollout in either home or from the authenticated CLI usage
+cache (default `codex` scope) excludes the route unless credits observed for that same
+scope cover it; an unidentified record (no string `limit_id`) is its own scope,
+differing scopes are never joined (`scopes` in `native_routes/quota.rs`,
+`usage_refresh::newest_codex`, `RouteResolver::assess`), and another scope's credit-only
+line, even the newest, cannot erase a window's 100% evidence or give it headroom. This
+replaced ranking scopes by the fields that survive filtering, which let an expired or
+foreign window decide for a live one. The bounded file set sorts equal modification
+times by path before taking ten, so it never depends on directory order. A newer null or malformed credit value is an explicit
+unknown observation that displaces older unlimited credits; an absent credit field does
+not. A connection's native and private Codex homes merge per window and for the
+credits by their own newest observation, ties keeping the native home (`quota::codex_homes`
+in `native_routes/quota.rs`), never borrowing from another connection. Record time
+orders observations only; it is not proof of when the provider refreshed anything.
+The authenticated Codex CLI read observes the credits of the same bucket as its windows
+(`credits` of `account/rateLimits/read`); they are cached with the read time. See
+"Credit observation model" below for the precedence rule that replaced merging them with
+rollout credits by time. One unreadable window
+of such a read is dropped alone and keeps its older cached value; a response with no
+readable window is refused. Ranking uses the raw maximum for display only: a scope whose
+hot plan its own credits cover is not a ranking value, other live windows still are, and
+the route is neutral only when nothing comparable remains (`UsageView::ranking`). The flat
+Settings view is one whole usable scope, never a mix of two (`newest_codex_at`).
+For this contract see [provider credits](../features/token-and-plan-usage/index.md#provider-credits-and-plan-usage). Below 95% credits change nothing, from 95% they neutralize the hot
+ranking, at 100% they keep the route eligible on usage alone. A decision reads the
+provider observation (including the Codex rollout scan) once per route, shared by usage
+and credits (`usage_state`).
+
+### Credit observation model
+
+Decided 2026-12-06 after repeated review rounds each found a neighbour of an already
+fixed case (a replayed rollout, an unrecognized bucket, a display flag tied to the
+ranking flag, a menu row built from two reads). Patching examples did not end it, so the
+credit and usage observation became one explicit model with invariants, checked by an
+exhaustive sequence test (`native_routes/credit_tests.rs`, every sequence of up to three
+observations of a closed alphabet through parser, cache, merge and the resolver's one
+assessment, against a reference model written from this contract) and by the review's
+named cases in `tests/native_routes.rs` and `tests/usage_refresh.rs`.
+
+- **I1 Source precedence, per scope id (never joined across scopes).** An authenticated
+  Codex CLI/app-server credit observation is authoritative for its scope (the default
+  `codex` scope). A rollout line supplies credit state only where none is known for that
+  scope; rollout never overrides authenticated state, because the pinned client copies
+  earlier credit flags into later snapshots and a line's time cannot distinguish a fresh
+  report from a replay. T1 rollout unlimited, T2 authenticated no-credits, T3 rollout
+  replays unlimited stays not covered; T2 authenticated unlimited, T3 rollout copied
+  no-credit stays covered. Rollout-only behaviour is unchanged. This replaces the earlier
+  by-time merge of the two sources (`usage_refresh::newest_codex_at`).
+- **I2 Window removal only from a recognized snapshot.** `parse_codex` refuses a bucket
+  that names neither a window key nor `credits` (empty object, unrecognized keys); a
+  credit-only bucket updates credits and, through the reserved `credits_only` key, makes
+  `merge` remove no window; only a bucket naming `primary` or `secondary` (null
+  included) removes a cached window it no longer reports. An individually unreadable
+  window is dropped alone as before.
+- **I3 One snapshot per decision.** `usage_view` returns one `UsageView` with the
+  eligibility, ranking value, raw percentage, display flag and credit state; the menu row,
+  coordinator Auto, worker and review routing and escalation use it and read no second
+  cache or rollout. A hold override stays separate. Outside the decision, the concurrency
+  squeeze after a worker route is selected (`worker_session`) reads the observation once
+  more; it changes no selection or display.
+- **I4 Display separate from ranking.** `UsageView.ranking` and `covered` decide ranking
+  (a wholly covered plan is neutral, an uncovered window of another scope still counts,
+  an uncovered 100% still excludes). `UsageView.raw` and `shown_covered` are display: the
+  flag derives from the scope of the raw maximum (an uncovered window on a tie) and is
+  carried by `Choice.shown_covered` into the coordinator and escalation resolutions and
+  `packages/workspace-ui/src/auto-route.ts`.
+- **I5 Credits are only observed, and expire.** Absent, unknown, contradictory, spent and
+  `none` credits keep the plan's exhaustion; `unlimited`, or a positive balance, with `has_credits` covers. An
+  explicit null differs from an omitted key (null displaces, omitted observes nothing).
+  Authenticated credit state older than `CREDITS_MAX_AGE_SECONDS` (three refresh periods,
+  900 s, the existing cadence) is unknown and does not fall back to a rollout, so a
+  provider that stops reporting credits cannot leave a stale unlimited state standing.
+  The live wire names `hasCredits`, `unlimited` and `balance` follow the documented
+  app-server schema and were checked against a fixture, not a live account; a mismatch
+  reads as unknown, which fails closed.
+- **I6 Routing reads only the cache; one background pass renews it.** Only an
+  authenticated read makes credit state current. Every routing decision (coordinator
+  Auto and escalation, worker and review dispatch, sprint routes, menus and
+  recommendations, the held-route health check, short-text routes) and every projection
+  (resolver loaders, listings, auth views, the Settings read and save validation,
+  including the Auxiliary Models projection) reads only the cached usage and credit
+  evidence and never waits on or calls a provider. Evidence older than 900 s is unknown
+  and not covered, so the existing exhaustion behavior applies (fail closed). Renewal
+  runs only in the background pass of `native_routes/credit_renewal.rs`: the Workspace
+  service asks for a pass at start and every 60 seconds (`TICK`), resolver loads and
+  Settings reads ask as well, per connection one read per 5 minutes
+  (`REFRESH_AFTER_SECONDS = 300`, failures included), per state root one pass at a time,
+  15 seconds apart at the most and 60 seconds long, Codex first, each read under its
+  connection's lock with the cadence judged again on a fresh clock. The cadence is a
+  third of the 900 s expiry (`CREDITS_MAX_AGE_SECONDS = 3 * 300`), so a healthy
+  Workspace renews covered evidence about three times before it can expire. A
+  selection pass captures one observation per connection and one evaluation clock for
+  all models of that account, and typed holds are applied before usage is read. Decision-
+  time renewal (waiting for due connections inside a decision, per-decision budgets and
+  shared waiter claims) was built and removed: every variant added races between a
+  decision's deadline, its filters and the shared read, while the background pass with
+  a ticker gives the same coverage without a decision ever blocking. Known limits:
+  after a cold start with aged evidence, a stopped service, a failing provider or a
+  missing CLI, a covered route is excluded until the next successful read; and a stopped
+  service lets covering credits lapse after 900 s.
+- **I7 Windows and credits are separate observations; the cost journal gets only new
+  windows.** An authenticated response whose windows are all unreadable still carries its
+  explicit credit state (and removes and renews no window); the observed-cost journal
+  receives only the weekly windows a response newly supplied, so a credit-only or
+  unreadable-sibling poll can never turn a retained percentage into a sample. A sample
+  carries the span from request sent to response received (no response carries its own
+  observation time); an interval with a prompt inside either sample's span is discarded
+  rather than attributed, and a response never replaces a cache entry observed after its
+  request was sent.
+
+Typed provider refusals and managed admission are outside this model and unchanged.
 
 ### Plan usage ranks at any level
 
@@ -105,18 +368,6 @@ exhausted. The plan preview reports `ignored:owner_preferred` and
 `ignored:near_quota_limit` before dispatch. `list_route_options` still shows
 every route's quota band and used percentage. `RANK_VERSION` is 15.
 
-### Paseo cancel followed by a prompt
-
-In a Paseo session, `session/cancel` followed by `session/prompt` on the same session is
-steering, not Stop. The cancelled coordinator turn ends at once. Running workers continue,
-and the new prompt is applied as steering. A lone cancel still pauses the task, but only
-after a grace window of 5 seconds (`DEFAULT_HOST_CANCEL_GRACE_SECONDS`) with no follow-up
-prompt. Non-Paseo clients keep the immediate pause. A user who wants Stop sends a lone
-cancel and waits out the window. The pause notice is shown on the next turn, because the cancelled
-turn can no longer emit updates. A failed deferred pause leaves a `host_cancel_pause_failed`
-progress event. A prompt that answers a question on the held session also resolves the hold, so
-it is steering, not a later pause.
-
 ### Natural-language deny-write
 
 Only the explicit form `deny-write: <path>` (bare, single-quoted, double-quoted or
@@ -127,12 +378,13 @@ language such as "do not modify ..." creates no denial. A denial is stored in it
 normalized path form, and a write is matched after the same normalization, so a `./`
 spelling cannot bypass it.
 
-### Senior consultation is escalation-only
+### Senior consultation addresses unresolved decisions
 
-A senior consultant is reached only through `escalation_request`. A plan that names the
-consultant is refused with `consultant_requires_escalation`. The runtime builds the
-consultant's packet, from the reports the escalation names and then the reports of the
-escalated revision, with each report's SHA-256 and recorded artifact versions. The
+The runtime schedules senior consultation for an explicit escalation or at
+its dedicated recovery step. Planning depth does not schedule consultation. A plan that names the
+consultant is refused with `consultant_requires_escalation`. The consultation
+packet includes the latest verified advice, reports named in the escalation
+and reports from the revision being replaced, with their artifact identities. The
 consultant has no `access_request`, `ask_question`, `replan_request`, `scope_request`
 or `escalation_request` route: these are withheld and refused by dispatch. It cannot
 consume the replan budget or request a recursive consultation. It records a missing
@@ -180,12 +432,9 @@ the project with consent for deletion and every outside action; Development is
 the whole computer with consent for deletion; Auto is the whole computer with
 no question. Auto therefore uses the Development host-writable command profile
 (it previously kept restricted mounts, so its automatic approval could not reach
-anything the restricted sandbox refused without a card). In Development an
-`outside_write` is routine except to a protected control-plane path, which keeps
-its card; `outside_command` runs outside every sandbox mask and keeps its card
-in Development. Read-only roles, review, verification, engine jails, `.cortex`
-and `.git` configuration/hooks protection are unchanged in every mode. The
-deletion classifier remains lexical, not a semantic guarantee.
+anything the restricted sandbox refused without a card). For the current
+outside-tool decisions and role limits, see the [access-mode reference](../features/permissions-and-containment/index.md#access-mode-development-guarded-and-auto).
+The deletion classifier remains lexical, not a semantic guarantee.
 
 ## 2026-10-12 brokered Development command capability
 
@@ -207,7 +456,7 @@ Reject making Auto the default (it confuses capability with blanket approval),
 removing every engine jail (unnecessarily broadens native/role authority), or
 depending on uninstalled proxy/VM/host APIs. Keep old sessions/tasks without
 initialization Guarded, preserve explicit choices and fail closed on unknown or
-unreadable state. New initialization is additive project-local SQLite metadata;
+unreadable state. The original project-local layout has been superseded by [one private home SQLite store per project and channel](storage.md#where-the-database-lives-and-how-it-moves). New initialization remains additive;
 owner settings are never silently replaced. See [permissions](../features/permissions-and-containment/index.md#access-mode-development-guarded-and-auto).
 
 ## 2026-10-09 observability decision gates and the edit-tool decision
@@ -271,7 +520,7 @@ compute the several-branch rule, the pilot criteria or any token-based branch; t
 owner applies them to the reported branch values. The edit field
 `code_apply_recommended` keeps its earlier name and means that the file-edit gate
 holds. See the definitions and remaining observation limits in
-[observability](../features/observability/index.md#multi-task-aggregates).
+[observability](../features/observability/index.md).
 
 ---
 
@@ -345,7 +594,6 @@ pinned), and the first existing project/environment/user routing file still
 wins wholesale, so project or `$CORTEX_ROUTING` configuration can shadow a
 user profile. A test that loads the original source and sees five expected
 pre-fix regression failures is causal reproduction, not a post-fix failure.
-
 
 ## 2026-09-30 model selection, tiers and policy come from configuration
 
@@ -437,13 +685,7 @@ refused request routes the node normally with its reason in
 
 ## 2026-09-29 the runtime withholds coordinator text after its own question
 
-In Paseo session bb142018 the coordinator wrote the full details, asked with
-`user_question_request`, and then, in the same turn, wrote a second full
-version of the same details (similarity 0.69). The runtime forwarded both
-(re-checked at the then-current HEAD).
-The 2026-09-27 fix below was prompt-only: it banned a *shorter* recap and
-lowered the frequency, but a same-length rewrite still happened
-intermittently.
+The runtime forwarded both (re-checked at the then-current HEAD). The 2026-09-27 fix below was prompt-only: it banned a *shorter* recap and lowered the frequency, but a same-length rewrite still happened intermittently.
 
 After the question commits `WAITING_USER`, `controller.run` suppresses newly
 received coordinator text for the rest of that engine turn, using the state
@@ -465,8 +707,7 @@ rewritten. The prompts changed to match:
 
 ## 2026-09-28 queued, cancelled and re-reviewed workers recover instead of failing
 
-Paseo session 7bda9342 lost workers in three ways. All
-evidence was read from a copy of the project store.
+All evidence was read from a copy of the project store.
 
 - **Capacity.** Seven Opus workers ran on a four-slot connection. The three queued
   workers timed out after 600 s (`capacity_timeout`) while the four live holders
@@ -480,10 +721,7 @@ evidence was read from a copy of the project store.
   nothing writable. A concurrent change to this checkout now makes
   `plan_submit` refuse nonexistent paths in a read-only task's scope
   (`read_only_scope_not_writable`).
-- **User cancel.** A Paseo cancel at 08:36:19 UTC cancelled the remaining
-  workers by design. The two still queued were also reported as
-  `assignment_failed` (`attempt`, `channel_revoked`); that duplicate report is
-  now suppressed for a durably cancelled node.
+- The two still queued were also reported as `assignment_failed` (`attempt`, `channel_revoked`); that duplicate report is now suppressed for a durably cancelled node.
 
 Separately, a review result was refused for good once the project changed during
 review, because the `REVIEW_STARTED` binding was never refreshed. A changed
@@ -614,18 +852,7 @@ The measurements do not estimate total task-time savings or provider behavior.
 
 ## 2026-09-28 paid live checks only on an explicit owner request
 
-The owner revoked the 2026-09-24 standing paid-call approval. Live QA through
-Paseo Desktop took hours per change, mostly on GUI driving rather than on the
-model run. Default verification is now no-paid: targeted pytest, the Paseo
-plugin type-check and `test:*` scripts, and the no-paid smoke harness. A paid
-live check runs only when the owner explicitly requests it for the current work
-and names the mode: `cli` (headless through the guarded Paseo CLI, checked
-against the disposable project's `.cortex` store) or `desktop` (the Electron
-app, for rendered behavior). Without a request, an applicable live check is
-reported as not run with the blocker "paid live check not requested by the
-owner", never as passing. The isolated dev Paseo, production-account and model
-rules are unchanged. The probe scripts still enforce both flags; the approval
-reference names the request instead of `owner-standing-2026-09-24`.
+The owner revoked the 2026-09-24 standing paid-call approval. A paid live check runs only when the owner explicitly requests it for the current work and names the mode: Without a request, an applicable live check is reported as not run with the blocker "paid live check not requested by the owner", never as passing. The probe scripts still enforce both flags; the approval reference names the request instead of `owner-standing-2026-09-24`.
 
 Rejected alternatives: keeping the standing approval and moving the checks to
 the CLI, which still spends paid calls on every change; and treating `cli`
@@ -663,19 +890,7 @@ marker.
 
 ## 2026-09-27 per-task budget for coordinator tool cards
 
-A review found that worker cards were bounded but
-coordinator/engine tool cards were not. A coordinator making N distinct calls
-sent N retained Paseo cards, and the emitter's `seen` set grew without bound.
-The fix adds a total budget per task, not per emitter. The first 150 distinct
-calls, or 4 MiB of their updates, get normal delta cards with at most 10
-updates each; the last slot is kept for the terminal update. Later calls are
-counted on one aggregate card. It is created at once, then updated at most
-once per 30 seconds, with the interval doubling after each update, and
-refreshed at turn end. It sends at most 20 updates per task. Failures past the
-budget keep their own card for up to 50 calls. The budget survives turns,
-emitter recreation and restarts because a new runtime seeds it from the host
-journal. Bookkeeping uses 1,024-entry LRU maps. `session/load` folds older
-journals to the same bound.
+A review found that worker cards were bounded but coordinator/engine tool cards were not. The fix adds a total budget per task, not per emitter. The first 150 distinct calls, or 4 MiB of their updates, get normal delta cards with at most 10 updates each; the last slot is kept for the terminal update. Later calls are counted on one aggregate card. It is created at once, then updated at most once per 30 seconds, with the interval doubling after each update, and refreshed at turn end. It sends at most 20 updates per task. Failures past the budget keep their own card for up to 50 calls. The budget survives turns, emitter recreation and restarts because a new runtime seeds it from the host journal. Bookkeeping uses 1,024-entry LRU maps. `session/load` folds older journals to the same bound.
 
 Rejected alternatives: a per-turn budget (turns are unbounded), dropping
 folded calls silently (the user would lose the count), and an unbounded final
@@ -687,21 +902,7 @@ updates are not covered by this budget.
 
 ## 2026-09-26 bounded ACP emissions, schema visibility and mobile compatibility
 
-The approved change set is P1–P6, A1–A3 and B1–B5; P7 (compressing old
-journals) is excluded. Runtime worker cards omit transcripts and raw inputs,
-generic clients receive a rolling tail capped at 20 entries/4 KiB, result
-projections are capped at 16 KiB, coordinator tool fields at 16 KiB each, and
-serialized `session/update` payloads at 32 KiB. Each worker card also has a
-fixed event budget: forward-only status transitions are immediate; other
-changes are progress updates, the first immediate and then at most one per
-30 seconds and eight per card; and a settled card allows at most two further
-refinements. One card is therefore at most 13 updates, whatever the worker's
-size. Titles pass through one normalizer; two spellings of one long title had
-produced 296 worker updates in the live three-worker run, against 9 on the
-baseline. These are bounds on streamed projections; complete task history is
-still retained and grows with work performed. Paseo 0.9.2 retains provider
-events in session history until the session closes, which makes limiting each
-emitted event material to host memory use.
+The approved change set is P1–P6, A1–A3 and B1–B5; P7 (compressing old journals) is excluded. Runtime worker cards omit transcripts and raw inputs, generic clients receive a rolling tail capped at 20 entries/4 KiB, result projections are capped at 16 KiB, coordinator tool fields at 16 KiB each, and serialized `session/update` payloads at 32 KiB. Each worker card also has a fixed event budget: forward-only status transitions are immediate; other changes are progress updates, the first immediate and then at most one per 30 seconds and eight per card; and a settled card allows at most two further refinements. One card is therefore at most 13 updates, whatever the worker's size. Titles pass through one normalizer; two spellings of one long title had produced 296 worker updates in the live three-worker run, against 9 on the baseline. These are bounds on streamed projections; complete task history is still retained and grows with work performed.
 
 The same release makes array contracts self-describing for Codex's MCP
 TypeScript-schema view, returns multiple argument validation errors together,
@@ -715,46 +916,23 @@ the field guidance. The coordinator communication rule remains one complete
 user-facing message without a shorter recap (runtime-enforced after a user
 question since 2026-09-29, see above).
 
-Timeline emission now sends only changed tool-card fields, drops exact
-MCP-text mirrors of structured results, suppresses no-op updates, and uses
-`same_as` references for repeated completed outputs with a bounded 64-key
-cache. An identical `task_get_context` poll returns a compact receipt, and the
-accepted-plan/context results advise the coordinator to end its turn when no
-action is needed. The hint reduces needless polling but is not enforced, and
-worker dispatch began after the coordinator turn ended (since 2026-10-13 it
-begins as soon as the plan is accepted, during that turn). Scale tests show
-bounded event bytes for the tested 10- and 200-tool workload; they do not prove
-constant daemon memory or bound durable history. A live dev-Paseo heap run was
-not performed.
+Timeline emission now sends only changed tool-card fields, drops exact MCP-text mirrors of structured results, suppresses no-op updates, and uses `same_as` references for repeated completed outputs with a bounded 64-key cache. An identical `task_get_context` poll returns a compact receipt, and the accepted-plan/context results advise the coordinator to end its turn when no action is needed. The hint reduces needless polling but is not enforced, and worker dispatch began after the coordinator turn ended (since 2026-10-13 it begins as soon as the plan is accepted, during that turn). Scale tests show bounded event bytes for the tested 10- and 200-tool workload; they do not prove constant daemon memory or bound durable history.
 
-Implementation covered runtime emission and race fix, schema visibility and communication, Paseo timeline bounds, and the phone Hermes diagnosis and fix. Current contracts are
-documented in [ACP observability](../features/observability/index.md#bounded-acp-event-projections)
-and the Codex schema rendering gotcha in [gotchas](gotchas.md).
-
-## 2026-09-26 remove the Paseo Workers composer button and popover
-
-The user steered that the Paseo "Workers" composer pill and the popover it
-opened duplicated the Pipeline panel and should be removed entirely, keeping
-only the popup surface (not the Pipeline panel/tab, worker cards in the chat
-timeline, or the worker detail panel/tab those cards and Pipeline's
-"open worker" action still open). Implemented by removing the
-`workers-${agentId}` composer pill and `WorkerPopover` wiring from
-`integrations/paseo/index.client.tsx`, deleting `client/worker-popover.tsx`
-and the now-dead `client/worker-history-poll.ts` (its only caller), and
-trimming the now-dead `orderPopoverWorkers` helper out of
-`client/worker-popover-status.ts` (its `workerPopoverStatus` export stays:
-`worker-panel.tsx` and `pipeline-model.ts` still use it). The "workers"
-workspace panel, its command-center entry, and the Pipeline panel/pill are
-unchanged. Requested via a delivered user steer.
+Current contracts are documented in [ACP observability](../features/observability/index.md#bounded-acp-event-projections) and the Codex schema rendering gotcha in [gotchas](gotchas.md).
 
 ## 2026-09-23 audit remediation (user-approved)
 
 - Build-verification profile: keep it (all 23 profiles are required);
   document it as runtime-reserved — not plannable, not dispatched — since the
   runtime itself executes command verification. Approved by the user.
+  The later adoption of five [adaptive profiles](adaptive-profiles.md)
+  supersedes the profile count and retains the reserved verifier.
 - Retention: ship a user-run maintenance CLI, `python3 src/cortex_clear.py
   --project-root <path> --days N [--keep-thread <id>]`; the coordinator only
   explains it. Codex-era `CODEX_*` env protection is removed. Approved by the user.
+  Superseded: the product has no Python and no such CLI. Retention is now the
+  explicit `/cortex-clear` command plus an hourly automatic Workspace pass; see
+  [automatic Workspace retention](storage.md#automatic-workspace-retention).
 - `docs/project/verification.md` is produced by a knowledge-harvest
   refresh rather than hand-written, per the user.
 - Worker routing: a route-caused failure (quota/rate limit, model
@@ -776,24 +954,6 @@ or appear in the structured not-verified list with a blocker. The runtime
 renders the list into the stored synthesis. This prevents
 silent omission while leaving the coordinator able to replan verifiable gaps.
 
-## 2026-09-24 standing live-call approval and isolated Paseo decision
-
-Superseded on 2026-09-28: paid live checks now need an explicit owner request
-naming `cli` or `desktop`; the isolation rules below still apply.
-
-The owner authorized paid model calls by default for live verification and
-directed that such testing run through the isolated dev Paseo instance. For
-applicable live checks, use the permanent `~/.paseo-dev` daemon, its separate
-Electron profile at `~/.config/Paseo-dev`, a disposable project, and the
-Cortex runtime launched by that dev daemon from the explicit absolute checkout
-plugin path. Never run these checks through production `~/.paseo` or the
-production Cortex agent. The existing production Codex and Claude accounts may
-be used through the approved isolated setup; do not create test accounts, copy
-credentials, or perform isolated engine login. Check native login status
-without printing credentials before relying on either engine.
-
-Historical rule (superseded and revoked): the 2026-09-24 standing paid-call approval and named route are no longer valid. Current qualification is no-paid by default; only a new explicit owner request naming an allowed mode and exact supported route can authorize a paid check. Heavy models remain prohibited in routine live qualification. The probe scripts still require both `--i-authorize-paid-call` and `--approval-ref`. Never mark an unobserved check as passed.
-
 ## 2026-09-28 review follow-ups, prompt rollback and worker hand-off
 
 The follow-up defects and operational improvements were
@@ -806,8 +966,7 @@ and [observability](../features/observability/index.md).
   `command_run` or a runtime-owned final-verification command with identical
   argv, complete exit-0 execution, untruncated output and the current reviewed
   digest matching the gap author's runtime-observed publication or review binding,
-  regardless of execution order. Only authoritative credit makes a speculative
-  run eligible. Closure references are durable but rederived, not trusted as claims. Same-name fix-lineage closure is reserved
+  regardless of execution order. Closure references are durable but rederived, not trusted as claims. Same-name fix-lineage closure is reserved
   for command-less legacy gaps. Broad fallback fix cycles preserve direct plan
   dependency edges
   while retaining parallelism between independent branches.
@@ -832,3 +991,9 @@ and [observability](../features/observability/index.md).
 Following the production-derived baseline review, executable model classification and fixed model-name instruction defaults were removed. Current routing requires version-2 explicit owner settings and current catalogs. Exact engine/model identities explicitly define enabled and automatic membership, tiers and optional per-model policy. No model-name classifier, family/version table, list-position tier, seed list, or hidden installation-template overlay may fill missing settings. The public policy/model-settings-default.json is a validated install-only candidate; fresh installation writes only absent owner files, while existing settings and saved profiles require explicit digest/revision-bound preview/apply migration. The production-derived candidate retains observed policy without claiming quality validation or live qualification; portable coordinator resolution refuses ambiguous/unavailable identities. See [settings-only model policy](../configuration.md#settings-only-model-policy) and [migration](packaging.md#model-policy-installation-and-explicit-migration).
 
 Saved-profile deletion is explicit, revision-checked and local: selection unlink does not reset current materialized settings, deleting the final profile is allowed, and refusal/failure preserves data.
+
+## 2026-12-10 requests that ask for an answer are planned as answers and leave the task open
+
+A request that asks for information (an analysis, an investigation, a reply text, a check of a server) used to be treated as development as soon as a plan existed: review, verification, synthesis and a report ran, and a coordinator that wanted more evidence replanned again. `plan_submit` now declares `plan.deliverable`, `answer` or `changes` (default). An answer plan makes every worker read-only, runs no review, verification or synthesis, and returns the finished reports to the coordinator, which answers with `answer_submit`. One more answer plan is accepted only with `plan.missing_piece`; a third is refused and the coordinator answers from what is known with the gaps listed.
+
+An accepted answer (Direct or from an answer plan) does not complete the task. It commits the answer and leaves the task in `WAITING_USER` with the blocker `answer_delivered`, no new lifecycle state: that state already maps to the owner-wait phase, schedules nothing and continues through the ordinary steering path when the owner writes. A new state would have needed a wire phase, a schema migration and a review of every list of terminal and active states for an identical outcome. `ANSWER_READY → COMPLETED` remains for answers that close planned work.

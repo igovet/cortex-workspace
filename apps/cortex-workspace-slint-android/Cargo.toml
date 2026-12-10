@@ -1,0 +1,37 @@
+[package]
+name = "cortex-workspace-slint-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Native Slint Android client for Cortex Workspace (cdylib with android_main)."
+
+# `rlib` keeps `cargo build` and `cargo test` working on the Linux host; the Android
+# package loads the `cdylib`.
+[lib]
+name = "cortex_workspace_slint_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+workspace-client-core = { path = "../../crates/workspace-client-core", default-features = false, features = ["remote"] }
+workspace-slint-ui = { path = "../../crates/workspace-slint-ui" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { workspace = true, features = [
+    "std",
+    "compat-1-2",
+    "accessibility",
+    "backend-android-activity-06",
+] }
+android-activity = { workspace = true, features = ["native-activity"] }
+jni = { workspace = true }
+log = { workspace = true }
+android_logger = { workspace = true }
+
+[dev-dependencies]
+i-slint-backend-testing = { workspace = true }
+serde_json = "=1.0.154"
+tempfile = "=3.27.0"
+tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "sync", "macros", "time"] }
+workspace-client = { path = "../../crates/workspace-client" }
+workspace-remote = { path = "../../crates/workspace-remote" }

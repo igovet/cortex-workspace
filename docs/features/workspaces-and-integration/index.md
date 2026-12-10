@@ -1,49 +1,260 @@
 # Project scope and filesystem effects
 
-> Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed.
+Linked worktrees share the logical project's [private home store](../../project/storage.md#where-the-database-lives-and-how-it-moves) for their channel.
+
+> Project binding and integration below are grounded in the Rust source. Detailed claims about host behavior still need independent verification where no source or recorded observation is cited.
 
 
-The ACP client's canonical project root is the destination for all worker changes.
-There are no hidden candidate copies or model-controlled integration operations.
-The runtime reserves dependency-ready scopes and runs at most four workers in
-one chat session across all engines, roles and connections. Excess dependency-
-ready nodes remain pending until a worker slot is free. A connection's
-`max_concurrent_sessions` limit (default 4, configurable from 1 through 64) can
-further lower the session's worker capacity on that connection; coordinators
-are never limited and never take a worker slot. Overlapping write scopes are
-serialized, while review-stage nodes and READ_ONLY roles do not participate in
-scope-overlap conflicts. A finished worker keeps its session slot until its
+Worker changes normally target the canonical project root for project-folder execution. The Workspace service can also select an [assignment-level worktree](#assignment-level-worktree-custody) for eligible work. In Workspace's [separate worktree mode](../../cortex-workspace/local-task-execution.md#separate-worktrees), they target the verified linked checkout instead. File and command evidence cannot cross checkout roots, even when the file bytes match.
+The runtime owns checkout provisioning and integration. An independent Workspace
+writer can start in a linked checkout while another task holds the canonical
+checkout for review or verification. Supported Git projects can isolate writes
+scoped to files, directories, new paths, and wildcard patterns. The runtime
+copies supported dirty project files from the observed checkout, including
+files outside the declared write scope that the worker may need to read. The
+number and aggregate size of dirty input files do not determine scheduling
+eligibility. Ordinary integration checks the affected paths and preserves
+unrelated canonical edits and index entries. It can proceed alongside a writer
+whose reserved paths are disjoint, subject to the checkout's review and
+verification holds.
+During execution, a required older checkout can contribute compatible text edits through a three-way merge. For overlapping edits the current coordinator can assign a merge worker. An existing technical question about the same transfer can be reconsidered after an update when the retained evidence identifies the three file versions.
+
+Historical measurements still inform checkout costs and scheduling order.
+
+Eligible independent tasks can edit the same file from separate assignment
+worktrees. Integration compares each candidate with its retained base and the
+current destination. Compatible text changes are combined. An overlapping
+change that cannot be merged retains the candidate and the destination for
+resolution.
+
+Two dependency-ready writers in the same Workspace task can use separate
+assignment worktrees when their literal scopes share tracked text files and
+the host can provide both checkouts. Timing history is optional for this decision.
+Each worker sees the shared paths and receives guidance to make precise edits. The project gateway requires targeted edits on those paths.
+The host checks that the committed checkout and its installed Git support the
+merge before provisioning. When isolation is unavailable, one worker keeps write
+authority for each shared file. Its peer can edit its other assigned files and
+send precise proposals for the shared paths to their writer.
+
+Automatic and Hybrid sprints can start independent ready members together in the
+project folder or a shared sprint worktree.
+
+A task that writes in the shared project folder is judged by its own write set,
+never by the whole tree. Changes to other paths (another task's or the owner's
+uncommitted work) neither invalidate its review and verification binding nor
+block Automatic finish. Automatic finish and Commit stage and commit only the
+task's own pending paths (an exact-path commit) and leave every other change in
+the tree untouched; the finished task's integration record keeps the foreign
+paths it left uncommitted (`toleratedForeignPaths`: exact count, at most 50
+names). A change to one of the task's own recorded files, an unreadable state
+or a failed listing still blocks with `workspace_drift`, and the reason names
+which of the task's files someone else changed. This applies to Manual
+Commit as well; it is not specific to Automatic.
+
+The task's own paths come from the paths each of its commands and writing turns
+changed between a dirty-file listing before and after it (tracked and untracked
+files, never Git-ignored build output such as `target/` or `node_modules/`), plus
+its write receipts. A path another task changed during the same window cannot be
+told apart and stays bound to the command (an overlap invalidates; paths outside
+the window never do). Up to 20,000 paths bind individually. The review binds the
+whole checkout only when a record is genuinely unknown: a command recovered
+after a restart without its listing (`outcome_unknown`,
+`settled_without_listing`), a writing turn that ended without a reply while its
+engine was still alive (`turn_outcome_unknown`; a turn whose engine process had
+exited is complete), a failed or nested-checkout listing, or more than 20,000
+changed paths. A review invalidated by drift records on
+`VERIFICATION_REVISION_CHANGED` what it bound (`binding`) and a plain-language
+`why`.
+The runtime binds the admitted executions to their sprint, the exact draft
+roster and, when available, the clean local target branch and commit. Eligible
+writers use their own assignment worktrees against that common base. The
+selected checkout receives the combined changes before independent review and
+verification. Each transfer checks the selected branch and base commit and
+matches the destination's patch digest to the last recorded integration for
+that sprint batch. An unexpected destination edit leaves the files in both
+checkouts intact. Commits that include other members’ edits to these files wait
+for those members’ current verified results to be accepted. When a clean common base is unavailable, an eligible first member can prepare in isolation under an independent review hold. Later members can start in an
+assignment worktree containing the recorded dirty inputs. Its changes reach
+the exact recorded destination when earlier unresolved scopes are disjoint and
+the destination's review, verification and writer holds allow it. An opaque
+unsettled command or unknown checkout effect keeps the hold. Cortex checks
+the branch, preserves prior unrelated edits and combines nonoverlapping text
+edits when it can verify the earlier write. Explicitly assigned ignored
+evidence paths can carry bounded binary artifacts, such as screenshots. When
+isolation is unsupported, read-only work can continue while canonical writes
+take turns. When sprint members were admitted without a clean shared base,
+eligible independent writers can capture the current working files and start
+in private worktrees. Their integrations follow the recorded batch order.
+Workspace identifies the preceding sprint member when an operation waits for
+its turn. It lists paths for an observed file conflict.
+
+The assignment worktree journal stays in the logical project's existing channel
+store. It
+records an intent before Git provisioning and retains the verified checkout
+identity. Its bounded integration operation applies supported regular-file
+changes to the selected destination only after the engine exit is confirmed.
+It rechecks the write scope, target state and file leases, and records success
+only after reading back the resulting files. For an overlapping file, it merges the
+common base, the target version from the task's recorded integration history and
+the later worker's version. A merge conflict or unexpected target version leaves
+both versions in their checkouts. For a confirmed text conflict, the coordinator
+requests one resolver for the exact conflict. That worker can read the preserved
+base, target and incoming versions and submit the resolved text for the affected
+paths. Larger resolutions can be submitted as contiguous UTF-8 pages and sealed
+after every affected file is complete. The runtime checks the original inputs
+again and applies the resolution
+after confirming the resolver exited. Unresolved effects block dependents, review,
+verification and completion. Review and verification bind to the integrated
+state of the intended checkout. An eligible independent reviewer blocked by a
+canonical writer can inspect a verified, read-only snapshot instead. The
+runtime rechecks the review input before accepting the canonical result.
+If the source changes during capture, a single fresh attempt is available
+while the canonical writer still holds the checkout.
+[Shared offline verification](../../project/shared-verification.md) describes
+the separate sealed container route. The runtime records provisioning,
+integration and successful verification durations for future scheduling.
+
+Before a recovery plan becomes ready or a sprint revision review is scheduled,
+Cortex checks for unresolved assignment worktrees. It retains the affected
+assignment references and the observed failure category. Where it can verify
+the preserved worktree, Cortex asks the owner to keep it separately or require
+integration. The original checkout stays available while that decision is open.
+
+An isolated execution step can park at a dependency checkpoint. After the
+runtime observes the worker process exit and settles its effects, it records a
+digest of the Git-visible regular-file contents, explicitly scoped ignored
+files and staged index. This checkpoint can preserve large files, renames and
+deletions before integration. The next assignment for that exact step and
+revision reuses the same checkout only when the recorded Git identity, index
+and contents still match. Existing checkpoints retain their original
+comparison. A changed checkout or unconfirmed process exit keeps the work
+parked for reconciliation. The worker can use the producer's
+published report and read bounded canonical text through
+`dependency_result_read` when the current bytes match the exact producer's
+integrated file or recorded gateway write. The original checkout keeps its local
+bytes. A missing file digest, inaccessible path or changed canonical file is
+reported as unavailable, and a dependency read grants no write coverage.
+Final integration accepts intervening canonical writes when they match
+the linked producer's gateway receipts. Unexpected changes to an affected canonical file
+leave both checkouts available for reconciliation. The ordinary route compares
+only its affected paths during transfer, preserving unrelated staged and
+unstaged changes.
+
+In Workspace, [closing a sprint](../../cortex-workspace/local-task-execution.md#editing-saved-tasks-and-closing-sprints) archives the sprint and its tasks without changing checkout files or branches. Incomplete started work, disputed completion and an ongoing merge or pull-request operation block closure. Drafts can be archived without starting, and existing purge safeguards still protect unmerged work.
+
+The manual **New task** control in a sprint first saves the draft, then links that same task to the
+sprint. If the link is not confirmed, refresh the project and check the saved
+draft before retrying. Replaying the same create request returns the same draft;
+linking its existing membership again does not add a duplicate. Linking has
+four machine-wide slots separate from general machine actions; it still requires
+the machine-state lock and a valid sprint and task. Draft creation and active
+model/effort settings use [reserved writer capacity](../../project/storage.md#storage-and-recovery)
+without changing the order of accepted writer work. Live model and effort
+choices take effect at the next use, not in a prompt already in progress.
+An [owner-approved agent proposal](../../cortex-workspace/local-task-execution.md#agent-proposals-for-saved-tasks)
+to add a sprint member saves the draft and its roster entry together. If the
+service stops during publication, the retained receipt selects either both
+changes or neither.
+
+The runtime reserves dependency-ready scopes and starts workers as host memory
+and connection capacity allow. Nodes over a configured per-task ceiling remain
+pending. A connection's `max_concurrent_sessions` setting ranges from 1 through
+64. Coordinators never take a worker slot. One writer holds an overlapping
+scope on each checkout. When a project-change review has a complete authoritative path
+binding, its lease covers those literal checkout-relative paths from review
+admission through verdict; disjoint writers may proceed, while overlapping
+workers and owner Code edits wait. Incomplete attribution, unsafe or excessive
+path sets, observed unresolved effects and legacy review bindings keep the
+checkout-root lease. Runtime verification and reconciliation retain full-checkout
+holds, since host commands can read the whole project.
+Verification that runs host commands needs a stable checkout even without
+recorded changes. Sprint plan reviews, sprint revision reviews and reviews with
+no project changes to certify do not wait for writers or take a new reservation.
+A sprint revision review preserves an existing reservation if the task's current
+revision has already passed host verification. Writers in separate worktrees can proceed. External digest drift during verification starts fresh independent review within the review-cycle limit. Each observed command output remains in the original run. A finished worker keeps its session slot until its
 engine is confirmed gone and the reservation is released or safely reclaimed.
 A finished, failed or cancelled worker's write scope is likewise held until
-its engine's reservation is released on a confirmed exit, in every task of the
-project, so a dead worker of an abandoned task never blocks new work.
+its engine's reservation is released on a confirmed exit (or every delegation
+row of its attempt is terminated with no reservation left unreleased). A node
+of a finished (completed, cancelled or failed) task, or of a task being
+deleted, holds no files at all, whatever rows its attempt left: its channels
+are revoked and its nodes never run again. Rows written by earlier builds are
+read the same way (`holdings_tx` in `crates/cortex-core/src/scheduler/policy.rs`),
+so a dead worker of an abandoned task never blocks new work. A dependency-ready
+writing step whose files another unfinished task's worker still holds waits
+for that holding, with one `NATIVE_WRITE_CONFLICT_WAITING` record naming the
+holder task, the step and the overlapping paths
+(`crates/workspace-service/src/native_runtime.rs`), instead of stopping its task
+with `native_continuation_unavailable`. The same holds for a step queued behind
+another task's open access request. While it waits, the Working card and opened
+task read "Waiting for the task “<title>” to release <files>" (projection warning
+`waiting_for_files`), using the title shown on the holder's card when available.
+The step starts by itself once the holding ends; the owner is not asked. A stop that does name `native_continuation_unavailable`
+says, from the scheduler's own rules (`claim_obstacles_tx`), which step could
+not start and why: the files and the owner's `deny-write:` rule that denies
+them, an earlier step of the same task whose engine exit was not confirmed, the
+task holding the files, a retry pause, or that no reason was recorded.
 Terminal task and unexpected prompt-error cleanup also stop owned engines
 without requiring manual stop. Partial-launch writer locks remain held through
 shutdown and stay quarantined when exit cannot be confirmed; a leader exit alone
 does not release a group with active children. See
 [cleanup boundaries](../failures-and-cancellation/index.md#terminal-resource-cleanup).
 
+
+### Waiting for another task
+
+A coordinator can register its own wait for an exact task in the same project
+when a handed owner instruction requests it. It selects the completed state
+or any terminal state. Verification and acceptance keep their own evidence. The runtime keeps the target identity and observes a
+qualifying result after restart, even if the target has since reopened. New
+work waits while existing workers may finish. An owner instruction can cancel
+the exact wait, and an independent manual pause stays in effect.
+
+Peer context shows this task wait separately from ongoing external operations.
+An unavailable target does not count as complete. Reciprocal or transitive
+waits are refused before changing the queue.
+
+### Cooperative checkout yield
+
+A coordinator can offer a checkout yield to the coordinator whose running
+writer blocks a dependency-ready writer in the same project and checkout.
+The offer binds the current plans, overlapping scope and exact holder
+assignment. The holder can accept the earliest valid offer, or decline it.
+The requester can withdraw before transfer. Cortex sends each decision as
+a distinct coordination message.
+
+Accepting queues a checkpoint. The current writer keeps its reservation
+until its result is recorded, the host confirms process exit and commands
+are settled. Then only the selected pending writer can take the contested
+reservation, through normal policy. Cortex resumes the yielded execution
+after that writer releases its reservation. An owner action supersedes
+the cooperative pause, and ordinary checkout protections still apply.
+Pending offers expire without stopping a worker. Active review and
+verification cannot be yielded.
+
 All project operations by Cortex MCP tools use the authenticated runtime gateway.
+For a project-relative `project_read`, the caller supplies the direct path from
+the bound checkout before dispatch, both individually and in a batch. For
+example, if `episode/preparation/plan.md` names the verified sibling
+`../narration/readme.md`, pass `episode/narration/readme.md`, not
+`episode/preparation/../narration/readme.md`. Establish the reference's base
+and target from source or an authorized directory listing; do not guess, cross
+symlinks, escape the checkout, or rewrite an access refusal. A project-relative
+request with parent segments is rejected, not normalized by the gateway.
 Native-tool disabling is engine-specific, not a uniform guarantee: Claude's native
 `Bash`/`Read`/`Edit`/`Write`/`Grep`/`Glob`/`NotebookEdit` are refused through
 `disallowedTools` (see [claude-engine](../claude-engine/index.md)), so its project
 reads and writes stay fully observable through the gateway. Codex disables native
 `shell_tool`, but native `apply_patch` remains available, and the installed Codex
-CLI exposes no supported switch to turn off `unified_exec` either
-(`src/cortex_runtime/engine/process.py:649-669`); both stay native actions, visible
+CLI exposes no supported switch to turn off `unified_exec` either; both stay native actions, visible
 only through partial ACP tool-call events rather than the gateway (see
 [codex-engine](../codex-engine/index.md)'s current runtime gateway policy).
 Coordinator, consultant and review roles are read-only; other
 workers may write only within their assigned scopes. File replacement checks an
-expected hash or absence and rejects private paths, symlinks and hardlinks.
+expected hash or absence and rejects private paths and symlinks. A hard-linked regular file inside the project reads normally and a write replaces its directory entry atomically without touching the shared inode. `project_write` also takes `encoding: "base64"` for binary content (decoded size at most 750000 bytes); command `changed_paths` are attributed project writes too, and `project_edit` treats an unchanged result as success and applies when the old text still matches uniquely.
 Direct private/Git/denied-path overlays are not a guarantee against arbitrary host
 code, outside aliases or Docker. A project digest does not cover outside resources.
-Writing-worker commands in Development and Auto use host-writable mounts through the
-broker; Guarded keeps them restricted. Read-only and reviewer commands and automatic
-verification use the read-only host profile in every mode. Their project is read-only, except
-that an automatic verification check may write the project's git-ignored directories in place,
-and its other project writes (a tracked file a tool regenerates) go to a private overlay
-discarded when the check ends (refused where the host cannot overlay). Command environments filter Cortex/credential variables but
+Auto grants writing workers full host execution. Development and Guarded use the broker's Landlock rules for writes. Reviewer and verification commands run with restricted writes. Verification can write to eligible existing Git-ignored directories. Ordinary owner-readable host files remain readable during verification, including when a project is rooted at `HOME`; Cortex stores and recognised credential paths stay hidden. Command environments filter Cortex/credential variables but
 use owner toolchains, validated SSH-agent access and shared network. `command_run`
 defaults to 1800 seconds (30 minutes; `timeout_seconds` sets more); outside commands
 default to 600 seconds. On a timeout, stop or authority loss the command and every
@@ -59,263 +270,202 @@ project digest from dispatch to verdict, verification and completion. Drift bloc
 acceptance; a digest does not prove which OS process authored a change. Unsaved
 editor buffers are not inferred from an absent client capability.
 
-Project captures still rescan the tree and rebuild the same sorted manifest.
-For content-hashed regular files, an in-process, thread-safe LRU retains at most
-8,192 hashes (no file contents or paths), keyed by device, inode, size,
-mtime/ctime nanoseconds, mode and owner. Each reuse still opens the file with
-the existing no-follow checks and verifies its state before and after lookup;
-permission failures remain unavailable captures. Same-size writes with restored
-mtime invalidate the key through ctime. Entries within one second of hashing
-time (or future-dated) are not cached: this conservatively covers timestamp
-granularity on the recognized local Linux ext2/3/4, XFS, Btrfs and tmpfs
-filesystems. Unknown, remote and overlay filesystems, or unavailable filesystem
-type detection, use uncached hashing. Large-file metadata fingerprints and
-logical byte budgets are unchanged; warm and cold captures produce identical
-digests for the same tree. Nothing is persisted and no acceptance gate is
-skipped.
+Project snapshots bind review and verification to the current checkout. See the [Core workspace implementation](../../../crates/cortex-core/src/workspace.rs) for path handling and revision capture.
 
 Fixed read-only Git status/diff commands provide retained review context, with
 external diff, text conversion, hooks and fsmonitor disabled. The diff includes
 pre-existing edits and is not an authorship claim. Model commands cannot read `.git`.
 
-# Snapshot workspaces, candidates and integration
+## Code lease and managed file effects
 
-The sections below describe the isolated snapshot workspaces, candidate staging
-and the integration entry point under `src/cortex_runtime/delegation/`
-(`workspace_isolation.py`, `candidates.py`, `integration.py`). Their claims are
-not yet re-verified line by line against source; the introduction above says there are no candidate copies, while `candidates.py` implements candidate staging; this conflict is open and must be resolved by review against source.
+A local desktop Code lease prevents overlapping writes through this project's
+structured file tools (`project_write`, `project_edit`, `project_delete`,
+`project_mkdir` and `project_skill_link`) in the same channel. A conflicting
+effect is refused before mutation with `owner_file_lease_held`. The scheduler
+waits with that reason when managed writer admission overlaps an active owner
+lease. Disjoint file-scoped work need not wait. Code saves validate the lease
+and disk revision. This does not constrain host commands, outside writes from
+other projects, native engine writes, Git or external editors and terminals.
+See [Code editing and write leases](../../cortex-workspace/ide-and-git.md#code-editing-and-write-leases).
 
-## Workspace model
-
-Every mutating assignment's attempt gets a `WorkspaceBinding` (see
-`delegation.provisioning.WorkspaceProvisioner`, `portable.identity
-.WorkspaceBinding`): a workspace id, a root path, a known base artifact
-revision (`delegation.revision.capture_revision`), a resource owner
-(the attempt), a change-transfer method, and a logical `.cortex` binding
-that always resolves to the *main* project's own store (see below).
-
-### `IsolatedSnapshotWorkspaceProvisioner` (default)
-
-`delegation.workspace_isolation.IsolatedSnapshotWorkspaceProvisioner
-.create(attempt_id)` makes **two** owner-private copies of the project tree
-under this project's own `.cortex/workspaces/<attempt_id>/`, excluding the
-top-level `.git`/`.cortex` directories (matching `delegation.revision`'s
-own exclusion):
-
-- `base/` — a pristine, read-only-for-the-rest-of-the-attempt's-lifetime
-  copy, used later as the three-way merge's base text.
-- `work/` — the mutable copy an engine actually receives as its workspace
-  root (`cwd`/`fs_bridge` containment root) and freely writes into.
-
-Only plain `os.scandir`/`open`/`read` calls ever touch the *real* project
-root while copying — a user's uncommitted/dirty files are captured exactly
-as they are on disk, never reset or stashed. A manifest (`{relpath:
-{kind, sha256|target, mode}}`) and a revision observation of `work/`
-are recorded in the additive `workspace_snapshots` table (`user_version`
-unchanged at 11). Caps (50k entries / 512 MiB total / 64 MiB per file / 20s
-wall-clock — the same numbers `delegation.revision` already uses) make an
-oversized or unreadable tree fail the whole snapshot atomically (never a
-partial, silently-incomplete copy).
-
-Two attempts delegated concurrently each get their own independent pair of
-copies: a write into one is never observable from, or able to overwrite,
-the other's copy or the real project tree — only an explicit, later
-`delegation.integration.integrate` call ever touches the main tree.
-
-### Snapshot location vs. `fs_bridge`/`terminal_bridge` containment
-
-The snapshot's `work` directory lives *under* the main project's own
-`.cortex/workspaces/<attempt_id>/work` — a descendant of the very
-`.cortex` directory `engine.fs_bridge.FsBridge`/
-`engine.terminal_bridge.TerminalBridge` refuse a path/`cwd` for containing
-a `.git`/`.cortex` *component*. Verified (see
-`tests/test_workspace_fs_bridge_containment.py`): both
-bridges' checks are always computed *relative to* the bound
-`ResourceBinding.workspace_root`, never by walking workspace_root's own
-ancestor path components — a path inside the snapshot's `work` dir
-(`os.path.relpath(path, workspace_root)`) never contains a `.git`/`.cortex`
-segment itself (the resulting relative path is just `a.txt`, `sub/b.txt`,
-...), so a worker bound to a snapshot root can read/write its own files
-and run terminal commands normally. The *main* project's real
-`.cortex/cortex.sqlite3` is a sibling subtree, not a path under that
-binding's `workspace_root`, so plain containment (not the technical-storage
-check) already refuses it — confirmed explicitly by test, not merely
-inferred.
-
-### Snapshot failure
-
-Production delegation uses `IsolatedSnapshotWorkspaceProvisioner`. If its
-entry, byte, or time cap is exceeded, or an entry cannot be read safely,
-workspace creation fails. It does not switch to a shared project root.
-`SerializedSharedRootWorkspaceProvisioner` remains a separate legacy class,
-but is not an automatic production fallback; its existence does not make
-shared-root worker writes an acceptable isolation substitute.
-
-## Candidate staging before integration
-
-`prepare_candidate` requests an isolated stage built from exact finished
-assignment attempts. The main runtime copies the current project into a
-candidate and applies those selected attempts there. The candidate records
-source bindings, a project-base digest, content digest, and any conflict
-paths. `candidate_ready` or `candidate_conflict`/`candidate_failed` appears
-through `list_events`. Preparation does not write the user's project.
-
-The coordinator may call `request_check` for a ready candidate and exact
-content digest. The runtime runs its direct argv in a read-only candidate
-sandbox, retains a bounded command observation, and reports unknown outcomes
-without replaying the command. `read_check` returns that observation;
-`assess_check` records the coordinator's separate interpretation. The
-coordinator may then call `integrate` with the exact `candidate_ref` and
-`expected_base_digest`.
-The main runtime checks that binding and the current project base before
-application. A changed base or overlapping path is a conflict, never a
-silent replacement. Candidate selection remains a coordinator decision.
 
 ## Integration
 
-`delegation.integration.integrate(store, task_id=..., project_root=...,
-assignment_ref=..., request_key=..., attempt_id=..., workspace_binding_id=...,
-host_fs_checker=None)` is the one technical-application entry point,
-idempotent per `(assignment_ref, request_key)` (`workspace_integrations`
-table — a retry returns the exact previously recorded outcome, never
-re-applies or re-decides).
+Workspace owner actions operate on the registered checkout or the verified task worktree. The service implements merge, squash and pull-request actions with retained admission and outcome evidence. See [separate worktrees](../../cortex-workspace/local-task-execution.md#separate-worktrees), [IDE and Git](../../cortex-workspace/ide-and-git.md) and [service integration handlers](../../../crates/workspace-service/src/machine/integration.rs).
 
-### Coordinator MCP operation
+### Assignment-level worktree custody
 
-A coordinator channel calls the `integrate(assignment_ref, request_key)`
-MCP operation (`delegation.contracts.COORDINATOR_OPERATIONS`,
-`delegation.mcp_tools._coordinator_integrate`). Matching every other
-delegation operation's process-boundary rule (see `delegation.mcp_tools`
-module docstring), the MCP-subprocess-side handler only records a durable
-`progress` event (`payload["kind"] == "integration_requested"`) — it never
-touches the project tree itself. The *main* process's
-`acp.orchestrating_runtime.OrchestratingRuntime._process_new_events` picks
-up that event on its next pass (the same polling seam `delegation_requested`/
-`assignment_cancel_requested` already use), calls
-`delegation.integration.integrate` for real, and appends the outcome as its
-own coordinator-visible `progress` event —
-`payload["kind"] == "integration_applied"` (status `applied`/`noop`, with
-`applied_paths`/`integrated_head`/`integrated_dirty_digest`) or
-`integration_conflict` (with the full `conflict_paths` report). These are
-carried as `progress` rows rather than a new `task_events.event_type`
-because that column has a DB-level `CHECK` constraint fixed at table
-creation — widening it would need a destructive rebuild for every existing
-store, which the runtime does not do (see
-`delegation.events.INTEGRATION_PROGRESS_KINDS`). `list_events` and the
-continuation-text renderer both surface these two kinds explicitly.
+The Workspace service can provision a linked checkout for an eligible writer
+that would otherwise wait behind review, verification, or another writer in the
+shared checkout. Ordinary isolation works with a supported committed Git base
+and observes supported working changes. Scope matching uses case-sensitive
+paths, descendant directories, single-component `*` and `?`, and a full-component
+`**` for zero or more components. Brackets remain literal. An unsupported
+checkout or engine route uses the applicable shared-checkout admission rules.
 
-Algorithm:
+The service records the intent before Git runs and binds the observed checkout
+to the exact assignment, plan revision and owner epoch. After the worker exits,
+the runtime checks its scope, the retained base, and the destination under the
+repository and destination write fences.
 
-1. Diff the attempt's base manifest against a fresh rescan of its own
-   `work/` copy → the worker's own change set (added/modified/deleted).
-2. For every changed path, read the main project root's *current* state:
-   - unchanged since base → apply the worker's version directly.
-   - a host-negotiated unsaved buffer for that exact path (see below) →
-     refused, regardless of any merge outcome.
-   - changed since base, non-overlapping, both sides regular UTF-8 text →
-     a conservative line-level three-way merge (`difflib`-based; any edit
-     range that even touches the other side's edited range is a conflict,
-     never a guess at whether it would have agreed).
-   - anything else (binary content, kind mismatch, delete/modify, a
-     directory or symlink change, an add/add divergence) → a conflict.
-3. Every path is checked *before* any write; one conflicting path means
-   **nothing** is written at all (pre-check, all-or-nothing to the extent a
-   plain filesystem allows — see the module docstring's one documented gap:
-   applying more than one already-conflict-free file is still not one
-   atomic filesystem transaction).
-4. Each accepted write is its own atomic temp-write + `fsync` + `rename`
-   (mode preserved), never in place.
-5. The resulting project root's own revision is captured and recorded
-   as this integration's `integrated_head`/`integrated_dirty_digest`.
+The ordinary route transfers scoped regular-file additions, edits and removals
+together. A rename is a removal at the old path and an addition at the new
+path. Both paths must be authorized. A file is removed only if the destination
+still matches its retained original. If an independent change altered that file,
+Cortex leaves the destination and the isolated checkout intact and records the
+conflict. After applying the patch, it checks the index entries, removed paths,
+and the bytes and Git executable flag of resulting files.
 
-No path is ever resolved by "last write wins" — an overlapping edit,
-binary difference, or unsaved host buffer always surfaces as a conflict
-report (`{relpath: {reason, ...}}`) to the caller instead.
+The number of supported changes has no fixed cap in the ordinary route. Cortex
+prepares per-file diffs and applies them in one Git operation. The ordinary
+reader still limits each file whose bytes it reads for the patch to 4 MiB. Git
+transport and supported file-type checks still apply. The legacy clean-checkout
+patch route retains its 64-file and bounded patch limits.
 
-## Host buffers
+Both the initial execution pass and the live refill pass settle eligible
+worktrees. Dependents can use an integrated result when a resource slot is
+free. Uncertain effects retain the checkout and custody record and block
+completion. See [Core selection and integration](../../../crates/cortex-core/src/workspace_worktrees/assignments.rs)
+and [Git patch transport](../../../crates/cortex-core/src/workspace_worktree_git/integration.rs).
 
-`host_fs_checker(relpath) -> bytes | None` is an optional, caller-supplied
-read of the *host's* own negotiated buffer for one project-relative path
-(see `engine.fs_bridge.HostFsForwarder`, only ever active for a
-host-visible coordinator binding). When it returns content that differs
-from the path's current on-disk bytes, that path is refused
-(`unsaved_host_buffer`) — an old engine-side result is never allowed to
-silently overwrite newer, unsaved editor content.
+A same-revision retry after a service restart or a cleared obstacle uses the
+original isolated checkout when Cortex confirms the predecessor's exit, revokes
+its access and reconciles its commands. Cortex binds the observed files to the
+new assignment and checks them again before launch. The worker's partial
+changes stay in that checkout until a completed result passes integration.
 
-`OrchestratingRuntime` accepts an optional constructor-level
-`host_fs_requester` — the exact same `(method, params) -> dict` shape as
-`acp.host_requests.HostRequester`, following the identical "`None` means
-not negotiated/available, never guessed" convention as the existing
-`host_elicitor` — supplied only once a real incoming ACP connection
-has actually negotiated an `fs` capability. When present,
-`_make_host_fs_checker` builds the per-path check by reusing the existing
-`engine.fs_bridge.HostFsForwarder`/`RevisionLog` abstraction directly
-(never a bespoke second wire protocol), and every recorded integration's
-`host_buffer_state` is `"checked"`. When no requester is supplied (the
-host never negotiated fs, or no live connection is wired to this runtime
-yet), `host_buffer_state` is durably recorded as `"unknown"` — a visible
-limitation, not silently treated the same as "checked, no conflict" (now closed for the case where a host connection is
-actually wired). Live wiring of a real ACP host's negotiated `fs`
-capability into `cortex_acp.py`'s own construction of
-`OrchestratingRuntime` is not covered by the automated suite. The production seam
-(constructor parameter through to the `HostFsForwarder` call) is tested with a
-fake forwarder function standing in for the real host connection.
+#### Build caches in isolated copies
 
-## Revision binding and re-verification
+A fresh assignment copy would otherwise rebuild every dependency. The runtime detects the toolchains from files in the checkout (`Cargo.toml`/`Cargo.lock`, `package.json` with an npm, pnpm or yarn lockfile, `pyproject.toml`/`requirements.txt`, `go.mod`, Gradle build files; the root and its direct subdirectories) and, before the first command in a copy, seeds ignored dependency output from the base checkout. It composes environment for every command it launches there, so models need not know about it.
 
-`acp.orchestrating_runtime.OrchestratingRuntime._capture_result_revisions`
-now resolves each worker_result's own isolated `work/` root (via
-`delegation.workspace_isolation.resolve_attempt_root`) when the attempt
-used isolation, instead of always the task's shared project root. Because
-the tree digest is computed over *relative* paths/content, a
-worker's isolated final tree and the main project root after a clean,
-non-conflicting integration of that exact tree are byte-for-byte
-comparable: identical digest if nothing else changed, a different digest
-the instant integration merges in a concurrent main-root change or any
-later drift. `delegation.completion.gate`'s existing `stale_verification`
-comparison therefore already refuses to let a revision-A report
-certify a differing revision B, with zero changes needed to the gate logic
-itself — only to what revision worker_result binds to.
+- **Rust.** A shared `CARGO_TARGET_DIR` is never used, because Cargo's build-directory lock would serialize parallel builds. Each copy gets its own `target`, copied from the base checkout's `target` with `cp -a --reflink=auto` when the base build is idle (no held `.cargo-lock`) and was made by the current compiler (`.rustc_info.json` carries its commit hash). Where the filesystem clones copy-on-write (observed by a real probe between the two directories) the cap is 32 GiB; otherwise only a base `target` up to 2 GiB with enough free space is copied, and a larger one is skipped. Hard links are never used because Cargo rewrites fingerprints in place. `CARGO_HOME` stays the shared default download cache. On ext4 without reflink a large `target` is therefore not seeded and the copy builds as before; a compiler cache such as sccache is outside what the runtime installs.
+- **Node.** `node_modules` is copied into the copy only when the copy's lockfile is byte-identical to the base lockfile (npm also needs the base `.package-lock.json`), the copy has none, and the size is within the same caps. Copies are renamed into place atomically; a writable `node_modules` is never shared. Otherwise `npm_config_prefer_offline=true` makes the install use the shared `~/.npm` cache.
+- **Python, Go, Gradle.** Only download caches: `PIP_CACHE_DIR`, `GOMODCACHE`, `GRADLE_USER_HOME`. A variable already set, or a usable user-level default (`~/.cache/pip`, `~/go/pkg/mod`, `~/.gradle`), is left unchanged; otherwise it points at a private directory below `<project>/.tmp/cache`. Virtual environments are never shared.
 
-## Cleanup
+Seeding is attempted once per copy, is best effort, and never blocks a command. The per-project cache below `.tmp/cache` is bounded (4 GiB; the oldest files are evicted) and is project scratch removed with the project's `.tmp`; the runtime's cleanup rules for scratch apply, and builds are not asked to clean it. The task's `ENVIRONMENT_PREFLIGHT` facts, and so the recovery capsule, carry a `build_caches` entry naming the detected toolchains, the configured variables and the cache root, with the note not to delete them. See [build cache](../../../crates/cortex-core/src/build_cache.rs).
 
-`IsolatedSnapshotWorkspaceProvisioner.cleanup_binding` removes only a
-Cortex-owned snapshot (`base/`+`work/`, verified owner-private, never a
-symlink) after its own row is looked up by binding id — it never touches
-`project_root` or any user-owned path. `acp.orchestrating_runtime
-.OrchestratingRuntime._cleanup_isolated_workspace_if_integrated` calls it
-automatically once an attempt is both terminal (via
-`_terminate_completed_workers`) and either an integration outcome was
-durably recorded for it or the assignment was cancelled outright.
-`cleanup.finish_deletions` (task-level retention) removes any remaining
-`workspace_snapshots` directories before deleting the DB rows, so a
-`/cortex-clear` never leaks a snapshot directory either.
+#### Worker checkout cleanup
 
-## Tests
+Isolated worker checkouts are kept only as long as something needs them, and
+the runtime guarantees their removal. Removal deletes the directory (including
+build outputs and dependency folders such as `target/` and `node_modules/`),
+the Git registration and the checkout's own `cw/assignment-*` branch, and
+records `ASSIGNMENT_WORKTREE_REMOVING` and `ASSIGNMENT_WORKTREE_REMOVED` with the
+reclaimed bytes. The removal intent is recorded first, so an interrupted
+removal is finished by the next pass without a second proof.
 
-`tests/test_workspace_isolation.py`, `tests/test_workspace_integration.py`,
-`tests/test_workspace_fs_bridge_containment.py`,
-`tests/test_workspace_mcp_integration.py`.
-Covers: two workers editing the same file in isolated workspaces (second
-integration conflicts, first worker's applied content never overwritten) --
-both at the `delegation.integration.integrate` function level and, in
-`test_workspace_mcp_integration.py`, end to end over the real coordinator
-`integrate` MCP operation and `OrchestratingRuntime` (idempotent dispatch,
-coordinator-only enforcement, applied/conflict outcomes appearing as
-durable `progress` events); a non-overlapping concurrent main-root change
-merging cleanly; a conflicting overlapping edit surfaced, never
-last-write-wins; dirty/uncommitted user files surviving snapshot and
-integration untouched; an unsaved host buffer blocking an otherwise-clean
-overwrite, both directly and through the real `host_fs_requester`
-production seam with a fake forwarder (plus `host_buffer_state: "unknown"`
-when no requester is wired); integration idempotency by `request_key`; a
-worker `ResourceBinding` rooted at the snapshot `work` dir actually
-reading/writing through `FsBridge` and running a contained terminal
-command, while the real project `.cortex` store stays unreachable; a
-worker's own execution files excluding `.cortex` while a real publish still
-lands in the main project's logical store; revision A not certifying a
-differing revision B (both the "integration hasn't happened yet" and the
-"main drifted after a clean integration" cases); the separately testable
-legacy serialized-writer class (not a production fallback); and cleanup
-removing only the Cortex-owned snapshot
-directories it created.
+- After a successful transfer the checkout is removed once its content is
+  proven integrated: HEAD is still its base, the index is clean and the files
+  of the recorded transfer still have exactly the recorded digest. Review and
+  verification read the destination, never the source. A copy edited after its
+  transfer is kept.
+- A finished task (failed, cancelled, completed or deleted) and a checkout
+  retired without effect lose copies that provably hold no change. A copy with
+  unintegrated changes is kept until the owner's retained-checkout decision:
+  requiring the integration removes it after the transfer, keeping it
+  separately preserves it, and only the owner's explicit discard decision (below)
+  deletes it. The runtime never discards unintegrated changes on its own.
+  Copies the owner or coordinator chose to retain, and copies that keep two
+  versions of an ignored file apart, stay.
+- Paused tasks keep the copies a resume needs and lose only integrated ones.
+- Review checkouts are removed when their review settles (see the review
+  checkout recovery at service start).
+- A reconciler runs at service start, when a task driver ends (at most once a
+  minute) and hourly, in bounded passes of at most 16 removals under the
+  repository lock. It also handles registered `cw/assignment-*` and
+  `cw/review-*` checkouts that no store row names: a clean one whose commits
+  are all reachable from another ref is removed; a dirty one, one with unique
+  commits or a locked one is only reported. A recorded checkout whose directory
+  is gone has its administrative entry pruned and its branch deleted when it
+  still points at the base. Kept copies are logged with the reason.
+
+Limits: in the ordinary route the proof covers the files of the recorded
+transfer; changes outside the worker's scope were never transferable and are
+not rechecked after integration.
+
+**Discarding a copy with unintegrated changes.** When Workspace asks the owner
+about a retained worker checkout that holds changes (uncommitted, untracked or
+unmerged commits), the question also offers **Discard the worktree and its
+changes** and **Save a patch, then discard the worktree**. The runtime appends
+these two options itself after the options the coordinator authored; the
+coordinator cannot author, recommend or decide them, the recovery decision tool
+has no discard decision, and a technical question carrying one is never
+auto-decided by the technical timeout. Each option lists the changed files (the
+first 50 by path, plus the full count), their size and the unmerged commit
+count, and states that the deletion is permanent. The client sends it only after
+the owner ticks the confirmation; the service refuses the answer unless it
+carries the exact confirmation text after the option label, and refuses it
+when the copy changed since the question was shown (the decision is bound to a
+digest of the file list, sizes and head commit).
+
+The decision is recorded as `ASSIGNMENT_WORKTREE_DISCARD_DECIDED` (owner,
+`file_list_digest`, file count, bytes, commits, `save_patch`) together with a
+retirement of the checkout. The next cleanup pass then removes the directory,
+its Git registration and its `cw/assignment-*` branch through the ordinary
+removal path (intent recorded first, so an interrupted removal finishes
+without a new decision), after re-checking the copy against the recorded
+digest. With the patch option, the whole difference from the base (commits,
+working changes and untracked files; binary-safe) is first written to the
+task's `attachments/` folder in the project store, and
+`ASSIGNMENT_WORKTREE_REMOVED` records its path and SHA-256; if the patch cannot
+be written the copy stays. The owner can still keep or require integration
+instead; discard is irreversible.
+
+#### Retained checkout decisions
+
+When checking a retained worker checkout, Cortex recognizes reproducible directories from files written by their tools. It checks the signature in `CACHEDIR.TAG` for tagged caches such as Cargo build output, the environment configuration and interpreter for Python virtual environments, and installation metadata against the tracked lockfile for npm packages. These ignored files stay in the source checkout even when the destination has no installation. A declared output inside a cache still requires reconciliation. Changes to tracked source and dependency manifests follow the ordinary transfer rules.
+
+For certain earlier isolated checkouts with a confirmed worker exit and a
+failure before integration began, Workspace can offer **Keep the worktree and
+continue** or **Keep integration required**. The first choice keeps the
+isolated checkout at the path shown in the question. It leaves the intended
+checkout unchanged and requires the current plan to deliver and verify its own
+result. With **Keep integration required**, the runtime retries the transfer
+from the retained worker checkout into the task checkout. This applies to an
+answer recorded before a service restart. The worker's original scope and the
+observed source and destination still govern what can be applied. Independent
+steps can run while the transfer is pending. If a concrete conflict or
+unsupported change prevents the required transfer, the follow-up question
+identifies the retained checkout and reason. The owner can keep it separately
+and continue, or retry integration after reconciliation.
+See [retained-checkout decisions](../../../crates/cortex-core/src/workspace_worktrees/assignments/disposition.rs).
+
+The task coordinator evaluates a technical checkout blocker in the same
+conversation before Workspace opens an owner question. If a witnessed pair
+of different auxiliary files blocks an already required transfer, a checked
+decision can keep each file where it is and continue the source transfer. The runtime
+checks both file versions, the active plan, the recorded scope and the custody
+rules again before applying the transfer. Review and verification still
+apply. A previously open transfer question is superseded after the transfer
+succeeds and its stored answer remains empty. An earlier checkout question
+can suspend planning or reconciliation. A verified transfer restores that
+phase once the task has no other open question for the owner.
+
+For a cancelled checkout with optional changes, the coordinator can keep the
+checkout intact and let the current plan deliver its own result. Workspace checks
+the retained evidence before recording the decision, and protects that checkout
+from purge. A matching open technical question is superseded with no owner
+answer recorded. This action is available only while no saved transfer
+requirement applies.
+
+When the coordinator needs owner input, it writes the question, option labels
+and consequences in the task language. Cortex binds the options to the
+available checkout actions and confirms their evidence before publication.
+An unavailable route, a timeout or an unusable reply leaves a coordinator
+wait. The same evidence is retried using backoff from 60 seconds to 30 minutes,
+including across restart. Changed checkout evidence allows a new coordinator
+turn. An unanswered checkout question from an older runtime is parked with its
+original binding until the coordinator resolves it or supplies a replacement.
+Previously recorded owner choices still govern their original checkout.
+[Coordinator recovery](../../../crates/cortex-core/src/workspace_worktrees/assignments/disposition/consultation.rs)
+
+
+When an ordinary transfer stops before its receipt is recorded, Cortex compares
+the observed destination with the retained versions. A complete match to the
+post-transfer files records the receipt without writing again. A complete match
+to the pre-transfer files allows the normal guarded retry. For a mixed result,
+the coordinator can request one fresh observation of the same retained evidence.
+If the files still disagree, the coordinator asks the owner to restore a complete
+version and request another check. See [transfer recovery](../../../crates/cortex-core/src/workspace_worktrees/assignments/interrupted.rs).
+
+When planning independent package qualification, give the build step the paths it actually modifies. Separate archive-only checks from source changes so they can run without claiming write access to the checkout.

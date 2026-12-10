@@ -1,0 +1,21 @@
+// Rust uses the generated window and globals. Slint views use design_system.slint
+// or the individual kit indexes for non-window components.
+export { ConceptEWindow } from "concept_e.slint";
+export { Theme, Metrics, Typography, InputModality, MotionTokens, MotionKind, MotionMode,
+         StatusStyles, StatusKind, StatusStyle } from "design_system.slint";
+export { MarkdownBridge, MarkdownDocument, MarkdownRow, MarkdownCell, MarkdownHit, MarkdownLink }
+    from "markdown/index.slint";
+// Native-only narrow-window panel rules, callable from Rust through the window's
+// KitPanelRules global (e.g. invoke_inspector_docks).
+export { KitPane, KitPanePresentation, KitPanelRules } from "kit/panels/index.slint";
+// The desktop shell frame and the data types its host fills in.
+export { ShellWindow, ShellPage, ShellBand, ShellNavItem, ShellFact, ShellKv, ShellSideKind,
+         ShellSideRow, ShellStartupState } from "shell/shell.slint";
+export { KitTab } from "kit/overlays/index.slint";
+// The screens inside the shell's page area and the data types their host fills in.
+export { ConvState, ConvItemKind, ConvItem, ConvOption, ConvQuestion, ConvCheck, ConvResult,
+         ConvStatus, ConvView } from "screens/index.slint";
+export { BoardState, BoardColumn, BoardCard, BoardView } from "screens/index.slint";
+export { HomeState, HomeNeed, HomeProject, HomeView } from "screens/index.slint";
+export { SettingsState, SettingsView } from "screens/index.slint";
+export { KitOption } from "kit/controls/index.slint";

@@ -1,0 +1,350 @@
+[
+  {
+    "name": "external_job_poll_checkpoints",
+    "type": "table",
+    "tbl_name": "external_job_poll_checkpoints",
+    "sql": "CREATE TABLE external_job_poll_checkpoints (\n event_id INTEGER PRIMARY KEY REFERENCES runtime_events(id) ON DELETE CASCADE,\n generation INTEGER NOT NULL,\n observed_at_ms INTEGER NOT NULL,\n next_probe_ms INTEGER NOT NULL\n)"
+  },
+  {
+    "name": "runtime_open_commands_update_collision",
+    "type": "trigger",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE TRIGGER runtime_open_commands_update_collision\nBEFORE UPDATE ON runtime_events WHEN OLD.id IS NOT NEW.id\n AND EXISTS(SELECT 1 FROM runtime_events WHERE id=NEW.id\n  AND type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED'))\nBEGIN\n INSERT INTO runtime_open_commands_dirty\n SELECT task_id FROM runtime_events WHERE id=NEW.id\n ON CONFLICT(task_id) DO NOTHING;\n DELETE FROM runtime_open_commands WHERE start_id=NEW.id;\nEND"
+  },
+  {
+    "name": "routing_outcomes",
+    "type": "table",
+    "tbl_name": "routing_outcomes",
+    "sql": "CREATE TABLE routing_outcomes (\n id TEXT PRIMARY KEY NOT NULL,\n task_id TEXT NOT NULL REFERENCES tasks(id),\n scope TEXT NOT NULL CHECK(scope IN ('coordinator','worker','review')),\n task_type TEXT NOT NULL, tier TEXT, complexity TEXT,\n engine TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,\n source TEXT NOT NULL,\n outcome TEXT NOT NULL CHECK(outcome IN ('completed','failed','cancelled','escalated_away')),\n first_pass INTEGER CHECK(first_pass IN (0,1)),\n rework_count INTEGER NOT NULL DEFAULT 0 CHECK(rework_count>=0),\n review_failures INTEGER NOT NULL DEFAULT 0 CHECK(review_failures>=0),\n verification_failures INTEGER NOT NULL DEFAULT 0 CHECK(verification_failures>=0),\n escalations INTEGER NOT NULL DEFAULT 0 CHECK(escalations>=0),\n duration_ms INTEGER CHECK(duration_ms IS NULL OR duration_ms>=0),\n prompts INTEGER CHECK(prompts IS NULL OR prompts>=0),\n tokens_total INTEGER CHECK(tokens_total IS NULL OR tokens_total>=0),\n recorded_at TEXT NOT NULL\n)"
+  },
+  {
+    "name": "routing_outcomes_by_task",
+    "type": "index",
+    "tbl_name": "routing_outcomes",
+    "sql": "CREATE INDEX routing_outcomes_by_task ON routing_outcomes(task_id)"
+  },
+  {
+    "name": "routing_outcomes_cell",
+    "type": "index",
+    "tbl_name": "routing_outcomes",
+    "sql": "CREATE INDEX routing_outcomes_cell ON routing_outcomes(scope,task_type,engine,model,effort,recorded_at)"
+  },
+  {
+    "name": "routing_cells",
+    "type": "table",
+    "tbl_name": "routing_cells",
+    "sql": "CREATE TABLE routing_cells (\n scope TEXT NOT NULL, task_type TEXT NOT NULL, engine TEXT NOT NULL, model TEXT NOT NULL, effort TEXT NOT NULL,\n weight REAL NOT NULL CHECK(weight>=0), ok REAL NOT NULL CHECK(ok>=0),\n rework REAL NOT NULL CHECK(rework>=0), review_fail REAL NOT NULL CHECK(review_fail>=0),\n token_sum REAL NOT NULL CHECK(token_sum>=0), token_weight REAL NOT NULL CHECK(token_weight>=0),\n duration_sum REAL NOT NULL CHECK(duration_sum>=0), duration_weight REAL NOT NULL CHECK(duration_weight>=0),\n last_at TEXT NOT NULL,\n PRIMARY KEY(scope,task_type,engine,model,effort)\n) WITHOUT ROWID"
+  },
+  {
+    "name": "runtime_command_outcomes_ref",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_command_outcomes_ref ON runtime_events(\n task_id, coalesce(json_extract(payload_json,'$.receipt.tool_call_ref'),json_extract(payload_json,'$.ref')), id\n) WHERE type IN ('NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED')"
+  },
+  {
+    "name": "runtime_open_commands",
+    "type": "table",
+    "tbl_name": "runtime_open_commands",
+    "sql": "CREATE TABLE runtime_open_commands (\n task_id TEXT NOT NULL REFERENCES runtime_tasks(task_id) ON DELETE CASCADE,\n start_id INTEGER NOT NULL REFERENCES runtime_events(id) ON UPDATE CASCADE ON DELETE CASCADE,\n command_ref,\n PRIMARY KEY(task_id,start_id)\n) WITHOUT ROWID"
+  },
+  {
+    "name": "runtime_open_commands_change",
+    "type": "trigger",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE TRIGGER runtime_open_commands_change\nAFTER UPDATE ON runtime_events\nWHEN (OLD.type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED')\n   OR NEW.type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED'))\n AND (OLD.task_id IS NOT NEW.task_id OR OLD.id IS NOT NEW.id OR OLD.type IS NOT NEW.type\n  OR (CASE WHEN OLD.type='NATIVE_COMMAND_STARTED' THEN json_extract(OLD.payload_json,'$.ref')\n      ELSE coalesce(json_extract(OLD.payload_json,'$.receipt.tool_call_ref'),json_extract(OLD.payload_json,'$.ref')) END)\n   IS NOT (CASE WHEN NEW.type='NATIVE_COMMAND_STARTED' THEN json_extract(NEW.payload_json,'$.ref')\n      ELSE coalesce(json_extract(NEW.payload_json,'$.receipt.tool_call_ref'),json_extract(NEW.payload_json,'$.ref')) END))\nBEGIN\n INSERT INTO runtime_open_commands_dirty VALUES(OLD.task_id) ON CONFLICT(task_id) DO NOTHING;\n INSERT INTO runtime_open_commands_dirty VALUES(NEW.task_id) ON CONFLICT(task_id) DO NOTHING;\nEND"
+  },
+  {
+    "name": "runtime_open_commands_collision",
+    "type": "trigger",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE TRIGGER runtime_open_commands_collision\nBEFORE INSERT ON runtime_events\nWHEN EXISTS(SELECT 1 FROM runtime_events WHERE id=NEW.id\n AND type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED'))\nBEGIN\n INSERT INTO runtime_open_commands_dirty\n SELECT task_id FROM runtime_events WHERE id=NEW.id\n ON CONFLICT(task_id) DO NOTHING;\n DELETE FROM runtime_open_commands WHERE start_id=NEW.id;\nEND"
+  },
+  {
+    "name": "runtime_open_commands_dirty",
+    "type": "table",
+    "tbl_name": "runtime_open_commands_dirty",
+    "sql": "CREATE TABLE runtime_open_commands_dirty (\n task_id TEXT PRIMARY KEY REFERENCES runtime_tasks(task_id) ON DELETE CASCADE\n) WITHOUT ROWID"
+  },
+  {
+    "name": "runtime_open_commands_event",
+    "type": "index",
+    "tbl_name": "runtime_open_commands",
+    "sql": "CREATE INDEX runtime_open_commands_event ON runtime_open_commands(start_id)"
+  },
+  {
+    "name": "runtime_open_commands_ref",
+    "type": "index",
+    "tbl_name": "runtime_open_commands",
+    "sql": "CREATE INDEX runtime_open_commands_ref ON runtime_open_commands(task_id,command_ref,start_id)"
+  },
+  {
+    "name": "runtime_open_commands_remove",
+    "type": "trigger",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE TRIGGER runtime_open_commands_remove\nAFTER DELETE ON runtime_events WHEN OLD.type IN ('NATIVE_COMMAND_STARTED','NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED')\nBEGIN\n DELETE FROM runtime_open_commands WHERE start_id=OLD.id;\n INSERT INTO runtime_open_commands_dirty VALUES(OLD.task_id) ON CONFLICT(task_id) DO NOTHING;\nEND"
+  },
+  {
+    "name": "runtime_open_commands_settle",
+    "type": "trigger",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE TRIGGER runtime_open_commands_settle\nAFTER INSERT ON runtime_events WHEN NEW.type IN ('NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED')\nBEGIN\n DELETE FROM runtime_open_commands WHERE task_id=NEW.task_id AND start_id<NEW.id\n  AND command_ref=coalesce(json_extract(NEW.payload_json,'$.receipt.tool_call_ref'),json_extract(NEW.payload_json,'$.ref'));\nEND"
+  },
+  {
+    "name": "runtime_open_commands_start",
+    "type": "trigger",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE TRIGGER runtime_open_commands_start\nAFTER INSERT ON runtime_events WHEN NEW.type='NATIVE_COMMAND_STARTED'\nBEGIN\n INSERT INTO runtime_open_commands(task_id,start_id,command_ref)\n SELECT NEW.task_id,NEW.id,json_extract(NEW.payload_json,'$.ref')\n WHERE NOT EXISTS(\n  SELECT 1 FROM runtime_events f WHERE f.task_id=NEW.task_id AND f.id>NEW.id\n   AND f.type IN ('NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED')\n   AND coalesce(json_extract(f.payload_json,'$.receipt.tool_call_ref'),json_extract(f.payload_json,'$.ref'))=json_extract(NEW.payload_json,'$.ref')\n );\nEND"
+  },
+  {
+    "name": "assignment_worktree_baseline_files",
+    "type": "table",
+    "tbl_name": "assignment_worktree_baseline_files",
+    "sql": "CREATE TABLE assignment_worktree_baseline_files (\n task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,\n checkout_id TEXT NOT NULL,\n path TEXT NOT NULL,\n fingerprint_json TEXT NOT NULL,\n retained_text TEXT,\n verified INTEGER NOT NULL DEFAULT 0 CHECK(verified IN (0,1)),\n PRIMARY KEY(task_id,checkout_id,path)\n) WITHOUT ROWID"
+  },
+  {
+    "name": "assignment_worktrees",
+    "type": "table",
+    "tbl_name": "assignment_worktrees",
+    "sql": "CREATE TABLE assignment_worktrees (\n task_id TEXT NOT NULL,\n revision INTEGER NOT NULL,\n node_id TEXT NOT NULL,\n assignment_ref TEXT NOT NULL,\n owner_epoch INTEGER NOT NULL,\n state TEXT NOT NULL CHECK(state IN ('provisioning','bound','integrating','integrated')),\n plan_json TEXT NOT NULL,\n witness_json TEXT,\n integrated_digest TEXT,\n integrated_event INTEGER,\n PRIMARY KEY(task_id,revision,assignment_ref),\n CHECK((state='provisioning')=(witness_json IS NULL)),\n CHECK((state='integrated')=(integrated_digest IS NOT NULL AND integrated_event IS NOT NULL))\n)"
+  },
+  {
+    "name": "code_editor_epoch",
+    "type": "table",
+    "tbl_name": "code_editor_epoch",
+    "sql": "CREATE TABLE code_editor_epoch (\n singleton INTEGER PRIMARY KEY CHECK(singleton=1),\n record_version INTEGER NOT NULL CHECK(record_version=1),\n epoch TEXT NOT NULL\n)"
+  },
+  {
+    "name": "code_owner_file_active",
+    "type": "index",
+    "tbl_name": "code_owner_file_leases",
+    "sql": "CREATE INDEX code_owner_file_active ON code_owner_file_leases(epoch,expires_at)\n WHERE state='active'"
+  },
+  {
+    "name": "code_owner_file_leases",
+    "type": "table",
+    "tbl_name": "code_owner_file_leases",
+    "sql": "CREATE TABLE code_owner_file_leases (\n record_version INTEGER NOT NULL CHECK(record_version=1),\n checkout TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,\n path TEXT NOT NULL, holder TEXT NOT NULL, epoch TEXT NOT NULL,\n token_hash TEXT NOT NULL CHECK(length(token_hash)=64),\n acquired_generation INTEGER NOT NULL CHECK(acquired_generation>0),\n released_generation INTEGER CHECK(released_generation=acquired_generation+1),\n expires_at INTEGER NOT NULL,\n state TEXT NOT NULL CHECK(state IN ('active','released')),\n CHECK((state='active')=(released_generation IS NULL)),\n PRIMARY KEY(checkout,path)\n)"
+  },
+  {
+    "name": "code_writer_active",
+    "type": "index",
+    "tbl_name": "code_writer_reservations",
+    "sql": "CREATE INDEX code_writer_active ON code_writer_reservations(checkout)\n WHERE state IN ('reserved','ambiguous')"
+  },
+  {
+    "name": "code_writer_reservations",
+    "type": "table",
+    "tbl_name": "code_writer_reservations",
+    "sql": "CREATE TABLE code_writer_reservations (\n record_version INTEGER NOT NULL CHECK(record_version=1),\n id TEXT PRIMARY KEY NOT NULL, checkout TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,\n paths TEXT CHECK(paths IS NULL OR json_valid(paths)),\n state TEXT NOT NULL CHECK(state IN ('reserved','ambiguous','released'))\n)"
+  },
+  {
+    "name": "fact_memory",
+    "type": "table",
+    "tbl_name": "fact_memory",
+    "sql": "CREATE TABLE fact_memory (\n sequence INTEGER PRIMARY KEY AUTOINCREMENT,\n task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,\n report_id TEXT NOT NULL REFERENCES reports(id) ON DELETE CASCADE,\n revision INTEGER NOT NULL,\n assignment_ref TEXT NOT NULL,\n attempt_ref TEXT NOT NULL,\n path TEXT NOT NULL,\n sha256 TEXT NOT NULL CHECK(length(sha256)=64),\n observation TEXT NOT NULL CHECK(observation IN ('read','write')),\n failure TEXT CHECK(failure IN ('missing_access','owner_decision','other_role_work','tool_unavailable','check_failed','check_failure_unverified')),\n failed_check TEXT CHECK(json_type(failed_check)='object'),\n UNIQUE(task_id, assignment_ref, path, observation)\n)"
+  },
+  {
+    "name": "fact_memory_path",
+    "type": "index",
+    "tbl_name": "fact_memory",
+    "sql": "CREATE INDEX fact_memory_path ON fact_memory(path, sequence DESC)"
+  },
+  {
+    "name": "review_worktree_bound_immutable",
+    "type": "trigger",
+    "tbl_name": "review_worktrees",
+    "sql": "CREATE TRIGGER review_worktree_bound_immutable\n BEFORE UPDATE ON review_worktrees WHEN OLD.source_digest IS NOT NULL\n BEGIN SELECT RAISE(ABORT, 'immutable'); END"
+  },
+  {
+    "name": "review_worktrees",
+    "type": "table",
+    "tbl_name": "review_worktrees",
+    "sql": "CREATE TABLE review_worktrees (\n task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,\n revision INTEGER NOT NULL,\n node_id TEXT NOT NULL,\n assignment_ref TEXT NOT NULL,\n owner_epoch INTEGER NOT NULL,\n plan_json TEXT NOT NULL,\n witness_json TEXT,\n source_digest TEXT,\n CHECK(source_digest IS NULL OR witness_json IS NOT NULL),\n PRIMARY KEY(task_id,revision,assignment_ref)\n) WITHOUT ROWID"
+  },
+  {
+    "name": "native_worktree_active_draft",
+    "type": "index",
+    "tbl_name": "native_worktree_starts",
+    "sql": "CREATE UNIQUE INDEX native_worktree_active_draft ON native_worktree_starts(project_id,draft_id)\n WHERE state IN ('pending','uncertain','bound')"
+  },
+  {
+    "name": "native_worktree_bound_immutable",
+    "type": "trigger",
+    "tbl_name": "native_worktree_starts",
+    "sql": "CREATE TRIGGER native_worktree_bound_immutable\n BEFORE UPDATE OF project_id,actor_id,request_id,draft_id,draft_version,digest,\n  intent_version,state,plan_json,witness_json,runtime_task_id,error_code ON native_worktree_starts\n WHEN OLD.state='bound' BEGIN SELECT RAISE(ABORT, 'immutable'); END"
+  },
+  {
+    "name": "native_worktree_bound_keep",
+    "type": "trigger",
+    "tbl_name": "native_worktree_starts",
+    "sql": "CREATE TRIGGER native_worktree_bound_keep\n BEFORE DELETE ON native_worktree_starts\n WHEN OLD.state='bound' BEGIN SELECT RAISE(ABORT, 'immutable'); END"
+  },
+  {
+    "name": "native_worktree_starts",
+    "type": "table",
+    "tbl_name": "native_worktree_starts",
+    "sql": "CREATE TABLE native_worktree_starts (\n project_id TEXT NOT NULL, actor_id TEXT NOT NULL, request_id TEXT NOT NULL,\n draft_id TEXT NOT NULL, draft_version INTEGER NOT NULL, digest TEXT NOT NULL,\n intent_version INTEGER NOT NULL CHECK(intent_version=1),\n state TEXT NOT NULL CHECK(state IN ('pending','bound','failed-known','uncertain')),\n plan_json TEXT, witness_json TEXT, runtime_task_id TEXT UNIQUE, error_code TEXT,\n close_cleanup TEXT, purge_cleanup TEXT,\n PRIMARY KEY(project_id,actor_id,request_id)\n)"
+  },
+  {
+    "name": "host_transcript_by_message",
+    "type": "index",
+    "tbl_name": "host_transcript",
+    "sql": "CREATE INDEX host_transcript_by_message ON host_transcript(session_id, kind, message_id)"
+  },
+  {
+    "name": "trusted_channels_by_worker_attempt",
+    "type": "index",
+    "tbl_name": "trusted_channels",
+    "sql": "CREATE INDEX trusted_channels_by_worker_attempt ON trusted_channels(task_id,attempt_id,assignment_id,role,channel_id)"
+  },
+  {
+    "name": "runtime_events_configured_channel",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_configured_channel ON runtime_events(task_id,json_extract(payload_json,'$.channel_id'),id) WHERE type='NATIVE_SESSION_CONFIGURED' AND json_valid(payload_json)"
+  },
+  {
+    "name": "runtime_events_worker_outcome",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_worker_outcome ON runtime_events(task_id,json_extract(payload_json,'$.attempt_id'),json_extract(payload_json,'$.assignment_ref'),type)\n WHERE type IN ('WORKER_FAILED','WORKER_COMPLETED') AND actor='runtime' AND json_valid(payload_json)"
+  },
+  {
+    "name": "runtime_events_by_tool_call_ref",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_by_tool_call_ref ON runtime_events(task_id, json_extract(payload_json,'$.tool_call_ref'), type, id)"
+  },
+  {
+    "name": "runtime_question_descriptions",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_question_descriptions ON runtime_events(\n task_id, json_extract(payload_json,'$.question_id'), id)\n WHERE json_type(payload_json,'$.description')='text'\n AND (type='OWNER_QUESTION_SCOPE_RECORDED' OR\n      (type='USER_QUESTION_REQUESTED' AND (json_extract(payload_json,'$.node_question')=1\n       OR json_extract(payload_json,'$.skill_proposal') IS NOT NULL)))"
+  },
+  {
+    "name": "runtime_events_completed_timing",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_completed_timing ON runtime_events(type,id) WHERE type='WORKER_COMPLETED'"
+  },
+  {
+    "name": "runtime_events_delivery_attempt_timing",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_delivery_attempt_timing ON runtime_events(type,task_id,json_extract(payload_json,'$.attempt'),id)\n WHERE type='NATIVE_ATTEMPT_DELIVERY'"
+  },
+  {
+    "name": "runtime_events_finished_ref",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_finished_ref ON runtime_events(task_id, json_extract(payload_json,'$.receipt.tool_call_ref'), id) WHERE type='NATIVE_COMMAND_FINISHED'"
+  },
+  {
+    "name": "runtime_events_settled_channel_time",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_settled_channel_time ON runtime_events(task_id, json_extract(payload_json,'$.channel_id'), created_at) WHERE type='NATIVE_TURN_SETTLED'"
+  },
+  {
+    "name": "runtime_events_worker_released_assignment",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_worker_released_assignment ON runtime_events(type, task_id, json_extract(payload_json,'$.assignment_ref')) WHERE type='WORKER_RELEASED'"
+  },
+  {
+    "name": "workspace_checkout_roots",
+    "type": "table",
+    "tbl_name": "workspace_checkout_roots",
+    "sql": "CREATE TABLE workspace_checkout_roots (\n checkout_root TEXT PRIMARY KEY NOT NULL,\n logical_root TEXT NOT NULL CHECK(checkout_root <> logical_root)\n)"
+  },
+  {
+    "name": "runtime_events_access_granted_assignment",
+    "type": "index",
+    "tbl_name": "runtime_events",
+    "sql": "CREATE INDEX runtime_events_access_granted_assignment ON runtime_events(task_id, json_extract(payload_json,'$.assignment_ref')) WHERE type='ACCESS_GRANTED'"
+  },
+  {
+    "name": "large_output_blocks",
+    "type": "table",
+    "tbl_name": "large_output_blocks",
+    "sql": "CREATE TABLE large_output_blocks (\n output_id TEXT NOT NULL REFERENCES large_outputs(id) ON DELETE CASCADE,\n block_index INTEGER NOT NULL CHECK(block_index >= -1),\n digest BLOB NOT NULL CHECK(length(digest) = CASE WHEN block_index = -1 THEN 64 ELSE 32 END),\n PRIMARY KEY(output_id, block_index)\n) WITHOUT ROWID"
+  },
+  {
+    "name": "peer_messages",
+    "type": "table",
+    "tbl_name": "peer_messages",
+    "sql": "CREATE TABLE peer_messages (\n id INTEGER PRIMARY KEY AUTOINCREMENT,\n message_id TEXT NOT NULL UNIQUE,\n request_key TEXT NOT NULL,\n source_task_id TEXT NOT NULL REFERENCES runtime_tasks(task_id) ON DELETE CASCADE,\n source_assignment_ref TEXT,\n source_attempt_id TEXT NOT NULL,\n source_channel_id TEXT NOT NULL,\n source_owner_epoch INTEGER NOT NULL,\n target_task_id TEXT NOT NULL REFERENCES runtime_tasks(task_id) ON DELETE CASCADE,\n target_assignment_ref TEXT,\n target_attempt_id TEXT,\n in_reply_to TEXT REFERENCES peer_messages(message_id),\n kind TEXT NOT NULL CHECK(kind IN ('inform','ask','reply','yield_offer','yield_update')),\n body TEXT NOT NULL,\n state TEXT NOT NULL CHECK(state IN ('pending','read','replied','expired','refused')),\n created_at TEXT NOT NULL,\n read_at TEXT,\n replied_at TEXT,\n UNIQUE(source_task_id,source_attempt_id,request_key)\n)"
+  },
+  {
+    "name": "peer_messages_inbox",
+    "type": "index",
+    "tbl_name": "peer_messages",
+    "sql": "CREATE INDEX peer_messages_inbox ON peer_messages(target_task_id,id)"
+  },
+  {
+    "name": "peer_messages_target",
+    "type": "index",
+    "tbl_name": "peer_messages",
+    "sql": "CREATE INDEX peer_messages_target ON peer_messages(target_task_id,state,id)"
+  },
+  {
+    "name": "peer_messages_thread",
+    "type": "index",
+    "tbl_name": "peer_messages",
+    "sql": "CREATE INDEX peer_messages_thread ON peer_messages(in_reply_to,id)"
+  },
+  {
+    "name": "peer_yields",
+    "type": "table",
+    "tbl_name": "peer_yields",
+    "sql": "CREATE TABLE peer_yields (\n offer_id INTEGER PRIMARY KEY,\n holder_task TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,\n waiter_task TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,\n status TEXT NOT NULL CHECK(status IN ('offered','accepted','ready','running')),\n payload_json TEXT NOT NULL\n)"
+  },
+  {
+    "name": "peer_yields_active_holder",
+    "type": "index",
+    "tbl_name": "peer_yields",
+    "sql": "CREATE UNIQUE INDEX peer_yields_active_holder ON peer_yields(holder_task) WHERE status!='offered'"
+  },
+  {
+    "name": "peer_yields_holder",
+    "type": "index",
+    "tbl_name": "peer_yields",
+    "sql": "CREATE INDEX peer_yields_holder ON peer_yields(holder_task,offer_id)"
+  },
+  {
+    "name": "peer_task_waits",
+    "type": "table",
+    "tbl_name": "peer_task_waits",
+    "sql": "CREATE TABLE peer_task_waits (\n waiter_task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,\n target_task TEXT NOT NULL,\n wait_id INTEGER NOT NULL UNIQUE,\n until_state TEXT NOT NULL CHECK(until_state IN ('completed','terminal'))\n)"
+  },
+  {
+    "name": "peer_task_waits_target",
+    "type": "index",
+    "tbl_name": "peer_task_waits",
+    "sql": "CREATE INDEX peer_task_waits_target ON peer_task_waits(target_task)"
+  },
+  {
+    "name": "runtime_tasks_by_state",
+    "type": "index",
+    "tbl_name": "runtime_tasks",
+    "sql": "CREATE INDEX runtime_tasks_by_state ON runtime_tasks(state)"
+  },
+  {
+    "name": "pending_questions_open",
+    "type": "index",
+    "tbl_name": "pending_questions",
+    "sql": "CREATE INDEX pending_questions_open ON pending_questions(task_id) WHERE status='open'"
+  },
+  {
+    "name": "runtime_requests_open_commands",
+    "type": "index",
+    "tbl_name": "runtime_requests",
+    "sql": "CREATE INDEX runtime_requests_open_commands ON runtime_requests(task_id)\n WHERE operation IN ('command_run','outside_command','project_git')\n   AND json_extract(result_json,'$.settled') IS NOT 1 AND json_extract(result_json,'$.complete') IS NOT 1"
+  },
+  {
+    "name": "runtime_requests_handled_commands",
+    "type": "index",
+    "tbl_name": "runtime_requests",
+    "sql": "CREATE INDEX runtime_requests_handled_commands ON runtime_requests(task_id)\n WHERE operation IN ('command_run','outside_command','project_git')\n   AND json_extract(result_json,'$.settled') IS NOT 1 AND json_type(result_json,'$.handle')='object'"
+  }
+]

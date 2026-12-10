@@ -1,0 +1,33 @@
+/* Both conversation surfaces use the feed as the only vertical scroll container. */
+.fold-block .fold-h > .fold { flex: 0 1 auto; min-height: 30px; padding: 0 8px; margin-inline-start: -8px; font-size: 13px; line-height: 1.5; background: transparent; gap: 6px; color: var(--fg-3); }
+.fold-block .fold-h > .fold:hover { color: var(--fg); background: var(--bg-hover); }
+.fold-block > .steps { margin-inline-start: 6px; padding: 2px 0 2px 16px; border-inline-start: 1px solid var(--line); max-height: none; overflow: visible; }
+.step.tool-step > .step-row, .step.tool-step > [data-link-actions] > .step-row { align-items: center; gap: 10px; min-height: 28px; padding: 4px 8px; margin-inline-start: -8px; line-height: 1.5; }
+.tool-step .step-outcome { display: inline-flex; align-self: center; flex: none; }
+.tool-step .step-row .i { flex: none; align-self: center; }
+.tool-step .step-row .step-t { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tool-step .step-row .step-t { flex: 1 1 0; color: var(--fg); font: 12.5px/1.5 var(--mono); }
+.fold-block .fold[aria-expanded="true"] .fold-t { white-space: normal; overflow-wrap: anywhere; }
+.tool-step .step-r { color: var(--fg-3); flex: none; white-space: nowrap; }
+.tool-step .step-r:empty { display: none; }
+.tool-step .ws-step-detail { border: 0; padding: 2px 0; gap: 6px; }
+.tool-step .step-sub { padding-inline-start: 14px; }
+.tool-step .step-sub :is(.args,.ws-out,.ws-out.diff) { max-height: none; padding: 8px 10px; background: var(--bg-input); border-radius: 8px; border: 0; }
+.tool-step .step-sub .args { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-step .step-sub .ws-out.diff { white-space: pre; }
+.ws-batch-steps { list-style: none; margin: 0; padding: 0; }
+.ws-batch-steps > li { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; padding-block: 4px; gap: 4px 8px; color: var(--fg-2); font: var(--t-sec)/1.5 var(--sans); overflow-wrap: anywhere; }
+.ws-batch-steps code, .ws-batch-steps .ws-batch-path { color: var(--fg); font: 12.5px/1.5 var(--mono); text-align: start; white-space: normal; }
+.ws-batch-action { display: inline-flex; gap: 5px; align-items: center; }
+.ws-recorded-data { margin-block-start: 4px; }
+.ws-recorded-data > button { color: var(--fg-3); }
+.ws-script-calls { margin: 0 0 4px; padding: 0; list-style: none; display: grid; gap: 3px; }
+.ws-script-calls > li { display: flex; gap: 6px; align-items: baseline; min-width: 0; overflow-wrap: anywhere; }
+.ws-result-facts { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; }
+.ws-result-facts dt { color: var(--fg-3); }
+.ws-result-facts dd { margin: 0; overflow-wrap: anywhere; }
+.ws-batch-steps { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 8px; }
+.ws-batch-steps > li { grid-template-columns: subgrid; grid-column: 1 / -1; }
+.ws-batch-detail > .ws-step-detail { margin-block: 4px; }
+
+html[data-shell="phone"] :is(.fold-block .fold-h > .fold, .step.tool-step button.step-row) { min-height: 44px; }

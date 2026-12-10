@@ -1,12 +1,11 @@
 # Conventions
 
-Use Python 3 and keep product behavior below `./`. Tool argument contracts
+The product is Rust and contains no Python; keep product behavior below `./`. Tool argument contracts
 belong in the advertised MCP schemas and descriptions, not in skills or
 profiles. Model proposals enter through channel-verified dispatch; runtime transitions
 commit state and events transactionally.
 
-Each project has one `.cortex/cortex.sqlite3` store. Published task documents,
-reports and the current `pipeline.md` are project-local. Reports are immutable;
+Each logical project has one [private home store](storage.md#where-the-database-lives-and-how-it-moves) per channel. Linked worktrees share their channel store. The SQLite index, published documents, reports and current `pipeline.md` live together. Reports are immutable;
 the pipeline is newest edition first. SQLite is the durable index and in-memory
 state is only a cache.
 
@@ -21,7 +20,4 @@ reports required for that assignment. A worker may implement, verify and
 document a bounded change. Add another worker only for a concrete independent
 benefit.
 
-Use `python3 -B`, preserve the no-paid default test policy, and report live ACP
-client checks as unverified until observed and retained; follow the isolated
-dev Paseo procedure in `docs/project/dev-environment.md`. Release-sensitive generation, stamping, package and sync checks
-run sequentially.
+Release-sensitive generation, stamping, package and sync checks run sequentially.

@@ -1,0 +1,238 @@
+/* The result stays in the conversation. Compact layouts move its existing
+   action group into the dock so it remains reachable above the composer. */
+.task-panel.task-conversation .timeline .rcard {
+  margin-block: 32px 16px;
+}
+.task-conversation .timeline .rcard-h {
+  padding: 0;
+  gap: 8px;
+}
+.task-conversation .rv-result-meta {
+  color: var(--fg-2);
+  font: 600 11.5px/1.3 var(--font);
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+.task-conversation .timeline .rcard-title {
+  margin: 6px 0 8px;
+  letter-spacing: -.005em;
+}
+.task-conversation .timeline .rcard-b {
+  padding: 0;
+  margin: 0 0 16px;
+  font: 400 var(--t-content)/1.6 var(--font);
+}
+.task-conversation .rv-card-f.l-bar {
+  gap: 8px;
+  margin-block-start: 12px;
+}
+.task-conversation .rv-card-f.l-bar > :is(.l-bar-start, .l-bar-actions) { display: contents; }
+.task-conversation .rv-card-f .l-reason { order: 1; flex-basis: 100%; text-align: start; }
+.task-conversation .rv-card-f .l-reason:empty { display: none; }
+/* Size each footer action to its current label as space in the row changes. */
+.task-conversation .rv-card-f .ws-request-size { display: none; }
+.task-conversation .rv-card-f .rv-review-link {
+  min-height: 32px;
+  padding: 0 16px;
+  border-radius: 8px;
+  background: var(--primary);
+  color: var(--primary-fg);
+  font: 550 14px/1.5 var(--font);
+}
+.task-conversation .rv-card-f :is(.lnk, .btn):not(.rv-review-link) {
+  min-height: 32px;
+  background: transparent;
+  color: var(--fg-2);
+  text-decoration: none;
+  padding: 0 12px;
+  border-radius: 8px;
+  font: 550 14px/1.5 var(--font);
+}
+.task-conversation .conversation-result-actions .rv-card-f {
+  margin: 0;
+  padding: 6px 0 8px;
+  gap: 4px;
+}
+.task-conversation .conversation-result-actions .rv-card-f > :is(.l-bar-start, .l-bar-actions) {
+  gap: 4px;
+}
+
+.work-dock-content .chg-body .flist { padding-block: 4px 8px; padding-inline: 0 !important; }
+.work-dock-content :is(.dview, .ebody:not(.ws-editor)) { margin-inline: 16px; }
+.work-dock-content .chg-body .fitem {
+  height: auto;
+  min-height: 30px;
+  font: 400 13px/1.5 var(--font);
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+}
+.work-dock-content .chg-body .fitem .trunc { font: 400 12px/1.5 var(--mono); }
+.work-dock-content .code-body .tn .trunc { font: 400 12px/1.9 var(--mono); }
+.work-dock-content .code-body .tn[aria-current="true"] .trunc { font-weight: 600; color: var(--fg); }
+.work-dock-content :is(.dview, .ebody) .code {
+  min-width: 0;
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--bg-input);
+  font: 400 12.5px/1.55 var(--mono);
+}
+.work-dock-content :is(.dview, .ebody) .code :is(.cl, .dl) { min-height: 1.55em; }
+.work-dock-content :is(.dview, .ebody) .code :is(.cl, .dl) > .c {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.work-dock-content .sidechat-log { padding: 4px 16px 24px; }
+.work-dock-content .sidechat-entry { gap: 0; }
+.work-dock-content .sidechat-entry .sidechat-author {
+  margin: 14px 0 0;
+  color: var(--fg-3);
+  font: 550 12px/1.3 var(--font);
+  letter-spacing: .02em;
+}
+.work-dock-content .sidechat-author span { margin-inline-start: 8px; font-weight: 400; }
+.work-dock-content .sidechat-entry :is(.sidechat-q, .sidechat-a) {
+  align-self: stretch;
+  max-width: none;
+  padding: 0;
+  margin: 12px 0 0;
+  background: transparent;
+  font: 400 14px/1.5 var(--font);
+}
+.work-dock-content .sidechat-a { color: var(--fg-2); }
+.work-dock-content .sidechat-q { color: var(--fg); }
+.work-dock-content .sidechat-form {
+  display: flex;
+  flex-flow: row wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 12px 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-raised);
+  font: 400 14px/1.5 var(--font);
+}
+.work-dock-content .sidechat-form:has(> .mc-chat) { flex-flow: column nowrap; align-items: stretch; padding: 0; border: 0; background: transparent; }
+.work-dock-content .sidechat-form textarea.inp {
+  flex: 1 1 7rem;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 0;
+  border: 0;
+  background: transparent;
+  font: 400 14px/1.5 var(--font);
+}
+.work-dock-content .sidechat-actions { flex-wrap: wrap; align-items: center; }
+.work-dock-content .sidechat-actions [type="submit"] {
+  width: 32px;
+  height: 32px;
+  font: 400 14px/1.5 var(--font);
+  padding: 0;
+  border-radius: 50%;
+}
+@media (max-width: 720px) {
+  .task-conversation .conversation-result-actions .rv-card-f :is(.btn, .lnk):not(.rv-review-link) { padding-inline: 10px; }
+  html[data-shell="phone"] .work-dock-content .sidechat-actions [type="submit"] { width: 44px; height: 44px; }
+}
+
+/* The action bar responds to the panel's width, including a narrow dock
+   beside a wide conversation. All reasons and actions remain reachable. */
+@container work-dock (max-width: 520px) {
+  .work-dock-content .rv-panel .l-bar {
+    display: flex;
+    flex-wrap: wrap;
+    height: auto;
+    gap: 4px 8px;
+    padding: 6px 12px;
+  }
+  .work-dock-content .rv-panel .l-bar :is(.l-bar-start, .l-bar-actions) {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    white-space: normal;
+  }
+  .work-dock-content .rv-panel .l-reason { flex: 1 1 100%; text-align: start; }
+  .work-dock-content .rv-panel .l-reason:empty { display: none; }
+
+}
+
+.rv-checks .l-sect .l-sect-t { font: 600 var(--t-row-title)/1.45 var(--font); }
+.rv-checks .l-row .l-row-t { font: 550 var(--t-row-title)/1.5 var(--font); white-space: normal; overflow-wrap: anywhere; }
+.rv-checks .l-row .l-row-d,
+.rv-checks .rv-verification-note { color: var(--fg-2); font: 400 var(--t-detail)/1.5 var(--font); overflow-wrap: anywhere; }
+.rv-checks .l-row .l-row-end { font: 500 13px/1.5 var(--font); }
+.rv-checks .l-row { padding-block: 9px; }
+.rv-checks .l-row:not(.l-row-line) > .l-row-lead { height: calc(var(--t-row-title) * 1.5); }
+.rv-checks .rv-verification-note { margin-block: 4px 10px; padding-inline: var(--inset); }
+.rv-checks { container-type: inline-size; }
+.rv-checks .l-row .l-row-d { display: block; grid-column: 2 / -1; }
+@container (max-width: 520px) {
+  .rv-checks .l-row .l-row-t { grid-column: 2 / -1; }
+  .rv-checks .l-row .l-row-end:not(:empty) { grid-column: 2 / -1; grid-row: 3; justify-self: start; white-space: normal; margin-top: 3px; }
+}
+
+/* Let each filter wrap as a unit as the owner resizes the Changes dock. */
+.work-dock-content .rv-panel .chg-tools {
+  height: auto;
+  min-height: var(--toolbar-h-sm);
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding-block: 4px;
+}
+.work-dock-content .rv-panel .chg-tools > .l-z-start { display: contents; }
+.work-dock-content .rv-panel .chg-tools > .l-z-mid:empty { display: none; }
+.work-dock-content .rv-panel .chg-tools > .l-z-end { margin-inline-start: auto; }
+.work-dock-content .rv-panel .dview .dl:not(.hunk) {
+  grid-template-columns: repeat(2, calc(var(--diff-digits) * 1ch + 4px)) 16px minmax(0, 1fr);
+}
+.work-dock-content .rv-panel .dview .dl > .n { padding-inline-end: 4px; }
+.work-dock-content .rv-panel .dview .dl.hunk {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 2px 8px;
+  padding-inline: 4px;
+}
+.work-dock-content .rv-panel .dl.hunk > span:first-child { overflow-wrap: anywhere; }
+@container work-dock (max-width: 640px) {
+  .work-dock-content .rv-panel .chg-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: fit-content(min(180px, 40%)) minmax(0, 1fr);
+  }
+  .work-dock-content .rv-panel .flist { border-right: 0; border-bottom: 1px solid var(--line); }
+  .work-dock-content .rv-panel .dview { margin-inline: 4px; }
+  .work-dock-content .rv-panel .dview .code { padding-inline: 4px; }
+  .work-dock-content .rv-panel .dview .dl > .c { padding-inline-end: 4px; }
+}
+
+.rv-panel .fhead-path { display: flex; min-width: 0; align-items: baseline; }
+.rv-panel .fhead-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--fg-3); }
+.rv-panel .fhead-name { flex: none; }
+.rv-panel .dview { container: file-diff / inline-size; }
+@container file-diff (max-width: 600px) {
+  .rv-panel .fhead {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    height: auto;
+    padding: 4px 8px;
+    gap: 2px 6px;
+  }
+  .rv-panel .fhead .fhead-name { max-width: 100%; overflow-wrap: anywhere; }
+  .rv-panel .fhead .r { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
+}
+
+.work-dock-content .rv-panel .sbs .side { overflow-x: auto; }
+.work-dock-content .rv-panel .sbs .sl { min-width: max-content; }
+.work-dock-content .rv-panel .sbs .sl > .c { white-space: pre; overflow: visible; }
+.work-dock-content .rv-panel :is(.flist, .dview, .sbs .side):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+@media (forced-colors: none) {
+  .work-dock-content .rv-panel :is(.flist, .dview, .sbs .side) {
+    scrollbar-width: none;
+    scrollbar-gutter: auto;
+  }
+}
