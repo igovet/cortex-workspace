@@ -277,10 +277,10 @@ html[data-shell="phone"] .work-folds :is(.work-fold > summary, .work-fold-link) 
 html[data-shell="phone"] .work-dock-head { height: 44px; min-height: 44px; }
 html[data-shell="phone"] .work-dock-head .work-dock-tab { height: auto; min-height: 0; padding: 0 10px; font: 400 13px/1.5 var(--font); }
 html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; height: 15px; }
+/* The same width in the phone and in a narrow browser window (which has no --phone-drawer-width): 85 % of the screen, at most 360 px. */
 .ws-app:is([data-shell="phone"], [data-compact-web]) {
-  --right-drawer-width: min(86vw, 320px);
+  --right-drawer-width: min(360px, 85%);
 }
-.ws-app[data-shell="phone"] { --right-drawer-width: var(--phone-drawer-width); }
 .ws-app:is([data-shell="phone"], [data-compact-web]) .workspace,
 .ws-app:is([data-shell="phone"], [data-compact-web]) .task-conversation-layout { position: relative; }
 .ws-right-backdrop {
@@ -296,7 +296,7 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
 .ws-app[data-shell="phone"] .ws-right-backdrop { opacity: 0; visibility: hidden; pointer-events: none; }
 .ws-app[data-shell="phone"] .ws-right-backdrop[data-open] { opacity: 1; visibility: visible; pointer-events: auto; }
 .ws-app[data-shell="phone"] [data-dock-dragging] > .ws-right-backdrop { opacity: var(--dp); visibility: visible; }
-.ws-app[data-shell="phone"] .work-dock { box-shadow: var(--elev-3); border-start-start-radius: 16px; border-end-start-radius: 16px; }
+.ws-app[data-shell="phone"] aside.work-dock { box-shadow: var(--elev-3); border-start-start-radius: 16px; border-end-start-radius: 16px; }
 .ws-app[data-shell="phone"] .work-dock[hidden] { display: none; transform: translateX(100%); box-shadow: none; }
 .ws-app[data-shell="phone"] [data-dock-dragging] > .work-dock { display: flex; transform: translateX(calc((1 - var(--dp)) * 100%)); }
 @media (prefers-reduced-motion: no-preference) {

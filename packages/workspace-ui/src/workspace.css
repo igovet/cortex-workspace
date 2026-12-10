@@ -1255,7 +1255,7 @@ button.step-t { text-align: left; font: inherit; }
   .need-shell { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
   .need-shell > .ib { width: 44px; height: 44px; }
   .need-shell > .need { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; grid-template-areas: "title title title age" "kind place branch branch"; column-gap: 8px; row-gap: 3px; align-items: center; height: auto; min-height: 64px; padding-block: 10px; }
-  .need-shell .where, .need-shell .where > .trunc { display: contents; }
+  .need-shell > .need .where, .need-shell > .need .where > .trunc { display: contents; }
   .need-shell .w-title { grid-area: title; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-row-title); font-weight: var(--w-medium); color: var(--fg); }
   .need-shell .w-place { grid-area: place; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-cap); color: var(--fg-3); }
   .need-shell .w-sep { display: none; }

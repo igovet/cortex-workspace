@@ -769,7 +769,8 @@ html[data-shell="phone"] .task-conversation .ws-dc-targets a {
 .ws-file-wait-path { font-size: var(--t-sec); line-height: 1.5; margin-top: 4px; overflow-wrap: anywhere; }
 .ws-file-wait-path ul { margin-block: 4px; padding-inline-start: 20px; }
 
-html[data-shell="phone"] .task-conversation :is(.mine, .brief, .dc-opts .opt .t), html[data-shell="phone"] .composer.mc .mc-field > :is(textarea, .mc-mirror) { font-size: 16px; line-height: 1.5; }
+html[data-shell="phone"] .task-conversation :is(.mine, .brief, .dc-opts .opt .t) { font-size: var(--t-reading); line-height: 1.5; }
+html[data-shell="phone"] .composer.mc .mc-field > :is(textarea, .mc-mirror) { font-size: 16px; line-height: 1.5; }
 html[data-shell="phone"] .composer.mc.mc-chat .c-bar, html[data-shell="phone"] .task-conversation .dock .queue .qrow { --ctl-h: 44px; }
 
 html[data-shell="phone"] .task-conversation .dock .mc-fold .btn { min-height: 44px; }

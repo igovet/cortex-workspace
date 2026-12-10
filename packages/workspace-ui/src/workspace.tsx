@@ -823,6 +823,15 @@ export function Workspace(props: WorkspaceProps) {
   // The logo stands only while the machine has not been heard from, or answered without a view to show. A service that cannot be
   // reached is the offline workspace: the frame with its Offline notice and Retry, as on any later disconnect. Once built, the
   // frame stays, so a retry never drops back to the logo.
+  // The settings read is retried every few seconds on its own, and a remote machine's first answers are often late: the notice appears
+  // only when the read has kept failing for a while, so a start that is merely slow shows none.
+  const [machineNotice, setMachineNotice] = createSignal(false);
+  createEffect(() => {
+    const stuck = !!store.machineIssue() && !store.machineLoaded();
+    if (!stuck) { setMachineNotice(false); return; }
+    const timer = setTimeout(() => setMachineNotice(true), 9000);
+    onCleanup(() => clearTimeout(timer));
+  });
   const unreachable = () => { const s = store.connection().state; return s === "unavailable" || s === "disconnected"; };
   // The machine's own settings (the composer's models and efforts) are part of the first screen: the logo stays until they are in, or
   // until waiting for them has run out, so the interface is never first shown with its pickers still empty.
@@ -869,9 +878,9 @@ export function Workspace(props: WorkspaceProps) {
                 <button class="lnk" onClick={() => void store.reload()}>Retry</button>
               </div>
             </Show>
-            <Show when={store.machineIssue() && !store.machineLoaded() && store.connection().state === "connected"}>
+            <Show when={machineNotice() && store.connection().state === "connected"}>
               <div class="strip warn" role="alert" data-reason={store.machineIssue() ?? undefined}><span>The machine's models and settings could not be read yet. Retrying automatically.</span>
-                <button class="lnk" onClick={() => void store.reload()}>Retry</button>
+                <button class="btn btn-sm" onClick={() => void store.reload()}>Retry</button>
               </div>
             </Show>
             <Show when={store.modelsIssue() && store.connection().state === "connected"}>

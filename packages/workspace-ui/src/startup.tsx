@@ -46,7 +46,11 @@ export function StartupScreen(props: { logo?: JSX.Element; notice?: JSX.Element 
   onCleanup(() => timers.forEach(clearTimeout));
   keepLogo(props.logo);
   const failed = () => !!ws.store.readIssue() || ws.store.connection().state === "unavailable";
-  const reason = () => ws.store.readIssue() ?? ws.store.connection().reason;
+  /** What stopped the first read, in words about the workspace: a task's "this step stopped" sentence is not an answer here. */
+  const reason = () => {
+    const why = ws.store.readIssue() ?? ws.store.connection().reason;
+    return !why || /step stopped for a reason/i.test(why) ? "The machine did not answer. Check that it is on and online." : why;
+  };
   const stalled = () => failed() || waited() === "long";
   return <div class="l-startup">
     <header class="l-startup-band" {...bandHandlers(ws.chrome)}><WindowControls /></header>
