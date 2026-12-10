@@ -11,7 +11,7 @@ export type Block =
   | { kind: "text"; text: string }
   | { kind: "code"; text: string; lang?: string }
   | { kind: "hr" }
-  | { kind: "quote"; blocks: Block[] }
+  | { kind: "quote"; blocks: Block[]; text: string }
   | { kind: "list"; ordered: boolean; start: number; items: Block[][] }
   | { kind: "table"; header: string[]; align: Align[]; rows: string[][] };
 
@@ -94,7 +94,7 @@ function scan(lines: Src[], breaks: boolean, p?: Painter): Block[] {
         p?.line(q.n, "md-quote"); p?.box(q.n, "quote", id); p?.mark(q.n, q.col, q.col + prefix, "md-mark");
         quote.push({ text: q.text.slice(prefix), n: q.n, col: q.col + prefix });
       }
-      out.push({ kind: "quote", blocks: scan(quote, breaks, p) }); continue;
+      out.push({ kind: "quote", blocks: scan(quote, breaks, p), text: quote.map(q => q.text).join("\n") }); continue;
     }
     if (RULE.test(line)) {
       p?.line(src.n, "md-hr"); p?.mark(src.n, src.col, src.col + line.length, "md-mark");

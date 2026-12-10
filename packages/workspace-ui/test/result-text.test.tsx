@@ -510,7 +510,7 @@ it("ends a table at a blank line, a heading, a quote or a fence, and starts a ne
   expect(rowsOf("| A |\n|---|\n| 1 |\n# Next\n| 2 |")).toEqual([["1"]]);
   document.body.innerHTML = "";
   expect(rowsOf("| A |\n|---|\n| 1 |\n> quoted")).toEqual([["1"]]);
-  expect(document.querySelector("blockquote")?.textContent).toBe("quoted");
+  expect([...document.querySelector("blockquote")!.childNodes].filter(n => !(n as Element).classList?.contains("ws-quote-copy")).map(n => n.textContent).join("")).toBe("quoted");
 });
 
 it("reads the delimiter row the GFM way: one hyphen is enough, colons align, a count mismatch is not a table", () => {

@@ -110,7 +110,7 @@
 }
 
 .task-conversation .conversation-reply .ws-msg-tools {
-  margin-top: 0;
+  margin-top: 6px;
 }
 
 .task-conversation .conversation-reply .ai .ws-result-copy > p { margin: 0 0 .65em; }

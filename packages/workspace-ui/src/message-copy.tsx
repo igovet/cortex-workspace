@@ -112,13 +112,13 @@ export function CopySource(props: { menu?: boolean; text: string | null | undefi
 }
 
 /** A code block's own copy control: it copies the block's lines as written, without the fences around them. */
-export function CopyCode(props: { text: string; lang?: string }) {
+export function CopyCode(props: { text: string; lang?: string; label?: string }) {
   let button: HTMLButtonElement | undefined;
   const { state, copy, manual, dismiss } = createCopy(() => props.text);
   return <span class="ws-code-tools">
     <CopyNote state={state()} />
     <Show when={manual() !== null}><ManualCopy value={manual()!} dismiss={dismiss} trigger={() => button} /></Show>
-    <button ref={button} type="button" class="ws-code-copy" aria-label={props.lang ? `Copy ${props.lang} code` : "Copy code"} onClick={() => void copy()}>
+    <button ref={button} type="button" class="ws-code-copy" aria-label={props.label ?? (props.lang ? `Copy ${props.lang} code` : "Copy code")} onClick={() => void copy()}>
       <I n={state() === "copied" ? "check" : "copy"} s={12} /><span>Copy</span>
     </button>
   </span>;

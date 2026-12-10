@@ -167,7 +167,7 @@ function Blocks(props: { blocks: Block[]; links: Links }) {
         <pre><code>{b.text}</code></pre>
       </div>
       : b.kind === "hr" ? <hr />
-      : b.kind === "quote" ? <blockquote><Blocks links={props.links} blocks={b.blocks} /></blockquote>
+      : b.kind === "quote" ? <blockquote class="ws-quote"><span class="ws-quote-copy"><CopyCode text={b.text} label="Copy quoted text" /></span><Blocks links={props.links} blocks={b.blocks} /></blockquote>
       : b.kind === "list" ? <Dynamic component={b.ordered ? "ol" : "ul"} start={b.ordered ? b.start : undefined}><For each={b.items}>{item => <li><Blocks links={props.links} blocks={item} /></li>}</For></Dynamic>
       : b.kind === "table" ? <div class="ws-result-table"><table><thead><tr><For each={b.header}>{(cell, i) => <th scope="col" style={{ "text-align": b.align[i()] }}>{inline(cell, props.links)}</th>}</For></tr></thead><tbody><For each={b.rows}>{row => <tr><For each={row}>{(cell, n) => <td style={{ "text-align": b.align[n()] }}>{inline(cell, props.links)}</td>}</For></tr>}</For></tbody></table></div>
       : <p>{inline(b.text, props.links)}</p>

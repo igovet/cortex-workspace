@@ -949,6 +949,11 @@ input.chk { margin-top: 1px; }
    into whatever surface holds them, so a code panel, an inline code chip or a quote reads on a bubble, a card and a composer alike. */
 .ws-result-copy, .mc-field { --md-tint: color-mix(in srgb, var(--fg) 5%, transparent); --md-chip: color-mix(in srgb, var(--fg) 9%, transparent); --md-line: color-mix(in srgb, var(--fg) 14%, transparent); }
 .ws-result-copy blockquote { display: grid; gap: 8px; padding: 8px 12px; border: 1px solid var(--md-line); border-radius: var(--r-ctl); color: var(--fg-2); }
+/* A quoted block (often text to forward) has its own Copy in its corner, shown on hover or focus like a code block's. */
+.ws-result-copy blockquote.ws-quote { position: relative; }
+.ws-quote-copy { user-select: none; position: absolute; top: 4px; right: 4px; opacity: 0; border-radius: var(--r-ctl); background: var(--bg-raised); transition: opacity .12s; }
+.ws-quote:hover > .ws-quote-copy, .ws-quote-copy:focus-within { opacity: 1; }
+@media (hover: none) { .ws-quote-copy { opacity: 1; } }
 .ws-result-copy :not(pre) > code { padding: 0 .3em; border-radius: 4px; background: var(--md-chip); }
 .ws-result-copy del { color: var(--fg-2); text-decoration-color: var(--fg-3); }
 .ws-result-copy hr { height: 0; margin: 12px 0; border: 0; border-top: 1px solid var(--md-line); }
