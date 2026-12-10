@@ -371,3 +371,136 @@ fn the_consultation_may_word_the_question_but_never_retry_the_repeat() {
     })
     .unwrap();
 }
+
+/// A failed check that carries no argv (a diagnosis or an outcome binding): its identity
+/// is the check's name.
+fn failed_named(db: &Transaction<'_>, task: &str, n: i64, name: &str, digest: &str) -> i64 {
+    let revision = domain::task_tx(db, task).unwrap().1;
+    lifecycle::event_tx(
+        db,
+        task,
+        "VERIFICATION_FAILED",
+        json!({"revision":revision,"failure_key":format!("{n:064x}"),
+            "observed_checkout_digest":digest,
+            "checks":[{"name":name,"kind":"outcome_binding","complete":true,"exit_code":1,
+                "revision":revision}]}),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_failing_check_without_argv_is_still_guarded_by_its_name() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        let a = failed_named(db, &task, 1, "outcome-binding", &"e".repeat(64));
+        assert!(!no_progress::guard_tx(db, &task, a)?);
+        let b = failed_named(db, &task, 2, "outcome-binding", &"e".repeat(64));
+        assert!(no_progress::guard_tx(db, &task, b)?);
+        let recorded = latest(db, &task, no_progress::EVENT);
+        assert_eq!(recorded["rule"], "same_state");
+        assert_eq!(recorded["commands"], json!(["check:outcome-binding"]));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn two_alternating_failing_checks_trip_the_set_rule_whatever_the_digest_does() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        let other = ["cargo", "test"];
+        for n in 1..no_progress::MAX_SET_CYCLES as i64 {
+            let argv: &[&str] = if n % 2 == 1 { &GATE } else { &other };
+            let id = failed(db, &task, n, argv, &format!("{n:064}"), json!([]));
+            assert!(!no_progress::guard_tx(db, &task, id)?, "cycle {n}");
+        }
+        let n = no_progress::MAX_SET_CYCLES as i64;
+        let argv: &[&str] = if n % 2 == 1 { &GATE } else { &other };
+        let id = failed(db, &task, n, argv, &format!("{n:064}"), json!([]));
+        assert!(no_progress::guard_tx(db, &task, id)?);
+        let recorded = latest(db, &task, no_progress::EVENT);
+        assert_eq!(recorded["rule"], "set_cycle");
+        assert_eq!(recorded["signatures"], 2);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn alternating_checks_on_an_unchanged_project_trip_the_same_state_rule() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        let other = ["cargo", "test"];
+        let digest = "9".repeat(64);
+        let a = failed(db, &task, 1, &GATE, &digest, json!([]));
+        assert!(!no_progress::guard_tx(db, &task, a)?);
+        let b = failed(db, &task, 2, &other, &digest, json!([]));
+        assert!(!no_progress::guard_tx(db, &task, b)?);
+        let c = failed(db, &task, 3, &GATE, &digest, json!([]));
+        assert!(no_progress::guard_tx(db, &task, c)?);
+        assert_eq!(latest(db, &task, no_progress::EVENT)["rule"], "same_state");
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// An owner answer to some other question: `selected` is the chosen option index.
+fn answer_other_question(
+    db: &Transaction<'_>,
+    task: &str,
+    id: &str,
+    options: Value,
+    text: &str,
+    selected: Option<i64>,
+) {
+    db.execute(
+        "INSERT INTO pending_questions(id,task_id,assignment_ref,dedup_key,text,options_json,status,
+            answer_text,answer_source,created_at,answered_at)
+         VALUES (?,?,NULL,?,'Which branch?',?,'answered',?,'text','now','now')",
+        (id, task, id, options.to_string(), text),
+    )
+    .unwrap();
+    let mut payload = json!({"question_id":id,"answer_source":"text"});
+    if let Some(selected) = selected {
+        payload["selected_option_index"] = json!(selected);
+    }
+    lifecycle::event_tx(db, task, "USER_ANSWER_RECEIVED", payload).unwrap();
+}
+
+#[test]
+fn an_option_answer_to_an_unrelated_question_does_not_reset_the_window() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        let a = failed(db, &task, 1, &GATE, &"1".repeat(64), json!([]));
+        assert!(!no_progress::guard_tx(db, &task, a)?);
+        answer_other_question(db, &task, "q-branch", json!(["main", "dev"]), "dev", Some(1));
+        let b = failed(db, &task, 2, &GATE, &"1".repeat(64), json!([]));
+        assert!(
+            no_progress::guard_tx(db, &task, b)?,
+            "a plain choice changes nothing for the failing check"
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_free_text_answer_is_new_steering_and_resets_the_window() {
+    let (_p, s, task) = start();
+    s.write(|db| {
+        let a = failed(db, &task, 1, &GATE, &"1".repeat(64), json!([]));
+        assert!(!no_progress::guard_tx(db, &task, a)?);
+        answer_other_question(
+            db,
+            &task,
+            "q-free",
+            json!(["main", "dev"]),
+            "Patch the lockfile first, then rerun the gate",
+            None,
+        );
+        let b = failed(db, &task, 2, &GATE, &"1".repeat(64), json!([]));
+        assert!(!no_progress::guard_tx(db, &task, b)?);
+        Ok(())
+    })
+    .unwrap();
+}
