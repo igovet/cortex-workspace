@@ -115,9 +115,10 @@ change, the new review uses its own snapshot and can ask again. The result keeps
 the comparison visible as not run after an exclusion.
 
 In Workspace, an owner who wants to answer later can enter `/cortex-defer`
-as free text on an ordinary question. The owner can also say “I'll let you
-know when processing finishes” or «Сообщу, когда обработка закончится».
-The runtime records the answer and pauses the task under the normal Pause
+as the whole answer to an ordinary question, or choose an option the coordinator
+marked `after: pause`. Free text never pauses the task, in any language: the
+runtime does not match phrases such as “I'll let you know when processing
+finishes”. The runtime records the answer and pauses the task under the normal Pause
 rules. The task keeps its pending work and resumes through Continue. Permission
 cards, skill proposals and runtime stop options keep their own answer rules.
 
@@ -152,12 +153,15 @@ The former owner CLI (`cortex_commands`) was removed. Stop a command from the Wo
 
 `/cortex-finish` (with no argument) is the explicit owner command to close the current task **without** claiming unfinished checks passed. It captures the command as a real user source before the runtime's stop marker, uses the same task-owned worker/coordinator termination and question/steering fencing as `/cortex-stop`, and records `USER_FORCE_FINISHED`. The terminal state is `CANCELLED`, not verified `COMPLETED`. A replay of the same queued message identity cannot create a second closure event.
 
-Force-finish keywords (`Stop`, `Закрыть как есть`, `close as is`, `finish now` and
-the like) apply **only** to the runtime's own stop question, recognised by its structured
-marker. On a coordinator or worker question they are ordinary answer text: an option labelled
-`Stop` (for example "Stop the daemon first or keep it?") answers that question and never
-cancels the task. Use `/cortex-finish` to close a task at any time. Model text alone cannot
-trigger this transition.
+On the runtime's own stop question (recognised by its structured marker) only the Finish
+option finishes the task: chosen by its structured option index (the option's recorded
+`finish` action), by its number or by its offered label, or with the explicit
+`/cortex-finish` command. Free text such as `Stop`, `Закрыть как есть`, `close as is` or
+`finish now` is an ordinary answer in any language: it neither cancels the task nor
+releases a direct answer as an owner close. On a coordinator or worker question an option
+labelled `Stop` (for example "Stop the daemon first or keep it?") answers that question and
+never cancels the task. Use `/cortex-finish` to close a task at any time. Model text alone
+cannot trigger this transition.
 
 The runtime's own stop question (asked when the runtime stops a task on a blocker) is different. It is asked in the task's language (the task's `ru`/`en` setting; for `auto`, the language of the task's own text) and names the reason in plain words (for example "a worker session could not start" / "не удалось запустить сессию воркера"); an unrecognised reason is named as an internal stop with its code in parentheses. Below that line it says, from recorded facts, what happened (the step by role and goal, what it needed and what prevented it: the reviewer's verdict, words and report; the failing verification commands with their exit codes; the denied files and the rule; the task holding the files), then what each of its two answers does and which one is recommended when one clearly is (`crates/cortex-core/src/lifecycle/stop_notice.rs`). The answers keep their labels. The question's decision record also carries each answer's consequence (`detail`, `action`, `recommended`), its one-line `headline` and `targets` the desktop opens: the blocking task, the review report ("Open review findings") and the denied path. A question the runtime replaces with a later one names it (`replacedBy`), and the Conversation reads it as "Replaced by the question below: <reason>". A driver error that arrives while the task already waits on such a question never replaces it. The runtime recognises it by a structured marker on the question, not by its wording, so a
 coordinator question with the same text never force-finishes the task. Its Finish option (by number,

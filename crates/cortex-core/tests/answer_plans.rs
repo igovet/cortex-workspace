@@ -320,3 +320,73 @@ fn a_followup_answer_after_an_answer_needs_the_informational_signal() {
     .unwrap();
     assert_eq!(receipt["state"], "WAITING_USER");
 }
+
+/// The read-only worker failed instead of finishing: the runtime hands the plan back to the
+/// coordinator, who is planning again with the node failed.
+fn fail_workers(s: &Store) {
+    s.write(|db| {
+        let revision = domain::task_tx(db, "t")?.1;
+        db.execute(
+            "UPDATE runtime_nodes SET status='failed',assignment_ref='a'||revision WHERE task_id='t' AND revision=?",
+            [revision],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    planning(s);
+}
+
+/// Dead end of the second answer plan: its read-only worker failed, a third answer plan
+/// is refused and a direct answer used to be refused too. The coordinator may answer from
+/// what the retained reports establish when it lists the failed part as not verified.
+#[test]
+fn a_failed_node_of_the_last_answer_plan_allows_an_answer_that_lists_the_failed_part() {
+    let (_p, s) = task();
+    accept(&s, "k1", &answer_plan()).unwrap();
+    finish_workers(&s);
+    resume_planning(&s);
+    let mut second = answer_plan();
+    second["missing_piece"] = json!("The deployed build id on the stage server");
+    accept(&s, "k2", &second).unwrap();
+    fail_workers(&s);
+    let mut third = second.clone();
+    third["missing_piece"] = json!("Another thing");
+    assert_eq!(accept(&s, "k3", &third).unwrap_err().code(), "answer_plan_replan_limit");
+    // The failed part must be disclosed; an undisclosed one is refused with its name.
+    let refused = answer(&s, "ans0", json!({})).unwrap_err();
+    assert_eq!(refused.code(), "synthesis_gaps_undisclosed", "{refused:?}");
+    let receipt = answer(
+        &s,
+        "ans",
+        json!({"not_verified":[{"item":"look","blocker":"The stage server could not be reached"}]}),
+    )
+    .unwrap();
+    assert_eq!(receipt["state"], "WAITING_USER");
+    assert_eq!(state(&s), (TaskState::WaitingUser, Some(reconciliation::ANSWERED.into())));
+    s.read(|db| {
+        let text: String =
+            db.query_row("SELECT synthesis FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?;
+        assert!(text.contains("Not verified") && text.contains("could not be reached"), "{text}");
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A failure in the first answer plan still has the ordinary way on (a second plan), so the
+/// direct answer stays unavailable there.
+#[test]
+fn a_failed_node_of_the_first_answer_plan_keeps_the_direct_answer_closed() {
+    let (_p, s) = task();
+    accept(&s, "k1", &answer_plan()).unwrap();
+    fail_workers(&s);
+    let refused = answer(
+        &s,
+        "ans",
+        json!({"not_verified":[{"item":"look","blocker":"unreachable"}]}),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code(), "direct_answer_not_allowed");
+    let mut second = answer_plan();
+    second["missing_piece"] = json!("The deployed build id on the stage server");
+    accept(&s, "k2", &second).unwrap();
+}

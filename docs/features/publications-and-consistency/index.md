@@ -21,6 +21,38 @@ For a required section, positioned reads can cover the listed missing ranges. Re
 must be recorded for the same assignment, channel, attempt and report edition; the
 refusal does not expose report text or cursor values.
 
+## Before a result is submitted: required progress and `check_only`
+
+Refusals of a worker result (the most frequent ones are `review_file_coverage_required`,
+`required_reports_unread` and `open_failed_check`) are told to the worker before it
+submits, in two ways. Neither adds a rule; both show what the real submission decides.
+
+- **Progress in read replies.** The replies of `project_read`, `read_report` and
+  `read_batch` of an execution or review attempt carry `required_progress` next to
+  their own result (also as a JSON member of the reply text, or as one extra text item
+  when the reply text is not JSON): for a review `review_files`
+  (`required_files`, `read`, `unread`, `next` with the first unread paths and why, `more_unread`)
+  and `predecessor_reports` (unread count, `report_id` and `next_cursor` to continue);
+  for an execution worker `required_reports` (`required`, `unread`, `next` with
+  `report_id`, `next_cursor` and the missing character ranges). The counters are computed
+  from the same records as the refusals (`review_coverage_progress_tx`,
+  `required_report_preflight`), so `unread` 0 means that part is met. They are
+  advisory and absent when the attempt owes no required reading; a failure to compute
+  them never changes the read result.
+- **`result_submit` with `check_only: true`.** The advertised `check_only` property of
+  `result_submit` runs the content validation the real call runs first (report and
+  template sections, checks and open failed checks, unsettled commands, required
+  reports, review file and goal coverage, blockers) and replies `check_only: true`,
+  `submitted: false` and `would_accept: true`, or `would_accept: false` with the exact
+  `code`, `missing` items, `field` and `hint` the real call would refuse with. It
+  publishes no report, binds no `request_key`, records no `WORKER_RESULT_REFUSED`, reads
+  no file for the reviewer (the inline reads of a coverage refusal belong to the real
+  refusal), stops no uncited command and does not count toward the repeated-refusal
+  relief. `not_checked` lists what only the real submission decides: the request-key
+  binding and publication, a review's checkout drift at that moment, an open assignment
+  question and deliverable outputs, and the relief after repeated refusals. A clean check
+  is therefore not an acceptance guarantee.
+
 Runtime-generated pipeline editions install directly under the publication lock, without first saving and rereading a draft. The filesystem journal binds staged bytes and the previous edition to the SQLite edition and delivery receipt. Recovery checks the exact journal and committed row before preserving a publication or restoring its previous edition. A successful commit can leave cleanup of private scratch files for a later reconciliation. Matching delivery retries reuse the receipt. Worker reports still use the immutable report publication path. See [runtime pipeline publication](../../../crates/cortex-core/src/store/documents.rs) and [journal recovery](../../../crates/cortex-core/src/store/publication.rs).
 
 Workers submit a result with its report as one required top-level plain string,

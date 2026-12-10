@@ -451,11 +451,13 @@ Every structural gate passed; none compared the result with the goal.
   The coordinator sees the exact pairs in `plan_summary.carry_forward_available` and
   in the `carry_forward_available` field of a `plan_outcome_uncovered` refusal, and
   names each in `plan.carried_outcomes` as `{id, report_ref}`. Acceptance binds every
-  entry to the retained records: the report must be the published report of that
-  review, bound to its digest, and the review must be the latest completed review of
-  the plan in force with verdict `APPROVE`; anything else is refused
-  (`plan_carry_forward_unbound`), so nothing is carried on an absent or unpublished
-  review and an old receipt cannot be replayed once a newer revision exists. An
+  entry to the retained records by outcome id: the runtime replaces a stale, foreign
+  or missing `report_ref` with the published report of the approving review, bound to
+  its digest, because the id is unique among the approved deliveries. The review must
+  be the latest completed review of the plan in force with verdict `APPROVE`; an id
+  that review did not deliver is refused (`plan_carry_forward_unbound`), so nothing
+  is carried on an absent or unpublished review and an old receipt cannot be replayed
+  once a newer revision exists. An
   outcome is carried, delivered by a task or deferred, never two of them
   (`plan_carry_forward_conflict`; a malformed entry is `invalid_plan_carry_forward`).
   The stored plan keeps the runtime's own record of each entry (`report_digest`,

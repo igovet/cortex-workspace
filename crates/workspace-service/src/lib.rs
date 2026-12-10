@@ -90,6 +90,7 @@ mod native_recovery;
 mod native_related;
 mod native_release_verification;
 mod native_resources;
+mod native_required_progress;
 mod native_results;
 mod native_review_delivery;
 mod native_route_hold;

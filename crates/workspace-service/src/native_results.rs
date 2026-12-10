@@ -1352,6 +1352,39 @@ mod evidence_tests {
         }
         let mut args = json!({"request_key":"submit","report":report,"summary":"One check is open.",
             "checks":[{"name":"tests","outcome":"failed","tool_call_ref":reference}]});
+        // A check_only call reports exactly what the real submission would refuse and
+        // records nothing: no refusal event, no result, the attempt stays running.
+        let recorded = |store: &Store| -> (i64, i64, String) {
+            store
+                .read(|db| {
+                    Ok((
+                        db.query_row(
+                            "SELECT count(*) FROM runtime_events WHERE type='WORKER_RESULT_REFUSED'",
+                            [],
+                            |r| r.get(0),
+                        )?,
+                        db.query_row(
+                            "SELECT count(*) FROM task_events WHERE event_type='worker_result'",
+                            [],
+                            |r| r.get(0),
+                        )?,
+                        db.query_row(
+                            "SELECT status FROM runtime_nodes WHERE assignment_ref='a'",
+                            [],
+                            |r| r.get(0),
+                        )?,
+                    ))
+                })
+                .unwrap()
+        };
+        let checked =
+            check_only(&store, &c, &i, &args, EvidenceSnapshot::default(), &[], false).unwrap();
+        assert_eq!(checked["check_only"], true, "{checked}");
+        assert_eq!(checked["submitted"], false);
+        assert_eq!(checked["would_accept"], false);
+        assert_eq!(checked["code"], "open_failed_check");
+        assert!(checked["missing"].to_string().contains(reference), "{checked}");
+        assert_eq!(recorded(&store), (0, 0, "running".to_owned()));
         let error = submit(&store, &c, &i, &args, EvidenceSnapshot::default(), &[]).unwrap_err();
         assert_eq!(error.code(), "open_failed_check");
         let items = refusal_missing(&store, &c, &i, &args, error.code()).unwrap();
@@ -1370,6 +1403,14 @@ mod evidence_tests {
         args["blocker"] =
             json!({"kind":"owner_decision","detail":"A rerun may repeat an external write."});
         args["checks"] = json!([]);
+        // The honest failure passes the check and still records nothing.
+        let before = recorded(&store);
+        let checked =
+            check_only(&store, &c, &i, &args, EvidenceSnapshot::default(), &[], false).unwrap();
+        assert_eq!(checked["would_accept"], true, "{checked}");
+        assert_eq!(checked["submitted"], false);
+        assert!(checked["not_checked"].as_array().is_some_and(|n| !n.is_empty()));
+        assert_eq!(recorded(&store), before);
         let receipt = submit(&store, &c, &i, &args, EvidenceSnapshot::default(), &[]).unwrap();
         assert_eq!(receipt["outcome"], "recorded");
         assert_eq!(receipt["certified"], false);
@@ -2527,6 +2568,120 @@ pub(super) fn submit(
     }
     outcome
 }
+/// What a `check_only` answer says the real submission also decides, so a clean check
+/// is never read as an acceptance guarantee.
+const CHECK_ONLY_NOT_CHECKED: [&str; 4] = [
+    "request_key binding and report publication",
+    "a review's checkout drift at the moment of submission (review_project_revision_changed, review_project_revision_unstable)",
+    "an open question of this assignment and the assigned deliverable outputs",
+    "the runtime's relief after repeated identical refusals (a check never counts toward it)",
+];
+
+/// A side-effect-free pre-check of a `result_submit`: it runs the content validation
+/// the real submission runs first (report, checks, open failed checks, unsettled
+/// commands, required reports, review file coverage, goal coverage, blockers and report
+/// sections) and answers with exactly what the real submission would refuse, or that it
+/// would pass them. It publishes no report, binds no `request_key`, records no refusal
+/// event, reads no file for the reviewer and stops no command; a later real submission
+/// behaves as if it never ran.
+pub(super) fn check_only(
+    store: &Store,
+    credential: &Credential,
+    expected: &Identity,
+    args: &Value,
+    mut evidence: EvidenceSnapshot,
+    superseded_commands: &[String],
+    reviewer: bool,
+) -> CoreResult<Value> {
+    let i = store
+        .read(|db| channels::authenticate(db, &credential.channel_id, credential.secret(), true))?;
+    if &i != expected {
+        return Err(CoreError::Refused("channel_identity_changed"));
+    }
+    if evidence.incomplete || evidence.cap_reached || evidence.metadata_only {
+        evidence.project_digest = None;
+    }
+    let assignment = i
+        .assignment
+        .as_deref()
+        .ok_or(CoreError::Refused("worker_required"))?;
+    let key = text(args, "request_key")?;
+    let unstable_review = i.stage.as_deref() == Some("review")
+        && store.read(|db| {
+            Ok(lifecycle::review::unstable_handoff_observation(db, &i.task, assignment, key, args)?
+                .is_some())
+        })?;
+    // Validation stashes the repair findings of a scope refusal for the next real
+    // refusal record: keep an earlier real stash and drop the check's own.
+    let earlier_stash = review_carry::take(&credential.channel_id);
+    let verdict = (|| -> CoreResult<()> {
+        if args["assignment_outcome"] != "failed" {
+            store.read(|db| {
+                cortex_core::lifecycle::shared_conflict::require_submission(db, &i)
+            })?;
+        }
+        let checks = validate_result_with(
+            store,
+            credential,
+            &i,
+            args,
+            &mut evidence,
+            &Relief::default(),
+            unstable_review,
+        )?;
+        if args["assignment_outcome"] != "failed" {
+            let pending = store.read(|db| {
+                pending_commands(db, &i.task, &credential.channel_id, superseded_commands)
+            })?;
+            if !pending.is_empty() {
+                let mut items = unresolved_check_items(&checks, &[]);
+                items.extend(pending.into_iter().map(|reference| match reference {
+                    Some(reference) => format!(
+                        "Command [{}]: no settled receipt; inspect its current status",
+                        check_text(&reference, 160)
+                    ),
+                    None => {
+                        "An owned command has no settled receipt or retained reference.".to_owned()
+                    }
+                }));
+                refusal_details(&credential.channel_id, "command_not_settled", items);
+                return Err(CoreError::Refused("command_not_settled"));
+            }
+        }
+        report_structure(store, &i, args)?;
+        Ok(())
+    })();
+    let _ = review_carry::take(&credential.channel_id);
+    if !earlier_stash.is_empty() {
+        review_carry::stash(&credential.channel_id, &earlier_stash);
+    }
+    match verdict {
+        Ok(()) => {
+            if let Ok(mut details) = REFUSAL_DETAILS.lock() {
+                details.remove(&credential.channel_id);
+            }
+            Ok(json!({"check_only":true,"submitted":false,"would_accept":true,
+                "not_checked":CHECK_ONLY_NOT_CHECKED,
+                "message":"Nothing was submitted. The content checks the real result_submit runs first found nothing to refuse; submit again without check_only to record the result."}))
+        }
+        Err(error) if correctable(error.code()) => {
+            let code = error.code();
+            let missing = refusal_missing(store, credential, &i, args, code);
+            let mut value = submission_refusal(code, missing, reviewer)["structuredContent"].clone();
+            value["check_only"] = json!(true);
+            value["submitted"] = json!(false);
+            value["would_accept"] = json!(false);
+            value["not_checked"] = json!(CHECK_ONLY_NOT_CHECKED);
+            let hint = value["hint"].as_str().unwrap_or_default().to_owned();
+            value["message"] = json!(format!(
+                "Nothing was submitted or recorded. A real result_submit with these arguments would be refused ({code}). {hint} Correct the result, check again if you like, then submit."
+            ));
+            Ok(value)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// The relief for the `code` refusal of `args` once it is the
 /// [`SAME_REFUSAL_LIMIT`]-th identical one of this attempt: the arguments to record,
 /// what the runtime relaxes, the action (`disclosed` or `failed_assignment`) and the

@@ -578,7 +578,7 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
     }
     Ok(summary)
 }
-const CARRY_FORWARD_NOTE: &str = "outcomes the latest independent review of the plan in force approved as delivered, each with that review's exact report_ref. A replacement plan may list them in plan.carried_outcomes ([{\"id\":...,\"report_ref\":...}]) instead of a task's delivers; only new work needs a delivering task. A carried outcome stays part of the goal: the new plan's own independent review and the final verification still judge it, and an entry that does not match this list is refused (plan_carry_forward_unbound)";
+const CARRY_FORWARD_NOTE: &str = "outcomes the latest independent review of the plan in force approved as delivered, each with that review's exact report_ref. A replacement plan may list them in plan.carried_outcomes ([{\"id\":...,\"report_ref\":...}]) instead of a task's delivers; only new work needs a delivering task. A carried outcome stays part of the goal: the new plan's own independent review and the final verification still judge it, and the runtime binds each entry to this list by outcome id (a stale or missing report_ref is corrected); an id not on this list is refused (plan_carry_forward_unbound)";
 /// Size above which deferral reasons in `plan_summary.outcomes` are shortened.
 const OUTCOME_BUDGET: usize = 40_000;
 const OUTCOMES_NOTE: &str = "the goal outcomes of the plan in force, verbatim. A new plan (replan, continuation or steering amendment) keeps every one with the same id: repeat its exact statement, or send only {\"id\":...} (plus deferred when no task delivers it) and the runtime fills the recorded statement. A changed statement is refused (plan_outcome_dropped); add a new outcome instead. deferred_by \"runtime\" marks an outcome the runtime kept after a plan dropped it: like every outcome it is still owed, and the task completes only when a final result reports it done or the owner closes the task as is";
@@ -660,6 +660,38 @@ pub fn record_owed_plan_inputs(
     Ok(())
 }
 
+/// Refusals of the same owed plan inputs after which the runtime stops asking for the
+/// re-read and lets the proposal through (the changed paths stay in the event).
+pub const MAX_OWED_PLAN_INPUT_REFUSALS: i64 = 3;
+
+/// When the owed plan inputs were refused [`MAX_OWED_PLAN_INPUT_REFUSALS`] times, record
+/// `PLAN_INPUTS_WAIVED` with the still-owed paths, settle the debt and return true: the
+/// next proposal is judged without the freshness demand instead of looping on it.
+pub fn waive_exhausted_owed_plan_inputs(db: &Connection, task: &str) -> CoreResult<bool> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
+            (task, OWED_PLAN_INPUTS_ACTOR, OWED_PLAN_INPUTS_KEY),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(owed) = raw.and_then(|r| serde_json::from_str::<Value>(&r).ok()) else {
+        return Ok(false);
+    };
+    if owed["refusals"].as_i64().unwrap_or(0) < MAX_OWED_PLAN_INPUT_REFUSALS {
+        return Ok(false);
+    }
+    crate::lifecycle::event_tx(
+        db,
+        task,
+        "PLAN_INPUTS_WAIVED",
+        json!({"paths":owed["paths"],"total":owed["total"],"refusals":owed["refusals"],
+            "reason":"owed_inputs_refusal_cap"}),
+    )?;
+    clear_owed_plan_inputs(db, task)?;
+    Ok(true)
+}
+
 /// The owed paths are settled once a proposal passes the freshness check.
 pub fn clear_owed_plan_inputs(db: &Connection, task: &str) -> CoreResult<()> {
     db.execute(
@@ -700,7 +732,7 @@ fn owed_plan_inputs(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
         "outstanding":outstanding,"read_batches":plan_input_read_batches(&outstanding),
         "refreshed_since_refusal":refreshed,"more_paths_not_listed":extra,
         "refusals":owed["refusals"],
-        "note":"A proposal was refused because these previously read paths changed. Read them with the read_batch arguments here before submitting a proposal again; a submission without those reads is refused again. The runtime lists any remaining paths in its next refusal."})))
+        "note":"A proposal was refused because these previously read paths changed. Read them with the read_batch arguments here before submitting a proposal again; a submission without those reads is refused again, but only up to the third refusal: after that the runtime waives the re-read and records PLAN_INPUTS_WAIVED. The runtime lists any remaining paths in its next refusal."})))
 }
 pub fn snapshot(db: &Connection, task: &str) -> CoreResult<Value> {
     snapshot_for(db, task, None)

@@ -1190,3 +1190,33 @@ fn brief_carries_coordinator_context_and_predecessor_digest() {
         review.get("coordinator_context").is_none() && review.get("predecessor_digest").is_none()
     );
 }
+
+/// The owed-inputs refusal is bounded: after the cap the runtime waives the freshness
+/// demand (recording the waived paths) instead of refusing the same proposal forever.
+#[test]
+fn owed_plan_input_refusals_are_bounded_and_then_waived() {
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    let paths = vec!["a.txt".to_owned()];
+    for round in 1..=MAX_OWED_PLAN_INPUT_REFUSALS {
+        assert!(
+            !s.write(|db| waive_exhausted_owed_plan_inputs(db, "t")).unwrap(),
+            "refusal {round} is still within the cap"
+        );
+        s.write(|db| record_owed_plan_inputs(db, "t", &paths, 1)).unwrap();
+    }
+    assert!(s.write(|db| waive_exhausted_owed_plan_inputs(db, "t")).unwrap());
+    let events: i64 = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='PLAN_INPUTS_WAIVED'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(events, 1);
+    // The counter restarts after the waiver.
+    assert!(!s.write(|db| waive_exhausted_owed_plan_inputs(db, "t")).unwrap());
+}

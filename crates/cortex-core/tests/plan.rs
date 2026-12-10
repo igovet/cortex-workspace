@@ -996,7 +996,7 @@ fn a_repair_plan_carries_forward_only_outcomes_an_approved_review_delivered() {
     // delivers (or defers) the carried outcome are all refused.
     assert_eq!(
         code(
-            &repair(json!([entry("a", "r_bbbbbbbbbbbb")]), json!(["b"])),
+            &repair(json!([entry("b", "r_bbbbbbbbbbbb")]), json!(["a"])),
             "k5"
         ),
         "plan_carry_forward_unbound"
@@ -1049,6 +1049,54 @@ fn a_repair_plan_carries_forward_only_outcomes_an_approved_review_delivered() {
         .unwrap()
         .is_empty());
     assert_eq!(code(&carry_a, "k9"), "plan_carry_forward_unbound");
+}
+
+/// A carried outcome that names the exact approved outcome id but a stale, foreign or
+/// missing report is bound by the runtime to its own record of the approving review:
+/// the id is unambiguous, so the mechanical mismatch no longer refuses the plan.
+#[test]
+fn a_carried_outcome_with_a_wrong_or_missing_report_ref_is_bound_by_the_runtime() {
+    for entry in [
+        json!({"id":"a","report_ref":"r_bbbbbbbbbbbb"}),
+        json!({"id":"a"}),
+    ] {
+        let p = Project::new();
+        let s = p.open();
+        TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+        planning(&s);
+        let mut first = proposal();
+        first["outcomes"] = two_outcomes();
+        first["tasks"][0]["delivers"] = json!(["a", "b"]);
+        s.write(|db| plan::accept_tx(db, "t", "c", "k1", &first))
+            .unwrap();
+        approved_review(
+            &s,
+            "_review_1",
+            1,
+            "APPROVE",
+            json!([{"id":"a","delivered":true},{"id":"b","delivered":false}]),
+        );
+        let mut next = proposal();
+        next["outcomes"] = json!([{"id":"a"},{"id":"b"}]);
+        next["tasks"][0]["delivers"] = json!(["b"]);
+        next["carried_outcomes"] = json!([entry]);
+        planning(&s);
+        s.write(|db| plan::accept_tx(db, "t", "c", "k2", &next))
+            .expect("a unique approved id is bound by the runtime");
+        let stored: Value = s
+            .read(|db| {
+                let raw: String = db.query_row(
+                    "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .unwrap();
+        assert_eq!(stored["carried_outcomes"][0]["id"], "a");
+        assert_eq!(stored["carried_outcomes"][0]["report_ref"], "r_aaaaaaaaaaaa");
+        assert_eq!(stored["carried_outcomes"][0]["review_node"], "_review_1");
+    }
 }
 
 /// An amendment of an active plan keeps or releases a carried outcome, never adds one.
