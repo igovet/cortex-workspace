@@ -3500,7 +3500,11 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         if (runtime) {
           // The saved task's own close is checked first (it writes nothing), so its refusal never leaves the run
           // closed and the task open.
-          await taskCall(task(command.taskId), { ...close, preflight: true });
+          // A task that still has live work is not refused here: the run's own close stops that work and
+          // settles it, so one Close always finishes instead of asking for a separate Stop first.
+          await taskCall(task(command.taskId), { ...close, preflight: true }).catch(error => {
+            if (!(error instanceof Refusal) || error.code !== "stop_required") throw error;
+          });
           await control(command.taskId, {action:"close_task",confirmed:command.confirmed,expectedVersion:tasks.get(command.taskId)?.version});
         }
         // The execution records the owner's resolution; the card's closed disposition is the saved task's own.

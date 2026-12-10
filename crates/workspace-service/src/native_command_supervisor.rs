@@ -340,7 +340,14 @@ pub fn run() -> io::Result<()> {
         .process_group(0)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        // A supervised command never has a terminal: nothing may wait on a pager or a prompt.
+        .env("PAGER", "cat")
+        .env("GH_PAGER", "cat")
+        .env("GIT_PAGER", "cat")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
     let deadline = spec.launch_deadline_ns;
     // The parent can be scheduled out after authorizing go. Recheck in the
     // forked child after the sandbox's own pre-exec preparation.

@@ -1091,6 +1091,24 @@ describe("real port", () => {
       expect(second.message).toContain("The task's run is already closed; close the task again to finish it.");
     });
 
+    it("one Close on a task with live work stops the run, closes it and then the saved task", async () => {
+      const { s, p, asked, ready } = helper();
+      await ready();
+      const machine = s.answers["machine.call"]!;
+      let settled = false;
+      s.answers["machine.call"] = message => {
+        const call = message as (typeof asked)[number];
+        if (call.op === "product.task" && call.params?.action === "close" && !settled) { asked.push(call); return { ok: false, code: "stop_required", message: "Stop the task and wait for every worker to stop first." }; }
+        return machine(message);
+      };
+      s.answers["executions.control"] = () => { settled = true; return { outcome: "recorded", native: true }; };
+      asked.length = 0;
+      s.calls.length = 0;
+      expect(await p.command(envelope({type:"close_task",taskId:"task-1",choice:"as_is",confirmed:true,now:1},"close-live"))).toMatchObject({ok:true});
+      expect(s.calls.filter(c => c.operation === "executions.control").map(c => (c.message as {action:string}).action)).toEqual(["close_task"]);
+      expect(asked.filter(c => c.op === "product.task").at(-1)?.params).toEqual({action:"close",taskId:"task-1",choice:"as_is",confirmed:true});
+    });
+
     it("carries actual bytes for prompt, queue and queued delivery", async () => {
       const attachments = [{name:"notes.txt",mimeType:"text/plain",data:btoa("fixture")}];
       const refs = attachments.map(refOf);

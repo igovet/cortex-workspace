@@ -2662,6 +2662,71 @@ done
         }).unwrap().await.unwrap().unwrap();
     }
 
+    /// A command a dead attempt left running (its channel is gone) is stopped by the
+    /// owner's pause and close; one Close ends the task, and a second returns the same receipt.
+    async fn leftover_command(runtime: &Arc<Runtime>, task: &str) -> tokio::sync::watch::Receiver<bool> {
+        let (cancel, mut stopped) = tokio::sync::watch::channel(false);
+        let (done, finished) = tokio::sync::watch::channel(false);
+        runtime.host.commands.lock().await.insert(
+            "native-command:leftover".into(),
+            crate::native_owner_controls::RunningCommand {
+                task: task.into(),
+                channel: "dead-channel".into(),
+                cancel,
+                done: finished,
+            },
+        );
+        let commands = runtime.host.commands.clone();
+        let (seen, observed) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let _ = stopped.wait_for(|stopped| *stopped).await;
+            seen.send_replace(true);
+            commands.lock().await.remove("native-command:leftover");
+            done.send_replace(true);
+        });
+        observed
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pause_stops_a_command_left_running_by_a_dead_attempt() {
+        let (root, runtime, execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        let mut observed = leftover_command(&runtime, &task).await;
+        pause(&runtime, &execution).await;
+        assert!(*observed.borrow_and_update(), "the pause did not stop the command");
+        assert!(runtime.host.commands.lock().await.is_empty());
+        close(root, runtime).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_close_stops_a_running_command_and_ends_the_task_once() {
+        let (root, runtime, execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        let mut observed = leftover_command(&runtime, &task).await;
+        let request = json!({"projectId":"project","executionId":execution,"requestId":"close-live","action":"close_task","confirmed":true});
+        let receipt = runtime.control("project".into(), request.clone()).await.unwrap();
+        assert_eq!(receipt["outcome"], "recorded");
+        assert!(*observed.borrow_and_update(), "the close did not stop the command");
+        assert_eq!(
+            sql(&runtime, "SELECT state||':'||blocker FROM runtime_tasks").await,
+            "CANCELLED:owner_resolved_without_certification"
+        );
+        // A second press is a no-op returning the same outcome, never a second resolution.
+        let again = runtime.control("project".into(), request).await.unwrap();
+        assert_eq!(again["outcome"], "recorded");
+        assert_eq!(
+            sql(&runtime, "SELECT count(*) FROM runtime_events WHERE type='OWNER_TASK_RESOLVED'").await,
+            "1"
+        );
+        close(root, runtime).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_closed_legacy_task_becomes_deletable_after_recovery() {
         let (root, runtime, execution, task) = seeded(Routes {
@@ -3520,6 +3585,15 @@ impl Runtime {
                 };
             // The running driver, its workers, review and verification keep going.
             if !boundary {
+                // The owner's pause or close ends the task's running commands now, whichever
+                // attempt started them, so the control settles at once instead of waiting
+                // out a command's own timeout.
+                if matches!(
+                    request["action"].as_str(),
+                    Some("pause" | "stop" | "close_task" | "mark_resolved")
+                ) {
+                    self.stop_task_commands(&b.task).await;
+                }
                 let settle = self.settle_task(&b.task);
                 if let Some(budget) = stop_wait {
                     // Bound the driver wait, not the admission or its finish slot.

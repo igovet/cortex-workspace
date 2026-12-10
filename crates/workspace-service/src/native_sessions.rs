@@ -9416,7 +9416,7 @@ async fn stop_channel_commands(commands: &crate::native_commands::Running, chann
     .await;
 }
 
-fn request_command_stop(cancel: &tokio::sync::watch::Sender<bool>) {
+pub(super) fn request_command_stop(cancel: &tokio::sync::watch::Sender<bool>) {
     cancel.send_if_modified(|stopped| !std::mem::replace(stopped, true));
 }
 
