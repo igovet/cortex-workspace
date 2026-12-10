@@ -133,7 +133,7 @@ describe("production workspace", () => {
     expect($(".ws-conn")).toBeTruthy();
     expect($(".main [role=status]")?.textContent).toMatch(/could not be loaded/i);
     expect(root.textContent).not.toMatch(/No projects on this machine/);
-    expect(button("Try again")).toBeTruthy();
+    expect(button("Retry")).toBeTruthy();
     expect(root.textContent).not.toMatch(/mock-|fixture|Cedar Notes|Mosaic/i);
     expect(all(".proj").length).toBe(0);
   });
@@ -144,7 +144,7 @@ describe("production workspace", () => {
     expect($(".ws-conn")).toBeTruthy();
     s.answers["capabilities.get"] = () => capabilitiesWire(["capabilities.get", "project.snapshot", "tasks.create"]);
     s.answers["project.snapshot"] = () => snapshot("1", [wireTask()]);
-    button("Try again")!.click();
+    button("Retry")!.click();
     await flush(); await flush();
     expect($(".l-startup")).toBeNull();
     expect($(".ws-conn")).toBeNull();

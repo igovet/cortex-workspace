@@ -1,7 +1,7 @@
 import { CopyObjectId } from "./object-id";
 import { ProjectCommit, ProjectMenuDetails } from "./git-actions";
 import { Board } from "./board";
-import { sprintDockId, WorkDockFrame } from "./work-dock";
+import { sprintDockId, WorkDockFrame, dockPeek } from "./work-dock";
 import { TaskBranch } from "./task-branch";
 import { batch, createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { automaticQueueOf, COMPLEXITY_LABELS, dependencyProblem, effectiveProfile, isOpen, openPlanningQuestion, queueDrivenMode, runBlocker, sprintCloseBlockers, SPRINT_RUN_MODES, type AttachmentInput, type PlanItem, type Sprint, type SprintGraphEdit, type WorkspaceState } from "@cortex/workspace-domain";
@@ -1005,7 +1005,7 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
     </button>
   }</For></nav><span class="work-dock-title trunc" aria-hidden="true">{sections.find(area => area.id === section())?.label}</span></header>;
   const dock = () => <WorkDockFrame id={sprintDockId(s().id)} toggleId={toggleId()} open={open()} close={closeDetails} header={header()}>
-    <Show when={shown() && open()}><Switch>
+    <Show when={shown() && (open() || dockPeek())}><Switch>
       <Match when={section() === "workers"}><div class="sprint-dock-workers"><Show when={planningTask()} keyed fallback={<p class="dock-empty">No planning workers yet.</p>}>{task =>
         <PlanningTaskWorkers activity={props.route.tab === "workers"} sprint={s()} taskId={task} worker={props.route.worker} />
       }</Show></div></Match>

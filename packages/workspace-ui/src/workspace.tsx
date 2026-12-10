@@ -1,3 +1,4 @@
+import { installRipple } from "./ripple";
 import { CopyFeedback, createCopy } from "./message-copy";
 import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, Show, Switch, untrack, type Accessor, type JSX } from "solid-js";
 import { capabilityOf, FEATURES, type WorkspaceCommand, type WorkspacePort, type WorkspaceState } from "@cortex/workspace-domain";
@@ -43,7 +44,7 @@ import { createPress } from "./press";
 import { acceptNeedsTick } from "./review-model";
 import { parseRoute, type Route, type Router } from "./router";
 import { TaskPage } from "./session";
-import { hasTaskPanelDestination, isSprintConversation } from "./work-dock";
+import { hasTaskPanelDestination, isSprintConversation, setDockPeek } from "./work-dock";
 import { reworkBinding, routeLabel, sessionModel, stopTaskBlocked } from "./session-model";
 import { SettingsPage } from "./settings";
 import { createSettingsState } from "./settings-state";
@@ -120,9 +121,11 @@ function Content() {
 
 function NotLoaded() {
   const ws = useWs();
+  // While the connection band is up it already carries the one Retry; a second button here would repeat it.
+  const banded = () => { const s = ws.store.connection().state; return s === "unavailable" || s === "disconnected" || (ws.shell.kind === "phone" && s !== "connected"); };
   return <div class="note-panel" role="status" aria-live="polite"><span class="w500">The workspace could not be loaded.</span>
-    <Show when={ws.store.readIssue() ?? ws.store.connection().reason}>{why => <span>{humanStatus(why())}</span>}</Show>
-    <button class="btn btn-line ws-mt8" onClick={() => void ws.store.reload()}>Try again</button>
+    <Show when={!banded() && (ws.store.readIssue() ?? ws.store.connection().reason)}>{why => <span>{humanStatus(why())}</span>}</Show>
+    <Show when={!banded()}><button class="btn btn-line ws-mt8" onClick={() => void ws.store.reload()}>Retry</button></Show>
   </div>;
 }
 
@@ -282,9 +285,13 @@ export function Workspace(props: WorkspaceProps) {
   // The phone shell marks the root, so its touch sizes apply there and nowhere else.
   if (phone) {
     document.documentElement.dataset.shell = "phone";
-    onCleanup(() => { delete document.documentElement.dataset.shell; });
+    const stopRipple = installRipple();
+    onCleanup(() => { stopRipple(); delete document.documentElement.dataset.shell; });
   }
   const [drawer, setDrawer] = createSignal(false);
+  const [exitHint, setExitHint] = createSignal(false);
+  let exitHintTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(exitHintTimer));
   // The drawer layer stays in the document while it slides out, and is laid out shut for one frame before it slides in.
   const [drawerShown, setDrawerShown] = createSignal(false);
   const [drawerSettled, setDrawerSettled] = createSignal(false);
@@ -744,7 +751,7 @@ export function Workspace(props: WorkspaceProps) {
     const width = Math.min(360, Math.round(window.innerWidth * .85));
     const holder = dock?.parentElement;
     if (!dock || !holder) return { width, follow: false, paint: () => undefined, release: () => undefined };
-    if (mode === "open") dock.hidden = false;
+    if (mode === "open") { dock.hidden = false; setDockPeek(true); }
     holder.dataset.dockDragging = "";
     holder.style.setProperty("--dp", mode === "open" ? "0" : "1");
     return {
@@ -755,6 +762,8 @@ export function Workspace(props: WorkspaceProps) {
         delete holder.dataset.dockDragging;
         holder.style.removeProperty("--dp");
         if (!open && mode === "open") dock.hidden = true;
+        // The commit that follows takes the panel over; the drag's own claim on its contents ends one tick later.
+        queueMicrotask(() => setDockPeek(false));
       },
     };
   };
@@ -818,6 +827,9 @@ export function Workspace(props: WorkspaceProps) {
     if (router.canBack()) { viewTransition(() => router.back(), "back"); return true; }
     const r = route();
     if (r.name !== "home" && r.name !== "root") { viewTransition(() => go({ name: "home", machine: machine().id }), "back"); return true; }
+    // Android convention: the first Back on the first screen only says how to leave; a second one within two seconds exits.
+    if (!exitHint()) { setExitHint(true); clearTimeout(exitHintTimer); exitHintTimer = setTimeout(() => setExitHint(false), 2000); return true; }
+    clearTimeout(exitHintTimer); setExitHint(false);
     return false;
   }
 
@@ -927,6 +939,7 @@ export function Workspace(props: WorkspaceProps) {
       <Show when={store.ready()}><SudoPrompts /></Show>
       <Show when={store.ready()}><OwnerActions /></Show>
       <Receipt />
+      <Show when={exitHint()}><div class="ws-receipt ws-exit-hint" role="status">Press Back again to exit</div></Show>
     </div>
   </Show></WsContext.Provider>;
 }

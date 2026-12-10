@@ -377,7 +377,7 @@ export function RouteBar(props: { id: string; hint?: string; settings: TaskSetti
       <span class="sel-t"><span data-route-model="">{modelText()}</span>{auto() ? " - " : " · "}<span data-route-effort="">{effortText()}</span><Show when={auto() && props.resolved?.length}>{" - "}{props.resolved!.join(" - ")}</Show></span><I n="chevron-down" s={12} />
     </button>
     <Show when={props.hint}><span class="c-hint" role="status">{props.hint}</span></Show>
-    <Show when={!combinedOff()}><Pop id={combinedId} class={cls()} align={align()} label="Task settings" style={{width: "300px", "max-height": "60vh", "overflow-y": "auto"}}>
+    <Show when={!combinedOff()}><Pop id={combinedId} class={`${cls()} pop-wide`} align={align()} label="Task settings" style={{width: "340px", "max-height": "60vh", "overflow-y": "auto"}}>
       {/* A narrow selector clips its label; its own open surface repeats the complete trusted route, wrapped, once. */}
       <Show when={auto() && props.resolved?.length}>
         <div class="mi-h" data-route-summary="" style={{ "white-space": "normal", "overflow-wrap": "anywhere" }}>Selected route: <span data-route-full="" style={{ color: "var(--fg)" }}>{routeText()}</span></div>
@@ -401,7 +401,7 @@ export function RouteBar(props: { id: string; hint?: string; settings: TaskSetti
       {effortItems()}
     </Pop>
     <Show when={!props.compact}>
-      <Pop id={`m-set-${props.id}`} class={cls()} align={align()} label="Settings" style={{ width: "300px" }}>
+      <Pop id={`m-set-${props.id}`} class={`${cls()} pop-wide`} align={align()} label="Settings" style={{ width: "340px" }}>
       {setItems()}
       </Pop>
     </Show>

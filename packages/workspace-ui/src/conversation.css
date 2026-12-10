@@ -198,7 +198,7 @@
 }
 
 .task-conversation [data-question-form] .dc-q {
-  font: 600 var(--t-subheading)/1.3 var(--font);
+  font: 600 var(--t-reading)/1.4 var(--font);
   margin-block: 6px 8px;
   padding: 0;
   letter-spacing: -.005em;
@@ -206,7 +206,7 @@
 
 .task-conversation .dc-q p { font-weight: inherit; }
 
-.task-conversation .dc-context { margin: 0 0 12px; color: var(--fg-2); overflow-wrap: anywhere; font: 14px/1.5 var(--font); }
+.task-conversation .dc-context { margin: 0 0 12px; color: var(--fg-2); overflow-wrap: anywhere; font: 400 var(--t-content)/1.5 var(--font); }
 .task-conversation .dc-context .ws-result-copy { font: inherit; }
 
 .task-conversation .ws-dc-targets {
@@ -266,9 +266,9 @@
 }
 
 .task-conversation [data-question-form] .opt .t {
-  font-size: 15px;
+  font-size: var(--t-content);
   line-height: 1.5;
-  font-weight: 550;
+  font-weight: 500;
 }
 
 .task-conversation [data-question-form] .opt .sub {
@@ -769,7 +769,7 @@ html[data-shell="phone"] .task-conversation .ws-dc-targets a {
 .ws-file-wait-path { font-size: var(--t-sec); line-height: 1.5; margin-top: 4px; overflow-wrap: anywhere; }
 .ws-file-wait-path ul { margin-block: 4px; padding-inline-start: 20px; }
 
-html[data-shell="phone"] .task-conversation :is(.mine, .brief, .dc-opts .opt .t) { font-size: var(--t-reading); line-height: 1.5; }
+html[data-shell="phone"] .task-conversation :is(.mine, .brief) { font-size: var(--t-reading); line-height: 1.5; }
 html[data-shell="phone"] .composer.mc .mc-field > :is(textarea, .mc-mirror) { font-size: 16px; line-height: 1.5; }
 html[data-shell="phone"] .composer.mc.mc-chat .c-bar, html[data-shell="phone"] .task-conversation .dock .queue .qrow { --ctl-h: 44px; }
 

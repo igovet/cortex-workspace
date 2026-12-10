@@ -275,3 +275,16 @@ html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row.in-sprint { pa
 /* The "Latest" pill floats at the right above the composer with a shadow, so it never sits over the start of a line it would hide. */
 html[data-shell="phone"] .dock > .pill-band { justify-content: flex-end; }
 html[data-shell="phone"] .pill-band > .new-pill { box-shadow: var(--elev-2); height: 32px; padding-inline: 12px; }
+
+/* Press ripple (ripple.ts): an overlay clipped to the pressed row or button, holding one circle that grows from the finger while
+   it fades. Transform and opacity only; the pressed element's own box is never touched. */
+.ws-ripple-host { position: fixed; z-index: 60; overflow: hidden; pointer-events: none; contain: strict; }
+.ws-ripple { position: absolute; border-radius: 50%; background: var(--fg); opacity: 0; transform: scale(.1); animation: ws-ripple 420ms var(--ease-out) forwards; will-change: transform, opacity; }
+@keyframes ws-ripple { 0% { transform: scale(.1); opacity: .16; } 70% { opacity: .1; } 100% { transform: scale(1); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .ws-ripple-host { display: none; } }
+
+/* The menu's rows share one height whatever they carry (a branch line, a question marker, a sprint's counter): projects, sprints
+   and tasks are 52 px, so the list keeps one rhythm and the row actions line up down the right edge. */
+html[data-shell="phone"] .ws-drawer .sidebar-e :is(.proj, .nav.sub, .task-row.all, .task-row-actions > .task-row) { box-sizing: border-box; height: 52px; min-height: 52px; padding-block: 0; }
+html[data-shell="phone"] .ws-drawer .sidebar-e .task-row-actions > .ib { height: 52px; }
+html[data-shell="phone"] .ws-drawer .sidebar-e .task-row:has(> .sb-row-title > .task-branch) { align-content: center; }
