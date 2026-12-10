@@ -3657,7 +3657,7 @@ impl NativeHost {
             Ok::<_, CoreError>((revision, permit, before, expected_paths))
         }
         .await;
-        let (revision, _permit, before, expected_paths) = match prepared {
+        let (revision, permit, before, expected_paths) = match prepared {
             Ok(admitted) => admitted,
             Err(error) => {
                 done.send_replace(true);
@@ -3736,6 +3736,9 @@ impl NativeHost {
             }
             result => result,
         };
+        // The process has ended: free the heavy slot now. Receipt assembly, the checkout
+        // observation and the store writes below must not hold it against other tasks.
+        drop(permit);
         let mut receipt = match result {
             Ok(r) => r,
             Err(e) => {
