@@ -1,7 +1,13 @@
-import { createMemo, createSignal, For, onCleanup, onMount, type Accessor, type JSX } from "solid-js";
+import { createComputed, createMemo, createSignal, For, onCleanup, onMount, untrack, type Accessor, type JSX } from "solid-js";
 import { sameItems } from "./row-slots";
 
 const ESTIMATE = 96, OVERSCAN = 500;
+/** A slice of row building: after this long (ms) rows still to draw wait for the next frame, so a keystroke or a wheel step is
+ *  never queued behind more than one slice. */
+export const SLICE_MS = 6;
+let slicing = true;
+/** Rows are built in slices (the default). A test environment with no layout, where every slice is instant, builds them at once. */
+export const sliceRows = (on: boolean) => { slicing = on; };
 export type HistoryPosition = { id: string; offset: number };
 
 /** Prefix sums for variable-height rows. A resize changes only the containing sums. */
@@ -205,9 +211,56 @@ export function createHistoryWindow(ids: Accessor<string[]>, scroller: () => HTM
         elements.delete(id);
       });
     };
+    // Rows that come into the window are built a slice at a time, nearest the viewport first, not all in one task: a screen of
+    // never-drawn Markdown replies took up to 150 ms to build in one. The row a reader asked for (`show`, a restored
+    // bookmark, the focused row, the anchor) is built at once. The slices run outside Solid's update batch (a microtask, then
+    // one per frame), so each row is in the document, and its time counted, before the next is taken. Before the viewport is
+    // measured the newest rows come first.
+    const [drawn, setDrawn] = createSignal<string[]>([], { equals: sameItems });
+    const have = new Set<string>();
+    let frame = 0, timer: ReturnType<typeof setTimeout> | undefined, pending = 0;
+    const idle = () => { pending++; if (frame) cancelAnimationFrame(frame); if (timer !== undefined) clearTimeout(timer); frame = 0; timer = undefined; };
+    onCleanup(idle);
+    const inputWaiting = () => { try { return (navigator as unknown as { scheduling?: { isInputPending?: () => boolean } }).scheduling?.isInputPending?.() === true; } catch { return false; } };
+    const order = (list: string[]) => { const index = layout().index; return list.sort((a, b) => index.get(a)! - index.get(b)!); };
+    const forget = (want: string[]) => { const wanted = new Set(want); for (const id of [...have]) if (!wanted.has(id)) have.delete(id); };
+    const schedule = (first: boolean) => {
+      idle();
+      const token = pending;
+      const run = () => { if (token === pending && !disposed) pump(); };
+      if (first) queueMicrotask(run);
+      else if (typeof document !== "undefined" && document.hidden) timer = setTimeout(() => { timer = undefined; run(); }, 50);
+      else frame = requestAnimationFrame(() => { frame = 0; run(); });
+    };
+    /** The window changed: rows no longer wanted go, rows asked for come at once, the rest wait for a slice. */
+    const reconcile = () => {
+      const want = visible(), view = untrack(viewport);
+      forget(want);
+      const must = new Set([target(), pinned(), restoring()?.bookmark.id, view.anchor]);
+      for (const id of want) if (!slicing || must.has(id)) have.add(id);
+      setDrawn(want.filter(id => have.has(id)));
+      if (have.size < want.length) schedule(true);
+    };
+    /** One slice, outside any batch: rows are taken nearest the viewport until the slice is spent or input waits. */
+    const pump = () => {
+      const want = visible(), index = layout(), view = viewport();
+      forget(want);
+      const middle = view.top + view.height / 2, place = (id: string) => Math.abs(index.before(index.index.get(id) ?? 0) - middle);
+      const missing = want.filter(id => !have.has(id));
+      const queue = view.height > 0 ? missing.sort((a, b) => place(a) - place(b)) : missing.reverse();
+      const start = performance.now();
+      let taken = 0;
+      for (const id of queue) {
+        if (taken > 0 && (performance.now() - start > SLICE_MS || inputWaiting())) break;
+        have.add(id); taken++;
+        setDrawn(want.filter(row => have.has(row)));
+      }
+      if (have.size < want.length) schedule(false);
+    };
+    createComputed(() => { visible(); target(); pinned(); restoring(); reconcile(); });
     return <div class="ws-history-window" data-follow-window="" ref={list}
       style={{ height: `${(revision(), layout().before(ids().length))}px` }}>
-      <For each={visible()}>{id => <div class="ws-history-row" data-history-row={id} ref={el => mount(id, el)}
+      <For each={drawn()}>{id => <div class="ws-history-row" data-history-row={id} ref={el => mount(id, el)}
         style={{ top: `${(revision(), layout().before(layout().index.get(id) ?? 0))}px` }}>{props.children(id)}</div>}</For>
     </div>;
   };

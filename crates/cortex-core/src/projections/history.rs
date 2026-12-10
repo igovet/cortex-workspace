@@ -634,11 +634,10 @@ fn starts_message(
         return Ok(false);
     };
     let previous: Option<(String, Option<String>)> = db
-        .query_row(
+        .prepare(
             "SELECT kind,message_id FROM host_transcript WHERE session_id=? AND seq<? ORDER BY seq DESC LIMIT 1",
-            rusqlite::params![session, seq],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        )?
+        .query_row(rusqlite::params![session, seq], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     Ok(matches!(previous, Some((kind, Some(id))) if kind == "agent_message" && id != message))
 }
@@ -647,7 +646,14 @@ fn starts_message(
 /// is attributed to a worker. Any other message (no identity, an older identity, the synthesis, an unknown attempt or a store
 /// with no delegation record) stays the coordinator's, so an older history reads as it always did. `task` is the runtime task
 /// the attempts are recorded under (`workspace_executions.runtime_task_id`), never the workspace task identity.
-fn from_worker(db: &Connection, task: &str, message: Option<&str>) -> CoreResult<bool> {
+/// `known` remembers the answer per attempt for the read it belongs to (one SQLite snapshot): a conversation names a few
+/// attempts and thousands of rows, and each row asked the store again.
+fn from_worker(
+    db: &Connection,
+    task: &str,
+    message: Option<&str>,
+    known: &mut HashMap<String, bool>,
+) -> CoreResult<bool> {
     let Some(attempt) = message
         .and_then(|m| m.split_once(':'))
         .map(|(a, _)| a)
@@ -655,17 +661,24 @@ fn from_worker(db: &Connection, task: &str, message: Option<&str>) -> CoreResult
     else {
         return Ok(false);
     };
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_provisioning')", [], |r| r.get(0))?;
-    if !exists {
-        return Ok(false);
+    let key = format!("worker:{attempt}");
+    if let Some(answer) = known.get(&key) {
+        return Ok(*answer);
     }
-    let roles = db
-        .prepare(
-            "SELECT DISTINCT role_id FROM delegation_provisioning WHERE task_id=? AND attempt_id=?",
-        )?
-        .query_map(rusqlite::params![task, attempt], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(!roles.is_empty() && roles.iter().all(|r| r != "orchestrator"))
+    let exists: bool = db.prepare("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_provisioning')")?.query_row([], |r| r.get(0))?;
+    let answer = if exists {
+        let roles = db
+            .prepare(
+                "SELECT DISTINCT role_id FROM delegation_provisioning WHERE task_id=? AND attempt_id=?",
+            )?
+            .query_map(rusqlite::params![task, attempt], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        !roles.is_empty() && roles.iter().all(|r| r != "orchestrator")
+    } else {
+        false
+    };
+    known.insert(key, answer);
+    Ok(answer)
 }
 /// One source row as `(seq, kind, text, update, recorded at, message identity)`.
 type Source = (
@@ -686,11 +699,34 @@ fn legacy_result_snapshot(
     task: &str,
     text: Option<&str>,
     at: &str,
+    known: &mut HashMap<String, bool>,
 ) -> CoreResult<Option<ResultSnapshot>> {
     let Some(text) = text.filter(|text| !text.is_empty()) else {
         return Ok(None);
     };
     let plain_text = text.strip_prefix(PARAGRAPH).unwrap_or(text);
+    // A conversation has thousands of assistant rows and a task a handful of publications: the texts the runtime published
+    // are read once per read, and a row whose text is none of them cannot match (the query below needs an exact match on
+    // one), so it does not run. This was most of the time a page of a completed task's conversation took.
+    if !known.contains_key("published:loaded") {
+        let texts = db
+            .prepare(
+                "SELECT DISTINCT json_extract(payload_json,'$.text') FROM runtime_events
+                 WHERE task_id=?1 AND type IN ('ANSWER_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED','SYNTHESIS_SUBMITTED')
+                   AND json_type(payload_json,'$.text')='text'",
+            )?
+            .query_map([task], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for published in texts {
+            known.insert(format!("published:{published}"), true);
+        }
+        known.insert("published:loaded".into(), true);
+    }
+    if !known.contains_key(&format!("published:{text}"))
+        && !known.contains_key(&format!("published:{plain_text}"))
+    {
+        return Ok(None);
+    }
     // Work out the lifecycle interval first. A text match alone is not enough:
     // the same synthesis may be proposed again after reopen, or appear in an
     // ordinary assistant reply. Accept exactly one runtime publication in one
@@ -1228,7 +1264,7 @@ fn display_row(
     // A worker's or reviewer's narration is not the task's conversation: it is read on that worker's own page. A row
     // left out is consumed like a hidden update, so paging never stalls on it.
     if is_legacy_language_notice(kind, text.as_deref())
-        || (kind == "agent_message" && from_worker(db, runtime, message.as_deref())?)
+        || (kind == "agent_message" && from_worker(db, runtime, message.as_deref(), closed_replies)?)
     {
         return Ok(None);
     }
@@ -1241,7 +1277,7 @@ fn display_row(
         None
     };
     if let Some(update) = &update_value {
-        if from_worker(db, runtime, field(update, "toolCallId"))? {
+        if from_worker(db, runtime, field(update, "toolCallId"), closed_replies)? {
             return Ok(None);
         }
     }
@@ -1391,7 +1427,7 @@ fn display_row(
     {
         None
     } else if legacy_enabled && kind == "assistant" {
-        legacy_result_snapshot(db, runtime, text.as_deref(), at)?
+        legacy_result_snapshot(db, runtime, text.as_deref(), at, closed_replies)?
     } else {
         None
     };

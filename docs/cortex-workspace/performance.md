@@ -405,6 +405,50 @@ Causes found and what changed (before is commit c586f9a3 sources, after is this 
 
 Frame and stall figures, the same run on each side: open stall 303 to 222 ms (the app's first frame is 520 to 600 ms with the feed or without it), live updates 12 s: 55 frames over 50 ms (max 406) to 10 (max 116), p95 128 to 29 ms; climb to earlier history: 60 frames over 50 ms, p95 321 ms to none, p95 21 ms; typing while updating: key p95 471 to 152 ms, worst 567 to 187 ms; switch: 1,889 to 55 ms; worker page wheel and live updates p95 58 and 31 to 20 ms. These are not at the 50 ms target everywhere: the first frame of the app, the first paint of rows the wheel has never shown (17 frames over 50 ms in one wheel pass, max 148 ms), a worker page's first paint (144 ms) and the first keystrokes after a busy period (up to 359 ms) remain, and the gate's ratchet holds them. The Tauri window on the owner's NVIDIA GPU and Wayland, the real service's IPC and a touchpad were not measured. Not done: sending tool output only when a step is opened (7.5 of the 8.9 MB of the largest task, and the reason a screen of the first window takes ten sequential 25 to 160 ms reads); that needs a service operation and is the next step with the largest effect.
 
+### Compact tool rows and the service's page time (2026-12-10)
+
+A conversation read no longer carries a tool step's full output. `history.tailCompact` and `history.pageCompact` (see [protocol](protocol.md)) return each tool row with what its collapsed row shows (name, target, status, failure, an edit's changed-line counts) and the marks `lazy` and `rowSeq`; a step whose input, output and edit text pass 600 bytes loses the three large fields and keeps a stub of its input, so no collapsed row changes. The Workspace opens a `lazy` step by reading the row whole (`history.step`, `RealPort.readStepText`), once per row (the last 64 steps, 4,000,000 characters, are kept), with a loading line and a retry while it is read. A service or port without the operations is read as before (`history.tail`, `history.page`). Conversation copy and message search read messages, not tool output, and are unchanged; a worker's page reads its own activity and is unchanged.
+
+Read-only copy of the Business Sell Data store, release build, `copied_store_tail_walk` (`CORTEX_BENCH_COMPACT=1` reads compact pages, `CORTEX_BENCH_TASK=<id>` one task), the biggest task (2,356 rows), the whole conversation walked from its end in pages of 100 rows:
+
+| Read | Pages | Bytes | First page | Slowest page | Whole walk |
+|---|---:|---:|---:|---:|---:|
+| `history.tail` before this change | 170 | 8.9 MB | 152 ms | 1,144 ms | 15.4 s |
+| compact rows only | 26 | 1.34 MB | 86 ms | 720 ms | 5.3 s |
+| `history.tailCompact`, with the two service fixes below | 26 | 1.34 MB | 8 ms | 27 ms | 0.36 s |
+| `history.tail`, with the two service fixes | 170 | 8.9 MB | 3.6 ms | 15 ms | 0.63 s |
+
+The next two tasks of the store went from 126 pages, 6.6 MB, 11.7 s (slowest page 753 ms) to 30 pages, 1.58 MB, 0.37 s (slowest 21 ms), and from 93 pages, 4.9 MB, 7.0 s to 24 pages, 1.27 MB, 0.39 s. A page of full rows stopped at the 58,000-byte bound after 14 rows; a compact page reaches its 100-row limit.
+
+Service causes found with per-phase timers on that walk, and fixed in `crates/cortex-core/src/projections/history.rs`:
+
+| Cause | Share of the walk | Change |
+|---|---:|---|
+| `legacy_result_snapshot`, which looks for the runtime publication an old completed task's assistant row might be (a join over `runtime_events`), ran for each of 19,588 reply fragments | 3.4 s of 3.9 s | the texts the runtime published are read once per read; a row whose text is none of them cannot match and skips the query |
+| `from_worker` asked the store whether a message's or call's attempt was a worker's (a `sqlite_master` check and a roles query) for every one of 123,000 source rows | 1.4 s of 5.9 s | answered once per attempt per read |
+
+Both are per-read caches over one SQLite snapshot, not new indexes: every statement of the page already seeks through `host_updates_by_session`, `host_updates_by_call` or the transcript index (`EXPLAIN QUERY PLAN` on the copy shows `SEARCH ... USING INDEX`). The first page of the first task of the copy (cold file cache) still takes up to 1.3 s on its first read in a fresh process.
+
+Rendered gate, same host and load (average 10-20), WebKitGTK 2.52, one run of the previous commit and two of this change (`big-feed.mjs`; worst stall = timer held back, frame = the longest frame gap):
+
+| Phase | Before | After |
+|---|---|---|
+| service bytes and reads until the first window is settled | 366 KB in 7 reads | 108 KB in 3 reads |
+| service bytes and reads after the climb to earlier history | 795 KB in 15 reads | 144 KB in 4 reads |
+| open: first conversation paint | 786-954 ms | 670-683 ms |
+| open: longest stall (timer / frame) | 225 / 566 ms | 444-458 / 422-425 ms |
+| wheel | 95 ms | 50-65 ms |
+| live updates (12 s) | max 95-116 ms | max 91-115 ms |
+| typing, first keys after a busy period (key max) | 911 ms | 454-467 ms |
+| typing while updating (key max) | 67-187 ms | 48-49 ms |
+| wheel while updating | 132 ms | 84-100 ms |
+| switch | 89 ms | 74-81 ms |
+| worker open / wheel / live | 127 / 108 / 45 ms | 109-110 / 111-113 / 43-75 ms |
+
+The opening reads are now fewer and larger (a compact page holds 100 rows, a full one about 14): the work the old reads did one page at a time (each in its own task) is fewer, larger tasks, which is why the longest stall of `open` did not fall although the whole of `open` is shorter. Rows that come into the window are built in slices (`createHistoryWindow`, `history-window.tsx`): a microtask for the first, then one per frame, each at most 6 ms, nearest the viewport first, and a slice ends early when `navigator.scheduling.isInputPending()` says input waits; a row asked for by `show`, a restored bookmark, focus or the anchor is built at once. Test environments without layout build every row at once (`sliceRows(false)` in `test-setup.ts`).
+
+The ratchet table in `big-feed.driver.mjs` now holds `open` 500 ms, `worker-open` 200, `worker-live` 70, `typing-idle` 500 (key) and `switch` 100; `typing-live` left it. Not reached: the first frame of the app (a bundle of 1.4 MB over 35 chunks, 125 ms to evaluate, then one 420-460 ms task of first layout and paint that Chrome splits into 88 ms of script, 55 ms of style and 32 ms of layout; disabling shadows, filters and animations by CSS did not change it, so it is not a paint effect), splitting that bundle by screen (Settings, Orchestration and the other pages are imported eagerly by `workspace.tsx`), the first keystrokes after a busy period (the frames, not scripts, are slow there: no stall and no named callback, p50 frame 27 ms against 16 ms; `contain: layout paint style` on the feed gave p50 17 ms in one run but the variance of the host was larger than the effect, so no CSS was changed), a worker page's first paint, and a keystroke handler that yields to feed work other than by those slices. The Tauri window on the owner's GPU, Wayland and the real service IPC were not measured.
+
 ## Board update latency: fake-transport baseline
 
 Run `timeout --kill-after=5s 90s npm --prefix packages/workspace-ui test -- test/latency-baseline.test.tsx` from the repository root. The fixture mounts the Workspace board in jsdom with the real UI port and store, a scripted transport, and a monotonic virtual clock. It measures the board after automatic card flights were removed. The Start and invalidation cases use a scripted snapshot reply; the delta case seeds a native board and sends a contiguous event for one task. Time zero is the click or delivery of the fake event. There is no service commit clock: the pushed change is prepared and delivered in the same virtual instant.

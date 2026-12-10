@@ -16,9 +16,12 @@ const INSTRUMENT = probe("big-feed.INSTRUMENT.js");
 // conversation entry in the document.
 const LIMITS = {stallMs: 50, keyMs: 100, openMs: 1500};
 // What does not meet LIMITS yet, as a ratchet: phase -> {stallMs, keyMs}. Each use is printed and going past it fails the run.
-// Measured 2026-12-10 on a shared host (load average 10-20) in software-drawn WebKitGTK: the first frame of the app (fonts, first layout and
-// paint, 520-600 ms with or without the big feed), the first keystrokes after the feed has been busy, and a worker page's first paint.
-const KNOWN = {"open": {stallMs: 350}, "worker-open": {stallMs: 250}, "typing-idle": {keyMs: 450}, "typing-live": {keyMs: 300}, "switch": {stallMs: 100}, ...JSON.parse(process.env.BIG_FEED_KNOWN ?? "{}")};
+// Measured 2026-12-10 on a shared host (load average 10-20) in software-drawn WebKitGTK, three runs each: the first frame of the app
+// (bundle, first layout and paint: the same 420-460 ms task whether the big feed is open or not, now one task where ten page reads
+// used to split it), the first keystrokes after the feed has been busy (454-467 ms; 840-911 ms before compact tool rows and
+// row slicing), a worker page's first paint (110-130 ms) and its live updates (62-75 ms once in six runs), and the screen switch.
+// `typing-live` (key max 48-67 ms) and every other phase now meet LIMITS.
+const KNOWN = {"open": {stallMs: 500}, "worker-open": {stallMs: 200}, "worker-live": {stallMs: 70}, "typing-idle": {keyMs: 500}, "switch": {stallMs: 100}, ...JSON.parse(process.env.BIG_FEED_KNOWN ?? "{}")};
 
 await main(async () => {
   const display = await startXvfb();

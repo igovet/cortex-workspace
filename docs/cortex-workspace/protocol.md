@@ -11,7 +11,7 @@ A snapshot and cursor must share an atomic consistency boundary. A public projec
 The service advertises `native.query` separately from the retained wire-1 ACP
 adapter. Its typed envelope uses native major 2 / mapping 2. Implemented reads are
 `tasks.page`, `project.snapshot`, `tasks.get`, `tasks.state`, `tasks.description`,
-`history.page`, `history.earlier` and `history.tail`;
+`history.page`, `history.earlier`, `history.tail`, `history.pageCompact`, `history.tailCompact` and `history.step`;
 `native.board` additionally advertises the typed `tasks.board` batch, with up to
 1,000 tasks in one read transaction and a 768 KiB reply ceiling. It refuses
 oversized boards rather than truncating sprint membership. The native
@@ -128,6 +128,21 @@ scans, bounded by the scan cap. A reader that concatenates adjacent text rows sh
 exactly as it shows the raw rows (the Workspace UI `conversation-earlier` test and the core `projections::history`
 tests check this on fragmented, interleaved and card-split fixtures). A service that predates it refuses the
 operation as an invalid request, and a window then reads with `history.earlier`.
+
+`history.tailCompact` and `history.pageCompact` are `history.tail` and `history.page` with each tool row reduced to what its
+collapsed row shows (native major 2 / mapping 2, an added operation; no wire minor change, because the operation and the new
+text fields are discovered by the refusal an older service answers with, as for `history.tail`). The payload, cursors, refusals
+and every row other than a tool row are the same. A tool step whose input, output and edit text together pass 600 bytes (or
+whose command passes 400 characters) keeps its title, call id, kind, status, path, query, command (clipped), failure and
+notices, and loses its `output`, `oldText` and `newText`; its `input` shrinks to a stub holding only the arguments a row reads
+its target from (`file_path`, `path`, `query`, `pattern`, `report_id`, `draft_id`, `skill`, `source_ref`, `large_output_id`,
+`tool_call_ref`, `node_key`, `task_id`, `url`, `kind`, `name`, `report_ref`) and the length of a `calls`/`items` list. It gains
+`lazy: true`, `rowSeq` (the row's wire `sequence` as a number) and, for an edit, `editAdd` and `editDel`, the changed-line
+counts its row shows. A smaller step is returned as `history.tail` returns it. The page's 58,000-byte and scan bounds are
+unchanged, so a page of compact rows holds up to its 100-row limit instead of the dozen or so rows of full output.
+`history.step` (`{target, sequence}`, `sequence` the wire sequence from `rowSeq`) reads one row whole, as `history.page`
+reads it, in a single-row history page, and refuses `not_found` for a sequence the task's conversation does not hold. The
+Workspace reads it when a `lazy` step is opened and keeps the last 64 steps read (4,000,000 characters).
 A natively hosted project lists `history.page` in its `projects.status`
 capabilities, and a wire-1 `history.page` query to it is answered from the same
 projection, so owner messages and Request changes text read back as user turns.

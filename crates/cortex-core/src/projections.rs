@@ -2406,7 +2406,12 @@ mod latency_diagnostic {
         let limit: u16 = std::env::var("CORTEX_BENCH_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
         // CORTEX_BENCH_COMPACT=1 reads the pages of `history.tailCompact` instead of `history.tail`.
         let compact = std::env::var("CORTEX_BENCH_COMPACT").is_ok_and(|v| v == "1");
+        // CORTEX_BENCH_TASK=<task id> walks that task only.
+        let only = std::env::var("CORTEX_BENCH_TASK").ok();
         for id in ids {
+            if only.as_ref().is_some_and(|only| *only != id) {
+                continue;
+            }
             let Some(t) = task(&db, &project, &root, &id).unwrap() else { continue };
             if t.execution_id.is_none() {
                 continue;

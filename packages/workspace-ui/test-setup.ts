@@ -12,3 +12,8 @@ if (typeof Range !== "undefined" && typeof Range.prototype.getClientRects !== "f
   Range.prototype.getClientRects = () =>
     ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] }) as unknown as DOMRectList;
 }
+
+// Rows of a long feed are built in time slices in a browser; jsdom has no layout and no frames to wait for, so a test builds them at once
+// (test/history-slices.test.tsx turns slicing on).
+import { sliceRows } from "./src/history-window";
+sliceRows(false);
