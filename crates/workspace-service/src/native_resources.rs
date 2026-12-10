@@ -247,15 +247,21 @@ impl PressureAdmission {
         }
         let mut host = read();
         let m = host.memory;
-        if m.full_avg10.is_some_and(|p| p >= 5.0)
-            || m.some_avg10.is_some_and(|p| p >= 20.0)
+        // Stalls with plenty of memory available come from swap-in of idle programs, not from a
+        // shortage new work would deepen: hold for stalls only when available memory is short.
+        let ample = m
+            .available_kib
+            .is_some_and(|kib| kib >= limits.heavy_kib.saturating_mul(4).max(AMPLE_KIB));
+        if (!ample
+            && (m.full_avg10.is_some_and(|p| p >= 5.0) || m.some_avg10.is_some_and(|p| p >= 20.0)))
+            || m.full_avg10.is_some_and(|p| p >= 25.0)
             || m.available_kib.is_some_and(|kib| kib < limits.heavy_kib)
         {
             self.held = true;
             self.quiet_since = None;
         } else if self.held {
-            let quiet = m.full_avg10.is_none_or(|p| p < 1.0)
-                && m.some_avg10.is_none_or(|p| p < 5.0)
+            let quiet = (ample || m.full_avg10.is_none_or(|p| p < 1.0) && m.some_avg10.is_none_or(|p| p < 5.0))
+                && m.full_avg10.is_none_or(|p| p < 25.0)
                 && m.available_kib.is_none_or(|kib| kib >= limits.heavy_kib);
             if quiet {
                 self.held = now.duration_since(*self.quiet_since.get_or_insert(now))
@@ -292,6 +298,9 @@ impl Work {
     }
 }
 
+/// Available memory that counts as plenty whatever the stall figures say (20 GiB).
+const AMPLE_KIB: u64 = 20 * 1024 * 1024;
+
 #[derive(Clone, Copy)]
 struct Limits {
     critical_kib: u64,
@@ -320,7 +329,10 @@ impl Limits {
     }
 
     fn pressure(self, sample: Memory, work: Work) -> Option<&'static str> {
-        if sample.full_avg10.is_some_and(|avg| avg >= 10.0)
+        let ample = sample
+            .available_kib
+            .is_some_and(|kib| kib >= self.heavy_kib.saturating_mul(4).max(AMPLE_KIB));
+        if sample.full_avg10.is_some_and(|avg| avg >= if ample { 25.0 } else { 10.0 })
             || sample
                 .available_kib
                 .is_some_and(|available| available < self.critical_kib)
