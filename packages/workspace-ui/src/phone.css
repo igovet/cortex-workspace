@@ -154,7 +154,7 @@ html[data-shell="phone"] .ws-phone-conn { min-height: 44px; }
 .ph-app { display: contents; }
 /* The phone's own screens: first run, pairing, machines and the phone's settings. */
 .ph-screen { position: fixed; inset: 0; z-index: 30; display: flex; flex-direction: column; height: var(--ws-vh, 100%); padding: var(--inset-top) var(--inset-right) var(--inset-bottom) var(--inset-left); box-sizing: border-box; background: var(--bg-canvas); color: var(--fg); }
-.ph-bar { display: flex; align-items: center; gap: 4px; flex: none; height: 52px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--line); }
+.ph-bar { display: flex; align-items: center; gap: 4px; flex: none; box-sizing: border-box; height: 56px; padding: 0 8px 0 4px; border-bottom: 1px solid var(--line); }
 .ph-bar-t { flex: 1 1 auto; min-width: 0; padding-left: 4px; font-size: 16px; font-weight: 500; }
 .ph-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 14px; padding: 20px 16px; }
 .ph-body.center { justify-content: center; }
@@ -288,3 +288,9 @@ html[data-shell="phone"] .pill-band > .new-pill { box-shadow: var(--elev-2); hei
 html[data-shell="phone"] .ws-drawer .sidebar-e :is(.proj, .nav.sub, .task-row.all, .task-row-actions > .task-row) { box-sizing: border-box; height: 52px; min-height: 52px; padding-block: 0; }
 html[data-shell="phone"] .ws-drawer .sidebar-e .task-row-actions > .ib { height: 52px; }
 html[data-shell="phone"] .ws-drawer .sidebar-e .task-row:has(> .sb-row-title > .task-branch) { align-content: center; }
+
+/* Every settings screen of the phone wears one band: the app's own list and pages (.ph-bar) and the machine's pages (.ws-phonebar)
+   share height, inset, button size and a 16 px / 600 title, whichever side of the app they belong to. */
+html[data-shell="phone"] :is(.ph-bar, .ws-phonebar) { box-sizing: border-box; height: 56px; padding: 0 8px 0 4px; gap: 4px; }
+html[data-shell="phone"] :is(.ph-bar > .ib, .ws-phonebar .ib) { width: 44px; height: 44px; }
+html[data-shell="phone"] .ph-bar-t, html[data-shell="phone"] .ws-phonebar-t { padding-left: 4px; font-size: 16px; font-weight: 600; line-height: 24px; }

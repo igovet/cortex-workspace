@@ -720,8 +720,8 @@ export function FrameMenus(props: { compactWeb?: boolean }) {
   </>;
 }
 
-/** Pages the drawer opens from. Settings is not one: like the phone app's own settings list, its pages show Back in the menu's place. */
-const PHONE_TOP = new Set<Route["name"]>(["root", "home", "board", "inbox", "archive", "notfound"]);
+/** Pages the drawer opens from. Anywhere else the band offers Back, when there is somewhere to go back to. */
+const PHONE_TOP = new Set<Route["name"]>(["root", "home", "board", "inbox", "archive", "settings", "notfound"]);
 /**
  * The phone's title band: the menu, Back when available, the page's title, and its primary action. No tabs, window controls or drag
  * region; everything else a desktop band holds is in the drawer or the page itself.
