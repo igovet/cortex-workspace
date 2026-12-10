@@ -3,7 +3,7 @@ import type { AuxiliaryModelChoice, AuxiliaryModelOverrides, AvailabilityRule, A
 export type { AuxiliaryModelChoice, AuxiliaryModelOverrides, AvailabilityRule, AvailabilityWindow, CoordinatorSettings, ModelAvailability };
 /** A provider Settings offers availability rules for: an engine, or one OpenCode provider (`opencode/nexum`), with its enabled models. */
 /** Live use of one limited target: `provider:<id>` or `model:<engine>/<model>`. */
-export type SlotUse = { key: string; active: number; waiting: number; maxSlots: number | null; rpm: number | null; requestsLastMinute: number };
+export type SlotUse = { key: string; active: number; waiting: number; maxSlots: number | null; rpm: number | null; requestsLastMinute: number; slotsSource?: string | null; rpmSource?: string | null };
 export type AvailabilityProvider = { provider: string; engine: EngineKey; models: { model: string; unlimited: boolean; open: boolean }[] };
 /** One plan-limited connection's weekly limit and what routing makes of it. Percentages are of the weekly limit. */
 export type PaceRow = {
@@ -61,6 +61,8 @@ export type UserDefaults = {
   ceiling: Ceiling; preserved: string[];
   /** Auto as the coordinator of every new task, kept instead of a concrete model. Workspace-owned; absent when a concrete model is the default. */
   autoCoordinator?: CoordinatorSettings | null;
+  /** Minutes an owner question that the runtime may decide (technical, recommended, safe) waits before its recommended option is applied. Workspace-owned; absent or null is off. */
+  technicalQuestionTimeoutMinutes?: number | null;
 };
 export type McpEnv = { name: string; stored: boolean; action: SecretAction; value: string };
 export type McpTool = { name: string; description: string; hint: "read" | "destructive" | null };
@@ -123,6 +125,8 @@ export type Project = {
   issueCause?: string | null;
   /** Whether the project folder is a Git repository, once the machine has said. Unknown until then. */
   hasGit?: boolean;
+  /** The saved profile this project's tasks and sprints use by default. Absent or null: the project follows the global default profile. */
+  profile?: string | null;
 };
 export type CheckoutChoice = { kind: "main"; existingBranch?: string } | { kind: "worktree"; branch?: string; path?: string; existingBranch?: string };
 export type Checkout = { kind: "main"; branch: string } | { kind: "worktree"; branch: string; path: string; id?: string; unavailable?: boolean; cleanupRetryReady?: boolean; existingBranch?: string };
@@ -278,9 +282,27 @@ export type TaskSpend = {
   retryNotBefore?: number | null;
   /** Exact engine connection that lost authorization, as observed by the runtime. */
   authIncident?: { engine: EngineKey; model?: string | null; connectionId?: string | null; at: number } | null;
+  /** Where the task's live time went, projected by the service from its recorded events. Older services omit it. */
+  timeBreakdown?: TimeBreakdown;
+};
+export type TimeCategoryKey = "coordinator" | "worker" | "reviewer" | "verification" | "owner_wait" | "paused_owner" | "paused_service"
+  | "paused_unattributed" | "capacity" | "file_conflict" | "redo" | "idle";
+/**
+ * The runtime's account of a task's elapsed time (never counting time after it finished): every moment is in one category,
+ * so `wallMs` is the sum of `categories`. `openCategory` is the one the task is in now; the time since `observedAt`
+ * belongs to it. `counts` are runtime events; `truncated` means the task had more events than were read.
+ */
+export type TimeBreakdown = {
+  wallMs: number; observedAt: number; openCategory: TimeCategoryKey | null; truncated: boolean;
+  categories: { key: TimeCategoryKey; ms: number; count: number }[];
+  counts: { assignments: number; reviewStarts: number; retries: number; refusals: number; verificationFailures: number };
 };
 /** The route and access of one task. Machine defaults fill a new task; changing them here never touches other tasks. */
-export type TaskSettings = { model: string; effort: string; mode: "development" | "guarded" | "auto"; language: "auto" | "en" | "ru"; coordinator?: CoordinatorSettings };
+export type TaskSettings = { model: string; effort: string; mode: "development" | "guarded" | "auto"; language: "auto" | "en" | "ru"; coordinator?: CoordinatorSettings;
+  /** The saved settings profile this task (or sprint) runs under. Without a digest the service pins the profile's content when it saves the settings; with one the pinned content is kept, so later edits of the profile never change a running task. Absent: it follows the project's profile, or the global default. */
+  profile?: ProfileRef };
+/** A saved profile as pinned for a task or sprint. */
+export type ProfileRef = { id: string; digest?: string };
 /** One runtime move of an Auto coordinator to another effort or model, as the runtime recorded it. */
 export type CoordinatorEscalation = { kind: string | null; trigger: string | null; requestedBy: string | null; reason: string | null; from: { model: string | null; effort: string | null }; to: { model: string | null; effort: string | null } };
 /**
@@ -339,7 +361,7 @@ export type Sprint = {
   /** String is a legacy record with no step or timestamp. */
   planningFailure?: PlanningFailure | string; planningWarning?: PlanningWarning;
   planningTaskId?: string; targetBranch: string | null; planning: "planning" | "question" | "ready" | "created" | "cancelled";
-  conversation: SprintEntry[]; settings?: Pick<TaskSettings, "model" | "effort"> & Partial<Pick<TaskSettings, "mode" | "language" | "coordinator">>;
+  conversation: SprintEntry[]; settings?: Pick<TaskSettings, "model" | "effort"> & Partial<Pick<TaskSettings, "mode" | "language" | "coordinator" | "profile">>;
   plan: PlanVersion | null; history?: PlanVersion[]; materializedVersion: number | null;
   taskIds: string[]; queueState: "idle" | "running" | "paused" | "complete"; pauseReason: string | null; mock?: true;
 };
@@ -502,13 +524,15 @@ export type Message = {
 export type PlanNode = { id: string; title: string; who: string; roleLabel?: string; competencies?: string[]; scope?: string[]; dependencies?: string[]; workerId: string | null };
 /** What the runtime's stop question names that the desktop can open: the task holding the files, the review report, the denied path. */
 export type DecisionTarget = { kind: "task"; taskId: string; title: string } | { kind: "report"; reportId: string; role: string } | { kind: "rule"; path: string };
+/** What an irreversible discard of a worker checkout deletes: shown to the owner, who must confirm it. `files` lists the first paths; `fileCount` counts them all. */
+export type DiscardFacts = { files: string[]; fileCount: number; commits: number; bytes: number; savePatch: boolean };
 export type Decision = {
   id: string; kind: "question" | "permission"; from: string; workerId: string | null; at: number | null;
   draftBinding?: { executionId: string; ownerEpoch: string; sessionId: string; requirementRevision: string };
   /** The runtime's resolved task language, when available in the question projection. */
   language?: "ru" | "en";
   /** `sub` says what choosing the option does; `recommended` marks the runtime's recommended answer. */
-  text: string; description?: string; unavailable?: string; options: { label: string; sub?: string; optionId?: string; recommended?: true }[];
+  text: string; description?: string; unavailable?: string; options: { label: string; sub?: string; optionId?: string; recommended?: true; destructive?: true; discard?: DiscardFacts }[];
   effect?: string; scope?: string; ifDenied?: string;
   /** `attachments`: the files the owner attached to this answer, as saved references. */
   answer: { text: string; at: number | null; attachments?: AttachmentRef[] } | null; withdrawn: boolean; suspended?: boolean;
@@ -732,6 +756,8 @@ export type WorkspaceCommand =
   | { type: "merge_sprint"; sprintId: string; confirmed: boolean }
   | { type: "delete_sprint"; projectId: string; sprintId: string; confirmed: boolean }
   | { type: "set_sprint_settings"; sprintId: string; settings: Partial<TaskSettings> }
+  /** `profile: null` makes the project follow the global default profile again. */
+  | { type: "set_project_profile"; projectId: string; profile: string | null }
   | { type: "run_sprint" | "pause_sprint"; sprintId: string; now?: number }
   /** The owner allows the agent repair a queue hold asks for; the scheduler sends the task back to its agent. */
   | { type: "allow_queue_repair"; sprintId: string; taskId: string; code: string; holdId?: string; now?: number }

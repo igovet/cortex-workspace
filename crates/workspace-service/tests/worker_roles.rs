@@ -556,6 +556,10 @@ fn call(name: &str, mut arguments: Value) -> Value {
         }
         "synthesis_submit" | "answer_submit" if arguments["outcomes"].is_null() => {
             arguments["outcomes"] = json!([{"id":"goal","status":"done","evidence":"fixture"}]);
+            if matches!(name, "answer_submit") && arguments["informational"].is_null() {
+                arguments["informational"] = json!(true);
+                arguments["informational_reason"] = json!("fixture asks only for information");
+            }
         }
         "result_submit"
             if arguments["verdict"].is_null() && arguments["objective_status"].is_null() =>
@@ -1505,9 +1509,11 @@ async fn battery(
         let part = "live deployment behaviour";
         args["not_covered"] = json!([{"item":part,"blocker":"missing_access",
             "reason":"gh auth status shows GitHub is not logged in, so this review cannot reach the deployment"}]);
-        // Submitting with the same gap twice for the same version is refused both
-        // times on the same channel; no other reviewer is dispatched meanwhile.
-        for attempt in 1..=2 {
+        // The first submission of the gap is refused on the same channel; no other
+        // reviewer is dispatched meanwhile. A second identical refusal is relieved
+        // (recorded INCOMPLETE with the part disclosed, c2429c76: SAME_REFUSAL_LIMIT
+        // is 2), which the refusal_limit unit tests cover, so it is not repeated here.
+        for attempt in 1..=1 {
             let mut open = args.clone();
             open["not_covered"] = json!([{"item":part,"reason":"not inspected yet"}]);
             open["request_key"] = json!(format!("open-{attempt}-{}", w.node));

@@ -159,13 +159,9 @@ impl Client {
         Self::with_mcp(None)
     }
     fn with_mcp(config: Option<&Path>) -> Self {
-        Self::spawn(config, false)
+        Self::spawn(config)
     }
-    /// An agent launched as Paseo launches it, with Paseo's question cards.
-    fn paseo_questions() -> Self {
-        Self::spawn(None, true)
-    }
-    fn spawn(config: Option<&Path>, paseo_questions: bool) -> Self {
+    fn spawn(config: Option<&Path>) -> Self {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command.arg("incoming-agent");
         // Fixture agents share admission with each other, not with the outer
@@ -175,15 +171,10 @@ impl Client {
             format!("incoming.{}", std::process::id()),
         );
         command.env_remove("FIXTURE_MCP_ROOT");
-        command.env_remove("CORTEX_PASEO_QUESTION_UI");
-        if paseo_questions {
-            command.env("CORTEX_PASEO_QUESTION_UI", "1");
-        }
         if let Some(path) = config {
             command.env("FIXTURE_MCP_ROOT", path);
         }
         let mut child = command
-            .env_remove("PASEO_HOME")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
@@ -643,7 +634,7 @@ async fn reconnect_resume() {
         c.send(
             1,
             "initialize",
-            json!({"protocolVersion":1,"clientInfo":{"name":"paseo"}}),
+            json!({"protocolVersion":1,"clientInfo":{"name":"scripted-client"}}),
         )
         .await;
         c.response(1).await;
@@ -706,6 +697,16 @@ async fn reconnect_resume() {
         c.close().await;
     }
 }
+/// The `access_mode` option's current value in a session reply.
+fn access_value(reply: &Value) -> Value {
+    reply["result"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == "access_mode")
+        .unwrap()["currentValue"]
+        .clone()
+}
 async fn access_modes_and_startup_recovery() {
     let f = Fixture::new("access-modes");
     let mut c = Client::new();
@@ -717,7 +718,7 @@ async fn access_modes_and_startup_recovery() {
     )
     .await;
     let loaded = c.response(20).await;
-    // Python's load reply carries `modes`, null outside Paseo.
+    // Python's load reply carries `modes`, null.
     assert!(loaded["result"]["modes"].is_null());
     let access = loaded["result"]["configOptions"]
         .as_array()
@@ -748,7 +749,7 @@ async fn access_modes_and_startup_recovery() {
     c.send(
         1,
         "initialize",
-        json!({"protocolVersion":1,"clientInfo":{"name":"paseo"}}),
+        json!({"protocolVersion":1,"clientInfo":{"name":"scripted-client"}}),
     )
     .await;
     c.response(1).await;
@@ -758,10 +759,7 @@ async fn access_modes_and_startup_recovery() {
         json!({"cwd":f.0,"sessionId":sid,"mcpServers":[]}),
     )
     .await;
-    assert_eq!(
-        c.response(2).await["result"]["modes"]["currentModeId"],
-        "auto"
-    );
+    assert_eq!(access_value(&c.response(2).await), "auto");
     assert_eq!(f.query("SELECT count(*) FROM runtime_tasks"), 0);
     std::fs::write(f.0.join("scenario.txt"), "hold").unwrap();
     c.send(
@@ -817,7 +815,7 @@ async fn access_modes_and_startup_recovery() {
     c.send(
         1,
         "initialize",
-        json!({"protocolVersion":1,"clientInfo":{"name":"paseo"}}),
+        json!({"protocolVersion":1,"clientInfo":{"name":"scripted-client"}}),
     )
     .await;
     c.response(1).await;
@@ -828,7 +826,7 @@ async fn access_modes_and_startup_recovery() {
     )
     .await;
     let loaded = c.response(2).await;
-    assert_eq!(loaded["result"]["modes"]["currentModeId"], "guarded");
+    assert_eq!(access_value(&loaded), "guarded");
     assert_eq!(
         f.query("SELECT count(*) FROM runtime_events"),
         before,
@@ -842,7 +840,7 @@ async fn access_modes_and_startup_recovery() {
     c.send(3, "session/new", json!({"cwd":f.0,"mcpServers":[]}))
         .await;
     let fresh = c.response(3).await;
-    assert_eq!(fresh["result"]["modes"]["currentModeId"], "development");
+    assert_eq!(access_value(&fresh), "development");
     tokio::time::timeout(Duration::from_secs(10),async{
         while f.query("SELECT count(*) FROM runtime_tasks WHERE state='COMPLETED'")!=1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -911,7 +909,7 @@ async fn incoming_orchestration_language() {
             "Сохрани точную цитату Альфа в отчёте.",
         ),
         (
-            "paseo",
+            "second-client",
             "ru",
             "Keep the source quotation Точная цитата Альфа.",
         ),
@@ -941,13 +939,7 @@ async fn incoming_orchestration_language() {
             .find(|option| option["id"] == "language")
             .unwrap();
         assert_eq!(option["currentValue"], language);
-        assert_eq!(
-            option["category"],
-            if client == "paseo" { "mode" } else { "other" }
-        );
-        if client == "paseo" {
-            assert_eq!(option["name"], "Coordinator language");
-        }
+        assert_eq!(option["category"], "other", "{client}");
 
         c.send(
             4,
@@ -1981,7 +1973,6 @@ async fn skill_proposals() {
     use cortex_core::store::documents::{Publication, Publisher};
     for (label, answer, decision) in [
         ("approve", "1", "approved"),
-        ("typed", "1", "approved"),
         ("decline", "Not now", "declined"),
         ("unclear", "yes, but first discuss", "unclear"),
         ("invalid", "", "invalid"),
@@ -2035,12 +2026,7 @@ async fn skill_proposals() {
         std::fs::write(f.0.join("proposal.json"), json!({"request_key":"proposal","question":"Create reusable skill?",
             "options":options,"skill_proposal":{"name":"fixture-skill","action":"create","purpose":"Repeat this procedure","evidence":evidence}}).to_string()).unwrap();
         std::fs::write(f.0.join("expected-decision.txt"), decision).unwrap();
-        let typed = label == "typed";
-        let mut c = if typed {
-            Client::paseo_questions()
-        } else {
-            Client::new()
-        };
+        let mut c = Client::new();
         let sid = c.open(&f.0).await;
         c.send(
             3,
@@ -2109,24 +2095,6 @@ async fn skill_proposals() {
                         f.query("SELECT count(*) FROM runtime_tasks WHERE state='WAITING_USER'"),
                         1
                     );
-                    if typed {
-                        // Python's Paseo card waiter: a message typed into the busy
-                        // session answers the coordinator's open card; the numbered
-                        // command form does not (no worker question is open).
-                        let prompt = |text: &str| json!({"sessionId":sid,"prompt":[{"type":"text","text":text}]});
-                        c.send(4, "session/prompt", prompt("/cortex-answer 1 1"))
-                            .await;
-                        let refused = c.response(4).await;
-                        assert_eq!(
-                            refused["error"]["message"],
-                            "A prompt is already in flight for this session.",
-                            "{refused}"
-                        );
-                        c.send(5, "session/prompt", prompt(answer)).await;
-                        let typed = c.response(5).await;
-                        assert_eq!(typed["result"]["stopReason"], "end_turn", "{typed}");
-                        break;
-                    }
                     c.send(
                         4,
                         "session/set_config_option",
@@ -2165,182 +2133,6 @@ async fn skill_proposals() {
             "before"
         );
     }
-}
-async fn worker_entered(f: &Fixture) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while !f.0.join("worker-entered").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-}
-/// Python's Paseo question card and `_CancelSteeringHold`. The card carries the
-/// marker, tool call id and option ids the Paseo plugin recognises; a card
-/// choice answers the question. Paseo's default send is `session/cancel` plus a
-/// prompt: that cancel ends the turn without pausing the task, so a following
-/// `/cortex-answer` still finds the open question and a following message
-/// steers. Only a lone cancel pauses, once the grace window expires.
-async fn paseo_cancel_hold() {
-    let prompt =
-        |sid: &str, text: &str| json!({"sessionId":sid,"prompt":[{"type":"text","text":text}]});
-    for answer_by_command in [true, false] {
-        let f = Fixture::new(if answer_by_command {
-            "paseo-answer-command"
-        } else {
-            "paseo-answer-card"
-        });
-        std::fs::write(f.0.join("scenario.txt"), "reconcile-question").unwrap();
-        let mut c = Client::paseo_questions();
-        let sid = c.open_as(&f.0, "paseo").await;
-        // The fake coordinator asks this reconciliation question for this goal.
-        c.send(
-            3,
-            "session/prompt",
-            prompt(&sid, "Never lose constraint α; keep all owner decisions."),
-        )
-        .await;
-        let card = loop {
-            let frame = c.recv().await;
-            if frame["method"] == "session/request_permission" {
-                break frame;
-            }
-            assert!(frame.get("id").is_none(), "{frame}");
-        };
-        let call = &card["params"]["toolCall"];
-        let q = call["rawInput"]["questionId"].as_str().unwrap().to_owned();
-        assert_eq!(call["toolCallId"], format!("cortex-question:{q}"));
-        assert_eq!(call["rawInput"]["__cortex_question"], true);
-        assert_eq!(call["rawInput"]["question"], "How should we finish?");
-        assert_eq!(
-            card["params"]["options"],
-            json!([{"optionId":"cortex-question-1","name":"Explain and finish (Recommended)","kind":"allow_once"},
-                {"optionId":"cortex-question-2","name":"Plan changes","kind":"allow_once"}])
-        );
-        if answer_by_command {
-            // No wait between the two, exactly like Paseo.
-            c.notification("session/cancel", json!({"sessionId":sid}))
-                .await;
-            c.send(
-                4,
-                "session/prompt",
-                prompt(&sid, "/cortex-answer 1 Explain and finish"),
-            )
-            .await;
-            assert_eq!(c.response(3).await["result"]["stopReason"], "cancelled");
-            let answered = c.response(4).await;
-            assert_eq!(answered["result"]["stopReason"], "end_turn", "{answered}");
-        } else {
-            wire::write_frame(
-                c.input.as_mut().unwrap(),
-                &json!({"jsonrpc":"2.0","id":card["id"],
-                "result":{"outcome":{"outcome":"selected","optionId":"cortex-question-1"}}}),
-            )
-            .await
-            .unwrap();
-            assert_eq!(c.response(3).await["result"]["stopReason"], "end_turn");
-        }
-        assert_eq!(
-            f.query(&format!("SELECT count(*) FROM pending_questions WHERE id='{q}' AND status='answered' AND answer_text='Explain and finish'")),
-            1
-        );
-        assert_eq!(
-            f.query("SELECT count(*) FROM runtime_tasks WHERE state='COMPLETED'"),
-            1
-        );
-        // Past the grace window: no deferred pause either.
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        assert_eq!(
-            f.query("SELECT count(*) FROM runtime_events WHERE type='OWNER_TASK_PAUSED'"),
-            0
-        );
-        c.close().await;
-    }
-    // A message sent while the task runs steers it; the cancel pauses nothing.
-    let f = Fixture::new("paseo-steer");
-    std::fs::write(f.0.join("scenario.txt"), "hold").unwrap();
-    let mut c = Client::paseo_questions();
-    let sid = c.open_as(&f.0, "paseo").await;
-    c.send(3, "session/prompt", prompt(&sid, "Initial work"))
-        .await;
-    worker_entered(&f).await;
-    c.notification("session/cancel", json!({"sessionId":sid}))
-        .await;
-    c.send(4, "session/prompt", prompt(&sid, "New direction"))
-        .await;
-    assert_eq!(c.response(3).await["result"]["stopReason"], "cancelled");
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while f.query("SELECT count(*) FROM runtime_events WHERE type='USER_STEERING'") != 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    // The message interrupts nothing: the held worker keeps running in EXECUTING.
-    assert_eq!(f.query("SELECT count(*) FROM runtime_events WHERE type IN ('TURN_INTERRUPTED','LIVE_ASSIGNMENTS_CANCELLED')"), 0);
-    assert_eq!(
-        f.query("SELECT count(*) FROM runtime_tasks WHERE state='EXECUTING'"),
-        1
-    );
-    assert_eq!(
-        f.query("SELECT count(*) FROM runtime_nodes WHERE status='running'"),
-        1
-    );
-    assert_eq!(f.query("SELECT count(*) FROM runtime_events WHERE type='USER_STEERING' AND json_extract(payload_json,'$.delivery')='boundary'"), 1);
-    // The worker finishes its own turn; the coordinator then receives the message once.
-    std::fs::write(f.0.join("scenario.txt"), "").unwrap();
-    assert_eq!(c.response(4).await["result"]["stopReason"], "end_turn");
-    assert_eq!(
-        f.query("SELECT count(*) FROM runtime_events WHERE type='USER_STEERING' AND json_extract(payload_json,'$.text')='New direction'"),
-        1
-    );
-    assert_eq!(
-        f.query("SELECT count(*) FROM runtime_events WHERE type='STEERING_DELIVERED'"),
-        1
-    );
-    assert_eq!(
-        f.query("SELECT count(*) FROM runtime_events WHERE type='TURN_INTERRUPTED'"),
-        0
-    );
-    assert_eq!(f.query("SELECT count(*) FROM runtime_nodes WHERE revision=1 AND stage='execution' AND status='completed'"), 1);
-    tokio::time::sleep(Duration::from_secs(6)).await;
-    assert_eq!(
-        f.query("SELECT count(*) FROM runtime_events WHERE type='OWNER_TASK_PAUSED'"),
-        0
-    );
-    assert_eq!(
-        f.query("SELECT count(*) FROM runtime_tasks WHERE state='COMPLETED'"),
-        1
-    );
-    c.close().await;
-    // A lone cancel: the turn ends at once and the task pauses after the window.
-    let f = Fixture::new("paseo-lone-cancel");
-    std::fs::write(f.0.join("scenario.txt"), "hold").unwrap();
-    let mut c = Client::paseo_questions();
-    let sid = c.open_as(&f.0, "paseo").await;
-    c.send(3, "session/prompt", prompt(&sid, "Initial work"))
-        .await;
-    worker_entered(&f).await;
-    c.notification("session/cancel", json!({"sessionId":sid}))
-        .await;
-    assert_eq!(c.response(3).await["result"]["stopReason"], "cancelled");
-    assert_eq!(
-        f.query("SELECT count(*) FROM runtime_tasks WHERE state='PAUSED'"),
-        0
-    );
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while f.query("SELECT count(*) FROM runtime_tasks WHERE state='PAUSED'") != 1 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        f.query("SELECT count(*) FROM runtime_events WHERE type='OWNER_TASK_PAUSED'"),
-        1
-    );
-    std::fs::write(f.0.join("scenario.txt"), "").unwrap();
-    c.close().await;
 }
 async fn question_and_queue() {
     let f = Fixture::new("question");
@@ -2761,7 +2553,7 @@ async fn owner_fence() {
         .await
         .unwrap();
 }
-/// Paseo starts one `cortex-acp` process per agent, and a finished agent's
+/// An ACP host may start one `cortex-acp` process per agent, and a finished agent's
 /// process stays alive. A second agent on the same project must still work:
 /// the idle first process hands the scheduler lease over, the second runs its
 /// own task, and the first can start another session once the second is idle.
@@ -3245,7 +3037,6 @@ fn main() {
             skill_proposals().await;
             followup_attachments().await;
             prompt_attachments().await;
-            paseo_cancel_hold().await;
         });
         println!("incoming ACP: tool activity, permission mapping, busy-session answers and follow-up attachments passed");
         return;
@@ -3271,7 +3062,6 @@ fn main() {
         question_and_queue().await;
         busy_answers().await;
         batch_questions().await;
-        paseo_cancel_hold().await;
         prompt_attachments().await;
         followup_attachments().await;
         owner_fence().await;

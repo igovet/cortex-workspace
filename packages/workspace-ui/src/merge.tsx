@@ -12,6 +12,7 @@ import { acceptBlocked, behindTarget, conflictFacts, mergeControls, repoOf, cxOf
 import type { Route } from "./router";
 import { clock, nothingToCommit, readyLabel, sameBranch } from "./selectors";
 import { closeBlocked, duration, type SessionModel } from "./session-model";
+import { Capped } from "./windowed";
 
 type TaskRoute = Extract<Route, { name: "task" }>;
 /** Branch to branch. A long name shortens, and a press shows the whole of it. */
@@ -301,7 +302,7 @@ export function ConflictPanel(props: { m: SessionModel; route: TaskRoute }) {
           <Keyed each={m().files} by={f => f.path}>{f => <button class="fitem" aria-current={current()?.path === f().path ? "true" : undefined} onClick={() => { setPicked(f().path); setBlockAt(0); }}><GitLetter status="C" /><span class="trunc">{fileName(f().path)}</span>
             <Show when={!fileResolved(f())} fallback={<span class="r st-ok">Resolved</span>}><span class={`r ${cx() === "running" ? "st-run" : "st-bad"}`}>{cx() === "running" ? "Resolving" : `${f().blocks.filter(b => !b.choice).length} left`}</span></Show></button>}</Keyed>
           <Show when={m().clean.length > 0}><div class="wg">Merged cleanly<Count n={m().clean.length} /></div>
-            <For each={m().clean}>{f => <div class="fitem"><GitLetter status={f.status} /><span class="trunc">{f.path}</span></div>}</For></Show>
+            <Capped each={m().clean} limit={100} noun="files">{f => <div class="fitem"><GitLetter status={f.status} /><span class="trunc">{f.path}</span></div>}</Capped></Show>
         </div>
         <div class="cf-main">
           <Show when={current()}>{f => <div class="fhead"><I n="file" s={14} class="faint" /><code>{f().path}</code><span>Block {Math.min(blockAt(), f().blocks.length - 1) + 1} of {f().blocks.length}</span>

@@ -30,7 +30,7 @@ async fn acp_main() {
             Ok(()) => std::process::exit(0),
             Err(error) => {
                 eprintln!("cortex-acp: {}", error.code());
-                eprintln!("Usage: cortex-acp project-stores list | delete STORE_ID --confirm | cleanup-original STORE_ID --confirm | return-to-project PROJECT STORE_ID --confirm");
+                eprintln!("Usage: cortex-acp project-stores list | delete STORE_ID --confirm | cleanup-original STORE_ID --confirm | return-to-project PROJECT STORE_ID --confirm | purge-unbound (--all | PROJECT) (--dry-run | --confirm)");
                 std::process::exit(1);
             }
         }
@@ -41,31 +41,17 @@ async fn acp_main() {
             .await
             .map_err(|_| std::io::Error::other("relay_refused"))
     } else if args.is_empty() {
-        if std::env::var("CORTEX_MODEL_EFFORTS").as_deref() != Ok("1") {
-            if let Err(errors) =
-                cortex_acp::startup::verify_pinned(&cortex_acp::startup::runtime_root()).await
-            {
-                for error in errors {
-                    eprintln!("{error}");
-                }
-                std::process::exit(1);
+        if let Err(errors) =
+            cortex_acp::startup::verify_pinned(&cortex_acp::startup::runtime_root()).await
+        {
+            for error in errors {
+                eprintln!("{error}");
             }
+            std::process::exit(1);
         }
         match (RouteEnvironment::for_user(), std::env::current_exe()) {
             (Ok(environment), Ok(relay)) => {
                 let environment = cortex_acp::startup::channel_environment(environment);
-                if std::env::var("CORTEX_MODEL_EFFORTS").as_deref() == Ok("1") {
-                    match cortex_acp::startup::model_efforts(&environment) {
-                        Ok(efforts) => {
-                            println!("{efforts}");
-                            std::process::exit(0);
-                        }
-                        Err(error) => {
-                            eprintln!("cortex_acp: model efforts unavailable: {}", error.code());
-                            std::process::exit(1);
-                        }
-                    }
-                }
                 if let Err(error) =
                     workspace_service::store_locations::configure(&environment.state)
                 {

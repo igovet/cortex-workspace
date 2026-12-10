@@ -269,6 +269,48 @@ fn deferred_writes_roll_back_alone_precede_later_jobs_and_commit_on_shutdown() {
         .unwrap();
     assert_eq!(count, 3);
 }
+/// A burst of observational rows (tool updates, message chunks) is queued without waiting,
+/// commits in submission order in batches of at most `DEFER_LIMIT`, and is complete before any
+/// later ordinary write (a turn settlement, a result submit) runs.
+#[test]
+fn a_deferred_burst_keeps_order_and_is_complete_before_the_next_ordinary_write() {
+    let p = Project::new();
+    let executor = StoreExecutor::open(p.key()).unwrap();
+    executor
+        .write(|db| {
+            db.execute("CREATE TABLE burst(n INTEGER NOT NULL)", [])?;
+            Ok(())
+        })
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    for n in 0..300_i64 {
+        executor
+            .write_deferred(move |db| {
+                // Sequence allocation inside the body, as the display recorder does.
+                db.execute("INSERT INTO burst SELECT coalesce(max(n),-1)+1 FROM burst", [])?;
+                let _ = n;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let settled = executor
+        .write(|db| {
+            Ok(db.query_row(
+                "SELECT count(*), group_concat(n=rowid-1) FROM burst",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )?)
+        })
+        .unwrap()
+        .blocking_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.0, 300);
+    assert!(!settled.1.contains('0'), "rows are in submission order");
+}
+
 /// The service unit starts the process at the lowest best-effort disk level for the task
 /// processes it runs; the store's own connection lanes still read and commit at the
 /// session default, so a busy disk cannot starve the owner's reads behind any process.

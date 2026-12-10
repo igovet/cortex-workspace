@@ -523,6 +523,7 @@ async fn facts_with(
         "disk".into(),
         json!({"project_volume":free_space(root),"tmp":free_space(Path::new("/tmp"))}),
     );
+    facts.insert("build_caches".into(), crate::native_build_cache::fact(root));
     facts.insert("display".into(), display(|k| std::env::var(k).ok()));
     facts.insert("observed_at_unix".into(), json!(unix_seconds()));
     facts.insert(

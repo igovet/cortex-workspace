@@ -57,6 +57,8 @@ pub(crate) struct State {
     pub route_id: Option<String>,
     /// The task's latest settings event: the settings generation.
     pub settings_id: i64,
+    /// The task's pinned settings profile reference (`settings.profile`), Null when it has none.
+    pub profile: Value,
     /// An unhandled contradiction between verified worker results (a fingerprint).
     pub contradiction: Option<String>,
     /// A degenerate-turn move changed the route after this resolution was made.
@@ -199,6 +201,9 @@ pub(crate) fn state(db: &Connection, task: &str) -> CoreResult<State> {
         resolution_id,
         route_id,
         settings_id,
+        profile: settings
+            .as_ref()
+            .map_or(Value::Null, |(_, s)| s["settings"]["profile"].clone()),
         contradiction,
         stale,
         prior_changes: prior_changes.max(0) as usize,
@@ -336,6 +341,13 @@ pub(crate) enum Settled {
     /// A hold appeared or expired; the decision must be made again on the holds
     /// the store has now.
     HoldsChanged,
+}
+
+/// The pinned settings profile reference of a task (`settings.profile`): Null when the task
+/// follows the machine files. Worker routing reads it to route under the task's profile.
+pub(crate) fn task_profile(db: &Connection, task: &str) -> CoreResult<Value> {
+    Ok(latest(db, task, "NATIVE_TASK_SETTINGS")?
+        .map_or(Value::Null, |(_, s)| s["settings"]["profile"].clone()))
 }
 
 /// The latest settings generation of a task: the id of its last settings event.

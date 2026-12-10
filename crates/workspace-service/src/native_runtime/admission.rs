@@ -47,8 +47,11 @@ impl Runtime {
             None
         };
         let root = &self.host.root;
+        let profile = settings.map_or(Value::Null, |s| s["profile"].clone());
         if auto.is_none() && sprint.is_none() {
-            let (route, pin) = start_coordinator(&*self.routes, root, settings)?;
+            let (route, pin) = crate::native_routes::profile_scope::scoped(&profile, || {
+                start_coordinator(&*self.routes, root, settings)
+            })?;
             return Ok(StartRoute {
                 auto,
                 route,
@@ -58,9 +61,8 @@ impl Runtime {
         }
         let (holds, marks) = self.read_holds().await?;
         let pin = match (&auto, sprint) {
-            (Some(auto), _) => self
-                .routes
-                .auto_coordinator_pin_held(
+            (Some(auto), _) => crate::native_routes::profile_scope::scoped(&profile, || {
+                self.routes.auto_coordinator_pin_held(
                     root,
                     &crate::native_routes::auto_policy::Classification::fallback(
                         "classifier_unavailable",
@@ -71,13 +73,14 @@ impl Runtime {
                     "auto_provisional",
                     &holds,
                 )
-                .ok()
-                .flatten(),
-            (None, Some(complexity)) => self
-                .routes
-                .sprint_coordinator_pin_held(root, complexity, &holds)
-                .ok()
-                .flatten(),
+            })
+            .ok()
+            .flatten(),
+            (None, Some(complexity)) => crate::native_routes::profile_scope::scoped(&profile, || {
+                self.routes.sprint_coordinator_pin_held(root, complexity, &holds)
+            })
+            .ok()
+            .flatten(),
             (None, None) => None,
         };
         // Auto is an explicit routing mode: never silently run the saved manual route

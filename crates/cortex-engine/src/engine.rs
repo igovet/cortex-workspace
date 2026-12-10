@@ -187,6 +187,21 @@ impl PromptActivity {
         self.mcp_calls.get_mut(call["toolCallId"].as_str()?)?.take()
     }
 }
+#[derive(Default)]
+struct Loading {
+    session: String,
+    updates: u64,
+    requests: u64,
+}
+/// What an engine replayed while loading a session: observed, never acted on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Replay {
+    /// History `session/update` notifications dropped by the reader.
+    pub updates: u64,
+    /// Requests the engine made of the client during the replay (permission requests
+    /// are answered `cancelled`, anything else is refused).
+    pub requests: u64,
+}
 struct Inner {
     writer: AsyncMutex<tokio::process::ChildStdin>,
     pending: Pending,
@@ -197,6 +212,13 @@ struct Inner {
     creation_unknown: AtomicBool,
     initialized: AtomicU8,
     prompt_caps: Mutex<Value>,
+    /// `agentCapabilities.loadSession` as the engine's own `initialize` reply stated it.
+    load_session: AtomicBool,
+    /// The session a `session/load` is replaying. Its history arrives as ordinary
+    /// `session/update` notifications ahead of the reply; they are counted and dropped
+    /// here, never delivered as events, and a permission request made while loading is
+    /// always cancelled (the session is not ready, so the policy is never asked).
+    loading: Mutex<Option<Loading>>,
     generations: Mutex<HashMap<String, Arc<AtomicU64>>>,
     /// Request id of the outstanding `session/new`. Its reply registers the new
     /// session in the reader itself, before the reply is delivered: an engine may
@@ -706,6 +728,8 @@ impl Engine {
             creation_unknown: AtomicBool::new(false),
             initialized: AtomicU8::new(0),
             prompt_caps: Mutex::new(Value::Null),
+            load_session: AtomicBool::new(false),
+            loading: Mutex::new(None),
             generations: Mutex::new(HashMap::new()),
             session_new: Mutex::new(None),
             registered: Mutex::new(None),
@@ -866,6 +890,11 @@ impl Engine {
                             break "invalid_or_repeated_request_id";
                         }
                         let sid = v["params"]["sessionId"].as_str().unwrap_or("").to_owned();
+                        if let Some(loading) = reader_inner.loading.lock().unwrap().as_mut() {
+                            if loading.session == sid {
+                                loading.requests += 1;
+                            }
+                        }
                         for call in reader_inner.pending.lock().unwrap().values_mut() {
                             if let Some(prompt) = &mut call.prompt {
                                 if prompt.session == sid {
@@ -937,6 +966,13 @@ impl Engine {
                         let sid = v["params"]["sessionId"].as_str().unwrap_or("");
                         if !reader_inner.sessions.lock().unwrap().contains_key(sid) {
                             break "update_for_unknown_session";
+                        }
+                        // History replayed by `session/load` is observed only.
+                        if let Some(loading) = reader_inner.loading.lock().unwrap().as_mut() {
+                            if loading.session == sid {
+                                loading.updates += 1;
+                                continue;
+                            }
                         }
                         for call in reader_inner.pending.lock().unwrap().values_mut() {
                             if let Some(prompt) = &mut call.prompt {
@@ -1073,6 +1109,9 @@ impl Engine {
         }
         *self.inner.prompt_caps.lock().unwrap() =
             r["agentCapabilities"]["promptCapabilities"].clone();
+        self.inner
+            .load_session
+            .store(r["agentCapabilities"]["loadSession"] == true, Ordering::SeqCst);
         self.inner.initialized.store(2, Ordering::SeqCst);
         Ok(r)
     }
@@ -1083,6 +1122,109 @@ impl Engine {
         PromptCapabilities {
             image: v["image"] == true,
             embedded_context: v["embeddedContext"] == true,
+        }
+    }
+    /// Whether this engine process advertised `agentCapabilities.loadSession` at
+    /// `initialize`. Absent or false is unsupported; it is never assumed per engine.
+    pub fn supports_load_session(&self) -> bool {
+        self.inner.load_session.load(Ordering::SeqCst)
+    }
+    /// Reattach an engine session saved by an earlier process (`session/load`). The
+    /// caller supplies the same `cwd`, fresh relay entries and the same trusted
+    /// `_meta` it would give `session/new`; nothing of the earlier process's tools
+    /// survives. The engine replays its history as `session/update` notifications
+    /// before replying; the reader counts and drops them (see [`Replay`]), so nothing
+    /// replayed reaches the event stream, the policy or a tool. A definite engine
+    /// refusal (`Error::Rpc`) leaves this process usable for `start_session`; any
+    /// other failure leaves the outcome unknown and the process must be discarded.
+    pub async fn load_session_with_meta(
+        &self,
+        session_id: &str,
+        cwd: &std::path::Path,
+        servers: Vec<crate::broker::RelayEntry>,
+        meta: Option<Value>,
+        deadline: Duration,
+    ) -> Result<(Session, Replay)> {
+        if self.inner.initialized.load(Ordering::SeqCst) != 2 || !self.supports_load_session() {
+            return Err(Error::Busy);
+        }
+        if !cwd.is_absolute() || session_id.is_empty() || session_id.chars().count() > 512 {
+            return Err(Error::Invalid);
+        }
+        let mut names = HashSet::new();
+        for entry in &servers {
+            let value = serde_json::to_value(entry).map_err(|_| Error::Invalid)?;
+            if !names.insert(value["name"].as_str().unwrap_or("").to_owned()) {
+                return Err(Error::Invalid);
+            }
+        }
+        let mut params = json!({"sessionId":session_id,"cwd":cwd,"mcpServers":servers});
+        if let Some(meta) = meta {
+            if !meta.is_object() {
+                return Err(Error::Invalid);
+            }
+            params["_meta"] = meta;
+        }
+        if self.inner.creation_unknown.swap(true, Ordering::SeqCst) {
+            return Err(Error::Busy);
+        }
+        // Register before the request: the history arrives ahead of the reply. State 2
+        // (not ready) means no permission request for it is ever put to the policy.
+        let state = Arc::new(AtomicU8::new(2));
+        let generation = Arc::new(AtomicU64::new(0));
+        {
+            let mut sessions = self.inner.sessions.lock().unwrap();
+            if sessions.contains_key(session_id) {
+                self.inner.creation_unknown.store(false, Ordering::SeqCst);
+                return Err(Error::Protocol);
+            }
+            sessions.insert(session_id.to_owned(), state.clone());
+        }
+        self.inner
+            .generations
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), generation.clone());
+        *self.inner.loading.lock().unwrap() = Some(Loading {
+            session: session_id.to_owned(),
+            ..Loading::default()
+        });
+        let reply = self.inner.call("session/load", params, Some(deadline)).await;
+        let replay = self
+            .inner
+            .loading
+            .lock()
+            .unwrap()
+            .take()
+            .map(|l| Replay {
+                updates: l.updates,
+                requests: l.requests,
+            })
+            .unwrap_or_default();
+        match reply {
+            Ok(r) => {
+                state.store(0, Ordering::SeqCst);
+                self.inner.creation_unknown.store(false, Ordering::SeqCst);
+                Ok((
+                    Session {
+                        id: session_id.to_owned(),
+                        state,
+                        config: Mutex::new(r.get("configOptions").cloned().unwrap_or(json!([]))),
+                        generation,
+                    },
+                    replay,
+                ))
+            }
+            Err(error) => {
+                if matches!(error, Error::Rpc(_)) {
+                    // Answered with a refusal: nothing was loaded and the process is
+                    // as it was. Forget the id so `session/new` starts clean.
+                    self.inner.sessions.lock().unwrap().remove(session_id);
+                    self.inner.generations.lock().unwrap().remove(session_id);
+                    self.inner.creation_unknown.store(false, Ordering::SeqCst);
+                }
+                Err(error)
+            }
         }
     }
     /// Only secret-free relay MCP entries are accepted; credentials stay in broker memory.

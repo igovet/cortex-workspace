@@ -18,6 +18,7 @@ use std::{
     },
     path::Path,
 };
+mod stream;
 pub(super) fn digest(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
 }
@@ -554,8 +555,13 @@ fn read_project_entry(
 /// or an unreadable entry.
 pub(super) fn current_sha256(root: &Path, path: &str) -> Option<String> {
     let (folder, name) = parent(root, path).ok()?;
-    let (b, _) = bytes(&folder, &name).ok()??;
-    Some(digest(&b))
+    let file = openat(&folder, &name, libc::O_RDONLY).ok()?;
+    let m = file.metadata().ok()?;
+    if !m.is_file() {
+        return None;
+    }
+    // Streamed, and served from the content-hash cache for an unchanged file state.
+    Some(stream::scan(&file, file_identity(&m)).ok()?.hash)
 }
 
 /// A bounded, no-follow content or absence observation. It does not record a
@@ -682,6 +688,20 @@ pub(super) fn memory_sha256(root: &Path, path: &str) -> Option<String> {
         && before.ctime() == after.ctime()
         && before.ctime_nsec() == after.ctime_nsec())
     .then(|| digest(&content))
+}
+/// The identity of the model's current context stretch on this channel: its attempt, its
+/// engine session and the number of context generations (each observed compaction adds
+/// one) recorded for that session.
+fn context_epoch(store: &Store, i: &Identity) -> CoreResult<String> {
+    let session = format!("native:{}:{}", i.attempt, i.session.as_deref().unwrap_or(""));
+    let generations: i64 = store.read(|db| {
+        Ok(db.query_row(
+            "SELECT count(*) FROM context_generations WHERE engine_session_ref=?",
+            [&session],
+            |r| r.get(0),
+        )?)
+    })?;
+    Ok(format!("{session}#{generations}"))
 }
 fn coverage_key(path: &str) -> String {
     format!("file-read:{}", digest(path.as_bytes()))
@@ -961,6 +981,7 @@ fn file_error(code: &str) -> Value {
         json!({"content":[{"type":"text","text":code}],"isError":true})
     }
 }
+/// Coverage that a write's own receipt establishes: committed durably with it.
 fn save_coverage(
     store: &Store,
     i: &Identity,
@@ -969,10 +990,41 @@ fn save_coverage(
     v: &Value,
     binding: Option<&Value>,
 ) -> CoreResult<()> {
-    save_verified_coverage(store, i, c, path, v, binding, || Ok(()))
+    record_coverage(true, store, i, c, path, v, binding, || Ok(()))
+}
+
+/// Coverage that a read delivered. It is committed without waiting for an fsync
+/// (`Store::write_relaxed`): visible to every reader at once, and made durable by
+/// the next ordinary commit, which every decision that relies on coverage (a result
+/// submission, a review verdict, a write) is. A power failure before that can lose
+/// only the newest read receipts. The effect is fail-closed: the read is then
+/// treated as not done and is asked for again, never claimed.
+fn save_read_coverage(
+    store: &Store,
+    i: &Identity,
+    c: &Credential,
+    path: &str,
+    v: &Value,
+    binding: Option<&Value>,
+) -> CoreResult<()> {
+    record_coverage(false, store, i, c, path, v, binding, || Ok(()))
 }
 
 fn save_verified_coverage(
+    store: &Store,
+    i: &Identity,
+    c: &Credential,
+    path: &str,
+    v: &Value,
+    binding: Option<&Value>,
+    verify: impl FnOnce() -> CoreResult<()>,
+) -> CoreResult<()> {
+    record_coverage(false, store, i, c, path, v, binding, verify)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_coverage(
+    durable: bool,
     store: &Store,
     i: &Identity,
     c: &Credential,
@@ -991,8 +1043,21 @@ fn save_verified_coverage(
         v["checkout"] = binding.clone();
     }
     v["observed"] = json!(true);
-    store.write(|db|{let current=channels::authenticate(db,&c.channel_id,c.secret(),true)?;if &current!=i{return Err(CoreError::Refused("channel_identity_changed"));}verify()?;db.execute("INSERT INTO runtime_requests VALUES (?,?,?,'native_file_read',?,?) ON CONFLICT(task_id,actor,request_key) DO UPDATE SET digest=excluded.digest,result_json=excluded.result_json WHERE operation='native_file_read'",
-        (&i.task,coverage_key(path),&c.channel_id,v["sha256"].as_str().unwrap_or("absent"),v.to_string()))?;Ok(())})
+    let body = |db: &rusqlite::Transaction<'_>| {
+        let current = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+        if &current != i {
+            return Err(CoreError::Refused("channel_identity_changed"));
+        }
+        verify()?;
+        db.execute("INSERT INTO runtime_requests VALUES (?,?,?,'native_file_read',?,?) ON CONFLICT(task_id,actor,request_key) DO UPDATE SET digest=excluded.digest,result_json=excluded.result_json WHERE operation='native_file_read'",
+            (&i.task,coverage_key(path),&c.channel_id,v["sha256"].as_str().unwrap_or("absent"),v.to_string()))?;
+        Ok(())
+    };
+    if durable {
+        store.write(body)
+    } else {
+        store.write_relaxed(body)
+    }
 }
 fn planning_observation(i: &Identity) -> bool {
     i.role == "coordinator"
@@ -1351,7 +1416,7 @@ fn read_at(
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     let v = json!({"exists":false,"path":path,"sha256":"absent","parent_exists":at.parent().is_some_and(Path::is_dir)});
-                    save_coverage(
+                    save_read_coverage(
                         store,
                         i,
                         c,
@@ -1403,7 +1468,7 @@ fn read_at(
                     "project_unobservable_changed_while_reading",
                 ));
             }
-            save_coverage(
+            save_read_coverage(
                 store,
                 i,
                 c,
@@ -1415,6 +1480,9 @@ fn read_at(
         return Ok(crate::native_sources::reply(result));
     }
     let (folder, name) = parent(root, path)?;
+    if let Some(reply) = read_streamed(store, i, c, args, batched, binding, &folder, &name)? {
+        return Ok(reply);
+    }
     let (b, _, identity) = read_project_entry(&folder, &name, planning_observation(i))?
         .ok_or(CoreError::Refused("file_missing"))?;
     render_file_read(
@@ -1429,6 +1497,93 @@ fn read_at(
         identity,
         || Ok(()),
     )
+}
+
+/// One page of a regular text file without loading the rest of it. The whole-file
+/// hash and line count (needed to bind the coverage) come from the content-hash
+/// cache, or one streaming pass when the exact file state is new. `None` when the
+/// bytes themselves are needed (an image): the caller then reads the whole entry.
+#[allow(clippy::too_many_arguments)]
+fn read_streamed(
+    store: &Store,
+    i: &Identity,
+    c: &Credential,
+    args: &Value,
+    batched: bool,
+    binding: Option<&Value>,
+    folder: &File,
+    name: &str,
+) -> CoreResult<Option<Value>> {
+    let path = text(args, "path")?;
+    let file = match openat(folder, name, libc::O_RDONLY) {
+        Ok(f) => f,
+        Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CoreError::Refused("file_missing"))
+        }
+        Err(e) => return Err(e),
+    };
+    let m = file.metadata()?;
+    if !m.is_file() {
+        return Err(CoreError::Refused("regular_unlinked_file_required"));
+    }
+    if mime(&stream::head(&file)?).is_some() {
+        return Ok(None);
+    }
+    let identity = file_identity(&m);
+    let scan = stream::scan(&file, identity)?;
+    let identity_kept = planning_observation(i).then_some(identity);
+    // The entry must be the same file state before and after the bytes were observed.
+    let verify = || {
+        let now = |m: &fs::Metadata| file_identity(m);
+        if now(&file.metadata()?) != identity
+            || now(&openat(folder, name, libc::O_PATH)?.metadata()?) != identity
+        {
+            return Err(CoreError::Refused(
+                "project_unobservable_changed_while_reading",
+            ));
+        }
+        Ok(())
+    };
+    let meta = json!({"path":path,"sha256":scan.hash,"size_bytes":m.len()});
+    if !scan.text {
+        return binary_reply(
+            store,
+            i,
+            c,
+            path,
+            meta,
+            &scan.hash,
+            identity_kept,
+            binding,
+            &verify,
+        )
+        .map(Some);
+    }
+    let start = args["offset"].as_u64().unwrap_or(1) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(2000) as usize;
+    let budget = page_budget(batched, path);
+    let mut weight = 0;
+    let window = stream::window(&file, start.max(1) - 1, limit, |held, line| {
+        page_window_full(&mut weight, held, line, budget)
+    })?;
+    verify()?;
+    render_text_page(
+        store,
+        i,
+        c,
+        args,
+        batched,
+        binding,
+        TextPage {
+            hash: &scan.hash,
+            size: m.len() as usize,
+            total: scan.total_lines,
+            window: window.into_iter().map(std::borrow::Cow::Owned).collect(),
+            identity: identity_kept,
+        },
+        verify,
+    )
+    .map(Some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1479,21 +1634,122 @@ fn render_file_read(
     // single or batched; a review treats such a changed file as having no
     // reviewable text (an `unverified` limit), never as reviewed.
     if std::str::from_utf8(b).map_or(true, |t| t.contains('\0')) {
-        meta["binary"] = json!(true);
-        save_verified_coverage(
-            store,
-            i,
-            c,
-            path,
-            &json!({"sha256":hash,"lines":[],"complete":true,"content":"binary","file_identity":identity}),
-            binding,
-            &verify,
-        )?;
-        meta["read_coverage_complete"] = json!(true);
-        return Ok(crate::native_sources::reply(meta));
+        return binary_reply(store, i, c, path, meta, hash, identity, binding, &verify);
     }
     let text = std::str::from_utf8(b).expect("checked above");
-    let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+    let (total, budget) = (count_lines(b), page_budget(batched, path));
+    let offset = start.max(1) - 1;
+    // Only the requested page is gathered: the line vector of the whole file is never built.
+    let mut window = Vec::new();
+    let mut weight = 0;
+    for line in text.split_inclusive('\n').skip(offset).take(limit) {
+        window.push(std::borrow::Cow::Borrowed(line));
+        if page_window_full(&mut weight, window.len() - 1, line, budget) {
+            break;
+        }
+    }
+    render_text_page(
+        store,
+        i,
+        c,
+        args,
+        batched,
+        binding,
+        TextPage {
+            hash,
+            size: b.len(),
+            total,
+            window,
+            identity,
+        },
+        verify,
+    )
+}
+
+/// Bytes with no text to show are returned by identity only (see `render_file_read`).
+#[allow(clippy::too_many_arguments)]
+fn binary_reply(
+    store: &Store,
+    i: &Identity,
+    c: &Credential,
+    path: &str,
+    mut meta: Value,
+    hash: &str,
+    identity: Option<[u64; 8]>,
+    binding: Option<&Value>,
+    verify: &impl Fn() -> CoreResult<()>,
+) -> CoreResult<Value> {
+    meta["binary"] = json!(true);
+    save_verified_coverage(
+        store,
+        i,
+        c,
+        path,
+        &json!({"sha256":hash,"lines":[],"complete":true,"content":"binary","file_identity":identity}),
+        binding,
+        verify,
+    )?;
+    meta["read_coverage_complete"] = json!(true);
+    Ok(crate::native_sources::reply(meta))
+}
+
+/// Number of lines `split_inclusive('\n')` yields.
+fn count_lines(b: &[u8]) -> usize {
+    let newlines = b.iter().filter(|byte| **byte == b'\n').count();
+    newlines + usize::from(b.last().is_some_and(|last| *last != b'\n'))
+}
+
+/// The page byte budget of one text result (see `render_text_page`).
+fn page_budget(batched: bool, path: &str) -> usize {
+    if batched {
+        crate::native_batch::ITEM_BYTES.saturating_sub(1200 + 2 * path.len())
+    } else {
+        8000
+    }
+}
+
+/// A page ends within its budget, so lines after the one that carries the characters
+/// a page can show (at most 2000 per line; the first line may be entered mid-way and
+/// is not counted) past the budget are never needed. `held` is the index of `line`
+/// in the window; true once the window holds enough.
+fn page_window_full(weight: &mut usize, held: usize, line: &str, budget: usize) -> bool {
+    if held > 0 {
+        *weight += line.chars().take(2000).count();
+    }
+    *weight > budget
+}
+
+/// A text file prepared for one page: identity, size, line count and only the lines
+/// from the requested offset on that a page can reach.
+struct TextPage<'a> {
+    hash: &'a str,
+    size: usize,
+    total: usize,
+    window: Vec<std::borrow::Cow<'a, str>>,
+    identity: Option<[u64; 8]>,
+}
+
+fn render_text_page(
+    store: &Store,
+    i: &Identity,
+    c: &Credential,
+    args: &Value,
+    batched: bool,
+    binding: Option<&Value>,
+    page: TextPage<'_>,
+    verify: impl Fn() -> CoreResult<()>,
+) -> CoreResult<Value> {
+    let path = text(args, "path")?;
+    let start = args["offset"].as_u64().unwrap_or(1) as usize;
+    let TextPage {
+        hash,
+        size,
+        total: total_lines,
+        window,
+        identity,
+    } = page;
+    let mut meta = json!({"path":path,"sha256":hash,"size_bytes":size});
+    let state = coverage(store, i, c, path, hash, binding)?;
     // `column` continues the line at `offset` from that 1-based character, so a
     // line longer than one segment is returned whole across consecutive pages.
     // A caller that follows only `next_offset` (a script, a retry) repeats the page that
@@ -1501,7 +1757,7 @@ fn render_file_read(
     // returned in part on this channel continues after the characters returned, so the
     // same call advances instead of repeating its result.
     let resumed = if args["column"].is_null() {
-        coverage(store, i, c, path, hash, binding)?["partial_lines"][start.to_string()]
+        state["partial_lines"][start.to_string()]
             .as_u64()
             .filter(|prefix| *prefix > 0)
             .map(|prefix| prefix as usize + 1)
@@ -1510,15 +1766,49 @@ fn render_file_read(
     };
     let column = resumed.unwrap_or_else(|| args["column"].as_u64().unwrap_or(1) as usize);
     if column > 1
-        && lines
-            .get(start - 1)
+        && window
+            .first()
             .is_none_or(|line| column > line.chars().count())
     {
         return Err(CoreError::Refused("invalid_arguments"));
     }
+    // A page this channel already read in this exact file state is not repeated: the
+    // reply says so and the recorded coverage stands unchanged. `force_full` always
+    // returns the content.
+    let page_key = json!({"offset":start,"column":column,"limit":args["limit"].as_u64().unwrap_or(2000),
+        "line_numbers":args["line_numbers"] != false});
+    // The memory belongs to one stretch of the model's context: a new engine session or
+    // attempt, or a compaction, may have dropped the content the model was shown, so a
+    // page remembered in an earlier stretch is returned in full again.
+    let context = context_epoch(store, i)?;
+    if args["force_full"] != true && identity.is_none_or(|id| state["file_identity"] == json!(id)) {
+        if let Some(prior) = state["last_pages"].as_array().and_then(|pages| {
+            pages
+                .iter()
+                .find(|p| p["page"] == page_key && p["context"] == json!(context))
+        }) {
+            verify()?;
+            let at = prior["at"].as_str().unwrap_or_default();
+            let lines = prior["lines"].as_u64().unwrap_or(0);
+            let complete = state["complete"] == true;
+            meta["unchanged"] = json!(true);
+            meta["unchanged_since"] = json!(at);
+            meta["lines_returned"] = json!(lines);
+            meta["total_lines"] = json!(total_lines);
+            meta["start_line"] = json!(start);
+            meta["end_line"] = prior["end_line"].clone();
+            meta["next_offset"] = prior["next_offset"].clone();
+            meta["next_column"] = prior["next_column"].clone();
+            meta["read_coverage_complete"] = json!(complete);
+            meta["full_content_sha256"] = if complete { json!(hash) } else { Value::Null };
+            meta["message"] = json!(format!(
+                "Unchanged since your read at {at}: the same {lines} lines of {path} with the same SHA-256. The content is not repeated and your read coverage is unchanged. Pass force_full true to receive the content again."));
+            return Ok(crate::native_sources::reply(meta));
+        }
+    }
     let mut content = String::new();
     let mut truncated = Vec::new();
-    let mut covered = coverage(store, i, c, path, hash, binding)?;
+    let mut covered = state;
     let mut seen = covered["lines"].as_array().cloned().unwrap_or_default();
     // Characters of an over-long line already returned contiguously from its
     // start, by line number; the line joins `lines` once every one was returned.
@@ -1530,14 +1820,14 @@ fn render_file_read(
     // A batched page must fit the batch's inline item bound with its metadata, or the
     // batch defers it and it records no read coverage (review loops on
     // `review_file_coverage_required`); a direct page keeps the larger bound.
-    let budget = if batched {
-        crate::native_batch::ITEM_BYTES.saturating_sub(1200 + 2 * path.len())
-    } else {
-        8000
-    };
+    let budget = page_budget(batched, path);
     let mut end = start - 1;
     let mut next_column = Value::Null;
-    for (idx, line) in lines.iter().enumerate().skip(start - 1).take(limit) {
+    for (idx, line) in window
+        .iter()
+        .enumerate()
+        .map(|(offset, line)| (start - 1 + offset, &**line))
+    {
         let skip = if idx + 1 == start { column - 1 } else { 0 };
         let total = line.chars().count();
         // At most 2000 characters per segment; a final line break rides along.
@@ -1594,18 +1884,18 @@ fn render_file_read(
     } else {
         covered["partial_lines"] = Value::Object(segments);
     }
-    covered["complete"] = json!(prior_complete || seen.len() == lines.len());
+    covered["complete"] = json!(prior_complete || seen.len() == total_lines);
     meta["content"] = json!(content);
-    meta["total_lines"] = json!(lines.len());
+    meta["total_lines"] = json!(total_lines);
     meta["start_line"] = json!(start);
     meta["start_column"] = json!(column);
     meta["end_line"] = json!(end);
     meta["complete"] =
-        json!(start == 1 && column == 1 && end == lines.len() && truncated.is_empty());
+        json!(start == 1 && column == 1 && end == total_lines && truncated.is_empty());
     meta["partial"] = json!(meta["complete"] != true);
     meta["next_offset"] = if !next_column.is_null() {
         json!(end)
-    } else if end < lines.len() {
+    } else if end < total_lines {
         json!(end + 1)
     } else {
         Value::Null
@@ -1660,6 +1950,14 @@ fn render_file_read(
         if let Some(identity) = identity {
             covered["file_identity"] = json!(identity);
         }
+        let mut pages = covered["last_pages"].as_array().cloned().unwrap_or_default();
+        pages.retain(|p| p["page"] != page_key);
+        pages.push(json!({"page":page_key,"context":context,"at":cortex_core::now(),"end_line":end,
+            "lines":end.saturating_sub(start - 1),"next_offset":meta["next_offset"],"next_column":meta["next_column"]}));
+        if pages.len() > 8 {
+            pages.remove(0);
+        }
+        covered["last_pages"] = json!(pages);
         save_verified_coverage(store, i, c, path, &covered, binding, &verify)?;
     } else {
         meta["read_coverage_complete"] = json!(prior_complete);
@@ -1960,6 +2258,210 @@ mod long_line_tests {
     }
     fn page(store: &Store, i: &Identity, c: &Credential, args: Value) -> Value {
         read(store, i, c, &args, false).unwrap()["structuredContent"].take()
+    }
+
+    fn scans() -> u64 {
+        stream::SCANS.with(|n| n.get())
+    }
+    fn window_bytes() -> u64 {
+        stream::WINDOW_BYTES.with(|n| n.get())
+    }
+
+    /// A page of a large file is read from the file without the lines before it being
+    /// held and without the lines after it being read; the whole-file hash is computed
+    /// once per exact file state and a changed file is hashed again.
+    #[test]
+    fn a_page_of_a_large_file_is_streamed_and_its_hash_cached_per_file_state() {
+        stream::set_racy_window_ns(0);
+        let (f, store, i, c) = reviewer();
+        let text: String = (1..=120_000).map(|n| format!("row {n:>7} {}\n", "x".repeat(20))).collect();
+        assert!(text.len() > 3_000_000);
+        fs::write(f.0.join("big.txt"), &text).unwrap();
+        let (before_scans, before_bytes) = (scans(), window_bytes());
+        let first = page(&store, &i, &c, json!({"path":"big.txt","offset":5,"limit":3}));
+        assert_eq!(scans(), before_scans + 1, "cold: one streaming pass");
+        assert_eq!(first["sha256"], digest(text.as_bytes()));
+        assert_eq!(first["total_lines"], 120_000);
+        assert_eq!(first["end_line"], 7);
+        assert!(first["content"].as_str().unwrap().starts_with("5\trow       5"));
+        // The page is the only part taken from the file for the window.
+        assert!(window_bytes() - before_bytes < 1024);
+        // Another page of the same file state: cache warm, no scan, reads near its page only.
+        let mid = window_bytes();
+        let tail = page(&store, &i, &c, json!({"path":"big.txt","offset":119_999,"limit":10}));
+        assert_eq!(scans(), before_scans + 1, "warm: no second pass");
+        assert_eq!(tail["end_line"], 120_000);
+        assert!(tail["next_offset"].is_null());
+        assert!(window_bytes() - mid <= text.len() as u64);
+        assert_eq!(current_sha256(&f.0, "big.txt"), Some(digest(text.as_bytes())));
+        assert_eq!(scans(), before_scans + 1, "write-precondition hash is served from the cache");
+        // The same size with other bytes is a different file state: hashed again.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let changed = text.replacen("row       5", "row       6", 1);
+        assert_eq!(changed.len(), text.len());
+        fs::write(f.0.join("big.txt"), &changed).unwrap();
+        let after = page(&store, &i, &c, json!({"path":"big.txt","offset":5,"limit":3}));
+        assert_eq!(scans(), before_scans + 2, "changed state: scanned again");
+        assert_eq!(after["sha256"], digest(changed.as_bytes()));
+        assert_ne!(after["sha256"], first["sha256"]);
+        assert_eq!(current_sha256(&f.0, "big.txt"), Some(digest(changed.as_bytes())));
+    }
+
+    /// A file whose newest timestamp is within the racy window is never cached: a second
+    /// write in the same timestamp tick could keep the identity.
+    #[test]
+    fn a_recently_modified_file_state_is_not_cached() {
+        stream::set_racy_window_ns(2_000_000_000);
+        let (f, store, i, c) = reviewer();
+        fs::write(f.0.join("fresh.txt"), "a\nb\n").unwrap();
+        let before = scans();
+        for _ in 0..2 {
+            page(&store, &i, &c, json!({"path":"fresh.txt","force_full":true}));
+        }
+        assert_eq!(scans(), before + 2);
+        stream::set_racy_window_ns(0);
+    }
+
+    #[test]
+    fn a_non_text_large_file_streams_to_a_hash_bound_binary_reply() {
+        stream::set_racy_window_ns(0);
+        let (f, store, i, c) = reviewer();
+        let mut body = b"head".repeat(100_000);
+        body.extend_from_slice(&[0xff, 0x00, 0xfe]);
+        fs::write(f.0.join("data.bin"), &body).unwrap();
+        let reply = page(&store, &i, &c, json!({"path":"data.bin"}));
+        assert_eq!(reply["binary"], true);
+        assert_eq!(reply["sha256"], digest(&body));
+        assert_eq!(read_state(&store, &i, &c, "data.bin", None).unwrap().unwrap()["content"], "binary");
+        // A multi-byte character split by the read chunk boundary is still text.
+        let wide = format!("{}é\n{}\n", "a".repeat(64 * 1024 - 1), "é".repeat(40_000));
+        fs::write(f.0.join("wide.txt"), &wide).unwrap();
+        let reply = page(&store, &i, &c, json!({"path":"wide.txt","limit":1}));
+        assert!(reply["binary"].is_null(), "{reply}");
+        assert_eq!(reply["total_lines"], 2);
+        assert_eq!(reply["sha256"], digest(wide.as_bytes()));
+    }
+
+    /// A page read again in an unchanged file is answered without its content; the
+    /// coverage the first read recorded stands, and `force_full` returns the content.
+    #[test]
+    fn an_unchanged_repeat_read_is_short_and_keeps_its_coverage() {
+        stream::set_racy_window_ns(0);
+        let (f, store, i, c) = reviewer();
+        let text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        fs::write(f.0.join("a.txt"), &text).unwrap();
+        let args = json!({"path":"a.txt","limit":10});
+        let first = page(&store, &i, &c, args.clone());
+        assert!(first["content"].as_str().unwrap().contains("line 10"));
+        assert!(first["unchanged"].is_null());
+        let covered = read_state(&store, &i, &c, "a.txt", None).unwrap().unwrap();
+        let again = page(&store, &i, &c, args.clone());
+        assert_eq!(again["unchanged"], true);
+        assert!(again["content"].is_null());
+        assert_eq!(again["lines_returned"], 10);
+        assert_eq!(again["end_line"], 10);
+        assert_eq!(again["next_offset"], 11);
+        assert_eq!(again["total_lines"], 30);
+        assert!(again["unchanged_since"].as_str().is_some());
+        assert_eq!(again["sha256"], first["sha256"]);
+        assert_eq!(
+            read_state(&store, &i, &c, "a.txt", None).unwrap().unwrap(),
+            covered,
+            "an unchanged reply records nothing new"
+        );
+        // Another page is new content; the explicit flag returns the content again.
+        let next = page(&store, &i, &c, json!({"path":"a.txt","offset":11,"limit":10}));
+        assert!(next["content"].as_str().unwrap().contains("line 11"));
+        let forced = page(&store, &i, &c, json!({"path":"a.txt","limit":10,"force_full":true}));
+        assert_eq!(forced["content"], first["content"]);
+        // Coverage still accumulates and completes across the repeated and new pages.
+        page(&store, &i, &c, json!({"path":"a.txt","offset":21,"limit":10}));
+        assert_eq!(
+            read_state(&store, &i, &c, "a.txt", None).unwrap().unwrap()["complete"],
+            true
+        );
+        // A changed file is read in full again.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(f.0.join("a.txt"), text.replace("line 3\n", "line X\n")).unwrap();
+        let changed = page(&store, &i, &c, args);
+        assert!(changed["unchanged"].is_null());
+        assert!(changed["content"].as_str().unwrap().contains("line X"));
+        // The repeat holds in a batch too.
+        let batched = read(&store, &i, &c, &json!({"path":"a.txt","limit":10}), true).unwrap();
+        assert_eq!(batched["structuredContent"]["unchanged"], true);
+    }
+
+    /// A model whose context was compacted, or whose work continues in a new engine
+    /// session, never receives `unchanged` for content it may have lost.
+    #[test]
+    fn a_compaction_or_a_new_session_resets_the_repeat_read_memory() {
+        stream::set_racy_window_ns(0);
+        let (f, store, i, c) = reviewer();
+        let text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        fs::write(f.0.join("a.txt"), &text).unwrap();
+        let args = json!({"path":"a.txt","limit":10});
+        page(&store, &i, &c, args.clone());
+        assert_eq!(page(&store, &i, &c, args.clone())["unchanged"], true);
+        store
+            .write(|db| {
+                cortex_core::recovery_context::generation_tx(
+                    db,
+                    &c,
+                    "observed_compaction",
+                    Some("compact-1"),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let after = page(&store, &i, &c, args.clone());
+        assert!(after["unchanged"].is_null());
+        assert!(after["content"].as_str().unwrap().contains("line 10"));
+        assert_eq!(page(&store, &i, &c, args.clone())["unchanged"], true);
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE delegation_provisioning SET engine_session_ref='engine-after-resume' WHERE channel_id=?",
+                    [&c.channel_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let resumed = store
+            .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))
+            .unwrap();
+        let fresh = page(&store, &resumed, &c, args.clone());
+        assert!(fresh["unchanged"].is_null());
+        assert!(fresh["content"].as_str().unwrap().contains("line 10"));
+        assert_eq!(page(&store, &resumed, &c, args)["unchanged"], true);
+    }
+
+    /// Read receipts are committed without an fsync wait but are visible to every
+    /// decision at once, from another connection included.
+    #[test]
+    fn read_coverage_is_committed_visibly_and_flushed_by_the_next_durable_commit() {
+        let (f, store, i, c) = reviewer();
+        fs::write(f.0.join("a.txt"), "one\ntwo\n").unwrap();
+        page(&store, &i, &c, json!({"path":"a.txt"}));
+        let visible = |store: &Store| {
+            store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM runtime_requests WHERE operation='native_file_read' AND task_id='t'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        assert_eq!(visible(&store), 1);
+        // The connection is back at the durable level, so the next ordinary write
+        // (a result submission, a verdict) commits with FULL and flushes the receipt.
+        let level: i64 = store
+            .read(|db| Ok(db.query_row("PRAGMA synchronous", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(level, 2);
+        store.write(|db| Ok(db.execute("UPDATE runtime_tasks SET revision=revision", []).map(|_| ())?)).unwrap();
+        assert_eq!(visible(&store), 1);
     }
 
     #[test]

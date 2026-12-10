@@ -20,6 +20,7 @@ import { readBoards, removeBoard, writeBoard, type BoardStorage, type CachedBoar
 import { liveMembers, presentSprint, unreadMembers, type SavedSprint } from "./sprint-members";
 import { createProjectReleasePort } from "./project-release";
 import { createSideChatPort, createResultQaPort } from "./side-chat";
+import { createSettingsAssistantPort } from "./settings-assistant";
 import { createMarketplacePort, registrySnapshot, registryToken, type MarketplacePort } from "./marketplace";
 import type { TaskSettings, Attachment, AttachmentRef, CatalogueState, CommandEnvelope, CommandOutput, CommandReceipt, DirectorySearch, GitInterest, EngineConnection, EngineWeeklyUsage, FileDiff, FileRead, FolderListing, IntegrationText, Machine, MachineConfig, MachineFacts, Message, PlanItem, PortCapabilities, PortUpdate, ProjectFacts, ProjectionUpdate, ProjectRepo, RepositoryReadState, ProjectSkills, ProjectSlice, QueryOperation, QueryParameters, QueryResults, SessionOptions, Sprint, TaskChanges, TaskOverlay, Worker, WorkspaceCommand, WorkspacePort } from "@cortex/workspace-domain";
 
@@ -75,7 +76,7 @@ export function unavailableTransport(): RealTransport {
  * with a representative message, so a request the bridge would refuse fails a test instead of the owner's click.
  */
 export const CONTROL_ACTIONS = ["pause", "resume", "retry", "worker_message", "worker_stop", "allow_write", "command_stop", "rerun_check", "task_settings", "close_task", "handoff_merge", "inspect_merge", "request_merge_checks"] as const;
-export const MACHINE_OPS = ["overview", "logs.folder", "maintenance", "workflow.describe", "engine.connection", "machine.update", "diagnostics.run", "cleanup.run", "config.read", "config.save", "config.action", "config.mcp.discover",
+export const MACHINE_OPS = ["overview", "logs.folder", "maintenance", "workflow.describe", "engine.connection", "machine.update", "diagnostics.run", "cleanup.run", "config.read", "config.save", "settings.assistant", "config.action", "config.mcp.discover",
   "config.mcp.marketplace.search", "config.mcp.marketplace.card",
   "config.mcp.marketplace.probe", "config.mcp.marketplace.install",
   "project.config.read", "project.config.save", "project.paste_file", "repo.snapshot", "repo.file", "repo.file.save", "repo.list", "repo.skills", "git", "workers", "command.output", "edit.diff", "task.diff",
@@ -101,6 +102,7 @@ const HISTORY_PAGE_ROWS = 100;
 /** A sparse tail can hold hundreds of streamed fragments or hidden worker updates. Bound the deeper cold read by
  * requests, including pages that return no display rows. */
 const HISTORY_REPLY_PAGES = 20;
+class TailUnavailable extends Error { constructor() { super("history.tail unavailable"); } }
 type ReplySearch = "bounded" | "continuing";
 function mergeOrdered<T>(first: T[], second: T[], compare: (a: T, b: T) => number): T[] {
   if (!second.length) return first;
@@ -332,7 +334,7 @@ export function usageObserved(rows: readonly EngineWeeklyUsage[]): number[] {
     return times.length ? [Math.max(...times)] : [];
   });
 }
-type Product = { hasGit?: boolean; tasks: Record<string, TaskOverlay>; sprints: SavedSprint[]; drafts?: Record<string, string>; messages?: Message[]; comments?: Record<string, TaskChanges["comments"]> };
+type Product = { hasGit?: boolean; profile?: string | null; tasks: Record<string, TaskOverlay>; sprints: SavedSprint[]; drafts?: Record<string, string>; messages?: Message[]; comments?: Record<string, TaskChanges["comments"]> };
 /**
  * A product read as the board can use it: a task the service answers without a record (`null`, as for a task a sprint
  * deletion already removed) is not on the board, and a missing sprint list is empty. Without this one such entry failed
@@ -927,7 +929,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       if (Object.hasOwn(product.tasks, taskId)) overlays[taskId] = product.tasks[taskId];
       else delete overlays[taskId];
     }
-    return { projectId: id, hasGit: product.hasGit ?? previous?.hasGit, issue, openBranch: repo?.openBranch ?? previous?.openBranch ?? "", defaultBranch: repo?.defaultBranch ?? previous?.defaultBranch ?? "",
+    return { projectId: id, hasGit: product.hasGit ?? previous?.hasGit, profile: product.profile ?? null, issue, openBranch: repo?.openBranch ?? previous?.openBranch ?? "", defaultBranch: repo?.defaultBranch ?? previous?.defaultBranch ?? "",
       repo:only && previous ? previous.repo : repo,
       workers:withSelected(previous?.workers, workers), reviews:withSelected(previous?.reviews, reviews), overlays,
       sprints: only ? previous?.sprints ?? [] : product.sprints.map(s => withPlanning(presentSprint(product.tasks, s))), messages: messages.filter(m => tasks.get(m.taskId)?.projectId === id),
@@ -1400,7 +1402,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   let historyTurn = 0;
   const historyChanged = (taskId: string) => { historyDue.set(taskId, ++historyTurn); };
   const historyPositions = new Map<string, { watermark: string; cursor: string | null }>();
-  async function nativeHistory(projectId: string, operation: "history.page" | "history.earlier", taskId: string, cursor: string | null, limit: number) {
+  async function nativeHistory(projectId: string, operation: "history.page" | "history.earlier" | "history.tail", taskId: string, cursor: string | null, limit: number) {
     const reply = await nativeRead(projectId, operation, { target: taskId, cursor, limit });
     if (reply.data.type !== "history") throw new Error("Native read type mismatch");
     return {
@@ -1447,13 +1449,27 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   }
   /** Whether conversations are read from their end (`history.earlier`): a native service that refuses the operation does not. */
   let readsBack = true;
+  /** Whether the service assembles a page for display (`history.tail`); an older one is read with `history.earlier`. */
+  let readsTail = true;
   const backward = () => readsBack && serviceMethods.includes("native.query");
   /** Read one bounded wire page backwards. A page can be empty even when its cursor continues. `limit` must be the page size
    *  `cursor` was read with. */
-  async function readBackPage(projectId: string, taskId: string, cursor: string | null, seen: Set<string>, limit: number) {
+  async function readBackPage(projectId: string, taskId: string, cursor: string | null, seen: Set<string>, limit: number, assembled: boolean | "first" = true) {
     if (cursor !== null) seen.add(cursor);
-    // No deadline: a slow page is waited for.
-    const { page: next, coverage } = await nativeHistory(projectId, "history.earlier", taskId, cursor, limit);
+    // No deadline: a slow page is waited for. `history.tail` counts and returns what a reader shows (a reply's fragments joined
+    // into one row, service updates left out) with the cursors of `history.earlier`; a service without it is read as before.
+    let response: Awaited<ReturnType<typeof nativeHistory>>;
+    if (assembled && readsTail) {
+      try { response = await nativeHistory(projectId, "history.tail", taskId, cursor, limit); }
+      catch (error) {
+        if (!(error instanceof Error && /invalid_request|unsupported_operation/.test(error.message))) throw error;
+        readsTail = false;
+        // The first read of a fresh walk chose its page size for assembled rows: the walk chooses again.
+        if (assembled === "first") throw new TailUnavailable();
+        response = await nativeHistory(projectId, "history.earlier", taskId, cursor, limit);
+      }
+    } else response = await nativeHistory(projectId, "history.earlier", taskId, cursor, limit);
+    const { page: next, coverage } = response;
     const earlier = typeof next.prevCursor === "string" ? next.prevCursor : null;
     if (earlier !== null && seen.has(earlier)) throw new Error("The conversation read stopped moving back");
     return { rows: next.items, earlier, tail: typeof next.tailCursor === "string" ? next.tailCursor : null, decisionRevision: next.decisionRevision, coverage, position: nativeVersion(next.highWatermark) ? next.highWatermark : undefined };
@@ -1477,8 +1493,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     if (backward()) {
       try {
         const description = nativeSnapshots.get(projectId)?.items.find(t => t.taskId === taskId)?.description ?? "";
-        // A tail seen to be sparse (mostly service events and hidden worker rows) is read in full-size pages from the start.
-        const screen = firstWindow(), normalLimit = sparseTails.has(taskId) ? HISTORY_PAGE_ROWS : Math.min(HISTORY_PAGE_ROWS, screen);
+        // A tail seen to be sparse (mostly service events and hidden worker rows) is read in full-size pages from the start. So is
+        // one read as assembled rows: a page counts the rows a reader shows, so a full-size page costs the service little and
+        // reaches a reply whole behind a long run of steps in the one request.
+        const screen = firstWindow(), normalLimit = sparseTails.has(taskId) || readsTail ? HISTORY_PAGE_ROWS : Math.min(HISTORY_PAGE_ROWS, screen);
         const normalPages = Math.ceil(HISTORY_FIRST_ROWS / normalLimit);
         let rows: HistoryRow[] = [], anchors: PageAnchor[] = [], seen = new Set<string>(), bytes = 0;
         let probeRows: HistoryRow[] = [], reading: ReturnType<typeof firstWindowReading> | undefined;
@@ -1487,7 +1505,16 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         let coverage: HistoryCoverage | undefined, position: string | undefined, limit = normalLimit;
         let lookingForReply = false;
         for (let page = 0, pages = normalPages; page < pages; page++) {
-          const next: Awaited<ReturnType<typeof readBackPage>> = await readBackPage(projectId, taskId, earlier, seen, limit);
+          let next: Awaited<ReturnType<typeof readBackPage>>;
+          try { next = await readBackPage(projectId, taskId, earlier, seen, limit, page === 0 && earlier === null && limit === HISTORY_PAGE_ROWS ? "first" : true); }
+          catch (error) {
+            if (!(error instanceof TailUnavailable)) throw error;
+            // A service that cannot assemble pages is read one screen's rows at a time, as before.
+            limit = Math.min(HISTORY_PAGE_ROWS, screen);
+            pages = Math.ceil(HISTORY_FIRST_ROWS / limit);
+            page = -1; seen = new Set<string>();
+            continue;
+          }
           if (!current()) throw new ConversationChanged();
           requireRevision(decisionRevision, next.decisionRevision);
           decisionRevision = next.decisionRevision;
@@ -1626,7 +1653,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   async function updateHistory(projectId: string, task: WireTask, current: () => boolean, first?: (page: HistoryWindow) => Promise<void>): Promise<HistoryWindow & {continued: ReturnType<typeof historyReads.get> | null}> {
     const held = historyReads.get(task.taskId);
     if (held?.later && !held.reset && held.executionId === task.executionId && held.projectId === projectId) {
-      const latest = await readBackPage(projectId, task.taskId, null, new Set(), 1);
+      const latest = await readBackPage(projectId, task.taskId, null, new Set(), 1, false);
       if (!current()) throw new ConversationChanged();
       return { ...latest, rows: [], tail: held.tail ?? null, earlier: null, limit: held.limit, continued: held, anchors: [], later: true };
     }
@@ -2497,7 +2524,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         ...(known.verificationRuns !== undefined && execution != null && previous?.workerExecutions?.[id] === execution ? { verificationRuns: known.verificationRuns } : {}), ...saved }];
     }));
     // A project board owns every task overlay, even if the cached worker rows came from a selected task.
-    return {...previous,taskScope:undefined,projectId:project.projectId,hasGit:product.hasGit ?? previous?.hasGit,openBranch:previous?.openBranch ?? "",defaultBranch:previous?.defaultBranch ?? "",
+    return {...previous,taskScope:undefined,projectId:project.projectId,hasGit:product.hasGit ?? previous?.hasGit,profile:product.profile ?? null,openBranch:previous?.openBranch ?? "",defaultBranch:previous?.defaultBranch ?? "",
       repo:previous?.repo ?? null,workers:previous?.workers ?? [],reviews:previous?.reviews ?? [],
       overlays,sprints:shown.sprints.map(withPlanning),
       // Detail-only fields are retained above. The board's own fields (including route and acceptance) are a new
@@ -3600,6 +3627,12 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         await sprintPatch(id, command.sprintId, {settings});
         return ok();
       }
+      case "set_project_profile": {
+        // The project's own default for the tasks and sprints created from now on; work already saved keeps its pinned profile.
+        await machine("product.sprint", command.projectId, { action: "project_profile", profile: command.profile });
+        invalidated.add(command.projectId);
+        return ok();
+      }
       case "rename_sprint": await sprintPatch(await projectOfSprint(command.sprintId), command.sprintId, { title: command.title }); return ok();
       case "set_run_mode": await sprintPatch(await projectOfSprint(command.sprintId), command.sprintId, { runMode: command.runMode }); return ok();
       case "run_sprint": await sprintPatch(await projectOfSprint(command.sprintId), command.sprintId, { queueState: "running", pauseReason: null }); return ok();
@@ -3818,12 +3851,21 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     return send(envelope);
   }
 
-  async function readWorkerAttempt(taskId: string, workerId: string, attemptId?: string, cursor?: string): Promise<Worker | null> {
-    const projectId = projectOfTask(taskId);
-    if (!projectId) throw new Refusal("unknown_task", "Unknown task.");
-    const rows = await machine<Worker[]>("workers", projectId, {taskIds:[taskId], workerId, runtimeAttemptId: attemptId, cursor});
-    const matches = rows.filter(w => w.id === workerId && w.taskId === taskId && (!attemptId || w.runtimeAttemptId === attemptId));
-    return matches.length === 1 ? matches[0] : null;
+  // Two panes opening the same worker at once (the dock and the conversation) share one read, not one each.
+  const workerAttemptReads = new Map<string, Promise<Worker | null>>();
+  function readWorkerAttempt(taskId: string, workerId: string, attemptId?: string, cursor?: string): Promise<Worker | null> {
+    const key = JSON.stringify([taskId, workerId, attemptId ?? null, cursor ?? null]);
+    const running = workerAttemptReads.get(key);
+    if (running) return running;
+    const read = (async () => {
+      const projectId = projectOfTask(taskId);
+      if (!projectId) throw new Refusal("unknown_task", "Unknown task.");
+      const rows = await machine<Worker[]>("workers", projectId, {taskIds:[taskId], workerId, runtimeAttemptId: attemptId, cursor});
+      const matches = rows.filter(w => w.id === workerId && w.taskId === taskId && (!attemptId || w.runtimeAttemptId === attemptId));
+      return matches.length === 1 ? matches[0] : null;
+    })().finally(() => { workerAttemptReads.delete(key); });
+    workerAttemptReads.set(key, read);
+    return read;
   }
 
   return {
@@ -3989,6 +4031,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       },
     }),
     sideChat: createSideChatPort((projectId, params) => transport.request("machine.call", { op: "product.task", projectId, params }) as Promise<{ ok?: boolean; result?: Record<string, unknown>; code?: string; message?: string }>, taskId => machineOn ? projectOfTask(taskId) : null),
+    settingsAssistant: createSettingsAssistantPort(
+      params => (machineOn ? transport.request("machine.call", { op: "settings.assistant", params }) : Promise.resolve({ ok: false, code: "offline", message: "The machine service is unavailable." })) as Promise<{ ok?: boolean; result?: Record<string, unknown>; code?: string; message?: string }>,
+      async () => { configRead = null; const facts = await machineFacts(); for (const notify of observers) notify({ kind: "machine", facts }); },
+    ),
     resultQa: createResultQaPort((projectId, params) => transport.request("machine.call", { op: "product.task", projectId, params }) as Promise<{ ok?: boolean; result?: Record<string, unknown>; code?: string; message?: string }>, taskId => machineOn ? projectOfTask(taskId) : null),
     async takeDroppedFiles() {
       if (!serviceMethods.includes("native.take_dropped_files")) return [];

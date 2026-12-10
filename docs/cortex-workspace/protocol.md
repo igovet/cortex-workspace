@@ -11,7 +11,7 @@ A snapshot and cursor must share an atomic consistency boundary. A public projec
 The service advertises `native.query` separately from the retained wire-1 ACP
 adapter. Its typed envelope uses native major 2 / mapping 2. Implemented reads are
 `tasks.page`, `project.snapshot`, `tasks.get`, `tasks.state`, `tasks.description`,
-`history.page` and `history.earlier`;
+`history.page`, `history.earlier` and `history.tail`;
 `native.board` additionally advertises the typed `tasks.board` batch, with up to
 1,000 tasks in one read transaction and a 768 KiB reply ceiling. It refuses
 oversized boards rather than truncating sprint membership. The native
@@ -116,6 +116,18 @@ bound like a forward one. Another project, task, session or page size returns
 `history_reset`. This is an added native read under major 2 / mapping 2
 and an added optional response field. A service that predates it refuses the
 operation as an invalid request, and a window then reads forward from the start.
+`history.tail` is `history.earlier` assembled for display, so a chat opens on one request. It takes the same payload,
+cursors (`prevCursor`, `tailCursor`, bound to the page size) and refusals, and returns the same rows, but `limit` counts
+the rows a reader shows: display updates no reader shows are left out, and adjacent text rows of one reply (same
+`replyTurn` and `questionContextSequence`, no decision card of the task positioned between them, at most 24,000 bytes
+of text) are joined into one row. A joined row keeps the first fragment's `historyId`, `sequence`, `revision` and
+`recordedAt`, names the last fragment's sequence in `throughSequence` (wire 1.30) and is `replyClosed` when any
+fragment is. A page reads whole replies, so it stops inside one only at its 58,000-byte or 4,000-source-row bound. It
+seeks each display table through the same (session, seq) index as `history.earlier`; its cost is the source rows it
+scans, bounded by the scan cap. A reader that concatenates adjacent text rows shows pages read through `history.tail`
+exactly as it shows the raw rows (the Workspace UI `conversation-earlier` test and the core `projections::history`
+tests check this on fragmented, interleaved and card-split fixtures). A service that predates it refuses the
+operation as an invalid request, and a window then reads with `history.earlier`.
 A natively hosted project lists `history.page` in its `projects.status`
 capabilities, and a wire-1 `history.page` query to it is answered from the same
 projection, so owner messages and Request changes text read back as user turns.
@@ -572,4 +584,10 @@ also takes the reviewed `expectedRevision` and an optional
 local policy controls. See [verification](../project/verification.md#discovering-project-release-checks)
 for the owner flow and CLI.
 
+Wire 1.31 adds the optional `profile` (`ProfileRef`: `id`, optional `digest`) to the task `settings` of `tasks.create` and of the sprint and `task_settings` controls: the saved settings profile a task or sprint runs under. An `id` without a `digest` is pinned by the service when the settings are saved (the profile's routing, defaults and session-limit sections are copied into a content-addressed snapshot and the digest is filled in); a `digest` keeps the pinned content. A project's own default profile is not on the wire: it is the owner-product action `product.sprint` `project_profile {profile: id | null}` and the `profile` field of `product.read`. See [settings profiles](../features/routing-and-fallback/index.md#settings-profiles-per-project-sprint-and-task).
+
+Wire 1.30 adds the optional `throughSequence` to a history row: a `history.tail` row that joins adjacent text fragments names the last fragment's sequence.
+
 Wire 1.29 adds the optional `maxSlots` (concurrent model sessions) and `rpm` (requests per minute) integers to a model-availability rule; absent means unlimited. A rule that sets only one of them is valid.
+
+The task `spend` read carries an additive `timeBreakdown` object (wall time and category durations and counts from the runtime's events, the category the task is in now, `observedAt`, `truncated`). It rides in the task facts product, which the wire schema does not enumerate, so the wire version is unchanged; an older service omits it and the Work details fold stays hidden.

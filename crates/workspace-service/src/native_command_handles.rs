@@ -458,6 +458,22 @@ async fn authorize(
     })?)
     .await
 }
+/// Where a command's complete "before" listing is kept while it runs, so a restart that
+/// loses its observer can still give it a change record.
+fn before_sidecar(dir: &std::path::Path, status_file: &str) -> PathBuf {
+    dir.join(format!("{status_file}.before"))
+}
+/// Whole-run change record of a finished command whose observer is gone, when its
+/// persisted "before" listing allows one. The sidecar is consumed either way.
+async fn recovered_changes(dir: &std::path::Path, h: &Value) -> Option<Value> {
+    if h["profile"] == "read_only" || h["checkout"].is_object() {
+        return None;
+    }
+    let sidecar = before_sidecar(dir, leaf(h, "status").ok()?);
+    let record = crate::native_change_set::record_recovered(&sidecar).await;
+    let _ = std::fs::remove_file(&sidecar);
+    record
+}
 pub(super) fn settle(
     store: &Store,
     task: &str,
@@ -469,6 +485,7 @@ pub(super) fn settle(
     changes: Option<Value>,
     work_set: Option<(&str, &[String], &str, &str)>,
 ) -> CoreResult<Value> {
+    let settle_started = std::time::Instant::now();
     let dir = directory(store, task);
     let filename = leaf(h, "output")?;
     let mut file = cortex_core::store::locks::open_private(&dir.join(filename), false, false)?;
@@ -581,7 +598,10 @@ pub(super) fn settle(
     ) {
         value["cortex_store"] = hint;
     }
+    let prepared_ms = settle_started.elapsed().as_millis() as u64;
+    let write_requested = std::time::Instant::now();
     let result = store.write(|db|{
+        let commit_wait_ms = write_requested.elapsed().as_millis() as u64;
         let raw:String=db.query_row("SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
             (task,actor,key),|r|r.get(0))?;
         let prior:Value=serde_json::from_str(&raw)?;
@@ -613,6 +633,14 @@ pub(super) fn settle(
         let mut observation=value.clone();observation.as_object_mut().unwrap().remove("output");
         // Diagnosis only (kept out of the reply): how long the payload ran, in ms.
         if let Some(ms)=status["process_ms"].as_u64() {observation["timings"]=json!({"process_ms":ms});}
+        // Per-call phase timers (ms): admission, permission, supervisor start, process
+        // wait, change listing, store queue and commit wait. Numbers under fixed names
+        // only, at most `PHASE_LIMIT`, kept on the event for diagnosing stalls.
+        let mut phase_ms=phase_timings(&status["phase_ms"]);
+        phase_ms.insert("settle_prepare_ms".into(),json!(prepared_ms));
+        phase_ms.insert("commit_wait_ms".into(),json!(commit_wait_ms));
+        if !observation["timings"].is_object() {observation["timings"]=json!({});}
+        for (k,v) in phase_ms {observation["timings"][k]=v;}
         // Which deliverable paths changed while it ran (`native_change_set`). A run
         // settled without its listings (recovered after a restart) has no record
         // unless it was read-only.
@@ -653,7 +681,28 @@ pub(super) fn settle(
     if outside && late.is_none() {
         let _ = std::fs::remove_file(dir.join(leaf(h, "late")?));
     }
+    // The persisted "before" listing is of no use once the receipt is settled.
+    let _ = std::fs::remove_file(before_sidecar(&dir, leaf(h, "status")?));
     Ok(result)
+}
+/// At most this many phase timers are retained on one settle event.
+const PHASE_LIMIT: usize = 16;
+/// The phase timers of a call: only fixed-name (`*_ms`, short ASCII) unsigned numbers.
+pub(super) fn phase_timings(raw: &Value) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    if let Some(object) = raw.as_object() {
+        for (name, value) in object {
+            if out.len() < PHASE_LIMIT
+                && name.len() <= 32
+                && name.ends_with("_ms")
+                && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                && value.is_u64()
+            {
+                out.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    out
 }
 fn unknown(store: &Store, task: &str, h: &Value) -> CoreResult<()> {
     store.write(|db| {
@@ -704,8 +753,10 @@ pub(super) async fn execute(
     mut permit: crate::native_resources::Permit,
     fence: Option<crate::native_resources::CommandFence>,
     wire_cancel: Option<cortex_engine::broker::CommandRequest>,
+    mut phases: serde_json::Map<String, Value>,
 ) -> CoreResult<Value> {
     let launch = crate::native_change_set::Launch::default();
+    let launch_started = std::time::Instant::now();
     let status_file = format!("{id}.status");
     let stopping = format!("{id}.stop");
     let lease = scoped.is_some() || checkout.is_some();
@@ -784,7 +835,7 @@ pub(super) async fn execute(
     // files and lists nothing.
     let before = {
         let (digest_root, digest_argv, unscoped) = (root.clone(), argv.clone(), scoped.is_none());
-        crate::native_change_set::Before::start(
+        crate::native_change_set::Before::start_persisted(
             launch.clone(),
             root.clone(),
             async move {
@@ -799,6 +850,7 @@ pub(super) async fn execute(
                 }
             },
             !(readonly || scoped.is_some() || checkout.is_some()),
+            Some(before_sidecar(&dir, &status_file)),
         )
     };
     let launched = async {
@@ -985,6 +1037,10 @@ pub(super) async fn execute(
     let (mut child, _messages, h, authority_pipe, work_set) = match launched {
         Ok(launched) => {
             unreleased.ex = None;
+            phases.insert(
+                "supervisor_start_ms".into(),
+                json!(launch_started.elapsed().as_millis() as u64),
+            );
             launched
         }
         Err(error) => {
@@ -1055,7 +1111,9 @@ pub(super) async fn execute(
         let mut last_confirmed = std::time::Instant::now() - AUTHORITY_POLL;
         let mut confirmed = true;
         let result = async {
-            let status = loop {
+            let process_started = std::time::Instant::now();
+            let mut poll = Duration::from_millis(2);
+            let mut status = loop {
                 let status = observe(&dir, &h)?;
                 if status["state"] == "finished" {
                     break status;
@@ -1115,11 +1173,18 @@ pub(super) async fn execute(
                     }
                     authority_pipe.take();
                 }
-                tokio::select! { _=tokio::time::sleep(Duration::from_millis(50))=>{},
+                // Back off from 2 ms: a trivial command is seen at once, a long one polls at 50 ms.
+                tokio::select! { _=tokio::time::sleep(poll)=>{},
                 _=cancelled.changed()=>{} }
+                poll=(poll*2).min(Duration::from_millis(50));
             };
             phase = "settlement";
+            phases.insert(
+                "process_wait_ms".into(),
+                json!(process_started.elapsed().as_millis() as u64),
+            );
             let observed = before.finish().await;
+            let listing_started = std::time::Instant::now();
             let (after, mut changes) = tokio::join!(
                 async {
                     if bind_review_search {
@@ -1150,6 +1215,10 @@ pub(super) async fn execute(
                 }
             );
             crate::native_change_set::add(&mut changes, &observed.meta);
+            phases.insert(
+                "change_listing_ms".into(),
+                json!(listing_started.elapsed().as_millis() as u64),
+            );
             let revision = if observed.digest == after {
                 after
             } else {
@@ -1166,7 +1235,11 @@ pub(super) async fn execute(
             let task = i.task;
             let key = args["request_key"].as_str().unwrap().to_owned();
             let h = h.clone();
+            status["phase_ms"] = Value::Object(std::mem::take(&mut phases));
+            let queued = std::time::Instant::now();
             recv(ex.publication(move |s| {
+                let mut status = status;
+                status["phase_ms"]["settle_queue_ms"] = json!(queued.elapsed().as_millis() as u64);
                 settle(
                     s,
                     &task,
@@ -1348,13 +1421,27 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
         let shutdown = runtime.stop.subscribe();
         runtime.spawn_recovery(async move {
             let mut confirmed=false;
+            let mut recorded: Option<Option<Value>> = None;
             loop {
                 let t=task.clone();let handle=h.clone();let a=actor.clone();let k=key.clone();let stop_requested=*cancelled.borrow() || *shutdown.borrow();
+                // A finished command's change record comes from the "before" listing
+                // persisted at its start; listing the checkout now is asynchronous.
+                if recorded.is_none() {
+                    let (t2,h2)=(task.clone(),h.clone());
+                    let finished_dir=match ex.publication(move|s|{
+                        let dir=directory(s,&t2);
+                        Ok(matches!(observe(&dir,&h2),Ok(st) if st["state"]=="finished").then_some(dir))
+                    }) {Ok(r)=>recv(r).await,Err(e)=>Err(e)};
+                    if let Ok(Some(dir))=finished_dir {
+                        recorded=Some(recovered_changes(&dir,&h).await);
+                    }
+                }
+                let changes=recorded.clone().flatten();
                 let receiver=ex.publication(move|s|{
                     let dir=directory(s,&t);
                     match observe(&dir,&handle) {
                         Ok(status) if status["state"]=="finished" => {
-                            let confirmed=settle(s,&t,&a,&k,&handle,&status,None,None,None).is_ok();
+                            let confirmed=settle(s,&t,&a,&k,&handle,&status,None,changes,None).is_ok();
                             if !confirmed {unknown(s,&t,&handle)?;}
                             Ok(Some(confirmed))
                         },
@@ -2897,6 +2984,22 @@ mod resettle_tests {
     }
 
     #[test]
+    fn phase_timings_keep_only_bounded_numeric_fixed_names() {
+        let mut raw = serde_json::Map::new();
+        raw.insert("admission_ms".into(), json!(7));
+        raw.insert("bad name_ms".into(), json!(1));
+        raw.insert("text_ms".into(), json!("x"));
+        raw.insert("no_suffix".into(), json!(1));
+        for n in 0..40 {
+            raw.insert(format!("{}_ms", "p".repeat(n % 5 + 1) + &"q".repeat(n / 5)), json!(n));
+        }
+        let kept = phase_timings(&Value::Object(raw));
+        assert!(kept.len() <= PHASE_LIMIT);
+        assert!(!kept.contains_key("bad name_ms") && !kept.contains_key("text_ms"));
+        assert!(!kept.contains_key("no_suffix"));
+        assert!(phase_timings(&json!(null)).is_empty());
+    }
+    #[test]
     fn settled_receipt_carries_nested_sandbox_hint_from_the_output_tail() {
         let root = std::env::temp_dir().join(format!(
             "command-nested-hint-{}",
@@ -2928,7 +3031,8 @@ mod resettle_tests {
         let handle = json!({"reference":"native-command:nested","identity":{},"status":"n.status",
             "stop":"n.stop","output":"n.bin","id":"lo_n","argv":["bwrap","--unshare-user","--ro-bind","/","/","--","/usr/bin/true"],
             "cwd":"/","profile":"development","mode":"development","denied":[]});
-        let status = json!({"state":"finished","exit_code":1,"signal":null,"failure":null,"hash":hash,"byte_count":size});
+        let status = json!({"state":"finished","exit_code":1,"signal":null,"failure":null,"hash":hash,"byte_count":size,
+            "phase_ms":{"admission_ms":3,"process_wait_ms":9}});
         store
             .write(|db| {
                 row(db, "command_run", "nested", json!({"complete":false,"tool_call_ref":"native-command:nested","handle":handle}))?;
@@ -2959,6 +3063,14 @@ mod resettle_tests {
         assert_eq!(binding["work_set"], json!(scope));
         assert_eq!(value["complete"], true);
         assert_eq!(value["output_truncated"], true);
+        let payload: String = store
+            .read(|db| Ok(db.query_row("SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='NATIVE_COMMAND_FINISHED'", [], |r| r.get(0))?))
+            .unwrap();
+        let event: Value = serde_json::from_str(&payload).unwrap();
+        let timings = &event["receipt"]["observation"]["timings"];
+        assert_eq!(timings["admission_ms"], 3);
+        assert_eq!(timings["process_wait_ms"], 9);
+        assert!(timings["settle_prepare_ms"].is_u64() && timings["commit_wait_ms"].is_u64());
         assert_eq!(value["nested_sandbox"]["outside_command"], "offered");
         assert_eq!(
             receipt(&store, "nested")["nested_sandbox"]["code"],

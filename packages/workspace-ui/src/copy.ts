@@ -155,7 +155,7 @@ export const COPY = {
   noCodeWithoutGit: "The machine has not supplied a file listing for this project folder.",
   changesWithoutGit: "Changes were applied in the project folder. This project has no Git repository, so there is no diff to show here.",
   confirmStop: "Confirm stop",
-  questionRecommended: "suggested",
+  questionRecommended: "Recommended",
   discardTextDraft: "Discard text draft",
   discardAnswerDraft: "Discard answer draft",
   textDraftStorageUnavailable: "The local draft could not be updated on this device.",
@@ -361,6 +361,12 @@ const QUESTION_EN = {
   wordsOnly: "your words only",
   optionalWords: "Add your own words (optional) — or answer in text only",
   clearChoice: "Clear choice",
+  discardHeading: "This permanently deletes the worktree and cannot be undone",
+  discardSummary: (files: number, bytes: number, commits: number): string => `${files} changed file${files === 1 ? "" : "s"}, ${formatBytes(bytes)}${commits ? `, ${commits} unmerged commit${commits === 1 ? "" : "s"}` : ""} will be lost.`,
+  discardHold: "Confirm the deletion to send this answer.",
+  discardMore: (n: number): string => `and ${n} more`,
+  discardPatch: "A patch of every change is saved to this task's attachments first.",
+  discardConfirm: "I understand this deletes the files above permanently",
   choices: (n?: number) => n === undefined ? "Answers" : `Answers to question ${n}`,
   answerLabel: (n?: number) => n === undefined ? "Your answer" : `Your answer to question ${n}`,
   write: (files: boolean): string => files ? "Write your answer, tag @files…" : "Write your answer…",
@@ -449,4 +455,10 @@ export function workingBranchCopy(locale: string) {
     branchUnavailable: "The selected local branch is unavailable.",
     branchOccupied: "The selected branch is already checked out. Choose a free branch or a new task branch.",
   };
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }

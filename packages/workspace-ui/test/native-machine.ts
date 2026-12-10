@@ -17,7 +17,7 @@ export function nativeServiceHome(): string {
 
 export type Reply = { ok?: boolean; result?: unknown; code?: string; message?: string; [key: string]: unknown };
 
-/** Frames are a 4-byte big-endian length and a JSON body, as the desktop and the Paseo bridge speak them. */
+/** Frames are a 4-byte big-endian length and a JSON body, as the desktop and the ACP bridge speak them. */
 class Client {
   private number = 0;
   private buffer = Buffer.alloc(0);

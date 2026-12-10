@@ -219,11 +219,11 @@ it("never turns a machine name into a label", () => {
   }
 });
 
-it("shows and hides exactly what Paseo does", () => {
+it("shows and hides exactly what the reference chat does", () => {
   const noise = ["agent_thought_chunk", "thought", "thinking", "reasoning", "wait", "wait_agent", "task_notification", "usage_update", "current_mode_update", "config_option_update", "available_commands_update", "session_info_update", "turn_started", "turn_complete"];
   for (const title of [...KNOWN_CORTEX_TOOL_NAMES, ...noise, "tools_discover", "toolsearch"].flatMap(n => [n, `mcp__cortex__${n}`]))
     expect(isHiddenActivity({ text: title })).toBe(isHiddenWorkerEvent({ title }));
-  // Paseo judges the kind too: an untitled thought or context figure is not a step.
+  // The reference judges the kind too: an untitled thought or context figure is not a step.
   for (const tool_kind of ["agent_thought_chunk", "usage_update"]) {
     expect(isHiddenWorkerEvent({ tool_kind })).toBe(true);
     expect(isHiddenActivity({ text: "Considering the plan", args: JSON.stringify({ title: "Tool activity", kind: tool_kind }) })).toBe(true);

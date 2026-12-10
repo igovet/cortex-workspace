@@ -1052,7 +1052,7 @@ const REVIEW_WRITES: &str = "WITH assignments AS (
          ORDER BY 1";
 
 /// Exact file paths whose effects the runtime observed for this assignment.
-pub(super) fn outcome_changes(
+pub(crate) fn outcome_changes(
     db: &Connection,
     task: &str,
     assignment: &str,
@@ -2208,6 +2208,17 @@ pub fn submit_answer_tx(
         if state != TaskState::Planning || grounds.is_none() {
             return refuse("direct_answer_not_allowed");
         }
+        // An answer without any plan is allowed only when the coordinator says
+        // explicitly that the request is informational. Absence of a plan or of
+        // writes is not that signal: a request to change something is planned.
+        if matches!(grounds, Some("informational" | "informational_followup"))
+            && !(args["informational"] == json!(true)
+                && args["informational_reason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.trim().is_empty()))
+        {
+            return refuse("direct_answer_informational_signal_required");
+        }
         let owner_closed = grounds == Some("owner_closed");
         let owner_finish = if owner_closed {
             owner_finish_answer(db, task, 0)?
@@ -2705,6 +2716,33 @@ mod tests {
     }
 
     #[test]
+    fn a_planless_direct_answer_needs_the_explicit_informational_signal() {
+        let (root, store) = store();
+        lifecycle::TaskMachine::new(&store)
+            .create("t", "Fix the login bug", "o")
+            .unwrap();
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
+            for args in [
+                json!({"text":"Done"}),
+                json!({"text":"Done","informational":false,"informational_reason":"x"}),
+                json!({"text":"Done","informational":true}),
+                json!({"text":"Done","informational":true,"informational_reason":"  "}),
+            ] {
+                let error = submit_answer_tx(db, "t", "coordinator", "k", &args, None).unwrap_err();
+                assert_eq!(error.code(), "direct_answer_informational_signal_required");
+                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Planning);
+            }
+            let ok = submit_answer_tx(db, "t", "coordinator", "ok",
+                &json!({"text":"It is explained","informational":true,"informational_reason":"asks what the module does"}), None)?;
+            assert_eq!(ok["state"], "ANSWER_READY");
+            Ok(())
+        }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn direct_followup_binds_exactly_to_completed_planless_answer() {
         let (root, store) = store();
         lifecycle::TaskMachine::new(&store)
@@ -2712,7 +2750,7 @@ mod tests {
             .unwrap();
         store.write(|db| {
             db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
-            submit_answer_tx(db, "t", "coordinator", "first", &json!({"text":"Original comparison"}), None)?;
+            submit_answer_tx(db, "t", "coordinator", "first", &json!({"text":"Original comparison","informational":true,"informational_reason":"asks only to compare"}), None)?;
             super::super::completion::complete_tx(db, "t", &Default::default())?;
             let reopen = domain::owner_rework_tx(db, "t", json!({}))?;
             domain::state_tx(db, "t", TaskState::Planning, None)?;
@@ -2724,7 +2762,7 @@ mod tests {
             db.execute("UPDATE runtime_events SET payload_json=json_set(payload_json,'$.closed.synthesis','Original comparison') WHERE id=?",
                 [reopen])?;
 
-            submit_answer_tx(db, "t", "coordinator", "followup", &json!({"text":"Clarified comparison"}), None)?;
+            submit_answer_tx(db, "t", "coordinator", "followup", &json!({"text":"Clarified comparison","informational":true,"informational_reason":"asks only to clarify"}), None)?;
             super::super::completion::complete_tx(db, "t", &Default::default())?;
             assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Completed);
             assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='t'", [], |r| r.get::<_, i64>(0))?, 0);

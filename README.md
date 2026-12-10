@@ -42,11 +42,6 @@ Independent tasks can opt into [shared offline Cargo verification](docs/project/
   <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License" />
 </p>
 
-<p align="center">
-  <img src="./assets/paseo-logo.png" alt="Paseo logo" width="56" /><br />
-  <strong>Recommended client: <a href="https://github.com/getpaseo/paseo">Paseo</a></strong>
-</p>
-
 Workspace uses the system fonts specified by its design and includes offline fallback fonts for the interface, conversation and code. See [Workspace typography](docs/cortex-workspace/DESIGN.md).
 
 Workspace shows the saved machine name on startup. Release and Dev each keep their own name. The [interface stays in English](docs/cortex-workspace/maintenance-and-controls.md#interface-language) regardless of the coordinator's reply language, and access-card actions wrap to fit narrow windows.
@@ -114,6 +109,8 @@ the current draft. On narrow screens the composer keeps the same controls in a
 bottom sheet, and result questions retain the selected result version.
 
 In a Workspace task, **Side chat** (or Ctrl+Shift+J) opens a floating window for your own questions about the task. It knows the task (description, state, reports, recent messages, its diff and its files through read-only tools) but never enters the task's conversation, never reaches its coordinator and never changes the task. Drag it by its header, resize it from its corner, collapse it with Esc to a pill or close it; on a phone it is a bottom sheet. It starts on the task's model and effort, and you can pick another for the chat only. Its history is kept per task in the machine's private state. In both the task side chat and questions about a saved result, scrolling up pauses following. Press **Latest** to return to the newest exchange. See [task side chat](docs/features/side-chat/index.md).
+
+In Workspace Settings, **Auto configuration** (profile bar, every section) opens a floating chat that belongs to the machine, not to any project: choose minimal spend, balance or quality first, and a model picked automatically for that goal reconfigures which models do what, which coordinate, availability and defaults from your accounts' plans. Write any message to refine it. Every apply shows its exact before and after difference with Undo. See [settings assistant](docs/features/settings-assistant/index.md).
 
 Workspace reserves room for saving task drafts and active-task model or effort changes while a sprint is running. If a new draft is saved but joining the sprint is not confirmed, refresh the project and check for the existing draft before retrying. See [Workspace project actions](docs/features/workspaces-and-integration/index.md).
 
@@ -226,21 +223,17 @@ sprint after an owner change](docs/cortex-workspace/local-task-execution.md#re-c
 Workspace engine limits retain connected engines with an explicit Unavailable state when no provider usage is observed. Coordinator choices exclude switched-off engines. See [desktop engine controls](docs/cortex-workspace/maintenance-and-controls.md).
 
 The incoming Rust ACP-v1 binary in `crates/cortex-acp` is the only entry for
-Zed registration, the Paseo setup launch record and a Paseo source-root launch:
-this checkout's `target/debug/cortex-acp`, built with
-`cargo build --locked --offline -p cortex-acp -p cortex-paseo-tools`. An unbuilt
+Zed registration: this checkout's `target/debug/cortex-acp`, built with
+`cargo build --locked --offline -p cortex-acp -p cortex-owner-tools`. An unbuilt
 default refuses with that remedy. The Python entry and runtime were removed on
-2026-11-16 (the product contains no Python); an earlier owner-requested live Paseo `cli`
-qualification on Claude and Codex native accounts covered the Rust entry before
-that removal, and live Zed qualification was not run. `--rust-binary` and
-`CORTEX_ACP_RUST_BINARY` name another binary. The Git-install bootstrap builds and
-stages the Rust binaries. Known limits remain; see
+2026-11-16 (the product contains no Python); live Zed qualification was not run.
+`--rust-binary` names another binary. Known limits remain; see
 [native launch and limits](docs/project/native-incoming-acp.md#default-launch).
-The Paseo shim accepts the public absolute runtime root. Native question cards and
+Native question cards and
 engine permission requests keep their response correlation until an answer or
 cancellation, rather than expiring after 30 seconds; disconnect clears pending waits.
-Sessions accept client MCP entries no engine is handed, such as the HTTP
-server Paseo injects into every session; an unconfigured stdio server still refuses.
+Sessions accept client MCP entries no engine is handed, such as an HTTP
+server an ACP host injects into every session; an unconfigured stdio server still refuses.
 External MCP servers can be machine-wide or per project: Settings > MCP servers with a project chosen switches machine servers on or off for it and adds servers only it has, kept in an owner-private file outside the project ([configuration](docs/configuration.md#mcp-servers-for-cortex-and-workers)).
 The MCP Marketplace machine API can also add a server from the Official MCP Registry: search, card, a bounded probe that validates the tool list, then an install that records the grants the owner confirmed ([MCP Marketplace](docs/features/mcp-marketplace/index.md)). Search and card are available to paired devices; probe and install are local only. Only pinned npm and PyPI stdio packages can be installed from the Marketplace. Docker (OCI) packages have no install action; eligible alternatives on the same card remain available. This does not change manual MCP settings, host Docker or Cortex package building. Catalog npm launchers keep configuration separate from the writable package cache, so a first install can start with an empty cache. A supported repeatable directory argument (for example the Filesystem server's) requires one existing directory separate from the writable package cache and runs only in the sandbox with a read-only grant for that directory; an installed server is attached to the next session without a restart. In Cortex Workspace the same flow is Settings > MCP servers > Catalog: search, a card with reasons for unavailable items, then a probe-and-grant wizard that preserves multiline environment values without displaying them ([configuration](docs/configuration.md#mcp-marketplace)).
 
@@ -265,9 +258,6 @@ do not count toward coverage. A line longer than 2000 characters is read in
 segments: continue it with the page's `next_offset` and `next_column`, and it
 counts toward coverage once every segment was returned. At a line boundary
 you can pass the returned null column or omit it and follow `next_offset`.
-Question cards use Python's Paseo card shape, and the cancel Paseo sends before a
-follow-up message is held for five seconds as in Python, so the message steers and
-`/cortex-answer` still answers instead of pausing the task.
 ACP sends the final answer before `end_turn`. After the task settles, it reads
 any remaining public updates from the last sequence it sent.
 The exact-hash Codex 2.3.0 and 2.6.0 installs' model catalogue is observed natively.
@@ -275,14 +265,11 @@ The binary must be built separately. Startup checks, model-efforts output, prese
 and default-profile seeding, approved-adapter following and Python's request
 error envelopes are available. The background engine download/registration/
 catalogue pass also runs and uses verified packaged bundles; a launch the native verifier still does not admit is not observed and reports `native_catalog_unavailable`, so first-run parity is incomplete (a Codex adapter package whose `@openai/codex` dependency or vendored binary Python cannot resolve is now launched directly and observed like Python's unverified launch).
-For a Rust launch the plugin's read-only store readers (worker history and results,
-running commands, pipeline, project root and task binding) and its Settings reads
-(user defaults, routing, profiles, MCP servers, connections and the model catalogue)
-run in the Rust `cortex-paseo-tools` binary, which must sit beside `cortex-acp`
-(`cargo build --locked --offline -p cortex-acp -p cortex-paseo-tools`); without it
-those reads are refused, never served by Python. Its output is byte-identical to the
-Python readers on fixture stores and homes, apart from two declared value-free native
-messages (`cargo test --locked --offline -p cortex-paseo-tools`).
+The Settings reads (user defaults, routing, profiles, MCP servers, connections and the
+model catalogue) run in the Rust `cortex-owner-tools` binary
+(`cargo build --locked --offline -p cortex-acp -p cortex-owner-tools`), whose output
+is checked against the recorded outcomes of the former Python API on fixture homes
+(`cargo test --locked --offline -p cortex-owner-tools`).
 Every Settings change also runs natively there: user defaults, routing (user and
 project files), routing profiles (create, save, update, delete, activate,
 deactivate), MCP servers, connection rename/session limit/validate/remove, the
@@ -290,7 +277,7 @@ project ceiling and the default preset (read, apply, reset), plus catalogue refr
 engine discovery, onboarding and pinned engine download. Each keeps the Python API's
 revision checks, owner lock, atomic file bytes/modes and refusal payloads (`field`,
 per-item `errors`, `current_revision`), checked against Python on fixture homes.
-Plugin automatic setup runs `cortex-paseo-tools setup`, cortex-acp's native first-run
+Automatic setup runs `cortex-owner-tools setup`, cortex-acp's native first-run
 pass. Build both binaries for the same channel: Settings, setup and the agent share
 compiled-channel roots. Dev uses `cortex-workspace-dev` beneath the launch XDG config
 root and `cortex-workspace-dev/state` beneath its XDG state root, plus `.cortex-dev`
@@ -300,7 +287,7 @@ for project settings; release keeps the ordinary roots and `.cortex`. A runtime
 validation, an installed or named OpenCode binary (its version probe needs the
 OpenCode namespace jail), a catalogue refresh whose engine has no qualified native
 producer, and settings numbers outside the exact native range. See
-[Settings under the Rust launch](docs/project/native-incoming-acp.md#paseo-settings-under-the-rust-launch).
+[Settings under the Rust launch](docs/project/native-incoming-acp.md#settings-and-automatic-setup-under-the-rust-launch).
 Cached first-run catalogue entries must pass evidence and route-identity validation;
 new observations publish under the registry lock after rechecking the connection.
 Startup repairs an existing public configuration root to 0700 and updates the connection registry under the owner lock. A pre-task model or effort choice is saved as the user-default route; a
@@ -308,8 +295,7 @@ model change drops the previous model's effort before the new model is checked,
 while re-sending the current model keeps it, like Python. The provider, model and
 thought-level options now match Python's picker: Zed gets per-account providers
 (labelled with the signed-in account when it can be read) and provider-scoped
-models, Paseo gets one model picker with exact route IDs across accounts, and
-the thought level shows its observed default. Each new session also refreshes
+models, and the thought level shows its observed default. Each new session also refreshes
 the catalogue once per connection without a prompt, like Python. Every Python
 `/cortex-*`, `/harvest`, `/harvest-refresh` and `/skill-management` command is
 advertised and replies with Python's text, usage errors and transcript;
@@ -325,8 +311,8 @@ attachments stay within 10 MiB in total. Internal control retries with the same 
 identity and capture return the settled receipt without duplicating input; changed
 captures conflict and unfinished controls remain unknown. While a turn runs, a typed message answers
 its one open worker question (a number selects that option), `/cortex-answer <n>`
-picks among several, and with Paseo's question cards a typed message also answers
-the coordinator's open card, as in Python. Python-created
+picks among several; the coordinator's open question is answered through its
+question card. Python-created
 sessions reload with Python's options, read-only. Claude account-label lookup
 shares one five-second deadline across execution, pipe reading and cleanup;
 timeouts fall back to the engine name, including when a descendant retains stdout.
@@ -762,7 +748,7 @@ in that same session. These retries never create an owner question or expand
 authority, and a non-conflict denial remains immediate. A worker holding files needed by an earlier queued request can finish its work when all the files it now requests are available.
 
 Cortex is an incoming [ACP](https://agentclientprotocol.com) agent: a client
-such as Paseo talks to it over stdio, and Cortex acts as a coordinator. It
+such as Zed talks to it over stdio, and Cortex acts as a coordinator. It
 plans your request, has its runtime dispatch independent specialist AI
 workers — on different engines and models — to carry the plan out, sends
 changes through a reviewer who did not write them, verifies the result
@@ -786,10 +772,6 @@ gets a chance to repair it in the same session. Failed checks carry into repair
 planning. Cortex checks the exact rerun evidence before completing the task
 and retains the original failure in its history. See the
 [repair and verification rules](docs/features/orchestration/index.md#execution-failure-repair).
-
-Paseo history restoration validates message identity and replay completeness;
-the 0.14.0 SDK's derived message and reasoning IDs are supported by the replay gate. See
-[history recovery](integrations/paseo/HISTORY.md) for verification limits.
 
 For a faster checkout functional check without a Debian build, use the [isolated Workspace web loop](docs/project/verification.md#fast-workspace-web-loop). It is not native desktop or installed-package qualification.
 
@@ -1194,7 +1176,7 @@ See [service-owned work](docs/cortex-workspace/local-task-execution.md#archive-a
 
 ---
 
-Routing marks stored references to disabled models as inactive without deleting them; its enabled-model picker excludes denied models. Routing settings use each exact model's observed effort levels, including ordered effort ladders. Unknown levels are marked; saved unsupported values remain visible and unchanged. See [configuration](docs/configuration.md#manage-settings-in-paseo).
+Routing marks stored references to disabled models as inactive without deleting them; its enabled-model picker excludes denied models. Routing settings use each exact model's observed effort levels, including ordered effort ladders. Unknown levels are marked; saved unsupported values remain visible and unchanged. See [configuration](docs/configuration.md#manage-settings).
 
 Automatic workers, including reviewers, can switch to another configured engine when their preferred connection loses authentication. The replacement reviewer uses the same review packet and independence rules. If a coordinator’s first request is refused before any work, it can retry on a different eligible account. Workspace shows the affected engine and offers native sign-in on the computer.
 
@@ -1258,7 +1240,7 @@ See [checkout scheduling and integration](docs/features/workspaces-and-integrati
 - [How orchestration works](#how-orchestration-works)
 - [Why use orchestration](#why-use-orchestration)
 - [Platform support](#platform-support)
-- [Install in Paseo (recommended)](#install-in-paseo-recommended)
+- [Set up Cortex](#set-up-cortex)
 - [Other ACP clients](#other-acp-clients)
 - [Configuration](#configuration)
 - [Documentation](#documentation)
@@ -1270,7 +1252,7 @@ See [checkout scheduling and integration](docs/features/workspaces-and-integrati
 
 Cortex is an [ACP v1](https://agentclientprotocol.com) stdio agent (the Rust
 `cortex-acp` binary) — it is not a plugin that runs inside another agent's
-process. Any ACP-speaking client (Paseo, Zed, or others) launches Cortex as a
+process. Any ACP-speaking client (Zed or others) launches Cortex as a
 subprocess and talks to it over stdio. Internally, Cortex opens its own
 outgoing ACP sessions against other coding agents —
 [Codex](docs/features/codex-engine/index.md),
@@ -1311,7 +1293,7 @@ The runtime records Direct, Fast, Collaborative or Deep from the answer path or 
 
 ```mermaid
 flowchart LR
-    U["You, in Paseo"] --> C["Coordinator\n(plans, answers simple questions)"]
+    U["You, in your ACP client"] --> C["Coordinator\n(plans, answers simple questions)"]
     C -- "structured plan" --> S["Runtime scheduler"]
     S --> W1["Specialist worker\n(engine/model A)"]
     S --> W2["Specialist worker\n(engine/model B)"]
@@ -1414,19 +1396,17 @@ Orchestration is developed and tested only on **Ubuntu (Linux)**. Other
 platforms (macOS, Windows, WSL) are untested and not currently supported;
 expect to find and fix gaps yourself if you try one.
 
-## Install in Paseo (recommended)
+## Set up Cortex
 
-[Paseo](https://github.com/getpaseo/paseo) is the primary, recommended ACP
-client for Cortex: it has a native Cortex provider plugin, shows per-worker
-cards with live status and reported token/context snapshots, and is what
-orchestration is qualified against. Missing context is explicit (OpenCode reports
+Cortex is launched by an ACP client such as [Zed](docs/features/zed-agent/index.md).
+Build the agent from a checkout and register it in the client (see
+[Other ACP clients](#other-acp-clients)); the steps below connect an engine and
+check the result. Missing context is explicit (OpenCode reports
 it only at turn end); provider plan percentages are route-selection snapshots,
 not live meters. Claude plan usage uses remaining reported windows such as weekly limits;
 legacy session / 5-hour usage is ignored. Codex's own windows are unchanged.
 Unsupported OpenCode plan usage stays unknown with a hint to
-check the provider's account usage page. The steps below are exact commands from this repository;
-for the local-checkout path, replace `/absolute/path/to/cortex-orch-acp` with
-where you cloned it. Busy-message acknowledgements close their display message
+check the provider's account usage page. Busy-message acknowledgements close their display message
 before worker waiting resumes, so later worker cards do not wait behind that
 acknowledgement for the whole task to end.
 
@@ -1434,8 +1414,8 @@ acknowledgement for the whole task to end.
 
 - **Ubuntu (Linux)** — see [Platform support](#platform-support).
 - **Rust** (the pinned toolchain in `rust-toolchain.toml`, through `~/.cargo/bin/cargo`) to build the agent from a checkout; the agent itself has no
-  interpreter or pip dependency. Run builds and tests under `umask 022`. The Git-hosted Paseo install builds it for you.
-- **[Paseo](https://github.com/getpaseo/paseo)** installed and running.
+  interpreter or pip dependency. Run builds and tests under `umask 022`.
+- **An ACP client** such as [Zed](https://zed.dev), installed.
 - **At least one supported engine**, each with its own existing account or
   credential, set up independently of Cortex:
   - [Codex CLI](docs/features/codex-engine/index.md) (native ChatGPT login or
@@ -1448,59 +1428,30 @@ acknowledgement for the whole task to end.
   connection is different: the key you give Cortex is written to a private,
   owner-only secret file Cortex manages (see
   [Connect an engine](#2-connect-an-engine)); it is never logged or printed.
-- **`git`** — only needed for the local-checkout install path below.
+- **`git`** — to clone this repository.
 
-### 1. Install the plugin
-
-The simplest path is a Git-hosted install straight from GitHub — no local
-clone needed. With Paseo running:
-
-```bash
-paseo plugin install github:igovet/cortex-orch-acp:integrations/paseo
-```
-
-This installs from the repository's default branch (`main`). Use
-`--ref <branch|tag|commit>` to track a different ref instead — for example
-`--ref dev` for the active development branch.
-
-If you already have (or want) a local checkout instead of a GitHub-hosted
-install, clone the repository and run the local-checkout setup command
-instead, which validates the repository-owned `integrations/paseo` plugin,
-installs or reloads it in your Paseo daemon, and verifies it comes up
-`running`:
+### 1. Build the agent
 
 ```bash
 git clone https://github.com/igovet/cortex-orch-acp.git
 cd cortex-orch-acp
-cargo build --locked --offline -p cortex-acp -p cortex-paseo-tools
-scripts/cortex-paseo-tools.sh install-paseo-plugin
+cargo build --locked --offline -p cortex-acp -p cortex-owner-tools
 ```
 
-The local-checkout setup records this checkout's Rust `target/debug/cortex-acp`
-entry and refuses before any change if it or `cortex-paseo-tools` is not built;
-`--rust-binary` names another binary. The Git-hosted install builds the Rust
-binaries in its plugin build step and stages them. See
-[default launch](docs/project/native-incoming-acp.md#default-launch).
-
-Both commands are idempotent and safe to rerun; neither touches unrelated
-Paseo plugins or configuration. Each seeds the [default preset](docs/configuration.md#default-preset)
-into absent `routing.json`, `defaults.json` and `mcp-servers.json` files; the Git-hosted
-install does this in its bootstrap step. A fresh install also creates one profile named
+Every Cortex agent start seeds the [default preset](docs/configuration.md#default-preset)
+into absent `routing.json`, `defaults.json` and `mcp-servers.json` files and never overwrites
+an existing file. A fresh start also creates one profile named
 `default` in `routing-profiles.json`, selected and shown as **Applied** in Cortex Settings.
 The MCP entries (`codebase-memory-mcp`, `playwright`, `vivaldi`) start **disabled**, with
 `/path/to/...` examples instead of personal paths. Install their executables and edit
 those examples before enabling them; Cortex does not download or launch these MCP servers.
-Every later Cortex agent start repeats the
-same absent-only seeding and never overwrites an existing file. After either one, Paseo exposes Cortex as a
-native provider named `cortex` for new chats — no separate generic ACP agent
-registration is needed. See
-[the Paseo provider plugin](docs/project/packaging.md#paseo-provider-plugin)
-for the full Git-hosted install and update reference.
+Then register the built `target/debug/cortex-acp` in your ACP client; see
+[Other ACP clients](#other-acp-clients).
 
 ### 2. Connect an engine
 
 **Automatic native-account setup (`codex-acp` and `claude-agent-acp`).** On
-plugin or agent startup, Cortex seeds missing default-preset files and downloads
+agent startup, Cortex seeds missing default-preset files and downloads
 its own qualified adapters from the Workspace package bundle when present. Checkout-only installs can download pinned adapters in the background through npm into
 `$XDG_DATA_HOME/cortex/engines`, or `~/.local/share/cortex/engines`. When an
 engine's native login marker exists, Cortex registers its missing connection
@@ -1516,7 +1467,7 @@ mark the last known status and offer a retry rather than hiding the form.
 
 Log in once outside Cortex with the engine's own command (`codex login` or
 `claude` and `/login`). If automatic setup already finished without a login,
-restart the plugin/agent or use *Add connection* with its opt-in switch. Removing
+restart the agent or use *Add connection* with its opt-in switch. Removing
 a connection disables automatic registration for that engine; only an explicit
 *Add connection* restores it. *Download engine* remains a manual retry (native
 Workspace npm is killed and reaped within its 30-second request budget). `CORTEX_ENGINE_UPDATE=off` skips the automatic setup pass. No credential
@@ -1529,10 +1480,10 @@ Dev keeps its own adapter tree under its channel state directory.
 Settings checks only that the engine's login marker file exists, not that the login
 works, so press *Validate* on the new connection. Settings never asks for an API key.
 OpenCode appears in the same list for its status only; enable it with *Enable OpenCode v2*
-in its own section, and Cortex never downloads it. See [Manage settings in Paseo](docs/configuration.md#manage-settings-in-paseo).
+in its own section, and Cortex never downloads it. See [Manage settings](docs/configuration.md#manage-settings).
 
 **From the command line** (native account). The Rust setup tool
-(`scripts/cortex-paseo-tools.sh`, the `cortex-paseo-tools` binary) registers a
+(`scripts/cortex-owner-tools.sh`, the `cortex-owner-tools` binary) registers a
 native-account connection for an engine that is installed and already logged in
 with its own CLI. It needs no install record, and it never takes an API key:
 `--api-key-file`, `--api-key-stdin` and `--install-record` are refused (API-key
@@ -1541,10 +1492,10 @@ adapter first if needed, then register and validate it:
 
 ```bash
 # Install the manifest-pinned adapter into Cortex's own engine root (explicit opt-in)
-scripts/cortex-paseo-tools.sh install-engine --engine codex-acp
+scripts/cortex-owner-tools.sh install-engine --engine codex-acp
 
 # Register the native-account connection (Codex or Claude's own CLI login, run outside Cortex)
-scripts/cortex-paseo-tools.sh add-connection --engine codex-acp
+scripts/cortex-owner-tools.sh add-connection --engine codex-acp
 ```
 
 Both commands print one JSON document; the registration reports the new
@@ -1554,16 +1505,16 @@ native login first (`codex login`, or `claude` and `/login`), then confirm the
 connection is ready:
 
 ```bash
-scripts/cortex-paseo-tools.sh validate-connection --connection cn_xxxxxxxxxxxx
+scripts/cortex-owner-tools.sh validate-connection --connection cn_xxxxxxxxxxxx
 ```
 
 Re-run `validate-connection` until it reports a qualified, ready state before
 pinning a route. Refresh the model catalogue once a ready connection exists
-(`scripts/cortex-paseo-tools.sh refresh-catalog`), then pin a default route so a
+(`scripts/cortex-owner-tools.sh refresh-catalog`), then pin a default route so a
 new chat picks a model automatically, with no further per-task action:
 
 ```bash
-scripts/cortex-paseo-tools.sh pin-route \
+scripts/cortex-owner-tools.sh pin-route \
     --connection cn_xxxxxxxxxxxx --model gpt-5-codex
 ```
 
@@ -1574,44 +1525,19 @@ full command reference. The former manual `record-observation` step was removed;
 ### 3. Verify it works
 
 ```bash
-scripts/cortex-paseo-tools.sh status
+scripts/cortex-owner-tools.sh status
 ```
 
 This only reads and reports current connection/route state — it is always
-safe to run. Then open Paseo, start a new chat, and select the `cortex`
-provider; you should be talking to the Cortex coordinator.
-
-### Update
-
-For the Git-hosted install:
-
-```bash
-paseo plugin update cortex-acp --check
-paseo plugin update cortex-acp --yes
-```
-
-Add `--ref dev` (or whichever ref you installed with) to both commands if you
-tracked a non-default ref.
-
-For a local checkout, reinstall and reload instead — local directory sources
-are reloaded, not updated with `plugin update`:
-
-```bash
-cargo build --locked --offline -p cortex-acp -p cortex-paseo-tools
-scripts/cortex-paseo-tools.sh install-paseo-plugin
-```
-
-An update restarts the plugin process, which closes every open Cortex chat's
-connection; reopening a chat shows a notice with its saved state, and
-in-flight work is reconciled, not lost. See
-[Paseo update and existing MCP registries](docs/project/packaging.md#paseo-update-and-existing-mcp-registries).
+safe to run. Then open your ACP client, start a new chat with the Cortex
+agent; you should be talking to the Cortex coordinator.
 
 ### Uninstall
 
 ```bash
-scripts/cortex-paseo-tools.sh uninstall                                   # dry run, deletes nothing
-scripts/cortex-paseo-tools.sh uninstall --remove-user-scope --i-confirm-removal
-scripts/cortex-paseo-tools.sh uninstall --project /path/to/project \
+scripts/cortex-owner-tools.sh uninstall                                   # dry run, deletes nothing
+scripts/cortex-owner-tools.sh uninstall --remove-user-scope --i-confirm-removal
+scripts/cortex-owner-tools.sh uninstall --project /path/to/project \
     --remove-project-store --i-confirm-removal
 ```
 
@@ -1769,8 +1695,7 @@ Streamed display fragments are due immediately after an idle gap. During a strea
 
 ## Other ACP clients
 
-Paseo is the recommended client, but any ACP stdio client can register
-Cortex as a secondary provider. The default entry is the built Rust binary,
+Any ACP stdio client can register Cortex as an agent. The default entry is the built Rust binary,
 with the public runtime root in its environment:
 
 ```text
@@ -1805,9 +1730,8 @@ only routing/defaults after confirmation; reset
 keeps a private backup of each existing file. The card offers exact differences without changing your settings, and only announces an update when the shipped preset differs from a known baseline. Automatic setup records that baseline when it creates both routing and defaults from the preset. See [Default preset](docs/configuration.md#default-preset).
 
 See the [configuration guide](docs/configuration.md) for connections,
-routing policy, MCP server setup, and per-model eligibility. Paseo's Cortex
-Settings screen exposes some of this; Cortex's own JSON configuration files
-and project SQLite row remain authoritative either way. Cortex also
+routing policy, MCP server setup, and per-model eligibility. Cortex's own JSON
+configuration files and project SQLite row are authoritative. Cortex also
 discovers project skills under `.agents/skills` (Codex) and, through a
 guarded symlink, `.claude/skills` (Claude Code) — see
 [skill management](docs/features/skill-management/index.md). Sessions that can
@@ -1842,15 +1766,12 @@ name and open the private diagnostic log for that run. Cargo may identify only
 the test executable when a custom harness exits. See
 [desktop package qualification](docs/project/verification.md#in-app-desktop-package-qualification).
 
-Contributing to Cortex itself — running the test suite, the isolated dev
-Paseo environment, and live qualification — is covered separately from this
+Contributing to Cortex itself — running the test suite and live
+qualification — is covered separately from this
 end-user install guide:
 
 - [Verification](docs/project/verification.md) — release-readiness checks and [project release discovery](docs/project/verification.md#discovering-project-release-checks)
 - [Automated test matrix](docs/project/test-matrix.md) — commands and CI
-- [Isolated dev Paseo environment](docs/project/dev-environment.md) — a
-  separate `~/.paseo-dev` daemon and disposable project for plugin
-  development; it never touches a production Paseo install
 - [Conventions](docs/project/conventions.md)
 
 The product is Rust and contains no Python. Use the pinned toolchain (`rust-toolchain.toml`) through `~/.cargo/bin/cargo` under `umask 022`, and these wrappers:
@@ -1860,9 +1781,9 @@ scripts/cortex-xtask.sh check-generated          # contract, instruction and pro
 scripts/cortex-xtask.sh package stamp            # regenerate the content hash after a payload edit
 scripts/cortex-xtask.sh package check            # validate the stamp
 scripts/cortex-xtask.sh check-pins               # reviewed dependency pins
-scripts/cortex-xtask.sh test-fast                # bounded no-paid cargo, Vitest and Paseo suites
+scripts/cortex-xtask.sh test-fast                # bounded no-paid cargo and Vitest suites
 scripts/cortex-xtask.sh test-fast --affected BASE # opt-in: only Rust packages changed since BASE; full suite when unsure
-scripts/cortex-paseo-tools.sh acp-smoke          # no-paid startup smoke
+scripts/cortex-owner-tools.sh acp-smoke          # no-paid startup smoke
 ```
 
 An exact exit-zero rerun of an unproved inline shell can close its original worker-check failure without counting as a pass. Use a direct check command to prove the result. See [check history](docs/features/orchestration/index.md#check-history-and-current-outcome).

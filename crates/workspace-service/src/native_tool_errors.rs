@@ -239,6 +239,7 @@ fn hint(code: &str) -> &'static str {
         "replan_limit_requires_user_input" => "The automatic replan limit for this task is reached. Ask the owner through the question route, or report the blocker.",
         "invalid_replan_operation" => "Use replan_request, scope_request or escalation_request with their advertised fields.",
         "direct_answer_not_allowed" | "answer_not_expected" => "A direct answer is accepted only while planning a request that needs no workers. Submit a plan instead, or wait for the runtime.",
+        "direct_answer_informational_signal_required" => "A direct answer needs informational: true and informational_reason when the request only asks to explain or look something up. If the request asks to change, build or fix anything, submit a plan instead.",
         "owner_close_decision_already_recorded" => "The owner already decided whether to close this task. Use the recorded decision and continue the allowed completion flow.",
         "synthesis_not_expected" => "No synthesis is expected in the current task state; end the turn and wait for the runtime.",
         "synthesis_text_required" => "Supply non-empty text.",
@@ -586,6 +587,21 @@ pub(crate) fn core_detail(error: &CoreError) -> Option<Value> {
         CoreError::IndirectRequiredReport { node, entry } => json!({
             "code":code,"field":format!("plan.tasks[{node}].required_reports[{entry}].from_node"),
             "hint":"The referenced node must appear in this task's direct dependencies. Add it there or reference a report from a direct dependency."
+        }),
+        CoreError::PlanContextLimit {
+            node,
+            field,
+            limit,
+            actual,
+        } => json!({
+            "code":code,"field":format!("plan.tasks[{node}].{field}"),"limit":limit,"actual":actual,
+            "limits":{"files":cortex_core::plan_context::MAX_FILES,"facts":cortex_core::plan_context::MAX_FACTS,
+                "decisions":cortex_core::plan_context::MAX_DECISIONS,"avoid":cortex_core::plan_context::MAX_AVOID,
+                "path_chars":cortex_core::plan_context::MAX_PATH,"lines_chars":cortex_core::plan_context::MAX_LINES,
+                "why_chars":cortex_core::plan_context::MAX_WHY,"fact_chars":cortex_core::plan_context::MAX_FACT,
+                "decision_chars":cortex_core::plan_context::MAX_DECISION,"avoid_chars":cortex_core::plan_context::MAX_AVOID_ITEM,
+                "total_chars":cortex_core::plan_context::MAX_TOTAL},
+            "hint":"Shorten the node context to the listed limits; keep the most decision-relevant findings. Put long material in a report the node reads instead."
         }),
         CoreError::PlanOutcomeLimit {
             existing,

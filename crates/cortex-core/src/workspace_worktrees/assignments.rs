@@ -9,6 +9,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "assignments/cleanup.rs"]
+pub mod cleanup;
 #[path = "assignments/disposition.rs"]
 pub(crate) mod disposition;
 pub use disposition::consultation;
@@ -2802,6 +2804,16 @@ pub fn pending_disposition(db: &Connection, task: &str) -> CoreResult<bool> {
 
 /// Recheck process-exit evidence and custody for every completed checkout.
 pub fn integrate_ready(store: &Store, task: &str, owner: &ownership::OwnerEpoch) -> CoreResult<()> {
+    let result = integrate_ready_inner(store, task, owner);
+    // A transferred copy has no later consumer: review and verification read the
+    // destination. Removal is best effort and is retried by the reconciler.
+    if let Err(error) = cleanup::remove_integrated(store, task) {
+        eprintln!("cortex: integrated worker checkout cleanup deferred ({})", error.code());
+    }
+    result
+}
+
+fn integrate_ready_inner(store: &Store, task: &str, owner: &ownership::OwnerEpoch) -> CoreResult<()> {
     let (active, plan_settlement) = store.read(|db| {
         ownership::check_tx(db, task, owner)?;
         let (state, _) = crate::lifecycle::domain::task_tx(db, task)?;
@@ -2977,6 +2989,7 @@ pub fn integrate_ready(store: &Store, task: &str, owner: &ownership::OwnerEpoch)
 mod tests {
     use super::*;
     include!("assignments/android_recovery_tests.rs");
+    include!("assignments/cleanup_tests.rs");
     include!("assignments/required_disposition_tests.rs");
     include!("assignments/reproducible_output_tests.rs");
     use crate::{lifecycle::TaskMachine, OpenMode, ProjectKey, StoreChannel};
@@ -3457,13 +3470,12 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(fs::read_to_string(&source).unwrap(), worker_version);
+        // The integrated copy is removed; only the destination and the owner's
+        // preserved version remain.
+        assert!(!source.exists());
         assert_eq!(fs::read_to_string(&target).unwrap(), worker_version);
         assert_eq!(fs::read_to_string(&preserved).unwrap(), prior_version);
-        assert_eq!(
-            fs::read_to_string(prior.path().join("alpha.txt")).unwrap(),
-            prior_version
-        );
+        assert!(!prior.path().exists(), "the integrated earlier copy is removed");
     }
 
     #[test]
@@ -6248,10 +6260,7 @@ mod tests {
             fs::read_to_string(root.join("beta.txt")).unwrap(),
             "second worker's independent edit\n"
         );
-        assert_eq!(
-            fs::read_to_string(b.path().join("alpha.txt")).unwrap(),
-            "second worker\n"
-        );
+        assert!(!b.path().exists(), "the integrated copy is removed");
         assert!(checkout::integration::clean_target_index(root).unwrap());
         assert!(!store.read(|db| unsettled(db, "fixture")).unwrap());
         let actual = ["alpha.txt", "beta.txt"]

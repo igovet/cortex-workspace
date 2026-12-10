@@ -359,8 +359,14 @@ fn sprint_member_defaults(options: &Value) -> CoreResult<Option<&Value>> {
     // sprint coordinator picked for it): the runtime then resolves the member's model
     // at Start, exactly as for an Auto task.
     let auto = settings.get("coordinator");
+    // The sprint's pinned settings profile (`ProfileRef`) is inherited with the defaults.
+    let profile = settings.get("profile");
     let fields = settings.as_object().map_or(0, |fields| fields.len());
-    if fields != 2 + usize::from(route.is_some()) + usize::from(auto.is_some())
+    if fields
+        != 2 + usize::from(route.is_some())
+            + usize::from(auto.is_some())
+            + usize::from(profile.is_some())
+        || profile.is_some_and(|profile| workspace_protocol::validate("ProfileRef", profile).is_err())
         || route.is_some_and(|route| {
             workspace_protocol::validate("SprintRouteSettings", route).is_err()
         })
@@ -1521,4 +1527,26 @@ pub fn read_report_page(
         "totalCharacters":page.total_characters,"partial":page.next_cursor.is_some(),
         "nextCursor":page.next_cursor}),
     )
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn member_defaults_carry_a_profile_reference_and_refuse_a_malformed_one() {
+        let ok = json!({"sprintMemberDefaults":{"mode":"guarded","language":"auto","profile":{"id":"profile-2","digest":"a".repeat(64)}}});
+        assert!(saved_settings(&ok).unwrap().is_some());
+        let unpinned = json!({"sprintMemberDefaults":{"mode":"guarded","language":"auto","profile":{"id":"profile-2"}}});
+        assert!(saved_settings(&unpinned).unwrap().is_some());
+        let bad = json!({"sprintMemberDefaults":{"mode":"guarded","language":"auto","profile":{"digest":"zz"}}});
+        assert!(saved_settings(&bad).is_err());
+        let extra = json!({"sprintMemberDefaults":{"mode":"guarded","language":"auto","other":1}});
+        assert!(saved_settings(&extra).is_err());
+    }
+    #[test]
+    fn full_task_settings_accept_a_profile_reference() {
+        let settings = json!({"settings":{"model":"m","effort":"","mode":"guarded","language":"auto","profile":{"id":"profile-2"}}});
+        assert!(saved_settings(&settings).unwrap().is_some());
+    }
 }

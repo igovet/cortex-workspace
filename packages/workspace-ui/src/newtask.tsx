@@ -1,10 +1,11 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, useContext } from "solid-js";
 import { Portal } from "solid-js/web";
-import { capabilityOf, effectiveCeiling, FEATURES, machineDefaults, machineEffort, resolveEffort, routingFor, type CommandReceipt, type SprintRunMode, type TaskSettings } from "@cortex/workspace-domain";
+import { capabilityOf, effectiveCeiling, effectiveProfile, FEATURES, machineDefaults, machineEffort, profileForNewWork, resolveEffort, routingFor, type CommandReceipt, type SprintRunMode, type TaskSettings } from "@cortex/workspace-domain";
 import { workingBranchCopy } from "./copy";
 import { createAttachments, createDictation, MessageComposer, RouteBar } from "./composer";
 import { useWs } from "./ctx";
 import { createRequestFeedback, RequestStatus } from "./request-feedback";
+import { ProfileMenu } from "./profile-pick";
 import { FieldEdit } from "./field-edit";
 import { createUnsent, ScreenActive } from "./freshness";
 import { Tile } from "./frame";
@@ -57,6 +58,13 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   // With no choice per task, this is the machine's own, which may arrive after the page opens.
   const settings = () => ws.can(FEATURES.taskRoute) ? chosenRoute() : machineDefaults(ws.machine()).settings;
   const [sprintId, setSprintId] = createSignal<string | null>(props.route.sprint ?? null);
+  // The settings profile: null keeps what is inherited (the sprint's, the project's, else the global default).
+  const [profilePick, setProfilePick] = createSignal<string | null>(null);
+  const inheritedProfile = () => effectiveProfile(ws.machine().config, { project: summary()?.project, sprint: kind() === "task" ? pickedSprint() : null });
+  const withProfile = (): TaskSettings => {
+    const profile = profileForNewWork(ws.machine().config, summary()?.project, kind() === "task" ? pickedSprint() : null, profilePick());
+    return profile ? { ...settings(), profile } : settings();
+  };
   const formId = createUniqueId();
   const targetMenu = `new-target-${formId}`;
   const checkoutGroup = `checkout-${formId}`;
@@ -159,7 +167,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     setSaving(true);
     try {
     if (kind() === "sprint") {
-      const receipt = await request.run({ type: "create_sprint", projectId: s.project.id, description: prepared.text, attachments: prepared.attachments, runMode: runMode(), checkout: checkout() === "worktree" ? { kind: "worktree", shared: scope() === "sprint" } : { kind: "main" }, settings: settings(), targetBranch: target(), taskRoute: "automatic" });
+      const receipt = await request.run({ type: "create_sprint", projectId: s.project.id, description: prepared.text, attachments: prepared.attachments, runMode: runMode(), checkout: checkout() === "worktree" ? { kind: "worktree", shared: scope() === "sprint" } : { kind: "main" }, settings: withProfile(), targetBranch: target(), taskRoute: "automatic" });
       if (!receipt.ok || !receipt.entityId) return;
       // Route and target are recorded before the planning start.
       ws.go({ name: "sprint", machine: s.machine.id, project: s.project.id, sprint: receipt.entityId, tab: "planning" });
@@ -170,7 +178,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     const selectedProjectBranch = branchPickerAvailable() && !noGit() && checkout() === "main" ? openBranch() : "";
     const receipt = await request.run({
       ...(initialTitle ? { draftTitle: initialTitle } : {}),
-      type: "create_task", projectId: s.project.id, description: prepared.text, attachments: prepared.attachments, settings: settings(), sprintId: pickedSprint()?.id,
+      type: "create_task", projectId: s.project.id, description: prepared.text, attachments: prepared.attachments, settings: withProfile(), sprintId: pickedSprint()?.id,
       checkout: checkout() === "main"
         ? { kind: "main", ...(selectedProjectBranch ? { existingBranch: selectedProjectBranch } : {}) }
         : { kind: "worktree", branch: selectedBranch || branch(), path: `worktrees/${slug(title())}-${ws.unique()}`, ...(selectedBranch ? { existingBranch: selectedBranch } : {}) },
@@ -279,6 +287,8 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
       <Show when={kind() === "task" && sprints().length > 0}>
         <button class="pick l-scope" popovertarget="m-new-sprint"><I n="layers" s={14} class="faint" /><span class="trunc">{pickedSprint() ? sprintTitle(pickedSprint()!) : "No sprint"}</span><I n="chevron-down" s={12} /></button>
       </Show>
+      <Show when={summary()}><ProfileMenu toolbar id="m-new-profile" label="Settings profile" config={ws.machine().config} inherited={inheritedProfile()} value={profilePick()} onPick={setProfilePick}
+        disabled={ws.gate(kind() === "sprint" ? "create_sprint" : "create_task")} /></Show>
     </>} end={<Show when={ws.store.mode === "demo"}><span class="cap faint">Defaults come from {ws.machine().name}</span></Show>} />
     <Show when={kind() === "task" && sprints().length > 0}>
       <Pop id="m-new-sprint" class="pop-anchor" align="left" label="Sprint" style={{ width: "260px" }}>
@@ -288,7 +298,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     </Show>
     <Pop id="m-new-project" class="pop-anchor" align="left" label="Project" style={{ width: "260px" }}>
       <div class="mi-h">Project on {ws.machine().name}</div>
-      <For each={projects()}>{s => <MenuItem label={s.project.name} sub={s.offline ? "Offline" : undefined} check={s === summary()} onSelect={() => setPicked(s.project.id)} />}</For>
+      <For each={projects()}>{s => <MenuItem label={s.project.name} sub={s.offline ? "Offline" : undefined} check={s === summary()} onSelect={() => { setPicked(s.project.id); setProfilePick(null); }} />}</For>
     </Pop>
 
     <Show when={kind() === "task" && !ws.demo && ws.can(FEATURES.initialTaskTitle)}>

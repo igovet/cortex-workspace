@@ -408,6 +408,46 @@ pub(super) async fn verify_worktree(
     let command = verifier_command(&sandbox, argv, None)?;
     run_verifier(command, root, argv, cancel, VERIFICATION_DEADLINE).await
 }
+/// An early check with its own persistent Cargo target directory `target`, which is
+/// writable for it and nothing else. A target below the checkout is a write grant of
+/// the checkout; one outside it (the project cache of a linked worktree) is granted
+/// through the cache variable the confinement policy already honors.
+pub(super) async fn verify_early(
+    root: PathBuf,
+    logical: Option<PathBuf>,
+    argv: &[String],
+    target: PathBuf,
+    cancel: tokio::sync::watch::Receiver<bool>,
+) -> CoreResult<Value> {
+    let (r, t) = (root.clone(), target.clone());
+    let sandbox = tokio::task::spawn_blocking(move || {
+        let mut environment = crate::tool_path::environment();
+        let mut writes = Vec::new();
+        let inside = match (t.canonicalize(), r.canonicalize()) {
+            (Ok(t), Ok(r)) => t.starts_with(r),
+            _ => false,
+        };
+        if inside {
+            writes.push(t);
+        } else {
+            environment.insert(
+                crate::native_command_live::policy::EARLY_TARGET_ENV.into(),
+                t.into_os_string(),
+            );
+        }
+        match logical {
+            Some(logical) => {
+                Sandbox::prepare_worktree_with_environment(&r, &logical, &writes, &[], environment)
+            }
+            None => Sandbox::with_environment(&r, Profile::ReadOnly, &writes, &[], false, environment),
+        }
+    })
+    .await
+    .map_err(|_| refused())?
+    .map_err(|_| CoreError::Refused("native_verification_sandbox_unavailable"))?;
+    let command = verifier_command(&sandbox, argv, Some(target))?;
+    run_verifier(command, root, argv, cancel, VERIFICATION_DEADLINE).await
+}
 pub(super) async fn verify_cargo(
     root: PathBuf,
     logical: Option<PathBuf>,
@@ -3099,7 +3139,7 @@ mod tests {
                     "awk 'BEGIN {for (i=0;i<30000;i++) ",
                     "print \"test result: ok. 35 passed; 0 failed; 0 ignored\"}'; ",
                     "head -c 1048577 /dev/zero >&2; ",
-                    "printf '\\ntest-fast: step=28 stage=paseo-display exit=23\\n' >&2; exit 1"
+                    "printf '\\ntest-fast: step=28 stage=ui-display exit=23\\n' >&2; exit 1"
                 )
                 .into(),
             ],
@@ -3117,7 +3157,7 @@ mod tests {
         assert!(r.stderr.iter().all(|byte| *byte == 0));
         assert_eq!(
             r.test_fast_failures,
-            "test-fast: step=28 stage=paseo-display exit=23\n"
+            "test-fast: step=28 stage=ui-display exit=23\n"
         );
     }
 

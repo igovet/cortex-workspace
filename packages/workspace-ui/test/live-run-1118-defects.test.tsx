@@ -146,7 +146,7 @@ describe("a runtime stop question rendered in its task", () => {
       // The label and its consequence are two blocks of one option, in that order.
       expect([...o.children].map(c => c.className)).toEqual(["n", "t", "sub"]);
     }
-    expect(options[0].querySelector(".t .ws-dc-rec")?.textContent).toBe("suggested");
+    expect(options[0].querySelector(".t .ws-dc-rec")?.textContent).toBe("Recommended");
   });
 });
 

@@ -1,10 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://cortex.local/workspace/wire-1.29.schema.json",
+  "$id": "https://cortex.local/workspace/wire-1.31.schema.json",
   "title": "Cortex Workspace wire subset",
   "x-wire-version": {
     "major": 1,
-    "minor": 29
+    "minor": 31
   },
   "x-mapping-version": "1",
   "x-limits": {
@@ -121,6 +121,16 @@
         "adaptiveEscalation": { "type": "boolean" }
       },
       "required": ["mode", "strategy", "adaptiveEscalation"],
+      "additionalProperties": false
+    },
+    "ProfileRef": {
+      "type": "object",
+      "x-description": "The saved settings profile a task or sprint runs under. Without a digest the service pins the profile's current content when it saves the settings; with one it keeps that pinned content.",
+      "properties": {
+        "id": {"type": "string", "minLength": 1, "maxLength": 40},
+        "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "required": ["id"],
       "additionalProperties": false
     },
     "SprintRouteSettings": {
@@ -1108,7 +1118,8 @@
             "mode": {"enum": ["development", "guarded", "auto"]},
             "language": {"enum": ["auto", "en", "ru"]},
             "coordinator": {"$ref": "#/$defs/CoordinatorSettings"},
-            "sprintRoute": {"$ref": "#/$defs/SprintRouteSettings"}
+            "sprintRoute": {"$ref": "#/$defs/SprintRouteSettings"},
+            "profile": {"$ref": "#/$defs/ProfileRef"}
           },
           "required": ["model", "effort", "mode", "language"],
           "additionalProperties": false
@@ -2023,6 +2034,10 @@
         "questionContextSequence": {
           "$ref": "#/$defs/Decimal",
           "x-description": "Exact opening position of the question whose coordinator turn contains this message, when established by recorded evidence."
+        },
+        "throughSequence": {
+          "$ref": "#/$defs/Decimal",
+          "x-description": "history.tail only: this row joins adjacent text fragments of one reply; sequence is the first and this the last."
         },
         "replyClosed": {
           "type": "boolean",

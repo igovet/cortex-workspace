@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, Show, untrack, useContext, type Accessor, type JSX } from "solid-js";
-import type { AttachmentInput, CommandReceipt, Decision, WorkspaceCommand } from "@cortex/workspace-domain";
+import { DESTRUCTIVE_CONFIRMATION, type AttachmentInput, type CommandReceipt, type Decision, type DiscardFacts, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { exceedsTextLimit, MAX_TEXT_CHARACTERS, wireAttachments } from "./attachments";
 import { AttachChips, createAttachments, createDictation, MessageComposer } from "./composer";
 import { questionCopy, workspaceCopy } from "./copy";
@@ -13,13 +13,13 @@ import { clock } from "./selectors";
 import { humanRole } from "./session-model";
 
 /** `optionsOnly`: its options act by themselves (the runtime's stop question, a skill proposal), so an option takes no added words. */
-export type Ask = { id: string; draftBinding?: Decision["draftBinding"]; text: string; description?: string; headline?: string; from: string; language?: "ru" | "en"; at: number | null; unavailable?: string; topic?: string; optionsOnly?: true; options: { label: string; sub?: string; optionId?: string; recommended?: true }[]; answer: { text: string } | null };
+export type Ask = { id: string; draftBinding?: Decision["draftBinding"]; text: string; description?: string; headline?: string; from: string; language?: "ru" | "en"; at: number | null; unavailable?: string; topic?: string; optionsOnly?: true; options: { label: string; sub?: string; optionId?: string; recommended?: true; destructive?: true; discard?: DiscardFacts }[]; answer: { text: string } | null };
 /** The owner's answer to one question, as the form will send it. */
 export type AskAnswer = { ask: Ask; text: string; optionId: string | null; attachments?: AttachmentInput[] };
 
 type Shared = { needs: WorkspaceCommand["type"]; blocked: (ask: Ask) => string | undefined; note: (ask: Ask) => JSX.Element; /** Whose files an answer may tag with `@`. An answer has no `/` commands or skills. */ projectId?: string; draftScope?: readonly (string | null)[] };
 /** What a question's field gives the form: its answer once one is chosen or written, and whether files are still being read. */
-type Field = { answer: (prepare?: boolean) => AskAnswer | null; busy: () => boolean; dictating: () => boolean; clearOnConfirm: () => () => void };
+type Field = { answer: (prepare?: boolean) => AskAnswer | null; busy: () => boolean; dictating: () => boolean; clearOnConfirm: () => () => void; /** Why a chosen answer cannot be sent yet (an irreversible choice not yet confirmed). */ hold?: () => string | undefined };
 
 const keyOf = (o: Ask["options"][number]) => o.optionId ?? o.label;
 const answerKey = (ask: Ask) => JSON.stringify([ask.id, ask.draftBinding?.executionId, ask.draftBinding?.ownerEpoch,
@@ -85,12 +85,15 @@ function Question(props: Shared & { ask: Accessor<Ask>; n: number; of: number; h
   const files = createAttachments(scope), mic = createDictation();
   createEffect(() => { if (off() && mic.on()) mic.stop(); });
   createUnsent(() => !!text().trim() || files.files().length > 0);
+  // An irreversible option is sent only after the owner confirms what it deletes; choosing another option withdraws the confirmation.
+  const [confirmed, setConfirmed] = createSignal<string | null>(null);
   const option = () => ask().options.find(o => keyOf(o) === chosen()) ?? null;
   const write = (value: string) => { setText(value); if (value.trim() && ask().optionsOnly) setChosen(null); };
-  const choose = (key: string | null) => { setChosen(key); if (key !== null && ask().optionsOnly) setText(""); };
+  const choose = (key: string | null) => { setConfirmed(null); setChosen(key); if (key !== null && ask().optionsOnly) setText(""); };
   const answer = (prepare = false): AskAnswer | null => {
     const o = option(), raw = text(), words = raw.trim();
     if (!o && !words) return null;
+    if (o?.destructive) return confirmed() === keyOf(o) ? { ask: ask(), text: `${o.label}\n\n${DESTRUCTIVE_CONFIRMATION}`, attachments: [], optionId: o.optionId ?? null } : null;
     const prefix = o && words ? `${o.label}\n\n` : "";
     const inline = o ? words || o.label : raw;
     const content = prepare
@@ -99,7 +102,7 @@ function Question(props: Shared & { ask: Accessor<Ask>; n: number; of: number; h
     return content ? { ask: ask(), ...content, optionId: o?.optionId ?? null } : null;
   };
   const id = answerKey(untrack(ask));
-  props.register(id, { answer, busy: files.busy, dictating: mic.on, clearOnConfirm: () => {
+  props.register(id, { answer, hold: () => { const o = option(); return o?.destructive && confirmed() !== keyOf(o) ? copy().discardHold : undefined; }, busy: files.busy, dictating: mic.on, clearOnConfirm: () => {
     const draft = local.snapshot(), clearSubmitted = files.clearSubmitted();
     return () => { draft?.confirm(); clearSubmitted(); };
   } });
@@ -151,6 +154,14 @@ function Question(props: Shared & { ask: Accessor<Ask>; n: number; of: number; h
         </Show>;
       }}</Keyed>
     </div>
+    <Show when={option()?.destructive ? option() : undefined}>{o => <div class="dc-discard cap st-warn ws-dc-note" role="alert" data-discard-confirmation>
+      <div class="w500">{copy().discardHeading}</div>
+      <div>{copy().discardSummary(o().discard?.fileCount ?? 0, o().discard?.bytes ?? 0, o().discard?.commits ?? 0)}</div>
+      <ul class="dc-discard-files"><For each={o().discard?.files ?? []}>{file => <li>{file}</li>}</For></ul>
+      <Show when={(o().discard?.fileCount ?? 0) > (o().discard?.files.length ?? 0)}><div>{copy().discardMore((o().discard?.fileCount ?? 0) - (o().discard?.files.length ?? 0))}</div></Show>
+      <Show when={o().discard?.savePatch}><div>{copy().discardPatch}</div></Show>
+      <label><input type="checkbox" checked={confirmed() === keyOf(o())} disabled={!!off()} onChange={e => setConfirmed(e.currentTarget.checked ? keyOf(o()) : null)} /> {copy().discardConfirm}</label>
+    </div>}</Show>
     {/* The answer box writes the answer only: the task's model and effort were chosen for its session and an answer cannot change them. */}
     <MessageComposer questionTools class="dc-answer" label={copy().answerLabel(many() ? props.n : undefined)} placeholder={ask().options.length && !ask().optionsOnly ? copy().optionalWords : ask().options.length ? copy().own(!!props.projectId) : copy().write(!!props.projectId)} text={text()} onText={write} files={files} mic={mic}
       suggest={props.projectId ? { projectId: props.projectId } : undefined}
@@ -211,6 +222,8 @@ export function QuestionForm(props: Shared & { asks: Ask[]; waiting: (ask: Ask) 
     if (sending()) return copy().sending(many());
     if (open().some(a => fields()[answerKey(a)]?.dictating())) return copy().finishDictation;
     if (open().some(a => fields()[answerKey(a)]?.busy())) return copy().attachments;
+    const held = open().map(a => fields()[answerKey(a)]?.hold?.()).find(Boolean);
+    if (held) return held;
     if (ready() < open().length) return many() ? copy().incomplete(ready(), open().length) : copy().choose;
     return undefined;
   };

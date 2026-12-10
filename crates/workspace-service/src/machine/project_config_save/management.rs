@@ -1,5 +1,5 @@
 //! Management-API writers (`cortex_runtime.configuration.management`) for the
-//! Rust Paseo settings route: routing, MCP servers and the project ceiling.
+//! native settings route: routing, MCP servers and the project ceiling.
 //! Inputs and refusals keep the management shapes (`field`, `errors`,
 //! `current_revision`); files are written with the same lock, bytes and modes.
 use super::{routing::view::Ordered, user_defaults::ceiling_patch, validation::Errors, *};

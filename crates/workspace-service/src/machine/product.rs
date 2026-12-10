@@ -242,6 +242,27 @@ mod tests {
     }
 
     #[test]
+    fn a_project_chooses_a_profile_or_follows_the_global_default() {
+        use std::os::unix::fs::DirBuilderExt;
+        let state = std::env::temp_dir().join(format!("cw-project-profile-{}", settings::unique()));
+        std::fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+        assert_eq!(project_profile(&state, "p"), None, "a new project follows the global default");
+        let set = |profile: Value| sprint(&state, "p", &json!({"action":"project_profile","profile":profile}), None);
+        assert_eq!(set(json!("profile-2")).unwrap(), json!({"profile":"profile-2"}));
+        assert_eq!(project_profile(&state, "p").as_deref(), Some("profile-2"));
+        assert_eq!(project_profile(&state, "other"), None, "another project is unaffected");
+        assert_eq!(set(json!("../x")).unwrap_err().code, "invalid_profile");
+        assert_eq!(set(json!(7)).unwrap_err().code, "invalid_profile");
+        assert_eq!(project_profile(&state, "p").as_deref(), Some("profile-2"), "a refused choice changes nothing");
+        set(Value::Null).unwrap();
+        assert_eq!(project_profile(&state, "p"), None);
+        let made = sprint(&state, "p", &json!({"action":"create","description":"S","settings":{
+            "model":"m","effort":"","mode":"guarded","language":"auto","profile":{"id":"profile-3","digest":"a".repeat(64)}}}), None).unwrap();
+        assert_eq!(sprint_profile(&state, "p", made["sprintId"].as_str().unwrap())["id"], "profile-3");
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
     fn sprint_run_modes_validate_create_and_patch_before_persisting() {
         use std::os::unix::fs::DirBuilderExt;
         let state = std::env::temp_dir().join(format!("cw-sprint-enum-{}", settings::unique()));
@@ -1614,10 +1635,61 @@ fn retire_planner(product: &mut Value, task: &str) -> Result<()> {
     Ok(())
 }
 
+/// The project's own settings profile (`None`: it follows the global default profile). Read
+/// without a lock: the value is only a default for the next task or sprint, never a gate.
+pub(crate) fn project_profile(state: &Path, project: &str) -> Option<String> {
+    product(state, project)
+        .ok()?
+        .get("profile")?
+        .as_str()
+        .map(str::to_owned)
+}
+/// The pinned profile reference of a sprint's settings (`Null` when it follows the machine files).
+pub(crate) fn sprint_profile(state: &Path, project: &str, sprint: &str) -> Value {
+    product(state, project)
+        .ok()
+        .and_then(|p| {
+            p["sprints"]
+                .as_array()?
+                .iter()
+                .find(|s| s["id"] == sprint)
+                .map(|s| s["settings"]["profile"].clone())
+        })
+        .unwrap_or(Value::Null)
+}
+/// Choose the project's profile: a profile id, or null to follow the global default.
+fn set_project_profile(state: &Path, project: &str, p: &Value) -> Result<Value> {
+    let chosen = match &p["profile"] {
+        Value::Null => None,
+        Value::String(id)
+            if !id.is_empty()
+                && id.len() <= 40
+                && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
+        {
+            Some(id.clone())
+        }
+        _ => return Err(refuse("invalid_profile", "Choose a saved profile, or follow the global default.")),
+    };
+    let mut product = product(state, project)?;
+    let before = files::held(&product);
+    match &chosen {
+        Some(id) => product["profile"] = json!(id),
+        None => {
+            product.as_object_mut().map(|o| o.remove("profile"));
+        }
+    }
+    persist(state, project, &mut product, &before)?;
+    Ok(json!({"profile": chosen}))
+}
+
 pub fn sprint(state: &Path, project: &str, p: &Value, root: Option<&Path>) -> Result<Value> {
     let _lock = Lock::new(state, "machine.lock")?;
     let mut product = product(state, project)?;
     let action = string(p, "action")?;
+    if action == "project_profile" {
+        drop(product);
+        return set_project_profile(state, project, p);
+    }
     if action == "close" {
         return close_sprint(state, project, p, root, &mut product, &_lock);
     }

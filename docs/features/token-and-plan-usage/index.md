@@ -2,7 +2,6 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
-
 Cortex attempts one immutable `usage_records` insert per successfully sent,
 task-bound engine ACP `session/prompt` frame. Coordinator and worker prompts,
 continuations, and real retries are separate calls. Each row is tied to the
@@ -18,9 +17,9 @@ total uses `totalTokens` when reported, otherwise it adds the reported input,
 output, cache-read and cache-write counters. Reasoning tokens are not added
 again. A known subtotal does not establish total consumption or cost.
 
-The Paseo plugin displays per-worker context occupancy (labelled **Context**) and token counts on worker cards. Without a valid context snapshot it says **Context unavailable**, independently of token totals. OpenCode workers instead explain **Context unknown until turn end**: the inspected OpenCode 2.2.0 adapter reports context only when the prompt finishes and its provider-error path skips that update. The explanation remains after an error without a snapshot; real context replaces it with the normal meter. Missing context is never zero or inferred from cumulative tokens.
+Without a valid context snapshot it says **Context unavailable**, independently of token totals. OpenCode workers instead explain **Context unknown until turn end**: the inspected OpenCode 2.2.0 adapter reports context only when the prompt finishes and its provider-error path skips that update. The explanation remains after an error without a snapshot; real context replaces it with the normal meter. Missing context is never zero or inferred from cumulative tokens.
 
-The custom worker card and worker page also display **plan usage N% (at route selection)** from the retained routing decision, not live provider subscription windows. Unknown selection usage stays explicit; for OpenCode the text explains that provider plan usage is not reported to Cortex and suggests checking the provider's account usage page. No quota reader, credential access or network request is added by this display. Paseo's native provider schema exposes context and token counts but no plan-quota field or API for replacing the host's native Context window indicator. Source: `integrations/paseo/client/usage-meter.tsx`, `client/worker-display.ts` and `server/worker-history.ts` under the same plugin directory.
+The custom worker card and worker page also display **plan usage N% (at route selection)** from the retained routing decision, not live provider subscription windows. Unknown selection usage stays explicit; for OpenCode the text explains that provider plan usage is not reported to Cortex and suggests checking the provider's account usage page. No quota reader, credential access or network request is added by this display. Source:
 
 ## Coverage and interrupted turns
 
@@ -32,17 +31,7 @@ and no stop reason. A refused prompt with a valid final report still contributes
 only one call. A worker can publish an accepted result before its adapter's final
 response; losing the response records an unknown prompt, not a failed result.
 
-Usage recording is best effort on a separate store transaction. An accounting
-error logs a sanitized diagnostic and may leave a missing row; it does not
-change settlement, re-dispatch a prompt, or roll back an accepted result.
-The Rust driver adds no post-result settlement wait. Its existing active-worker
-revocation loop polls every second, allows 10 seconds after first observing
-revocation before requesting cancellation, then waits up to 25 seconds for the
-prompt to end. Neither this accounting nor a missing response changes those
-bounds, capacity release, or completion. Historical rows are not rewritten or
-backfilled. Paseo's older reader still recognizes legacy non-failed
-`released_after_result` rows; new interrupted prompts are not assigned that
-legacy marker.
+Usage recording is best effort on a separate store transaction. An accounting error logs a sanitized diagnostic and may leave a missing row; it does not change settlement, re-dispatch a prompt, or roll back an accepted result. The Rust driver adds no post-result settlement wait. Its existing active-worker revocation loop polls every second, allows 10 seconds after first observing revocation before requesting cancellation, then waits up to 25 seconds for the prompt to end. Neither this accounting nor a missing response changes those bounds, capacity release, or completion. Historical rows are not rewritten or backfilled.
 
 ## Adapter token semantics
 
@@ -84,8 +73,7 @@ Settings carry each Claude weekly window by itself (`windows`: name, used percen
 
 The default (no-paid) suite never runs a real CLI: the parser, cadence, lock and cache rules are tested with fixture outputs and fake runners (`crates/workspace-service/tests/usage_refresh.rs`).
 
-The automated tests verify per-call aggregation, cache-inclusive fallback totals, and unknown-call disclosure. They do not establish rendered Paseo behavior; that requires an isolated real-client observation.
-
+The automated tests verify per-call aggregation, cache-inclusive fallback totals, and unknown-call disclosure.
 
 ## Codex weekly display
 
@@ -444,3 +432,5 @@ The read runs only for an explicitly configured, enabled provider (a disabled or
 removed provider shows nothing and keeps no cache), at most once a minute per key,
 without a model turn, and feeds the same plan-window observations that routing and
 Auto use for Codex and Claude. See `crates/workspace-service/src/machine/openkodo_usage.rs`.
+
+The OpenKodo usage reader also keeps the response's `plan` name (short plain text, only from an `api_version` 1 response) in its private cache. It is not shown as usage; the service maps it to the plan's published concurrent-request limit as an automatic session-slot limit (see Automatic limits in routing and fallback).

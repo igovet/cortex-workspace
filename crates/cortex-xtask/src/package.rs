@@ -25,7 +25,6 @@ pub const PAYLOAD_ENTRIES: &[&str] = &[
     "policy",
     "scripts/expect-failure.sh",
     "report-templates",
-    "integrations",
     "package-identity.json",
     "pinned-dependencies.json",
     "profiles.json",
@@ -47,23 +46,6 @@ const PAYLOAD_EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
     "out",
     "target",
-];
-const PASEO_EXCLUDED_DIRS: &[&str] = &[
-    ".cache",
-    ".git",
-    ".next",
-    ".tmp",
-    ".turbo",
-    "__pycache__",
-    "build",
-    "cache",
-    "coverage",
-    "dist",
-    "node_modules",
-    "out",
-    "target",
-    "temp",
-    "tmp",
 ];
 const UNSAFE_PARTS: &[&str] = &[".git", "tests", "prototypes", "node_modules"];
 
@@ -193,45 +175,9 @@ pub fn payload_digest(root: &Path) -> Res<String> {
     Ok(crate::contract::hex(&digest.finalize()))
 }
 
-pub fn paseo_payload_digest(root: &Path) -> Res<String> {
-    let mut files: Vec<(String, PathBuf)> = walk_files(root, PASEO_EXCLUDED_DIRS)?
-        .into_iter()
-        .map(|p| (rel(root, &p), p))
-        .collect();
-    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    let mut digest = Sha256::new();
-    for (relative, path) in files {
-        if path.file_name().and_then(|n| n.to_str()) == Some("plugin-integrity.json") {
-            continue;
-        }
-        let body = read_bytes(&path)?;
-        digest.update((relative.len() as u64).to_be_bytes());
-        digest.update(relative.as_bytes());
-        digest.update((body.len() as u64).to_be_bytes());
-        digest.update(&body);
-    }
-    Ok(crate::contract::hex(&digest.finalize()))
-}
-
-fn stamp_paseo_plugin(root: &Path) -> Res<()> {
-    let plugin = root.join("integrations/paseo");
-    if !plugin.is_dir() {
-        return Ok(());
-    }
-    let digest = paseo_payload_digest(&plugin)?;
-    let mut value = Value::obj();
-    value.set("algorithm", Value::str("sha256"));
-    value.set("payload_sha256", Value::str(digest));
-    write_text(
-        &plugin.join("plugin-integrity.json"),
-        &pretty_ascii(&value)?,
-    )
-}
-
 pub fn stamp(root: &Path) -> Res<String> {
     let path = root.join("package-identity.json");
     let mut value = parse(&read_text(&path)?)?;
-    stamp_paseo_plugin(root)?;
     let version = format!("{BASE}+sha256.{}", &payload_digest(root)?[..16]);
     value.set("version", Value::str(version.clone()));
     write_text(&path, &pretty_ascii(&value)?)?;
@@ -246,19 +192,6 @@ pub fn validate(root: &Path) -> Res<String> {
         || identity.get("version").and_then(Value::as_str) != Some(expected.as_str())
     {
         return Err("invalid package identity or stale cache stamp".into());
-    }
-    let paseo = root.join("integrations/paseo");
-    if paseo.is_dir() {
-        let integrity = paseo.join("plugin-integrity.json");
-        if !integrity.is_file() {
-            return Err("missing Paseo plugin integrity stamp".into());
-        }
-        let value = parse(&read_text(&integrity)?)?;
-        if value.get("payload_sha256").and_then(Value::as_str)
-            != Some(paseo_payload_digest(&paseo)?.as_str())
-        {
-            return Err("stale Paseo plugin integrity stamp".into());
-        }
     }
     let catalogue = parse(&read_text(&root.join("profiles.json"))?)?;
     let profile_list = catalogue

@@ -4,6 +4,7 @@ export { DomainError, entity, machineFor, nonempty, projectFor, requireFact } fr
 export * from "./catalog";
 export * from "./config";
 export * from "./profile-changes";
+export * from "./profile-scope";
 export * from "./mcp";
 export * from "./routing-rules";
 export * from "./invariants";

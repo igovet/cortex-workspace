@@ -538,3 +538,28 @@ fn keyring_catalog_refresh_reports_unobserved_keyring_without_any_provider() {
     assert!(!folder.join(".gitignore").exists());
     assert_eq!(fs::read_to_string(f.path()).unwrap(), content);
 }
+
+#[test]
+fn a_profile_named_by_a_project_cannot_be_deleted() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.config.state_dir.join("product")).unwrap();
+    fs::write(
+        f.config.state_dir.join("product/p_b.json"),
+        br#"{"profile":"fast"}"#,
+    )
+    .unwrap();
+    fs::write(
+        f.config.state_dir.join("product/p_a.json"),
+        br#"{"profile":"fast"}"#,
+    )
+    .unwrap();
+    fs::write(f.config.state_dir.join("product/p_c.json"), br#"{"profile":"other"}"#).unwrap();
+    let refused = management_profile(&f.config, &json!({"verb":"delete","name":"fast"}))
+        .unwrap_err();
+    assert_eq!(refused.code, "profile_in_use");
+    assert_eq!(refused.detail.unwrap()["projects"], json!(["p_a", "p_b"]));
+    // A profile no project names reaches the ordinary delete path (and its own refusals).
+    let other = management_profile(&f.config, &json!({"verb":"delete","name":"unused"}))
+        .unwrap_err();
+    assert_ne!(other.code, "profile_in_use");
+}

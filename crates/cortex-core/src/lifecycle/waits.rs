@@ -13,6 +13,7 @@ mod external_job;
 pub(crate) mod legacy_mediation;
 pub mod mediation;
 pub mod question_consultation;
+pub mod technical_timeout;
 pub use command::{
     check_command_lease_tx, command_wait_history, has_settled_command, refresh_command_tx,
     request_command_tx,
@@ -1348,7 +1349,7 @@ pub fn answer_selected_tx(
             .filter_map(option_suffix)
             .min_by_key(|suffix| suffix.len())
         {
-            // ACP/Paseo can return a choice as text. Only the owner's added
+            // An ACP client can return a choice as text. Only the owner's added
             // comment can carry a steering directive on a worker-authored choice.
             lift_text = suffix.trim_start();
         }

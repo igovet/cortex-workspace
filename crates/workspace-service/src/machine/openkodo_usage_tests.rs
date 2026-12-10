@@ -325,3 +325,29 @@ async fn openkodo_transport_sends_only_one_authenticated_get_and_never_redirects
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn the_observed_plan_name_is_kept_for_the_concurrency_limit() {
+    let f = Fixture::new();
+    f.config(&json!({"providers":{"openkodo":definition("https://api.openkodo.ai/v1", KEY)}}));
+    let env = RouteEnvironment {
+        home: f.0.clone(),
+        config: f.0.join("config"),
+        state: f.0.join("state"),
+        routing_override: None,
+    };
+    private_directory(&env.state, true).unwrap();
+    assert_eq!(plan(&env, "openkodo"), None, "nothing observed yet");
+    let providers = f.providers();
+    let mut with_plan = response(10.0);
+    with_plan["plan"] = json!("Go");
+    refresh_with(&env.state, providers[0].target().unwrap(), || Some(AT), || {
+        Observed::Windows(with_plan)
+    })
+    .unwrap();
+    assert_eq!(plan(&env, "openkodo").as_deref(), Some("Go"));
+    assert_eq!(plan(&env, "other"), None);
+    // Odd text is not kept.
+    assert_eq!(plan_name(&json!({"api_version":1,"plan":"Go\nrm -rf"})), None);
+    assert_eq!(plan_name(&json!({"api_version":2,"plan":"Go"})), None);
+}

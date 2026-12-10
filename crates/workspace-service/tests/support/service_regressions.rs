@@ -721,7 +721,7 @@ pub(super) async fn peer() {
                             "options":options}}})
                 } else if matches!(scenario.as_str(), NO_PROGRESS | CORRECTION) {
                     json!({"name":"answer_submit","arguments":{"request_key":"new-evidence-answer",
-                        "text":"The disposable measurement was received."}})
+                        "text":"The disposable measurement was received.","informational":true,"informational_reason":"fixture"}})
                 } else if scenario == VERIFY {
                     let context = prompt
                         .as_array()
@@ -743,7 +743,7 @@ pub(super) async fn peer() {
                         });
                     if body.contains("Accept corrected check") && context["state"] != "RECONCILING"
                     {
-                        json!({"name":"answer_submit","arguments":{"request_key":"finish","text":"Corrected check passed."}})
+                        json!({"name":"answer_submit","arguments":{"request_key":"finish","text":"Corrected check passed.","informational":true,"informational_reason":"fixture"}})
                     } else if context["state"] == "RECONCILING" {
                         json!({"name":"user_question_request","arguments":{"request_key":"acknowledge","question":"Use the corrected check?","recommended":1,"options":["Accept corrected check","Keep original"]}})
                     } else if failed {
@@ -759,7 +759,7 @@ pub(super) async fn peer() {
                             {"key":"examples","title":"Document examples","description":"Write examples in plain English.","dependsOn":[]}
                         ]}})
                     } else {
-                        json!({"name":"answer_submit","arguments":{"request_key":"finish","text":"Owner answers received."}})
+                        json!({"name":"answer_submit","arguments":{"request_key":"finish","text":"Owner answers received.","informational":true,"informational_reason":"fixture"}})
                     }
                 } else {
                     question()

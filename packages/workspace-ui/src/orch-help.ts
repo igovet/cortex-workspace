@@ -1,5 +1,5 @@
 /**
- * Help for the orchestration settings, ported from the Paseo settings screen with its stale items corrected: what each field does and a
+ * Help for the orchestration settings, ported from the reference settings screen with its stale items corrected: what each field does and a
  * recommendation. Shown under a single field, or as one block for a group of
  * similar fields (rows, per-model controls). Static text only: no model id is
  * named here, every model comes from the owner's settings and engine catalogs.
@@ -18,6 +18,7 @@ export const HELP = {
   section: "Which group of settings to show. Profiles stay visible above every section.",
 
   // --- profiles -------------------------------------------------------------
+  profilesProjects: "The active profile is the global default. A project follows it unless you pick another profile here. Tasks and sprints use their project's profile unless you choose one when you create them; a sprint gives its profile to the tasks created from it. An explicit profile is pinned when the task or sprint is saved, so editing the profile later never changes work that has started. Use Re-apply on the task or sprint to take the profile's current settings.",
   profilesIntro: "A profile is a saved snapshot of user defaults, user routing (including engine and model switches), MCP usage policy and connection session limits. Save a section first; then save the applied settings into a profile. Project settings, credentials and MCP launch commands are never stored. Activating a profile rewrites those settings and discards unsaved form edits.",
   currentProfile: helpBlock(
     "Choose which saved profile is active.",

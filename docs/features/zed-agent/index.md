@@ -58,24 +58,24 @@ Every other key in the file, and any other entry already inside
 
 ```sh
 # Print the exact entry to add (no file touched):
-scripts/cortex-paseo-tools.sh print-client-recipes
+scripts/cortex-owner-tools.sh print-client-recipes
 
 # Preview against a real settings file (still no write): prints only the
 # Cortex entry itself plus a one-line summary ("would add"/"would replace"/
 # "already identical") -- never a full-file diff, so no other agent's
 # value (including anything secret-looking) is ever echoed:
-scripts/cortex-paseo-tools.sh print-client-recipes --settings ~/.config/zed/settings.json
+scripts/cortex-owner-tools.sh print-client-recipes --settings ~/.config/zed/settings.json
 
 # Actually write it (explicit consent required; a timestamped backup is
 # written first; the write is atomic; the file mode is preserved; every
 # other key/entry is preserved):
-scripts/cortex-paseo-tools.sh print-client-recipes \
+scripts/cortex-owner-tools.sh print-client-recipes \
   --settings ~/.config/zed/settings.json \
   --apply --i-consent-to-write
 
 # If a *different* "Cortex" entry already exists, --apply refuses unless
 # --replace is also given:
-scripts/cortex-paseo-tools.sh print-client-recipes \
+scripts/cortex-owner-tools.sh print-client-recipes \
   --settings ~/.config/zed/settings.json \
   --apply --i-consent-to-write --replace
 ```

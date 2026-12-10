@@ -51,6 +51,13 @@ pub enum CoreError {
     },
     #[error("invalid_required_reports")]
     IndirectRequiredReport { node: usize, entry: usize },
+    #[error("invalid_plan_context")]
+    PlanContextLimit {
+        node: usize,
+        field: String,
+        limit: usize,
+        actual: usize,
+    },
     #[error("plan_outcome_limit")]
     PlanOutcomeLimit {
         existing: usize,
@@ -89,6 +96,7 @@ impl CoreError {
             Self::CompletionRevisionDrift(_) => "completion_project_revision_changed",
             Self::QuestionState { .. } => "question_state",
             Self::IndirectRequiredReport { .. } => "invalid_required_reports",
+            Self::PlanContextLimit { .. } => "invalid_plan_context",
             Self::PlanOutcomeLimit { .. } => "plan_outcome_limit",
             Self::SynthesisCheckNames { code, .. } => code,
             Self::PromptOutcomeUnknown(_) => "native_turn_outcome_unknown",

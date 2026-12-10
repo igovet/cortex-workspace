@@ -335,3 +335,25 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
 .sprint-dock-board > .lnk { align-self: start; margin: 8px 12px; }
 .sprint-dock-board .board-wrap { flex: 1; min-height: 0; }
 .ws-app:is([data-shell="phone"], [data-compact-web]) .sp-body > .work-dock { width: 90%; }
+
+/* Where the time went (Work details): a stacked bar and its legend; colours are the existing state tokens. */
+.ws-time { display: grid; gap: 8px; }
+.ws-time-bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--limit-track); gap: 1px; }
+.ws-time-seg { min-width: 2px; flex-basis: 0; }
+.ws-time-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: var(--t-cap); line-height: 18px; }
+.ws-time-list li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.ws-time-label { color: var(--fg-2); min-width: 0; overflow-wrap: anywhere; }
+.ws-time-val { text-align: end; color: var(--fg); }
+.ws-time-key { width: 10px; height: 10px; border-radius: 2px; }
+.ws-time-coordinator { background: var(--accent); }
+.ws-time-worker { background: var(--run); }
+.ws-time-reviewer { background: var(--merged); }
+.ws-time-verification { background: var(--ok); opacity: .6; }
+.ws-time-owner_wait { background: var(--warn); }
+.ws-time-paused_owner { background: var(--fg-3); }
+.ws-time-paused_service { background: var(--fg-3); opacity: .6; }
+.ws-time-paused_unattributed { background: var(--line-strong); }
+.ws-time-capacity { background: var(--warn); opacity: .55; }
+.ws-time-file_conflict { background: var(--warn); opacity: .35; }
+.ws-time-redo { background: var(--danger); }
+.ws-time-idle { background: var(--idle); opacity: .45; }

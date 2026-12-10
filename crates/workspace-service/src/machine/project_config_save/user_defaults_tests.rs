@@ -251,3 +251,28 @@ fn user_defaults_concurrent_writers_use_one_revision_and_preserve_workspace() {
         r#"{"checkout": "main", "mode": "guarded"}"#
     );
 }
+#[test]
+fn technical_question_timeout_is_saved_read_back_and_cleared_without_touching_other_keys() {
+    let f = Fixture::new();
+    let save_with_timeout = |value: Value, token: &str| {
+        save(
+            &f.config,
+            &json!({"surface":"user_defaults","value":value,"tokens":{"user_defaults":token}}),
+        )
+    };
+    let first = save_with_timeout(json!({"technicalQuestionTimeoutMinutes":45}), "absent").unwrap();
+    let saved: Value = serde_json::from_str(&fs::read_to_string(f.workspace()).unwrap()).unwrap();
+    assert_eq!(saved["technical_question_timeout_minutes"], 45);
+    assert_eq!(saved["mode"], "guarded");
+    assert_eq!(crate::native_technical_timeout::configured_minutes(&f.config.state_dir), Some(45));
+    let token = first["revision"].as_str().unwrap().to_owned();
+    for bad in [json!(0), json!(-3), json!(2.5), json!("9"), json!(10081), json!(true)] {
+        let refused = save_with_timeout(json!({"technicalQuestionTimeoutMinutes":bad}), &token).unwrap_err();
+        assert_eq!(refused.code, "invalid_user_defaults");
+        assert_eq!(crate::native_technical_timeout::configured_minutes(&f.config.state_dir), Some(45));
+    }
+    save_with_timeout(json!({"technicalQuestionTimeoutMinutes":null}), &token).unwrap();
+    let cleared: Value = serde_json::from_str(&fs::read_to_string(f.workspace()).unwrap()).unwrap();
+    assert!(cleared.get("technical_question_timeout_minutes").is_none());
+    assert_eq!(crate::native_technical_timeout::configured_minutes(&f.config.state_dir), None);
+}

@@ -484,6 +484,22 @@ impl Before {
     where
         F: std::future::Future<Output = Option<String>> + Send + 'static,
     {
+        Self::start_persisted(launch, root, digest, listing, None)
+    }
+
+    /// `start`, and a complete listing is also written to `persist` as soon as it is
+    /// known, so a command whose observer is lost to a service restart can still be
+    /// given its change record (see [`record_recovered`]).
+    pub(crate) fn start_persisted<F>(
+        launch: Launch,
+        root: PathBuf,
+        digest: F,
+        listing: bool,
+        persist: Option<PathBuf>,
+    ) -> Self
+    where
+        F: std::future::Future<Output = Option<String>> + Send + 'static,
+    {
         Self(tokio::spawn(async move {
             let started = std::time::Instant::now();
             let (digest, listing) = tokio::join!(digest, async {
@@ -504,7 +520,11 @@ impl Before {
                     meta: json!({"before_observation":"none"}),
                 };
             }
+            let root_for_record = root.clone();
             let Some(touched) = launch.touched(root).await else {
+                if let (Some(path), Some(Ok(listed))) = (&persist, &listing) {
+                    persist_before(path, &root_for_record, listed, None).await;
+                }
                 return Observed {
                     digest,
                     listing,
@@ -523,12 +543,16 @@ impl Before {
             if let Some(reason) = touched.structure {
                 meta["before_sweep_reason"] = json!(reason);
             }
+            let listing = match (listing, touched.structure) {
+                (Some(Ok(_)), Some(reason)) => Some(Err(reason)),
+                (listing, _) => listing,
+            };
+            if let (Some(path), Some(Ok(listed))) = (&persist, &listing) {
+                persist_before(path, &root_for_record, listed, Some(&touched)).await;
+            }
             Observed {
                 digest: digest.filter(|_| touched.quiet()),
-                listing: match (listing, touched.structure) {
-                    (Some(Ok(_)), Some(reason)) => Some(Err(reason)),
-                    (listing, _) => listing,
-                },
+                listing,
                 touched: Some(touched),
                 meta,
             }
@@ -545,6 +569,82 @@ impl Before {
             meta: json!({"before_observation":"lost"}),
         })
     }
+}
+
+/// Written next to a command's handle: its complete "before" listing, so that a
+/// command recovered after a service restart can be compared with the checkout as it
+/// is then. Private, replaced atomically; a failed write only means no record.
+async fn persist_before(path: &Path, root: &Path, listed: &BTreeMap<String, u64>, touched: Option<&Touched>) {
+    let body = json!({
+        "version":1,"root":root.to_string_lossy(),"listing":listed,
+        "touched":touched.map(|t| json!({"files":t.files,"dirs":t.dirs,"git":t.git})),
+    })
+    .to_string();
+    let path = path.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let temp = path.with_extension("before.tmp");
+        let _ = std::fs::remove_file(&temp);
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, &path)
+    })
+    .await;
+}
+
+/// The change record of a command whose observer was lost, from the "before" listing
+/// persisted beside its handle and the checkout's listing now. `None` unless the
+/// persisted listing is complete and bound to a checkout that can be listed again, so
+/// the caller keeps the whole-checkout fallback. Everything that differs between the
+/// two listings is attributed to the command, including what another actor changed
+/// meanwhile: the record only ever names more paths than the command changed, never
+/// fewer. It is marked `listing_recovered` and `before_observation: persisted`, which
+/// the stricter proofs that need an observer present for the whole run do not accept.
+pub(crate) async fn record_recovered(sidecar: &Path) -> Option<Value> {
+    let raw = std::fs::read(sidecar).ok()?;
+    if raw.len() > OUTPUT_LIMIT {
+        return None;
+    }
+    let saved: Value = serde_json::from_slice(&raw).ok()?;
+    if saved["version"] != 1 {
+        return None;
+    }
+    let root = PathBuf::from(saved["root"].as_str()?);
+    if !root.is_dir() {
+        return None;
+    }
+    let mut before = BTreeMap::new();
+    for (path, hash) in saved["listing"].as_object()? {
+        before.insert(path.clone(), hash.as_u64()?);
+    }
+    let touched = match saved["touched"].as_object() {
+        None => None,
+        Some(t) => {
+            let set = |key: &str| -> Option<BTreeSet<String>> {
+                t.get(key)?.as_array()?.iter().map(|v| v.as_str().map(str::to_owned)).collect()
+            };
+            Some(Touched {
+                files: set("files")?,
+                dirs: set("dirs")?,
+                git: t.get("git")?.as_bool()?,
+                structure: None,
+            })
+        }
+    };
+    let after = snapshot(root).await;
+    let mut record = record_with(&Ok(before), &after, touched.as_ref());
+    if record["changed_paths_complete"] != true {
+        return Some(record);
+    }
+    record["changed_paths_source"] = json!("listing_recovered");
+    record["before_observation"] = json!("persisted");
+    Some(record)
 }
 
 /// The change record of a command from its listings before launch and after its
@@ -944,6 +1044,45 @@ mod tests {
         assert!(states["src/lib.rs"].starts_with("file:"));
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::remove_dir_all(&plain).unwrap();
+    }
+
+    /// A command whose observer is lost to a restart still gets a complete change
+    /// record when its "before" listing was persisted at its start; without a usable
+    /// sidecar the caller keeps the incomplete, whole-checkout record.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_persisted_before_listing_gives_a_recovered_command_its_change_record() {
+        let root = repository("recovered");
+        let sidecar = root.join("target/debug/cmd.status.before");
+        let launch = Launch::default();
+        let before = Before::start_persisted(
+            launch.clone(),
+            root.clone(),
+            async { None },
+            true,
+            Some(sidecar.clone()),
+        );
+        launch.released();
+        std::fs::write(root.join("src/lib.rs"), "fn b() {}").unwrap();
+        // The observer is lost with the restart: only the sidecar survives.
+        let _ = before.finish().await;
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&sidecar).unwrap().permissions()) & 0o777,
+            0o600
+        );
+        std::fs::write(root.join("created.txt"), "c").unwrap();
+        let record = record_recovered(&sidecar).await.unwrap();
+        assert_eq!(record["changed_paths_complete"], true, "{record}");
+        assert_eq!(record["changed_paths_source"], "listing_recovered");
+        assert!(paths(&record).contains(&"src/lib.rs".to_owned()), "{record}");
+        assert!(paths(&record).contains(&"created.txt".to_owned()), "{record}");
+        assert_eq!(paths(&record).len(), 2, "{record}");
+        // An unusable sidecar is no record at all, never an empty complete one.
+        assert!(record_recovered(&root.join("target/debug/absent.before")).await.is_none());
+        std::fs::write(&sidecar, "{not json").unwrap();
+        assert!(record_recovered(&sidecar).await.is_none());
+        std::fs::write(&sidecar, r#"{"version":2}"#).unwrap();
+        assert!(record_recovered(&sidecar).await.is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Two tasks share a folder: a command writes its files and build output while

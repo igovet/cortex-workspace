@@ -186,6 +186,9 @@ describe("3. the context menu opened by a right press", () => {
 async function openWorkDetails() {
   document.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!.click();
   await settle();
+  // The route lives in the collapsed, deferred "Run details" fold.
+  const fold = [...document.querySelectorAll<HTMLDetailsElement>(".work-fold")].find(el => el.querySelector("summary")?.textContent?.includes("Run details"));
+  if (fold) { fold.open = true; fold.dispatchEvent(new Event("toggle")); await settle(); }
 }
 
 describe("6. the recorded route in Work details", () => {

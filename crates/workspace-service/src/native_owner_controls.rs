@@ -152,16 +152,18 @@ fn validate(r: &Value) -> CoreResult<()> {
         }
         Some("task_settings") => {
             let s = &r["settings"];
-            // Four required keys, plus the optional Auto coordinator mode.
+            // Four required keys, plus the optional Auto coordinator mode and settings profile.
             let coordinator = s.get("coordinator");
+            let profile = s.get("profile");
             if s.as_object().is_none_or(|m| {
-                m.len() != 4 + usize::from(coordinator.is_some())
+                m.len() != 4 + usize::from(coordinator.is_some()) + usize::from(profile.is_some())
                     || m.keys().any(|k| {
-                        !["model", "effort", "mode", "language", "coordinator"]
+                        !["model", "effort", "mode", "language", "coordinator", "profile"]
                             .contains(&k.as_str())
                     })
             }) || coordinator
                 .is_some_and(|c| workspace_protocol::validate("CoordinatorSettings", c).is_err())
+                || profile.is_some_and(|p| workspace_protocol::validate("ProfileRef", p).is_err())
                 || s["model"].as_str().is_none_or(|s| s.len() > 512)
                 || s["effort"].as_str().is_none_or(|s| s.len() > 128)
                 || !matches!(s["language"].as_str(), Some("auto" | "en" | "ru"))
@@ -190,6 +192,10 @@ fn validate(r: &Value) -> CoreResult<()> {
 }
 /// Owner guidance is always framed as guidance, never as authority to expand scope.
 pub(super) fn guidance_prompt(message: &Value) -> String {
+    // A runtime note (an early check failure) is not owner guidance.
+    if message["runtime_note"] == true {
+        return message["text"].as_str().unwrap_or_default().to_owned();
+    }
     format!(
         "Owner guidance (not authority to expand scope): {}",
         message["text"].as_str().unwrap_or_default()
@@ -341,12 +347,17 @@ impl Runtime {
             Ok(bound) => bound,
             Err(receipt) => return Ok(receipt),
         };
+        let mut r = r;
         let (routes, root, settings) = (
             self.routes.clone(),
             self.host.root.clone(),
             r["settings"].clone(),
         );
-        tokio::task::spawn_blocking(move || {
+        // A settings profile named without its pinned content (a new pick, or re-applying
+        // the profile) is pinned now, before the settings are qualified and recorded.
+        r["settings"] = tokio::task::spawn_blocking(move || {
+            let mut settings = settings;
+            routes.pin_profile_settings(&mut settings)?;
             // An Auto task is qualified as Auto: it needs an automatic route, never its
             // manual choice (which is only its fallback and may be stale or unavailable).
             let coordinator = &settings["coordinator"];
@@ -367,10 +378,10 @@ impl Runtime {
                     ),
                     Ok(Some(_))
                 ) {
-                    return Ok(());
+                    return Ok(settings);
                 }
             }
-            routes.task_route(&root, &settings).map(|_| ())
+            routes.task_route(&root, &settings).map(|_| settings)
         })
         .await
         .map_err(|_| CoreError::Refused("native_task_route_unavailable"))??;
@@ -1732,6 +1743,8 @@ impl Runtime {
                 // What the task spent and since when it has made no progress, for the task page (`native_progress`).
                 if !workers_only && product["tasks"][&draft].is_object() {
                     product["tasks"][&draft]["spend"]=crate::notifier::progress::read(db,&task,crate::notifier::progress::now_ms())?.json();
+                    // Where the time went, from the same events (`native_time_breakdown`): bounded and cached per task.
+                    product["tasks"][&draft]["spend"]["timeBreakdown"]=crate::notifier::time_breakdown::read(db,&task,crate::notifier::progress::now_ms())?.json();
                     let (elapsed, running_since, tokens) = crate::machine::coordinator_metrics(db, &task, &usage)?;
                     product["tasks"][&draft]["coordinatorMetrics"] = json!({"elapsedMs":elapsed,"runningSince":running_since,"usage":tokens});
                     // The runtime's own verification commands belong to no worker; the Runtime verification page lists them.

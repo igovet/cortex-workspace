@@ -258,7 +258,9 @@ impl RouteSelection {
     ) -> CoreResult<SessionRoute> {
         let auto = self.settings["coordinator"]["mode"] == "auto";
         if self.escalation.is_object() {
-            if let Ok(route) = routes.pinned_route(root, &self.escalation, None) {
+            if let Ok(route) = crate::native_routes::profile_scope::scoped(&self.settings["profile"], || {
+                routes.pinned_route(root, &self.escalation, None)
+            }) {
                 return Ok(route);
             }
             // The route the runtime moved an Auto task to is gone: the shared
@@ -283,9 +285,10 @@ impl RouteSelection {
             if !crate::native_route_request::resolution_runs(&self.pin["resolution"]) {
                 return Err(CoreError::Refused("auto_route_unavailable"));
             }
-            return routes
-                .pinned_route(root, &self.pin, None)
-                .map_err(|_| CoreError::Refused("native_task_route_unavailable"));
+            return crate::native_routes::profile_scope::scoped(&self.settings["profile"], || {
+                routes.pinned_route(root, &self.pin, None)
+            })
+            .map_err(|_| CoreError::Refused("native_task_route_unavailable"));
         }
         // An Auto task with no resolved route of its own (the classified route could
         // not be pinned: every allowed route is held, unavailable or insufficient)
@@ -308,11 +311,13 @@ impl RouteSelection {
             return Err(CoreError::Refused("auto_route_unavailable"));
         }
         if !own_model && self.pin.is_object() {
-            return routes.pinned_route(
-                root,
-                &self.pin,
-                self.settings["effort"].as_str().filter(|e| !e.is_empty()),
-            );
+            return crate::native_routes::profile_scope::scoped(&self.settings["profile"], || {
+                routes.pinned_route(
+                    root,
+                    &self.pin,
+                    self.settings["effort"].as_str().filter(|e| !e.is_empty()),
+                )
+            });
         }
         if self.settings.is_object() {
             routes.task_route(root, &self.settings)
@@ -452,6 +457,7 @@ impl CorePolicy {
 
         let c = self.credential.clone();
         let expected = channel.clone();
+        let technical_flags = technical.clone();
         let source = (forms.clone(), topics.clone(), key.clone(), technical);
         let (receipt, mediation) = receive(
             self.executor
@@ -670,7 +676,7 @@ impl CorePolicy {
                         forms: &forms,
                         topics: &topics,
                     };
-                    match mediation {
+                    let result = match mediation {
                         Some(Ok((display, display_topics))) => waits::request_mediated_question_tx(
                             db,
                             &current.task,
@@ -698,7 +704,20 @@ impl CorePolicy {
                             source.forms,
                             source.topics,
                         ),
+                    };
+                    // Only a call whose every question is technical, recommended and
+                    // safe qualifies for the owner's technical question timeout.
+                    if result.is_ok() {
+                        waits::technical_timeout::mark_opened_worker_tx(
+                            db,
+                            &current.task,
+                            &c.channel_id,
+                            &key,
+                            &forms,
+                            &technical_flags,
+                        )?;
                     }
+                    result
                 })
                 .map_err(tool_error)?,
         )

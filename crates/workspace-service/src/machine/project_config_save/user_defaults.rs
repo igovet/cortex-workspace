@@ -331,6 +331,27 @@ fn workspace(config: &crate::Config, value: &Value) -> Result<(Option<Vec<u8>>, 
             doc["auto_coordinator"] = json!({"strategy":strategy,"adaptiveEscalation":escalation});
         }
     }
+    // The owner's optional technical question timeout, in whole minutes. Absent or
+    // null turns it off; anything else is refused rather than guessed.
+    match value.get("technicalQuestionTimeoutMinutes") {
+        None | Some(Value::Null) => {
+            doc.as_object_mut()
+                .unwrap()
+                .remove(crate::native_technical_timeout::KEY);
+        }
+        Some(minutes) => {
+            let minutes = minutes.as_u64().filter(|m| {
+                (1..=cortex_core::lifecycle::waits::technical_timeout::MAX_MINUTES).contains(m)
+            });
+            let Some(minutes) = minutes else {
+                return Err(refuse(
+                    "invalid_user_defaults",
+                    "The technical question timeout is a whole number of minutes from 1 to 10080, or empty for off.",
+                ));
+            };
+            doc[crate::native_technical_timeout::KEY] = json!(minutes);
+        }
+    }
     Ok((before, encode(&doc, true)))
 }
 pub(crate) fn save(config: &crate::Config, params: &Value) -> Result<Value> {

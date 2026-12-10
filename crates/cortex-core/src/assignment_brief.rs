@@ -512,6 +512,81 @@ pub fn predecessor_reports(db: &Connection, task: &str, node: &str) -> CoreResul
     Ok(out)
 }
 
+/// Predecessor digests one brief carries, files and limits listed per digest.
+const DIGEST_NODES: usize = 8;
+const DIGEST_FILES: usize = 20;
+const DIGEST_LIMITS: usize = 6;
+const DIGEST_SUMMARY: usize = 1200;
+
+/// Bounded digest of every completed direct predecessor of `node`: what it
+/// reported, which files it changed and what stayed open, with the report to
+/// read on demand. Built from retained runtime records only; a predecessor
+/// that has not completed contributes nothing.
+pub fn predecessor_digest(db: &Connection, task: &str, node: &str) -> CoreResult<Vec<Value>> {
+    let revision: i64 = db.query_row(
+        "SELECT revision FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    let deps: Option<String> = db
+        .query_row(
+            "SELECT dependencies_json FROM runtime_nodes WHERE task_id=? AND revision=? AND node_id=?",
+            (task, revision, node),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let deps: Vec<String> = deps
+        .map(|d| serde_json::from_str(&d))
+        .transpose()?
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for dep in deps.iter().take(DIGEST_NODES) {
+        let row: Option<(String, Option<String>, Option<String>)> = db
+            .query_row(
+                "SELECT role,assignment_ref,result_json FROM runtime_nodes
+                 WHERE task_id=? AND revision=? AND node_id=? AND stage='execution' AND status='completed'",
+                (task, revision, dep),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((role, assignment, Some(result))) = row else {
+            continue;
+        };
+        let result: Value = serde_json::from_str(&result)?;
+        let mut entry = json!({"node":dep,"role":role.trim_start_matches("worker-"),
+            "outcome":result["assignment_outcome"].as_str().unwrap_or("completed")});
+        if let Some(summary) = result["summary"].as_str() {
+            entry["summary"] = bounded(summary, DIGEST_SUMMARY);
+        }
+        if let Some(report) = result["report_ref"].as_str() {
+            entry["report"] = json!({"report_id":report,"read_with":"read_report"});
+        }
+        let changed = assignment
+            .as_deref()
+            .map(|a| crate::lifecycle::reconciliation::outcome_changes(db, task, a))
+            .transpose()?
+            .flatten();
+        entry["changed_files"] = match changed {
+            Some(paths) => json!({"paths":paths.iter().take(DIGEST_FILES).collect::<Vec<_>>(),
+                "total":paths.len(),
+                "line_stats":"not recorded by the runtime; run git diff --stat on these paths when counts matter"}),
+            None => json!({"unavailable":"the runtime could not list this node's changes completely; use its report"}),
+        };
+        let open: Vec<Value> = result["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|c| c["outcome"].as_str().is_some_and(|o| o != "passed"))
+            .take(DIGEST_LIMITS)
+            .map(|c| json!({"name":bounded(c["name"].as_str().unwrap_or_default(), 160),
+                "outcome":c["outcome"],"detail":c["blocker"].as_str().or(c["detail"].as_str()).map(|t| bounded(t, 300))}))
+            .collect();
+        entry["open_limits"] = json!(open);
+        out.push(entry);
+    }
+    Ok(out)
+}
+
 /// Optional reports a review brief lists, newest first; the rest are counted.
 pub const OPTIONAL_REVIEW_REPORTS: usize = 24;
 /// How a reviewer uses the split, carried in its review packet.
@@ -947,6 +1022,19 @@ pub fn extras(
             }) {
                 v["test_first_baseline"] = baseline_guidance();
             }
+        }
+        if let Some(plan) = crate::lifecycle::plan::plan_in_force(db, task)? {
+            if let Some(context) = plan["tasks"]
+                .as_array()
+                .and_then(|tasks| tasks.iter().find(|n| n["id"] == node))
+                .and_then(crate::plan_context::brief)
+            {
+                v["coordinator_context"] = context;
+            }
+        }
+        let digest = predecessor_digest(db, task, node)?;
+        if !digest.is_empty() {
+            v["predecessor_digest"] = json!(digest);
         }
         let reports = predecessor_reports(db, task, node)?;
         if !reports.is_empty() {

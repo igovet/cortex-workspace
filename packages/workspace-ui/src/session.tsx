@@ -9,6 +9,7 @@ import { AttachChips, Composer, TaskAttachments } from "./composer";
 import { questionCopy } from "./copy";
 import { useWs } from "./ctx";
 import { Confirmed, createBodyMark, createTicker, ScreenActive } from "./freshness";
+import { Capped } from "./windowed";
 import { A, closePop, Count, createFollow, I, Keyed, LazyDetails, Modal, Pop, useWantOverview } from "./kit";
 import { ConflictPanel, ReadyPanel } from "./merge";
 import { Answered, QuestionForm, type Ask, type AskAnswer } from "./questions";
@@ -332,17 +333,17 @@ function WorkerPicker(props: { m: SessionModel; now: number; pick: string; onPic
     <Pop lazy id={menu()} class="ws-worker-pop" label="Choose a worker" ref={el => el.addEventListener("toggle", e => { if ((e as ToggleEvent).newState === "open") el.querySelector("[aria-current]")?.scrollIntoView?.({ block: "nearest" }); })}>
       <div class="wp-h"><span>Workers</span><button type="button" class="ib" popovertarget={menu()} popovertargetaction="hide" aria-label="Close workers"><I n="x" s={14} /></button></div>
       <ul class="wp-list" aria-label="Workers">
-        <For each={props.m.workers.map(w => w.id)}>{id => <Show when={props.m.workers.find(w => w.id === id)}>{w => {
+        <Capped each={props.m.workers.map(w => w.id)} keep={id => id === props.pick} noun="workers">{id => <Show when={props.m.workers.find(w => w.id === id)}>{w => {
           const f = () => workerState(w());
           return <Row key={id} icon={f().icon} spin={f().spin} tone={f().tone} title={workerLabel(w())} state={f().label}
             line={briefLine(w().waitsFor ? `Waits for ${w().waitsFor}` : isFinished(w()) ? (w().result?.summary ?? w().goal) : (w().now ?? w().goal))}
             route={ws.route(w().route)} elapsed={duration(elapsedOf(w(), props.now))} brief={w().goal} />;
-        }}</Show>}</For>
-        <For each={[...props.m.archivedDispatches.values()].reverse()}>{row =>
+        }}</Show>}</Capped>
+        <Capped each={[...props.m.archivedDispatches.values()].reverse()} keep={row => row.workerId === props.pick} noun="recorded attempts">{row =>
           <Row key={row.workerId} icon={dispatchFace(row).icon} tone={dispatchFace(row).tone}
             title={row.roleLabel ?? "Worker"} state={dispatchFace(row).label} line={dispatchReason(row)}
             route={ws.route(row.route ?? null)} elapsed={row.at == null ? undefined : clock(row.at)} />}
-        </For>
+        </Capped>
         <Row key={VERIFICATION} icon={verification().icon} spin={verification().spin} tone={verification().tone} title="Runtime verification" state={verification().label} line="Automatic, not a worker" />
       </ul>
     </Pop>
@@ -411,11 +412,11 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
       </Show>
       <Show when={hasWorkers()}>
         <div class="ws-team-list" role="tablist" aria-orientation="vertical" aria-label="Workers">
-          <For each={ids()}>{id => <Show when={worker(id)}>{w => <>
+          <Capped each={ids()} keep={id => id === props.pick} noun="workers">{id => <Show when={worker(id)}>{w => <>
             <WorkerRow w={w()} now={props.now} selected={props.pick === id} onPick={el => pick(id, el)} />
             <Show when={runningCommand(w())}>{c => <div class="wexp"><div class="cmd"><I n="terminal" s={12} class="faint" /><code>{c().text}</code><span class="st st-run"><I n="loader" s={12} class="spin" />Running</span>
               <button class="btn btn-sm" {...ws.needs("stop_command")} onClick={e => { if (!ws.gate("stop_command")) { closePop(e.currentTarget); setStopping({ worker: w(), item: c() }); } }}>Stop…</button></div></div>}</Show>
-          </>}</Show>}</For>
+          </>}</Show>}</Capped>
         </div>
         <div class="ws-team-foot"><A class="lnk" to={routes.workers()} onClick={e => closePop(e.currentTarget)}>Work details</A></div>
       </Show>
@@ -1572,7 +1573,7 @@ export function WorkersList(props: { m: SessionModel; now: number; pick: string;
   // card replaced between press and release swallows the click.
   const Group = (g: { title: string; list: Worker[] }) => <Show when={g.list.length > 0}>
     <div class="wg">{g.title}<Count n={g.list.length} /></div>
-    <For each={g.list.map(w => w.id)}>{id => <WorkerCard w={workersById().get(id)!} now={props.now} to={at(id)} selected={props.pick === id} />}</For>
+    <Capped each={g.list.map(w => w.id)} keep={id => id === props.pick} noun="workers">{id => <WorkerCard w={workersById().get(id)!} now={props.now} to={at(id)} selected={props.pick === id} />}</Capped>
   </Show>;
   // One card by id: it keeps its element while the machine refreshes the worker it shows.
   const Card = (c: { id: string }) => <Show when={workersById().get(c.id)}>{w => <WorkerCard w={w()} now={props.now} to={at(c.id)} selected={props.pick === c.id} />}</Show>;
@@ -1591,7 +1592,7 @@ export function WorkersList(props: { m: SessionModel; now: number; pick: string;
     {/* Finished workers by plan step: the newest attempt of each step, its earlier attempts folded under it. */}
     <Show when={props.m.finished.length > 0}>
       <div class="wg">Finished<Count n={props.m.finished.length} /></div>
-      <For each={[...finished().keys()]}>{id => {
+      <Capped each={[...finished().keys()]} keep={id => id === props.pick || (finished().get(id) ?? []).some(w => w.id === props.pick)} noun="finished workers">{id => {
         const earlier = () => finished().get(id) ?? [];
         const [open, setOpen] = createSignal(false);
         const shown = () => open() || earlier().some(w => w.id === props.pick);
@@ -1603,17 +1604,17 @@ export function WorkersList(props: { m: SessionModel; now: number; pick: string;
             <Show when={shown()}><For each={earlier().map(w => w.id)}>{key => <Card id={key} />}</For></Show>
           </Show>
         </>;
-      }}</For>
+      }}</Capped>
     </Show>
     <Show when={props.m.archivedDispatches.size > 0}>
       <div class="wg">Recorded attempts<Count n={props.m.archivedDispatches.size} /></div>
-      <For each={[...props.m.archivedDispatches.values()].reverse()}>{row =>
+      <Capped each={[...props.m.archivedDispatches.values()].reverse()} keep={row => row.workerId === props.pick} noun="recorded attempts">{row =>
         <A class="wcard" role="tab" to={at(row.workerId)} data-worker={row.workerId} aria-selected={props.pick === row.workerId}>
           <span class="l1">{row.roleLabel ?? "Worker"}<span class={`st ${dispatchFace(row).tone}`}>{dispatchFace(row).label}</span></span>
           <Show when={dispatchReason(row)}>{reason => <span class="l2 trunc">{reason()}</span>}</Show>
           <span class="l3">{row.at == null ? "" : clock(row.at)}</span>
         </A>}
-      </For>
+      </Capped>
     </Show>
     <Show when={!props.assignmentsOnly}><WriteDenials m={props.m} /></Show>
   </div>;

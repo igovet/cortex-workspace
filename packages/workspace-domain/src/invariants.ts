@@ -300,3 +300,6 @@ export function orderReasonText(reason: string | null): string | null {
     sprint_revision_pending: "Waits for a sprint revision",
   } as Record<string, string>)[reason] ?? "Not in the order";
 }
+
+/** Appended after the label of an irreversible option once the owner confirmed it; the runtime refuses the answer without it. */
+export const DESTRUCTIVE_CONFIRMATION = "Confirmed: permanently delete this worktree and its changes.";

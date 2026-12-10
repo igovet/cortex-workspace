@@ -1,0 +1,543 @@
+//! The settings assistant against disposable roots and an injected model: the
+//! injected run drives the real tool channel (JSON-RPC `tools/call` through the
+//! channel handler), so every effect goes through the service's own save paths.
+use super::*;
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
+
+type Hook = Arc<dyn Fn(Strategy) -> std::result::Result<Chosen, &'static str> + Send + Sync>;
+fn hooks() -> &'static Mutex<Vec<(PathBuf, Hook)>> {
+    static HOOKS: OnceLock<Mutex<Vec<(PathBuf, Hook)>>> = OnceLock::new();
+    HOOKS.get_or_init(Default::default)
+}
+pub(super) fn injected(
+    state: &Path,
+    strategy: Strategy,
+) -> Option<std::result::Result<Chosen, &'static str>> {
+    let hook = hooks()
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(s, _)| s == state)
+        .map(|(_, h)| h.clone())?;
+    Some(hook(strategy))
+}
+
+struct Fixture {
+    root: PathBuf,
+    config: crate::Config,
+}
+impl Fixture {
+    fn new() -> Self {
+        assert!(
+            workspace_protocol::channel::current().is_dev(),
+            "these tests need the dev channel's isolated roots"
+        );
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "cw-sa-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["config", "workspace"] {
+            crate::local::private_tree(&root.join(name)).unwrap();
+        }
+        crate::local::private_tree(&root.join("config/cortex")).unwrap();
+        let mut launch = crate::LaunchSpec::bare();
+        launch.dev_config = Some(root.join("config"));
+        let config = crate::Config {
+            runtime_dir: root.join("run"),
+            state_dir: root.join("workspace"),
+            allowed_root: root.clone(),
+            launch,
+            request_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_millis(100),
+            event_capacity: 16,
+        };
+        Self { root, config }
+    }
+    fn state(&self) -> &Path {
+        &self.config.state_dir
+    }
+    /// The next injected run: `script` sees the instructions, the prompt and the tool channel.
+    fn model(
+        &self,
+        seen: Arc<Mutex<Vec<(Strategy, String, String)>>>,
+        script: impl Fn(&Arc<dyn Handler>) -> std::result::Result<String, &'static str>
+            + Send
+            + Sync
+            + 'static,
+    ) {
+        let script = Arc::new(script);
+        let hook: Hook = Arc::new(move |strategy| {
+            let (seen, script) = (seen.clone(), script.clone());
+            Ok(Chosen {
+                route: json!({"engine":"codex-acp","model":"fake","strategy":format!("{strategy:?}")}),
+                run: Box::new(move |system, prompt, handler, _| {
+                    seen.lock()
+                        .unwrap()
+                        .push((strategy, system.to_owned(), prompt.to_owned()));
+                    script(&handler)
+                }),
+            })
+        });
+        hooks()
+            .lock()
+            .unwrap()
+            .push((self.state().to_owned(), hook));
+    }
+    fn act(&self, params: Value) -> Result<Value> {
+        run(&self.config, &params)
+    }
+    fn settled(&self, reply: &Value) -> Value {
+        let id = reply["entryId"].as_str().unwrap().to_owned();
+        let started = Instant::now();
+        loop {
+            let polled = self.act(json!({"action":"poll","entryId":id})).unwrap();
+            if polled["entry"]["state"] != "running" {
+                return polled;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the reply never settled"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        hooks().lock().unwrap().retain(|(s, _)| s != self.state());
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// One `tools/call` through the channel's JSON-RPC handler: `(isError, parsed reply text)`.
+fn call(handler: &Arc<dyn Handler>, name: &str, arguments: Value) -> (bool, Value) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let reply = runtime
+        .block_on(
+            handler.handle(json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}})),
+        )
+        .unwrap()
+        .unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    (
+        reply["result"]["isError"] == true,
+        serde_json::from_str(text).unwrap_or_else(|_| json!({"unparsed":text})),
+    )
+}
+fn seen() -> Arc<Mutex<Vec<(Strategy, String, String)>>> {
+    Default::default()
+}
+fn rule() -> Value {
+    json!({"rules":[{"scope":"provider","target":"codex-acp","maxSlots":2}]})
+}
+
+#[test]
+fn each_goal_starts_a_session_on_its_strategy_and_the_chat_remembers_it() {
+    for (goal, strategy) in [
+        ("saving", Strategy::Fast),
+        ("balanced", Strategy::Balanced),
+        ("quality", Strategy::Quality),
+    ] {
+        let f = Fixture::new();
+        let log = seen();
+        f.model(log.clone(), |_| Ok("Done.".into()));
+        let started = f.act(json!({"action":"start","goal":goal})).unwrap();
+        let polled = f.settled(&started);
+        assert_eq!(polled["entry"]["state"], "done");
+        assert_eq!(polled["chat"]["strategy"], goal);
+        let (used, system, prompt) = log.lock().unwrap()[0].clone();
+        assert_eq!(used, strategy);
+        assert!(system.contains(GOALS.iter().find(|g| g.id == goal).unwrap().label));
+        assert!(prompt.contains("<owner_message>"));
+        // A free-text follow-up needs no goal again: it runs on the remembered one.
+        let more = f
+            .act(json!({"action":"send","message":"Use fewer high efforts."}))
+            .unwrap();
+        f.settled(&more);
+        let all = log.lock().unwrap().clone();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[1].0, strategy);
+        assert!(all[1].2.contains("Use fewer high efforts."));
+        assert!(
+            all[1].2.contains("<earlier_messages>"),
+            "the earlier exchange is carried"
+        );
+    }
+    let f = Fixture::new();
+    assert_eq!(
+        f.act(json!({"action":"send","message":"hi"}))
+            .unwrap_err()
+            .code,
+        "goal_required"
+    );
+    assert_eq!(
+        f.act(json!({"action":"start","goal":"cheap"}))
+            .unwrap_err()
+            .code,
+        "invalid_goal"
+    );
+}
+
+#[test]
+fn applying_goes_through_the_save_path_with_a_diff_and_can_be_undone() {
+    let f = Fixture::new();
+    let log = seen();
+    f.model(log, |handler| {
+        let (_, settings) = call(handler, "read_settings", json!({}));
+        let revisions = settings["revisions"].clone();
+        // Validation names the exact reason and changes nothing.
+        let (_, bad) = call(
+            handler,
+            "validate_configuration",
+            json!({"surfaces":{"model_availability":{"rules":[{"scope":"provider","target":"nowhere","maxSlots":2}]}}}),
+        );
+        assert_eq!(bad["valid"], false);
+        assert_eq!(bad["surfaces"][0]["code"], "invalid_model_availability");
+        let (_, ok) = call(handler, "validate_configuration", json!({"surfaces":{"model_availability":rule()}}));
+        assert_eq!(ok["valid"], true);
+        let (error, applied) = call(
+            handler,
+            "apply_configuration",
+            json!({"summary":"Cap Codex at two sessions.","surfaces":{"model_availability":rule()},"based_on":revisions}),
+        );
+        assert!(!error, "{applied}");
+        assert_eq!(applied["changed"], true);
+        assert!(applied["diff"].as_array().unwrap().len() >= 1);
+        Ok("Applied.".into())
+    });
+    let started = f.act(json!({"action":"start","goal":"balanced"})).unwrap();
+    let polled = f.settled(&started);
+    assert_eq!(polled["entry"]["state"], "done", "{polled}");
+    let chat = &polled["chat"];
+    let revision = chat["revisions"][0].clone();
+    assert_eq!(revision["entry"], started["entryId"]);
+    assert_eq!(revision["surfaces"], json!(["model_availability"]));
+    assert_eq!(revision["undone"], false);
+    assert!(
+        revision.get("previous").is_none(),
+        "stored values never reach the screen"
+    );
+    let view = config_read::read_passive(&f.config).unwrap();
+    assert_eq!(view["config"]["surfaces"]["model_availability"], rule());
+    // Undo restores the previous value through the same save path.
+    let undone = f
+        .act(json!({"action":"undo","revisionId":revision["id"]}))
+        .unwrap();
+    assert_eq!(undone["chat"]["revisions"][0]["undone"], true);
+    let view = config_read::read_passive(&f.config).unwrap();
+    assert_eq!(
+        view["config"]["surfaces"]["model_availability"],
+        json!({"rules":[]})
+    );
+    assert_eq!(
+        f.act(json!({"action":"undo","revisionId":revision["id"]}))
+            .unwrap_err()
+            .code,
+        "already_undone"
+    );
+}
+
+#[test]
+fn undo_never_overwrites_a_change_made_after_the_apply() {
+    let f = Fixture::new();
+    f.model(seen(), |handler| {
+        let (_, s) = call(handler, "read_settings", json!({}));
+        let (error, r) = call(
+            handler,
+            "apply_configuration",
+            json!({"summary":"Cap.","surfaces":{"model_availability":rule()},"based_on":s["revisions"]}),
+        );
+        assert!(!error, "{r}");
+        Ok("ok".into())
+    });
+    let started = f.act(json!({"action":"start","goal":"saving"})).unwrap();
+    let polled = f.settled(&started);
+    let id = polled["chat"]["revisions"][0]["id"].clone();
+    // The owner edits the same surface from Settings.
+    let view = config_read::read_passive(&f.config).unwrap();
+    config_save::save(
+        &f.config,
+        &json!({"surface":"model_availability","value":{"rules":[{"scope":"provider","target":"codex-acp","maxSlots":5}]},
+            "tokens":{"model_availability":view["tokens"]["model_availability"]}}),
+    )
+    .unwrap();
+    let refused = f.act(json!({"action":"undo","revisionId":id})).unwrap_err();
+    assert_eq!(refused.code, "settings_changed_since");
+    assert!(refused.message.contains("model_availability"));
+    let view = config_read::read_passive(&f.config).unwrap();
+    assert_eq!(
+        view["config"]["surfaces"]["model_availability"]["rules"][0]["maxSlots"],
+        5
+    );
+}
+
+#[test]
+fn invalid_proposals_are_refused_with_exact_reasons_and_leave_the_settings_alone() {
+    let f = Fixture::new();
+    f.model(seen(), |handler| {
+        let (_, s) = call(handler, "read_settings", json!({}));
+        let revisions = s["revisions"].clone();
+        let apply = |surfaces: Value, based_on: Value| {
+            call(
+                handler,
+                "apply_configuration",
+                json!({"summary":"Try.","surfaces":surfaces,"based_on":based_on}),
+            )
+        };
+        // Surfaces outside the assistant's reach.
+        let (error, r) = apply(json!({"mcp_servers":{"x":1}}), revisions.clone());
+        assert!(error);
+        assert_eq!(r["code"], "unsupported_surface");
+        assert!(r["reason"].as_str().unwrap().contains("never changed by this assistant"));
+        // A value that is not an object.
+        let (_, r) = apply(json!({"user_defaults":[1]}), revisions.clone());
+        assert_eq!(r["code"], "invalid_value");
+        // A change made since the read.
+        let mut stale = revisions.clone();
+        stale["model_availability"] = json!(123456789);
+        let (_, r) = apply(json!({"model_availability":rule()}), stale);
+        assert_eq!(r["code"], "settings_changed_since_read");
+        // Missing revision proof.
+        let (_, r) = apply(json!({"model_availability":rule()}), json!({}));
+        assert_eq!(r["code"], "settings_changed_since_read");
+        // A part-way failure restores what was already written: the availability rule is
+        // saved first, then the auxiliary choice is refused by its own save.
+        let (_, r) = apply(
+            json!({"model_availability":rule(),
+                "auxiliary_models":{"commit":{"engine":"codex-acp","model":"gpt-6-luna","effort":"low"}}}),
+            revisions.clone(),
+        );
+        assert_eq!(r["code"], "auxiliary_route_unavailable", "{r}");
+        assert!(r["reason"].as_str().unwrap().contains("Nothing was changed."));
+        let (_, after) = call(handler, "read_settings", json!({}));
+        assert_eq!(after["surfaces"]["model_availability"], s["surfaces"]["model_availability"]);
+        // An empty proposal.
+        let (_, r) = call(handler, "apply_configuration", json!({"summary":"x","surfaces":{},"based_on":{}}));
+        assert_eq!(r["code"], "invalid_request");
+        Ok("Nothing applied.".into())
+    });
+    let started = f.act(json!({"action":"start","goal":"quality"})).unwrap();
+    let polled = f.settled(&started);
+    assert_eq!(polled["entry"]["state"], "done", "{polled}");
+    assert_eq!(
+        polled["chat"]["revisions"],
+        json!([]),
+        "a refused apply keeps no revision"
+    );
+}
+
+#[test]
+fn tools_are_advertised_with_schemas_and_never_return_secrets() {
+    let f = Fixture::new();
+    f.model(seen(), |handler| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let listed = runtime
+            .block_on(handler.handle(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})))
+            .unwrap()
+            .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "read_settings",
+                "read_models",
+                "read_plans",
+                "validate_configuration",
+                "apply_configuration"
+            ]
+        );
+        for tool in listed["result"]["tools"].as_array().unwrap() {
+            assert!(tool["description"].as_str().unwrap().len() > 20);
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        }
+        for tool in ["read_settings", "read_models", "read_plans"] {
+            let (error, out) = call(handler, tool, json!({}));
+            assert!(!error, "{tool}: {out}");
+            let text = out.to_string();
+            for forbidden in ["sk-", "ghp_", "BEARER", "password", "api_key", "credential"] {
+                assert!(
+                    !text.to_lowercase().contains(&forbidden.to_lowercase()),
+                    "{tool} leaked {forbidden}"
+                );
+            }
+        }
+        let (error, out) = call(handler, "delete_everything", json!({}));
+        assert!(error);
+        assert_eq!(out["code"], "unknown_tool");
+        Ok("Read.".into())
+    });
+    let started = f.act(json!({"action":"start","goal":"balanced"})).unwrap();
+    assert_eq!(f.settled(&started)["entry"]["state"], "done");
+}
+
+#[test]
+fn the_scrub_withholds_credentials_commands_paths_and_key_like_text() {
+    let dirty = json!({
+        "label":"Work account","apiKey":"sk-abcdefghijklmnop","api_key":"x",
+        "nested":{"password":"p","token":"t","note":"fine","launch_command":["/bin/codex"],
+            "value":"ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "opaque":"Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZmdoaWprbG1ubw==",
+            "home":"/home/someone/.config"},
+        "route":"xr_0123456789abcdef0123456789abcdef0123456789abcdef",
+        "revision":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"});
+    let clean = scrub(&dirty);
+    assert_eq!(clean["label"], "Work account");
+    assert_eq!(clean["nested"]["note"], "fine");
+    assert_eq!(clean["route"], dirty["route"], "route ids stay readable");
+    for key in ["apiKey", "api_key"] {
+        assert!(clean.get(key).is_none());
+    }
+    for key in ["password", "token", "launch_command"] {
+        assert!(clean["nested"].get(key).is_none());
+    }
+    assert_eq!(clean["nested"]["value"], "[withheld]");
+    assert_eq!(clean["nested"]["opaque"], "[withheld]");
+    assert_eq!(clean["nested"]["home"], "[path]");
+}
+
+#[test]
+fn the_chat_is_machine_level_never_in_a_project_and_phone_policy_refuses_it() {
+    let f = Fixture::new();
+    f.model(seen(), |_| Ok("Fine.".into()));
+    let started = f.act(json!({"action":"start","goal":"saving"})).unwrap();
+    f.settled(&started);
+    // Only the machine's own private assistant folder exists: no project store, no side chat.
+    let kept: Vec<String> = std::fs::read_dir(f.state())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.ends_with(".lock") && !n.starts_with('.'))
+        .collect();
+    assert!(kept.contains(&"settings-assistant".to_owned()), "{kept:?}");
+    assert!(
+        kept.iter()
+            .all(|n| matches!(n.as_str(), "settings-assistant" | "logs")),
+        "no project, task or side-chat state is written: {kept:?}"
+    );
+    let file = chat_path(f.state());
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // The chat is not a task: no task, project or product record names it.
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("task_id") && !text.contains("project_id"));
+    // The machine's remote-device allowlist does not carry the operation.
+    assert!(!crate::remote_policy::allowed(
+        "machine.call",
+        &json!({"op":OP,"params":{"action":"history"}})
+    ));
+    // History and clear.
+    let history = f.act(json!({"action":"history"})).unwrap();
+    assert_eq!(history["chat"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(history["chat"]["goals"].as_array().unwrap().len(), 3);
+    f.act(json!({"action":"clear"})).unwrap();
+    assert_eq!(
+        f.act(json!({"action":"history"})).unwrap()["chat"]["entries"],
+        json!([])
+    );
+}
+
+#[test]
+fn a_second_message_waits_for_the_running_reply_and_a_failed_run_is_shown_as_failed() {
+    let f = Fixture::new();
+    let gate = Arc::new(Mutex::new(()));
+    let hold = gate.lock().unwrap();
+    let waiting = gate.clone();
+    f.model(seen(), move |_| {
+        let _wait = waiting.lock().unwrap();
+        Err("engine_failed")
+    });
+    let started = f.act(json!({"action":"start","goal":"saving"})).unwrap();
+    assert_eq!(
+        f.act(json!({"action":"send","message":"again"}))
+            .unwrap_err()
+            .code,
+        "assistant_busy"
+    );
+    assert_eq!(
+        f.act(json!({"action":"clear"})).unwrap_err().code,
+        "assistant_busy"
+    );
+    drop(hold);
+    let polled = f.settled(&started);
+    assert_eq!(polled["entry"]["state"], "failed");
+    assert_eq!(polled["entry"]["reason"], "engine_failed");
+}
+
+#[test]
+fn a_new_profile_target_must_be_a_valid_name() {
+    let f = Fixture::new();
+    f.model(seen(), |_| Ok("ok".into()));
+    for bad in ["", "Has Caps", "-lead", &"x".repeat(60)] {
+        assert_eq!(
+            f.act(
+                json!({"action":"start","goal":"saving","target":{"kind":"new_profile","name":bad}})
+            )
+            .unwrap_err()
+            .code,
+            "invalid_target"
+        );
+    }
+    assert_eq!(
+        f.act(json!({"action":"start","goal":"saving","target":{"kind":"elsewhere"}}))
+            .unwrap_err()
+            .code,
+        "invalid_target"
+    );
+}
+
+#[test]
+fn plan_and_usage_facts_are_listed_field_by_field_without_secrets() {
+    let view = json!({
+        "connections":[{"id":"cn_1","engine":"opencode","label":"OpenKodo","note":"api_key","sessions":3,
+            "state":"connected","checkedAt":5,
+            "detail":{"provider":"openkodo","authMode":"api_key","keyKind":"sk","endpoint":"https://x.example",
+                "launchCommand":"/bin/opencode serve","credential":"keyring","qualified":true}}],
+        "usage":[{"engine":"openkodo","providerId":"cn_1","connected":true,"window":"monthly",
+            "usedPercent":42.5,"resetAt":"2026-12-31","observedAt":"2026-12-10",
+            "windows":[{"name":"monthly","usedPercent":42.5,"resetAt":"2026-12-31","observedAt":"x","token":"t"}]},
+            {"engine":"codex","connected":true,"usedPercent":10,"windows":[]}],
+        "config":{"quotaObserved":{"codex-acp":[{"window":"5h","percent":3,"windowMinutes":300}],"opencode":[]},
+            "modelAvailability":{
+                "pace":[{"engine":"codex-acp","connection":"cn_2","window":"weekly","used":10,"remaining":90,
+                    "recommendation":"use_plan","recent":[{"date":"2026-12-09","used":2}],"secret":"x"}],
+                "slots":[{"key":"provider:opencode/openkodo","active":1,"waiting":0,"maxSlots":20,"rpm":null,
+                    "requestsLastMinute":4,"slotsSource":"auto: 20 from plan Go","rpmSource":null}]}}});
+    let facts = scrub(&plans(&view, |id| (id == "cn_1").then(|| "Go".to_owned())));
+    assert_eq!(facts["connections"][0]["plan"], "Go");
+    assert_eq!(facts["connections"][0]["provider"], "openkodo");
+    assert_eq!(facts["connections"][0]["sessions"], 3);
+    assert_eq!(facts["usage"][0]["plan"], "Go");
+    assert_eq!(facts["usage"][0]["windows"][0]["usedPercent"], 42.5);
+    assert_eq!(facts["usage"][1]["engine"], "codex");
+    assert_eq!(facts["quotaObserved"]["codex-acp"][0]["percent"], 3);
+    assert_eq!(facts["pace"][0]["recommendation"], "use_plan");
+    assert_eq!(facts["pace"][0]["recent"][0]["used"], 2);
+    assert_eq!(facts["slots"][0]["target"], "provider:opencode/openkodo");
+    assert_eq!(facts["slots"][0]["maxSlots"], 20);
+    assert_eq!(facts["slots"][0]["slotsSource"], "auto: 20 from plan Go");
+    let text = facts.to_string();
+    for forbidden in ["endpoint", "launch", "credential", "keyring", "x.example", "/bin/", "secret", "token", "keyKind"] {
+        assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+    }
+}

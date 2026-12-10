@@ -19,6 +19,7 @@ pub mod history;
 #[cfg(test)]
 mod hold_tests;
 mod policy;
+pub(crate) mod profile_scope;
 #[cfg(test)]
 mod rule_properties;
 pub(crate) use policy::{
@@ -160,6 +161,8 @@ const MAX_JSON: u64 = 4 * 1024 * 1024;
 pub struct WorkerRouteContext {
     pub(crate) held: Vec<crate::native_route_hold::RouteKey>,
     pub(crate) block: Value,
+    /// The task's pinned settings profile reference (`{id, digest}`), when it has one.
+    pub(crate) profile: Value,
 }
 
 fn refuse<T>(code: &'static str) -> CoreResult<T> {
@@ -605,6 +608,34 @@ pub(crate) fn fixture_session_launch(
     Ok(launch)
 }
 
+/// The first route `pick` returns that is not an OpenCode one. `pick` is asked again with
+/// the connection of each OpenCode route it returned set aside (at most `limit` times).
+fn first_without_opencode(
+    limit: usize,
+    mut pick: impl FnMut(&cortex_core::routing::Evidence) -> CoreResult<Option<SelectedRoute>>,
+) -> CoreResult<Option<SelectedRoute>> {
+    let mut set_aside: Vec<Value> = Vec::new();
+    for _ in 0..=limit {
+        let holds = cortex_core::routing::Evidence {
+            unavailable: set_aside.clone(),
+            ..Default::default()
+        };
+        let Some(selected) = pick(&holds)? else {
+            return Ok(None);
+        };
+        if selected.engine() != "opencode" {
+            return Ok(Some(selected));
+        }
+        set_aside.push(json!({
+            "connection_id": selected.candidate.connection_id(),
+            "model": Value::Null,
+            "reason": "route_failure",
+            "observed_at_ms": 0,
+        }));
+    }
+    Ok(None)
+}
+
 pub struct RouteResolver {
     environment: RouteEnvironment,
     rules: Value,
@@ -631,7 +662,22 @@ impl RouteResolver {
         if !root.is_absolute() || !store_directory.is_absolute() {
             return refuse("relative_storage_root");
         }
-        Self::load_with_rules(Some(store_directory), environment)
+        Self::load_with_rules(Some(store_directory), environment, None)
+    }
+
+    /// The same load for a task, sprint or project that names a settings profile: the
+    /// pinned snapshot's routing, defaults and session limits replace the machine files'
+    /// (see `profile_scope`). `profile` is the snapshot, never a live profile.
+    pub fn load_in_profile(
+        root: &Path,
+        store_directory: &Path,
+        environment: RouteEnvironment,
+        profile: Option<&Value>,
+    ) -> CoreResult<Self> {
+        if !root.is_absolute() || !store_directory.is_absolute() {
+            return refuse("relative_storage_root");
+        }
+        Self::load_with_rules(Some(store_directory), environment, profile)
     }
 
     /// Machine Settings projects eligible routes without taking a client-provided project
@@ -639,7 +685,7 @@ impl RouteResolver {
     /// owner-configuration lock). Like every load it only asks for the background
     /// renewal and shows what the cache holds.
     pub(crate) fn load_machine(environment: RouteEnvironment) -> CoreResult<Self> {
-        Self::load_with_rules(None, environment)
+        Self::load_with_rules(None, environment, None)
     }
 
     /// A load never waits for a provider and never reads one: it asks for the
@@ -648,6 +694,7 @@ impl RouteResolver {
     fn load_with_rules(
         store_directory: Option<&Path>,
         environment: RouteEnvironment,
+        profile: Option<&Value>,
     ) -> CoreResult<Self> {
         environment.validate()?;
         let mut paths: Vec<_> = store_directory
@@ -665,6 +712,12 @@ impl RouteResolver {
                 break;
             }
         }
+        // A profile that stores routing replaces the policy; the project's own file never
+        // shadows an explicit choice (the owner picked the profile for this scope).
+        let rules = match profile.and_then(|p| profile_scope::overlay_rules(rules.clone(), p)) {
+            Some(own) => Some(own),
+            None => rules,
+        };
         let rules = rules.ok_or(CoreError::Refused("model_policy_migration_required"))?;
         if rules.get("model_policy_version").is_none() {
             return refuse("model_policy_migration_required");
@@ -674,8 +727,11 @@ impl RouteResolver {
         }
         validate_rules(&rules)?;
         policy::validate_policy(&rules)?;
-        let defaults = read(&environment.config.join("cortex/defaults.json"), true)?
+        let mut defaults = read(&environment.config.join("cortex/defaults.json"), true)?
             .unwrap_or(json!({"defaults":{}}));
+        if let Some(profile) = profile {
+            profile_scope::overlay_defaults(&mut defaults, profile);
+        }
         let registry = read(&environment.config.join("cortex/connections.json"), true)?
             .ok_or(CoreError::Refused("connection_unavailable"))?;
         if registry["schema_version"] != 1 {
@@ -695,6 +751,11 @@ impl RouteResolver {
             {
                 continue;
             }
+            let mut record = record.clone();
+            if let Some(limit) = profile.and_then(|p| profile_scope::connection_limit(p, id)) {
+                record["max_concurrent_sessions"] = limit;
+            }
+            let record = &record;
             if !record["max_concurrent_sessions"].is_null()
                 && !record["max_concurrent_sessions"]
                     .as_u64()
@@ -999,6 +1060,42 @@ impl RouteResolver {
         let selected = self.task_coordinator(settings)?;
         Ok(json!({"route_id":selected.route_id(),"parameters":selected.parameters}))
     }
+    /// The route the machine-level settings assistant runs on: the existing
+    /// automatic coordinator selection for `strategy` on a machine resolver, asked
+    /// for work of the given declared complexity (`low|normal|high`). Nothing here
+    /// is project-bound; `None` when no coordinator route is selectable now.
+    /// The assistant runs only on an engine whose session the short-text channel can
+    /// start (Codex or Claude). When the strategy's best route is an OpenCode one, that
+    /// connection is set aside and the same strategy picks again among the others, so the
+    /// assistant uses the best available Codex or Claude route instead of failing.
+    pub(crate) fn assistant_route(
+        &self,
+        strategy: auto_policy::Strategy,
+        complexity: &str,
+    ) -> CoreResult<Option<SelectedRoute>> {
+        let classification = auto_policy::Classification::declared(complexity);
+        first_without_opencode(self.candidates.len(), |holds| {
+            let Some(route) = self.coordinator_route(&CoordinatorAsk {
+                classification: &classification,
+                strategy,
+                adaptive: false,
+                flagship_requested: false,
+                source: "settings_assistant",
+                holds: Some(holds),
+            })?
+            else {
+                return Ok(None);
+            };
+            let parameters = route["effort"]
+                .as_str()
+                .map_or_else(|| json!({}), |e| json!({"thought_level":e}));
+            self.pinned(
+                &json!({"route_id":route["routeId"],"parameters":parameters}),
+                None,
+            )
+            .map(Some)
+        })
+    }
     /// The pinned coordinator route again, independent of the current owner default.
     /// An explicit effort replaces only the thought level.
     fn pinned(&self, pin: &Value, effort: Option<&str>) -> CoreResult<SelectedRoute> {
@@ -1177,13 +1274,37 @@ pub struct ConfiguredRoutes {
 }
 impl ConfiguredRoutes {
     fn resolver(&self, root: &Path) -> CoreResult<RouteResolver> {
+        self.resolver_for(root, &Value::Null)
+    }
+
+    /// The resolver of a task: its pinned profile (`settings.profile`) when it names one,
+    /// otherwise the machine's files, which are the global default profile.
+    fn resolver_in(&self, root: &Path, settings: &Value) -> CoreResult<RouteResolver> {
+        if settings["profile"].is_object() {
+            self.resolver_for(root, &settings["profile"])
+        } else {
+            self.resolver(root)
+        }
+    }
+
+    fn resolver_for(&self, root: &Path, profile: &Value) -> CoreResult<RouteResolver> {
         cost::bind_state(&self.environment.state);
         let key = super::native_runtime::key(root)?;
         let directory = crate::store_locations::directory(key.clone())?;
-        Ok(
-            RouteResolver::load(root, &directory, self.environment.clone())?
-                .with_history(history::table(&key)),
-        )
+        // An explicit reference wins; otherwise the profile of the enclosing task scope.
+        let profile = if profile.is_object() { profile.clone() } else { profile_scope::current() };
+        let snapshot = if profile.is_object() {
+            Some(profile_scope::load(&self.environment, &profile)?)
+        } else {
+            None
+        };
+        Ok(RouteResolver::load_in_profile(
+            root,
+            &directory,
+            self.environment.clone(),
+            snapshot.as_ref(),
+        )?
+        .with_history(history::table(&key)))
     }
 
     /// The coordinator route when the wanted one is outside its working-time
@@ -1364,6 +1485,12 @@ fn persist_user_defaults(
     result
 }
 impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
+    fn pin_profile_settings(&self, settings: &mut Value) -> CoreResult<()> {
+        profile_scope::pin_settings(&self.environment, settings, None)
+    }
+    fn pin_project_profile(&self, settings: &mut Value, profile: &str) -> CoreResult<()> {
+        profile_scope::pin_settings(&self.environment, settings, Some(profile))
+    }
     fn question_translation_route(&self, root: &Path) -> CoreResult<SelectedRoute> {
         let resolver = self.resolver(root)?;
         let choice = resolver.auxiliary_overrides()?;
@@ -1464,7 +1591,7 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
         settings: &Value,
         option: &str,
     ) -> CoreResult<bool> {
-        let resolver = self.resolver(root)?;
+        let resolver = self.resolver_in(root, settings)?;
         let selected = resolver.task_coordinator(settings)?;
         let parameters = if matches!(option, "model" | "provider") {
             // A host echo of the saved route is not a change (Python keeps the
@@ -1538,7 +1665,7 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
         previous: Option<&str>,
         context: &mut WorkerRouteContext,
     ) -> CoreResult<(crate::native_sessions::SessionRoute, Value)> {
-        let resolver = self.resolver(root)?;
+        let resolver = self.resolver_for(root, &context.profile)?;
         let selected =
             resolver.choose_with_context(role, node, evidence, escalated, previous, context)?;
         let mut decision = selected.decision.clone();
@@ -1568,7 +1695,7 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
     /// the qualified, launchable owner routes (see `presentation`).
     fn options(&self, root: &Path, settings: &Value) -> Value {
         let read = || -> CoreResult<Value> {
-            let resolver = self.resolver(root)?;
+            let resolver = self.resolver_in(root, settings)?;
             Ok(json!(resolver.view(root, settings).options))
         };
         read().unwrap_or_else(|_| json!([]))
@@ -1598,7 +1725,7 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
         }))
     }
     fn select(&self, root: &Path, settings: &Value, id: &str, value: &str) -> CoreResult<Value> {
-        self.resolver(root)?.select(root, settings, id, value)
+        self.resolver_in(root, settings)?.select(root, settings, id, value)
     }
     fn listing(&self, root: &Path) -> Vec<Value> {
         self.resolver(root)
@@ -1686,7 +1813,7 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
         settings: &Value,
     ) -> CoreResult<crate::native_sessions::SessionRoute> {
         // An explicit route choice does not need a resolvable owner default.
-        let resolver = self.resolver(root)?;
+        let resolver = self.resolver_in(root, settings)?;
         match self.session(root, resolver.task_coordinator(settings)?) {
             // The chosen model is outside its working-time window: the task starts on
             // another available model, never fails on the clock.
@@ -1701,7 +1828,7 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
         root: &Path,
         stored: &Value,
     ) -> CoreResult<crate::native_sessions::SessionRoute> {
-        let resolver = self.resolver(root)?;
+        let resolver = self.resolver_in(root, stored)?;
         let mut same_model = stored.clone();
         if same_model["model"].as_str().is_some_and(|m| !m.is_empty()) {
             // Same model, effort moved to the nearest level its range allows.
@@ -1741,7 +1868,7 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
         resolver.alternate_pin(&current.connection, &current.model, &holds)
     }
     fn coordinator_pin(&self, root: &Path, settings: &Value) -> CoreResult<Option<Value>> {
-        let resolver = self.resolver(root)?;
+        let resolver = self.resolver_in(root, settings)?;
         Ok(Some(resolver.pin(settings)?))
     }
     fn pinned_route(

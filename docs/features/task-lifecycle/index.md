@@ -46,6 +46,43 @@ cost is deferred until a comparable price source with a defined unit is availabl
 Route tiers and quota percentages do not provide a price. Prioritizing different
 owner tasks would require a separate policy across tasks.
 
+### Related checks and early checks
+
+Node work and intermediate verification run only the checks related to the files
+that changed; the complete required suite runs once, at the end of the task, and
+nothing earlier replaces it. A check is related to a changed file when it names the
+file or a directory holding it (the paths and scopes the plan declares), when a
+`cargo ... -p <crate>` check names the owning crate or a crate that depends on it
+through `path` (a Cargo check without `-p` covers every crate), when an
+`npm`/`pnpm`/`yarn`/`npx`/`vitest`/`tsc` check runs in the package directory
+(`--prefix`, `-C`, `--cwd`, or the checkout root) that holds the file, or when it names
+a test file adjacent to the changed source. A check the runtime cannot classify is
+always selected. When a changed file is covered by no check, or the changed files are
+unknown or outside the checkout, every check is selected. The selection records each
+check's reason, and every unselected check is reported as not run
+(`unrelated_to_changes`), never as passed. When every changed file is documentation
+(`.md` or below `docs/`), no code check is selected: only a check that names a changed
+file or its directory runs, and the others are not run (`docs_only`). The final run
+is always complete (`final_full_required`).
+
+While a worker edits its copy, the runtime also runs cheap checks of the touched
+units in a separate confined process: `cargo check -p <crate>` and `npm --prefix <dir>
+run typecheck` when the package declares a `typecheck` script. They start after the
+files have been unchanged for 8 seconds, a new change cancels a run in flight, one
+early check runs at a time across the service (`CORTEX_EARLY_CHECKS=0` turns them
+off), and each launch passes the verification launch admission (memory-pressure wait,
+budgeted low-CPU-weight slice). A failure reaches the worker as a runtime note on the
+guidance channel, once per distinct output. A unit without a known cheap check, a
+timeout, memory pressure or a cancelled run is reported as not run. Early checks are
+never verification evidence. The early-check report (each check passed, failed or not
+run with its reason, and which declared checks relate to the changed files) is part of
+the packet of the node review, so the reviewer sees it. A cargo early check builds in
+a persistent target of its own for that copy below the project's `.tmp/cache`
+(`early-target/`), seeded once from the base checkout's idle target under the same rules
+as worker copies and bounded by the cache eviction; it never uses the worker's `target`,
+so the two never contend for Cargo's lock. Without such a target it builds in a cold
+private one.
+
 ### Host memory and heavy commands
 
 A kernel OOM kill of a child must not stop the service: both shipped user units set
@@ -594,6 +631,11 @@ callback ordering, establishes this boundary: synthesis leaves the task in
 text; an exact retry does not release it. Already accepted prose/redactor tails
 still flush, so this is not semantic deduplication of earlier messages. A new
 engine turn resets the display guard; completion and disclosure gates are unchanged.
+A direct answer before any plan (and an answer to a follow-up that reopened a
+completed task) is accepted only when `answer_submit` carries `informational: true`
+and an `informational_reason`. Having no plan and no writes is not that signal: without
+it the runtime refuses with `direct_answer_informational_signal_required` and the task
+stays in planning, where a request that asks for work is planned.
 The `answer_submit`/`synthesis_submit` `text` descriptions and the coordinator's per-turn
 language directive ask for plain, simple Markdown for an ordinary user: start with the
 answer in one or two short sentences using everyday words and no internal jargon unless
@@ -1064,6 +1106,37 @@ dispatch through verdict publication, verification and completion; a
 `REVIEW_NOT_REQUIRED` record binds its observed digest the same way. See
 [verification status](../../project/verification.md) for automated recovery test coverage.
 No unsupported reconnect or absent observation is treated as successful recovery.
+
+### Liveness invariant
+
+An active task always has a live attempt (its driver: coordinator, worker, reviewer or
+verification) or a recorded wait with a concrete waker: an open owner question or
+permission, an owner action, a continuation the runtime owes, or the pause. A task in
+`EXECUTING`, `REVIEWING`, `VERIFYING` or `RECONCILING` that has neither is a runtime
+fault, not a wait. A project's service looks for it every 15 seconds and when a project
+opens, so a restart finds the same task again from the store alone. A task whose last
+recorded event is older than 45 seconds, whose process holds no driver, no Pull driver
+and no archive fence, and that has no open owner question, owner action or owed
+continuation is handed to its coordinator through the ordinary technical stop
+`liveness_<reason>` and its continuation. The reason names the graph fact found:
+`ready_node_unassigned`, `assignment_not_started`, `running_node_without_worker`,
+`dependency_never_settles`, `failed_node_unhandled`,
+`execution_finished_without_transition`, `review_without_reviewer`,
+`verification_without_runner` or `reconciliation_without_coordinator`. Each recovery records
+`TASK_LIVENESS_RECOVERY` with the reason, the attempt, the idle time and a compact graph
+state (ready, running, blocked, failed and completed nodes) that the coordinator reads from its
+capsule. Repeats without progress in between are spaced 90 s, 180 s, 360 s and so on up to
+30 minutes, and the count restarts at the first real progress event (an attempt delivered,
+a worker result, an accepted plan, a review start, a passed verification, an owner answer or
+steering). From the fourth recovery the task shows an owner-visible reason and a wait named
+`no_live_attempt` with the owner as next actor; the runtime keeps recovering at the longest
+gap. A refused stop is recorded and spaced by the same backoff. Sprint planning tasks and
+tasks in `RECOVERING`, `WAITING_USER` or `PAUSED` are not covered because their recorded
+owner (the continuation, the question, the owner) already names who acts next.
+
+Until progress resumes, the task's status shows the reason and who acts next ("No worker
+was running (a ready step had no assignment). The coordinator is taking over.") with the
+warning `task_without_live_attempt`, instead of an unexplained Working.
 
 ### Web UI presentation notes
 

@@ -1,5 +1,5 @@
-//! The Paseo plugin's settings API under the Rust `cortex-acp` launch
-//! (`cortex-paseo-tools config`): every management-API operation answered by
+//! The settings API under the Rust `cortex-acp` entry
+//! (`cortex-owner-tools config`): every management-API operation answered by
 //! the native Settings implementations, never Python. Requests arrive already
 //! shape-checked by the caller; refusals keep the management payload shape.
 //! A shape that only the retained Python provider could answer (an OS keyring
@@ -30,7 +30,7 @@ pub struct Host {
 fn unavailable(reason: &str) -> Value {
     error(
         "config_api_unavailable",
-        format!("{reason} This shape is not available from Paseo while Cortex runs from the Rust cortex-acp entry."),
+        format!("{reason} This shape is not available while Cortex runs from the Rust cortex-acp entry."),
         None,
     )
 }

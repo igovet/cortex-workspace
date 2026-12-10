@@ -1384,3 +1384,22 @@ fn bundled_coordinators_bind_sprint_members_at_materialization_and_dispatch() {
         }
     }
 }
+
+#[test]
+fn a_sprints_profile_is_inherited_by_its_tasks_with_or_without_an_explicit_route() {
+    let sprint = json!({"settings":{"model":"m","effort":"","mode":"guarded","language":"auto",
+        "profile":{"id":"profile-2","digest":"b".repeat(64)}}});
+    let reference = sprint["settings"]["profile"].clone();
+    // Members without their own route keep the sprint's defaults and its profile.
+    let mut defaults = json!({});
+    apply_automatic_member_settings(&mut defaults, &sprint, None, None);
+    assert_eq!(defaults["sprintMemberDefaults"]["profile"], reference);
+    // Members the runtime routed by complexity get a full settings object, with the same profile.
+    let mut routed = json!({});
+    apply_automatic_member_settings(&mut routed, &sprint, Some(&json!({"routeId":"r","effort":"low","complexity":"low"})), None);
+    assert_eq!(routed["settings"]["profile"], reference);
+    // A sprint without a profile adds nothing: its tasks follow the project and the global default.
+    let mut plain = json!({});
+    apply_automatic_member_settings(&mut plain, &json!({"settings":{"mode":"guarded","language":"auto"}}), None, None);
+    assert!(plain["sprintMemberDefaults"].get("profile").is_none());
+}

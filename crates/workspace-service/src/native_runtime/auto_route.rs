@@ -122,9 +122,10 @@ impl Runtime {
         classification: &Classification,
         generation: i64,
     ) -> Option<SessionRoute> {
+        let profile = self.task_profile(task).await.unwrap_or(Value::Null);
         for _ in 0..escalation::CHECKPOINT_ATTEMPTS {
             let (holds, marks) = self.read_holds().await.ok()?;
-            let pin = self
+            let pin = crate::native_routes::profile_scope::scoped(&profile, || self
                 .routes
                 .auto_coordinator_resolution_held(
                     &self.host.root,
@@ -133,7 +134,7 @@ impl Runtime {
                     settings.adaptive,
                     source_of(classification),
                     &holds,
-                )
+                ))
                 .ok()?;
             // The decision is recorded whether or not a route can run: a pin that names
             // no route, or whose route does not cover the assessed requirement, keeps
@@ -142,7 +143,9 @@ impl Runtime {
             // the first turn decides again on the holds it finds. Only a route that
             // can run is returned to start on.
             let route = if crate::native_route_request::resolution_runs(&pin["resolution"]) {
-                self.routes.pinned_route(&self.host.root, &pin, None).ok()
+                crate::native_routes::profile_scope::scoped(&profile, || {
+                    self.routes.pinned_route(&self.host.root, &pin, None).ok()
+                })
             } else {
                 None
             };
@@ -161,6 +164,16 @@ impl Runtime {
         self.host
             .executor
             .read(move |db| crate::native_route_request::settings_generation(db, &t))?
+            .await
+            .map_err(|_| CoreError::Refused("native_host_closed"))?
+    }
+
+    /// The task's pinned settings profile reference (Null: it follows the machine files).
+    pub(crate) async fn task_profile(&self, task: &str) -> CoreResult<Value> {
+        let t = task.to_owned();
+        self.host
+            .executor
+            .read(move |db| crate::native_route_request::task_profile(db, &t))?
             .await
             .map_err(|_| CoreError::Refused("native_host_closed"))?
     }

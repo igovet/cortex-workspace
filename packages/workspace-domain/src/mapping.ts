@@ -2,7 +2,7 @@ import type { Check as WireCheck, Decision as WireDecision, Result as WireResult
 import { emptySession, isAutomaticContinuation } from "./invariants";
 import type { ProjectSlice } from "./port";
 import { descriptionLabel } from "./projections";
-import type { AttachmentRef, Check, CheckOutcome, Connection, CoordinatorResolution, Decision, DecisionTarget, Project, Result, Task, TaskStatus } from "./types";
+import type { AttachmentRef, Check, DiscardFacts, CheckOutcome, Connection, CoordinatorResolution, Decision, DecisionTarget, Project, Result, Task, TaskStatus } from "./types";
 
 /**
  * Wire DTOs to view models. This reads what the runtime already decided; it never runs a transition and never promotes a
@@ -117,7 +117,7 @@ export function mapDecision(decision: WireDecision): Decision {
     id: decision.decisionId, kind: permission ? "permission" : "question", from: typeof decision.askedBy === "string" ? decision.askedBy : "", workerId: typeof decision.scope === "string" && decision.scope !== "task" ? decision.scope : null, batchId: decision.batchId, at: typeof decision.createdAt === "string" ? lastConfirmed(decision.createdAt) : null, text: decision.prompt,
     draftBinding: { executionId: decision.executionId, sessionId: decision.acpSessionId, ownerEpoch: decision.ownerEpoch, requirementRevision: decision.requirementRevision },
     // The runtime's stop question says what each answer does and which one it recommends.
-    options: decision.options.map(option => ({ label: option.label, optionId:option.optionId, ...(typeof option.detail === "string" && option.detail ? { sub: option.detail } : {}), ...(option.recommended === true ? { recommended: true as const } : {}) })), answer: decision.status === "answered" ? { text: typeof decision.answerText === "string" ? decision.answerText : "Answered", at: typeof decision.answeredAt === "string" ? lastConfirmed(decision.answeredAt) : null, ...answerFiles(decision.answerAttachments) } : null, withdrawn: !open && decision.status !== "answered" && decision.status !== "pending", suspended:decision.status === "pending" && !open,
+    options: decision.options.map(option => ({ label: option.label, optionId:option.optionId, ...(typeof option.detail === "string" && option.detail ? { sub: option.detail } : {}), ...(option.recommended === true ? { recommended: true as const } : {}), ...discardOption(option) })), answer: decision.status === "answered" ? { text: typeof decision.answerText === "string" ? decision.answerText : "Answered", at: typeof decision.answeredAt === "string" ? lastConfirmed(decision.answeredAt) : null, ...answerFiles(decision.answerAttachments) } : null, withdrawn: !open && decision.status !== "answered" && decision.status !== "pending", suspended:decision.status === "pending" && !open,
     ...(decision.language === "ru" || decision.language === "en" ? { language: decision.language } : {}),
     ...(typeof decision.description === "string" && decision.description ? { description: decision.description } : {}),
     ...(decision.optionsOnly === true ? { optionsOnly: true as const } : {}),
@@ -130,6 +130,13 @@ export function mapDecision(decision: WireDecision): Decision {
   };
 }
 /** The files the owner attached to an answer: only complete saved references are kept; anything else is dropped, never guessed. */
+/** An irreversible option carries what it deletes; any other option is ordinary. */
+function discardOption(option: object): { destructive?: true; discard?: DiscardFacts } {
+  const { destructive, discard } = option as { destructive?: unknown; discard?: Record<string, unknown> };
+  if (destructive !== true || !discard || !Array.isArray(discard.files)) return {};
+  return { destructive: true, discard: { files: discard.files.filter((f): f is string => typeof f === "string"), fileCount: Number(discard.file_count) || 0, commits: Number(discard.commits) || 0, bytes: Number(discard.bytes) || 0, savePatch: discard.save_patch === true } };
+}
+
 function answerFiles(raw: unknown): { attachments?: AttachmentRef[] } {
   if (!Array.isArray(raw)) return {};
   const files = raw.filter((f): f is AttachmentRef => !!f && typeof f === "object" && typeof f.name === "string" && typeof f.mimeType === "string"

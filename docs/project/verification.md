@@ -1,10 +1,10 @@
 # Verification
 
 Commands below are taken from `AGENTS.md`, `README.md`,
-`docs/project/test-matrix.md`, `integrations/paseo/package.json`, the `scripts/*.sh`
-wrappers and the `cortex-xtask` / `cortex-paseo-tools` usage text. The product contains no
+`docs/project/test-matrix.md`, the package scripts, the `scripts/*.sh`
+wrappers and the `cortex-xtask` / `cortex-owner-tools` usage text. The product contains no
 Python; every check is a Rust, Node or shell command. `scripts/cortex-xtask.sh`
-and `scripts/cortex-paseo-tools.sh` build the tool offline with the checkout lockfile
+and `scripts/cortex-owner-tools.sh` build the tool offline with the checkout lockfile
 and run it. Run Rust builds and tests under `umask 022` with `~/.cargo/bin/cargo`.
 
 ## Verification coverage
@@ -25,9 +25,9 @@ checked, the final result must disclose that limitation as unverified.
 Plan a real check for every changed surface before work starts; the
 [orchestrator reference](../../skills/orchestrator/references/verification-coverage.md)
 sets out portable GUI, installation, runtime and documentation coverage using
-the target project's own policy. For this Cortex checkout, UI/plugin changes use
-the type-check and applicable `npm --prefix integrations/paseo run test:*` scripts
-below; rendered checks require an owner-requested `desktop` run. Installation or
+the target project's own policy. For this Cortex checkout, UI changes use
+the type-check and applicable `npm --prefix packages/workspace-ui run test` scripts
+below; rendered checks follow the standalone desktop procedure. Installation or
 packaging changes need the documented real install in a disposable environment.
 Runtime/protocol changes use focused tests and the no-paid smoke harness where
 applicable. The Cortex-specific live policy and isolation rules remain below
@@ -42,9 +42,7 @@ order does not matter when those digests match. The runtime retains the command
 reference as `closed_by` and rederives it on reads and synthesis; missing/different
 author bindings, model claims, failed/incomplete evidence and stale revisions do
 not close it.
-A speculative run is eligible only after authoritative credit on the approved
-digest; its `CHECK_EXECUTION_STARTED` marker alone is diagnostic and never closes
-a gap. Discarded candidates remain ineligible.
+The `CHECK_EXECUTION_STARTED` marker alone is diagnostic and never closes a gap.
 
 A worker's failed check is closed only by an exact later passing rerun of the same argv and cwd; that exact rerun may cross between `command_run` and `outside_command` in either direction, preserving both receipts and their operation/profile provenance, while a same-operation profile change still never matches. A supported syntax, regex, or statically proven literal-expectation error in the worker's own bounded, self-contained standalone Python probe may instead be retracted by a later verified passing correction; the failure stays as `retracted` history and is never a pass. A supported standalone-Python probe mistake or a direct Python script's argparse startup error (exit code 2) may instead be superseded by an explicit `command_correction` (`superseded` history, never a pass). A complete whole-tree `git diff --check` whose whitespace diagnostics name only paths reserved by sibling writers of the same plan revision is `not_attributable` and does not fail the submitting check. Runtime verification failures and real project test/lint/build failures are never retracted (see [check history](../features/orchestration/index.md#check-history-and-current-outcome)). The Rust check-history, correction, retraction and evidence-strength cases are in `cargo test -p cortex-core --lib worker_checks` and `cargo test -p cortex-core --test lifecycle_parity resolved_check_history_is_rederived_at_completion`.
 
@@ -251,7 +249,7 @@ The read-API benchmark and the public-evidence fixture and live-assertion script
 replacement. Real dispatch/stdio tests cover authority loss, schema parity,
 preflight, per-item failure, bounds, deferred retrieval and conservative report
 observations; they do not prove live model usage. Requested live CLI
-qualification follows the [dev guide](dev-environment.md) and
+qualification follows the Zed route in
 [read API scenarios](../features/tool-discovery-and-read-batch/index.md#live-cli-qualification).
 Cancellation interleavings not established by bound events stay unverified.
 Expected literal bytes, current effective schemas, receipt identity and explicit
@@ -584,15 +582,13 @@ scripts/cortex-xtask.sh test-fast
 - The runner is the Rust `cortex-xtask test-fast` command. It runs its steps one at
   a time, never in parallel, in the same checkout, each under GNU
   `timeout --kill-after=5`: `build` (900 s: `cargo build --locked --offline -p
-  cortex-acp -p cortex-paseo-tools -p workspace-service`), `cargo` (1140 s, about 790 s of
+  cortex-acp -p cortex-owner-tools -p workspace-service`), `cargo` (1140 s, about 790 s of
   test binaries on an idle host, see [the test matrix](test-matrix.md#the-non-paid-default-command): the
   headless crates `workspace-protocol`, `cortex-core`, `cortex-engine`,
-  `workspace-service`, `cortex-acp`, `cortex-paseo-tools` and `cortex-xtask`),
+  `workspace-service`, `cortex-acp`, `cortex-owner-tools` and `cortex-xtask`),
   `desktop` (900 s: `cortex-workspace-desktop --no-default-features`), `remote`
   (900 s: `workspace-remote`, `workspace-client` and `cortex-workspace-android`), `ui`,
-  `desktop-ui` and `phone-ui` (Vitest with `--testTimeout=60000`, 600 s each), `paseo-typecheck`
-  (600 s) and one `paseo-<name>` step per `test:*` script in
-  `integrations/paseo/package.json` (180 s each).
+  `desktop-ui` and `phone-ui` (Vitest with `--testTimeout=60000`, 600 s each).
 - `--list` prints the steps without running them; `--only NAMES` and `--skip NAMES`
   select steps by name (comma-separated; an unknown name fails). Every nonzero exit
   propagates.
@@ -637,19 +633,15 @@ The runtime's final verifier allows 20 minutes of child execution and retains up
 that budget. For full default-suite coverage, use `scripts/cortex-xtask.sh test-fast
 --list` to enumerate steps (this does not run tests), then declare independent
 verifier commands using `--only`. Keep the generated order: one command each for
-`build`, `cargo`, `desktop`, `ui`, `remote`, `desktop-ui`, `phone-ui` and
-`paseo-typecheck`, then up to five `paseo-…` steps per command. For example:
+`build`, `cargo`, `desktop`, `ui`, `remote`, `desktop-ui` and `phone-ui`. For example:
 
 ```text
 ["scripts/cortex-xtask.sh", "test-fast", "--only", "build"]
 ["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"]
 ```
 
-Use comma-separated names for a group; cover each listed step exactly once. This
-checkout's 21 default Paseo test scripts need five groups, leaving room for
-`check-generated` and `package check` within the 16-command plan limit. A group of
-five uses at most 15 minutes 25 seconds for the test processes, plus wrapper and
-startup time. Keep all commands sequential, in the same checkout, with `build`
+Use comma-separated names for a group; cover each listed step exactly once, leaving
+room for `check-generated` and `package check` within the 16-command plan limit. Keep all commands sequential, in the same checkout, with `build`
 before suites that launch its service binary. Confirm the ignored `target/`
 directory exists before verification so the sandbox can preserve build artifacts
 between commands. Install the locked dependencies in each Node step directory and
@@ -836,42 +828,29 @@ verifies the reviewed Rust/CLI dependency pins without a build or network.
 ## Sequencing
 
 Run package, profile-generation and test checks sequentially in the same
-checkout. Use the smallest meaningful tests first. Before any check that spawns
-the local Paseo fake endpoint (including `test-fast`), prepare the checkout-local
-plugin prerequisites in order:
-
-```
-npm --prefix integrations/paseo ci
-npm --prefix integrations/paseo run typecheck
-```
-
-The endpoint imports `ws` and `@getpaseo/protocol/messages` from the locked local
-dependencies; missing imports fail startup, not binding qualification. The Node
-scripts also require a Node version supporting `--experimental-strip-types`.
-These no-paid prerequisites do not install a production plugin or qualify a live
-daemon.
+checkout. Use the smallest meaningful tests first. Install each Node package's locked dependencies (`npm --prefix PACKAGE ci`) before its
+checks. The Node scripts require a Node version supporting
+`--experimental-strip-types`.
 
 ## Diagnostics (no model call)
 
 `scripts/cortex-xtask.sh prerequisite-probe` prints a read-only inventory of the
 native-build prerequisites (inventory only, never an install). The Python
 diagnostics report (`cortex_diagnose`) was removed without replacement. The
-read-only `cortex-paseo-tools` readers (`project-root`, `task-id`, `worker-history`,
-`worker-results`, `running-commands`, `pipeline`) report the state of a project store
-without a model call. For final-default propagation and bound lifecycle metadata, use
-the Rust lifecycle and `cortex-paseo-tools` suites; they use a fake downstream
+read-only `cortex-owner-tools task-timings` reader reports a task's timings from a
+project store without a model call. For final-default propagation and bound lifecycle metadata, use
+the Rust lifecycle and `cortex-owner-tools` suites; they use a fake downstream
 subprocess and do not prove paid host behavior.
 
 ## Setup status (read-only)
 
 ```
-scripts/cortex-paseo-tools.sh status
+scripts/cortex-owner-tools.sh status
 ```
 
 `status` prints one JSON document (sorted keys); a refusal prints `error: ...` on
 stderr and exits 1. The setup commands are `status`, `init-storage`,
-`bootstrap-paseo-git-install`, `configure-paseo-plugin-launch`,
-`install-paseo-plugin`, `validate-connection --connection ID`, `add-connection --engine ENGINE`
+`validate-connection --connection ID`, `add-connection --engine ENGINE`
 (native-account registration only; API-key and install-record options are refused),
 `install-engine --engine ENGINE`,
 `add-opencode-connection [--binary PATH] [--name NAME]`, `refresh-catalog [--workspace PROJECT]` and
@@ -907,45 +886,32 @@ qualification. Use existing production native accounts, check native login
 status without printing credentials, and do not copy credentials, create test
 accounts or log in.
 
-### Paseo `cli` and `desktop`
-
-Run Paseo checks only through the [isolated dev Paseo environment](dev-environment.md):
-the permanent `~/.paseo-dev` daemon, separate `~/.config/Paseo-dev` Electron
-profile, a disposable project, and the Cortex runtime launched by that daemon
-from the explicit absolute checkout plugin path. Do not use production
-`~/.paseo` or the production Cortex agent. `cli` is headless; Paseo `desktop`
-uses the isolated Electron app.
+### Paid probes and the smoke harness
 
 The paid probes retain their safety guard and require both flags, with an
 approval reference naming the owner's request:
 
 ```
-scripts/cortex-paseo-tools.sh probe-codex --i-authorize-paid-call --approval-ref owner-request-<date>-cli
-scripts/cortex-paseo-tools.sh probe-claude --i-authorize-paid-call --approval-ref owner-request-<date>-cli
+scripts/cortex-owner-tools.sh probe-codex --i-authorize-paid-call --approval-ref owner-request-<date>-zed
+scripts/cortex-owner-tools.sh probe-claude --i-authorize-paid-call --approval-ref owner-request-<date>-zed
 ```
 
-The default automated suite remains no-paid. A `cli` check establishes runtime
-and protocol behavior only; a probe or GUI observation supports only the exact
-surface it exercises.
+The default automated suite remains no-paid. A probe or GUI observation supports
+only the exact surface it exercises.
 
 The Python route preflight, task-inspection, qualification-assertion and
 case-observer scripts (`cortex_inspect_task`, `cortex_qualification_assert`,
 `cortex_qualification_observer`, `cortex_timeline`, `cortex_trace_view`) were removed
-without replacement on 2026-11-16, as were the `--wire-trace`, `route-preflight` and
-`binding` modes of the dev wrapper. A requested `cli` run therefore reads its outcome
-from the disposable project's channel store through the read-only
-`cortex-paseo-tools` readers (`project-root`, `task-id`, `worker-history`,
-`worker-results`, `running-commands`, `pipeline`) and the Paseo timeline
-(see [the dev guide](dev-environment.md)); the owner-selected route is recorded with
-the run, and an unrun assertion is reported as unrun, never inferred as passed.
+without replacement on 2026-11-16. A live run records the owner-selected route,
+and an unrun assertion is reported as unrun, never inferred as passed.
 
-`scripts/cortex-paseo-tools.sh acp-smoke` is the no-paid startup smoke harness
+`scripts/cortex-owner-tools.sh acp-smoke` is the no-paid startup smoke harness
 (launch/protocol surface only, not GUI evidence).
 Run both documented fixture forms from the checkout root after source/package checks:
 
 ```
-scripts/cortex-paseo-tools.sh acp-smoke
-scripts/cortex-paseo-tools.sh acp-smoke --fixture-connection
+scripts/cortex-owner-tools.sh acp-smoke
+scripts/cortex-owner-tools.sh acp-smoke --fixture-connection
 ```
 
 The second mode supplies only an isolated fake API-key identity in temporary XDG settings; the harness asserts that it is not routable on the native host (and refuses with the same missing-route reason). It verifies no migration of owner data and no paid execution.
@@ -1208,15 +1174,14 @@ qualify the exact archive, install it on the owner's computer without requiring
 a typed sudo password, and leave it installed for inspection. The standing
 approval `owner-answer-2026-11-29-dev-deb` covers exactly one short paid
 standalone Workspace Dev `desktop` scenario on the owner-selected light-tier
-model per qualifying task. It does not cover Paseo, additional scenarios or
+model per qualifying task. It does not cover additional scenarios or
 any release-channel installation.
 
 Smoke and drive run the extracted **Dev channel** package as the owner: real
 HOME, session bus and keyring, the existing native Codex/Claude logins and the
 existing GitHub CLI login. Use private Dev XDG roots, private authenticated Xvfb
 and a disposable Git project. There is no nested sandbox lab. Never install,
-modify or restart the release package or service, touch production `~/.paseo`,
-or use or change the owner's projects, settings, registrations or stores during
+modify or restart the release package or service, or use or change the owner's projects, settings, registrations or stores during
 qualification.
 
 Run from the checkout. Use the host outside-command route for qualification and
@@ -1470,116 +1435,6 @@ Keep historical results bound to their original archive, task and session.
 A no-paid smoke of a new archive establishes startup observations only; it
 does not renew historical tool-call results or pass any cell above.
 
-## Paseo plugin (`integrations/paseo/`)
-
-Dependency security checks are separate from installation/test success. Run
-`npm --prefix integrations/paseo audit --json` and retain its nonzero exit when
-findings remain. The [dated dependency disposition](paseo-dependency-audit.md)
-records the unpatched braces advisory and why a forced React Native upgrade is
-not a verified fix. The client-bundle regression checks generated-artifact inputs,
-not the installed host's dependency security.
-
-**Before any testing:** Install dev dependencies and verify type-check:
-
-```
-npm --prefix integrations/paseo ci
-npm --prefix integrations/paseo run typecheck
-```
-
-**Automated unit tests** (from `integrations/paseo/package.json`):
-
-```
-npm --prefix integrations/paseo run test:activation # server/plugin-activation.test.ts
-npm --prefix integrations/paseo run test:steer      # steer, steered worker cards through the real installed ACP bridge, and scalar/batch question transport regressions
-npm --prefix integrations/paseo run test:installed-questions -- /absolute/path/to/installed/Metro/index.js # installed question helper/component structure and state (no pixel rendering)
-npm --prefix integrations/paseo run test:native-queue -- /absolute/path/to/installed/Metro/index.js # installed queue/edit/send/retry helpers and provider; no GUI
-npm --prefix integrations/paseo run test:diff      # client/worker-panel-diff.test.ts
-npm --prefix integrations/paseo run test:status    # client/worker-panel-status.test.ts
-npm --prefix integrations/paseo run test:display   # display, assignment prompt and activity deduplication models
-npm --prefix integrations/paseo run test:terminal-status # authoritative terminal outcome projection
-npm --prefix integrations/paseo run test:command-stop # command list/stop RPC and client model
-npm --prefix integrations/paseo run test:worker-card # card model, card contrast/Space activation, and one stable worker-card identity across turns/replay (cancel vs. real failure)
-npm --prefix integrations/paseo run test:replay    # server/replay.test.ts
-npm --prefix integrations/paseo run test:thinking  # per-model efforts; a stale thinking choice the model lacks is dropped through the real ACP bridge
-npm --prefix integrations/paseo run test:coalesce  # client/coalesce.test.ts
-npm --prefix integrations/paseo run test:worker-result-batch # client/worker-result-batch.test.ts
-npm --prefix integrations/paseo run test:rpc-subscribe # client/rpc-subscribe.test.ts
-npm --prefix integrations/paseo run test:process-runner # server/process-runner.test.ts
-cargo test --locked --offline -p cortex-paseo-tools # Rust store readers and settings API: byte parity with the recorded outcomes of the former Python readers and management API (tests/parity-golden.json, tests/config-parity-golden.json; needs no Python)
-npm --prefix integrations/paseo run test:store-reader # server/store-reader.test.ts: Rust-launch store reads and every Settings operation class (and native automatic setup) with PATH emptied; needs the cortex-paseo-tools build above
-npm --prefix integrations/paseo run test:invoke-diagnostics # server/invoke-diagnostics.test.ts
-npm --prefix integrations/paseo run test:worker-history # server/worker-history.test.ts
-npm --prefix integrations/paseo run test:error-boundary # client/plugin-error-boundary.test.ts
-npm --prefix integrations/paseo run test:config         # server/config.test.ts
-npm --prefix integrations/paseo run test:settings      # client/settings-model.test.ts + client/settings-panel.test.ts
-npm --prefix integrations/paseo run test:client-bundle  # includes settings screen render-walk
-```
-
-For question transport or tab-label changes, run `test:installed-questions`
-alongside `test:steer`, not just the mock provider tests. The installed helper
-returns **header-keyed** answers; the tests include colliding topics and
-all-member custom-answer submission. This is no-paid, read-only bundle
-execution with component stand-ins, not a rendered Desktop qualification.
-Both `test:installed-questions` and `test:native-queue` require an explicit
-bundle path and do not discover an installation themselves. Run `test:native-queue`
-for native queue/edit/send/retry or provider-delivery changes, `test:display` for
-worker display/prompt/activity changes, `test:terminal-status` for terminal
-outcome reconciliation, and `test:command-stop` for command-control changes.
-The question harness binds stand-ins by inspected module export shape, not
-import position or a fixed dependency count; missing or ambiguous shapes fail.
-These installed-bundle checks do not launch or modify Paseo. On this Linux installation, discover the current file read-only with:
-
-```
-find /opt/Paseo/resources/app-dist/_expo/static/js/web -maxdepth 1 -name 'index-*.js' -print
-npm --prefix integrations/paseo run test:installed-questions -- /absolute/path/from/discovery/index-HASH.js
-```
-
-Select the observed installed bundle explicitly; report an absent/ambiguous
-bundle or incompatible helper as a blocker, not a skipped pass.
-
-A local sibling import must use its real `.ts` extension (e.g. `./pipeline.ts`),
-never a `.js` specifier standing in for it: `tsc`/esbuild remap `.js` to the
-sibling `.ts` file, but `node --experimental-strip-types` does not, and a
-`.js` specifier that resolves to nothing breaks every test that transitively
-imports it.
-
-**GUI testing** (verifies rendered user-facing behavior):
-
-Paseo 0.10.0 desktop evidence (2026-09-29) is inconsistent about availability, so the screen must be treated as unverified rather than reliably reachable. One earlier report described the implemented settings screen and component tests; two isolated live desktop checks found the plugin enabled/running at this worktree but no Cortex entry in Settings or matching command-palette result. The later recheck also inspected the rendered screenshots directly. These negative findings apply to the tested host/session, not every host version or feature flag. Because those desktop runs could not reach the screen, they did not exercise GUI settings reads/updates, saving, revision-conflict/error display, secret redaction, or the OpenCode section; component/render tests are not substitutes. The limitations of those desktop runs are stated here. The settings UI code now uses typed controls rather than JSON text editors; component/unit tests and a client-bundle render-walk establish neither that the screen is reachable in Paseo Desktop nor rendered GUI behavior. Use the existing documented CLI fallback for supported setup operations, including OpenCode onboarding, where the UI is unavailable. Use the isolated dev home/profile and a disposable project as described in [the dev Paseo environment guide](dev-environment.md).
-
-Always pass the plugin directory explicitly as a full absolute path. The plugin
-is edited in isolated git worktrees and the path changes between sessions.
-From the repository root:
-
-```
-npm --prefix integrations/paseo ci
-npm --prefix integrations/paseo run typecheck
-scripts/cortex-paseo-tools.sh paseo-dev -- start --timeout 60 --json
-scripts/cortex-paseo-tools.sh paseo-dev -- plugin install "$PWD/integrations/paseo" --json
-scripts/cortex-paseo-tools.sh paseo-dev gui
-```
-
-In Paseo Desktop, inspect the rendered behavior under test. If the Cortex Settings screen is available, check workspace selection, supported setting sections, validation/conflict behavior, redacted values, and explicit OpenCode onboarding; if it is absent, record that outcome and do not report those interactions as tested. The 2026-09-29 Paseo 0.10.0 checks found the plugin screen and command absent, with the later check also inspecting screenshot pixels. GUI form behavior remains unverified because those runs could not reach the screen. For Xvfb use `scripts/cortex-paseo-tools.sh paseo-dev gui --xvfb`.
-After testing, stop only the isolated dev daemon:
-
-```
-scripts/cortex-paseo-tools.sh paseo-dev -- daemon stop --timeout 15 --json
-```
-
-CLI access is secondary and supports diagnostics such as daemon health, plugin
-registration and logs. Keep the plugin path explicit when installing it:
-
-```
-scripts/cortex-paseo-tools.sh paseo-dev -- status --json
-scripts/cortex-paseo-tools.sh paseo-dev -- plugin ls --json
-scripts/cortex-paseo-tools.sh paseo-dev -- logs <agent-id> --json
-```
-
-For retained-history checks, omit `--tail` and retain the exit status, output
-byte count, structural event count, safe first/last event identities and any
-explicit error. The 0.9.2 observation that `--tail`, `--filter` and `--since` existed without pagination must not be assumed to apply to 0.10.0. Check the installed `logs --help`; if completeness cannot be independently established, mark that check unverified. Do not store message bodies or raw logs
-in repository documents or reports.
-
 ## Desktop build diagnostics
 
 The desktop, production UI and prototype share bounded vendor/application chunks;
@@ -1801,7 +1656,7 @@ timeout 900 cargo build --locked --offline -p workspace-service
 timeout 1500 cargo test --locked --offline -p workspace-service
 ```
 
-The Cortex Workspace local slice is documented in [Cortex Workspace](../cortex-workspace/index.md). Its checks are no-paid: they use fake engines and the scripted protocol peer, and they do not use a production Paseo installation or a production Cortex store. Run them sequentially in the same checkout, after `scripts/cortex-xtask.sh package stamp` when a package payload changed.
+The Cortex Workspace local slice is documented in [Cortex Workspace](../cortex-workspace/index.md). Its checks are no-paid: they use fake engines and the scripted protocol peer, and they do not use a production Cortex store. Run them sequentially in the same checkout, after `scripts/cortex-xtask.sh package stamp` when a package payload changed.
 
 ```
 scripts/cortex-xtask.sh check-pins
@@ -1898,7 +1753,7 @@ npm --prefix apps/cortex-workspace-android run test
 
 They cover pairing, the tunnel, refusals, revoke, restart, private-file permissions and the link format; the closed remote method policy and one end-to-end run through a real service on a temporary socket; both request-policy profiles; the phone and Remote access interface tests (`npm --prefix packages/workspace-ui run test`) and the app's shell test. `workspace-remote` and `workspace-client` also cross-compile for `aarch64-linux-android`, and a debug APK of the app was built on the development machine. Not verified: anything on a physical Android device or emulator (install, launch, camera and QR scan, touch, keyboard, Back, lifecycle, network changes), a connection through a relay, pairing between a real phone and a real desktop, the rendered layout gates for the phone markup, the Android job of the release workflow (never run) and the Remote access page in the native desktop window. These are not release gates.
 
-`scripts/cortex-xtask.sh test-fast` (see [test matrix](test-matrix.md)) runs the bounded no-paid cargo, Vitest and Paseo suites sequentially in one command.
+`scripts/cortex-xtask.sh test-fast` (see [test matrix](test-matrix.md)) runs the bounded no-paid cargo and Vitest suites sequentially in one command.
 
 - `cargo test --locked` covers the default member, the headless protocol crate. Focused service checks use `cargo test --locked -p workspace-service`; headless native bridge checks use `cargo test --locked -p cortex-workspace-desktop --no-default-features`. Full native-feature tests require the Docker builder, not host development packages.
 - `scripts/cortex-xtask.sh build-deb --test-workspace` (or the `scripts/build-dev-deb.sh` wrapper with the same option) builds the `.deb` for the dev channel in the Docker builder image and runs the locked Cargo workspace tests there. It requires Docker usable without sudo and creates artifacts under `.workspace-build/`. `--release` requires a GitHub Actions manual workflow on clean `main`; `--ci-dev` requires the same on clean `dev`. Local builds default to dev. Explicit owner-run `./scripts/build-prod-deb.sh --check-install` selects `--local-release`, accepts `local-owner-test` at the Rust and packaging guards, and produces a non-official production-channel archive under `.workspace-build/local-prod/build-*/`. Its version ends in `.local` and cannot pass the GitHub publisher's version check. The install smoke is not release-channel installed desktop acceptance; that handoff remains unqualified.
@@ -1994,12 +1849,12 @@ run the latency comparison on those unchanged executables.
 
 ## What automated evidence cannot close
 
-The no-paid automated suite cannot reach a paid engine and does not establish rendered GUI behavior. The settings screen's client-bundle render-walk uses compiled UI plus host shims; it is not a visual Paseo Desktop result. The UI test coverage also includes `client/settings-model.test.ts` (run with `node --experimental-strip-types integrations/paseo/client/settings-model.test.ts`) and the config RPC end-to-end test. Use isolated dev Paseo for applicable live checks. A rendered desktop check must inspect the actual Settings screen and relevant behaviors (workspace selection, read/update, conflicts/redaction, and OpenCode opt-in) in the Electron app; CLI, logs, simulated render-walk, or CDP alone are not GUI evidence. Each probe or GUI observation supports only the exact surface exercised.
+The no-paid automated suite cannot reach a paid engine and does not establish rendered GUI behavior. A rendered desktop check must inspect the actual window and relevant behaviors; CLI output, logs or simulated render-walks alone are not GUI evidence. Each probe or GUI observation supports only the exact surface exercised.
 
 
 ## Settings-only routing and profile deletion checks
 
-For routing/settings changes, run the applicable focused Rust tests (`cargo test -p workspace-service --test routing_management --test settings_view --test defaults_profiles`, `cargo test -p cortex-paseo-tools`) and the complete unfiltered routing/profile integration tests. For Paseo settings changes run the documented typecheck and the complete config/settings scripts, not a filtered pass. Automated tests do not prove production migration or installed GUI reachability. Production migration is a separately authorized config-only operation: inspect current revision, preview candidate, review preservation/diff and digests, obtain consent, apply against that exact revision, then verify resulting settings and backup/rollback evidence. Never mutate production during package verification. Paid qualification is not requested by default and, if requested, requires a named mode and explicit owner-selected route; do not silently select a substitute.
+For routing/settings changes, run the applicable focused Rust tests (`cargo test -p workspace-service --test routing_management --test settings_view --test defaults_profiles`, `cargo test -p cortex-owner-tools`) and the complete unfiltered routing/profile integration tests. Automated tests do not prove production migration or installed GUI reachability. Production migration is a separately authorized config-only operation: inspect current revision, preview candidate, review preservation/diff and digests, obtain consent, apply against that exact revision, then verify resulting settings and backup/rollback evidence. Never mutate production during package verification. Paid qualification is not requested by default and, if requested, requires a named mode and explicit owner-selected route; do not silently select a substitute.
 
 Quota settings changes additionally run the complete unfiltered `workspace-service` and `cortex-core` suites. They cover exact arbitrary identities/labels, conservative missing/unmapped mappings, ambiguity refusal before IO, project precedence, shuffled catalogs, menu/selection agreement, expiry, explicit candidate migration and snapshot round-trip. Keep existing authentication/CLI zero-cost/TTL/negative-cache tests; no global owner-template injection, skips or deselection. Run the documented plugin `ci`, `typecheck`, `test:config`, `test:settings` and `test:client-bundle` sequentially for typed quota controls. Package payload stamping and final whole-suite verification remain separate downstream steps; these source/component checks establish neither live quota evidence nor rendered host reachability.
 
@@ -2033,13 +1888,12 @@ The service journeys need a current debug `workspace-service` binary. Availabili
 ## Orchestration timing and developer wire-trace checks
 
 The timeline (`cortex_timeline`), trace viewer (`cortex_trace_view`) and developer
-wire-trace (`paseo-dev --wire-trace`) tools were Python-era diagnostics. They were
+wire-trace tools were Python-era diagnostics. They were
 removed on 2026-11-16 without replacement, so orchestration timing and wire traces
 are not observable through a supported tool today; report such a check as not run
 with that blocker instead of inferring a result. The Rust scheduler, completion and
 gateway suites (`cargo test -p cortex-core`, `-p cortex-engine`, `-p workspace-service`)
-remain the no-paid regressions for early review, digest caching and speculative
-verification.
+remain the no-paid regressions for early review and digest caching.
 
 After documentation edits, regenerate the package hash and check it sequentially:
 

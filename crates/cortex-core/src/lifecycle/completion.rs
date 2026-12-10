@@ -5312,7 +5312,7 @@ mod failure_excerpt_tests {
 
     #[test]
     fn late_stage_failure_survives_excerpt_limits() {
-        let marker = "test-fast: step=28 stage=paseo-display exit=23";
+        let marker = "test-fast: step=28 stage=ui-display exit=23";
         let timeout = "test-fast: step=29 stage=remote exit=124";
         let output = format!(
             "{}{}test-fast: step=27 stage=ui exit=0\n\
@@ -5376,7 +5376,7 @@ mod failure_excerpt_tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE runtime_requests(task_id, actor, operation, result_json)")
             .unwrap();
-        let marker = "test-fast: step=28 stage=paseo-display exit=23";
+        let marker = "test-fast: step=28 stage=ui-display exit=23";
         let observation = json!({
             "tool_call_ref": "exact-receipt",
             "observation": {

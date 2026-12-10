@@ -1691,8 +1691,8 @@ mod native_acceptance_tests {
             &runtime,
             json!([{"name":"Paid live qualification","outcome":"not_run",
                 "blocker":"paid live check not requested by the owner"}]),
-            json!([{"name":"Paseo CLI qualification","outcome":"not_run",
-                "command":["scripts/cortex-paseo-tools.sh","probe-codex"],
+            json!([{"name":"Live CLI qualification","outcome":"not_run",
+                "command":["scripts/cortex-owner-tools.sh","probe-codex"],
                 "blocker":"paid live check not requested by the owner"}]),
         )
         .await;

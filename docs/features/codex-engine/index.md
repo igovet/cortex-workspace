@@ -2,7 +2,6 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
-
 Cortex is an outgoing ACP v1 client of a pinned, operator-verified
 `@agentclientprotocol/codex-acp` install (Node.js entry point over the Codex
 App Server) — the exact same outgoing-client role documented for
@@ -153,12 +152,7 @@ MCP schema budget, private reviewer, per-turn config, custom-tool reporting,
 typed-history patch and restored compaction metadata keep their existing
 exact-source guards.
 
-The owner's engine directory already contained 2.1.1. This checkout's
-discovery selection changed **2.0.1 → 2.1.1** after qualification; the approved
-`connections.engine_update.update_engine("codex-acp")` operation returned
-no update because the installation was already current. The fallback is now
-2.1.1. No production Paseo installation or plugin was changed, and a running
-older runtime/session is not hot-upgraded by editing this checkout.
+The owner's engine directory already contained 2.1.1. This checkout's discovery selection changed **2.0.1 → 2.1.1** after qualification; the approved `connections.engine_update.update_engine("codex-acp")` operation returned no update because the installation was already current. The fallback is now 2.1.1.
 
 This installed 2.1.1 copy resolves **Codex CLI 0.159.3** (the npm dependency is
 `^0.159.1`, not a fixed binary version). Sanitized native login status reports
@@ -462,35 +456,9 @@ to `indeterminate` (the engine may be left in a mixed state; a fresh
 
 ## Client-facing selection surface: provider, model, effort
 
-For Zed, Cortex offers three independent `SessionConfigOption`s:
-`provider` (category `provider`, `catalog.labels
-.build_connection_label`), `model` (category `model`, scoped to the
-selected provider's own `ExecutionRoute.model` values), and
-`thought_level` (category `thought_level`, scoped to the selected model —
-unchanged from the mapping described above). Paseo's installed ACP picker
-only displays the `model` category, so Cortex supplies it a combined
-model list with exact route IDs across configured providers. Selecting
-one updates the concrete provider and model together. Selecting provider+model
-resolves to one concrete `ExecutionRoute`/`ConfigurationService` revision
-through the same flow every other selection already used; an
-unsupported value is refused by `configuration.resolution
-.validate_dependent_settings` / `engine.codex_adapter_acp
-._require_supported_option`, never silently accepted. Changing `provider`
-necessarily changes engine and so may change the valid model/effort sets:
-the same model *name* is kept across the switch only if the new provider
-happens to offer it too, otherwise the new provider's own first model is
-used explicitly and `thought_level` is always reset — never a silently
-kept invalid model, never a silently dropped choice. See
-`build_provider_option`/`build_model_option` and
-`_apply_config_selection`.
+For Zed, Cortex offers three independent `SessionConfigOption`s: `provider` (category `provider`, `catalog.labels .build_connection_label`), `model` (category `model`, scoped to the selected provider's own `ExecutionRoute.model` values), and `thought_level` (category `thought_level`, scoped to the selected model — unchanged from the mapping described above). Selecting one updates the concrete provider and model together. Selecting provider+model resolves to one concrete `ExecutionRoute`/`ConfigurationService` revision through the same flow every other selection already used; an unsupported value is refused by `configuration.resolution .validate_dependent_settings` / `engine.codex_adapter_acp ._require_supported_option`, never silently accepted. Changing `provider` necessarily changes engine and so may change the valid model/effort sets: the same model *name* is kept across the switch only if the new provider happens to offer it too, otherwise the new provider's own first model is used explicitly and `thought_level` is always reset — never a silently kept invalid model, never a silently dropped choice. See `build_provider_option`/`build_model_option` and `_apply_config_selection`.
 
-Independently of the route, every client also receives the user's access
-mode: Zed as the `access_mode` config option, Paseo as ACP `modes` (its mode
-control) — see
-[permissions](../permissions-and-containment/index.md#access-mode-guarded-and-auto).
-`session/set_mode` sets only that mode. Fresh ACP sessions initialize Development
-for brokered writing-worker host commands; Guarded and explicit Auto remain
-selectable. No access mode changes the Codex session mode or native-tool policy; see the permission page for Docker/alias limits.
+Independently of the route, every client also receives the user's access mode: `session/set_mode` sets only that mode. Fresh ACP sessions initialize Development for brokered writing-worker host commands; Guarded and explicit Auto remain selectable. No access mode changes the Codex session mode or native-tool policy; see the permission page for Docker/alias limits.
 
 The `/cortex-model <route label or route id>` slash command still selects
 a whole route (any provider) at once, for a host with no
@@ -530,7 +498,7 @@ sending a prompt or failing the engine session. It runs before the session's
 first prompt, so a process that already saved an identical observation (same
 connection, install and `configOptions` apart from current selections, within
 six hours) skips it: the per-model probe cost seconds per worker session.
-The former manual `record-observation` setup command was removed; use `refresh-catalog` (`scripts/cortex-paseo-tools.sh refresh-catalog`).
+The former manual `record-observation` setup command was removed; use `refresh-catalog` (`scripts/cortex-owner-tools.sh refresh-catalog`).
 
 ## Evidence levels
 
@@ -595,17 +563,7 @@ it does not prove model visibility or compliance. Native Codex compaction
 persistence remains unqualified. Cortex does not use a separate user-prompt
 role block for delivery.
 
-The same automatically generated private adapter normalizes Codex App Server
-`rawResponseItem/completed` records for `custom_tool_call` and
-`custom_tool_call_output`. It emits one ACP tool lifecycle for each exact
-`call_id`, maps `exec`, `apply_patch`, and `view_image` to the corresponding
-portable operation kinds, and preserves the observed input, output, exit code,
-and failure status. The mapping also handles nested `responseItem`/
-`rawResponseItem` envelopes and historical replay events. This is a display
-and evidence-preservation bridge: it does not invent a tool result or turn
-missing output into success. The no-paid installed-bundle trace covers the
-serialized transformation and replay shapes; live Paseo visibility for a
-real project task remains unverified until a fresh retained client run.
+The same automatically generated private adapter normalizes Codex App Server `rawResponseItem/completed` records for `custom_tool_call` and `custom_tool_call_output`. It emits one ACP tool lifecycle for each exact `call_id`, maps `exec`, `apply_patch`, and `view_image` to the corresponding portable operation kinds, and preserves the observed input, output, exit code, and failure status. The mapping also handles nested `responseItem`/ `rawResponseItem` envelopes and historical replay events. This is a display and evidence-preservation bridge: it does not invent a tool result or turn missing output into success.
 
 ## Terminal-output deltas
 
@@ -618,39 +576,11 @@ completes. The accumulator is bounded at 4 MiB. If that bound is reached, the
 merged output includes an explicit truncation marker and
 `output_truncated=true`; it is never silently presented as complete.
 
-This is output preservation, not verification. A terminal completion with no
-observed output remains unavailable, and truncated output cannot satisfy a
-check that requires complete output. Paseo replay receives the same observed
-or truncated distinction through the durable tool event rather than inferring
-content from a model report.
+This is output preservation, not verification. A terminal completion with no observed output remains unavailable, and truncated output cannot satisfy a check that requires complete output.
 
 ## MCP bridge
 
-`build_mcp_servers` always puts Cortex's authenticated
-server first. Additional stdio servers come from the Cortex-owned registry
-(`$XDG_CONFIG_HOME/cortex/mcp-servers.json`) and, when supplied, the ACP client's
-`session/new` `mcpServers` list. Paseo currently sends an empty list, so the
-registry is the portable configuration path for tools such as
-`codebase-memory-mcp`. The effective list is loaded on `session/new` and again
-for `session/load`, then passed to the coordinator and worker engine sessions.
-An owner-registry server may set `"roles": ["coordinator"]` or
-`"roles": ["worker"]` (or both) to expose it only to those engine sessions.
-Omitting `roles` retains visibility for both. Cortex validates this field and
-removes it before the ACP `session/new` request. The optional `engines` array
-can select `"codex-acp"` and/or `"claude-agent-acp"`; it is matched against
-the verified route connection's engine and likewise never sent on the ACP
-wire. For example, a browser MCP server intended only for Claude workers uses
-`"roles": ["worker"], "engines": ["claude-agent-acp"]`.
-The session log records only
-the selected server names and count, bounded to 64 names with an explicit
-truncation flag; it does not claim to have observed those servers' tools.
-This controls server visibility, not individual tools within a server.
-Zed's forwarded entries remain supported as explicit session-scoped additions;
-the global registry wins on duplicate names. Registry files are owner-only and
-their environment values are never persisted in the project store or
-diagnostics. A project-local registry is intentionally ignored. A live
-Codex/Claude run is still required to qualify that each configured server is
-actually started and used by the pinned engine.
+`build_mcp_servers` always puts Cortex's authenticated server first. Additional stdio servers come from the Cortex-owned registry (`$XDG_CONFIG_HOME/cortex/mcp-servers.json`) and, when supplied, the ACP client's `session/new` `mcpServers` list. The effective list is loaded on `session/new` and again for `session/load`, then passed to the coordinator and worker engine sessions. An owner-registry server may set `"roles": ["coordinator"]` or `"roles": ["worker"]` (or both) to expose it only to those engine sessions. Omitting `roles` retains visibility for both. Cortex validates this field and removes it before the ACP `session/new` request. The optional `engines` array can select `"codex-acp"` and/or `"claude-agent-acp"`; it is matched against the verified route connection's engine and likewise never sent on the ACP wire. For example, a browser MCP server intended only for Claude workers uses `"roles": ["worker"], "engines": ["claude-agent-acp"]`. The session log records only the selected server names and count, bounded to 64 names with an explicit truncation flag; it does not claim to have observed those servers' tools. This controls server visibility, not individual tools within a server. Zed's forwarded entries remain supported as explicit session-scoped additions; the global registry wins on duplicate names. Registry files are owner-only and their environment values are never persisted in the project store or diagnostics. A project-local registry is intentionally ignored. A live Codex/Claude run is still required to qualify that each configured server is actually started and used by the pinned engine.
 
 Inherited Codex account MCP entries are a separate source from these explicit
 session servers. The Cortex-owned child launcher invokes the verified CLI with
@@ -813,18 +743,18 @@ The Rust engine layer never routes through the legacy native Codex `_meta` adapt
 
 ## Probe usage (requires explicit approval)
 
-`scripts/cortex-paseo-tools.sh probe-codex` runs exactly one bounded real prompt (a single reply word) through an explicitly named adapter executable. **It is never run with authorization flags in the automated tests**; only the refusal and `--plan` paths are exercised.
+`scripts/cortex-owner-tools.sh probe-codex` runs exactly one bounded real prompt (a single reply word) through an explicitly named adapter executable. **It is never run with authorization flags in the automated tests**; only the refusal and `--plan` paths are exercised.
 
 ```sh
 # Always safe: refuses before any file read, workspace creation or process start.
-scripts/cortex-paseo-tools.sh probe-codex
+scripts/cortex-owner-tools.sh probe-codex
 # exit 2
 
 # Always safe: prints the steps it would take, executes nothing.
-scripts/cortex-paseo-tools.sh probe-codex --plan
+scripts/cortex-owner-tools.sh probe-codex --plan
 
 # NEVER run this without genuine, out-of-band human authorization:
-# scripts/cortex-paseo-tools.sh probe-codex \
+# scripts/cortex-owner-tools.sh probe-codex \
 #   --i-authorize-paid-call --approval-ref "<real approval reference>" \
 #   --adapter /absolute/path/to/codex-acp [--model <model>] --output /path/to/result.json
 ```

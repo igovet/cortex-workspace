@@ -4,7 +4,7 @@ import { Board } from "./board";
 import { sprintDockId, WorkDockFrame } from "./work-dock";
 import { TaskBranch } from "./task-branch";
 import { batch, createEffect, createMemo, createSignal, createUniqueId, For, Match, on, onCleanup, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
-import { automaticQueueOf, COMPLEXITY_LABELS, dependencyProblem, isOpen, openPlanningQuestion, queueDrivenMode, runBlocker, sprintCloseBlockers, SPRINT_RUN_MODES, type AttachmentInput, type PlanItem, type Sprint, type SprintGraphEdit, type WorkspaceState } from "@cortex/workspace-domain";
+import { automaticQueueOf, COMPLEXITY_LABELS, dependencyProblem, effectiveProfile, isOpen, openPlanningQuestion, queueDrivenMode, runBlocker, sprintCloseBlockers, SPRINT_RUN_MODES, type AttachmentInput, type PlanItem, type Sprint, type SprintGraphEdit, type WorkspaceState } from "@cortex/workspace-domain";
 import { attachmentName } from "./attachments";
 import { dependentWhy, editNotice, linkProblem, linkWords, liveModel, placeWords, watchLiveGraphs, type LiveModel } from "./live-graph";
 import { AttachChips } from "./composer";
@@ -16,6 +16,7 @@ import { ScreenActive } from "./freshness";
 import { A, I, Keyed, MenuItem, Modal, navigateMenu, placeFocus, Pop } from "./kit";
 import { ActionBar, Page, revealCutIn, revealWhenCut, SectionHead, Toolbar, type StripItem, type StripTone } from "./layout";
 import { Hint } from "./settings-kit";
+import { ProfileMenu } from "./profile-pick";
 import { Answered, QuestionForm, type AskAnswer } from "./questions";
 import type { Route } from "./router";
 import { activePlanningWarning, clock, decisionRoute, humanStatus, classifiedPlanningFailure, planningChangeRequired, planningFailureDetails, planningRequestInvalid, savedPlanningText, stoppedPlanningText, planningTaskOf, describeSprintMode, sprintModeLabel, sprintTitle, sprintView, stopReason, type ProjectSummary } from "./selectors";
@@ -732,6 +733,28 @@ function Plan(props: PlanProps) {
   </section>;
 }
 
+/**
+ * The settings profile the sprint's tasks run under. A sprint hands its pinned profile to every task created from it; a task may
+ * still pick its own. It can change until the plan has created tasks, because those tasks already carry what the sprint gave them.
+ */
+function SprintProfile(props: { sprint: Sprint; project: string }) {
+  const ws = useWs();
+  const config = () => ws.machine().config;
+  const project = () => ws.store.state().projects.find(p => p.id === props.project);
+  const inherited = () => effectiveProfile(config(), { project: project() });
+  const here = () => effectiveProfile(config(), { project: project(), sprint: props.sprint });
+  const off = () => ws.gate("set_sprint_settings") ?? (props.sprint.materializedVersion !== null ? "Tasks already exist. Change a task's profile on the task." : undefined);
+  const pick = (id: string | null) => {
+    const target = id ?? inherited().id;
+    if (target) void ws.run({ type: "set_sprint_settings", sprintId: props.sprint.id, settings: { ...props.sprint.settings, profile: { id: target } } });
+  };
+  return <Show when={ws.store.mode !== "demo" || config().profiles.length > 0}>
+    <span class="cap faint l-compact-hide">Profile</span>
+    <ProfileMenu toolbar id="m-sprint-profile" label="Settings profile of this sprint" config={config()} inherited={inherited()} value={props.sprint.settings?.profile?.id ?? null} onPick={pick} disabled={off()} />
+    <Show when={props.sprint.settings?.profile && !off()}><button class="btn btn-line btn-sm" type="button" data-tooltip="Pin the profile's current settings to this sprint" onClick={() => pick(props.sprint.settings!.profile!.id)}>Re-apply</button></Show>
+    <Show when={here().deleted}><span class="cap faint">Deleted profile; pinned settings kept</span></Show>
+  </Show>;
+}
 /** Conversation is always available; Workers appears when the linked planner row is loaded. */
 function Tabs(props: { route: SprintRoute; sprint: Sprint; inDetails?: boolean }) {
   const hasGit = useSprintGit(() => props.sprint);
@@ -747,8 +770,9 @@ function Tabs(props: { route: SprintRoute; sprint: Sprint; inDetails?: boolean }
     <A class="tab" role="tab" to={at("summary")} aria-selected={props.route.tab === "summary" ? "true" : "false"}>Summary</A>
   </div>;
   const checkout = () => <Show when={hasGit() && props.sprint.checkout}><SprintCheckout sprint={props.sprint} /></Show>;
-  return <Show when={props.inDetails} fallback={<><Toolbar small class="tabs" mid={views} /><Show when={hasGit() && props.sprint.checkout}><Toolbar small mid={checkout()} /></Show></>}>
-    {views}{checkout()}
+  const profile = () => <SprintProfile sprint={props.sprint} project={props.route.project} />;
+  return <Show when={props.inDetails} fallback={<><Toolbar small class="tabs" mid={views} /><Toolbar small mid={<>{checkout()}{profile()}</>} /></>}>
+    {views}{checkout()}{profile()}
   </Show>;
 }
 

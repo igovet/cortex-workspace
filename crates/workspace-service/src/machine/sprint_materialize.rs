@@ -508,7 +508,22 @@ pub(super) fn apply_auto_member_settings(
     options["sprintMemberDefaults"] = json!({"mode":mode,"language":language,
         "coordinator":{"mode":"auto","strategy":auto_strategy(sprint_strategy, complexity),
             "adaptiveEscalation":adaptive}});
+    inherit_profile(options, sprint);
     true
+}
+
+/// A sprint's pinned settings profile is the profile of every task created from it, unless
+/// the owner later gives a task its own. It rides with the member's saved settings.
+pub(super) fn inherit_profile(options: &mut Value, sprint: &Value) {
+    let profile = &sprint["settings"]["profile"];
+    if !profile.is_object() {
+        return;
+    }
+    for key in ["settings", "sprintMemberDefaults"] {
+        if options[key].is_object() {
+            options[key]["profile"] = profile.clone();
+        }
+    }
 }
 
 /// `unbound`: the declared complexity of a member the runtime was asked to route
@@ -547,6 +562,7 @@ pub(super) fn apply_automatic_member_settings(
                 json!({"origin":"automatic","complexity":complexity});
         }
     }
+    inherit_profile(options, sprint);
 }
 
 /// What the runtime answered for one member's declared complexity: a route that

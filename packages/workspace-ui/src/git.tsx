@@ -11,6 +11,7 @@ import { ActionBar, revealCutIn, SectionHead, Toolbar } from "./layout";
 import { conflictFacts, dirName, fileName, fileResolved, inConflict, mergeControls, worktreeRows, worktreeState, type WorktreeRow } from "./review-model";
 import type { Route } from "./router";
 import { sameBranch, type ProjectSummary } from "./selectors";
+import { Windowed } from "./windowed";
 
 const COLS = "minmax(0,1.5fr) minmax(0,1fr) 100px 110px 28px";
 const Row = (props: { path: string; status: string; children?: unknown }) => <>
@@ -113,11 +114,11 @@ function Status(props: { repo: ProjectRepo; c: RepoCheckout; codeAt: (path: stri
       <Show when={staged() > 0}><SectionHead class="git-g" title="Staged" count={staged()} /></Show>
       <For each={merge()?.files.filter(fileResolved) ?? []}>{f => <div class="gf"><Row path={f.path} status="M" /></div>}</For>
       <For each={merge()?.clean ?? []}>{f => <div class="gf"><Row path={f.path} status={f.status} /></div>}</For>
-      <Keyed each={group("staged")} by={f => f.path}>{f => <FileRow f={f()} c={c()} go={props.codeAt} />}</Keyed>
+      <Windowed each={group("staged")} by={f => f.path} height={30}>{f => <FileRow f={f()} c={c()} go={props.codeAt} />}</Windowed>
       <Show when={group("unstaged").length > 0}><SectionHead class="git-g" title="Unstaged" count={group("unstaged").length} /></Show>
-      <Keyed each={group("unstaged")} by={f => f.path}>{f => <FileRow f={f()} c={c()} go={props.codeAt} />}</Keyed>
+      <Windowed each={group("unstaged")} by={f => f.path} height={30}>{f => <FileRow f={f()} c={c()} go={props.codeAt} />}</Windowed>
       <Show when={group("untracked").length > 0}><SectionHead class="git-g" title="Untracked" count={group("untracked").length} /></Show>
-      <Keyed each={group("untracked")} by={f => f.path}>{f => <FileRow f={f()} c={c()} go={props.codeAt} />}</Keyed>
+      <Windowed each={group("untracked")} by={f => f.path} height={30}>{f => <FileRow f={f()} c={c()} go={props.codeAt} />}</Windowed>
       <Show when={c().files.length === 0 && !merge()}><div class="cap muted ws-pad">No uncommitted changes.</div></Show>
     </div>
     <div class="commit-box">

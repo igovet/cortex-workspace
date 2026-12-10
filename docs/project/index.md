@@ -30,8 +30,6 @@ Task conversations, sprint planning conversations and worker activity follow the
 - [Automated test matrix and CI](test-matrix.md)
 - [Packaging, onboarding and diagnostics](packaging.md)
 - [Bundled engine licence inventory](bundled-engine-licenses.md)
-- [Paseo plugin dependency audit](paseo-dependency-audit.md)
-- [Isolated dev Paseo environment](dev-environment.md)
 - [Configuration reference](../configuration.md)
 - [Native configuration observations and read effects](native-config-read.md)
 

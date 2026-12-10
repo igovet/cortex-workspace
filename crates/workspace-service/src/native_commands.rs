@@ -955,6 +955,14 @@ pub(super) async fn outside_capture(
                 })?).await;
         }
     };
+    // A command in an isolated copy reuses the base checkout's dependency output and the
+    // shared download caches; seeding is best effort and never blocks the command.
+    let build_env = {
+        let (base, copy) = (project_root.clone(), observation_root.clone());
+        tokio::task::spawn_blocking(move || crate::native_build_cache::prepare(&base, &copy))
+            .await
+            .unwrap_or_default()
+    };
     let askpass = crate::native_askpass::Channel::open(crate::native_askpass::Meta {
         task: task.clone(),
         task_title: goal,
@@ -995,6 +1003,7 @@ pub(super) async fn outside_capture(
             wait_supported,
             late: dir.join(&late_filename),
             scratch,
+            build_env,
         }),
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -1057,6 +1066,8 @@ pub(super) async fn outside_capture(
     }
     #[cfg(feature = "test-observations")]
     crate::native_outside_test_gate::before_registration(&argv, pid).await?;
+    let mut outside_phases = serde_json::Map::new();
+    let admission_started = std::time::Instant::now();
     let mut permit = crate::native_resources::command_channel(
         &executor,
         &identity,
@@ -1068,6 +1079,7 @@ pub(super) async fn outside_capture(
         || fence.check(&executor, &credential),
     )
     .await?;
+    outside_phases.insert("admission_ms".into(), json!(admission_started.elapsed().as_millis() as u64));
     let denials = {
         let t = task.clone();
         recv(executor.read(move |db| denials(db, &t))?).await?
@@ -1168,6 +1180,8 @@ pub(super) async fn outside_capture(
         drop(input);
         let mut announced = false;
         let mut stop_sent = false;
+        let process_started = std::time::Instant::now();
+        let mut poll = Duration::from_millis(1);
         let mut status = loop {
             let status = crate::native_command_handles::observe(&dir, &handle)?;
             if status["state"] == "finished" {
@@ -1183,13 +1197,17 @@ pub(super) async fn outside_capture(
                 crate::native_command_handles::stop(&dir, &handle)?;
                 stop_sent = true;
             }
+            // Back off from 1 ms so a trivial command is noticed at once.
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(25)) => {},
+                _ = tokio::time::sleep(poll) => {},
                 _ = cancel.changed() => {},
                 _ = stopped.changed() => {},
             }
+            poll = (poll * 2).min(Duration::from_millis(25));
         };
+        outside_phases.insert("process_wait_ms".into(), json!(process_started.elapsed().as_millis() as u64));
         let observed = before.finish().await;
+        let listing_started = std::time::Instant::now();
         let (revision, mut changes) = if status["launched"] == true {
             let (after, snapshot) = tokio::join!(
                 check_digest(observation_root.clone(), &argv),
@@ -1208,6 +1226,8 @@ pub(super) async fn outside_capture(
             (None, crate::native_change_set::unchanged("not_launched"))
         };
         crate::native_change_set::add(&mut changes, &observed.meta);
+        outside_phases.insert("change_listing_ms".into(), json!(listing_started.elapsed().as_millis() as u64));
+        status["phase_ms"] = Value::Object(outside_phases);
         let prompts = askpass
             .as_ref()
             .map(|channel| channel.outcomes())
@@ -1418,6 +1438,9 @@ pub(super) fn supervise_outside(
                         cmd.env(name, value);
                     }
                 }
+                for (name, value) in &outside.build_env {
+                    cmd.env(name, value);
+                }
                 let not_started = |cause: &str| json!({"launched":false,"failure":"command_not_started",
                         "cause":cause,"output_complete":false});
                 let (gate, mut spawned) = gated_payload(cmd, spec.launch_deadline_ns)?;
@@ -1583,6 +1606,7 @@ mod output_tests {
                 wait_supported: true,
                 late: root.join(format!("late{index}")),
                 scratch: None,
+                build_env: Vec::new(),
             };
             let output = format!("output{index}");
             create_command_output(root, &output).unwrap();
@@ -3036,6 +3060,8 @@ pub(super) async fn execute(
 ) -> CoreResult<Value> {
     // Read-only Git context is the same host-side observation for every engine and role.
     let scoped = scoped && name != "project_git";
+    let call_started = std::time::Instant::now();
+    let mut phases = serde_json::Map::new();
     let name = name.to_owned();
     let linked = worktree.is_some();
     let c = credential.clone();
@@ -3293,12 +3319,14 @@ pub(super) async fn execute(
         };
         let request = json!({"toolCall":{"toolCallId":args["request_key"],"title":title,"kind":"execute","rawInput":args},
             "options":cortex_engine::permission::one_shot_options(ru)});
+        let asked = std::time::Instant::now();
         let allowed = match (permissions.clone(), session) {
             (Some(p), Some(s)) => {
                 matches!(p.decide(&s,&request).await,Ok(PermissionDecision::Selected(id)) if id=="allow")
             }
             _ => false,
         };
+        phases.insert("permission_ms".into(), json!(asked.elapsed().as_millis() as u64));
         if !allowed {
             let h = hash.clone();
             let n = name.clone();
@@ -3330,6 +3358,8 @@ pub(super) async fn execute(
         return Err(CoreError::Refused("cortex_live_store"));
     }
     let wire_cancel = cortex_engine::broker::command_cancellation();
+    phases.insert("prepare_ms".into(), json!(call_started.elapsed().as_millis() as u64));
+    let admission_started = std::time::Instant::now();
     let (permit, fence) = match git_permit {
         Some(permit) => (permit, None),
         None => {
@@ -3355,6 +3385,7 @@ pub(super) async fn execute(
             (permit, Some(fence))
         }
     };
+    phases.insert("admission_ms".into(), json!(admission_started.elapsed().as_millis() as u64));
     let reference = new_command_reference()?;
     let id = format!("lo_{}", &crate::native_effects::identity()?[..12]);
     let file = format!("{id}.bin");
@@ -3501,6 +3532,7 @@ pub(super) async fn execute(
             permit,
             fence,
             wire_cancel,
+            phases,
         )
         .await;
         // Never inspect a command reply's output or exit status for routing.

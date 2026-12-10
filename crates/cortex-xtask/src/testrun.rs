@@ -33,7 +33,6 @@ const BUILD_SECONDS: u64 = 900;
 /// that for the runner's own startup and teardown.
 const CARGO_SECONDS: u64 = 1140;
 const NPM_SECONDS: u64 = 600;
-const PASEO_SCRIPT_SECONDS: u64 = 180;
 /// Enables the test-only peer registry of the worker-question restart journeys, so their
 /// recovery fence takes its candidates from the real peers each journey itself registered
 /// and no unrelated process of this user can decide a mandatory result.
@@ -54,7 +53,7 @@ const CARGO_PACKAGES: [&str; 7] = [
     "cortex-engine",
     "workspace-service",
     "cortex-acp",
-    "cortex-paseo-tools",
+    "cortex-owner-tools",
     "cortex-xtask",
 ];
 
@@ -115,25 +114,7 @@ fn npm_step(name: &str, dir: &'static str, script: &str, seconds: u64) -> Step {
     }
 }
 
-/// These read an installed Paseo Metro bundle whose path the owner discovers and supplies
-/// (docs/project/test-matrix.md); an unsupplied path is a blocker, so they are never default steps.
-const INSTALLED_BUNDLE_SCRIPTS: &[&str] = &["test:installed-questions", "test:native-queue"];
-
-fn paseo_scripts(root: &Path) -> Res<Vec<String>> {
-    let text = fs::read_to_string(root.join("integrations/paseo/package.json"))
-        .map_err(|e| e.to_string())?;
-    let package = crate::json::parse(&text)?;
-    let scripts = package.req("scripts")?.as_obj().ok_or("scripts")?;
-    Ok(scripts
-        .iter()
-        .map(|(name, _)| name.clone())
-        .filter(|name| {
-            name.starts_with("test:") && !INSTALLED_BUNDLE_SCRIPTS.contains(&name.as_str())
-        })
-        .collect())
-}
-
-fn steps(root: &Path) -> Res<Vec<Step>> {
+fn steps(_root: &Path) -> Res<Vec<Step>> {
     let mut steps = vec![
         Step {
             name: "build".into(),
@@ -146,7 +127,7 @@ fn steps(root: &Path) -> Res<Vec<Step>> {
                 "-p",
                 "cortex-acp",
                 "-p",
-                "cortex-paseo-tools",
+                "cortex-owner-tools",
                 "-p",
                 "workspace-service",
             ]
@@ -223,20 +204,6 @@ fn steps(root: &Path) -> Res<Vec<Step>> {
     .map(String::from)
     .to_vec();
     steps.push(phone_ui);
-    steps.push(npm_step(
-        "paseo-typecheck",
-        "integrations/paseo",
-        "typecheck",
-        NPM_SECONDS,
-    ));
-    for script in paseo_scripts(root)? {
-        steps.push(npm_step(
-            &format!("paseo-{}", script.trim_start_matches("test:")),
-            "integrations/paseo",
-            &script,
-            PASEO_SCRIPT_SECONDS,
-        ));
-    }
     // `npm run X --prefix .` keeps each step bound to its own directory.
     Ok(steps)
 }
@@ -501,6 +468,10 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
             .env("PATH", &path)
             .env("CARGO_TARGET_DIR", &target)
             .env("CORTEX_WORKSPACE_CHANNEL", "dev");
+        // Sprint scenarios nest deep async calls whose debug frames exceed the 2 MiB test-thread default.
+        if std::env::var_os("RUST_MIN_STACK").is_none() {
+            command.env("RUST_MIN_STACK", "16777216");
+        }
         // Child fixtures use the same caller-selected temporary root as the scratch account.
         if let Some(tmp) = &child_tmp {
             command.env("TMPDIR", tmp);
@@ -513,12 +484,6 @@ pub fn run(root: &Path, options: &Options) -> Res<i32> {
             command.env(
                 "WORKSPACE_TEST_SERVICE_BINARY",
                 target.join("debug/workspace-service"),
-            );
-        }
-        if matches!(step.name.as_str(), "paseo-store-reader" | "paseo-config") {
-            command.env(
-                "CORTEX_PASEO_TOOLS_TEST_BINARY",
-                target.join("debug/cortex-paseo-tools"),
             );
         }
         let status = if step.argv.first().is_some_and(|s| s == "cargo")

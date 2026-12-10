@@ -2,7 +2,6 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
-
 Resuming the same logical task from current authoritative state after a
 Cortex process restart, without duplicate work, stale permissions, or two
 mutating coordinators live at once.
@@ -28,6 +27,11 @@ blocker. The running service rechecks the wait after worker shutdown, owner
 input or a dependency update, with a timed fallback. Pause and Resume preserve
 the recovery obligation. The original command receipt must settle before
 recovery starts a new turn.
+
+A task that is active but has no live driver and no recorded wait is found by the
+[liveness invariant](../task-lifecycle/index.md#liveness-invariant) and handed to its
+coordinator by the same technical stop and continuation; a restart finds it again from the
+store, and repeats are spaced by a backoff.
 
 ## Sequence
 
@@ -126,17 +130,7 @@ are included before the first post-recovery continuation without any
 recovery-specific redelivery code, and a cancelled/superseded requirement
 revision stays cancelled (it is simply never claimed).
 
-A host transport disconnect before the restart (for example a Paseo plugin
-update) leaves task, node and assignment state as persisted rather than
-cancelling it; step 3 then records its interrupted workers as
-`recovery_worker_lost`, and a restarted runtime never re-dispatches the old
-delegation request. Such a worker is retried with the failure class `worker_lost`. The retry
-falls under the transient-failure retry window, not the ordinary retry limit,
-and it never raises the model tier. If only delayed work can proceed, the
-driver waits for the earliest eligible retry, an owner or scheduling change,
-or cancellation. The scheduler checks readiness before the driver collects
-the execution manifest needed to enter review. See
-[failures and disconnects](../failures-and-cancellation/index.md#4-disconnect).
+Such a worker is retried with the failure class `worker_lost`. The retry falls under the transient-failure retry window, not the ordinary retry limit, and it never raises the model tier. If only delayed work can proceed, the driver waits for the earliest eligible retry, an owner or scheduling change, or cancellation. The scheduler checks readiness before the driver collects the execution manifest needed to enter review. See [failures and disconnects](../failures-and-cancellation/index.md#4-disconnect).
 
 ## Cross-process liveness
 
@@ -401,7 +395,6 @@ receipt or a duplicate coordinator/worker.
   every first post-upgrade recovery.
 - Live cross-engine qualification (a real second engine actually
   installed/qualified) is not covered by the automated suite.
-
 
 ## Coordinator launch failure diagnostics
 

@@ -9,7 +9,7 @@ This is a focused design contract for worker cards in the coordinator timeline a
 The card is one action that opens the existing worker tab and selects the exact assignment. It must not add an inline accordion, hover detail, duplicate tab system, or new permission/retry controls.
 
 ## Platforms and constraints
-Use existing Paseo extension points, host theme and Cortex's existing Workers workspace. Do not depend on whole-app CSS, host virtualizer behavior, active-tab lifecycle callbacks, guessed host APIs, or styling host chat chrome. Current installed host/SDK observations found the extension operations used by the design, but static presence does not prove every contract behaves identically at runtime. Verify actual behavior in the supported installed host before claiming it.
+Do not depend on whole-app CSS, host virtualizer behavior, active-tab lifecycle callbacks, guessed host APIs, or styling host chat chrome. Current installed host/SDK observations found the extension operations used by the design, but static presence does not prove every contract behaves identically at runtime. Verify actual behavior in the supported installed host before claiming it.
 
 Status, result and usage are only what retained runtime/app data supports. Never infer completion, needs-input, progress, zero usage, billing or recovery from missing data, elapsed time, or a transport error. Preserve exact attempt association and distinguish unknown or partial evidence.
 

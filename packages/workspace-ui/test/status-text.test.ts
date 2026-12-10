@@ -36,4 +36,9 @@ describe("status text", () => {
     expect(plainReason("Queue paused: review_cycle_limit.")).toBe("Queue paused: the review reached its retry limit.");
     expect(plainReason("  ")).toBe("");
   });
+  it("a task without a live worker says the coordinator takes over, and when the owner is needed", () => {
+    expect(plainReason("task_without_live_attempt")).toMatch(/coordinator is taking over/);
+    expect(plainReason("no_live_attempt")).toMatch(/coordinator is taking over/);
+    expect(plainReason("owner_review_or_next_recovery")).toMatch(/You are needed/);
+  });
 });

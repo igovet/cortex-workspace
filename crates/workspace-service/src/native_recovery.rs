@@ -2265,6 +2265,7 @@ impl Runtime {
         }
         if let Some(state) = self.host.workspace_state.clone() {
             self.recover_review_checkouts(state).await;
+            self.schedule_checkout_reconcile(None).await;
         }
         for (task, owner, state) in tasks {
             // Recovery can settle old evidence, but an archived or restored-held
@@ -2301,6 +2302,64 @@ impl Runtime {
             .await;
         }
         Ok(())
+    }
+
+    /// Startup (`None`), when a driver ends (at most once a minute) and from the
+    /// scheduler's passes (at most hourly): remove
+    /// integrated or provably unchanged worker checkouts, prune vanished ones and
+    /// report the rest. Retained copies are only reported; never removed here.
+    /// Runs as a background job so a large deletion never delays a pass.
+    pub(crate) async fn schedule_checkout_reconcile(
+        self: &Arc<Self>,
+        within: Option<std::time::Duration>,
+    ) {
+        use std::sync::{Mutex, OnceLock};
+        static LAST: OnceLock<
+            Mutex<std::collections::HashMap<std::path::PathBuf, std::time::Instant>>,
+        > = OnceLock::new();
+        if self.host.workspace_state.is_none() {
+            return;
+        }
+        {
+            let mut last = LAST
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let key = self.host.root.clone();
+            if within.is_some_and(|every| last.get(&key).is_some_and(|at| at.elapsed() < every)) {
+                return;
+            }
+            last.insert(key, std::time::Instant::now());
+        }
+        let runtime = self.clone();
+        self.spawn_recovery(async move { runtime.reconcile_checkouts().await })
+            .await;
+    }
+
+    async fn reconcile_checkouts(&self) {
+        let Some(state) = self.host.workspace_state.clone() else {
+            return;
+        };
+        match crate::machine::reconcile_assignment_checkouts(&self.host.executor, &state).await {
+            Ok(report) => {
+                if report.removed + report.pruned > 0 || !report.retained.is_empty() {
+                    eprintln!(
+                        "workspace-service: worker checkouts removed={} pruned={} reclaimed_bytes={} retained={}",
+                        report.removed,
+                        report.pruned,
+                        report.reclaimed_bytes,
+                        report.retained.len()
+                    );
+                    for kept in report.retained.iter().take(16) {
+                        eprintln!("workspace-service: worker checkout kept {kept}");
+                    }
+                }
+            }
+            Err(error) => eprintln!(
+                "workspace-service: worker checkout reconciliation was unavailable ({})",
+                error.code()
+            ),
+        }
     }
 
     async fn recover_review_checkouts(&self, state: std::path::PathBuf) {
@@ -2348,6 +2407,8 @@ impl Runtime {
     pub(crate) async fn resettle_unconfirmed_exits(self: &Arc<Self>) -> CoreResult<bool> {
         // Orphaned command receipts are re-settled on the same passes (own backoff).
         let _ = self.resettle_orphaned_commands().await;
+        self.schedule_checkout_reconcile(Some(std::time::Duration::from_secs(3600)))
+            .await;
         self.resettle_unconfirmed_exits_from(std::path::Path::new(SYSTEM_PROC))
             .await
     }

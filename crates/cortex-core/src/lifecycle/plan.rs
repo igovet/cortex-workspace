@@ -1370,6 +1370,7 @@ fn validate_inner(
                 "required_reports",
                 "visual_evidence",
                 "test_first_baseline",
+                "context",
             ]
             .contains(&k.as_str())
         }) {
@@ -1470,6 +1471,7 @@ fn validate_inner(
             return refuse("invalid_dependencies");
         }
         crate::required_reports::validate(n, index)?;
+        crate::plan_context::validate(n, index)?;
         crate::visual_evidence::validate(n)?;
         normalized["tasks"][index]["scope"] = json!(canonical);
         normalized["tasks"][index]["role"] = json!(role);

@@ -474,7 +474,7 @@ pub fn trust_override(cwd: &Path) -> io::Result<String> {
 }
 /// The artifact names the writing process's own executable as interpreter, so
 /// every binary that can write it (`workspace-service`, `cortex-acp`,
-/// `cortex-paseo-tools`) calls this first in `main`, before any async runtime.
+/// `cortex-owner-tools`) calls this first in `main`, before any async runtime.
 /// Exits the process in runtime mode; otherwise returns without effects.
 pub fn dispatch() {
     let mut args = std::env::args_os().skip(1);

@@ -348,6 +348,7 @@ pub fn supported(op: &str) -> bool {
         "product.integrate"
             | "config.read"
             | "config.save"
+            | "settings.assistant"
             | "config.mcp.discover"
             | "config.mcp.marketplace.search"
             | "config.mcp.marketplace.card"
@@ -400,6 +401,7 @@ pub async fn run(
         "engine.connection" => super::engine_connection::action(config, params),
         "config.read" => super::config_read::read(config),
         "config.save" => super::config_save::save(config, params),
+        "settings.assistant" => super::settings_assistant::run(config, params),
         "config.mcp.marketplace.search" => super::mcp_marketplace::search(params, deadline).await,
         "config.mcp.marketplace.card" => super::mcp_marketplace::card(params, deadline).await,
         "config.mcp.discover" => Ok(match root {
@@ -464,12 +466,7 @@ pub async fn run(
             let root = root.ok_or_else(|| refuse("project_required", "Unknown project."))?;
             // The profile's routes as they are now; unreadable settings leave
             // every task on the owner's default coordinator.
-            let resolver = super::config_read::environment(config)
-                .ok()
-                .and_then(|env| {
-                    let directory = super::context::directory(root).ok()?;
-                    crate::native_routes::RouteResolver::load(root, &directory, env).ok()
-                });
+            let resolver = sprint_resolver(config, root, state, project, params)?;
             super::sprint_materialize::materialize_routed(root, project, state, params, &|c| {
                 resolver.as_ref()?.sprint_route(c).ok().flatten()
             })
@@ -477,17 +474,34 @@ pub async fn run(
         "product.sprint" if super::sprint_live::handles(params) => {
             let root = root.ok_or_else(|| refuse("project_required", "Unknown project."))?;
             // Revision-added tasks route by complexity like a created sprint's tasks.
-            let resolver = super::config_read::environment(config)
-                .ok()
-                .and_then(|env| {
-                    let directory = super::context::directory(root).ok()?;
-                    crate::native_routes::RouteResolver::load(root, &directory, env).ok()
-                });
+            let resolver = sprint_resolver(config, root, state, project, params)?;
             super::sprint_live::owner_action(root, state, project, params, &|c| {
                 resolver.as_ref()?.sprint_route(c).ok().flatten()
             })
         }
         "product.sprint" => {
+            // A sprint's profile is pinned when it is chosen: its tasks and its planning
+            // then route under the profile as it was, whatever the profile becomes.
+            let mut stamped;
+            let params = if matches!(params["action"].as_str(), Some("create" | "patch"))
+                && (params["settings"].is_object() || params["patch"]["settings"].is_object())
+            {
+                stamped = params.clone();
+                let env = super::config_read::environment(config)?;
+                let default = (params["action"] == "create")
+                    .then(|| private_product::project_profile(state, project))
+                    .flatten();
+                let settings = if params["action"] == "create" {
+                    &mut stamped["settings"]
+                } else {
+                    &mut stamped["patch"]["settings"]
+                };
+                crate::native_routes::profile_scope::pin_settings(&env, settings, default.as_deref())
+                    .map_err(|e| refuse(e.code(), "The chosen settings profile is not available."))?;
+                &stamped
+            } else {
+                params
+            };
             let mut reply = private_product::sprint(state, project, params, root)?;
             // A new sprint is named in the background by the cheapest light model.
             if params["action"] == "create" {
@@ -628,6 +642,25 @@ pub async fn run(
                     super::task_actions::result_text(root, project, params)
                 }
                 "product.task" => {
+                    // A draft edited to another settings profile is pinned to it now.
+                    let mut stamped;
+                    let params = if matches!(params["action"].as_str(), Some("edit" | "settings"))
+                        && (params["settings"].is_object()
+                            || params["payload"]["settings"].is_object())
+                    {
+                        stamped = params.clone();
+                        let env = super::config_read::environment(config)?;
+                        let settings = if stamped["settings"].is_object() {
+                            &mut stamped["settings"]
+                        } else {
+                            &mut stamped["payload"]["settings"]
+                        };
+                        crate::native_routes::profile_scope::pin_settings(&env, settings, None)
+                            .map_err(|e| refuse(e.code(), "The chosen settings profile is not available."))?;
+                        &stamped
+                    } else {
+                        params
+                    };
                     let mut reply =
                         super::task_actions::run(root, project, state, params, &mut git).await?;
                     // An Automatic task closed as is is committed like the owner would by
@@ -776,6 +809,37 @@ pub fn envelope(result: Result<Value>) -> Value {
         Err(e) => json!({"ok":false,"code":e.code,"message":e.message}),
     }
 }
+/// The routes a sprint's tasks are chosen from: the machine's files, or the sprint's pinned
+/// settings profile when it has one. Unreadable machine settings leave every task on the
+/// owner's default coordinator; an unreadable profile snapshot refuses, because a task
+/// must never run under other settings than the ones the sprint was given.
+fn sprint_resolver(
+    config: &crate::Config,
+    root: &Path,
+    state: &Path,
+    project: &str,
+    params: &Value,
+) -> Result<Option<crate::native_routes::RouteResolver>> {
+    let Ok(env) = super::config_read::environment(config) else {
+        return Ok(None);
+    };
+    let reference = params["sprintId"]
+        .as_str()
+        .map_or(Value::Null, |id| private_product::sprint_profile(state, project, id));
+    let snapshot = if reference.is_object() {
+        Some(
+            crate::native_routes::profile_scope::load(&env, &reference)
+                .map_err(|e| refuse(e.code(), "The sprint's settings profile snapshot is not available."))?,
+        )
+    } else {
+        None
+    };
+    let Ok(directory) = super::context::directory(root) else {
+        return Ok(None);
+    };
+    Ok(crate::native_routes::RouteResolver::load_in_profile(root, &directory, env, snapshot.as_ref()).ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

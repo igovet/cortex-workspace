@@ -1,12 +1,13 @@
 import { ProjectReleaseSettings } from "./project-release";
 import { Show } from "solid-js";
-import { capabilityOf, FEATURES, machineDefaults } from "@cortex/workspace-domain";
+import { capabilityOf, FEATURES, machineDefaults, projectEffectiveProfile } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { FieldEdit } from "./field-edit";
 import { A, I, OverviewShown, useWantOverview } from "./kit";
 import { Whole } from "./layout";
 import type { ProjectSummary } from "./selectors";
 import { SetH, Srow } from "./settings-kit";
+import { ProfileMenu } from "./profile-pick";
 
 /** These commands become ordinary tasks: review, verification and Ready to merge apply to them like any other work. */
 export function KnowledgePage(props: { summary: ProjectSummary }) {
@@ -41,6 +42,11 @@ export function ProjectSettingsPage(props: { summary: ProjectSummary }) {
   const ws = useWs();
   const p = () => props.summary.project, m = () => props.summary.machine;
   const own = () => { const c = m().config.projects[p().id]; return [c?.routing ? "its own routing file" : null, c?.ceiling ? "its own limits" : null].filter(Boolean).join(" and "); };
+  // What a new task or sprint here starts with: the project's own choice, else whatever the global default is now.
+  const inherited = () => projectEffectiveProfile(m().config, p());
+  const profileNote = () => inherited().deleted ? `The profile ${p().profile} no longer exists, so this project follows the global default.`
+    : p().profile ? "New tasks and sprints here use this profile. Work already started keeps the settings it was pinned with."
+    : "Follows the global default profile, so changing the global default changes this project too.";
   useWantOverview();
   return <div class="page"><div class="page-in">
     <div class="page-h"><div><h1>Project settings</h1><p>What sets this project apart from its machine.</p></div></div>
@@ -54,7 +60,11 @@ export function ProjectSettingsPage(props: { summary: ProjectSummary }) {
     </div>
     <Show when={p().hasGit !== false && ws.can(FEATURES.projectRelease) && ws.store.projectRelease}>{port => <ProjectReleaseSettings port={port()} projectId={p().id} offline={props.summary.offline} />}</Show>
     <SetH title="Orchestration" />
-    <div class="surface"><Srow t="Project override" d={own() ? `This project has ${own()}.` : "Follows the machine."}>
+    <div class="surface"><Srow t="Settings profile" d={profileNote()}>
+      <ProfileMenu id="m-project-profile" label="Settings profile" config={m().config} inherited={inherited()} value={p().profile && !inherited().deleted ? p().profile! : null} disabled={ws.gate("set_project_profile") ?? (props.summary.offline ? `${m().name} is offline` : undefined)}
+        onPick={profile => ws.run({ type: "set_project_profile", projectId: p().id, profile })} />
+    </Srow>
+    <Srow t="Project override" d={own() ? `This project has ${own()}.` : "Follows the machine."}>
       <button class="btn btn-line btn-sm" onClick={() => { ws.settings.setScope(p().id); ws.go({ name: "settings", section: "orchestration", machine: m().id, page: "routing" }); }}><I n="sliders" s={12} />Open overrides</button>
     </Srow></div>
     <Show when={props.summary.offline}><div class="cap faint">{m().name} is offline. This is what it last reported.</div></Show>

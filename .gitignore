@@ -20,10 +20,6 @@ docs/implementation
 # Rendered-UI screenshots captured by the design workflow; local evidence only.
 /.design-evidence/
 
-# Paseo plugin development dependencies (typecheck only; Paseo provides every
-# runtime module itself). Reproduce with `npm ci` from package-lock.json.
-integrations/paseo/node_modules/
-
 # Cargo workspace build output (including future nested crates).
 target/
 

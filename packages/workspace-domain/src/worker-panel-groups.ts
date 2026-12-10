@@ -44,14 +44,14 @@ export function nativeKind(event: WorkerEvent): "read" | "edit" | "shell" | "sea
   return kind === "shell" ? kind : "other";
 }
 
-/** Paseo's resolveToolCallIconName, keyed by the same classification the
+/** the reference chat's resolveToolCallIconName, keyed by the same classification the
  * main chat uses, so a worker row carries the chat's Lucide icon. */
 const CHAT_ICONS = { read: "Eye", edit: "Pencil", shell: "SquareTerminal", search: "Search", other: "Wrench" } as const;
 export function chatToolIcon(event: WorkerEvent): string {
   return CHAT_ICONS[nativeKind(event)];
 }
 
-/** Paseo's overview summary (buildOverviewGroup + its label), word for word. */
+/** the reference chat's overview summary (buildOverviewGroup + its label), word for word. */
 export function summarizeToolRun(events: WorkerEvent[]): string {
   const edited = new Set<string>();
   const read = new Set<string>();
@@ -79,7 +79,7 @@ export function summarizeToolRun(events: WorkerEvent[]): string {
 }
 
 /** Every run of consecutive tool rows becomes one expandable group, as in
- * Paseo's main chat; prose rows stay between groups. */
+ * the reference chat's main chat; prose rows stay between groups. */
 export function groupToolRuns(entries: TranscriptEntry[], active = true): TranscriptItem[] {
   const items: TranscriptItem[] = [];
   let run: TranscriptEntry[] = [];
@@ -109,7 +109,7 @@ function stringField(value: unknown, keys: readonly string[]): string | undefine
   return undefined;
 }
 
-/** Paseo's native row text (buildToolCallDisplayModel): Read/Edit + path,
+/** the reference chat's native row text (buildToolCallDisplayModel): Read/Edit + path,
  * Shell + command, otherwise the tool's own readable name. */
 export function nativeRow(event: WorkerEvent): { label: string; summary?: string } {
   const kind = nativeKind(event);

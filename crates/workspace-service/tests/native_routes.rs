@@ -8866,3 +8866,41 @@ fn loaders_and_projections_never_wait_for_a_provider() {
     assert_eq!(fleet.reads.load(SeqCst), 1);
     assert_eq!(fleet.foreign(), 0);
 }
+
+/// A task that names a settings profile routes under that profile, whatever the machine's
+/// active files say; a task that names none keeps following them (the global default).
+#[test]
+fn a_task_routes_under_its_pinned_profile_and_others_follow_the_machine_files() {
+    use workspace_service::{native_routes::ConfiguredRoutes, native_runtime::NativeRoutes};
+    let f = Fixture::new();
+    let denying = json!({"model_policy_version":2,"enabled":{"codex-acp":["fixture-model"]},
+        "models":{"codex-acp":{"auto":["fixture-model"],"tiers":{"fixture-model":["light","standard"]}}},
+        "pin":{"general":"codex-acp/fixture-model"},"deny":["codex-acp/fixture-model"]});
+    f.write(
+        "config/cortex/routing-profiles.json",
+        &json!({"format":2,"active":null,"applied":null,"pending":null,"profiles":{
+            "profile-2":{"description":"","sections":["routing"],"settings":{"routing":denying}}}}),
+    );
+    let provider = ConfiguredRoutes {
+        environment: f.environment(),
+        relay: PathBuf::from("/bin/true"),
+    };
+    let root = f.base.join("project");
+    let global = json!({"model":"fixture-model","effort":""});
+    assert!(provider.task_route(&root, &global).is_ok(), "the machine files allow the model");
+    let mut under = global.clone();
+    under["profile"] = json!({"id":"profile-2"});
+    provider.pin_profile_settings(&mut under).unwrap();
+    assert!(under["profile"]["digest"].is_string());
+    assert!(
+        provider.task_route(&root, &under).is_err(),
+        "the pinned profile denies the model for this task"
+    );
+    // Editing the machine files afterwards changes neither side: the task keeps its snapshot.
+    f.write("config/cortex/routing.json", &denying);
+    assert!(provider.task_route(&root, &under).is_err());
+    // A reference that was never pinned cannot fall back to the live profile.
+    let mut unpinned = global.clone();
+    unpinned["profile"] = json!({"id":"profile-2"});
+    assert_eq!(code(provider.task_route(&root, &unpinned)), "task_profile_unpinned");
+}

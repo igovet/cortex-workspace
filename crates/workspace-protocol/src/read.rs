@@ -116,6 +116,10 @@ pub struct HistoryRow {
     /// Exact decision opening position when this message is bracketed by its question and turn settlement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_context_sequence: Option<Version>,
+    /// A `history.tail` row that joins several adjacent text fragments of one reply: the sequence of the last of them
+    /// (`sequence` is the first). Absent on a row that stands for one source row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through_sequence: Option<Version>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_dispatch: Option<WorkerDispatch>,
     #[serde(skip_serializing_if = "Option::is_none")]

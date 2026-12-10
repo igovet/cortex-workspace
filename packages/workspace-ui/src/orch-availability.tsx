@@ -15,8 +15,8 @@ const resets = (epoch: number) => new Date(epoch * 1000).toLocaleString(undefine
 
 /** A slot is one concurrent model session (chat, coordinator, worker, any request-making session). A full target queues new work. */
 const slotNote = (use: SlotUse | undefined, kind: "slots" | "rpm") => kind === "slots"
-  ? <>One slot is one open model session of any kind. New sessions wait when all slots are taken. Empty means unlimited.{use?.maxSlots ? ` In use now: ${use.active} of ${use.maxSlots}${use.waiting ? `, ${use.waiting} waiting` : ""}.` : ""}</>
-  : <>Further requests wait for the next minute once the limit is reached. Empty means unlimited.{use?.rpm ? ` Last minute: ${use.requestsLastMinute} of ${use.rpm}.` : ""}</>;
+  ? <>One slot is one open model session of any kind. New sessions wait when all slots are taken. Empty means automatic: the plan's limit or one learned from rate-limit errors, else unlimited.{use?.maxSlots ? ` In use now: ${use.active} of ${use.maxSlots}${use.waiting ? `, ${use.waiting} waiting` : ""}. Source: ${use.slotsSource ?? "manual"}.` : ""}</>
+  : <>Further requests wait for the next minute once the limit is reached. Empty means automatic: learned from rate-limit errors, else unlimited.{use?.rpm ? ` Last minute: ${use.requestsLastMinute} of ${use.rpm}. Source: ${use.rpmSource ?? "manual"}.` : ""}</>;
 
 /**
  * Which providers and models are unlimited, and the daily hours (the owner's local 24-hour time) each may be used. A

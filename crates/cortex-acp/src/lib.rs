@@ -132,6 +132,7 @@ impl Permissions {
         self.pending.lock().await.retain(|_, p| p.session != sid);
     }
     /// Whether this session shows an open card for this question.
+    #[cfg(test)]
     async fn shows_question(&self, sid: &str, question: &str) -> bool {
         self.pending
             .lock()
@@ -319,136 +320,40 @@ mod cancellation_tests {
         assert!(client.try_recv().is_err());
     }
 }
-/// Python `DEFAULT_HOST_CANCEL_GRACE_SECONDS`.
-const HOST_CANCEL_GRACE: Duration = Duration::from_secs(5);
-/// Python `_CancelSteeringHold`: Paseo sends `session/cancel` before every
-/// follow-up prompt, and ACP cannot tell that from a Stop click. The cancelled
-/// turn ends at once without pausing its task; a prompt on the same session
-/// within the grace window is steering, and a lone cancel pauses on expiry.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum Hold {
-    #[default]
-    Idle,
-    /// A cancel reached a running Paseo prompt.
-    Armed,
-    /// That prompt's turn ended; the grace window with this token is open.
-    Waiting(u64),
-}
 struct ClientSession {
     host: Arc<IncomingHost>,
     busy: AtomicBool,
     cancellation: watch::Sender<u64>,
     configuration: Mutex<()>,
-    paseo: bool,
-    hold: std::sync::Mutex<(Hold, u64)>,
 }
 impl ClientSession {
-    fn new(host: Arc<IncomingHost>, paseo: bool) -> Self {
+    fn new(host: Arc<IncomingHost>) -> Self {
         Self {
             host,
             busy: AtomicBool::new(false),
             cancellation: watch::channel(0).0,
             configuration: Mutex::new(()),
-            paseo,
-            hold: std::sync::Mutex::new((Hold::Idle, 0)),
         }
     }
-    fn with_hold<T>(&self, f: impl FnOnce(&mut (Hold, u64)) -> T) -> T {
-        f(&mut self.hold.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-    /// `session/cancel` of a running Paseo prompt holds the cancel.
-    fn arm_hold(&self) {
-        if self.paseo && self.busy.load(Ordering::Acquire) {
-            self.with_hold(|h| {
-                if h.0 == Hold::Idle {
-                    h.0 = Hold::Armed;
-                }
-            });
-        }
-    }
-    /// A turn observing a held cancel ends without pausing its task.
-    fn hold_turn(&self) -> bool {
-        self.with_hold(|h| {
-            if h.0 != Hold::Armed {
-                return false;
-            }
-            h.1 += 1;
-            h.0 = Hold::Waiting(h.1);
-            true
-        })
-    }
-    /// After the prompt replied: the open grace window, if any. An armed hold
-    /// whose prompt ended without a held turn is dropped.
-    fn settle_hold(&self) -> Option<u64> {
-        self.with_hold(|h| match h.0 {
-            Hold::Waiting(token) => Some(token),
-            _ => {
-                h.0 = Hold::Idle;
-                None
-            }
-        })
-    }
-    /// A prompt on the cancelled session turns an open grace window into
-    /// steering; a cancel of this prompt itself stays armed.
-    fn steer_hold(&self) {
-        self.with_hold(|h| {
-            if matches!(h.0, Hold::Waiting(_)) {
-                h.0 = Hold::Idle;
-            }
-        });
-    }
-    /// Whether a cancelled Paseo prompt is still releasing this session.
-    fn hold_pending(&self) -> bool {
-        self.with_hold(|h| h.0 != Hold::Idle)
-    }
-    /// Grace window over without a follow-up prompt.
-    fn expire_hold(&self, token: u64) -> bool {
-        self.with_hold(|h| {
-            let expired = h.0 == Hold::Waiting(token);
-            if expired {
-                h.0 = Hold::Idle;
-            }
-            expired
-        })
-    }
-    /// Release the prompt lane; `Some` names a held cancel's grace window.
-    fn release(&self) -> Option<u64> {
+    /// Release the prompt lane.
+    fn release(&self) {
         self.busy.store(false, Ordering::Release);
-        self.settle_hold()
-    }
-    /// After the reply: a lone held cancel pauses once its window expires.
-    async fn expire_after_grace(&self, sid: &str, token: Option<u64>) {
-        if let Some(token) = token {
-            tokio::time::sleep(HOST_CANCEL_GRACE).await;
-            if self.expire_hold(token) {
-                let _ = self.host.cancel(sid).await;
-            }
-        }
     }
     async fn config_options(&self, sid: &str) -> io::Result<Value> {
-        Ok(client_options(
-            self.host.config_options(sid).await?,
-            self.paseo,
-        ))
+        Ok(client_options(self.host.config_options(sid).await?))
     }
     fn project_update(&self, mut value: Value) -> Value {
         if value["sessionUpdate"] == "config_option_update" {
-            value["configOptions"] = client_options(value["configOptions"].take(), self.paseo);
+            value["configOptions"] = client_options(value["configOptions"].take());
         }
         value
     }
 }
-fn client_options(mut options: Value, paseo: bool) -> Value {
+fn client_options(mut options: Value) -> Value {
     if let Some(items) = options.as_array_mut() {
-        items.retain(|o| !paseo || o["id"] != "access_mode");
         for option in items {
             match option["id"].as_str() {
-                Some("language") => {
-                    option["category"] = json!(if paseo { "mode" } else { "other" });
-                    if paseo {
-                        option["name"] = json!("Coordinator language");
-                    }
-                }
+                Some("language") => option["category"] = json!("other"),
                 Some("access_mode") => option["category"] = json!("mode"),
                 _ => {}
             }
@@ -612,19 +517,17 @@ impl Agent {
                             self.legacy_sessions.insert(sid);
                             // Python `_session_load` options, read-only: the task's
                             // latest live revision (none for a task-less session).
-                            let paseo=self.info["name"].as_str().is_some_and(|n|n.to_lowercase()=="paseo");
                             let h=history.clone();
                             let mut settings=tokio::task::spawn_blocking(move||h.selection()).await.map_err(|_|invalid("history_reader_closed"))??;
-                            settings["combined"]=json!(paseo);
                             if settings["language"].is_null() {
                                 let routes=self.routes.clone();
                                 settings["language"]=json!(tokio::task::spawn_blocking(move||routes.default_language()).await
                                     .map_err(|_|invalid("route_reader_closed"))?.unwrap_or_else(||"auto".into()));
                             }
                             let root=PathBuf::from(string(&p,"cwd")?);
-                            let options=client_options(workspace_service::incoming::presentation(self.routes.clone(),root,settings.clone()).await?,paseo);
+                            let options=client_options(workspace_service::incoming::presentation(self.routes.clone(),root,settings.clone()).await?);
                             let mut result=json!({"configOptions":options});
-                            result["modes"]=if paseo {workspace_service::incoming::modes(settings["mode"].as_str().unwrap_or("guarded"))} else {Value::Null};
+                            result["modes"]=Value::Null;
                             return Ok(result);
                         }
                     }
@@ -633,9 +536,8 @@ impl Agent {
                     let sid=if method=="session/new"{host.recover().await?;host.new_session(self.info.clone(),self.capabilities.clone()).await?}
                         else{let s=string(&p,"sessionId")?.to_owned();host.session(&s).await?;host.recover_legacy().await?;s};
                     if self.sessions.get(&sid).is_some_and(|s|s.busy.load(Ordering::Acquire)){return Err(invalid("session_busy"));}
-                    let paseo=self.info["name"].as_str().is_some_and(|n|n.to_lowercase()=="paseo");
-                    host.bind_client(&sid,paseo,method=="session/load");
-                    self.sessions.insert(sid.clone(),Arc::new(ClientSession::new(host.clone(),paseo)));
+                    host.bind_client(&sid,method=="session/load");
+                    self.sessions.insert(sid.clone(),Arc::new(ClientSession::new(host.clone())));
                     if method=="session/load" {
                         let mut after=-1;
                         loop {
@@ -650,11 +552,11 @@ impl Agent {
                             }
                         }
                     }
-                    let options=client_options(host.config_options(&sid).await?,paseo);
+                    let options=client_options(host.config_options(&sid).await?);
                     let mut result=json!({"configOptions":options});
                     if method=="session/new" {result["sessionId"]=json!(sid);}
-                    // Python's load reply always carries `modes` (null outside Paseo).
-                    if paseo {result["modes"]=host.modes(&sid).await?;} else if method=="session/load" {result["modes"]=Value::Null;}
+                    // Python's load reply always carries `modes` (null).
+                    if method=="session/load" {result["modes"]=Value::Null;}
                     if let Some(id)=id.clone(){self.send(reply(id,result)).await?;}
                     // Python `commands.AVAILABLE_COMMANDS`, restricted to the
                     // commands this host implements, in Python's order and copy.
@@ -697,26 +599,6 @@ impl Agent {
                         return Ok(Value::Null);
                     }
                     if session.busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){
-                        if session.hold_pending() && !matches!(name,Some("cortex-clear")) {
-                            // Python: the prompt Paseo sends after its cancel waits for
-                            // the cancelled turn to end, then runs as steering.
-                            jobs.spawn(async move{
-                                let deadline=tokio::time::Instant::now()+Duration::from_secs(30);
-                                while session.busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
-                                    if tokio::time::Instant::now()>=deadline {
-                                        let _=output.send(respond(id,Err(invalid(task_commands::BUSY)))).await;
-                                        return;
-                                    }
-                                    tokio::time::sleep(Duration::from_millis(20)).await;
-                                }
-                                let cancelled=session.cancellation.subscribe();
-                                let result=prompt(&sid,&id,&session,blocks,&output,&permissions,cancelled,known).await;
-                                let held=session.release();
-                                let _=output.send(respond(id,result)).await;
-                                session.expire_after_grace(&sid,held).await;
-                            });
-                            return Ok(Value::Null);
-                        }
                         match name {
                             Some("cortex-clear")=>return Err(invalid(task_commands::CLEAR_BUSY)),
                             Some("cortex-stop"|"cortex-finish")=>{}
@@ -753,15 +635,13 @@ impl Agent {
                     let cancelled=session.cancellation.subscribe();
                     jobs.spawn(async move{
                         let result=prompt(&sid,&id,&session,blocks,&output,&permissions,cancelled,known).await;
-                        let held=session.release();
+                        session.release();
                         let _=output.send(respond(id,result)).await;
-                        session.expire_after_grace(&sid,held).await;
                     });
                     return Ok(Value::Null);
                 },
                 "session/cancel"=>{
                     let (sid,session)=self.session(&p)?;
-                    session.arm_hold();
                     session.cancellation.send_modify(|generation|*generation=generation.wrapping_add(1));
                     self.permissions.cancel(&sid).await;
                     // The prompt follower owns its actual execution session.
@@ -781,10 +661,6 @@ impl Agent {
                       let _serial=session.configuration.lock().await;
                       let mut notifications=Vec::new();
                       let result=async {
-                    if !set_mode && session.paseo && key=="access_mode" {
-                        // Paseo receives access as `modes`, not as an option.
-                        return Err(invalid("unknown_config_option"));
-                    }
                     if key=="cortex_question_answer"{
                         let a:Value=serde_json::from_str(&value).map_err(|_|invalid("invalid_question_answer"))?;
                         session.host.answer_payload(&sid,&a).await?;
@@ -861,8 +737,7 @@ impl Agent {
 /// Python `_session_prompt` on a busy session: text (or `/cortex-answer <n>
 /// <text>`) answers an open question while the turn keeps running. A worker
 /// question is answered and its typed text recorded; a coordinator question
-/// only through Paseo's question card (`CORTEX_PASEO_QUESTION_UI=1`), as
-/// Python's card waiter does. `Ok(false)`: refuse as busy.
+/// is not answered by typed text. `Ok(false)`: refuse as busy.
 async fn steer_busy(
     sid: &str,
     session: &ClientSession,
@@ -930,10 +805,7 @@ async fn steer_busy(
                 json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":answer}}),
             )
             .await?;
-    } else if recognized.is_some()
-        || std::env::var("CORTEX_PASEO_QUESTION_UI").as_deref() != Ok("1")
-        || !permissions.shows_question(sid, question).await
-    {
+    } else {
         return Ok(false);
     }
     // Images and resources typed with the answer are retained as the task's next
@@ -1195,7 +1067,7 @@ async fn command(
         return Err(invalid("Internal error while processing this prompt."));
     }
     let shown = match &result {
-        Ok(options) => client_options(options.clone(), session.paseo),
+        Ok(options) => client_options(options.clone()),
         Err(_) => options().await?,
     };
     out.send(update(
@@ -1288,7 +1160,6 @@ async fn prompt(
         Command::NewTask(text) => new_task(sid, &message, session, &text, out, cancelled).await,
         Command::Answer(question, text) => {
             let after = cursor(sid, session).await?;
-            session.steer_hold();
             session.host.answer(sid, &question, &text).await?;
             follow(sid, session, out, permissions, cancelled, after).await
         }
@@ -1341,8 +1212,6 @@ async fn turn(
     if cancelled.has_changed().unwrap_or(true) {
         return Ok(json!({"stopReason":"cancelled"}));
     }
-    // Python `_resolve_cancel_hold`: this prompt steers a held cancel's task.
-    session.steer_hold();
     // A task a vanished peer process left unfinished is recovered before new work.
     session.host.recover().await?;
     if let Err(e) = session.host.start_prompt(sid, blocks.clone()).await {
@@ -1457,11 +1326,6 @@ async fn follow(
         // invoking session (which can be following a separate task instead).
         if !paused && cancelled.has_changed().unwrap_or(true) {
             paused = true;
-            if session.hold_turn() {
-                // Python `_CancelSteeringHold`: a Paseo cancel ends this turn at
-                // once; its task and workers continue until the grace expires.
-                return Ok(json!({"stopReason":"cancelled"}));
-            }
             // `/cortex-stop` can pause the task between the host's state check and
             // its pause; that already ends this turn as cancelled.
             match session.host.cancel(sid).await {
@@ -1504,8 +1368,7 @@ async fn follow(
                             v["recommended"] = json!(position);
                         }
                         v}).collect();
-                    // Python `elicit_batch` option ids, which the Paseo plugin's
-                    // question form validates: `cortex-batch:<question>:<n>`.
+                    // Option ids `cortex-batch:<question>:<n>`.
                     let options: Vec<_> = items
                         .iter()
                         .filter(|m| m["batchId"] == batch)
@@ -1547,9 +1410,8 @@ async fn follow(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
-/// Python `_PaseoQuestionElicitor.elicit`: the Paseo plugin recognises a
-/// question card only by this marker, tool call id and option-id shape. Paseo
-/// needs at least one action, so an option-less question offers Python's
+/// The question card carries a marker, tool call id and option-id shape. A card
+/// needs at least one action, so an option-less question offers an
 /// instructional action, which is never an answer.
 fn question_display(d: &Value) -> String {
     let question = d["prompt"].as_str().unwrap_or_default();

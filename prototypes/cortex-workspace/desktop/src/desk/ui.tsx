@@ -334,7 +334,7 @@ export function TabOverflow(props: { strip: () => HTMLElement | undefined; label
 }
 
 /**
- * Select-like menu button (Paseo-style): 32px trigger with a chevron, opening the standard menu with radio items.
+ * Select-like menu button (native-style): 32px trigger with a chevron, opening the standard menu with radio items.
  * Replaces the native <select>, whose filled triangle and OS popup read as a web form.
  */
 export function SelectMenu<T extends string>(props: {

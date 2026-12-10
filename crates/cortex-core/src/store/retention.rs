@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+mod unbound;
+pub use unbound::{UnboundReport, UNBOUND_BATCH};
+
 const DELETIONS: &[&str]=&[
 "DELETE FROM attempt_revisions WHERE attempt_id IN (SELECT attempt_id FROM delegation_provisioning WHERE task_id=? AND attempt_id IS NOT NULL)",
 "DELETE FROM attempt_revisions WHERE attempt_id='baseline:'||?",

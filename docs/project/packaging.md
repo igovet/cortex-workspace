@@ -2,7 +2,6 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed.
 
-
 This page covers how a local checkout becomes a runnable Cortex ACP agent:
 install, pinned versions, first-run setup, diagnostics, uninstall, and
 client registration. See the [Zed agent](../features/zed-agent/index.md) and
@@ -14,7 +13,7 @@ details this page's setup step delegates to.
 There is no separate "install" step. The ACP entry is the Rust `cortex-acp` binary built from this checkout (see [default launch](native-incoming-acp.md#default-launch)); the product contains no Python and needs no interpreter at runtime:
 
 ```
-umask 022 && ~/.cargo/bin/cargo build --locked --offline -p cortex-acp -p cortex-paseo-tools
+umask 022 && ~/.cargo/bin/cargo build --locked --offline -p cortex-acp -p cortex-owner-tools
 CORTEX_ACP_RUNTIME_ROOT=/absolute/path/to/checkout /absolute/path/to/checkout/target/debug/cortex-acp
 ```
 
@@ -40,15 +39,12 @@ modules.
 
 Run either script from any working directory (the Rust toolchain from `rust-toolchain.toml` and Docker, or Podman,
 must be available; the container downloads its locked build dependencies).
-The desktop shares Paseo presentation types, so the builder also installs Paseo’s
-locked development dependencies, without lifecycle scripts, before typechecking.
 These build-time dependencies are not copied from the host. The source snapshot
 resolves Rust workspace members from the root `Cargo.toml` (including member
 globs and exclusions), rather than maintaining a separate crate list. It copies
 `Cargo.lock` unchanged and includes SQL schema assets used by the Rust core.
 Missing or linked member manifests fail before the container build; hidden
 files, symlinks and dependency/build caches remain excluded:
-
 
 ```sh
 ./scripts/build-dev-deb.sh
@@ -376,18 +372,17 @@ Rust/CLI dependency pins without a build or network.
 
 ## First-run setup
 
-`scripts/cortex-paseo-tools.sh` (the `cortex-paseo-tools` binary) has independent, idempotent, non-destructive steps (`status` only reads). Every command prints one JSON document with sorted keys; a refusal prints `error: ...` on stderr and exits 1:
+`scripts/cortex-owner-tools.sh` (the `cortex-owner-tools` binary) has independent, idempotent, non-destructive steps (`status` only reads). Every command prints one JSON document with sorted keys; a refusal prints `error: ...` on stderr and exits 1:
 
 ```
-scripts/cortex-paseo-tools.sh status
-scripts/cortex-paseo-tools.sh init-storage
-scripts/cortex-paseo-tools.sh install-engine --engine codex-acp
-scripts/cortex-paseo-tools.sh add-connection --engine codex-acp
-scripts/cortex-paseo-tools.sh validate-connection --connection cn_xxxxxxxxxxxx
-scripts/cortex-paseo-tools.sh pin-route --connection cn_xxxxxxxxxxxx --model gpt-5-codex
-scripts/cortex-paseo-tools.sh refresh-catalog [--workspace /path/to/project]
-scripts/cortex-paseo-tools.sh print-client-recipes
-scripts/cortex-paseo-tools.sh install-paseo-plugin
+scripts/cortex-owner-tools.sh status
+scripts/cortex-owner-tools.sh init-storage
+scripts/cortex-owner-tools.sh install-engine --engine codex-acp
+scripts/cortex-owner-tools.sh add-connection --engine codex-acp
+scripts/cortex-owner-tools.sh validate-connection --connection cn_xxxxxxxxxxxx
+scripts/cortex-owner-tools.sh pin-route --connection cn_xxxxxxxxxxxx --model gpt-5-codex
+scripts/cortex-owner-tools.sh refresh-catalog [--workspace /path/to/project]
+scripts/cortex-owner-tools.sh print-client-recipes
 ```
 
 - **`init-storage`** creates/verifies the owner-private
@@ -419,18 +414,17 @@ scripts/cortex-paseo-tools.sh install-paseo-plugin
 - **`refresh-catalog [--workspace PROJECT]`** refreshes the model catalogue through the settings API (`route_catalog` `refresh`); it replaces the removed manual `record-observation` step.
 - **`print-client-recipes`** prints the Zed entry and the codeg recipe text; it is a dry run by default and a real
   write needs `--settings PATH --apply --i-consent-to-write` (see [Zed](../features/zed-agent/index.md)).
-- **`install-paseo-plugin`** and **`configure-paseo-plugin-launch`** are described under [Paseo provider plugin](#paseo-provider-plugin).
 
 ## Diagnostics
 
 The Python diagnostics report (`cortex_diagnose`) was removed on 2026-11-16 without replacement. Read-only checks that remain, none of which makes a model call:
 
 ```
-scripts/cortex-paseo-tools.sh status                  # roots, connections, discovered engines
+scripts/cortex-owner-tools.sh status                  # roots, connections, discovered engines
 scripts/cortex-xtask.sh check-pins                    # reviewed dependency pins, no build, no network
 scripts/cortex-xtask.sh prerequisite-probe            # inventory of native-build prerequisites
 scripts/cortex-xtask.sh package check                 # package identity stamp
-scripts/cortex-paseo-tools.sh acp-smoke               # startup smoke in disposable HOME/XDG roots
+scripts/cortex-owner-tools.sh acp-smoke               # startup smoke in disposable HOME/XDG roots
 ```
 
 The paid probes (`probe-codex`, `probe-claude`) stay entirely separate: they refuse to run at all without both `--i-authorize-paid-call` and `--approval-ref`, and none of the commands above reaches them.
@@ -497,15 +491,15 @@ The manual `cortex_clear` CLI (a Python script that deleted directly with `--day
 
 ## Uninstall
 
-`scripts/cortex-paseo-tools.sh uninstall` is dry-run by default (prints exactly what
+`scripts/cortex-owner-tools.sh uninstall` is dry-run by default (prints exactly what
 would be removed, deletes nothing). Real deletion needs an explicit
 `--remove-user-scope` and/or `--remove-project-store --project PATH`,
 together with `--i-confirm-removal`:
 
 ```
-scripts/cortex-paseo-tools.sh uninstall                                   # dry run
-scripts/cortex-paseo-tools.sh uninstall --remove-user-scope --i-confirm-removal
-scripts/cortex-paseo-tools.sh uninstall --project /path/to/project \
+scripts/cortex-owner-tools.sh uninstall                                   # dry run
+scripts/cortex-owner-tools.sh uninstall --remove-user-scope --i-confirm-removal
+scripts/cortex-owner-tools.sh uninstall --project /path/to/project \
     --remove-project-store --i-confirm-removal
 ```
 
@@ -520,174 +514,8 @@ independent of engine installation, native engine accounts and Git history.
 
 See [zed-custom-agent.md](../features/zed-agent/index.md) and
 [codeg-custom-agent.md](../features/codeg-agent/index.md) for the full
-recipes; `scripts/cortex-paseo-tools.sh print-client-recipes` prints both
+recipes; `scripts/cortex-owner-tools.sh print-client-recipes` prints both
 without writing anything unless explicitly told to.
-
-### Paseo provider plugin
-
-Run one explicit setup command:
-
-```bash
-scripts/cortex-paseo-tools.sh install-paseo-plugin
-```
-
-The plugin registers a Cortex Settings screen for supported owner/project configuration. Its values are stored by the Cortex runtime (JSON files or the existing project SQLite configuration row), not in Paseo's settings document. A live Paseo 0.10.0 check did not find the screen in the rendered Settings navigation or command palette, so do not assume it is reachable in that host version. See [configuration management](../configuration.md#manage-settings-in-paseo) for scope, revision conflicts, redaction and the OpenCode opt-in. Its Connections section can also download Cortex's pinned `codex-acp` or `claude-agent-acp` adapter and add a native-account connection after an explicit opt-in; see [Engine install records](../configuration.md#engine-install-records).
-
-#### Install from GitHub
-
-The plugin lives below the repository root, so include the Paseo subdirectory
-suffix. Paseo stages the full Git checkout and runs the manifest's supported
-`build` command before activation. The manifest
-(`integrations/paseo/paseo-plugin.json`) runs
-`cargo build --release --locked -p cortex-acp -p cortex-paseo-tools` and then
-`cortex-paseo-tools bootstrap-paseo-git-install`, which prepares the
-private runtime (the non-code payload, the load shim and the two built binaries) and launch record. The record names the staged
-Rust `cortex-acp`. It runs `init-storage` itself, so the default preset
-files are seeded when absent. No separate `init-storage` or
-`configure-paseo-plugin-launch` command is needed for this Git install; the
-hook does not log in to an engine or copy credentials.
-
-Install the current default ref:
-
-```bash
-paseo plugin install github:igovet/cortex-orch-acp:integrations/paseo
-```
-
-Select a branch, tag, or commit with `--ref`:
-
-```bash
-paseo plugin install github:igovet/cortex-orch-acp:integrations/paseo --ref dev
-```
-
-Paseo stages the complete repository; the
-`:integrations/paseo` suffix selects the plugin entry directory. The build
-step retains the launch-critical runtime under
-`$XDG_STATE_HOME/cortex/paseo-runtime/` and writes a `0600` launch record at
-`$XDG_CONFIG_HOME/cortex/paseo-plugin-launch.json`, or
-`~/.config/cortex/paseo-plugin-launch.json` when `XDG_CONFIG_HOME` is unset.
-The build step runs in the Paseo daemon's environment, so a second Paseo
-instance with its own `XDG_CONFIG_HOME` writes and reads its own record and
-never replaces the record of the conventional installation. An existing record
-that Cortex did not write is still refused, never overwritten.
-
-Update the installed Git plugin, checking first if desired:
-
-```bash
-paseo plugin update cortex-acp --check
-paseo plugin update cortex-acp --ref dev --yes
-```
-
-For an isolated development daemon, use the guarded wrapper and a full absolute
-checkout path. For a local directory install, install that plugin directory and
-reload it after editing; directory sources are reloaded, not updated with
-`plugin update`:
-
-```bash
-paseo plugin install /absolute/path/to/cortex-orch-acp/integrations/paseo
-paseo plugin reload cortex-acp
-```
-
-An update or reload restarts the plugin process, which closes every open
-Cortex chat's connection. Paseo then shows `Provider connection closed` on
-each open chat, including completed ones. Cortex keeps the saved task outcome.
-When a chat is reopened, it adds a notice with the saved state. Interrupted
-workers are reconciled on the next message, and actions with an unknown
-outcome are not re-run (see
-[failures and disconnects](../features/failures-and-cancellation/index.md#4-disconnect)). Until
-that path is qualified in a live dev Paseo run, update between active tasks.
-
-The managed local-checkout setup remains available while Paseo is running:
-
-```bash
-cargo build --locked --offline -p cortex-acp -p cortex-paseo-tools
-scripts/cortex-paseo-tools.sh install-paseo-plugin
-```
-
-It validates and installs/reloads the repository-owned provider, then verifies
-that it is running. This is the supported explicit local setup workflow. Its
-launch record names this checkout's built Rust `target/debug/cortex-acp` by
-default and refuses before any daemon change when it or `cortex-paseo-tools` is
-not built; `--rust-binary` names another binary and `--source-root` another checkout.
-
-`install-paseo-plugin` is the single explicit Cortex-on-Paseo installation
-step. It validates the repository-owned `integrations/paseo` source and its
-generated SHA-256 integrity record, enables the Paseo daemon plugin switch
-only for this explicit setup action, installs or reloads the `cortex-acp`
-provider, and verifies that the daemon reports it as `running`. It is
-idempotent and preserves unrelated Paseo plugins and configuration keys.
-Setup also writes the owner-private `paseo-plugin-launch.json` record with the
-absolute Cortex entry (the Rust binary by default) and the non-secret `HOME`, `XDG_CONFIG_HOME`, and
-`XDG_STATE_HOME` roots used by setup. The record lives in the Cortex config
-root of that environment: `$XDG_CONFIG_HOME/cortex/` when `XDG_CONFIG_HOME` is
-set to a directory other than `~/.config`, otherwise `~/.config/cortex/`. The
-provider looks first in its own `XDG_CONFIG_HOME` and then in `~/.config`; a
-daemon with its own `XDG_CONFIG_HOME` uses the `~/.config` record only if that
-record names the same `XDG_CONFIG_HOME` (a record written by an older setup),
-so it never launches another installation's runtime and storage. Run setup in
-the same XDG environment as the daemon: a daemon started without
-`XDG_CONFIG_HOME` does not see a record written under a custom one. The
-provider applies the recorded roots when it starts Cortex after a Paseo daemon restart, so the same connection
-registry, catalog, and native-account state remain visible even when Paseo
-was launched from a desktop environment with a different shell environment.
-The record also names the repository-owned Paseo 0.8 `session/load` stdio
-compatibility shim. Setup upgrades older argv-only records; a record without
-the shim is rejected instead of silently launching an unpatched restart path.
-The record contains no credentials and does not copy native account files.
-Older argv-only records are upgraded by rerunning setup.
-Its parent directories must be real, current-user-owned, owner-only
-directories; setup refuses symlinked ancestors and uses exclusive private
-temporary files for replacement. Setup also verifies that the daemon config is
-current-user-owned and repairs group/world-readable mode bits before reading
-it, without printing unrelated config keys.
-The plugin installation command never runs implicitly during an ACP session. Agent starts
-separately seed missing default-preset files and follow approved adapters. Plugin activation
-and agent startup also start one non-blocking background pass: install each qualified
-manifest pin, register a missing native-account connection only when its login marker
-exists, then load its models without a prompt. Owner-removed engines stay opted out
-of automatic registration. Settings polls progress and keeps manual download/connect
-and model-refresh actions available. Concurrent startup passes share an owner-private
-lock. The desktop checks setup every three seconds. When a pass stops mid-step, Settings → Connections shows the interruption alongside the observed adapter and connection state. Its progress banner clears on the next status read. Preparing a qualified adapter can reuse an installed or bundled copy. Workspace startup checks are machine-wide and apply across tasks. npm installs are bounded to 600 seconds each (manual download: 60 seconds),
-model-discovery RPCs to 20 seconds each. A model-discovery failure keeps the
-connection; its per-engine status (`first-run-<engine>.json` in the Cortex config
-root) and Settings name a fixed failure code such as `engine_home_read_only`
-(the engine's account directory, for example `~/.codex`, is read-only for the
-Cortex process; Codex cannot start then) or `engine_unreachable:<error type>`,
-never adapter output. A stopped pass retries at the next start;
-`CORTEX_ENGINE_UPDATE=off` disables the automatic pass. See
-[configuration](../configuration.md#approved-adapter-following-and-rollback). After installation,
-Paseo exposes the native Cortex provider; no separate generic ACP provider
-registration is required for Paseo. The source hash is regenerated by
-`scripts/cortex-xtask.sh package stamp` and checked by `package check`. Paseo plugin code is trusted, unsandboxed daemon code, so this
-explicit setup command is the required installation boundary.
-
-The plugin manifest is named `cortex-acp`, but its registered Paseo provider
-identity is `cortex` for new chats. The installer removes only the exact
-repository-owned generic `cortex` entry after the plugin is running and saves
-an owner-only configuration backup. Old generic chats may become inaccessible
-after this migration; legacy chat compatibility is not guaranteed.
-
-For catalog checks such as `paseo provider models cortex --json`, start or
-restart the isolated Paseo daemon from the disposable project directory. Paseo
-runs the provider's ACP `session/new` from the daemon's inherited cwd; if that
-cwd is this Cortex checkout (whose `.cortex` store belongs to another project),
-Cortex correctly fails closed with `project_storage_mismatch`. This is a
-project-identity check, not a provider fallback; use the exact disposable
-project intended for the qualification run.
-
-### Paseo update and existing MCP registries
-
-`scripts/update-paseo-plugin.sh` builds the Rust entries (`cargo build --locked --offline -p cortex-acp -p cortex-paseo-tools`), stamps the package and calls `install-paseo-plugin` (the built Rust entry is required; set `CORTEX_PASEO_CLI` when `paseo` is not on `PATH`), which validates the
-owner MCP registry before changing the daemon or launch record. A malformed or
-pre-gateway entry without exact `allowed_tools` fails the update preflight with
-its server name and required field. No missing grant is converted into wildcard
-access. Repair enabled entries using the installed catalogue, explicit binary and
-dependency `read_paths`, and only the required network permission.
-
-An already-running `cortex-acp` plugin is now explicitly reloaded through Paseo's
-installed `plugin reload` command. This restarts its provider process, so perform
-updates between active tasks. A plugin's `running` state alone does not certify
-MCP operations; retained startup and real gateway checks are recorded in the
-production repair observation.
 
 ## Model-policy installation and explicit migration
 
@@ -695,7 +523,7 @@ The public policy/model-settings-default.json is an installation-only, schema-va
 
 For an existing installation, derive a candidate from owner settings preserving explicit denies, providers, preferences and dormant policy. Run preview, review the diff/diagnostics and source/candidate digests, then apply only with explicit consent and the exact preview revision/digest. The tool verifies a private backup before replacement, verifies new bytes and attempts exact rollback on failure; rollback failure is explicit. Migrate each saved profile separately from that profile's own candidate. Do not apply a working-settings candidate to inactive profiles. Portable coordinator binding is accepted only for one exact currently selectable catalog identity and requested parameter set; unavailable or multiple matches require owner resolution, never automatic substitution.
 
-The former command-line tools for this flow (`cortex_model_policy_migrate preview/apply` and `cortex_routing_preview_check`) were Python and were removed on 2026-11-16 without replacement. The supported route is the settings API (`cortex-paseo-tools config` and the Paseo Settings screen), which revision-checks every write and reports the diff and diagnostics. Applying a candidate is a configuration mutation and requires explicit owner authorization. The retained narrative below describes the former tools and is history. Apply is a configuration mutation and requires explicit owner authorization. Saved-profile deletion is separate and revision-checked: confirmation identifies the exact profile; cancel changes nothing; deleting the selected profile clears its linkage without resetting materialized settings; deleting the last profile is permitted. Errors preserve profile/settings and require explicit reload before retry.
+The former command-line tools for this flow (`cortex_model_policy_migrate preview/apply` and `cortex_routing_preview_check`) were Python and were removed on 2026-11-16 without replacement. Applying a candidate is a configuration mutation and requires explicit owner authorization. The retained narrative below describes the former tools and is history. Apply is a configuration mutation and requires explicit owner authorization. Saved-profile deletion is separate and revision-checked: confirmation identifies the exact profile; cancel changes nothing; deleting the selected profile clears its linkage without resetting materialized settings; deleting the last profile is permitted. Errors preserve profile/settings and require explicit reload before retry.
 
 ### Routing-only assertion preview (removed tool)
 

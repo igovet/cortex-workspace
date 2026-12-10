@@ -57,8 +57,6 @@ xtask=/build/cache/target/release/cortex-xtask
 npm --prefix packages/workspace-ui ci --no-audit --no-fund
 npm --prefix packages/workspace-domain ci --no-audit --no-fund
 npm --prefix apps/cortex-workspace-desktop ci --no-audit --no-fund
-# Shared Paseo presentation types resolve its pinned SDK/schema dev dependencies.
-"$xtask" npm-ci --root /build/work
 npm --prefix apps/cortex-workspace-desktop run typecheck
 # Workspace tests unify custom-protocol into the prototype member.
 if [ "${2:-}" = test ]; then

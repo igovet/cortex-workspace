@@ -49,9 +49,9 @@ it("shows each answer's consequence and the recommendation, and opens the review
   const card = document.querySelector(".task-panel .timeline .dc-panel")!;
   expect(card.textContent).toContain("What happened: The reviewer did not accept the result.");
   const options = [...card.querySelectorAll(".opt")];
-  expect(options[0].textContent).toContain("suggested");
+  expect(options[0].textContent).toContain("Recommended");
   expect(options[0].querySelector(".sub")?.textContent).toBe("address the findings: the coordinator plans the fixes");
-  expect(options[1].textContent).not.toContain("suggested");
+  expect(options[1].textContent).not.toContain("Recommended");
   expect(options[1].querySelector(".sub")?.textContent).toBe("the review findings stay unaddressed");
   expect(card.textContent).toContain("Writing denied by your rule: docs/**");
   const links = [...card.querySelectorAll<HTMLAnchorElement>(".ws-dc-targets a")];
@@ -67,7 +67,7 @@ it("shows each answer's consequence and the recommendation, and opens the review
   expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t2`);
 });
 
-it.each([["en", "ru-RU", "suggested", ""], ["ru", "en-US", "suggested", "fullstack-dev"], [undefined, "ru-RU", "suggested", ""]])(
+it.each([["en", "ru-RU", "Recommended", ""], ["ru", "en-US", "Recommended", "fullstack-dev"], [undefined, "ru-RU", "Recommended", ""]])(
   "marks but does not select the recommendation for language %s in a %s browser",
   async (language, locale, badge, askedBy) => {
     vi.spyOn(navigator, "language", "get").mockReturnValue(locale);
@@ -92,4 +92,35 @@ it("reads a replaced runtime question as replaced by the one below, and another 
   await mount([withdrawn, replaced, wire({})]);
   const lines = [...document.querySelectorAll(".task-panel .timeline .answered")].map(e => e.textContent);
   expect(lines).toEqual(["Withdrawn: Which port?", "Replaced by the question below: The task stopped: the independent review blocked the result."]);
+});
+
+// A worker checkout's irreversible discard shows what it deletes and is sent only after an explicit confirmation.
+it("lists the files a discard deletes and keeps the answer unsendable until the owner confirms", async () => {
+  const discard = (savePatch: boolean) => ({ files: ["src/a.rs", "notes.txt"], file_count: 2, commits: 1, bytes: 2048, digest: "d", save_patch: savePatch });
+  const question = wire({ runtimeStop: false, headline: undefined, prompt: "Which checkout recovery should we run?",
+    options: [{ optionId: "o1", label: "Keep the worktree and continue" },
+      { optionId: "o2", label: "Discard the worktree and its changes", detail: "Deletes it permanently.", action: "discard_worktree", destructive: true, discard: discard(false) }] });
+  expect(question.options[1].destructive).toBe(true);
+  expect(question.options[1].discard).toMatchObject({ files: ["src/a.rs", "notes.txt"], fileCount: 2, bytes: 2048, savePatch: false });
+  const p = await mount([question]);
+  const send = () => document.querySelector<HTMLButtonElement>('button[aria-label="Send answer"]')!;
+  const held = () => send().disabled || send().getAttribute("aria-disabled") === "true" || !!send().dataset.why;
+  const radios = [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+  expect(document.querySelector("[data-discard-confirmation]")).toBeNull();
+  radios[1].click(); await settle();
+  const panel = document.querySelector("[data-discard-confirmation]")!;
+  expect(panel.textContent).toContain("permanently deletes the worktree");
+  expect(panel.textContent).toContain("2 changed files, 2.0 KiB, 1 unmerged commit will be lost.");
+  expect([...panel.querySelectorAll("li")].map(li => li.textContent)).toEqual(["src/a.rs", "notes.txt"]);
+  expect(held()).toBe(true);
+  expect(send().dataset.why ?? send().title).toContain("Confirm the deletion");
+  const box = panel.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  box.click(); await settle();
+  expect(box.checked).toBe(true);
+  expect(held()).toBe(false);
+  radios[0].click(); await settle();
+  expect(document.querySelector("[data-discard-confirmation]")).toBeNull();
+  radios[1].click(); await settle();
+  expect(document.querySelector<HTMLInputElement>("[data-discard-confirmation] input")!.checked).toBe(false);
+  expect(p).toBeTruthy();
 });

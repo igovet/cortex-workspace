@@ -971,6 +971,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     draftPushSummary: (request: Parameters<NonNullable<WorkspacePort["draftPushSummary"]>>[0]) => port.draftPushSummary?.(request).catch(() => null) ?? Promise.resolve(null),
     /** The task side chat, or undefined where this port has none. It changes nothing the store holds. */
     sideChat: port.sideChat,
+    settingsAssistant: port.settingsAssistant,
     resultQa: port.resultQa,
     readReleaseLog: port.readReleaseLog,
     readBranch: port.readBranch,
@@ -1017,6 +1018,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
         const background = command.type === "generate_title" || command.type === "generate_sprint_title";
         if (!background) actionEpoch++;
         if (result.ok) setProjected(state => ({ ...state,
+          projects: command.type === "set_project_profile" ? state.projects.map(p => p.id === command.projectId ? { ...p, profile: command.profile } : p) : state.projects,
           tasks: command.type === "rename_task" ? state.tasks.map(t => t.id === command.taskId ? {...t,title:command.title} : t) : state.tasks,
           sprints: state.sprints.map(s => {
             if (!("sprintId" in command) || s.id !== command.sprintId) return s;

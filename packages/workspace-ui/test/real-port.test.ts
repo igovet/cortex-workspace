@@ -1671,6 +1671,23 @@ describe("real port", () => {
     });
 
 
+    it("chooses a project's default settings profile, or returns it to the global default, through the machine", async () => {
+      const {p,asked,ready} = helper({sprints:[]});
+      await ready();
+      asked.length = 0;
+      expect(await p.command(envelope({type:"set_project_profile",projectId:"p",profile:"profile-2"}))).toMatchObject({ok:true});
+      expect(await p.command(envelope({type:"set_project_profile",projectId:"p",profile:null}))).toMatchObject({ok:true});
+      expect(asked.filter(c => c.op === "product.sprint").map(c => c.params)).toEqual([
+        {action:"project_profile",profile:"profile-2"}, {action:"project_profile",profile:null}]);
+    });
+    it("sends a sprint's profile choice with its saved settings", async () => {
+      const {p,asked,ready} = helper({sprints:[{id:"sp",projectId:"p",planning:"ready",plan:{version:1,items:[]},materializedVersion:null,taskIds:[],conversation:[],history:[],settings:{model:"old",effort:"medium",mode:"guarded",language:"auto"}}]});
+      await ready();
+      asked.length = 0;
+      expect(await p.command(envelope({type:"set_sprint_settings",sprintId:"sp",settings:{profile:{id:"profile-2"}}}))).toMatchObject({ok:true});
+      expect(asked.find(c => c.op === "product.sprint")?.params?.patch).toMatchObject({settings:{model:"old",profile:{id:"profile-2"}}});
+    });
+
     it("a refused Create tasks reads as the service's refusal and creates nothing here", async () => {
       const {s,p,ready} = helper({sprints:[{id:"sp",projectId:"p",planning:"ready",plan:{version:2,items:[]},materializedVersion:null,taskIds:[],conversation:[],history:[]}]});
       await ready();

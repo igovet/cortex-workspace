@@ -47,6 +47,7 @@ const MACHINE_OPERATIONS: &[&str] = &[
     "cleanup.run",
     "config.read",
     "config.save",
+    "settings.assistant",
     "config.action",
     "config.mcp.discover",
     "config.mcp.marketplace.search",

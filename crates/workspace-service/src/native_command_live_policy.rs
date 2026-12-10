@@ -60,7 +60,10 @@ const CACHES: &[&str] = &[
     ".docker/buildx/activity",
     ".docker/buildx/refs",
 ];
+/// The early checks' persistent target directory: a writable cache like the others.
+pub(crate) const EARLY_TARGET_ENV: &str = "CORTEX_EARLY_CHECK_TARGET";
 const CACHE_ENV: &[&str] = &[
+    EARLY_TARGET_ENV,
     "XDG_CACHE_HOME",
     "npm_config_cache",
     "NPM_CONFIG_CACHE",
@@ -380,6 +383,8 @@ fn s_output(c: &mut Command) -> io::Result<Option<String>> {
     let mut spool = cortex_core::project_tmp::anonymous_spool()?;
     let mut child = c.stdout(spool.try_clone()?).spawn()?;
     let deadline = Instant::now() + Duration::from_secs(10);
+    // The exit wakes this wait at once instead of at the next 10 ms tick.
+    let watch = crate::native_command_supervisor::ExitWatch::new(child.id());
     loop {
         match child.try_wait()? {
             Some(status) => {
@@ -400,7 +405,7 @@ fn s_output(c: &mut Command) -> io::Result<Option<String>> {
                 let _ = child.wait();
                 return Err(unavailable("git_query_timeout"));
             }
-            None => std::thread::sleep(Duration::from_millis(10)),
+            None => watch.wait(Duration::from_millis(10)),
         }
     }
 }
@@ -436,7 +441,66 @@ pub(super) fn parsed_git_dirs(root: &Path) -> io::Result<Vec<PathBuf>> {
     }
     Ok(dirs)
 }
+/// Identity of the files whose change can move a checkout's git directories.
+type GitFingerprint = Vec<Option<(u64, u64, i64, i64, u64)>>;
+fn git_fingerprint(root: &Path, dirs: &[PathBuf]) -> GitFingerprint {
+    use std::os::unix::fs::MetadataExt;
+    let stat = |p: PathBuf| {
+        p.symlink_metadata()
+            .ok()
+            .map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()))
+    };
+    let mut key = vec![stat(root.join(".git"))];
+    for dir in dirs {
+        for name in ["HEAD", "config", "config.worktree", "commondir", "gitdir"] {
+            key.push(stat(dir.join(name)));
+        }
+    }
+    key
+}
+const GIT_DIRS_CACHE_LIMIT: usize = 64;
+type GitDirsCache = std::collections::HashMap<PathBuf, (GitFingerprint, Vec<PathBuf>)>;
+static GIT_DIRS_CACHE: std::sync::Mutex<Option<GitDirsCache>> = std::sync::Mutex::new(None);
+// Count of `git rev-parse` resolutions (cache misses), for tests.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GIT_DIRS_RESOLUTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `git_dirs`, remembered per checkout: the two `git rev-parse` processes run only when
+/// `.git`, or a cached git directory's `HEAD`, `config`, `config.worktree`, `commondir`
+/// or `gitdir`, changed (inode, mtime or size) since the answer was read. Every returned
+/// directory is pinned again on each use, so an alias installed later still fails closed.
 pub(crate) fn git_dirs(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let cached = GIT_DIRS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|cache| cache.get(root).cloned());
+    if let Some((key, dirs)) = cached {
+        if git_fingerprint(root, &dirs) == key && dirs.iter().all(|dir| pin(dir).is_ok()) {
+            return Ok(dirs);
+        }
+    }
+    let dirs = resolve_git_dirs(root)?;
+    // Only a rev-parse answer is remembered, never the file-parsing fallback.
+    if !dirs.is_empty() && !GIT_DIRS_FALLBACK.with(|f| f.replace(false)) {
+        let key = git_fingerprint(root, &dirs);
+        let mut guard = GIT_DIRS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = guard.get_or_insert_with(Default::default);
+        if cache.len() >= GIT_DIRS_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(root.to_path_buf(), (key, dirs.clone()));
+    }
+    Ok(dirs)
+}
+thread_local! {
+    static GIT_DIRS_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn resolve_git_dirs(root: &Path) -> io::Result<Vec<PathBuf>> {
+    #[cfg(test)]
+    GIT_DIRS_RESOLUTIONS.with(|n| n.set(n.get() + 1));
     if !root.join(".git").try_exists()? {
         return Ok(vec![]);
     }
@@ -456,6 +520,7 @@ pub(crate) fn git_dirs(root: &Path) -> io::Result<Vec<PathBuf>> {
             for p in &dirs {
                 pin(p)?;
             }
+            GIT_DIRS_FALLBACK.with(|f| f.set(true));
             return Ok(dirs);
         };
         let p = PathBuf::from(text);

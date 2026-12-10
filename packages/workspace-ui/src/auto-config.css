@@ -1,0 +1,20 @@
+/* The settings assistant's panel reuses the side chat's floating panel; these are its own parts. */
+.autocfg { z-index: 45; }
+.autocfg-start { display: flex; flex-direction: column; gap: 8px; }
+.autocfg-goal { display: flex; flex-direction: column; gap: 2px; align-items: flex-start; text-align: start; padding: 10px 12px; border: 1px solid var(--line-ctl); border-radius: 8px; background: var(--bg-input); color: var(--fg); font: inherit; cursor: pointer; }
+.autocfg-goal b { font-weight: 500; font-size: var(--t-sec); }
+.autocfg-goal:hover { border-color: var(--line-strong); }
+.autocfg-goal[aria-disabled="true"] { opacity: .6; cursor: default; }
+.autocfg-rev { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-input); min-width: 0; }
+.autocfg-rev[data-undone="true"] { opacity: .65; }
+.autocfg-rev-h { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--t-sec); }
+.autocfg-rev-h > span { flex: 1; min-width: 0; }
+.autocfg-diff summary { cursor: pointer; font-size: var(--t-cap); color: var(--fg-2); }
+.autocfg-rows { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; max-height: 220px; overflow: auto; }
+.autocfg-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr); gap: 6px; font-size: var(--t-cap); }
+.autocfg-row > span { overflow-wrap: anywhere; }
+.autocfg-old { color: var(--fg-3); text-decoration: line-through; }
+.autocfg-new { color: var(--fg); }
+.autocfg-target { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.autocfg-target .inp { flex: 1; min-width: 120px; }
+.autocfg-chips { display: flex; gap: 4px; flex-wrap: wrap; }

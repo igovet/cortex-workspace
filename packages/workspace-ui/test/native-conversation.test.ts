@@ -48,5 +48,5 @@ it("shows a running task's steering and Request changes text as user turns, in o
     await vi.waitFor(() => expect(reopened.said()).toEqual(["Also add a docstring", "Please rename the helper"]));
   } finally { reopened.dispose(); }
   // Read through the native history query: from its end (`history.earlier`), continued forward (`history.page`).
-  expect(s.calls.some(c => c.operation === "native.query" && ["history.page", "history.earlier"].includes((c.message as { operation: string }).operation))).toBe(true);
+  expect(s.calls.some(c => c.operation === "native.query" && ["history.page", "history.earlier", "history.tail"].includes((c.message as { operation: string }).operation))).toBe(true);
 });

@@ -36,11 +36,27 @@ pub(super) fn engine_data(config: &crate::Config, home: &Path) -> Result<PathBuf
 }
 
 pub fn read(config: &crate::Config) -> Result<Value> {
+    read_with(config, true)
+}
+
+/// The same view without asking for any background refresh (the settings assistant's
+/// tools read what the cache holds and start nothing).
+pub(super) fn read_passive(config: &crate::Config) -> Result<Value> {
+    read_with(config, false)
+}
+
+fn read_with(config: &crate::Config, refreshing: bool) -> Result<Value> {
     // Before the read, so a connection that needs its models observed already says so in this reply.
-    let refresh = super::config_action::catalog_refresh::startup::ensure(config);
+    let refresh = if refreshing {
+        super::config_action::catalog_refresh::startup::ensure(config)
+    } else {
+        json!({"running":false,"failed":[]})
+    };
     let environment = environment(config)?;
     // Never waits: a due Claude `/usage` refresh runs in the background and the next read shows it.
-    super::usage_refresh::ensure(config, &environment);
+    if refreshing {
+        super::usage_refresh::ensure(config, &environment);
+    }
     let setup = SetupEnvironment {
         data: engine_data(config, &environment.home)?,
         path: std::env::var_os("PATH")

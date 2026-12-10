@@ -131,7 +131,7 @@ const { transport, send } = scriptedTransport({
   // The coordinator view reads its scripted conversation through the native read, whole, in one page either way.
   "native.query": raw => {
     const { operation } = raw as { operation?: string };
-    if (!coordinatorView || (operation !== "history.page" && operation !== "history.earlier")) throw new Error("No answer scripted for native.query");
+    if (!coordinatorView || (operation !== "history.page" && operation !== "history.earlier" && operation !== "history.tail")) throw new Error("No answer scripted for native.query");
     const items = historyOf();
     return { protocol: { major: 2, mapping: 2 }, projectId: p, generation: "fixture", version: String(high), highWatermark: String(high),
       data: { type: "history", value: { items, nextCursor: null, highWatermark: String(items.length) } } };

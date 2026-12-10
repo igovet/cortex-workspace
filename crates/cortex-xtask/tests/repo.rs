@@ -120,12 +120,6 @@ fn test_fast_preserves_the_invokers_tmpdir_and_target_dir_for_steps() {
     let scratch = std::env::temp_dir().join(format!("xtask-child-tmp-{}", std::process::id()));
     let bin = scratch.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    fs::create_dir_all(scratch.join("integrations/paseo")).unwrap();
-    fs::write(
-        scratch.join("integrations/paseo/package.json"),
-        r#"{"scripts":{}}"#,
-    )
-    .unwrap();
     let cargo = bin.join("cargo");
     let fixture = r#"#!/bin/sh
 [ "${TMPDIR:-}" = "$EXPECTED_TMPDIR" ] || { echo "Unexpected TMPDIR: $TMPDIR" >&2; exit 73; }
@@ -155,11 +149,7 @@ mkdir -p "$CARGO_TARGET_DIR" && touch "$CARGO_TARGET_DIR/build-finished"
     // Use a relative path like Cargo accepts, but invoke the runner from a
     // different directory than the fixture checkout.
     let checkout = scratch.join("checkout");
-    fs::rename(scratch.join("integrations"), {
-        fs::create_dir(&checkout).unwrap();
-        checkout.join("integrations")
-    })
-    .unwrap();
+    fs::create_dir(&checkout).unwrap();
     let target = scratch.join("private-build");
     let out = Command::new(env!("CARGO_BIN_EXE_cortex-xtask"))
         .current_dir(&scratch)
@@ -309,9 +299,6 @@ fn the_packaged_skills_are_complete_and_agents_are_not_a_payload_entry() {
         .count();
     assert_eq!(workers, 5, "five canonical worker profiles");
     assert!(!root.join("agents").exists());
-    assert!(root
-        .join("integrations/paseo/plugin-integrity.json")
-        .is_file());
 }
 
 #[test]
@@ -414,31 +401,3 @@ fn instruction_sources_state_the_evidence_and_publication_boundaries() {
     );
 }
 
-#[test]
-fn the_paseo_provider_keeps_its_replay_and_command_guards() {
-    let provider = read("integrations/paseo/server/provider.ts");
-    assert!(provider.contains("waitForInitialCommands: true"));
-    assert!(provider.contains("initialCommandsTimeoutMs: 2000"));
-    // Canceled failed tool cards must stay reloadable; supplied errors are preserved.
-    for needle in [
-        "event.item.status === \"failed\"",
-        "event.item.error === null",
-        "error: `Tool call failed: ${event.item.name}`",
-        "return event;",
-    ] {
-        assert!(provider.contains(needle), "{needle}");
-    }
-    for file in [
-        "acp-load-shim.mjs",
-        "replay-spool.mjs",
-        "replay-connector.ts",
-    ] {
-        assert!(
-            root()
-                .join("integrations/paseo/server")
-                .join(file)
-                .is_file(),
-            "{file}"
-        );
-    }
-}

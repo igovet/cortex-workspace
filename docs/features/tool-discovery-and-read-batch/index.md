@@ -70,6 +70,14 @@ read coverage just like a direct read; `project_git` retains its snapshot under
 its `request_key`. A refusal of a member, such as a private path, is that item's
 error in the standard shape.
 
+A page of a file that this channel already read in the same exact file state
+(same offset, column, limit and `line_numbers`) is answered without its content:
+`unchanged: true`, `unchanged_since`, the line range, `next_offset` and the
+coverage fields. The coverage recorded by the first read stands and nothing is
+written. Pass `force_full: true` to receive the content again, for example after
+the conversation context was reset. Any change of the file (hash, size or
+timestamps) returns the page in full.
+
 To continue text paging, copy `next_offset` into `offset` and `next_column`
 into `column`. A null column starts at character one of the returned line.
 An integer column continues a split line. Before the first Git commit,
@@ -81,9 +89,11 @@ skips a queued independent read or batch, or suppresses a started read's reply
 once that read settles. A `read_batch` runs on the independent read lane
 (concurrently with a waiting command) only when every member is itself an
 independent read: an unprotected, project-relative `project_read` or another
-read that needs no owner decision. Any other member (a protected or absolute
-path, command status, Git, retained output) keeps the whole batch an ordered
-barrier. The broker bounds read-ahead, so cancellation behind
+read that needs no owner decision, which includes this channel's own retained
+output (`read_large_output`) and recovery capsule (`read_capsule`). Any other
+member (a protected or absolute path, `command_status`, which imports unobserved
+command outcomes, or `project_git`, which is a supervised command with receipts)
+keeps the whole batch an ordered barrier. The broker bounds read-ahead, so cancellation behind
 a full queue can be delayed. Clients that time out locally must send the
 cancellation for Cortex to observe it.
 
@@ -203,10 +213,7 @@ live token, latency or cost reductions**.
 
 ## Live CLI qualification
 
-Only after an owner-requested CLI check, follow the [isolated dev guide](../../project/dev-environment.md).
-Use a fresh disposable project, exact stamped package identity and fresh
-host/ACP/task/owner/assignment/attempt/session bindings. Verify the installed
-Paseo help and bridge before launch; no production plugin or account changes.
+For a live check, use a fresh disposable project, exact stamped package identity and fresh host/ACP/task/owner/assignment/attempt/session bindings.
 
 Exercise exact discovery versus individual tools/list; allowed read parity and
 native cursors; forbidden command/write/external/recursive preflight with zero

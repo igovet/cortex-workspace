@@ -12,7 +12,7 @@ const TITLES: Record<Page["kind"], string> = { method: "Add project", clone: "Cl
 const HINTS: Partial<Record<Page["kind"], string>> = { search: "Search folders or enter a path...", parent: "Search parent folders or enter a path...", name: "Folder name" };
 
 /**
- * Adding a project works as it does in Paseo: one list of ways in, then a field that searches the selected machine as you
+ * Adding a project works as the reference chat does: one list of ways in, then a field that searches the selected machine as you
  * type. The machine does the searching, so this stays true for a machine that is not this one. Choosing a folder adds it.
  */
 export function ProjectPicker(props: { open: boolean; onClose: () => void }) {

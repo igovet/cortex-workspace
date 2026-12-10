@@ -17,7 +17,7 @@ import "./desk.css";
 const isTextField = (el: Element | null) => !!el && (el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement
   || (el instanceof HTMLInputElement && !["checkbox", "radio", "button", "submit"].includes(el.type)) || (el as HTMLElement).isContentEditable);
 
-/** Project Desk: the Paseo-informed candidate direction (pending Gate D). Mock data only. */
+/** Project Desk: the reference-informed candidate direction (pending Gate D). Mock data only. */
 export default function Desk(props: ConceptProps) {
   const store = props.store;
   const router = createRouter();

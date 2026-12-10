@@ -1,6 +1,6 @@
 import type { HistoryRow } from "@cortex/workspace-contract";
 import type { TimelineEntry } from "@cortex/workspace-domain";
-import { displayStep, STEP_PREFIX, isHiddenStep, isPlumbingStep, isToolName, tookText, toolLabel, viewOfText, workedText } from "../tool-names";
+import { activeTookText, displayStep, STEP_PREFIX, isHiddenStep, isPlumbingStep, isToolName, toolLabel, viewOfText, workedText } from "../tool-names";
 
 /** What the runtime's display feed holds for one task, in order. */
 export type FeedRow = { historyId: string; sequence?: string; revision: string; kind: string; text?: string | null; toolStatus?: string | null; recordedAt?: string | null; availability?: string; reason?: string; workerDispatch?: HistoryRow["workerDispatch"]; verificationStart?: string; resultSnapshot?: { sourceEventId: string; version: string }; replyTurn?: unknown; replyClosed?: unknown; questionContextSequence?: string };
@@ -69,16 +69,15 @@ function stepName(text: string) {
   const words = name.replace(/[_-]+/g, " ").trim();
   return words ? words[0].toUpperCase() + words.slice(1) : name;
 }
-const span = (from: string, to: string) => tookText(Date.parse(to) - Date.parse(from));
 
 /** One reading of a turn's steps: what it counted, and between which rows. */
-type Reading = { first: FeedRow; last: FeedRow; names: string[]; failed: number };
+type Reading = { first: FeedRow; last: FeedRow; names: string[]; failed: number; times: number[] };
 /** The simplified reading leaves out the runtime's own steps; `all` is the reading with them, kept so the reader can switch to it. */
 type Steps = Reading & { all: Reading };
 function foldOf(run: Reading): { text: string; steps: string[] } {
   const counted: { name: string; n: number }[] = [];
   for (const name of run.names) { const tail = counted.at(-1); if (!displayStep(name) && tail?.name === name) tail.n++; else counted.push({ name, n: 1 }); }
-  const took = span(run.first.recordedAt ?? "", run.last.recordedAt ?? "");
+  const took = activeTookText(run.times);
   const text = workedText(took, run.names.map(viewOfText), run.failed);
   return { text, steps: counted.map(c => c.n > 1 ? `${c.name} ×${c.n}` : c.name) };
 }
@@ -211,11 +210,13 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
       if (row.text == null || body.startsWith(NOISE) || WORKER_LAUNCH.test(body) || isHiddenStep(detail?.title ?? body.replace(STATUS, ""))) continue;
       endText();
       const title = body.replace(STATUS, "");
-      steps ??= { first: row, last: row, names: [], failed: 0, all: { first: row, last: row, names: [], failed: 0 } };
+      steps ??= { first: row, last: row, names: [], failed: 0, times: [], all: { first: row, last: row, names: [], failed: 0, times: [] } };
       const readings = isPlumbingStep(detail?.title ?? title) ? [steps.all] : [steps, steps.all];
       for (const reading of readings) {
         if (!reading.names.length) reading.first = row;
         reading.last = row;
+        const instant = Date.parse(row.recordedAt ?? "");
+        if (Number.isFinite(instant)) reading.times.push(instant);
         if (row.toolStatus === "failed") reading.failed++;
         if (detail) reading.names.push(body);
         else if (body.startsWith("Plan\n")) reading.names.push("Updated the plan");

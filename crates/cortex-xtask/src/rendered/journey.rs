@@ -667,7 +667,7 @@ impl J {
             )
     }
 
-    /// Paseo's flow: a way in, then a field that searches the machine. Enter adds the first row, the typed path.
+    /// the reference chat's flow: a way in, then a field that searches the machine. Enter adds the first row, the typed path.
     pub fn add_project(&mut self, path: &Path) -> Res<()> {
         self.click("Add project")?;
         let options = "[...document.querySelectorAll('dialog[open] [role=option]')]";

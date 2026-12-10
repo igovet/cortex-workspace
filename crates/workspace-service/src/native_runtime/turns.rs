@@ -150,13 +150,17 @@ impl Runtime {
         }
         // Even a manual task's alternate never lands on a route a retained hold applies to.
         let (holds, _) = self.read_holds().await?;
-        let Some(pin) =
+        let profile = self.task_profile(task).await.unwrap_or(Value::Null);
+        let Some(pin) = crate::native_routes::profile_scope::scoped(&profile, || {
             self.routes
-                .alternate_coordinator_pin_held(&self.host.root, current, &holds)?
+                .alternate_coordinator_pin_held(&self.host.root, current, &holds)
+        })?
         else {
             return Ok(None);
         };
-        let route = match self.routes.pinned_route(&self.host.root, &pin, None) {
+        let route = match crate::native_routes::profile_scope::scoped(&profile, || {
+            self.routes.pinned_route(&self.host.root, &pin, None)
+        }) {
             Ok(route) => route,
             Err(_) => return Ok(None),
         };
@@ -651,6 +655,14 @@ impl Runtime {
             }
         };
         driver.treat_refusal_as_degenerate();
+        // Cheap early checks of what this worker changes; dropped when the turn ends.
+        let _early = match &assignment {
+            Some(a) => {
+                let sender = self.guidance.lock().await.get(a).cloned();
+                self.host.start_early_checks(task, owner, a, sender).await
+            }
+            None => None,
+        };
         if let Some(snapshot) = steering {
             // Admission and session configuration can wait for the machine's
             // shared launch slot. The reply budget starts at prompt delivery.
@@ -773,9 +785,18 @@ impl Runtime {
                             }
                             if let Some(fields) = brief.as_object_mut() {
                                 fields.remove("fact_memory");
+                                fields.remove("required_reports_delivered");
                             }
                             if let Some(memory) = self.worker_fact_memory(task, assignment, driver.memory_checkout()).await {
                                 brief["fact_memory"] = memory;
+                            }
+                            if let Some(note) = driver.continuation_note() {
+                                brief["session_continuation"] = note;
+                            }
+                            // Required reports are read for the worker at dispatch, so the
+                            // first submission needs no unread-report refusal round.
+                            if let Some(delivered) = driver.deliver_required_reports().await? {
+                                brief["required_reports_delivered"] = delivered;
                             }
                             worker_prompt = Some(driver.prepare_assignment_brief(owner, brief).await?);
                         }

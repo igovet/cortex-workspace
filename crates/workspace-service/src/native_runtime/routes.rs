@@ -33,6 +33,19 @@ pub trait NativeRoutes: Send + Sync {
     ) -> CoreResult<bool> {
         Ok(false)
     }
+    /// Pin the settings profile a new task, sprint or settings change names (`settings.profile`
+    /// with only an `id`), so it keeps the profile's content as of now. Providers without
+    /// owner profiles refuse a named profile and leave settings without one unchanged.
+    fn pin_profile_settings(&self, settings: &mut Value) -> CoreResult<()> {
+        if settings["profile"].is_object() {
+            return Err(CoreError::Refused("profile_unavailable"));
+        }
+        Ok(())
+    }
+    /// The project's own profile applied to settings that name none (`None`: the global default).
+    fn pin_project_profile(&self, _settings: &mut Value, _profile: &str) -> CoreResult<()> {
+        Ok(())
+    }
     fn route(&self, root: &Path, role: &str) -> CoreResult<SessionRoute>;
     /// No fallback to the task's more capable route for question translation.
     fn question_translation_route(

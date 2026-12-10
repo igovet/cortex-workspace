@@ -2,7 +2,6 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
-
 ## Current support: 0.107.0 (2026-11-16)
 
 <a id="current-support-01070-2026-11-16"></a>
@@ -177,8 +176,6 @@ routing policy, and pins/user-selected identities are never silently replaced.
 A different qualified version on the same connection does not inherit the
 refusal.
 
-
-
 <a id="current-support-0870-2026-10-07"></a>
 
 ### Haiku 5.5 catalog and effort evidence
@@ -228,14 +225,7 @@ was sent; all owned discovery processes exited. As of 2026-10-07, a new owner-re
 
 ### Catalog refresh lifetime and deployed runtimes
 
-A prompt-free Claude refresh observes every model's own effort selector with
-one `session/set_config_option` each; on 2026-10-08 eleven models took about
-12 s (11.5 s of it in that observation). Paseo reads models from a Cortex ACP
-process it stops about a second after `session/new`. While the refresh started
-after `session/new` ran on a thread of that process, it was killed every time:
-the isolated dev Paseo's Refresh saved Codex and OpenCode catalogs but never a
-Claude one. It now runs in its own process session
- and saves its snapshot after the requesting process has exited.
+A prompt-free Claude refresh observes every model's own effort selector with one `session/set_config_option` each; on 2026-10-08 eleven models took about 12 s (11.5 s of it in that observation).
 
 The picker also shows only models the effective routing enables. On the same
 date the dev profile's `routing.json` still carried the pre-Haiku policy (bare
@@ -243,13 +233,7 @@ date the dev profile's `routing.json` still carried the pre-Haiku policy (bare
 produced the six-model picker. It was updated to the current preset through
 `management.update_routing` after a private backup.
 
-A Cortex runtime deployed before the `<version>+sdk.<sdk>` build-name ordering
-in the connection discovery sorts `0.87.0+sdk.0.3.293` below `0.87.0`. Each
-start of such a runtime repoints the Claude connection back to the upstream
-install, whose SDK 0.3.287 resolves `haiku` to Haiku 4.5 with no effort
-choices, even though routing names `haiku` at Luna parity. The owner's
-production Paseo runtime was in that state on 2026-10-08; production sessions
-get Haiku 5.5 only after the current runtime is deployed there.
+A Cortex runtime deployed before the `<version>+sdk.<sdk>` build-name ordering in the connection discovery sorts `0.87.0+sdk.0.3.293` below `0.87.0`. Each start of such a runtime repoints the Claude connection back to the upstream install, whose SDK 0.3.287 resolves `haiku` to Haiku 4.5 with no effort choices, even though routing names `haiku` at Luna parity.
 
 ## Current runtime gateway policy
 

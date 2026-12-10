@@ -108,6 +108,9 @@ describe("a worker's own route", () => {
     for (const role of ["Backend dev", "Code reviewer", "Docs writer", "Test engineer"]) expect(card(role)).not.toContain("Fable");
     document.querySelector<HTMLButtonElement>('[aria-label="Back to Work details"]')!.click();
     await settled();
+    // The route lives in the collapsed, deferred "Run details" fold.
+    const fold = [...document.querySelectorAll<HTMLDetailsElement>(".work-fold")].find(el => el.querySelector("summary")?.textContent?.includes("Run details"))!;
+    fold.open = true; fold.dispatchEvent(new Event("toggle")); await settled();
     expect(text(".work-dock-overview")).toContain("Coordinator modelFable 5.2, High");
     dispose?.(); document.body.innerHTML = "";
 

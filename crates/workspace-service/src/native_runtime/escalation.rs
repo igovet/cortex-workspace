@@ -19,6 +19,7 @@
 //! pin and the escalation history the task view shows.
 use super::*;
 use crate::native_route_request as request;
+use crate::native_routes::profile_scope;
 
 /// Reported by a decision whose availability evidence changed before it could be
 /// recorded; the checkpoint then reads the state again and decides again.
@@ -157,13 +158,13 @@ impl Runtime {
             // With no automatic route to choose from, classifying would be wasted work.
             let probe = Classification::fallback("classifier_unavailable");
             if !matches!(
-                self.routes.auto_coordinator_pin(
+                profile_scope::scoped(&state.profile, || self.routes.auto_coordinator_pin(
                     &self.host.root,
                     &probe.to_json(),
                     state.strategy.as_str(),
                     state.adaptive,
                     "auto_provisional",
-                ),
+                )),
                 Ok(Some(_))
             ) {
                 return Ok(None);
@@ -176,14 +177,16 @@ impl Runtime {
             (classification, source)
         };
         let (holds, marks) = self.read_holds().await?;
-        let pin = self.routes.auto_coordinator_resolution_held(
-            &self.host.root,
-            &classification.to_json(),
-            state.strategy.as_str(),
-            state.adaptive,
-            source,
-            &holds,
-        );
+        let pin = profile_scope::scoped(&state.profile, || {
+            self.routes.auto_coordinator_resolution_held(
+                &self.host.root,
+                &classification.to_json(),
+                state.strategy.as_str(),
+                state.adaptive,
+                source,
+                &holds,
+            )
+        });
         let Ok(pin) = pin else {
             return Ok(None);
         };
@@ -194,9 +197,7 @@ impl Runtime {
         // provisional route loses its authority; a running route is left as it is.
         let runs = request::resolution_runs(&pin["resolution"])
             && pin["route_id"].is_string()
-            && self
-                .routes
-                .pinned_route(&self.host.root, &pin, None)
+            && profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &pin, None))
                 .is_ok();
         if !runs {
             if !reselect {
@@ -281,7 +282,7 @@ impl Runtime {
             .await?;
         ask["target_tier"] = pending["target_tier"].clone();
         ask["evidence"] = json!(pending["evidence"].as_array().map_or(0, Vec::len));
-        let decided = match self.routes.coordinator_escalation(&self.host.root, &ask) {
+        let decided = match profile_scope::scoped(&state.profile, || self.routes.coordinator_escalation(&self.host.root, &ask)) {
             Ok(d) if d["accepted"] == true => d,
             other => {
                 let code = match &other {
@@ -296,9 +297,7 @@ impl Runtime {
                     .await;
             }
         };
-        if self
-            .routes
-            .pinned_route(&self.host.root, &decided["pin"], None)
+        if profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &decided["pin"], None))
             .is_err()
         {
             return self
@@ -369,7 +368,7 @@ impl Runtime {
         if trigger == "contradictory_results" {
             detail["contradiction"] = json!(state.contradiction);
         }
-        let decision = self.routes.coordinator_escalation(&self.host.root, &ask);
+        let decision = profile_scope::scoped(&state.profile, || self.routes.coordinator_escalation(&self.host.root, &ask));
         let decided = match decision {
             Ok(d) if d["accepted"] == true => d,
             other => {
@@ -385,9 +384,7 @@ impl Runtime {
                 return Ok(None);
             }
         };
-        if self
-            .routes
-            .pinned_route(&self.host.root, &decided["pin"], None)
+        if profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &decided["pin"], None))
             .is_err()
         {
             self.refuse_route(
@@ -428,7 +425,7 @@ impl Runtime {
         let Asked { ask, marks } = self
             .ask_for(state, "availability", "runtime", json!("availability"))
             .await?;
-        let Ok(decided) = self.routes.coordinator_escalation(&self.host.root, &ask) else {
+        let Ok(decided) = profile_scope::scoped(&state.profile, || self.routes.coordinator_escalation(&self.host.root, &ask)) else {
             return Ok(None);
         };
         if decided["accepted"] != true {
@@ -448,9 +445,7 @@ impl Runtime {
             }
             return Ok(None);
         }
-        if self
-            .routes
-            .pinned_route(&self.host.root, &decided["pin"], None)
+        if profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &decided["pin"], None))
             .is_err()
         {
             return Ok(None);
@@ -707,13 +702,13 @@ impl Runtime {
         if let Some(hold) = excluded.and_then(|(route, reason)| excluded_hold(route, reason)) {
             holds.push(hold);
         }
-        let Ok(Some(pin)) =
+        let Ok(Some(pin)) = profile_scope::scoped(&state.profile, || {
             self.routes
                 .sprint_coordinator_pin_held(&self.host.root, complexity, &holds)
-        else {
+        }) else {
             return Ok((Step::Stopped, None));
         };
-        let Ok(route) = self.routes.pinned_route(&self.host.root, &pin, None) else {
+        let Ok(route) = profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &pin, None)) else {
             return Ok((Step::Stopped, None));
         };
         let selection = &pin["resolution"]["selection"];
@@ -758,7 +753,7 @@ impl Runtime {
         ) {
             holds.push(hold);
         }
-        let decided = match self.routes.coordinator_escalation(&self.host.root, &ask) {
+        let decided = match profile_scope::scoped(&state.profile, || self.routes.coordinator_escalation(&self.host.root, &ask)) {
             Ok(decided) if decided["accepted"] == true => decided,
             Ok(decided) => {
                 // The gap is recorded; it does not restart the trigger counters.
@@ -780,9 +775,7 @@ impl Runtime {
             }
             Err(_) => return Ok(Step::Stopped),
         };
-        let Ok(route) = self
-            .routes
-            .pinned_route(&self.host.root, &decided["pin"], None)
+        let Ok(route) = profile_scope::scoped(&state.profile, || self.routes.pinned_route(&self.host.root, &decided["pin"], None))
         else {
             return Ok(Step::Stopped);
         };

@@ -11662,6 +11662,10 @@ fn fixture_defaults(mut call: Value) -> Value {
         }
         "synthesis_submit" | "answer_submit" if arguments["outcomes"].is_null() => {
             arguments["outcomes"] = json!([{"id":"goal","status":"done","evidence":"fixture"}]);
+            if matches!(name.as_str(), "answer_submit") && arguments["informational"].is_null() {
+                arguments["informational"] = json!(true);
+                arguments["informational_reason"] = json!("fixture asks only for information");
+            }
         }
         "result_submit"
             if arguments["verdict"].is_null() && arguments["objective_status"].is_null() =>

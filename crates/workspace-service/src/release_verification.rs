@@ -595,7 +595,7 @@ mod tests {
         let sandbox = source_sandbox(&root).await.unwrap();
         for arguments in [
             &["package", "check"][..],
-            &["test-fast", "--only", "paseo-activation"][..],
+            &["test-fast", "--only", "ui"][..],
         ] {
             let argv = std::iter::once(tool.to_string_lossy().into_owned())
                 .chain(arguments.iter().map(|arg| (*arg).to_owned()))

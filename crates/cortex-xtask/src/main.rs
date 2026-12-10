@@ -67,7 +67,6 @@ build helpers:
   debian-version        <identity-version> <build-stamp>
   build-stamp           <build-stamp>
   shlibdeps             [--target D]
-  npm-ci
   build-deb             [--release|--local-release|--ci-dev] [--engine docker|podman] [--jobs N] [--build-stamp S]
                         [--test-workspace] [--check-install] [--check-installed --prior-archive P] [--resume ID]
                         [--output-root DIR] [--verified-source-inputs FILE]
@@ -259,7 +258,6 @@ fn run(raw: &[String]) -> Res<i32> {
         "shlibdeps" => {
             return tools::shlibdeps(&args.path("target").unwrap_or_else(tools::default_target));
         }
-        "npm-ci" => return tools::npm_ci(&args.root()?),
         "check-pins" => return pins::run(&args.root()?),
         "prerequisite-probe" => return prerequisites::run(),
         "help" | "--help" | "-h" => println!("{USAGE}"),

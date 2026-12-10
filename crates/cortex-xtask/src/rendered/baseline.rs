@@ -353,7 +353,7 @@ fn peer_binding(j: &mut J, db: &Path) -> Res<String> {
          FROM workspace_tasks w JOIN workspace_executions e ON e.execution_id=w.execution_id
          JOIN delegation_provisioning d ON d.task_id=e.runtime_task_id
          JOIN host_transcript h ON h.session_id=e.acp_session_id AND h.kind='agent_message'
-           AND h.text='Post-question coordinator text'
+           AND h.text LIKE '%Post-question coordinator text'
            AND substr(h.message_id, 1, length(d.attempt_id)+1)=d.attempt_id||':'
          WHERE w.task_id='{task}' AND d.role_id='orchestrator'
            AND (SELECT count(*) FROM workspace_executions)=1

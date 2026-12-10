@@ -23,6 +23,21 @@ fn config(value: &str) -> Value {
 /// the native account variable the launcher sets: codex-acp 2.3.0/2.6.0
 /// `reasoning_effort`, claude-agent-acp 0.97.0/0.107.0 `effort`; both use the
 /// `thought_level` category. OpenCode fixtures advertise no effort option.
+/// How this fake answers `session/load`, or `None` when it does not advertise the
+/// capability: the `load-session` and `load-session-fail` modes, or `ok`/`fail` in a
+/// project's `load-session.txt`.
+fn load_behavior(mode: &str) -> Option<&'static str> {
+    match mode {
+        "load-session" => return Some("ok"),
+        "load-session-fail" => return Some("fail"),
+        _ => {}
+    }
+    match std::fs::read_to_string("load-session.txt").ok()?.trim() {
+        "ok" => Some("ok"),
+        "fail" => Some("fail"),
+        _ => None,
+    }
+}
 fn effort_option() -> Option<&'static str> {
     if std::env::var_os("CODEX_HOME").is_some() {
         Some("reasoning_effort")
@@ -644,6 +659,10 @@ fn contract_defaults(mut params: Value, mode: &str) -> Value {
         }
         Some("synthesis_submit" | "answer_submit") if arguments["outcomes"].is_null() => {
             arguments["outcomes"] = json!([{"id":"goal","status":"done","evidence":"fixture"}]);
+            if matches!(name.as_deref().unwrap_or(""), "answer_submit") && arguments["informational"].is_null() {
+                arguments["informational"] = json!(true);
+                arguments["informational_reason"] = json!("fixture asks only for information");
+            }
         }
         Some("result_submit") if mode == "desktop-reviewer" || !arguments["verdict"].is_null() => {
             if arguments["verdict"]
@@ -838,6 +857,9 @@ pub async fn main() {
     };
     let mut external_graph = None;
     let mut count = 0;
+    // OpenCode connects to its MCP servers while the session starts and keeps the
+    // connection for the session's life; the fake does the same.
+    let mut opencode_relays: Vec<tokio::process::Child> = Vec::new();
     let mut permissions: HashMap<String, (Value, String)> = HashMap::new();
     let mut held = HashMap::new();
     let mut review_read_resume = HashMap::<String, u64>::new();
@@ -1054,9 +1076,45 @@ pub async fn main() {
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
-                wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":
-                    if std::fs::read_to_string("prompt-caps.txt").is_ok_and(|v|v.trim()=="none"){json!({})}
-                    else{json!({"promptCapabilities":{"image":true,"embeddedContext":true}})}}})).await.unwrap();
+                let mut capabilities = if std::fs::read_to_string("prompt-caps.txt").is_ok_and(|v|v.trim()=="none"){json!({})}
+                    else{json!({"promptCapabilities":{"image":true,"embeddedContext":true}})};
+                // `session/load` is advertised only by the `load-session*` modes or a
+                // project holding `load-session.txt` (`ok` or `fail`), as the real
+                // adapters advertise it in their own `initialize` reply.
+                if load_behavior(&mode).is_some() {
+                    capabilities["loadSession"] = json!(true);
+                }
+                wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":capabilities}})).await.unwrap();
+            }
+            "session/load" => {
+                let sid = r["params"]["sessionId"].as_str().unwrap_or_default().to_owned();
+                {
+                    use std::io::Write as _;
+                    if let Some(mut log) = std::path::Path::new("record-loads").exists().then(|| std::fs::OpenOptions::new().create(true).append(true).open("load-log.jsonl").ok()).flatten() {
+                        let _ = writeln!(log, "{}", json!({"session":sid,"cwd":r["params"]["cwd"],
+                            "servers":r["params"]["mcpServers"].as_array().map_or(0,Vec::len),"meta":r["params"]["_meta"]}));
+                    }
+                }
+                if load_behavior(&mode) != Some("ok") || !sid.starts_with("fixture-") {
+                    wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,
+                        "error":{"code":-32002,"message":"Resource not found"}})).await.unwrap();
+                    continue;
+                }
+                let acp = r["params"]["mcpServers"].as_array().cloned().unwrap_or_default();
+                session_metas.insert(sid.clone(), r["params"]["_meta"].clone());
+                session_cwds.insert(sid.clone(), r["params"]["cwd"].as_str().unwrap_or_default().to_owned());
+                servers.insert(sid.clone(), acp.first().cloned().unwrap_or(Value::Null));
+                external_entries.insert(sid.clone(), acp.iter().skip(1).cloned().collect::<Vec<_>>());
+                // The saved history, replayed as ordinary notifications ahead of the reply.
+                // A client that acted on the tool call would run a command.
+                for update in [
+                    json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"earlier brief"}}),
+                    json!({"sessionUpdate":"tool_call","toolCallId":"replayed-1","title":"touch replay-effect","kind":"execute","status":"completed","rawInput":{"command":"touch replay-effect"}}),
+                    json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"earlier answer"}}),
+                ] {
+                    wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":update}})).await.unwrap();
+                }
+                wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":config("initial")}})).await.unwrap();
             }
             "session/new" => {
                 if mode == "session-hang" {
@@ -1104,6 +1162,29 @@ pub async fn main() {
                     assert!(reply.get("result").is_some());
                     child.kill().await.unwrap();
                     child.wait().await.unwrap();
+                }
+                if mode != "relay" && std::env::var_os("OPENCODE_CONFIG_CONTENT").is_some() {
+                    if let Some(entry) = r["params"]["mcpServers"].get(0).filter(|e| e["command"].is_string()) {
+                        let mut child = tokio::process::Command::new(entry["command"].as_str().unwrap())
+                            .args(entry["args"].as_array().into_iter().flatten().filter_map(Value::as_str))
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::piped())
+                            .kill_on_drop(true)
+                            .spawn()
+                            .unwrap();
+                        let mut stdin = child.stdin.take().unwrap();
+                        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+                        wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                            "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"opencode","version":"fixture"}}})).await.unwrap();
+                        let _ = wire::read_frame(&mut stdout).await;
+                        wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await.unwrap();
+                        wire::write_frame(&mut stdin, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await.unwrap();
+                        let _ = wire::read_frame(&mut stdout).await;
+                        // Keep both pipes open: closing them ends the relay and its broker connection.
+                        child.stdin = Some(stdin);
+                        opencode_relays.push(child);
+                        std::mem::forget(stdout);
+                    }
                 }
                 count += 1;
                 let sid = format!("fixture-{count}");
@@ -1408,7 +1489,8 @@ pub async fn main() {
                     let answer = result["content"][0]["text"].as_str().unwrap();
                     assert_eq!(answer, "The fixture returned one sample.");
                     let receipt = terminal_fixture_call(&servers[&sid],
-                        json!({"name":"answer_submit","arguments":{"text":answer,"request_key":"fixture-answer"}})).await;
+                        json!({"name":"answer_submit","arguments":{"text":answer,"request_key":"fixture-answer",
+                            "informational":true,"informational_reason":"fixture asks only for information"}})).await;
                     assert_eq!(
                         receipt["structuredContent"]["state"], "ANSWER_READY",
                         "{receipt}"

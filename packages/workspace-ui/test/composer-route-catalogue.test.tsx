@@ -50,6 +50,10 @@ async function open(machine: (call: number) => MachineFacts[]) {
 async function openWorkDetails(root: HTMLElement) {
   root.querySelector<HTMLButtonElement>('.titlebar button[aria-label="Work panel"]')!.click();
   for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(0);
+  // The route lives in the collapsed, deferred "Run details" fold.
+  const fold = [...root.querySelectorAll<HTMLDetailsElement>(".work-fold")].find(el => el.querySelector("summary")?.textContent?.includes("Run details"));
+  if (fold) { fold.open = true; fold.dispatchEvent(new Event("toggle")); }
+  for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(0);
 }
 /** The visible model and effort in the composer and the inspector for the same draft. */
 const shown = (root: HTMLElement) => ({

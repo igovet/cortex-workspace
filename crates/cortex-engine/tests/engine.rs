@@ -898,3 +898,92 @@ async fn real_claude_sessions_configure_concurrently_without_transport_loss() {
     let _ = std::fs::remove_dir_all(&root);
     println!("real claude-agent-acp sessions configured: {summary:?}");
 }
+
+/// `loadSession` is read from the engine's own `initialize` reply, never assumed.
+#[tokio::test]
+async fn load_session_capability_follows_the_initialize_reply() {
+    let plain = launch("").await;
+    plain.initialize(D).await.unwrap();
+    assert!(!plain.supports_load_session());
+    let cwd = std::env::current_dir().unwrap();
+    // Unsupported: refused before anything is sent.
+    assert!(matches!(
+        plain
+            .load_session_with_meta("fixture-1", &cwd, vec![], None, D)
+            .await,
+        Err(Error::Busy)
+    ));
+    plain.shutdown().await.unwrap();
+    let capable = launch("load-session").await;
+    capable.initialize(D).await.unwrap();
+    assert!(capable.supports_load_session());
+    capable.shutdown().await.unwrap();
+}
+
+/// A session saved by an earlier process is reattached by a new one. The replayed
+/// history, including an `execute` tool call, is counted and dropped: no event, no
+/// permission decision, and the loaded session then takes prompts normally.
+#[tokio::test]
+async fn loaded_history_is_observed_and_never_delivered() {
+    let cwd = std::env::current_dir().unwrap();
+    let first = launch("load-session").await;
+    first.initialize(D).await.unwrap();
+    let saved = first.start_session(&cwd, vec![], D).await.unwrap();
+    let id = saved.id().to_owned();
+    first.shutdown().await.unwrap();
+    let policy = Arc::new(Policy {
+        calls: AtomicUsize::new(0),
+        option: "yes",
+    });
+    let second = Engine::launch(spec("load-session", EngineKind::Codex), policy.clone())
+        .await
+        .unwrap();
+    second.initialize(D).await.unwrap();
+    let (loaded, replay) = second
+        .load_session_with_meta(&id, &cwd, vec![], None, D)
+        .await
+        .unwrap();
+    assert_eq!(loaded.id(), id);
+    assert_eq!((replay.updates, replay.requests), (3, 0));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), second.next_event())
+            .await
+            .is_err(),
+        "replayed history reached the event stream"
+    );
+    assert_eq!(policy.calls.load(Ordering::SeqCst), 0);
+    second
+        .configure(&loaded, "model", "fixture-model", D)
+        .await
+        .unwrap();
+    assert_eq!(
+        second.prompt(&loaded, "continue").await.unwrap()["stopReason"],
+        "end_turn"
+    );
+    // The same id cannot be loaded twice into one process.
+    assert!(second
+        .load_session_with_meta(&id, &cwd, vec![], None, D)
+        .await
+        .is_err());
+    second.shutdown().await.unwrap();
+}
+
+/// A refused load leaves the process usable for a fresh session.
+#[tokio::test]
+async fn refused_load_falls_back_to_a_new_session_in_the_same_process() {
+    let cwd = std::env::current_dir().unwrap();
+    let e = launch("load-session-fail").await;
+    e.initialize(D).await.unwrap();
+    assert!(e.supports_load_session());
+    assert!(matches!(
+        e.load_session_with_meta("fixture-1", &cwd, vec![], None, D)
+            .await,
+        Err(Error::Rpc(-32002))
+    ));
+    let fresh = e.start_session(&cwd, vec![], D).await.unwrap();
+    assert_eq!(fresh.id(), "fixture-1");
+    e.configure(&fresh, "model", "fixture-model", D)
+        .await
+        .unwrap();
+    e.shutdown().await.unwrap();
+}

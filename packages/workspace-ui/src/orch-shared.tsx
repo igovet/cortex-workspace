@@ -7,6 +7,7 @@ import { ORCHESTRATION_LABELS, ORCHESTRATION_SECTIONS, orchestrationSection, SCO
 import { clock, projectsOn } from "./selectors";
 import { Pick, SaveBar } from "./settings-kit";
 import { share } from "./stable";
+import { AutoConfig } from "./auto-config";
 import { useDraft, type Draft } from "./settings-state";
 
 export const slug = (text: string) => text.replace(/[^a-zA-Z0-9]+/g, "-");
@@ -191,6 +192,9 @@ function ProfileBar(props: { offId: string }) {
       {btn("Save to profile", saveWhy(), () => run({ type: "save_profile", machineId: m().id }), "save_profile")}
       <Show when={state() === "modified"}>{btn("Revert to saved", off(), () => run({ type: "revert_profile", machineId: m().id }), "revert_profile")}</Show>
       {btn("Save as new…", off(), saveNew, "create_profile")}
+      <Show when={ws.store.settingsAssistant}>
+        <button class="btn btn-line btn-sm ws-autocfg-open" aria-label="Auto configuration" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={() => { if (!off()) ws.panels.setAutoConfig({ ...ws.panels.autoConfig(), open: true, collapsed: false }); }}><I n="sliders" s={12} />Auto configuration</button>
+      </Show>
     </div>
     <Show when={state() === "interrupted"}><div class="note-box set-prof-note"><I n="alert" s={14} /><span>A switch to {active()?.name} was interrupted, so the files may be a mix.</span><span class="ws-push"></span><span class="row ws-gap4">{btn("Activate again", off(), () => run({ type: "activate_profile", machineId: m().id, profileId: c().active!, keep: "discard" }))}{btn("Save current settings to it", off(), () => run({ type: "save_profile", machineId: m().id }))}{btn("Detach", off(), () => run({ type: "deactivate_profile", machineId: m().id }))}</span></div></Show>
     <Show when={state() === "unavailable"}><div class="note-box bad set-prof-note"><I n="alert" s={14} /><span>{c().unavailable} <Show when={!ws.demo}>The next read of this machine tries again.</Show></span><Show when={ws.demo}><span class="ws-push"></span><button class="btn btn-line btn-sm" onClick={() => ws.demo?.reloadProfiles(m().id)}>Reload</button></Show></div></Show>
@@ -240,11 +244,11 @@ export const Shell = (props: { section?: OrchestrationSection; wide?: boolean; t
     ...(!readOnly() && ws.machine().kind === "remote" && ws.t("remoteWrites") ? [remote] : []),
     ...(scoped() && projectsOn(ws.store.index(), ws.machine().id).length === 0 ? [noProjects] : []),
   ]);
-  return <Page class="l-work set-page" scroll="none" head={<><Context section={section()} scopeId={scopeId} /><ProfileBar offId={offId} /></>} status={<StatusLane items={status()} />} foot={props.bar}>
+  return <><Page class="l-work set-page" scroll="none" head={<><Context section={section()} scopeId={scopeId} /><ProfileBar offId={offId} /></>} status={<StatusLane items={status()} />} foot={props.bar}>
     <div class="set-main" ref={revealCutIn}><div class={`set-in${props.wide ? " wide" : ""}`}>
       <Show when={props.back}>{b => <Back to={b().to} label={b().label} />}</Show>
       <div class="page-h ws-title-row"><div><h1 class="set-title" tabIndex={-1} ref={title}>{props.title}</h1><p class="set-lead">{props.lead}</p></div>{props.head}</div>
       {props.children}
     </div></div>
-  </Page>;
+  </Page><AutoConfig /></>;
 };

@@ -489,6 +489,21 @@ fn read_orchestration_waits(
             at,
         );
     }
+    if let Some(missing) = crate::lifecycle::liveness::exposed(db, task)? {
+        add(
+            None,
+            None,
+            revision,
+            "no_live_attempt",
+            if missing["owner"] == true { "owner" } else { "agent" },
+            if missing["owner"] == true {
+                "owner_review_or_next_recovery"
+            } else {
+                "coordinator_recovery"
+            },
+            None,
+        );
+    }
     if !crate::lifecycle::automatic::unknown_effects(db, task)?.is_empty() {
         add(
             None,
@@ -709,6 +724,16 @@ fn task_card(
                             == Some(crate::lifecycle::automatic::RETRY_LIMIT_WAIT)
                     {
                         reason = Some(crate::lifecycle::automatic::RETRY_LIMIT_WAIT.into());
+                    }
+                    // A task found with no live attempt and no recorded wait says so and
+                    // names who acts next, never a plain "Working".
+                    if state != "paused" && !matches!(raw, "COMPLETED" | "FAILED" | "CANCELLED") {
+                        if let Some(missing) = crate::lifecycle::liveness::exposed(db, runtime)? {
+                            warnings.push("task_without_live_attempt".into());
+                            if reason.is_none() {
+                                reason = missing["text"].as_str().map(str::to_owned);
+                            }
+                        }
                     }
                     if reason.is_none()
                         && matches!(raw, "EXECUTING" | "PLANNING" | "RECONCILING")
@@ -2033,15 +2058,21 @@ impl ProjectionReader {
                     QueryReply::TaskDescription(TaskDescription { task_id: t.id, version: ver(version)?, description })
                 },
                 CoreQuery::TaskState(t)=>QueryReply::State(task_detail(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?),
-                op @ (CoreQuery::History(_) | CoreQuery::HistoryEarlier(_)) => {
-                    let (mut page, target) = match op {
-                        CoreQuery::History(p) => (history::page(db, &self.project, &p)?, p.target),
-                        CoreQuery::HistoryEarlier(p) => (history::earlier(db, &self.project, &p)?, p.target),
+                op @ (CoreQuery::History(_) | CoreQuery::HistoryEarlier(_) | CoreQuery::HistoryTail(_)) => {
+                    let root = self.store.key().checkout_root().to_string_lossy().into_owned();
+                    let (mut page, target, revision) = match op {
+                        CoreQuery::History(p) => (history::page(db, &self.project, &p)?, p.target, None),
+                        CoreQuery::HistoryEarlier(p) => (history::earlier(db, &self.project, &p)?, p.target, None),
+                        CoreQuery::HistoryTail(p) => {
+                            let (revision, breaks) = crate::workspace::control::history_decision_view(db, &root, &self.project, &self.actor, &p.target)?;
+                            (history::tail(db, &self.project, &p, &breaks)?, p.target, Some(revision))
+                        }
                         _ => unreachable!(),
                     };
-                    page.decision_revision = crate::workspace::control::history_decision_revision(
-                        db, &self.store.key().checkout_root().to_string_lossy(), &self.project, &self.actor, &target,
-                    )?;
+                    page.decision_revision = match revision {
+                        Some(revision) => revision,
+                        None => crate::workspace::control::history_decision_revision(db, &root, &self.project, &self.actor, &target)?,
+                    };
                     QueryReply::History(page)
                 },
                 _=>return refuse("unsupported_operation"),

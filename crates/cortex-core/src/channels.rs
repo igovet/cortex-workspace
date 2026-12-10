@@ -87,7 +87,22 @@ impl TechnicalRecoveryQuestion {
             .collect()
     }
 
+    /// The action marked recommended: the author's, else a deterministic
+    /// conservative one (the first of the safest known actions, which keep
+    /// everything or only retry; otherwise the first option), so a question the
+    /// runtime shows always carries a recommendation.
+    pub fn recommended_action(&self) -> Option<&str> {
+        if let Some(action) = self.recommended.as_deref() {
+            return Some(action);
+        }
+        ["preserve_separate", "keep_both", "retry"]
+            .into_iter()
+            .find(|safe| self.options.iter().any(|o| o.action == *safe))
+            .or_else(|| self.options.first().map(|o| o.action.as_str()))
+    }
+
     pub fn stored_options(&self) -> Vec<serde_json::Value> {
+        let recommended = self.recommended_action();
         self.options
             .iter()
             .map(|option| {
@@ -95,7 +110,7 @@ impl TechnicalRecoveryQuestion {
                 if let Some(detail) = &option.detail {
                     selected["detail"] = serde_json::json!(detail);
                 }
-                if self.recommended.as_ref() == Some(&option.action) {
+                if recommended == Some(option.action.as_str()) {
                     selected["recommended"] = serde_json::json!(true);
                 }
                 selected
@@ -717,4 +732,27 @@ pub fn revoke_tx(db: &Transaction<'_>, channel: &str) -> CoreResult<()> {
         (crate::now(), channel),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod recommendation_tests {
+    use super::TechnicalRecoveryQuestion;
+    use serde_json::json;
+
+    fn question(actions: &[&str], recommended: Option<&str>) -> TechnicalRecoveryQuestion {
+        let options: Vec<_> = actions.iter().map(|a| json!({"action":a,"label":format!("Do {a}")})).collect();
+        serde_json::from_value(json!({"text":"Q?","options":options,"recommended":recommended})).unwrap()
+    }
+    fn marked(q: &TechnicalRecoveryQuestion) -> Vec<bool> {
+        q.stored_options().iter().map(|o| o["recommended"] == true).collect()
+    }
+
+    #[test]
+    fn an_unrecommended_runtime_question_gets_a_deterministic_safe_recommendation() {
+        assert_eq!(marked(&question(&["ask_owner", "retry"], None)), [false, true]);
+        assert_eq!(marked(&question(&["keep_both", "preserve_separate", "ask_owner"], None)), [false, true, false]);
+        assert_eq!(marked(&question(&["x", "y"], None)), [true, false]);
+        // The author's own choice is kept.
+        assert_eq!(marked(&question(&["retry", "ask_owner"], Some("ask_owner"))), [false, true]);
+    }
 }

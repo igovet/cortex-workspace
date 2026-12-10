@@ -37,6 +37,8 @@ A refused project-list read is not confirmation of an empty registry in the [nat
 
 A coordinator or a worker may mark a purely technical question that carries its own recommendation as `decision_kind: technical`; the runtime then applies that recommendation and records `OWNER_QUESTION_DECIDED_BY_RUNTIME` for the owner instead of asking (a worker question is decided only when every member is marked and recommended; otherwise the coordinator is consulted first). This is not consent: a question that mentions credentials, secrets, sudo, deletion, paid or production actions, deployment, consent, permission or Cortex private state, a skill proposal, a scope reduction or an owner action is always asked, and the owner's Pause and Stop are unchanged. See [technical questions decided by the runtime](docs/features/steering-and-questions/index.md#technical-questions-decided-by-the-runtime).
 
+The owner may turn on the technical question timeout in Defaults (off by default). It applies the recommended option only to an open question whose every member was marked technical, carries a recommendation and passes the same safety guard; the deadline is recorded in the task's events, the owner's answer given first always wins, and the decision is recorded as `OWNER_QUESTION_DECIDED_BY_RUNTIME` with reason `owner_timeout`. It never applies to product or scope decisions, consents, permissions, credentials, deletion, sudo, Cortex private state, skill proposals, scope reductions or owner actions. See [technical question timeout](docs/features/steering-and-questions/index.md#technical-question-timeout).
+
 Workspace wait presentation does not resolve waits, grant access, or alter owner questions and decisions. Before resuming a worker without its command monitor, the runtime can recover the supervisor's finished result using the exact task, channel, command reference, supervisor identity and verified retained output. A deferred host-command reply uses the original request key and the same task, channel and attempt. An owner can explicitly close an unobservable command outcome as unknown; the result remains not verified. For a retired native command channel, the runtime can clear an old process wait using a bound observation from the same channel and a matching earlier boot in the local machine's journal. The historical exit, output and effects remain unknown. External-job waits require a compatible status artifact within the assignment checkout and retain the producer's reported observation. Current results still require their own review, verification and acceptance.
 
 Automatic recovery ignores an open command delivery wait when its exact worker
@@ -49,7 +51,7 @@ Trusted Cortex validation fields and narrowly registered static refusal codes ca
 
 When the MCP ingress queue fills, the broker revokes outstanding command requests' authority to release an unstarted payload before waiting for queue space. The refusal is `command_ingress_overloaded_before_start`. The authenticated stream and unrelated reads remain usable. Loss of the initialized Codex MCP connection during a prompt is recorded separately from ACP shutdown and keeps the existing uncertain-effects reconciliation.
 
-Host memory admission delays managed launches; it is not a sandbox, an OS memory limit, or permission to run a command. Queued work still needs its current owner and channel authority. An exact cancellation, a closed broker request stream, or expiry of the original launch budget fences unstarted payloads; the deadline is checked next to exec and does not extend on reroute. A silent client-local timeout cannot be inferred. Released commands retain the existing supervision and outcome-reconciliation rules. Eligible independent reads (including a `read_batch` whose members are all unprotected, project-relative or otherwise independent reads) can progress while a command waits, even for an owner permission decision, with their replies reauthorized; the broker keeps reading the connection, so cancellations are seen. Serial barriers and mutations retain arrival order. `project_write` and `project_edit` are bound to their own request: an exact cancellation, expiry of the launch budget or the ingress overload fence before the first file effect is a terminal refusal recorded under the request key, and a write that already committed keeps its recorded outcome for that key. A pending owner permission wait observes the same cancellation and expiry, withdraws the open decision and settles without launching; the owner permission checks of the original command are unchanged. Workspace wait indicators are presentation of recorded state, not permission to access files or bypass a hold.
+Host memory admission delays managed launches; it is not a sandbox, an OS memory limit, or permission to run a command. Queued work still needs its current owner and channel authority. An exact cancellation, a closed broker request stream, or expiry of the original launch budget fences unstarted payloads; the deadline is checked next to exec and does not extend on reroute. A silent client-local timeout cannot be inferred. Released commands retain the existing supervision and outcome-reconciliation rules. Eligible independent reads (including a `read_batch` whose members are all unprotected, project-relative or otherwise independent reads; this channel's own `read_large_output` and `read_capsule` are such reads, while `command_status`, which imports unobserved command outcomes, and `project_git`, a supervised command with receipts, keep a batch an ordered barrier) can progress while a command waits, even for an owner permission decision, with their replies reauthorized; the broker keeps reading the connection, so cancellations are seen. Serial barriers and mutations retain arrival order. `project_write` and `project_edit` are bound to their own request: an exact cancellation, expiry of the launch budget or the ingress overload fence before the first file effect is a terminal refusal recorded under the request key, and a write that already committed keeps its recorded outcome for that key. A pending owner permission wait observes the same cancellation and expiry, withdraws the open decision and settles without launching; the owner permission checks of the original command are unchanged. Workspace wait indicators are presentation of recorded state, not permission to access files or bypass a hold.
 
 The shared Workspace composer does not expand authority when it is reused by a
 task, sprint, worker or side-chat surface. A model or effort change only changes
@@ -168,6 +170,15 @@ Continuing a same-revision restart or obstacle retry in that checkout requires
 the exact runtime retry, a revoked predecessor channel, a confirmed process exit
 and settled command evidence. The successor receives a fresh assignment and
 channel and the runtime rechecks the checkout before launch.
+Deleting a worker checkout that holds unintegrated changes is an owner-only,
+irreversible consent. The runtime appends the two discard options itself to
+the owner's checkout question; a model cannot author, recommend or decide
+them, no runtime decision (including the technical timeout) selects them, and
+the service refuses the answer without the owner's explicit confirmation text
+and when the copy changed after the question was shown. The decision is
+recorded with a digest of the file list. Removal then uses the ordinary
+journaled path; with the patch option the diff is saved to the task's
+attachments first and a failed save keeps the copy.
 An independent task can isolate writes during a canonical review or verifier run.
 Before launch, the runtime verifies the Git base and streams supported dirty
 project inputs into the isolated checkout. The worker's declared scope controls
@@ -390,7 +401,7 @@ through no-follow, bounded file reads. Fact memory carries no authority.
 
 Execution timing records retain fixed categories, outcomes, elapsed time and
 source identities in the private project store. The owner-facing
-`cortex-paseo-tools task-timings PROJECT_ROOT EXECUTION_ID [--dev]` command reads
+`cortex-owner-tools task-timings PROJECT_ROOT EXECUTION_ID [--dev]` command reads
 one exact execution in live read-only mode. Timing evidence supplies neither
 verification receipts nor authorization. See [timing diagnostics](docs/features/observability/index.md#timing-diagnostics).
 
@@ -538,14 +549,7 @@ independent permission lifecycle. Incoming Rust question cards and engine permis
 requests have no human-response deadline; their bounded pending correlations are
 removed on response, card retirement, session cancellation or connection shutdown.
 A response after cancellation cannot authorize an action. This does not infer
-process settlement. The Paseo shim's target environment allow-list includes only
-HOME, XDG_CONFIG_HOME, XDG_STATE_HOME and the public CORTEX_ACP_RUNTIME_ROOT;
-all target values must remain absolute paths.
-A Paseo session's cancel is held for Python's five-second steering window: the
-turn ends at once, a prompt on the same session meanwhile is steering, and a lone
-cancel pauses the task when the window expires. A connection that closes during
-the window applies no deferred pause; the task is left to the native host's
-ordinary shutdown and recovery.
+process settlement.
 
 Workspace-service recovery may adopt legacy Python-owned format-12 tasks only
 after acquiring the shared scheduler and Core lifetime fences. Adoption records a
@@ -1883,37 +1887,7 @@ Accepting a result in a non-Git folder never initializes Git,
 commits or pushes. Explicit Git initialization runs only `git init` in the registered
 project, refuses an existing repository, and does not configure identity or remotes.
 
-Paseo history replay checks the original assistant message identity even when
-the host derives a different timeline item ID; ordering, text and manifest
-checks remain required. Reasoning uses the exact host-derived ID tuple. See
-[history recovery](integrations/paseo/HISTORY.md).
-
-Fresh-install model settings use the owner's refreshed portable default-profile
-routing policy, the portable `claude-agent-acp/opus` coordinator at medium effort,
-and Russian message language. The bundled Sonnet ID is `sonnet`, including for
-its seven-day quota window. Removing legacy deny entries does not enable those
-models: exact enabled and automatic membership, provider policy, quotas and
-other eligibility checks still apply. OpenCode remains explicitly denied.
-Preset preferences do not grant model access or prove live availability. Existing owner
-settings are never replaced. Account/connection
-identities and machine-specific MCP paths/credentials are not cloned. Fresh installs
-register disabled MCP examples with `/path/to/...` placeholders and empty environments,
-not installed executables; the loader excludes disabled entries before launch. A named
-applied `default` profile is created only for matching preset settings in an absent
-profile registry. Existing profiles and MCP registries are never replaced; see
-[the install snapshot boundary](docs/configuration.md#fresh-install-owner-default-snapshot).
-
-Routing effort controls read cached per-model observations only; they do not start engines, grant model access or change authorization. Unknown/conflicting observations are labeled, and unsupported stored values are preserved rather than silently repaired. Runtime dispatch validation remains authoritative. See [settings](docs/configuration.md#manage-settings-in-paseo).
-
-## Paseo dependency findings (2026-10-04)
-
-The plugin lockfile retains GHSA-vfj7-8cjw-p6xm in `braces@3.0.3`,
-propagated through React Native's Metro/Jest tooling. Its 15 high-severity npm
-package entries describe one advisory, not 15 proven exploitable defects.
-No patched braces release was published at this inspection. Installation and
-regression passes do not clear a nonzero audit, and `devDependencies` is not
-a security boundary. See the [dependency disposition](docs/project/paseo-dependency-audit.md)
-for exact paths, artifact-test limits and the next upstream-fix decision.
+Routing effort controls read cached per-model observations only; they do not start engines, grant model access or change authorization. Unknown/conflicting observations are labeled, and unsupported stored values are preserved rather than silently repaired. Runtime dispatch validation remains authoritative. See [settings](docs/configuration.md#manage-settings).
 
 ## Current ACP boundary (1.0.6)
 
@@ -1990,15 +1964,12 @@ the private-state classification. Direct project gateway writes, edits and
 deletions refuse live-store paths in every access mode. The unscoped Auto host
 command route runs with the owner's permissions. See [storage locations and
 relocation](docs/project/storage.md#where-the-database-lives-and-how-it-moves).
-The Rust entry is the default Paseo/Zed launch. Host setup (Zed registration, the
-Paseo setup launch record) or a Paseo source-root launch selects the fixed
+The Rust entry is the default Zed launch. Host setup (Zed registration) selects the fixed
 checkout path `target/debug/cortex-acp`, never model input; an explicit
 `--rust-binary` or `CORTEX_ACP_RUST_BINARY` names another binary; the Python
-entry and `CORTEX_ACP_ENTRY` were removed. The Git-install bootstrap
-records the staged Rust entry. Whoever can write that checkout's build directory can
+entry and `CORTEX_ACP_ENTRY` were removed.  Whoever can write that checkout's build directory can
 replace the launched binary: this is a same-user boundary.
-Zed writes retain explicit settings-path/consent/replacement checks; Paseo retains
-its private profile-local launch record and load shim. An unbuilt default and
+Zed writes retain explicit settings-path/consent/replacement checks. An unbuilt default and
 invalid explicit binaries refuse. The public runtime-root override is trusted host configuration. Startup refuses a mismatched pinned portable contract version before serving ACP. See the [startup check](crates/cortex-acp/src/startup.rs). First-run seeding covers absent public routing/default/MCP files and an
 absent default profile. Approved-adapter following only advances existing
 connections to a newer, exactly registered Cortex-owned or verified bundled adapter. It never
@@ -2045,24 +2016,12 @@ and finish commands still control the bound task. A refused
 ordinary prompt records only its text row, never a task, source or attachment.
 While a turn runs, a typed message can answer only a question already open for
 that session's own task, through the same Core answer transaction and epoch/version
-checks as `cortex_question_answer`; it never grants a permission. A coordinator
-question is answerable this way only while its card is open and the launch
-environment set Paseo's `CORTEX_PASEO_QUESTION_UI=1`. A batch member alone is refused;
-batches still need one complete submission. Answering retires only that
+checks as `cortex_question_answer`; it never grants a permission. A coordinator question is not answerable by typed text; it is answered through its card. A batch member alone is refused; batches still need one complete submission. Answering retires only that
 question's card, never an engine permission request.
 Efforts mode exits before ordinary setup, without launching engines; OS-keyring
-connections refuse that native mode. For a Rust target (a launch argv of exactly
-one absolute path named `cortex-acp`) the plugin's store readers run
-`cortex-paseo-tools` from the same directory only: never a `PATH` lookup or an
-environment-selected binary, with an empty environment, working directory `/` and
-the Python readers' own argv. It opens the selected project's live database through
-cortex-core's non-initializing live read-only mode (query-only, no migration, hooks or
-writes; a format-11 store refuses with `legacy_storage_migration_required`) and applies
-the same display scrubber and bounds as the Python readers. Paseo Settings requests
-go to `cortex-paseo-tools config` from that same directory, with working directory `/`
-and only `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `CORTEX_ROUTING`,
+connections refuse that native mode. Settings requests (`cortex-owner-tools config`) run with working directory `/` and only `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `CORTEX_ROUTING`,
 `CORTEX_WORKSPACE_CHANNEL`, `PATH`, `CORTEX_ACP_RUNTIME_ROOT` and
-`CORTEX_OPENCODE_BINARY` from the launch environment. It answers reads through
+`CORTEX_OPENCODE_BINARY` from the launch environment. They answer reads through
 workspace-service's offline configuration readers (no lock, write, repair, process,
 keyring or credential read; MCP env values are returned as names only, as in Python).
 Every change (defaults, routing, profiles, MCP servers, connections, project ceiling,
@@ -2077,13 +2036,11 @@ than being rounded or converted to removal markers. Validating an OS-keyring
 connection, probing an installed or named OpenCode binary (it needs the OpenCode
 namespace jail) and refreshing an engine without a qualified native catalogue producer
 refuse with `config_api_unavailable` before any effect. Plugin activation runs
-`cortex-paseo-tools setup` (cortex-acp's own first-run pass) with the full launch
+`cortex-owner-tools setup` (cortex-acp's own first-run pass) with the full launch
 environment. A missing binary refuses those reads and settings with
 an explicit message and never falls back to Python. This is a
 same-user trust boundary, not isolation from a planted binary in that directory.
-The default switch followed a live Paseo `cli` qualification on Claude and Codex
-native accounts; live Zed, rendered Paseo Desktop and installed-package
-qualification of this entry were not run.
+Live Zed and installed-package qualification of this entry were not run.
 See [launch limits](docs/project/native-incoming-acp.md#default-launch).
 A trusted incoming-client permission transport is optional: native Desktop still
 cancels permission asks by default. Rust ingress forwards exact one-shot engine
@@ -2105,7 +2062,7 @@ must also stay clear of `.git`, `.cortex`, `.cortex-dev` and the dev state files
 (a symlinked directory inside the project pointing at one is refused as `private_path`);
 fd-derived containment,
 regular-file, owner and hardlink checks precede bounded reads. Network links are
-not fetched. Only the launch environment can add the Paseo uploads root. Both
+not fetched.  Both
 per-block and aggregate attachment budgets are 10 MiB, and all retained attachments
 of one task stay within 10 MiB because each engine prompt carries them all; an
 uncaptured image or an over-budget follow-up refuses before any write. Files are fsynced before metadata commits; a rolled-back
@@ -2346,7 +2303,7 @@ execution does not authorize paid probes or override recorded policy/consent
 blockers. A technical waiver requires a runtime-recorded blocker and explicit
 owner acknowledgement; it never changes failed or incomplete evidence into a pass.
 
-Paseo Routing model choices exclude models disabled in the file being edited.
+Routing model choices exclude models disabled in the file being edited.
 Stored pins and policy references remain intact and carry an inactive warning;
 this presentation does not enable models or change runtime authorization.
 
@@ -2551,7 +2508,7 @@ Runtime-authored consent copy can use the effective response language; operation
 option identity and required authority do not depend on the translated text.
 See [final disclosures](docs/features/task-lifecycle/index.md).
 
-Paseo's history boundary distinguishes command output from native reads:
+The history boundary distinguishes command output from native reads:
 shell calls retain their output in the shell row, including split
 execute/input/output updates, while native `read` and Cortex `project_read`/
 `read_skill` bodies are metadata-only in display history. Edit/Write aliases map
@@ -2565,8 +2522,7 @@ Conversation displays a worker’s model and effort only when the runtime confir
 
 Owner feed exposure of tool input and output. Workspace uses the same task and worker read permissions when the work panel opens beside or below the conversation. Its Conversation, worker
 pages and coordinator activity let the owner open any tool call except file
-reads and edits into its recorded Input and Output, and Paseo's Workers tab
-shows the retained input and output of its worker rows. Both display only what
+reads and edits into its recorded Input and Output, and the Workers tab shows the retained input and output of its worker rows. Both display only what
 the runtime already recorded; nothing new is retained, no permission, routing
 or lifecycle rule changes, and private report, draft and result bodies stay
 withheld. The runtime's own plumbing calls remain hidden in Workspace unless the
@@ -2590,8 +2546,7 @@ history rows carry only a reference, never output. The desktop bridge allows the
 operation; the phone policy and remote allowlist refuse it, and it is not a model
 tool, so it grants no execution or file-read authority. An engine's own shell
 call, host verification and `project_git` rows have no link. These are
-local-presentation guarantees only; no-paid checks do not establish rendered
-desktop or live Paseo behavior.
+local-presentation guarantees only; no-paid checks do not establish rendered desktop behavior.
 
 Always-included shared skills are required instruction components, not optional
 references. A load failure or empty portable body blocks composition with
@@ -2629,7 +2584,7 @@ Ordinary read-only worker commands use `read_only` in every mode. Automatic
 verification uses the same host-visible profile with the host network (shared with every command view).
 The profile restricts writes to a private scratch directory below the project's own
 `.tmp`; the system `/tmp` and `/var/tmp` are not writable. Allowed tool caches and the
-verifier's existing writable ignored-directory grants are not private outputs. Neither route is
+verifier's existing writable ignored-directory grants are not private outputs. Build-cache seeding is done by the service, not by a command: it copies ignored `target` and `node_modules` from the base checkout into an isolated copy (never hard links, never a shared writable directory, never overwriting an existing one) and sets only download-cache variables that point below the project's `.tmp/cache`; it grants no additional write access to a command. Neither route is
 hostile-code isolation. The deletion classifier
 is lexical: it recognises `rm` and the other common deletion commands, but not deletions
 hidden inside scripts, interpreters or build tools.
@@ -2731,8 +2686,7 @@ plan verification argv and the same project digest. The runtime verifies its own
 execution events and complete retained output, issues an attempt-scoped output
 alias, and labels the receipt and result evidence as runtime-produced, not as a
 reviewer execution. Shutdown and revoked authority interrupt the bounded wait;
-implementation workers execute normally. This does not credit speculative checks
-as final verification or relax independent review. See
+implementation workers execute normally. This does not relax independent review. See
 [reviewer verification reuse](docs/features/orchestration/index.md#reviewer-verification-reuse).
 
 Post-result token settlement waits at most 15 seconds on an owned cleanup
@@ -2791,8 +2745,7 @@ Old Haiku is denied by exact ID in the preset and deliberately adopted owner
 settings; the original SDK 0.3.287 install is not overwritten. See
 [adapter evidence](docs/features/claude-engine/index.md#previous-support-0880-2026-10-08).
 The prompt-free catalog refresh a new ACP session starts runs in a child process
-with its own session, so it can outlive the ACP process that requested it (Paseo
-stops discovery processes about a second after `session/new`). It is still bounded
+with its own session, so it can outlive the ACP process that requested it (a client may stop discovery processes shortly after `session/new`). It is still bounded
 by the per-call refresh timeout, sends no prompt, runs one refresh per connection
 at a time and only adds a catalog snapshot. See
 [catalog refresh lifetime](docs/features/claude-engine/index.md#catalog-refresh-lifetime-and-deployed-runtimes).
@@ -2802,27 +2755,12 @@ with a separate evidenced registration. Unknown versions remain unsupported;
 installing a newer package does not bypass those checks. Role metadata is sent
 for every qualified Codex version. Installed CLI 0.159.3 passed no-paid
 wrapper/jail tests; native shell/view-image remain disabled and native
-`apply_patch` remains jail-bounded. No paid/client enforcement or production
-Paseo/plugin update is claimed. See [Codex evidence](docs/features/codex-engine/index.md#previous-support-211-2026-10-07).
+`apply_patch` remains jail-bounded. No paid/client enforcement is claimed. See [Codex evidence](docs/features/codex-engine/index.md#previous-support-211-2026-10-07).
 
 Cortex is an incoming ACP stdio agent. It launches Codex and Claude ACP engines,
 and the optional OpenCode v2 engine once the owner onboards it, as separate
 processes. Task metadata and published Markdown live together in the logical
 project's private channel store under the XDG state root.
-
-Owner input may reference uploaded files as plain-text absolute paths or file
-URIs. Capture can read only the launching `PASEO_HOME/uploads` in addition to
-the existing project attachment surface; it does not grant workers direct
-outside-project filesystem access. Missing launch-home evidence grants nothing.
-Production and dev upload homes are never both enabled. Realpath validation and
-fixed-root opened-descriptor checks reject symlink escapes; a read-only,
-non-following/non-blocking descriptor must be an owned single-hardlink regular
-file within the existing 10 MiB file/prompt limits. No Paseo files are modified.
-Only accepted owner prompt/steering text is scanned, never model output, reports
-or embedded attachment contents. Rejections retain explicit source diagnostics;
-accepted snapshots inherit the existing `user_direct` label and task-scoped
-`list_sources`/`read_source` paging. See
-[the upload boundary](docs/features/input-history-and-replay/index.md#paseo-uploaded-files).
 
 The current working tree is undergoing
 a runtime-owned orchestration rewrite and is **not release qualified**. See
@@ -2878,18 +2816,7 @@ to the recipient's existing plan atomically; the recipient must execute and pass
 it on its own authority. The source failure remains in its history, and no
 receipt is copied or treated as a pass. Ambiguous history and model assertions
 cannot authorize a transfer.
-Verification may run speculatively in the existing ignored-path/scratch sandbox
-while the reviewer runs. Candidate results grant no completion authority:
-credit requires APPROVE on the exact plan/reviewer/digest binding and a fresh
-unchanged-project observation. Stale, rejected and interrupted candidates are
-discarded; stop joins the command sequence and kills its subprocess group.
-Recovery never replays speculative diagnostic events as verification evidence.
-Execution-start metadata is diagnostic only, not a verification lifecycle event.
-A speculative run can close a deferred check only after authoritative credit on
-the approved digest, with exact argv and a digest matching both the gap author's
-runtime-observed publication or review binding and the current project. Execution
-ordering does not substitute for or override those revision bindings.
-See [speculative verification](docs/features/orchestration/index.md#speculative-verification-during-review).
+Verification runs only after independent approval of the exact plan, reviewer and project digest, never concurrently with the review. Execution-start metadata is diagnostic only, not a verification lifecycle event, and execution ordering does not substitute for or override those revision bindings.
 No model hint can waive review. A model tool call cannot
 select a task state, accept the task or directly create an engine session.
 A model hint cannot grant a route or infer model family/quality. Eligibility, tier, effort and automatic membership come from the effective version-2 owner routing settings and current observed catalogs; the runtime also enforces pins, denies, provider policy, availability, quota and user authorization. New or renamed identities are not automatically eligible. New audits identify configured stretch policy with the neutral `stretch` key and effort basis; no historical audit is rewritten and this label grants no authorization. Policy refusals happen before worker capacity reservation or engine launch; the coordinator route-menu tool reports the named validation failure without claiming an uncertain storage write. See [settings-only routing](docs/features/routing-and-fallback/index.md#settings-only-routing).
@@ -2992,12 +2919,12 @@ tool error naming the accepted forms, not an authority refusal. See
 [the unified system prompt](docs/features/unified-system-prompt/index.md#project-skills).
 
 Owner-initiated force-finish is a separate, non-acceptance outcome: an exact
-`/cortex-finish` command captured from the ACP/Paseo host or an exact answered
+`/cortex-finish` command captured from the ACP host or an exact answered
 task-closure question is required. The runtime records the source and unfinished
 work, fences assignments and owned sessions, and uses terminal `CANCELLED`, not
 verified `COMPLETED`. A model claim that the user wants to finish is not an
 authorization or a passing review/verification receipt.
-Paseo's structured question path is role-neutral across coordinator, worker and runtime fallback requests.
+The structured question path is role-neutral across coordinator, worker and runtime fallback requests.
 For grouped questions it uses one paginated form and submits the complete set together; incomplete
 submissions are rejected. Unique, bounded topic headers are presentation keys mapped back to exact member
 identities; a complete legacy id-keyed answer map is also accepted, but mixed or foreign key sets fail
@@ -3144,51 +3071,6 @@ references preserve terminal call status, while failed calls retain their output
 This is display deduplication, not suppression of complete MCP responses or
 durable evidence.
 
-The Paseo provider withholds only the ACP bridge's own turn-end settlement
-(`failed`, `canceled` or `completed`) of a worker card that Cortex still reports
-running, when the turn was cancelled or completed. The runtime keeps journaling
-and sending only `worker:` card updates after their turn is cancelled; every
-other update of a cancelled turn is still dropped. A committed worker result
-outranks later cancellation cleanup, including when both map to ACP `failed`;
-the provider retains its verdict/count against delayed cleanup frames. This does
-not suppress process termination or rewrite the retained cancellation event.
-A later non-terminal frame cannot reopen a settled card, and a
-failed prompt keeps the bridge's failure. This is display integrity only: it does not
-change task state, permissions, results or verification.
-
-Asynchronous worker cards no longer rotate the coordinator's message identity.
-The Paseo provider delays only their display events while that message streams,
-then releases every event in arrival order at the next message/timeline boundary,
-engine-message completion, turn end, load completion, cancellation, failure or close.
-Engine-message completion uses an empty ACP text chunk with a unique reserved
-`__cortex_message_boundary__:` message identity, also sent by the scheduler after
-runtime notices written while workers run. The runtime also closes a complete
-busy-steering acknowledgement before entering the controller, whose text tracker
-cannot observe that earlier preamble. These markers are retained in ordered
-display history and consumed by the provider without a display row. It is not worker completion
-or a permission/result signal; it prevents the longer outer ACP prompt from
-holding cards after the coordinator stopped writing. Text is neither buffered
-nor rewritten. Durable journals keep the original event order and text; this
-presentation ordering grants no execution authority and changes no evidence.
-Previously recorded split identities and host-persisted rows are not repaired.
-
-The Paseo provider also reduces a worker card's terminal result to its
-open-issue count before the host persists the item, and the client reduces
-older saved items the same way, so worker summaries, check names, blockers and
-evidence gaps are not kept in the coordinator timeline. The selected worker's
-summary and checks are read from the project store only by the opened Workers
-tab, through the same read-only history reader and display scrubber (summary
-clipped at 16,000 characters; an older store's `worker_result` checks pass the
-same scrubber). The card never renders its failure text; opening it hands that
-already host-redacted text to the Workers tab through the plugin's session-local
-selection state, shown only when no attempt history explains the failure. A
-failed history read shows a fixed message, never the transport error. This
-changes presentation and what the host timeline stores, not task state,
-permissions, evidence or verification; the full result remains in the project
-store and published reports. The compact card poll also retains the attempt's
-durable dispatch route and selection provenance; it does not fetch result bodies,
-assignment prompts or transcripts to refresh route text.
-
 The Workers tab's assignment prompt is read the same way, only for a read that
 selects a worker (never by a compact card or catalogue read). It shows the
 selected attempt's own `delegation_requested` brief, title and acceptance line
@@ -3201,8 +3083,6 @@ coordinator. A record that does not match the retained text withholds it. The
 scrubber is pattern-based, so a brief can still contain whatever project or
 user text the coordinator put in it; this is presentation of an existing
 retained request, not a new disclosure boundary.
-
-The Paseo client wraps its rendered panels, composer popover, and timeline card in per-surface error boundaries. If reading or coercing a thrown value fails while formatting the fallback, it uses `unknown error`. This is a UI recovery boundary, not an execution sandbox or a root-cause diagnosis.
 
 Connection-registry owner-only reads retry a detached regular inode
 (`st_nlink == 0`) by path for at most eight attempts after an atomic replace;
@@ -3412,10 +3292,10 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
 - The task's paged Conversation history also carries recorded result versions. A historical result can be read in place. Owner review actions continue to use the current result's version and digest.
 - Expanding an oversized historical result reads bounded slices of the frozen publication. The machine scopes each read to the requested project, task, execution and publication event. The client checks the returned identity and offsets before displaying text.
 - Workspace invalidation hooks are connection-local to supported Store writers, not a security boundary on arbitrary SQLite clients. Independent/older writers do not need Workspace tables or callbacks; their writes are not guaranteed to publish notifications. Normal writable initialization retires legacy persistent outbox hooks; inspection leaves the durable schema untouched.
-- Both channels ship a root-owned runtime under `/usr/lib/<package>/runtime`. Units ignore legacy `service.env` files and use fixed absolute launch paths. Login-start symlinks and minimal best-effort maintainer scripts start/restart/stop only the matching user unit; they never access Paseo or delete user data. The native service-start path runs absolute `/usr/bin/systemctl --user` with fixed reload/start arguments, not webview-supplied commands. The separate editor action accepts only a registered project identity and fixed VS Code arguments. Dev XDG isolation and unchanged native account references remain in force.
+- Both channels ship a root-owned runtime under `/usr/lib/<package>/runtime`. Units ignore legacy `service.env` files and use fixed absolute launch paths. Login-start symlinks and minimal best-effort maintainer scripts start/restart/stop only the matching user unit; they never delete user data. The native service-start path runs absolute `/usr/bin/systemctl --user` with fixed reload/start arguments, not webview-supplied commands. The separate editor action accepts only a registered project identity and fixed VS Code arguments. Dev XDG isolation and unchanged native account references remain in force.
 - Desktop release qualification shows the local owner validated stages, exit codes and bounded Rust test or harness names. The private diagnostic log records structured failure details. Access is bound to the current qualification and the recorded content hash.
 - The Rust test runner emits at most 32 diagnostic identifiers per failed step. It emits no assertion text or executable paths and reserves the machine marker prefix against output from subprocesses.
-- [Standalone desktop qualification](docs/project/verification.md#standalone-cortex-workspace-desktop) runs a trusted, locally built Dev archive extracted without installation (`dpkg-deb -x`, no maintainer scripts) as the owner, in the owner's real environment: real HOME, session bus/keyring, native Codex/Claude and GitHub CLI logins (`GH_CONFIG_DIR` points at the owner's existing gh configuration; nothing is copied). Its five XDG roots and service socket are private to the run, so the persistent release and Dev installations, their settings, registrations and stores, production `~/.paseo` and the owner's projects are not used; the extracted app cannot fall back to either installed unit, and the launcher unsets inherited `CORTEX_ROUTING`. There is no nested namespace lab: this is the product's own channel separation, not a boundary for hostile same-user code. Smoke may use the owner's display. Drive requires a private, authenticated Xvfb (per-run X authority cookie, own Xvfb process) and refuses missing private display tools before archive handling. Before any program from the archive is extracted or run with the owner's HOME, gh configuration and session bus, the launcher requires the build's own manifest to be a regular, non-symlink, user-owned, not group/world-writable file whose package identity and SHA-256 match the archive; an absent, symlinked, unreadable or mismatching manifest refuses nonzero before extraction or launch. `drive` is bound to the exact archive digest recorded by a successful private-Xvfb smoke and refuses any other archive. A screenshot counts only when capture exits 0 and the file is a complete, decodable PNG; a failed or partial capture is refused and no digest is retained. Smoke copies only portable routing and defaults to the private extraction and selects an allowed light coordinator there. It checks logins by exit status and retains sanitized route and settings-digest evidence. Drive rereads the same route and settings before starting the approved scenario. Qualification retains no account output or settings bodies. Environment gaps (no display, missing tool, missing login) are recorded as unobserved steps and never count as a pass. Optional installation passes the verified private Dev archive snapshot to apt via sudo, not the mutable build path. Cleanup refuses an unlisted Debian archive anywhere under either named build directory. Paid use still requires explicit authorization for this surface and mode.
+- [Standalone desktop qualification](docs/project/verification.md#standalone-cortex-workspace-desktop) runs a trusted, locally built Dev archive extracted without installation (`dpkg-deb -x`, no maintainer scripts) as the owner, in the owner's real environment: real HOME, session bus/keyring, native Codex/Claude and GitHub CLI logins (`GH_CONFIG_DIR` points at the owner's existing gh configuration; nothing is copied). Its five XDG roots and service socket are private to the run, so the persistent release and Dev installations, their settings, registrations and stores, the owner's projects are not used; the extracted app cannot fall back to either installed unit, and the launcher unsets inherited `CORTEX_ROUTING`. There is no nested namespace lab: this is the product's own channel separation, not a boundary for hostile same-user code. Smoke may use the owner's display. Drive requires a private, authenticated Xvfb (per-run X authority cookie, own Xvfb process) and refuses missing private display tools before archive handling. Before any program from the archive is extracted or run with the owner's HOME, gh configuration and session bus, the launcher requires the build's own manifest to be a regular, non-symlink, user-owned, not group/world-writable file whose package identity and SHA-256 match the archive; an absent, symlinked, unreadable or mismatching manifest refuses nonzero before extraction or launch. `drive` is bound to the exact archive digest recorded by a successful private-Xvfb smoke and refuses any other archive. A screenshot counts only when capture exits 0 and the file is a complete, decodable PNG; a failed or partial capture is refused and no digest is retained. Smoke copies only portable routing and defaults to the private extraction and selects an allowed light coordinator there. It checks logins by exit status and retains sanitized route and settings-digest evidence. Drive rereads the same route and settings before starting the approved scenario. Qualification retains no account output or settings bodies. Environment gaps (no display, missing tool, missing login) are recorded as unobserved steps and never count as a pass. Optional installation passes the verified private Dev archive snapshot to apt via sudo, not the mutable build path. Cleanup refuses an unlisted Debian archive anywhere under either named build directory. Paid use still requires explicit authorization for this surface and mode.
 - The package does not depend on Bubblewrap and does not weaken AppArmor or kernel policy. Confined commands and contained MCP servers need a kernel with Landlock enabled (an active LSM); without it they fail closed while engine launches and the Auto host route are unaffected. See [platforms](docs/cortex-workspace/platforms.md).
 - Host resource admission uses Linux memory and pressure observations for brokered command launches, including the actual destination's known hard limits and relevant ancestors. A short shared startup reservation is released independently of process exit; measured recovery gates new launches, not already running commands. Engine and verification protections remain separate. Background Git fetches share a separate one-fetch permit and retain host capacity and repository checks. Admission preserves command and engine authorization and grants no filesystem or network access. See [host memory and heavy commands](docs/features/task-lifecycle/index.md#host-memory-and-heavy-commands).
 - `history.page` exposes bounded display text, plans, tool titles/status and each call's selected target (path, command, query, skill or report reference) and non-private edit text, not raw tool arguments/results or private report bodies. An untitled update is judged private or not by the title retained for its call, and stays private when none was retained. A refused call keeps only a credential-redacted reason of at most 1,000 characters: the runtime refusal's `message`, or a Cortex tool's error text; engine tool output and report/draft refusals are not kept. A worker's edit lines come from the runtime's own record of that write (unclipped records only), credential-redacted and bounded per edit and per read. Its cursor binds the project, task, session, page size and frozen high-water mark. Owner queue and review drafts live in private service state, separate from immutable captured source history.
@@ -3538,6 +3418,24 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   the service state directory (`side-chat/<project>/<task digest>.json`, 0600, newest 60 exchanges),
   never in the project; `short-text.log` gets route and outcome codes only. Paired phones may use the
   side-chat actions for a named task, like task drafts.
+- The settings assistant (`machine.call` `settings.assistant`, "Auto configuration", see
+  [settings assistant](docs/features/settings-assistant/index.md)) is the one model session that may change
+  machine settings, and only through its own tool channel. It runs in the hardened engine session of the
+  drafts above (no shell, edit, network or delegation tool, a private machine-level working folder, never a
+  project) with exactly one MCP server served in-process over the verified broker (private socket, one-time
+  token, caller must descend from the engine process this run started). Its five tools (`read_settings`,
+  `read_models`, `read_plans`, `validate_configuration`, `apply_configuration`) are advertised with schemas;
+  a permission request or tool call outside them rejects the reply. Every tool reply passes a scrub that
+  removes secret-named fields, credential-like texts, launch commands, environments, endpoints and absolute
+  paths; read tools send the models and plan facts of the owner's own settings to the provider of the
+  chosen route. Writes only reach the `routing`, `model_availability`, `auxiliary_models` and
+  `user_defaults` surfaces through `config.save` (the Settings screens' own validated, revision-checked
+  save, owner lock held), never accounts, connections, credentials or MCP servers; a stale base revision is
+  refused, a part-way failure restores the written surfaces, and each apply keeps its previous values for a
+  revision-checked Undo. The chat is kept only in the service state directory
+  (`settings-assistant/chat.json`, 0600, 60 exchanges, 12 applies), is not a task, writes to no project
+  store and is not in the remote-device allowlist. Which engine runs it is the automatic coordinator
+  selection for the owner's chosen goal; no paid call is made without the owner opening the chat.
 - Remote access (built, no-paid tests only, not qualified; nothing verified on a physical Android device
   or through a relay): off by default; when the owner turns it on, the service binds an iroh UDP endpoint
   that uses no n0 public relay and no n0 address lookup. Each remote stream goes to a fresh local-socket
@@ -3583,14 +3481,13 @@ The supported Codex adapter versions are 1.12.0, 1.13.0 and 2.0.1. The
 review, session configuration, per-turn permissions and MCP setup. Its new
 typed renderer preserves Cortex's compaction metadata; missing or duplicated
 patch sites block launch. This is explicit compatibility support for one
-release, not permission to launch arbitrary future adapters. No native account
-or production Paseo installation is changed by the compatibility patch.
+release, not permission to launch arbitrary future adapters. No native account is changed by the compatibility patch.
 
 ### User-only stop control for brokered worker commands
 
 Stopping a worker command is available only through explicit user-originated
 paths: the bound ACP `cortex_stop_command` configuration input (including the
-`/cortex-kill` command), the Paseo worker-panel control, or the owner-local
+`/cortex-kill` command), the Workspace control, or the owner-local
 former `cortex_commands` utility (removed), or the local Workspace execution control. No model-facing MCP stop tool is exposed;
 model-originated tool dispatch cannot claim the owner origin. Requests are bound
 to an exact brokered gateway command and require a reason. This is not a hostile
@@ -3844,7 +3741,7 @@ filesystem policy (see [Attack-surface review and limits](#attack-surface-review
 "Ask the owner" is a card titled `Owner decision: <role> wants to
 <read|write|delete|run|fetch> <paths> because <reason>` with only Allow once and
 Deny ("Allow for this task" is not offered: the consent model has no task-scoped
-grant of a path class). An incoming ACP client (Paseo, Zed) shows it as its
+grant of a path class). An incoming ACP client (for example Zed) shows it as its
 permission card. A native Workspace task has no such client: its request becomes
 an owner decision of kind `permission` in the task's decisions projection, kept as
 one `pending_questions` row (options Allow once / Deny) and a
@@ -4693,21 +4590,14 @@ repository and exact committed reference. Publication, CI dispatch, and new
 privileges require their own authorization through existing controls. See
 [project release discovery](docs/project/verification.md#discovering-project-release-checks).
 
-The Paseo plugin's Cortex Settings screen edits only the closed surfaces exposed by the Cortex management
-API: user defaults, project policy ceiling, routing, MCP servers, connection metadata and the first-run
-actions described below. It does not edit Paseo's own plugin settings document or expose arbitrary paths,
-commands, or executable selection. Project scope is resolved from Paseo's workspace; the owner
-configuration root comes from the Cortex launch environment. For the Rust launch, Settings and automatic
+Cortex Settings edits only the closed surfaces exposed by the Cortex management API: user defaults, project policy ceiling, routing, MCP servers, connection metadata and the first-run actions described below. It does not expose arbitrary paths, commands, or executable selection. Project scope is resolved from the selected workspace; the owner configuration root comes from the Cortex launch environment. For the Rust launch, Settings and automatic
 setup apply the same compiled-channel resolver as `cortex-acp`: dev adds `cortex-workspace-dev` to the raw
 XDG config root and `cortex-workspace-dev/state` to the raw XDG state root, while project configuration
 uses `.cortex-dev`. Release configuration uses the ordinary XDG roots and the
 `.cortex` checkout directory. Runtime channel variables cannot redirect
-native Settings into another channel. The plugin obtains its displayed binding from the tools binary's
-read-free `config --host` metadata; a missing or invalid answer refuses before the requested operation.
+native Settings into another channel. The displayed binding comes from the tools binary's read-free `config --host` metadata; a missing or invalid answer refuses before the requested operation.
 HOME/native-account references and explicit owner routing overrides are preserved; this is cooperative
 channel separation, not same-user process isolation.
-
-That launch environment comes from the owner-private `paseo-plugin-launch.json` record that setup writes in the Cortex config root of its own environment (`$XDG_CONFIG_HOME/cortex/`, or `~/.config/cortex/`). A Paseo daemon with its own `XDG_CONFIG_HOME` reads its own record. It uses the `~/.config` record only if that record names the same `XDG_CONFIG_HOME`, so one Paseo instance never starts another instance's runtime against that instance's configuration and state. Setup replaces only a record it recognizes as Cortex's own: an older record for the same entrypoint, or a record with the complete Cortex-owned shape and the same storage roots. Any other existing file is refused, never overwritten or deleted. This separates records by environment. It is not an operating-system isolation boundary: every instance runs as the same user.
 
 The first-run actions are: connection discovery, which reads installed adapter versions and checks whether
 an engine's native login marker file exists, without creating anything; native-account onboarding of
@@ -4750,8 +4640,6 @@ recheck the registry record under `connections.lock` and hold it through durable
 publication, excluding cooperative Settings removal/update during that window.
 This is not protection against lockless same-user writers or route authorization.
 
-The plugin RPC handlers rely on Paseo daemon authorization (the installed 0.10.0 implementation requires `daemon.manage` for RPC invocation); the handler itself receives no caller identity for an additional per-call check. Writes use revision preconditions and refuse stale revisions. File and project-configuration writes use the existing lock/SQLite transaction path; lockless external writers may still race the final instant. A timeout does not prove that a write failed; re-read state before retrying.
-
 MCP environment values and credential values/paths are not returned. MCP secret values may be retained
 with an explicit keep marker without being read back. Treat settings JSON fields as sensitive input: only
 enter trusted configuration, and never paste secrets into support logs or reports. OpenCode onboarding is
@@ -4765,7 +4653,7 @@ snapshot; a failed refresh keeps the previous snapshot and changes no routing.
 
 Connections background polling is read-only and retains the last successful view on read failure, visibly marked with retry controls. It does not retry writes or clear revision-conflict feedback. A passive read started before a local mutation cannot replace that mutation’s returned view.
 
-See [configuration management](docs/configuration.md#manage-settings-in-paseo) for the supported scope and persistence map.
+See [configuration management](docs/configuration.md#manage-settings) for the supported scope and persistence map.
 
 ## Store and identity
 
@@ -4836,7 +4724,7 @@ marker directory when absent. It creates the file exclusively without following
 a link, preserving tracked ignore files.
 
 The former bound task inspector (a Python tool, removed on 2026-11-16; see [removed readers](docs/features/observability/index.md#removed-python-era-readers)) was
-metadata-only and read-only, and refused busy or uncheckpointed storage rather than checkpointing it. The shipped `cortex-paseo-tools` readers keep that posture: they open the store through the non-initializing live read-only mode, never migrate schemas, initialize files, read report bodies or print tool arguments/output. Collection completeness is not acceptance; host identity, native resource liveness and
+metadata-only and read-only, and refused busy or uncheckpointed storage rather than checkpointing it. The shipped `cortex-owner-tools` readers keep that posture: they open the store through the non-initializing live read-only mode, never migrate schemas, initialize files, read report bodies or print tool arguments/output. Collection completeness is not acceptance; host identity, native resource liveness and
 report-file digest verification require independent evidence.
 
 ## Attack-surface review and limits
@@ -4890,17 +4778,6 @@ background continuation ownership instead of cancelling it. Explicit Stop/cancel
 prompts and unfinished work; pending, unacknowledged prompts cannot authorize dispatch after interruption.
 See [delivery ownership](docs/features/steering-and-questions/index.md#continuation-delivery-ownership).
 
-The Paseo queued-message config channel now retains a runtime-owned canonical
-content checksum with each source capture. A reused message identity with changed
-content, or unverifiable legacy capture metadata, is refused rather than silently
-acknowledged as an edit. This is a replay-content guard, not client authentication
-or permission to mutate captured history. Native Edit remains pre-delivery only;
-the plugin notice describes that supported workflow without changing host settings.
-After capture-before-steering interruption, an identical retry recovers attachment
-descriptors only from the same task and exact captured source revision. The content
-checksum guard still runs first; recovery neither trusts replay staging metadata
-nor rewrites an existing steering event. Image bodies remain behind `read_source`.
-
 A scope reduction is bound to the task's recorded owner instruction, the
 identified outcomes and the plan revision to which that instruction applies.
 An unambiguous owner exclusion authorizes the reduction directly. For an
@@ -4927,11 +4804,11 @@ An unrelated passing verification cannot silently close those gaps. See
 
 ## Removed dev qualification tooling
 
-The Python dev qualification helpers were removed on 2026-11-16 without replacement: `paseo-dev binding` (the read-only exact-agent binding exporter), `paseo-dev route-preflight` (the routing-policy preflight), the bound task inspector, the outcome assertion script and the case observer. Their security properties no longer describe a shipped surface, and nothing in the product now projects bound inspection metadata. What remains of that design:
+The Python dev qualification helpers were removed on 2026-11-16 without replacement: the read-only exact-agent binding exporter, the routing-policy preflight, the bound task inspector, the outcome assertion script and the case observer. Their security properties no longer describe a shipped surface, and nothing in the product now projects bound inspection metadata. What remains of that design:
 
 - The server still records bounded canonical argument/response fingerprints for the read API and its native reads (hashes, byte counts, explicit completeness flags, hashed typed request/channel/item identities and deferred output IDs) in the project store; unsupported or missing fingerprints are unavailable, and no report/output body is read for them. A fingerprint is not transport acknowledgement, model consumption, a command receipt, successful report delivery or acceptance, and deferred retrieval creates no report-read observation.
-- The read-only `cortex-paseo-tools` readers (`project-root`, `task-id`, `worker-history`, `worker-results`, `running-commands`, `pipeline`) open the store only through the non-initializing live read-only mode and never initialize, repair or migrate it.
-- A live qualification reads its outcome from the disposable project's store and the Paseo timeline; a missing binding, an unobserved confirmation or an unrun assertion is reported as unverified, never as a pass. No paid consent, model route, authority, hidden tool, batch limit or result-submission rule is relaxed by the absence of these tools.
+- The read-only `cortex-owner-tools task-timings` reader opens the store only through the non-initializing live read-only mode and never initializes, repairs or migrates it.
+- A live qualification reads its outcome from the disposable project's store; a missing binding, an unobserved confirmation or an unrun assertion is reported as unverified, never as a pass. No paid consent, model route, authority, hidden tool, batch limit or result-submission rule is relaxed by the absence of these tools.
 
 ## Deferred-check retained evidence
 
@@ -4956,8 +4833,7 @@ new storage format or authority. It retains task, attempt and session
 identifiers, call sequence, outcome metadata, and validated numeric counters
 from the observed final engine reply. It does not retain raw engine payloads,
 read native account transcripts, or infer cost from context occupancy. A
-missing report stays unknown, including after an accepted result. Legacy
-Paseo reads still recognize previously marked post-result releases.
+missing report stays unknown, including after an accepted result. Previously marked post-result releases are still recognized.
 A separate best-effort write can log a sanitized error and omit the row
 without changing result acceptance, termination, or replay policy. See
 [usage attribution](docs/features/observability/index.md#2-usagecost-attribution).

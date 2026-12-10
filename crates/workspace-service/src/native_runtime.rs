@@ -322,6 +322,7 @@ pub(crate) fn start_coordinator(
 mod admission;
 mod auto_route;
 mod escalation;
+mod liveness;
 pub(crate) mod release_qualification;
 mod routes;
 mod turns;
@@ -594,6 +595,41 @@ impl Runtime {
             .await
             .map_err(err)?;
         }
+        // The task's settings profile: its own pick, else the project's, pinned as of now.
+        let mut request = request;
+        let project_default = self
+            .host
+            .workspace_state
+            .as_deref()
+            .and_then(|state| crate::machine::project_profile(state, &project));
+        let had_settings = request["payload"]["settings"].is_object();
+        // A task created without settings (an external ACP client) still follows its
+        // project's profile; it gains a settings object only when that profile pins.
+        if had_settings || project_default.is_some() {
+            let (routes, mut settings) = (
+                self.routes.clone(),
+                if had_settings {
+                    request["payload"]["settings"].take()
+                } else {
+                    json!({})
+                },
+            );
+            let pinned = tokio::task::spawn_blocking(move || {
+                let outcome = match project_default {
+                    Some(profile) if !settings["profile"].is_object() => {
+                        routes.pin_project_profile(&mut settings, &profile)
+                    }
+                    _ => routes.pin_profile_settings(&mut settings),
+                };
+                outcome.map(|()| settings)
+            })
+            .await
+            .map_err(|_| failure("native_host_closed"))?
+            .map_err(err)?;
+            if had_settings || pinned["profile"].is_object() {
+                request["payload"]["settings"] = pinned;
+            }
+        }
         let executor = &self.host.executor;
         match planning_sprint {
             Some(sprint) => {
@@ -754,6 +790,10 @@ impl Runtime {
         if !*cancelled.borrow() && !*self.stop.borrow() {
             self.follow_continuation(task.to_owned()).await;
         }
+        // A finished, cancelled or paused task may leave integrated or unchanged
+        // worker checkouts behind.
+        self.schedule_checkout_reconcile(Some(std::time::Duration::from_secs(60)))
+            .await;
     }
     /// The runtime's own recheck of what a parked task waits for, without any model
     /// call: each due wait is checked against the built-in endpoint policy before
@@ -2641,6 +2681,7 @@ impl Runtime {
         })?.await.map_err(|_|CoreError::Refused("native_host_closed"))??;
         let mut context = crate::native_routes::WorkerRouteContext {
             held: self.host.route_holds.active_routes(),
+            profile: self.task_profile(task).await?,
             ..Default::default()
         };
         let (route, mut decision) = match self.routes.worker_selection(
@@ -3381,6 +3422,8 @@ impl Service {
         Self::bind(config).await
     }
 }
+#[cfg(test)]
+mod liveness_tests;
 #[cfg(test)]
 mod pump_tests;
 

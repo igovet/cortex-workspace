@@ -561,10 +561,23 @@ fn exercise_required_cache_custody(case: IgnoredCase) {
         }
     }
     integrate_ready(&store, "fixture", &owner).unwrap();
-    assert_eq!(
-        fs::read(source.path().join(cache_item)).unwrap(),
-        b"kept apart"
-    );
+    if !blocked || case == IgnoredCase::ApprovePair {
+        // Kept apart in the copy: a decision still owed, or an approved pair.
+        if blocked || case == IgnoredCase::ApprovePair {
+            assert_eq!(
+                fs::read(source.path().join(cache_item)).unwrap(),
+                b"kept apart"
+            );
+        } else {
+            // Only reproducible output remained; the integrated copy is gone.
+            assert!(!source.path().exists());
+        }
+    } else {
+        assert_eq!(
+            fs::read(source.path().join(cache_item)).unwrap(),
+            b"kept apart"
+        );
+    }
     assert!(!root.join(cache_item).exists());
     let key = store.key().clone();
     drop(store);
@@ -592,12 +605,17 @@ fn exercise_required_cache_custody(case: IgnoredCase) {
                     b"scoped change\n"
                 );
                 require_integrated(db, "fixture")?;
-                assert_eq!(
-                    disposition::require_purge_safe(db, "fixture")
-                        .unwrap_err()
-                        .code(),
-                    "assignment_worktree_retained_checkout"
-                );
+                if case == IgnoredCase::ApprovePair {
+                    assert_eq!(
+                        disposition::require_purge_safe(db, "fixture")
+                            .unwrap_err()
+                            .code(),
+                        "assignment_worktree_retained_checkout"
+                    );
+                } else {
+                    // The integrated copy is gone, so nothing is left to protect.
+                    disposition::require_purge_safe(db, "fixture")?;
+                }
             }
             let counts: (i64, i64, i64) = db.query_row(
                 "SELECT sum(type='USER_QUESTION_REQUESTED'),

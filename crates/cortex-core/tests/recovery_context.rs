@@ -1134,3 +1134,50 @@ fn bounded_reads_keep_the_newest_rows_and_mark_a_lower_bound_total() {
     );
     assert!(notice["omitted"].as_i64().unwrap() > 0);
 }
+
+/// The brief carries the coordinator's node context and a bounded digest of each completed
+/// direct predecessor (summary, changed files, open limits, report link), both only for an
+/// execution brief and only when the node's own plan entry or its predecessor provides them.
+#[test]
+fn brief_carries_coordinator_context_and_predecessor_digest() {
+    use cortex_core::assignment_brief::extras;
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s).create("t", "Goal", "owner").unwrap();
+    let digest = "d".repeat(64);
+    let plan = json!({"tasks":[
+        {"id":"scan","role":"explorer","objective":"Scan","dependencies":[],"scope":["src"]},
+        {"id":"build","role":"general","objective":"Build","dependencies":["scan"],"scope":["src"],
+         "context":{"files":[{"path":"src/lib.rs","lines":"10-40","why":"entry"}],
+            "facts":["The parser lives in lib.rs"],"decisions":["Keep the API"],"avoid":["docs/"]}}],
+        "verification":[["cargo","test"]]});
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id='t'", [plan.to_string()])?;
+        db.execute("INSERT INTO reports(id,task_id,kind,filename,created_at) VALUES ('r_aaaaaaaaaaaa','t','report','a.md','0')", [])?;
+        db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES ('r_aaaaaaaaaaaa','Findings','S','x','0',?,10)", [&digest])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'scan','worker-explorer','Scan','[]','[\"src\"]','execution','completed','a1',?)",
+            [json!({"report_ref":"r_aaaaaaaaaaaa","summary":"Found the parser entry.",
+                "checks":[{"name":"live","outcome":"not_run","blocker":"needs a display"},{"name":"unit","outcome":"passed"}]}).to_string()])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'build','worker-backend-dev','Build','[\"scan\"]','[\"src\"]','execution','running','a2',NULL)", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let brief = s
+        .read(|db| extras(db, "t", "build", "worker-backend-dev", "execution"))
+        .unwrap();
+    assert_eq!(brief["coordinator_context"]["from"], "coordinator");
+    assert_eq!(brief["coordinator_context"]["files"][0]["path"], "src/lib.rs");
+    assert_eq!(brief["coordinator_context"]["decisions"][0], "Keep the API");
+    let entry = &brief["predecessor_digest"][0];
+    assert_eq!(entry["node"], "scan");
+    assert_eq!(entry["summary"], "Found the parser entry.");
+    assert_eq!(entry["report"]["report_id"], "r_aaaaaaaaaaaa");
+    assert_eq!(entry["open_limits"].as_array().unwrap().len(), 1);
+    assert_eq!(entry["open_limits"][0]["name"], "live");
+    assert!(entry["changed_files"].is_object());
+    // A node without context or completed predecessors gets neither section; a review gets neither.
+    let scan = s.read(|db| extras(db, "t", "scan", "worker-explorer", "execution")).unwrap();
+    assert!(scan.get("coordinator_context").is_none() && scan.get("predecessor_digest").is_none());
+    let review = s.read(|db| extras(db, "t", "build", "worker-code-reviewer", "review")).unwrap();
+    assert!(review.get("coordinator_context").is_none() && review.get("predecessor_digest").is_none());
+}

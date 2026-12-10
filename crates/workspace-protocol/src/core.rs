@@ -234,6 +234,10 @@ pub enum CoreQuery {
     /// `prevCursor` the `limit` rows before it. Rows return in source order; `history.page` keeps reading forward.
     #[serde(rename = "history.earlier")]
     HistoryEarlier(Page),
+    /// `history.earlier` assembled for display: `limit` counts rows after adjacent text fragments of one reply are joined
+    /// into one row and rows no reader shows are left out. Cursors are those of `history.earlier`.
+    #[serde(rename = "history.tail")]
+    HistoryTail(Page),
     #[serde(rename = "reports.page")]
     Reports(Page),
     #[serde(rename = "requests.get")]
@@ -433,6 +437,7 @@ impl NativeBody for CoreQuery {
             | Self::Permissions(p)
             | Self::History(p)
             | Self::HistoryEarlier(p)
+            | Self::HistoryTail(p)
             | Self::Reports(p) => {
                 identity(&p.target)?;
                 p.validate(100)

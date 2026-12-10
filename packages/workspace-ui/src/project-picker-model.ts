@@ -19,7 +19,7 @@ export const isOpenablePath = (query: string) => { const text = query.trim(); re
 
 /**
  * Whether a known path still fits what is typed. It narrows rows and ranks nothing, so it is strict: a typed path must lead
- * to it, and a fragment must appear in it. Paseo also accepts letters in order, which let an unrelated project outrank the
+ * to it, and a fragment must appear in it. The reference also accepts letters in order, which let an unrelated project outrank the
  * folder being typed.
  */
 export function matchesPath(query: string, path: string, home: string | null): boolean {
@@ -33,7 +33,7 @@ export function matchesPath(query: string, path: string, home: string | null): b
 
 /**
  * Registered projects come first, narrowed by the text, then what the machine found. A typed path that is not among them
- * is offered last, as itself, so a folder the search cannot list can still be opened by name. Paseo puts it first, where
+ * is offered last, as itself, so a folder the search cannot list can still be opened by name. The reference puts it first, where
  * Enter on half a path adds a folder that is not there.
  */
 export function pickerPaths(input: { query: string; recent: string[]; found: DirectoryEntry[]; home: string | null }): PickerPath[] {

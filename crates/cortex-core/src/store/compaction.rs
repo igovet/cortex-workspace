@@ -158,23 +158,58 @@ impl Store {
     }
 
     /// Returns free pages to the file when the database was created with incremental auto-vacuum.
-    /// With `auto_vacuum=NONE` (every store written so far) the pages stay on the freelist for
-    /// reuse and the file shrinks only at an explicit `VACUUM`.
+    /// With `auto_vacuum=NONE` (every store written before incremental auto-vacuum was set at
+    /// creation) the pages stay on the freelist for reuse and the file shrinks only at an
+    /// explicit `VACUUM`.
     fn release_free_pages(&self, deleted: u64) -> CoreResult<u64> {
         if deleted == 0 {
             return Ok(0);
         }
+        Ok(self.reclaim_free_pages(RECLAIM_PAGES_PER_PASS)?.pages_released)
+    }
+
+    /// One bounded, incremental reclamation step: at most `max_pages` free pages leave the file in
+    /// a single short write transaction. A store whose `auto_vacuum` is not INCREMENTAL reports its
+    /// free pages and releases none (it needs the owner's one-time `VACUUM`, never run here).
+    pub fn reclaim_free_pages(&self, max_pages: u64) -> CoreResult<StorageUsage> {
         self.write(|tx| {
             let mode: i64 = tx.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
-            if mode != 2 {
-                return Ok(0);
+            let count = |name: &str| -> CoreResult<u64> {
+                Ok(tx.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0))?.max(0) as u64)
+            };
+            let size = count("page_size")?;
+            let before = count("freelist_count")?;
+            let mut released = 0;
+            if mode == 2 && before > 0 && max_pages > 0 {
+                // The pragma frees one page per step; drain every step of the bounded request.
+                let mut step = tx.prepare(&format!("PRAGMA incremental_vacuum({max_pages})"))?;
+                let mut rows = step.query([])?;
+                while rows.next()?.is_some() {}
+                released = before.saturating_sub(count("freelist_count")?);
             }
-            let before: i64 = tx.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-            tx.execute_batch("PRAGMA incremental_vacuum(4000)")?;
-            let after: i64 = tx.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
-            Ok((before - after).max(0) as u64)
+            Ok(StorageUsage {
+                incremental: mode == 2,
+                file_bytes: count("page_count")?.saturating_mul(size),
+                free_pages: before - released,
+                free_bytes: (before - released).saturating_mul(size),
+                pages_released: released,
+            })
         })
     }
+}
+
+/// Pages one retention pass may return to the file (16 MiB with 4 KiB pages).
+pub const RECLAIM_PAGES_PER_PASS: u64 = 4096;
+
+/// Size facts of one project database after a reclamation step.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StorageUsage {
+    /// The database was created with `auto_vacuum=INCREMENTAL`.
+    pub incremental: bool,
+    pub file_bytes: u64,
+    pub free_pages: u64,
+    pub free_bytes: u64,
+    pub pages_released: u64,
 }
 
 struct Step {

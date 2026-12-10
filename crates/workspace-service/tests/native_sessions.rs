@@ -3105,7 +3105,7 @@ async fn coordinator_tools_not_chat_and_lease() {
     assert_eq!(h.state("t".into()).await.unwrap(), TaskState::Planning);
     let answer = call(
         "answer_submit",
-        json!({"text":"Observed answer.","request_key":"answer"}),
+        json!({"text":"Observed answer.","request_key":"answer","informational":true,"informational_reason":"asks only for information"}),
     );
     assert_eq!(d.prompt(&answer).await.unwrap().stop_reason, "end_turn");
     assert_eq!(d.prompt(&answer).await.unwrap().stop_reason, "end_turn");
@@ -3797,12 +3797,14 @@ async fn access_modes_and_outside_routes() {
                 );
                 assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, stop);
             }
-            d.prompt("permission").await.unwrap();
-            // OpenCode keeps the client route outside Auto; the runtime answers
-            // Claude and Codex itself: Development allows an uncontained request,
-            // Guarded refuses it unless the request is provably contained.
-            let expected =
-                if mode == "auto" || engine != EngineKind::OpenCode && mode == "development" {
+            d.prompt(&format!("permission-request:{}", json!({"toolCall":{"toolCallId":"fixture-fetch","title":"Fixture",
+                "kind":"fetch","rawInput":{"url":"https://example.invalid"}},
+                "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}))).await.unwrap();
+            // The fixture's declared fetch request: the runtime answers it for every
+            // engine. Development and Auto allow it; Guarded asks, and with no owner
+            // surface here the request is cancelled. (An undeclared request asks in
+            // every mode: permission.rs `!declared_operation`.)
+            let expected = if mode == "auto" || mode == "development" {
                     "NATIVE_PERMISSION_DECIDED"
                 } else {
                     "NATIVE_PERMISSION_CANCELLED"
@@ -3814,7 +3816,8 @@ async fn access_modes_and_outside_routes() {
                     |r| r.get::<_, i64>(0)
                 )?))
                 .unwrap(),
-                1
+                1,
+                "{engine:?} access {mode}: expected one {expected}"
             );
             let path = outside.0.join("output.txt");
             // A write outside the project asks the owner in Guarded and Development
@@ -5986,6 +5989,190 @@ async fn engine_model_name_is_recorded_with_the_configured_session() {
         close(h).await;
     }
 }
+// Continuing an earlier engine session (`session/load`) instead of starting a new one.
+struct Resumable {
+    p: Project,
+    h: NativeHost,
+    o: cortex_core::ownership::OwnerEpoch,
+    s: Store,
+}
+/// Node `n` runs as assignment `a` in the fake engine's first process, then ends.
+async fn resumable_first_worker(load: Option<&str>) -> Resumable {
+    let p = Project::new();
+    if let Some(load) = load {
+        std::fs::write(p.0.join("load-session.txt"), load).unwrap();
+    }
+    std::fs::write(p.0.join("record-loads"), "").unwrap();
+    let h = p.host().await;
+    let o = h
+        .create("t".into(), "Work".into(), "owner".into())
+        .await
+        .unwrap();
+    let s = p.store();
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[\"src\"]','execution','running','a',NULL)", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let d = h
+        .dispatch("t".into(), o.clone(), SessionRole::Worker { assignment: "a".into() }, p.route())
+        .await
+        .unwrap();
+    d.shutdown().await.unwrap();
+    Resumable { p, h, o, s }
+}
+impl Resumable {
+    /// The node is retried as assignment `b` (or a second node `m` is started when
+    /// `retry` is `None`), the engine process is new, and the recorded path is returned.
+    async fn second(&self, retry: Option<Value>, route: SessionRoute) -> Value {
+        self.s
+            .write(|db| {
+                match &retry {
+                    Some(retry) => {
+                        db.execute("UPDATE runtime_nodes SET status='failed' WHERE node_id='n'", [])?;
+                        cortex_core::lifecycle::event_tx(db, "t", "ASSIGNMENT_RETRIED", retry.clone())?;
+                        db.execute("UPDATE runtime_nodes SET assignment_ref='b',status='running' WHERE node_id='n'", [])?;
+                    }
+                    None => {
+                        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='n'", [])?;
+                        db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'m','worker-backend-dev','Work','[]','[\"src/api\"]','execution','running','b',NULL)", [])?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let d = self
+            .h
+            .dispatch("t".into(), self.o.clone(), SessionRole::Worker { assignment: "b".into() }, route)
+            .await
+            .unwrap();
+        d.shutdown().await.unwrap();
+        let raw: String = self
+            .s
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE type='NATIVE_SESSION_PATH' AND json_extract(payload_json,'$.assignment')='b'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+    fn loads(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.p.0.join("load-log.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+    fn sessions(&self) -> Vec<Value> {
+        self.s
+            .read(|db| {
+                let mut stmt = db.prepare("SELECT payload_json FROM runtime_events WHERE type='NATIVE_SESSION_CONFIGURED' ORDER BY id")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                Ok(rows.iter().map(|r| serde_json::from_str(r).unwrap()).collect())
+            })
+            .unwrap()
+    }
+    async fn close(self) {
+        drop(self.s);
+        close(self.h).await;
+    }
+}
+fn infra() -> Value {
+    json!({"node":"n","revision":1,"previous_assignment":"a","failure_class":"owner_paused"})
+}
+async fn worker_attempts_continue_the_saved_engine_session_when_it_is_safe() {
+    // An interrupted node is retried in the same kept copy and the engine advertises
+    // loadSession: the new process loads the saved session; its history is replayed
+    // to a reader that only counts it, and the new attempt has its own channel.
+    let t = resumable_first_worker(Some("ok")).await;
+    let path = t.second(Some(infra()), t.p.route()).await;
+    assert_eq!(path["path"], "resumed", "{path}");
+    assert_eq!(
+        (path["kind"].as_str(), path["reason"].as_str(), path["from_assignment"].as_str()),
+        (Some("retry_checkpoint"), Some("resumed"), Some("a"))
+    );
+    assert_eq!((path["replayed_updates"].as_u64(), path["replayed_requests"].as_u64()), (Some(3), Some(0)));
+    assert_eq!(path["replay_executed"], 0);
+    assert_eq!(path["load_supported"], true);
+    let loads = t.loads();
+    assert_eq!(loads.len(), 1);
+    assert_eq!(loads[0]["session"], "fixture-1");
+    assert_eq!(loads[0]["servers"], 1, "relays are supplied fresh to the load");
+    let sessions = t.sessions();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[1]["session"], sessions[0]["session"]);
+    assert_ne!(sessions[1]["channel_id"], sessions[0]["channel_id"]);
+    // The earlier attempt's channel is revoked; replay ran no command and made no request.
+    let (revoked, commands): (bool, i64) = t.s.read(|db| Ok((
+        db.query_row("SELECT revoked_at IS NOT NULL FROM trusted_channels WHERE channel_id=?", [sessions[0]["channel_id"].as_str().unwrap()], |r| r.get(0))?,
+        db.query_row("SELECT count(*) FROM runtime_events WHERE type LIKE 'NATIVE_COMMAND%'", [], |r| r.get(0))?,
+    ))).unwrap();
+    assert!(revoked);
+    assert_eq!(commands, 0);
+    assert!(!t.p.0.join("replay-effect").exists());
+    // The claim is recorded once and the saved session is not continued again.
+    let claims: i64 = t.s.read(|db| Ok(db.query_row("SELECT count(*) FROM runtime_events WHERE type='NATIVE_SESSION_RESUME_CLAIMED'", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(claims, 1);
+    t.close().await;
+
+    // An engine that does not advertise loadSession starts fresh.
+    let t = resumable_first_worker(None).await;
+    let path = t.second(Some(infra()), t.p.route()).await;
+    assert_eq!((path["path"].as_str(), path["reason"].as_str(), path["load_supported"].clone()), (Some("fresh"), Some("load_unsupported"), json!(false)));
+    assert!(t.loads().is_empty());
+    t.close().await;
+
+    // A load the engine refuses falls back to a fresh session in the same process.
+    let t = resumable_first_worker(Some("fail")).await;
+    let path = t.second(Some(infra()), t.p.route()).await;
+    assert_eq!((path["path"].as_str(), path["reason"].as_str()), (Some("fresh"), Some("load_refused")), "{path}");
+    assert_eq!(t.loads().len(), 1);
+    assert_eq!(t.sessions().len(), 2);
+    t.close().await;
+
+    // A quality failure starts fresh with no load at all.
+    let t = resumable_first_worker(Some("ok")).await;
+    let path = t.second(Some(json!({"node":"n","revision":1,"previous_assignment":"a","failure_class":"result_refused"})), t.p.route()).await;
+    assert_eq!((path["path"].as_str(), path["reason"].as_str()), (Some("fresh"), Some("quality_failure")));
+    assert!(t.loads().is_empty());
+    t.close().await;
+
+    // A changed route (model) forces a fresh session.
+    let t = resumable_first_worker(Some("ok")).await;
+    let mut route = t.p.route();
+    route.model = "fixture-other".into();
+    let path = t.second(Some(infra()), route).await;
+    assert_eq!((path["path"].as_str(), path["reason"].as_str()), (Some("fresh"), Some("route_changed")));
+    assert!(t.loads().is_empty());
+    t.close().await;
+
+    // A node repaired after its own review continues the producer's session.
+    let t = resumable_first_worker(Some("ok")).await;
+    let path = t.second(Some(json!({"node":"n","revision":1,"previous_assignment":"a","reason":"node_review_changes_requested"})), t.p.route()).await;
+    assert_eq!((path["path"].as_str(), path["kind"].as_str()), (Some("resumed"), Some("review_repair")), "{path}");
+    t.close().await;
+
+    // The next node with overlapping paths continues a small session, never a large one.
+    for (tokens, expected, reason) in [(30_000, "resumed", "resumed"), (900_000, "fresh", "context_too_large")] {
+        let t = resumable_first_worker(Some("ok")).await;
+        t.s.write(|db| {
+            db.execute("INSERT INTO usage_records(id,task_id,attempt_id,engine_session_ref,call_sequence,basis,tokens_json,created_at)
+                VALUES ('u','t','x','native:x:fixture-1',1,'engine_reported',?,'2026-12-10T00:00:00Z')",
+                [json!({"totalTokens":tokens}).to_string()])?;
+            Ok(())
+        }).unwrap();
+        let path = t.second(None, t.p.route()).await;
+        assert_eq!((path["path"].as_str(), path["reason"].as_str()), (Some(expected), Some(reason)), "{path}");
+        if expected == "resumed" {
+            assert_eq!(path["kind"], "same_role_node");
+        }
+        t.close().await;
+    }
+}
 async fn worker_question_answer_exact_delivery_and_native_denial() {
     let p = Project::new();
     std::fs::write(p.0.join("record-prompts"), "").unwrap();
@@ -6495,7 +6682,12 @@ async fn answer_turn_replan_settles_the_answer_delivery() {
         let rows = q
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(rows.len(), 2);
+        // The coordinator's consultation on the worker's question (a4f6c30e: a worker
+        // question goes to its coordinator first) is a session of its own with its own
+        // usage; the worker's session keeps two sequential records.
+        let worker_session = rows.last().unwrap().0.clone();
+        let rows: Vec<_> = rows.into_iter().filter(|r| r.0 == worker_session).collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0].0, rows[1].0);
         assert_eq!((rows[0].1, rows[1].1), (1, 2));
         Ok(())
@@ -11259,14 +11451,20 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
                 .collect::<Result<_, _>>()?)
         })
         .unwrap();
-    let texts: Vec<_> = rows.iter().map(|r| r.0.as_str()).collect();
-    assert_eq!(texts, ["Вы выб", "рали `div", "ide`.", "Review ", "text."]);
-    let ids: Vec<_> = rows
-        .iter()
-        .map(|r| r.1.clone().expect("message id"))
-        .collect();
-    assert!(ids[0] == ids[1] && ids[1] == ids[2], "{ids:?}");
-    assert!(ids[3] == ids[4] && ids[3] != ids[0], "{ids:?}");
+    // Chunks of one message that were still pending together share a row: group the rows
+    // by message id and compare each message's whole text.
+    let mut messages: Vec<(String, String)> = Vec::new();
+    for (text, id) in &rows {
+        let id = id.clone().expect("message id");
+        match messages.last_mut() {
+            Some((last, joined)) if *last == id => joined.push_str(text),
+            _ => messages.push((id, text.clone())),
+        }
+    }
+    let texts: Vec<_> = messages.iter().map(|m| m.1.as_str()).collect();
+    assert_eq!(texts, ["Вы выбрали `divide`.", "Review text."]);
+    let ids: Vec<_> = messages.iter().map(|m| m.0.clone()).collect();
+    assert!(ids[0] != ids[1], "{ids:?}");
     // A later turn of the same channel is a new message even with no tool row between.
     driver.prompt("native-chunked-next").await.unwrap();
     let next: Option<String> = s
@@ -11280,7 +11478,7 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
         .unwrap();
     assert_ne!(
         next.as_deref(),
-        Some(ids[4].as_str()),
+        Some(ids[1].as_str()),
         "a new turn must not join the previous message"
     );
     // The coordinator asks mid-message: chunks streamed after the question commit
@@ -11308,23 +11506,14 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
                 .collect::<Result<_, _>>()?)
         })
         .unwrap();
-    let texts: Vec<_> = streamed.iter().map(|r| r.0.as_str()).collect();
+    // Chunks still pending together on the writer lane share one row: the text of the
+    // streamed message is whole and in order whichever way they were batched.
+    let joined_text: String = streamed.iter().map(|r| r.0.as_str()).collect();
     assert_eq!(
-        texts,
-        [
-            "Findings: the layout ",
-            "has two ",
-            "options and ",
-            "one risk.",
-            "Post-question coordinator text"
-        ]
+        joined_text,
+        "Findings: the layout has two options and one risk.Post-question coordinator text"
     );
-    assert!(
-        streamed[..4]
-            .iter()
-            .all(|r| r.1.ends_with(":fixture-midstream")),
-        "{streamed:?}"
-    );
+    assert!(streamed[0].1.ends_with(":fixture-midstream"), "{streamed:?}");
     let QueryReply::History(page) = reader.query(query(Some(after_tools))).unwrap().data else {
         panic!()
     };
@@ -11388,7 +11577,10 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
     let retained: i64 = s
         .read(|db| Ok(db.query_row("SELECT count(*) FROM host_transcript", [], |r| r.get(0))?))
         .unwrap();
-    assert_eq!(retained, 12, "the native-activity message, five chunked rows, the next turn and the five question-turn chunks");
+    // Those are twelve engine chunks; chunks that were pending together on the writer lane
+    // share a row, so the count depends on batching but never exceeds one row per chunk and
+    // keeps at least one row per message.
+    assert!((6..=12).contains(&retained), "{retained} rows");
     close(h).await;
 }
 
@@ -14091,7 +14283,8 @@ async fn recovery_project_operations_and_structured_tool_errors() {
     )
     .await;
     let mut calls = vec![
-        json!({"id":"sibling","tool":"project_read","arguments":{"path":target,"line_numbers":false}}),
+        // The same page was just read directly: force the content, which an unchanged repeat omits.
+        json!({"id":"sibling","tool":"project_read","arguments":{"path":target,"line_numbers":false,"force_full":true}}),
     ];
     let mut expected = json!({"/result/isError":true,"/result/structuredContent/outcome":"incomplete",
         "/result/structuredContent/results/0/status":"ok",
@@ -15507,6 +15700,12 @@ fn main() {
             println!("owner decision: authenticated coordinator retry, localized questions and exact owner answers passed");
             if !mode.is_empty() { return; }
         }
+        if mode == "session-resume" {
+            tokio::time::timeout(Duration::from_secs(90), worker_attempts_continue_the_saved_engine_session_when_it_is_safe())
+                .await.expect("session resume scenario exceeded deadline");
+            println!("session resume: retry, repair and next-node continuation, fallbacks and replay safety passed");
+            return;
+        }
         if mode == "worker-question" {
             tokio::time::timeout(Duration::from_secs(30), worker_question_answer_exact_delivery_and_native_denial())
                 .await.expect("worker question fixture exceeded deadline");
@@ -15935,6 +16134,7 @@ fn main() {
             run_case!(legacy_task_admission_and_session_lifetime_fence());
             run_case!(coordinator_tools_not_chat_and_lease());
             run_case!(engine_model_name_is_recorded_with_the_configured_session());
+            run_case!(worker_attempts_continue_the_saved_engine_session_when_it_is_safe(), 90);
             run_case!(worker_question_answer_exact_delivery_and_native_denial());
             run_case!(russian_worker_question_falls_back_to_original_batch());
             run_case!(answer_turn_replan_settles_the_answer_delivery());

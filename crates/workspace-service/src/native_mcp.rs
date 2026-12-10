@@ -563,7 +563,7 @@ impl Registry {
     /// Like Python `load_mcp_servers`/`host_mcp_servers`, entries no engine is ever
     /// handed are accepted and ignored: a later duplicate name, `cortex` or a role
     /// name, and an entry without a stdio `command` (an `http`/`sse` server such as
-    /// the one Paseo injects into every session). An unconfigured stdio executable,
+    /// one an ACP host injects into every session). An unconfigured stdio executable,
     /// which Python would forward, is still refused.
     pub fn validate_client(&self, entries: &Value) -> CoreResult<()> {
         if entries.is_null() {
@@ -1518,7 +1518,7 @@ mod tests {
         // spec; reserved names, duplicates and non-stdio servers are ignored.
         for entries in [
             json!([{"name":"s","command":"/never-execute"}]),
-            json!([{"type":"http","name":"paseo","url":"http://127.0.0.1:1/mcp",
+            json!([{"type":"http","name":"host","url":"http://127.0.0.1:1/mcp",
                 "headers":[{"name":"Authorization","value":"Bearer fixture"}]}]),
             json!([{"type":"sse","name":"events","url":"http://127.0.0.1:1/sse"}]),
             json!([{"name":"other"}]),
@@ -1531,7 +1531,7 @@ mod tests {
         }
         for entries in [
             json!([{"name":"other","command":"/never-execute"}]),
-            json!([{"type":"http","name":"paseo","url":"http://127.0.0.1:1/mcp"},
+            json!([{"type":"http","name":"host","url":"http://127.0.0.1:1/mcp"},
                 {"name":"other","command":"/never-execute"}]),
             json!([{"command":"/never-execute"}]),
             json!({}),

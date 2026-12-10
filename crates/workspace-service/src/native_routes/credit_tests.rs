@@ -899,3 +899,43 @@ fn a_single_model_positive_control_crosses_the_calibration_threshold() {
         );
     }
 }
+
+#[test]
+fn the_assistant_sets_an_opencode_route_aside_and_takes_the_next_codex_or_claude_one() {
+    let rig = Rig::new();
+    let route = |connection: &str, engine: &str| super::SelectedRoute {
+        candidate: super::Candidate {
+            connection: json!({"id":connection}),
+            entry: json!({"route":{"engine":engine,"model":"m"}}),
+        },
+        parameters: Default::default(),
+        basis: "offline_fixture",
+        decision: Value::Null,
+        environment: rig.resolver.environment.clone(),
+    };
+    // The best route is OpenCode's; once its connection is held back the next is Codex's.
+    let mut asked = Vec::new();
+    let chosen = super::first_without_opencode(4, |holds| {
+        asked.push(holds.unavailable.len());
+        Ok(Some(if holds.unavailable.iter().any(|h| h["connection_id"] == "cn_oc") {
+            route("cn_codex", "codex-acp")
+        } else {
+            route("cn_oc", "opencode")
+        }))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(chosen.engine(), "codex-acp");
+    assert_eq!(asked, [0, 1]);
+    // Nothing but OpenCode left: no route (never an OpenCode one), in a bounded number of asks.
+    let mut count = 0;
+    let none = super::first_without_opencode(2, |_| {
+        count += 1;
+        Ok(Some(route("cn_oc", "opencode")))
+    })
+    .unwrap();
+    assert!(none.is_none());
+    assert!(count <= 3);
+    // A strategy with no route stays no route.
+    assert!(super::first_without_opencode(2, |_| Ok(None)).unwrap().is_none());
+}

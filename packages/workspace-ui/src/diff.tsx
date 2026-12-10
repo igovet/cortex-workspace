@@ -45,6 +45,21 @@ function Comment(props: { taskId: string; c: ReviewComment }) {
 
 export type HunkActions = { reason?: string; stage: (hunk: number) => void; revert: (hunk: number) => void; staged: (hunk: number) => boolean };
 const lineOf = (l: DiffLine) => l.new ?? l.old!;
+/** Lines of one file's diff drawn before the rest waits for "Show all lines". */
+export const DIFF_LINE_LIMIT = 1500;
+/** The leading hunks of a diff within `limit` lines (the last one cut short), and how many lines were left out; `hidden` is 0 when all fit. */
+export function cutHunks(hunks: DiffHunk[], limit: number): { hunks: DiffHunk[]; hidden: number } {
+  const total = hunks.reduce((n, h) => n + h.lines.length, 0);
+  if (total <= limit) return { hunks, hidden: 0 };
+  const kept: DiffHunk[] = [];
+  let room = limit;
+  for (const hunk of hunks) {
+    if (room <= 0) break;
+    kept.push(hunk.lines.length <= room ? hunk : { ...hunk, lines: hunk.lines.slice(0, room) });
+    room -= hunk.lines.length;
+  }
+  return { hunks: kept, hidden: total - limit };
+}
 
 /** One file's diff. A line takes a comment from the plus beside its number; comments gather into one message. */
 export function Diff(props: { file: FileDiff; layout: "unified" | "split"; hideSpace?: boolean; actions?: HunkActions; taskId?: string; comments?: ReviewComment[] }) {
@@ -52,7 +67,11 @@ export function Diff(props: { file: FileDiff; layout: "unified" | "split"; hideS
   const [adding, setAdding] = createSignal<number | null>(null);
   // The new comment being written, by line: a line rebuilt when a background read changes this file keeps its words.
   const drafts = new Map<number, string>();
-  const hunks = createMemo(() => props.hideSpace ? props.file.hunks.map(withoutSpace) : props.file.hunks);
+  const whole = createMemo(() => props.hideSpace ? props.file.hunks.map(withoutSpace) : props.file.hunks);
+  // A diff of tens of thousands of lines builds a page that cannot be scrolled; the rest is one control away.
+  const [everything, setEverything] = createSignal(false);
+  const cut = createMemo(() => everything() ? null : cutHunks(whole(), DIFF_LINE_LIMIT));
+  const hunks = createMemo(() => cut()?.hunks ?? whole());
   const digits = createMemo(() => {
     let last = 0;
     for (const hunk of hunks()) {
@@ -94,6 +113,7 @@ export function Diff(props: { file: FileDiff; layout: "unified" | "split"; hideS
         </>}</For></div>
       </Show>
     </Show>
+    <Show when={cut()?.hidden}>{hidden => <div class="cap muted ws-pad" role="status">{hidden().toLocaleString("en-US")} more lines not shown. <button class="btn btn-sm" onClick={() => setEverything(true)}>Show all lines</button></div>}</Show>
     <Show when={partialDiff(props.file) && props.file.hunks.length > 0}><div class="cap faint ws-pad">{ws.t("partialDiff")}</div></Show>
   </>;
 }

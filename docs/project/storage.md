@@ -81,7 +81,7 @@ removal intent so the owner can retry the same ID once it returns.
 `cortex-acp project-stores cleanup-original STORE_ID --confirm` removes the
 retained relocation originals from an accessible checkout. Run original
 cleanup first if you want to remove both copies. User-scope
-`cortex-paseo-tools uninstall` preserves the home project-store tree.
+`cortex-owner-tools uninstall` preserves the home project-store tree.
 
 `cortex-acp project-stores return-to-project PROJECT STORE_ID --confirm`
 copies the current database and documents back into the absolute, canonical
@@ -220,6 +220,19 @@ operating-system crash, never a process crash. It can lose the newest display ro
 committed since the last FULL commit. The database stays consistent. State
 transitions, results, receipts, owner actions and every other write commit FULL,
 and so do deferred rows that commit in the same group as such a write.
+
+The read-coverage receipt of a `project_read` (the `native_file_read` row of
+`runtime_requests`) also commits with `synchronous=NORMAL` (`Store::write_relaxed`)
+instead of its own FULL commit. It is committed at once and visible to every reader,
+so each decision that relies on coverage (review completion, `result_submit`, a write
+precondition) sees it, and the next FULL commit, which each of those decisions is,
+makes it durable. After a power failure or operating-system crash only the newest read
+receipts can be missing: the read is then treated as not done and is asked for again,
+never claimed. A write's own coverage receipt remains a FULL commit.
+`project_read` pages a file without loading it: the whole-file SHA-256 and line count
+come from a cache keyed by the exact file state (device, inode, size, mode, mtime and
+ctime in nanoseconds), computed in one streaming pass, never cached while the newest
+timestamp is under two seconds old, and recomputed after any change.
 
 Review assignment claims commit before the runtime builds the reviewer packet.
 Checkout reads, hashing and Git run outside the writer lane. A separate
@@ -437,9 +450,9 @@ Worker-panel activity envelopes are redacted before they are persisted. An envel
 
 The Workspace service (`crates/workspace-service/src/storage_retention.rs`) runs one maintenance pass when a local project is activated and then every 60 minutes. It archives Done tasks after `autoArchiveDays` (default 7), purges archives older than `retentionDays` (default 30, counted from archive time; a Done task newly archived by sprint closure counts from its completion time plus `autoArchiveDays` instead, and an unknown completion time permits no age purge, see [closing sprints](../cortex-workspace/local-task-execution.md#editing-saved-tasks-and-closing-sprints)) while `automaticArchivePurge` is true (the default), and removes unreferenced attachment files after `unreferencedAttachmentRetentionDays` (default 1). The attachment sweep reads committed answer references from every retained project store, including projects that are removed from the active list and can be added again; if any such store cannot be read, the sweep deletes nothing. Settings and ranges: [configuration](../configuration.md#workspace-storage-retention).
 
-The same hourly pass makes a bounded diagnostic cleanup for the service-owned `engine-logs` and `agent-crashes` directories. It recognizes only the producer's `eirt_<12-hex>` engine directories and `<19-digit-timestamp>-<pid>.log` crash files; engine logs must contain the producer's private `stderr.log` and `observations.jsonl` with a `process_exited` marker. Age is the newest contained file's mtime (30 days), and one `/proc` descriptor snapshot is taken before deletion. It removes at most 32 entries and 64 MiB per pass; uncertain ownership, shape, closure, unreadable trees, unavailable liveness, symlinks or active descriptors are retained. This is best-effort evidence retention, not cleanup of arbitrary host logs.
+The same hourly pass makes a bounded diagnostic cleanup for the service-owned `engine-logs` and `agent-crashes` directories. It recognizes only the producer's `eirt_<12-hex>` engine directories and `<19-digit-timestamp>-<pid>.log` crash files; engine logs must contain the producer's private `stderr.log` and `observations.jsonl` with a `process_exited` marker. Age is the newest contained file's mtime (30 days), and one `/proc` descriptor snapshot is taken before deletion. It removes at most 128 entries and 64 MiB per pass; uncertain ownership, shape, closure, unreadable trees, unavailable liveness, symlinks or active descriptors are retained. This is best-effort evidence retention, not cleanup of arbitrary host logs.
 
-Deletion goes through the same exclusive-lock, journaled core path as manual cleanup (`crates/cortex-core/src/store/retention.rs`) and rechecks closure, age and identity there. Only a closed task with a verified linked execution in COMPLETED, FAILED or CANCELLED state qualifies; open questions, unsettled attempts, running nodes, unreleased reservations, possibly live processes, loaded sessions and busy stores protect a task. A scheduled pass never forces. Dirty worktrees are retained, unmerged work needs the existing discard authorization, and only a clean Workspace-created task worktree is removed, without force. Migration backups and qualification evidence are never expired. A scheduled purge frees pages for reuse but does not run a whole-database `VACUUM`, so the database file may not shrink immediately; manual cleanup still reports reclamation.
+Deletion goes through the same exclusive-lock, journaled core path as manual cleanup (`crates/cortex-core/src/store/retention.rs`) and rechecks closure, age and identity there. Only a closed task with a verified linked execution in COMPLETED, FAILED or CANCELLED state qualifies; open questions, unsettled attempts, running nodes, unreleased reservations, possibly live processes, loaded sessions and busy stores protect a task. A scheduled pass never forces. Dirty worktrees are retained, unmerged work needs the existing discard authorization, and only a clean Workspace-created task worktree is removed, without force. Migration backups and qualification evidence are never expired. A scheduled purge frees pages for reuse but does not run a whole-database `VACUUM`, so the database file may not shrink immediately; manual cleanup still reports reclamation. Each hourly visit now commits at most eight purges, but only a committed purge uses that budget: archives that stay protected (unmerged work, dirty checkout, busy store) are refused cheaply, up to 48 attempts or 120 seconds per visit, so they cannot crowd out an expired archive behind them. The visit prints one counts-only line to the service's stderr (`storage retention: project=… eligible= purged= refused= unmerged= more= compacted_rows= file_mb= free_mb= released_pages= incremental_vacuum=`). After compaction it returns up to 4096 free pages to the file in one short transaction when the database was created with `auto_vacuum=INCREMENTAL`. A database created from now on is created that way; an existing store keeps `auto_vacuum=NONE` (the line then shows `incremental_vacuum=false` and its `free_mb`) until the owner's one-time `purge-unbound` run below rewrites it (`PRAGMA auto_vacuum=INCREMENTAL; VACUUM`, a header setting, not a format change). The hourly pass also hands freed heap pages back to the operating system (`malloc_trim`), and removes up to 128 diagnostic entries per pass (up to 64 MiB).
 
 ## Closed-task activity compaction
 
@@ -451,6 +464,17 @@ A worker streams thousands of `progress` events (`kind=worker_activity`) per att
 - **Summary.** One `progress` event per task, `dedup_key` `activity_compaction`, `kind` `activity_compacted`, keeps the removed row and payload-byte counts, the policy version and the newest event id covered. A task whose marker already covers its newest event is skipped without scanning.
 - **How it runs.** Batches of 2,000 rows, each its own `BEGIN IMMEDIATE` transaction under the shared access lock (a busy store skips the pass, nothing waits), 100 ms apart, at most 200 batches or 20 s per pass, and no pass when the one-minute load average per CPU is above 0.5. It resumes at the next hourly pass. It publishes no Workspace invalidation: nothing a client shows changes for a closed task. No schema or format change; it needs no migration.
 - **Space.** Deleted pages go to the SQLite free list and are reused by later writes, so the file stops growing but does not shrink by itself: databases created so far have `auto_vacuum=NONE`. If a store was created with `auto_vacuum=INCREMENTAL`, the pass runs `PRAGMA incremental_vacuum(4000)` after deleting. Returning the space of an existing store requires a one-off `VACUUM` (offline or by the manual cleanup), and switching it to incremental vacuum requires `PRAGMA auto_vacuum=INCREMENTAL` followed by a `VACUUM`; both rewrite the whole file under the exclusive lock and are not run automatically. On a private copy of the 4.2 GB store the pass removed 439,073 of 788,224 progress rows (255 MB of payload, 589 MB of free pages with their indexes) and a following `VACUUM` brought the file to 3.49 GB.
+
+## Tasks without a Workspace binding
+
+Runtime tasks that no Workspace task is bound to (`workspace_executions.runtime_task_id`), such as tasks left by earlier hosts, are not covered by archive retention. The owner removes them with the local administration command (no ACP or MCP entry point; stop the service first, the command refuses with `busy` while another process holds the store):
+
+```
+cortex-acp project-stores purge-unbound (--all | PROJECT_ROOT) --dry-run
+cortex-acp project-stores purge-unbound (--all | PROJECT_ROOT) --confirm
+```
+
+`--dry-run` prints one JSON line per project with candidates by runtime state and the retained tasks with the reason, and changes nothing. `--confirm` deletes each candidate with every dependent row and private file through the same dependency list as the archived-task purge, eight tasks per exclusive-lock acquisition, then rewrites the database once (it refuses with `insufficient_space` when the free disk is smaller than the database). A Workspace-bound task is never selected. A task is kept and reported when it was active within the last hour, has a live process of the current boot, a retained worktree record or unintegrated work (`assignment_worktree_unintegrated`, `assignment_worktree_retained_checkout`, `worktree_retained`). Git worktrees are never removed by this command.
 
 ## Explicit task retention
 

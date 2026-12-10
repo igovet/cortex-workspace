@@ -38,7 +38,10 @@ mod native_activity;
 pub mod native_askpass;
 mod native_attachments;
 mod native_batch;
+mod native_build_cache;
 mod native_cargo;
+mod native_check_selection;
+mod native_early_checks;
 mod native_change_set;
 #[doc(hidden)]
 pub mod native_codex_runtime;
@@ -93,6 +96,7 @@ mod native_review_delivery;
 mod native_route_hold;
 mod native_route_request;
 mod native_slots;
+mod native_technical_timeout;
 pub mod native_routes;
 pub mod native_runtime;
 mod native_sandbox;
@@ -1221,6 +1225,11 @@ impl Service {
         // Native projects have no child queue loop; this plans and runs their sprints.
         let native_sprints =
             (!self.seeded_native).then(|| tokio::spawn(self.clone().native_sprints()));
+        let technical_timeouts = tokio::spawn(self.clone().technical_question_timeouts());
+        // Every active task has a live attempt or a recorded wait; one that has neither is
+        // handed to its coordinator.
+        let native_liveness =
+            (!self.seeded_native).then(|| tokio::spawn(self.clone().native_liveness()));
         let (retention_stop, stop_retention) = watch::channel(());
         let retention = tokio::spawn(self.clone().storage_retention(stop_retention, wall_clock));
         let result = loop {
@@ -1246,8 +1255,12 @@ impl Service {
         };
         drop(retention_stop);
         supervisor.abort();
+        technical_timeouts.abort();
         if let Some(native_sprints) = &native_sprints {
             native_sprints.abort();
+        }
+        if let Some(native_liveness) = &native_liveness {
+            native_liveness.abort();
         }
         connections.abort_all();
         while connections.join_next().await.is_some() {}
@@ -1256,8 +1269,12 @@ impl Service {
         // Abort requests alone do not drop task-owned Arcs or the endpoint lock.
         // Observe the background owners before reporting the server settled.
         let _ = supervisor.await;
+        let _ = technical_timeouts.await;
         if let Some(native_sprints) = native_sprints {
             let _ = native_sprints.await;
+        }
+        if let Some(native_liveness) = native_liveness {
+            let _ = native_liveness.await;
         }
         let _ = retention.await;
         result

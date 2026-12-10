@@ -18,8 +18,8 @@ pub mod owner_file_leases;
 pub mod publication;
 mod retention;
 pub mod routing_history;
-pub use compaction::{CompactionBudget, CompactionReport};
-pub use retention::expired_closed_archive;
+pub use compaction::{CompactionBudget, CompactionReport, StorageUsage, RECLAIM_PAGES_PER_PASS};
+pub use retention::{expired_closed_archive, UnboundReport, UNBOUND_BATCH};
 pub(crate) use retention::quiet as require_quiet_workspace_task;
 pub mod schema;
 pub use outbox::append_tx as append_public_tx;
@@ -287,6 +287,11 @@ impl Store {
             connection_guard.as_ref().unwrap().downgrade()?;
         }
         if initialize {
+            // A database created now returns freed pages to the file incrementally. SQLite only
+            // honours this before the first table exists; an existing store keeps its mode.
+            if version == 0 {
+                db.pragma_update(None, "auto_vacuum", 2)?;
+            }
             db.pragma_update(None, "journal_mode", "WAL")?;
             // A format-11 upgrade already installed and validated the schema.
             if version != 11 {

@@ -14,7 +14,7 @@ use tokio::{sync::watch, time::Instant};
 
 const INTERVAL: Duration = Duration::from_secs(60 * 60);
 const DIAGNOSTIC_AGE: Duration = Duration::from_secs(30 * 86_400);
-const DIAGNOSTIC_BATCH: usize = 32;
+const DIAGNOSTIC_BATCH: usize = 128;
 const DIAGNOSTIC_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Remove only old, closed entries from the two diagnostic producers owned by
@@ -566,6 +566,14 @@ mod tests {
             "status":"done","doneAt":1,"work":"merged",
             "archive":{"at":WEEK,"previousStatus":"done"}
         });
+        // Expired archives that stay protected (unmerged work) sort before the purgeable one.
+        // They are refused cheaply and never use the purge budget or starve the archive behind them.
+        for n in 0..30 {
+            product["tasks"][format!("blocked{n:02}")] = json!({
+                "status":"done","doneAt":1,"work":"unmerged","closedAs":"external",
+                "archive":{"at":WEEK,"previousStatus":"done"}
+            });
+        }
         fs::write(&second, product.to_string()).unwrap();
         let saved_settings = config.state_dir.join("machine.json");
         fs::write(&saved_settings, br#"{"automaticArchivePurge":false}"#).unwrap();
@@ -618,6 +626,22 @@ mod tests {
                 .unwrap(),
             0
         );
+        // Its runtime task and dependents went with it; the protected archives stay untouched.
+        assert_eq!(
+            store
+                .read(|db| Ok(db.query_row(
+                    "SELECT (SELECT count(*) FROM tasks)+(SELECT count(*) FROM runtime_tasks)+(SELECT count(*) FROM task_owners)+(SELECT count(*) FROM acp_host_sessions)",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?))
+                .unwrap(),
+            0
+        );
+        for n in 0..30 {
+            let kept = &seen["tasks"][format!("blocked{n:02}")];
+            assert!(kept["purged"].is_null(), "unmerged archive blocked{n:02} was purged");
+            assert_eq!(kept["work"], "unmerged");
+        }
 
         wait_for_invalidation(&mut events, &b).await;
         checkpoint.set("shutdown");
@@ -628,6 +652,16 @@ mod tests {
         record(&second, WEEK);
         tokio::time::advance(INTERVAL).await;
         assert!(archived(&second).is_null());
+    }
+}
+
+/// Hand freed heap pages of the hourly pass (product documents, store pages, JSON) back to the
+/// operating system. glibc keeps them in per-thread arenas otherwise, so a long-running service
+/// shows resident memory that no live structure holds.
+fn release_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
     }
 }
 
@@ -723,6 +757,9 @@ impl Service {
                         tokio::task::spawn_blocking(move || retain_diagnostics(&state, at)).await;
                     next_diagnostics = Instant::now() + Duration::from_secs(3600);
                 }
+            }
+            if visited {
+                release_heap();
             }
             let deadline = visits.values().map(|v| v.due).min();
             tokio::select! {

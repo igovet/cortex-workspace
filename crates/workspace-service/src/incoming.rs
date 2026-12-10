@@ -56,12 +56,6 @@ pub fn russian_option_text(option_id: &str, english: &str) -> Option<&'static st
         _ => None,
     }
 }
-/// Python `access_mode_state`: the ACP `modes` a Paseo client shows.
-pub fn modes(current: &str) -> Value {
-    json!({"currentModeId":current,
-        "availableModes":cortex_core::access::MODES.map(|m|{let (name,description)=access_label(m);
-            json!({"id":m,"name":name,"description":description})})})
-}
 /// Python `build_config_options` for one session's presentation settings:
 /// the route options, then language and access. Also used, read-only, for
 /// Python-created sessions loaded through the display facade.
@@ -105,12 +99,11 @@ fn task_settings(settings: &Value) -> Value {
     json!({"model":settings["model"],"effort":settings["effort"],
         "mode":settings["mode"],"language":settings["language"]})
 }
-/// Per-client presentation state, in memory like Python's session dict: the
-/// combined Paseo picker, a reload (no inherited default) and a pre-task
-/// session-local route choice `(route, effort)` shown as pending.
+/// Per-client presentation state, in memory like Python's session dict: a
+/// reload (no inherited default) and a pre-task session-local route choice
+/// `(route, effort)` shown as pending.
 #[derive(Clone, Default)]
 struct ClientView {
-    combined: bool,
     loaded: bool,
     pending: Option<(String, String)>,
     /// A first prompt whose Start did not complete: its text digest with the
@@ -153,10 +146,9 @@ impl IncomingHost {
     /// Like Python's session dict, a reload in the same process keeps the
     /// session's pending choice; a session first seen by a reload has neither
     /// a pending choice nor an inherited default.
-    pub fn bind_client(&self, sid: &str, combined: bool, loaded: bool) {
+    pub fn bind_client(&self, sid: &str, loaded: bool) {
         let mut views = self.views.lock().unwrap();
-        if let Some(view) = views.get_mut(sid) {
-            view.combined = combined;
+        if views.contains_key(sid) {
             return;
         }
         if views.len() >= 4096 {
@@ -165,7 +157,6 @@ impl IncomingHost {
         views.insert(
             sid.to_owned(),
             ClientView {
-                combined,
                 loaded,
                 pending: None,
                 first_prompt: None,
@@ -322,7 +313,6 @@ impl IncomingHost {
                 if settings.is_object() {
                     settings["mode"] = json!(self.access_mode(sid).await?);
                     settings["task"] = json!(true);
-                    settings["combined"] = json!(view.combined);
                     return Ok(settings);
                 }
             }
@@ -341,7 +331,7 @@ impl IncomingHost {
             .map_err(|_| io::Error::other("route_reader_closed"))?
             .unwrap_or_else(|| "auto".into());
         let mut settings = json!({"model":"","effort":"","language":language,"mode":access,
-            "combined":view.combined,"loaded":view.loaded});
+            "loaded":view.loaded});
         // Only the language choice is durable session state; a route choice is
         // the in-memory pending selection, its default the saved user route.
         if let Some(v) = selected {
@@ -375,9 +365,6 @@ impl IncomingHost {
                 .map_err(err)?,
         )
         .await
-    }
-    pub async fn modes(&self, sid: &str) -> io::Result<Value> {
-        Ok(modes(&self.access_mode(sid).await?))
     }
     pub async fn select_access(&self, sid: &str, mode: &str, origin: &str) -> io::Result<Value> {
         if !cortex_core::access::MODES.contains(&mode)

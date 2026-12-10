@@ -334,6 +334,83 @@ its access and reconciles its commands. Cortex binds the observed files to the
 new assignment and checks them again before launch. The worker's partial
 changes stay in that checkout until a completed result passes integration.
 
+#### Build caches in isolated copies
+
+A fresh assignment copy would otherwise rebuild every dependency. The runtime detects the toolchains from files in the checkout (`Cargo.toml`/`Cargo.lock`, `package.json` with an npm, pnpm or yarn lockfile, `pyproject.toml`/`requirements.txt`, `go.mod`, Gradle build files; the root and its direct subdirectories) and, before the first command in a copy, seeds ignored dependency output from the base checkout. It composes environment for every command it launches there, so models need not know about it.
+
+- **Rust.** A shared `CARGO_TARGET_DIR` is never used, because Cargo's build-directory lock would serialize parallel builds. Each copy gets its own `target`, copied from the base checkout's `target` with `cp -a --reflink=auto` when the base build is idle (no held `.cargo-lock`) and was made by the current compiler (`.rustc_info.json` carries its commit hash). Where the filesystem clones copy-on-write (observed by a real probe between the two directories) the cap is 32 GiB; otherwise only a base `target` up to 2 GiB with enough free space is copied, and a larger one is skipped. Hard links are never used because Cargo rewrites fingerprints in place. `CARGO_HOME` stays the shared default download cache. On ext4 without reflink a large `target` is therefore not seeded and the copy builds as before; a compiler cache such as sccache is outside what the runtime installs.
+- **Node.** `node_modules` is copied into the copy only when the copy's lockfile is byte-identical to the base lockfile (npm also needs the base `.package-lock.json`), the copy has none, and the size is within the same caps. Copies are renamed into place atomically; a writable `node_modules` is never shared. Otherwise `npm_config_prefer_offline=true` makes the install use the shared `~/.npm` cache.
+- **Python, Go, Gradle.** Only download caches: `PIP_CACHE_DIR`, `GOMODCACHE`, `GRADLE_USER_HOME`. A variable already set, or a usable user-level default (`~/.cache/pip`, `~/go/pkg/mod`, `~/.gradle`), is left unchanged; otherwise it points at a private directory below `<project>/.tmp/cache`. Virtual environments are never shared.
+
+Seeding is attempted once per copy, is best effort, and never blocks a command. The per-project cache below `.tmp/cache` is bounded (4 GiB; the oldest files are evicted) and is project scratch removed with the project's `.tmp`; the runtime's cleanup rules for scratch apply, and builds are not asked to clean it. The task's `ENVIRONMENT_PREFLIGHT` facts, and so the recovery capsule, carry a `build_caches` entry naming the detected toolchains, the configured variables and the cache root, with the note not to delete them. See [build cache](../../../crates/cortex-core/src/build_cache.rs).
+
+#### Worker checkout cleanup
+
+Isolated worker checkouts are kept only as long as something needs them, and
+the runtime guarantees their removal. Removal deletes the directory (including
+build outputs and dependency folders such as `target/` and `node_modules/`),
+the Git registration and the checkout's own `cw/assignment-*` branch, and
+records `ASSIGNMENT_WORKTREE_REMOVING` and `ASSIGNMENT_WORKTREE_REMOVED` with the
+reclaimed bytes. The removal intent is recorded first, so an interrupted
+removal is finished by the next pass without a second proof.
+
+- After a successful transfer the checkout is removed once its content is
+  proven integrated: HEAD is still its base, the index is clean and the files
+  of the recorded transfer still have exactly the recorded digest. Review and
+  verification read the destination, never the source. A copy edited after its
+  transfer is kept.
+- A finished task (failed, cancelled, completed or deleted) and a checkout
+  retired without effect lose copies that provably hold no change. A copy with
+  unintegrated changes is kept until the owner's retained-checkout decision:
+  requiring the integration removes it after the transfer, keeping it
+  separately preserves it, and only the owner's explicit discard decision (below)
+  deletes it. The runtime never discards unintegrated changes on its own.
+  Copies the owner or coordinator chose to retain, and copies that keep two
+  versions of an ignored file apart, stay.
+- Paused tasks keep the copies a resume needs and lose only integrated ones.
+- Review checkouts are removed when their review settles (see the review
+  checkout recovery at service start).
+- A reconciler runs at service start, when a task driver ends (at most once a
+  minute) and hourly, in bounded passes of at most 16 removals under the
+  repository lock. It also handles registered `cw/assignment-*` and
+  `cw/review-*` checkouts that no store row names: a clean one whose commits
+  are all reachable from another ref is removed; a dirty one, one with unique
+  commits or a locked one is only reported. A recorded checkout whose directory
+  is gone has its administrative entry pruned and its branch deleted when it
+  still points at the base. Kept copies are logged with the reason.
+
+Limits: in the ordinary route the proof covers the files of the recorded
+transfer; changes outside the worker's scope were never transferable and are
+not rechecked after integration.
+
+**Discarding a copy with unintegrated changes.** When Workspace asks the owner
+about a retained worker checkout that holds changes (uncommitted, untracked or
+unmerged commits), the question also offers **Discard the worktree and its
+changes** and **Save a patch, then discard the worktree**. The runtime appends
+these two options itself after the options the coordinator authored; the
+coordinator cannot author, recommend or decide them, the recovery decision tool
+has no discard decision, and a technical question carrying one is never
+auto-decided by the technical timeout. Each option lists the changed files (the
+first 50 by path, plus the full count), their size and the unmerged commit
+count, and states that the deletion is permanent. The client sends it only after
+the owner ticks the confirmation; the service refuses the answer unless it
+carries the exact confirmation text after the option label, and refuses it
+when the copy changed since the question was shown (the decision is bound to a
+digest of the file list, sizes and head commit).
+
+The decision is recorded as `ASSIGNMENT_WORKTREE_DISCARD_DECIDED` (owner,
+`file_list_digest`, file count, bytes, commits, `save_patch`) together with a
+retirement of the checkout. The next cleanup pass then removes the directory,
+its Git registration and its `cw/assignment-*` branch through the ordinary
+removal path (intent recorded first, so an interrupted removal finishes
+without a new decision), after re-checking the copy against the recorded
+digest. With the patch option, the whole difference from the base (commits,
+working changes and untracked files; binary-safe) is first written to the
+task's `attachments/` folder in the project store, and
+`ASSIGNMENT_WORKTREE_REMOVED` records its path and SHA-256; if the patch cannot
+be written the copy stays. The owner can still keep or require integration
+instead; discard is irreversible.
+
 #### Retained checkout decisions
 
 When checking a retained worker checkout, Cortex recognizes reproducible directories from files written by their tools. It checks the signature in `CACHEDIR.TAG` for tagged caches such as Cargo build output, the environment configuration and interpreter for Python virtual environments, and installation metadata against the tracked lockfile for npm packages. These ignored files stay in the source checkout even when the destination has no installation. A declared output inside a cache still requires reconciliation. Changes to tracked source and dependency manifests follow the ordinary transfer rules.

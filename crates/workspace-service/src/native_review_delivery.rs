@@ -284,6 +284,19 @@ fn required(store: &Store, c: &Credential, i: &Identity) -> Vec<Value> {
     out
 }
 
+/// The required reports of an execution assignment delivered at dispatch: the same
+/// recorded `read_report` pages a `required_reports_unread` refusal would deliver,
+/// so the first submission needs no refusal round. Bounded like the refusal
+/// delivery; whatever it does not reach stays required and unread.
+pub(super) fn at_dispatch(store: &Store, c: &Credential, i: &Identity) -> Option<Value> {
+    if i.stage.as_deref() != Some("execution") {
+        return None;
+    }
+    let delivered = required(store, c, i);
+    (!delivered.is_empty()).then(|| json!({"delivered_as_read":true,"items":delivered,
+        "note":"These pages of your required reports were read for you on this channel and count as read. A report whose entry has next_cursor was not delivered to its end: read the rest with read_report before submitting."}))
+}
+
 /// The refusal reply with its inline delivery attached (and the message naming it).
 pub(super) fn attach(mut reply: Value, delivery: Value) -> Value {
     reply["structuredContent"]["inline_reads"] = delivery;

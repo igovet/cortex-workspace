@@ -506,7 +506,7 @@ describe("native read path", () => {
     let pages = 0;
     s.answers["native.query"] = raw => {
       const operation = (raw as { operation: string }).operation;
-      expect(operation).toMatch(/^history\.(earlier|page)$/);
+      expect(operation).toMatch(/^history\.(earlier|tail|page)$/);
       const first = ++pages === 1;
       return { ...board, highWatermark: first ? "4" : "5",
         data: { type: "history", value: { items: [historyRow(first ? 0 : 1, "assistant", first ? "Already confirmed" : "Newer text")],
@@ -703,7 +703,7 @@ describe("native read path", () => {
     s.answers["decisions.list"] = () => ({items:[],nextCursor:null,highWatermark:"0",decisionRevision:revision});
     s.answers["native.query"] = raw => {
       const { operation, payload } = raw as {operation: string; payload: {cursor: string | null}};
-      if (operation === "history.earlier") {
+      if ((operation === "history.earlier" || operation === "history.tail")) {
         return {...board,data:{type:"history",value:{items:[historyRow(0,"assistant","First delivered")],
           nextCursor:null,highWatermark:"1",decisionRevision:revision,tailCursor:"tail-1"}}};
       }
@@ -741,7 +741,7 @@ describe("native read path", () => {
       s.send({type:"native_delta",...delta("3","6","6","2")});
       await vi.waitFor(()=>expect(reply()).not.toHaveProperty("streaming"));
       expect(s.calls.filter(c=>c.operation==="native.query").map(c=>c.message)).toEqual([
-        expect.objectContaining({operation:"history.earlier",payload:expect.objectContaining({cursor:null,limit:request.limit})}),
+        expect.objectContaining({operation:"history.tail",payload:expect.objectContaining({cursor:null,limit:request.limit})}),
       ]);
       release();
       expect(end).toHaveBeenCalledTimes(1);

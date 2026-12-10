@@ -200,8 +200,7 @@ the end as if just said. A send in progress is matched only against lines after
 the one that was last when it was sent. Rows read above the screen are not
 counted as new by the follow pill and do not pull the feed to the end. A service
 that refuses `history.earlier` (`invalid_request` or `unsupported_operation`)
-is read from the beginning as before. Other readers (the ACP host, the Paseo
-tools, the wire-1 `history.page` query and a window without `native.query`)
+is read from the beginning as before. Other readers (the ACP host, the wire-1 `history.page` query and a window without `native.query`)
 read forward as before.
 The display is the same in every execution state (running, paused, recovering,
 waiting or ended) and does not need a live engine session: the service serves it

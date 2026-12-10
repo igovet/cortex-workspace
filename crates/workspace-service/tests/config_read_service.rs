@@ -310,7 +310,7 @@ async fn full_socket_reply_matches_the_frozen_oracle_and_delivers_diagnostics() 
         }
         // The model-availability surface (unlimited providers and working
         // windows) is part of the read contract; absent file means no rules.
-        want["config"]["modelAvailability"] = json!({"pace":[],"providers":[]});
+        want["config"]["modelAvailability"] = json!({"pace":[],"providers":[],"slots":[]});
         want["config"]["surfaces"]["model_availability"] = json!({"rules":[]});
         want["config"]["revisions"]["model_availability"] = json!(0);
         want["tokens"]["model_availability"] = json!("absent");

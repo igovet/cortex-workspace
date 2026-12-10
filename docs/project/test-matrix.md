@@ -2,7 +2,7 @@
 
 > Status: migrated from the former ACP reference and rewritten for the Rust-only product on 2026-11-16. The Python test tree (`tests/test_*.py`, `conftest.py`, `pytest.ini`, `.venv`) was removed; Rust, Node and shell checks remain. Claims without a source path are unverified until reviewed.
 
-This page documents the no-paid automated suite and its limits. Run all functional checks first in the [fast web loop](verification.md#fast-workspace-web-loop), with targeted tests, before any package build; build an archive only after they pass, and fix problems found in a build through the web loop rather than by repeated rebuilds. The [standalone Workspace Dev desktop checks](verification.md#standalone-cortex-workspace-desktop) require exact-archive smoke, a separate owner-host Dev installation and one short authorized paid light-model scenario when the stated packaging, shell, installation or service-integration criteria apply, or the owner requests them. Paid Paseo checks still require an explicit owner request naming `cli` or `desktop` and use the isolated dev Paseo environment. See [verification](verification.md) for per-surface commands.
+This page documents the no-paid automated suite and its limits. Run all functional checks first in the [fast web loop](verification.md#fast-workspace-web-loop), with targeted tests, before any package build; build an archive only after they pass, and fix problems found in a build through the web loop rather than by repeated rebuilds. The [standalone Workspace Dev desktop checks](verification.md#standalone-cortex-workspace-desktop) require exact-archive smoke, a separate owner-host Dev installation and one short authorized paid light-model scenario when the stated packaging, shell, installation or service-integration criteria apply, or the owner requests them. Every other paid live check requires an explicit owner request naming the mode and surface. See [verification](verification.md) for per-surface commands.
 
 The suites cover settings-only routing, exact model-policy validation and profile management alongside deterministic DAG scheduling, authenticated file/command/external MCP gateways, mandatory review, exact revision verification, steering, bounded recovery and unfiltered transcript replay. Historical paid qualification used the then-configured routes in an isolated test project; it is not evidence for current settings or a production route. The paid probes were not used in that campaign.
 
@@ -25,9 +25,8 @@ Debug and test builds keep only line tables (`[profile.dev] debug = "line-tables
 | Native Slint UI, desktop and Android crates (testing backend, `ElementHandle` queries, no display) | `crates/workspace-slint-ui/tests`, unit tests of `apps/cortex-workspace-slint-desktop` and `apps/cortex-workspace-slint-android` | `cargo test --locked --offline -p workspace-slint-ui -p cortex-workspace-slint-desktop -p cortex-workspace-slint-android`, `cargo test --locked --offline -p cortex-xtask pins` (Slint pins), `scripts/cortex-xtask.sh check-pins` |
 | Native Slint design-system kit (tokens, controls, overlays and menus, motion and reduced motion, Markdown selection and copy, highlighting, fonts; testing backend, no display) | `crates/workspace-slint-ui/tests` (`foundation.rs`, `kit_controls.rs`, `kit_overlays.rs`, `kit_motion.rs`, `reduced_motion.rs`, `markdown.rs`, `highlight.rs`, `fonts.rs`, `input.rs`, `concept_e.rs`) | `umask 022 && timeout --kill-after=5 1140 ~/.cargo/bin/cargo test --locked --offline -p workspace-slint-ui`; one file: `... -p workspace-slint-ui --test kit_overlays`. The gallery capture (`crates/workspace-slint-ui/scripts/capture-gallery.sh`, private Xvfb, no paid run) is described in the [native design system](../cortex-workspace/native-design-system.md#gallery-and-screenshots); the gated webview comparison (`.design-evidence/s03/compare/run-compare.sh`, `run-surfaces.sh`) is described [there too](../cortex-workspace/native-design-system.md#comparison-with-the-webview); the comparison gate rules have their own display-free tests (`node --test .design-evidence/s03/compare/gates.test.mjs`) |
 | Workspace wire contract | `crates/workspace-protocol/tests`, `packages/workspace-contract/test.mjs` | `cargo test --locked --offline -p workspace-protocol`, `node packages/workspace-contract/test.mjs` |
-| Paseo store readers, Settings API, setup, channel settings | `crates/cortex-paseo-tools/tests` | `cargo test --locked --offline -p cortex-paseo-tools` |
+| Owner tools: Settings API, setup, channel settings, task timings | `crates/cortex-owner-tools/tests` | `cargo test --locked --offline -p cortex-owner-tools` |
 | Generators, package identity, runtime payload, markdown links | `crates/cortex-xtask/tests/repo.rs` | `cargo test --locked --offline -p cortex-xtask` |
-| Paseo plugin | `integrations/paseo/server`, `integrations/paseo/client` | `npm --prefix integrations/paseo run typecheck` and the `test:*` scripts |
 | Workspace UI and domain | `packages/workspace-ui/test`, `packages/workspace-domain/test`, `apps/cortex-workspace-desktop/test` | `npm --prefix <dir> run test` |
 | Workspace Dev extracted archive (manual, no paid calls) | exact local Dev `.deb` (manifest SHA-256, bundled engines), extracted with private Dev XDG roots and the owner's real HOME, keyring and logins; private Xvfb or the owner's display; XTEST and screenshot; unobserved steps exit 3 | `bash scripts/qualify-dev-deb.sh probe` (host facts, no build), then `bash scripts/qualify-dev-deb.sh smoke --archive newest` or `smoke` (see [desktop verification](verification.md#standalone-cortex-workspace-desktop)); not part of `test-fast` or the installed-package gate |
 | Environment preflight, rule files (no default protection), build hygiene | `native_preflight` unit tests, `crates/cortex-core/tests/steering.rs`, `crates/cortex-core/tests/recovery_context.rs`, the `rule_files_are_writable` test in `native_project`, the `builds` unit tests | `cargo test --locked --offline -p workspace-service --lib -- native_preflight rule_files_are_writable`, `cargo test --locked --offline -p cortex-core --test steering --test recovery_context`, `cargo test --locked --offline -p cortex-xtask --bin cortex-xtask builds` |
@@ -134,50 +133,19 @@ timeout --kill-after=5 600 ~/.cargo/bin/cargo test --locked --offline -p workspa
 timeout --kill-after=5 600 ~/.cargo/bin/cargo test --locked --offline -p workspace-client project_release
 ```
 
-## Local plugin prerequisites
+## Owner tools checks
 
-Before the default suite, run sequentially:
-
-```
-npm --prefix integrations/paseo ci
-npm --prefix integrations/paseo run typecheck
-```
-
-The local fake endpoint needs the locked `ws` and `@getpaseo/protocol/messages` imports. Plugin test scripts require Node support for `--experimental-strip-types`. Missing startup output is a failure, never a successful binding or a skip; see [verification sequencing](verification.md#sequencing).
-
-## Focused Paseo plugin checks
-
-Run these no-paid scripts after the local prerequisites above:
+`crates/cortex-owner-tools` serves the Settings API (`config`), automatic setup, the owner setup commands and `task-timings`. After changing it, run:
 
 ```
-npm --prefix integrations/paseo run test:display
-npm --prefix integrations/paseo run test:terminal-status
-npm --prefix integrations/paseo run test:command-stop
+timeout 900 cargo test --locked --offline -p cortex-owner-tools
 ```
 
-Select `test:display` for worker display, assignment-prompt and activity models; `test:terminal-status` for terminal outcome reconciliation; and `test:command-stop` for command list/stop RPC and client state. They are not rendered GUI checks.
-
-The Paseo store readers (worker history, worker results, command-stop, pipeline, project root, task binding) are Rust: `crates/cortex-paseo-tools` serves them for the `cortex-acp` launch, and `server/store-reader.ts` runs it. After changing either side, run both, sequentially:
-
-```
-timeout 900 cargo test --locked --offline -p cortex-paseo-tools
-npm --prefix integrations/paseo run test:store-reader
-```
-
-The cargo parity tests compare the Rust binary byte-for-byte with golden outcomes recorded once from the former Python readers and Python management API (`tests/parity-golden.json`, `tests/config-parity-golden.json`) on fixture format-12 stores and fixture homes. The test needs no Python, and the oracle can no longer be re-run. `tests/config_parity.rs` (with `tests/config_parity/workflows.rs`) covers each read, request-shape refusal and write workflow of `cortex-paseo-tools config` (defaults, routing, MCP servers, connections, profiles, default preset, project ceiling, catalogue refresh, discovery and onboarding: successes, read-back, stale revisions and validation refusals); only the two native message texts declared by the reused producers' fixtures are accepted as differences, and only timestamps (plus revisions derived from timestamped documents) are normalized. It also checks that the documented native limits refuse with `config_api_unavailable` and change no file. `test:store-reader` needs the `cortex-paseo-tools` debug build the cargo test leaves in `target/debug`, and additionally drives each operation class through the real plugin handlers with `PATH` emptied.
+The cargo parity tests compare the Rust binary byte-for-byte with golden outcomes recorded once from the former Python management API (`tests/config-parity-golden.json`) on fixture homes. The test needs no Python, and the oracle can no longer be re-run. `tests/config_parity.rs` (with `tests/config_parity/workflows.rs`) covers each read, request-shape refusal and write workflow of `cortex-owner-tools config` (defaults, routing, MCP servers, connections, profiles, default preset, project ceiling, catalogue refresh, discovery and onboarding: successes, read-back, stale revisions and validation refusals); only the two native message texts declared by the reused producers' fixtures are accepted as differences, and only timestamps (plus revisions derived from timestamped documents) are normalized. It also checks that the documented native limits refuse with `config_api_unavailable` and change no file.
 
 The preset workflows account for the current public asset and the auxiliary
 file created by Apply preset. They check the exact shipped routing and defaults
 on disk, the review baseline and the auxiliary file's contents and private mode.
-
-For native queue/edit/send/retry or provider-delivery changes, discover the installed Metro bundle read-only, then supply that exact path:
-
-```
-find /opt/Paseo/resources/app-dist/_expo/static/js/web -maxdepth 1 -name 'index-*.js' -print
-npm --prefix integrations/paseo run test:native-queue -- /absolute/path/from/discovery/index-HASH.js
-```
-
-An absent, ambiguous or incompatible bundle is a blocker, not a skipped pass. This executes selected installed helpers with stand-ins and the Cortex provider; it does not launch or modify Paseo, prove pixels/focus, or make a paid call. See the [complete plugin inventory](verification.md#paseo-plugin-integrationspaseo) for the other scripts and the installed-question component check.
 
 ## The non-paid default command
 
@@ -198,15 +166,13 @@ Two wait tests in `native_runtime.rs` (`pump_tests`) advance Tokio virtual time 
 
 | Step | Directory | Command | Bound |
 | --- | --- | --- | --- |
-| `build` | checkout | `cargo build --locked --offline -p cortex-acp -p cortex-paseo-tools -p workspace-service` | 900 s |
-| `cargo` | checkout | `cargo test --locked --offline` for `workspace-protocol`, `cortex-core`, `cortex-engine`, `workspace-service`, `cortex-acp`, `cortex-paseo-tools`, `cortex-xtask` | 1140 s |
+| `build` | checkout | `cargo build --locked --offline -p cortex-acp -p cortex-owner-tools -p workspace-service` | 900 s |
+| `cargo` | checkout | `cargo test --locked --offline` for `workspace-protocol`, `cortex-core`, `cortex-engine`, `workspace-service`, `cortex-acp`, `cortex-owner-tools`, `cortex-xtask` | 1140 s |
 | `desktop` | checkout | `cargo test --locked --offline -p cortex-workspace-desktop --no-default-features` | 900 s |
 | `ui` | `packages/workspace-ui` | `npx --no-install vitest run --testTimeout=60000` | 600 s |
 | `remote` | checkout | `cargo test --locked --offline -p workspace-remote -p workspace-client -p cortex-workspace-android` | 900 s |
 | `desktop-ui` | `apps/cortex-workspace-desktop` | `npx --no-install vitest run --testTimeout=60000` | 600 s |
 | `phone-ui` | `apps/cortex-workspace-android` | `npx --no-install vitest run --testTimeout=60000` (the Android app's shell test) | 600 s |
-| `paseo-typecheck` | `integrations/paseo` | `npm run typecheck` | 600 s |
-| `paseo-<name>` | `integrations/paseo` | one per `test:*` script in `package.json`, except `test:installed-questions` and `test:native-queue`, which need the explicitly supplied installed Metro bundle path described above | 180 s each |
 
 `--only NAMES` and `--skip NAMES` take comma-separated step names; an unknown name fails. Any nonzero step makes the final exit nonzero, while later steps still run. The runner points `HOME` and `XDG_CONFIG_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME` at a fresh private scratch directory outside Git, keeps `CARGO_HOME`/`RUSTUP_HOME`, sets `CORTEX_WORKSPACE_CHANNEL=dev`, removes `CORTEX_WORKSPACE_RELEASE_AUTHORIZED` and points `WORKSPACE_TEST_SERVICE_BINARY` at `target/debug/workspace-service` for the `cargo` and `desktop` steps; no dependencies are installed by the runner. The `build` step rebuilds the service those tests launch, so an older build is never tested. A missing prerequisite (`cargo`, `npm`/`npx`, installed `node_modules`, GNU `timeout`) exits 2 with an explicit message, never a silent skip. Test steps inherit the invoking shell's `TMPDIR`. If `/tmp` is out of quota, choose a writable absolute temporary directory with sufficient space (for example `TMPDIR=/var/tmp` where available). Keep `HOME` and `TMPDIR` of the invoking shell outside **every** git repository, ancestors included: the storage guards refuse to treat a directory inside a checkout as a user home, and a scratch home under a dotfiles repository produces false failures far from their cause.
 
@@ -264,7 +230,7 @@ They establish start-up and configuration behaviour of those exact installed ver
 
 Nothing in the default suite can reach a paid engine, and this is enforced in the product, not by convention:
 
-- The paid probes (`cortex-paseo-tools probe-codex` and `probe-claude`) refuse to do anything unless **both** `--i-authorize-paid-call` and a non-empty `--approval-ref` are supplied (they also require `--adapter` as an absolute executable path). Either flag alone exits non-zero before any engine is loaded. The default suite never passes them.
+- The paid probes (`cortex-owner-tools probe-codex` and `probe-claude`) refuse to do anything unless **both** `--i-authorize-paid-call` and a non-empty `--approval-ref` are supplied (they also require `--adapter` as an absolute executable path). Either flag alone exits non-zero before any engine is loaded. The default suite never passes them.
 - Tests that spawn the real `cortex-acp` run against a fresh temporary `HOME`/`XDG_CONFIG_HOME`/`XDG_STATE_HOME` with no connections configured, so `session/prompt` fails closed at route resolution before any engine process could be launched, regardless of which engine binaries happen to be on `PATH`.
 
 A live campaign therefore requires an explicit, separately authorized invocation. It cannot be reached by running the test suite.
@@ -273,7 +239,7 @@ A live campaign therefore requires an explicit, separately authorized invocation
 
 CI jobs should run as a non-root user so permission-denied cases are not bypassed. Current totals depend on the checkout and environment; record the exact passed, skipped and failed counts from each run rather than relying on earlier recorded counts. Remaining conditional guards are platform guards (user namespaces, POSIX FIFO support, symlink support, `tmux` presence) whose logic is also covered by unconditional tests; they are not the sole coverage of any mandatory case.
 
-Settings-only routing and install behavior and profile deletion are covered by the `workspace-service` and `cortex-paseo-tools` suites and the Paseo `test:config`/`test:settings` scripts. No-paid tests do not establish production migration, installed desktop reachability or a paid route. Migration tests use disposable fixtures.
+Settings-only routing and install behavior and profile deletion are covered by the `workspace-service` and `cortex-owner-tools` suites. No-paid tests do not establish production migration, installed desktop reachability or a paid route. Migration tests use disposable fixtures.
 
 ### Project runtime store ignore invariant
 

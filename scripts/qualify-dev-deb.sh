@@ -2,7 +2,7 @@
 # Real-environment qualification of a trusted, locally built Workspace Dev archive.
 # Runs the extracted Dev package as the owner (real HOME, keyring, native and gh
 # logins) with private Dev XDG roots. It reads portable routing/defaults only.
-# Persistent installations, application stores, production ~/.paseo and owner
+# Persistent installations, application stores, production application data and owner
 # projects remain outside the test.
 set -Eeuo pipefail
 umask 022

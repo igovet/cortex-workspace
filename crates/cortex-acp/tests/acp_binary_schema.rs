@@ -343,7 +343,7 @@ fn binary_frames_are_schema_valid_and_startup_dispatches_no_engine() {
         .find(|o| o["id"] == "access_mode")
         .unwrap();
     assert_eq!(mode["currentValue"], "development");
-    // Only Paseo receives access as ACP `modes`.
+    // Access is an option, not ACP `modes`.
     assert!(new.get("modes").is_none());
     let values: BTreeSet<_> = mode["options"]
         .as_array()

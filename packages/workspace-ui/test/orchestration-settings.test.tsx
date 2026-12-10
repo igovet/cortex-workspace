@@ -158,6 +158,37 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
     expect((last(s).value as UserDefaults).autoCoordinator ?? null).toBeNull();
   });
 
+  it("Defaults: the technical question timeout is off by default, takes whole minutes and clears back to off", async () => {
+    const s = await open(`${M}/orchestration/defaults`);
+    const field = () => $<HTMLInputElement>('[aria-label="Technical question timeout in minutes"]')!;
+    expect(field().value).toBe("");
+    expect(field().placeholder).toBe("Off");
+    field().value = "45";
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+    await settled();
+    expect(bar()).toContain("1 unsaved change in defaults");
+    button("Save defaults on This machine")!.click();
+    await settled();
+    expect((last(s).value as UserDefaults).technicalQuestionTimeoutMinutes).toBe(45);
+    s.receipt(true);
+    await settled();
+    field().value = "";
+    field().dispatchEvent(new Event("input", { bubbles: true }));
+    await settled();
+    button("Save defaults on This machine")!.click();
+    await settled();
+    expect((last(s).value as UserDefaults).technicalQuestionTimeoutMinutes ?? null).toBeNull();
+  });
+
+  it("Defaults: a timeout that is not a whole number of minutes is flagged before it is saved", async () => {
+    await open(`${M}/orchestration/defaults`);
+    const field = $<HTMLInputElement>('[aria-label="Technical question timeout in minutes"]')!;
+    field.value = "2.5";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    await settled();
+    expect($(".ws-err[data-problem]")?.textContent).toMatch(/whole number of minutes/);
+  });
+
   it("Defaults: clearing an exact route restores its Codex coordinator", async () => {
     const s = await open(`${M}/orchestration/defaults`, world(c => {
       c.catalogue["codex-acp"].models = [{ id: "gpt-6.2-sol", label: "Sol", efforts: ["medium"], observed: true }];

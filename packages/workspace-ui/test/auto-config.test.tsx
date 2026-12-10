@@ -1,0 +1,149 @@
+import { createSignal } from "solid-js";
+import { render } from "solid-js/web";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AssistantChat, AssistantEntry, AssistantRevision, SettingsAssistantPort } from "@cortex/workspace-domain";
+import { AutoConfigPanel, AUTO_GOALS, autoConfigReason } from "../src/auto-config";
+import { assistantChat, createSettingsAssistantPort } from "../src/port/settings-assistant";
+import { SIDE_CHAT_PLACE, type SideChatPlace } from "../src/prefs";
+
+const goals = AUTO_GOALS.map(g => ({ id: g.id, label: g.label }));
+const empty = (): AssistantChat => ({ strategy: null, target: { kind: "active" }, entries: [], revisions: [], goals });
+const done = (id: string, question: string, extra: Partial<AssistantEntry> = {}): AssistantEntry => ({ id, question, at: 1, state: "done", answer: "Configured.", ...extra });
+const revision = (extra: Partial<AssistantRevision> = {}): AssistantRevision => ({
+  id: "r1", entry: "e1", at: 1, summary: "Cap Codex at two sessions.", surfaces: ["model_availability"], truncated: false, undone: false,
+  diff: [{ path: "model_availability.rules[0].maxSlots", before: null, after: "2" }], ...extra,
+});
+
+function fake(initial: AssistantChat = empty()) {
+  let chat = initial;
+  const calls: string[] = [], sent: unknown[] = [];
+  const port: SettingsAssistantPort = {
+    history: async () => { calls.push("history"); return chat; },
+    start: async (goal, target) => {
+      calls.push(`start:${goal}`); sent.push(target);
+      const entry = done("e1", AUTO_GOALS.find(g => g.id === goal)!.label);
+      chat = { ...chat, strategy: goal, entries: [entry], revisions: [revision()] };
+      return { ok: true, entry, chat };
+    },
+    send: async (message, target) => {
+      calls.push(`send:${message}`); sent.push(target);
+      const entry = done(`e${chat.entries.length + 1}`, message, { answer: "Refined." });
+      chat = { ...chat, entries: [...chat.entries, entry] };
+      return { ok: true, entry, chat };
+    },
+    poll: async () => null,
+    undo: async id => { calls.push(`undo:${id}`); chat = { ...chat, revisions: chat.revisions.map(r => r.id === id ? { ...r, undone: true } : r) }; return { ok: true, chat }; },
+    clear: async () => { calls.push("clear"); chat = empty(); return true; },
+  };
+  return { port, calls, sent };
+}
+let dispose: (() => void) | undefined;
+afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""; vi.useRealTimers(); });
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+function mount(port: SettingsAssistantPort, opts: { off?: string; place?: Partial<SideChatPlace> } = {}) {
+  const [place, setPlace] = createSignal<SideChatPlace>({ ...SIDE_CHAT_PLACE, open: true, ...opts.place });
+  const holder = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <AutoConfigPanel port={port} place={place} setPlace={setPlace} off={() => opts.off} viewport={() => ({ w: 1200, h: 800 })} profileNames={() => ["fast"]} />, holder);
+  return { place };
+}
+const text = () => document.body.textContent ?? "";
+const field = () => document.querySelector<HTMLTextAreaElement>("textarea[aria-label='Message to the settings assistant']")!;
+const write = (value: string) => { field().value = value; field().dispatchEvent(new Event("input", { bubbles: true })); };
+const send = () => document.querySelector<HTMLButtonElement>("button[aria-label='Send']")!;
+
+describe("Auto configuration panel", () => {
+  it("opens with the three goals as the first message, and a goal starts the chat", async () => {
+    const { port, calls } = fake();
+    mount(port);
+    await tick();
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>(".autocfg-goal")];
+    expect(buttons.map(b => b.querySelector("b")!.textContent)).toEqual([
+      "Minimal spend first, but quality must stay above average", "Balance between quality and spend", "Quality first, spend doesn't matter"]);
+    buttons[2]!.click();
+    await tick();
+    expect(calls).toContain("start:quality");
+    expect(document.querySelector(".autocfg-start")).toBeNull();
+    expect(text()).toContain("Quality first, spend doesn't matter");
+    expect(text()).toContain("Configured.");
+  });
+  it("shows the exact before and after difference of an apply, and Undo restores through the port", async () => {
+    const { port, calls } = fake({ ...empty(), strategy: "balanced", entries: [done("e1", "Balance between quality and spend")], revisions: [revision()] });
+    mount(port);
+    await tick();
+    expect(text()).toContain("model_availability.rules[0].maxSlots");
+    expect(document.querySelector(".autocfg-new")!.textContent).toBe("2");
+    expect(document.querySelector(".autocfg-old")!.textContent).toBe("none");
+    [...document.querySelectorAll<HTMLButtonElement>(".autocfg-rev-h button")].find(b => b.textContent === "Undo")!.click();
+    await tick();
+    expect(calls).toContain("undo:r1");
+    expect(document.querySelector(".autocfg-rev")!.getAttribute("data-undone")).toBe("true");
+    expect(text()).toContain("Undone");
+  });
+  it("sends any later message on the remembered goal, with the chosen target", async () => {
+    const { port, calls, sent } = fake({ ...empty(), strategy: "saving", entries: [done("e1", "x")], revisions: [] });
+    mount(port);
+    await tick();
+    write("Use Opus only for review");
+    send().click();
+    await tick();
+    expect(calls).toContain("send:Use Opus only for review");
+    expect(sent.at(-1)).toEqual({ kind: "active" });
+    expect(text()).toContain("Refined.");
+    // A new profile needs a valid, unused name; the machine is asked only with one.
+    const box = document.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    box.checked = true; box.dispatchEvent(new Event("change", { bubbles: true }));
+    write("Again"); await tick();
+    expect(send().getAttribute("aria-disabled")).toBe("true");
+    const name = document.querySelector<HTMLInputElement>("input[aria-label='New profile name']")!;
+    name.value = "fast"; name.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(send().getAttribute("data-why")).toBe("A profile with that name exists");
+    name.value = "spend-first"; name.dispatchEvent(new Event("input", { bubbles: true }));
+    send().click();
+    await tick();
+    expect(sent.at(-1)).toEqual({ kind: "new_profile", name: "spend-first" });
+  });
+  it("is read-only while the machine is offline, says it is not part of any project, and collapses to a pill", async () => {
+    const { port, calls } = fake();
+    const { place } = mount(port, { off: "Home is offline, so nothing can be configured" });
+    await tick();
+    expect(text()).toContain("Not part of any project");
+    document.querySelector<HTMLButtonElement>(".autocfg-goal")!.click();
+    await tick();
+    expect(calls).toEqual(["history"]);
+    (document.querySelector("button[aria-label='Collapse Auto configuration']") as HTMLButtonElement).click();
+    expect(place().collapsed).toBe(true);
+    expect(document.querySelector(".sidechat-pill-open")!.getAttribute("aria-label")).toBe("Expand Auto configuration");
+  });
+  it("says why a failed reply has no answer", () => {
+    expect(autoConfigReason({ id: "a", question: "q", at: 1, state: "failed", reason: "engine_unavailable" })).toContain("could not be started");
+    expect(autoConfigReason({ id: "a", question: "q", at: 1, state: "interrupted" })).toContain("Interrupted");
+  });
+});
+
+describe("settings assistant port", () => {
+  it("sends machine-level calls only and keeps only the named fields", async () => {
+    const asked: Record<string, unknown>[] = [];
+    const wire = { id: "e1", question: "q", at: 1, state: "done", answer: "a", secret: "x", strategy: "saving" };
+    const chat = { strategy: "saving", target: { kind: "new_profile", name: "p" }, goals, entries: [wire], revisions: [{ id: "r", entry: "e1", at: 1, summary: "s", surfaces: ["routing"], diff: [{ path: "p", before: "1", after: null, extra: 1 }], truncated: false, undone: false, previous: { routing: {} } }] };
+    let refreshed = 0;
+    const port = createSettingsAssistantPort(async params => { asked.push(params); return { ok: true, result: { chat, entry: wire } }; }, async () => { refreshed++; });
+    const started = await port.start("saving", { kind: "new_profile", name: "p" });
+    expect(asked[0]).toEqual({ action: "start", goal: "saving", target: { kind: "new_profile", name: "p" } });
+    expect(asked.every(a => !("projectId" in a))).toBe(true);
+    expect(started.ok && started.chat.entries[0]).toEqual({ id: "e1", question: "q", at: 1, state: "done", answer: "a", strategy: "saving" });
+    expect(started.ok && JSON.stringify(started.chat)).not.toContain("previous");
+    const polled = await port.poll("e1");
+    expect(polled?.chat.revisions[0]!.diff).toEqual([{ path: "p", before: "1", after: null }]);
+    expect(refreshed).toBe(1);
+    await port.poll("e1");
+    expect(refreshed).toBe(1);
+    expect((await port.undo("r")).ok).toBe(true);
+    expect(refreshed).toBe(2);
+    expect(assistantChat({ entries: "no" })).toBeNull();
+  });
+  it("reports a refusal in the machine's words", async () => {
+    const port = createSettingsAssistantPort(async () => ({ ok: false, code: "assistant_no_route", message: "No model can run the assistant." }), async () => {});
+    expect(await port.start("quality")).toEqual({ ok: false, code: "assistant_no_route", message: "No model can run the assistant." });
+    expect(await port.history()).toBeNull();
+  });
+});

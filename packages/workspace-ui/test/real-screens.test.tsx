@@ -750,6 +750,9 @@ describe("task session on real data", () => {
     await open(machine(), TASK);
     expect($<HTMLElement>(".work-dock")?.hidden).toBe(true);
     button("Work panel")!.click(); await settled();
+    // The route lives in the collapsed, deferred "Run details" fold.
+    const fold = all<HTMLDetailsElement>(".work-fold").find(el => el.querySelector("summary")?.textContent?.includes("Run details"))!;
+    fold.open = true; fold.dispatchEvent(new Event("toggle")); await settled();
     const inspector = $(".work-dock-overview")!;
     expect(inspector.textContent).toContain("Branchdev");
     expect(inspector.textContent).toContain("Opus, High");

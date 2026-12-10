@@ -346,6 +346,11 @@ fn refresh_with(
     let received = clock()?.max(start);
     match result {
         Observed::Windows(windows) => {
+            // The plan name is kept for the concurrency limit it implies, even when
+            // no window of this response is usable.
+            if let Some(plan) = plan_name(&windows) {
+                cache["plan"] = json!(plan);
+            }
             let Some(windows) = parse(&windows, received) else {
                 return None;
             };
@@ -431,6 +436,23 @@ async fn fetch(client: &Client, url: &str, bearer: &header::HeaderValue) -> Obse
     }
     serde_json::from_slice(&body).map_or(Observed::Failed, Observed::Windows)
 }
+/// The account's plan name from a usage response (`Go`, `Pro`, ...): short, plain text.
+fn plan_name(response: &Value) -> Option<String> {
+    let plan = response["plan"].as_str()?.trim();
+    (response["api_version"].as_u64() == Some(1)
+        && !plan.is_empty()
+        && plan.len() <= 32
+        && plan.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-'))
+    .then(|| plan.to_owned())
+}
+
+/// The last plan name the usage reader observed for OpenCode provider `id`.
+pub(crate) fn plan(env: &RouteEnvironment, id: &str) -> Option<String> {
+    let providers = providers(&env.home);
+    let target = providers.iter().find(|p| p.id == id)?.target()?.to_owned();
+    cached(&env.state, &target)?["plan"].as_str().map(str::to_owned)
+}
+
 fn percent(v: &Value) -> Option<f64> {
     v.as_f64().filter(|n| (0.0..=100.0).contains(n))
 }

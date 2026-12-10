@@ -1347,14 +1347,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "cortex-paseo-tools"
+name = "cortex-owner-tools"
 version = "1.0.6"
 dependencies = [
  "cortex-acp",
  "cortex-core",
  "libc",
  "regex",
- "rusqlite",
  "serde_json",
  "sha2 0.10.9",
  "workspace-protocol",

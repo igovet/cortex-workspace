@@ -1,6 +1,6 @@
 /**
  * How a tool call reads to a person. An engine names its calls `mcp.cortex.project_read` or `mcp__cortex__read_skill`;
- * the screen says "Read" or "Read skill", the same words the Paseo plugin uses. Bookkeeping that is not work, such as
+ * the screen says "Read" or "Read skill", the same words the reference chat uses. Bookkeeping that is not work, such as
  * context-window updates or thinking, is left out of the activity. Nothing is deleted: this is presentation only.
  */
 import type { CommandOutputRef } from "@cortex/workspace-domain";
@@ -98,7 +98,7 @@ export function editDiff(d: Pick<DisplayStep, "oldText" | "newText">): EditDiff 
 export const isProjectRoot = (path?: string) => path !== undefined && /^\.?\/?$/.test(path.trim());
 export const PROJECT_ROOT = "project root";
 
-/** The kinds and icons of the Paseo plugin's rows (workspace-domain/worker-panel-groups.ts): eye for reads, pencil for edits, a terminal for commands. */
+/** The kinds and icons of the reference chat's rows (workspace-domain/worker-panel-groups.ts): eye for reads, pencil for edits, a terminal for commands. */
 export type StepKind = "read" | "edit" | "shell" | "search" | "other";
 type PresentedEvent = Parameters<typeof nativeRow>[0];
 export type StepView = { kind: StepKind; icon: string; label: string; target: string; detail: DisplayStep | null; event?: PresentedEvent; source?: string };
@@ -145,7 +145,7 @@ export function viewOfText(text: string): StepView {
 }
 export const stepLabel = (s: DisplayStep) => viewOfDetail(s).label;
 
-/** Paseo's overview line (summarizeToolRun), word for word: "Edited 28 files, ran 35 commands, read 53 files, and used 1 other tool". */
+/** the reference chat's overview line (summarizeToolRun), word for word: "Edited 28 files, ran 35 commands, read 53 files, and used 1 other tool". */
 export function summarizeSteps(steps: readonly StepView[]): string {
   const other = steps.filter(s => !isBatch(s.detail?.title ?? s.source ?? s.label));
   const batches = steps.length - other.length;
@@ -168,6 +168,22 @@ export const tookText = (ms: number) => {
   if (!Number.isFinite(ms) || ms < 1000) return "";
   const seconds = Math.floor(ms / 1000), minutes = Math.floor(seconds / 60);
   return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+};
+
+/** A pause between two recorded steps this long is a wait (an owner decision, a stopped task), not work. */
+export const IDLE_GAP_MS = 5 * 60_000;
+/** Active time of a run of steps: the sum of the gaps between consecutive steps, leaving out any gap of IDLE_GAP_MS or more. */
+export const activeMs = (times: readonly number[]) => {
+  let total = 0;
+  for (let i = 1; i < times.length; i++) { const gap = times[i] - times[i - 1]; if (Number.isFinite(gap) && gap > 0 && gap < IDLE_GAP_MS) total += gap; }
+  return total;
+};
+/** What a fold says it took: the active time, with the wall interval named as such only when waits made it longer. */
+export const activeTookText = (times: readonly number[]) => {
+  if (times.length < 2) return "";
+  const active = tookText(activeMs(times)), wall = times[times.length - 1] - times[0];
+  const over = wall - activeMs(times) >= 60_000 ? tookText(wall) : "";
+  return active && over ? `${active} (over ${over})` : active || (over ? `over ${over}` : "");
 };
 
 type Step = { sequence: number; text: string; kind: string; at: number | null; error?: boolean; args?: string; output?: string; code?: string; diff?: unknown; toolCallRef?: string; command?: { state: string; tail?: string } | null };
@@ -215,7 +231,7 @@ export const isHiddenActivity = (a: Pick<Step, "text" | "code" | "args">, showPl
   let known = hidden.get(a);
   if (known === undefined) {
     const detail = displayStep(a.args) ?? displayStep(a.text);
-    // Paseo also judges the call's kind: thinking and context figures arrive as untitled steps of those kinds.
+    // The reference also judges the call's kind: thinking and context figures arrive as untitled steps of those kinds.
     const parts = [a.text, a.code, detail?.title, detail?.kind].filter((t): t is string => !!t);
     known = parts.some(isHiddenStep) ? "status" : parts.some(isPlumbingStep) ? "plumbing" : "shown";
     hidden.set(a, known);
@@ -250,7 +266,7 @@ function callRow<A extends Step>(first: A, latest: A): A {
   if (!row) byLatest.set(latest, row = { ...latest, sequence: first.sequence, at: first.at });
   return row;
 }
-/** One call is one row: its updates keep the first update's place and read as the newest, as in Paseo's groupWorkerEvents. */
+/** One call is one row: its updates keep the first update's place and read as the newest, as in the reference chat's groupWorkerEvents. */
 export function oneRowPerCall<A extends Step>(list: readonly A[]): A[] {
   const places = new Map<string, number>(), firsts = new Map<string, A>(), out: A[] = [];
   for (const a of list) {
@@ -263,7 +279,7 @@ export function oneRowPerCall<A extends Step>(list: readonly A[]): A[] {
 }
 
 /**
- * Runs of tool steps become one block, as in Paseo's chat; every note, message and divider stays between them.
+ * Runs of tool steps become one block, as in the reference chat's chat; every note, message and divider stays between them.
  * `runIds` remembers which block each step belongs to, so a block keeps its identity when its first steps roll out of
  * the bounded live window or older steps load above it. Without it a growing block would be a new block on every update.
  * `previous` is the last result: an entry that would say the same again is that object, built no second time, so a streamed
@@ -285,8 +301,8 @@ export function feedOf<A extends Step>(list: readonly A[], runIds?: Map<number, 
     const key = runKey(), old = previous?.get(key);
     // The block's views, text and state follow from its steps alone.
     if (old && "run" in old && old.run.items.length === run.length && old.run.items.every((a, i) => a === run[i])) { out.push(old); run = []; return; }
-    const views = run.map(viewOfActivity), first = run[0].at, last = run.at(-1)!.at;
-    const took = first === null || last === null ? "" : tookText(last - first);
+    const views = run.map(viewOfActivity), times = run.map(a => a.at).filter((at): at is number => at !== null);
+    const took = activeTookText(times);
     out.push({ key, run: { items: run, views, text: workedText(took, views, run.filter(stepFailed).length),
       loading: run.some(a => a.command?.state === "running" || ["in_progress", "pending"].includes(displayStep(a.args)?.status ?? "")) } });
     run = [];

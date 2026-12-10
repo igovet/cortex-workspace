@@ -2,7 +2,6 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
-
 Scope: crash/uncertain-outcome handling without duplicate mutation, hidden
 paid work, accidental rollback, or cleanup of user resources. It covers the
 permission bridge and binding registry, capacity, delivery ledger, questions and steering, process identity and recovery, isolated workspaces, and the route-profile fallback denylist.
@@ -448,36 +447,7 @@ Failures are classified into access, owner decision, external outage and technic
 
 ## 3. Cancellation (`session/cancel`)
 
-`session/cancel` interrupts the current turn, revokes current worker channels,
-terminates owned sessions and persists RECOVERING (paused: the next message
-continues the task; `/cortex-stop` closes it). When it pauses a non-terminal
-task, the turn ends with a localized `turn_paused` line saying so, plus
-`turn_paused_unknown_actions` with the number of worker actions this stop cut
-off mid-way (open receipts whose channel the stop revoked). It is distinct from a queued
-Paseo steer, which uses a concurrent configuration request and does not call
-`session/cancel`. On a Paseo session, a `session/cancel` followed by a
-`session/prompt` on the same session is steering rather than Stop: the cancelled
-coordinator turn ends at once, running workers continue (their cards stay running;
-see [worker cards across steering](../steering-and-questions/index.md#worker-cards-across-steering)),
-and the prompt is applied as steering. A lone cancel pauses the task only after a 5-second grace window with no
-following prompt (`DEFAULT_HOST_CANCEL_GRACE_SECONDS`); other clients pause at once. A deferred
-pause cannot write its `turn_paused` line into the cancelled turn, so the runtime shows a
-`turn_paused_earlier` notice, with the cut-off action count, at the start of the next turn. If the
-deferred pause itself fails, a `host_cancel_pause_failed` progress event records it, because the
-task may still be running. A prompt that answers a question on the held session also resolves the
-hold as steering.
-The cancellation path records `TURN_INTERRUPTED`, not
-`USER_STEERING`; `turn_interrupted` classifies as `cancellation` even when
-an adapter prefixes it with `engine_error`, and a cancelled worker never
-enters fallback routing. A worker whose engine open was still queued, or still
-starting, when its node was cancelled ends with `attempt` or `channel_revoked`.
-That worker gets only its `assignment_cancelled` event, never an
-`assignment_failed` as well. Its runtime node is durably `cancelled` first. A
-later user
-prompt can resume planning from durable state. That RECOVERING pass cancels
-only the assignments that were live at the stop (reason `replanning`); the work graph keeps an
-attempt that is already failed with its first reason and records no
-`work_attempt_sync_failed` for the repeat. It does not cancel unrelated tasks.
+`session/cancel` interrupts the current turn, revokes current worker channels, terminates owned sessions and persists RECOVERING (paused: the next message continues the task; `/cortex-stop` closes it). When it pauses a non-terminal task, the turn ends with a localized `turn_paused` line saying so, plus `turn_paused_unknown_actions` with the number of worker actions this stop cut off mid-way (open receipts whose channel the stop revoked). A lone cancel pauses the task only after a 5-second grace window with no following prompt (`DEFAULT_HOST_CANCEL_GRACE_SECONDS`); other clients pause at once. A deferred pause cannot write its `turn_paused` line into the cancelled turn, so the runtime shows a `turn_paused_earlier` notice, with the cut-off action count, at the start of the next turn. If the deferred pause itself fails, a `host_cancel_pause_failed` progress event records it, because the task may still be running. A prompt that answers a question on the held session also resolves the hold as steering. The cancellation path records `TURN_INTERRUPTED`, not `USER_STEERING`; `turn_interrupted` classifies as `cancellation` even when an adapter prefixes it with `engine_error`, and a cancelled worker never enters fallback routing. A worker whose engine open was still queued, or still starting, when its node was cancelled ends with `attempt` or `channel_revoked`. That worker gets only its `assignment_cancelled` event, never an `assignment_failed` as well. Its runtime node is durably `cancelled` first. A later user prompt can resume planning from durable state. That RECOVERING pass cancels only the assignments that were live at the stop (reason `replanning`); the work graph keeps an attempt that is already failed with its first reason and records no `work_attempt_sync_failed` for the repeat. It does not cancel unrelated tasks.
 
 `/cortex-stop` permanently marks the task CANCELLED before cleanup. It closes
 pending questions, fences late publications and cancels capacity-queued opens.
@@ -570,21 +540,9 @@ previous attempt), and the lost-worker retries then continue on the strategy
 ladder. Direct `SessionDriver::prompt` callers outside the
 runtime's turn loop still see a `refusal` stop reason as an ordinary reply.
 
-
 ### Stopping one worker command
 
-Stopping a brokered gateway command is distinct from task or assignment
-cancellation. A user-originated `/cortex-kill` input, Paseo command-stop control,
-or owner-local CLI request targets one exact command reference and requires a
-reason. Cortex stores the request and the runner terminates that command's
-process group. The worker receives a structured `stopped_by_user` outcome and
-the reason, while the assignment remains active; the worker is instructed to
-continue without rerunning the same command unchanged. The command activity is a
-failure (not a successful command or a cancelled worker). A durable request
-acknowledgement is not proof of termination: confirmed termination is recorded
-only after kill and wait, while a command that exited first is recorded as a
-missed stop. An unresolved started-command record after a runtime crash is not
-proof that its operating-system process is still alive.
+Stopping a brokered gateway command is distinct from task or assignment cancellation. Cortex stores the request and the runner terminates that command's process group. The worker receives a structured `stopped_by_user` outcome and the reason, while the assignment remains active; the worker is instructed to continue without rerunning the same command unchanged. The command activity is a failure (not a successful command or a cancelled worker). A durable request acknowledgement is not proof of termination: confirmed termination is recorded only after kill and wait, while a command that exited first is recorded as a missed stop. An unresolved started-command record after a runtime crash is not proof that its operating-system process is still alive.
 
 ### Close and Continue on a task with an unknown outcome
 
@@ -646,13 +604,75 @@ ending, and the rule not to rerun a command listed as completed. A second
 interruption keeps the earlier attempts' commands. A quality failure (a refused
 result, a degenerate turn) carries no checkpoint.
 
-The checkpoint is a new session with a runtime-built brief. It is not a provider
-session resume. Bundled `codex-acp` 2.6.0 and `claude-agent-acp` 0.107.0 advertise
-`loadSession`, but the native client does not call `session/load`, because the
-provider's saved transcript is not part of Cortex's recorded state and a replayed
-session would repeat the very commands the checkpoint records. Required reports
-must be read again by the replacement attempt; the result check binds reads to one
-attempt.
+When the engine supports it, the replacement also continues the predecessor's
+engine session instead of starting a new one (see
+[Continuing an engine session](#continuing-an-engine-session)); the checkpoint stays
+the brief the continuation receives. Otherwise the checkpoint is a new session with
+a runtime-built brief. Required reports must be read again by the replacement
+attempt; the result check binds reads to one attempt.
+
+### Continuing an engine session
+
+A worker's context is most of its cost, so an execution attempt continues the saved
+engine session (`session/load` on a new engine process) when its work continues,
+instead of re-reading everything in a fresh one. Nothing is kept alive: the process
+of the earlier attempt ends as before, and the engine reloads the session it saved.
+
+**Capability.** The client sends `session/load` only when that engine process's
+own `initialize` reply advertised `agentCapabilities.loadSession: true`. Bundled
+`codex-acp` 2.6.0 and `claude-agent-acp` 0.107.0 advertise it (their adapters take
+`sessionId`, `cwd` and `mcpServers`, and reply after replaying the history);
+OpenCode is not assumed. An absent or false value means a fresh session; no engine
+is hard-coded.
+
+**What is recorded.** `NATIVE_SESSION_CONFIGURED` carries the engine session id,
+engine, model, parameters, the working directory and checkout the session was
+created in, the worker profile, whether it was read-only, the assignment and a
+digest of its instructions.
+
+**When a session is continued.** Only for an execution worker, in these cases, each
+only when the saved session's engine, model, parameters, directory and checkout,
+profile, access class and instructions digest all equal the new attempt's, and the
+predecessor's channel is revoked:
+
+- `retry_checkpoint`: the node is retried after an infrastructure interruption, in
+  its kept copy; the `recovery_checkpoint` is the continuation prompt;
+- `review_repair`: the node is re-executed after its own independent review asked
+  for changes; the findings in `node_review_repair` are the continuation prompt;
+- `same_role_node`: the next node of the same plan revision overlaps the paths of a
+  node whose session just completed, and the session's last reported turn total is
+  at most 120,000 tokens (an unreported size is not assumed small).
+
+The brief of a continued session adds `session_continuation`, saying that earlier
+turns are history only and that its tools and channel are new. A quality failure
+(refused result, degenerate turn) never continues a session.
+
+**One holder.** `NATIVE_SESSION_RESUME_CLAIMED` is written in the transaction that
+decides the continuation, once per saved session and holder: two attempts never load
+the same session, and an attempt that claimed one and failed does not offer it again.
+
+**Replay never acts.** The engine replays the saved history as `session/update`
+notifications ahead of its reply. The reader counts and drops them: they do not
+reach the event stream, no permission request made during the load reaches the
+policy (it is answered cancelled) and no command or tool call is made or re-run.
+Recorded command outcomes stay authoritative. The new attempt has a new channel,
+broker and relays supplied in the load request; the earlier channel is revoked, so
+nothing in the replayed history can act.
+
+**Fallback.** An unsupported capability, a changed route, a changed checkout, a
+refused load or an unsuitable session starts a fresh session with the checkpoint.
+A refused load (a JSON-RPC error reply) starts the fresh session in the same engine
+process; a load that fails any other way (timeout, transport loss) is an ordinary
+start failure and the start is not retried on the loaded session.
+
+**Measurement.** `NATIVE_SESSION_PATH` records, for each execution attempt, `path`
+(`resumed` or `fresh`), `reason` (`resumed`, `no_candidate`, `load_unsupported`,
+`route_changed`, `checkout_changed`, `role_changed`, `instructions_changed`,
+`load_refused`, `quality_failure`, `session_already_continued`, `context_too_large`,
+`context_unknown`, `predecessor_channel_active`, `no_saved_session`,
+`startup_retry`), the `kind` and `from_assignment` when resumed, whether the engine
+advertised `loadSession`, and the counts of replayed updates and requests
+(`replay_executed` is always 0).
 
 A service stop records the checkpoint of each running worker after the workers have
 ended and before the store closes (`ASSIGNMENT_CHECKPOINT_RECORDED` with
@@ -822,7 +842,6 @@ that changes its idempotency identity and creates an orphan worker. Such a
 request records `recovery_worker_lost`; the coordinator can issue a fresh
 explicit delegation.
 
-
 ## 5. Reload recovery limits
 
-A plugin disconnect is transport state, not task completion or failure. `host_disconnected` preserves the exact identities that exist, runtime package version, available-history status and any open gateway receipts; recovery consults the persisted task state after restart. An action with an open receipt remains unknown and is not automatically repeated. Paseo renders interrupted worker state through the title suffix because the installed ACP bridge drops `_meta` from `tool_call_update`. Until reload recovery is qualified for the deployed version, apply plugin updates between active tasks. A host `SIGKILL` without `SIGTERM` still bypasses disconnect recording; a later reader then identifies the interrupted worker from its provably gone owning process instead, which needs a readable `/proc` (an unreadable identity leaves the worker's status unchanged). Native engine actions lack the retained gateway receipt that permits exact outcome reconciliation.
+A plugin disconnect is transport state, not task completion or failure. `host_disconnected` preserves the exact identities that exist, runtime package version, available-history status and any open gateway receipts; recovery consults the persisted task state after restart. An action with an open receipt remains unknown and is not automatically repeated. Until reload recovery is qualified for the deployed version, apply plugin updates between active tasks. A host `SIGKILL` without `SIGTERM` still bypasses disconnect recording; a later reader then identifies the interrupted worker from its provably gone owning process instead, which needs a readable `/proc` (an unreadable identity leaves the worker's status unchanged). Native engine actions lack the retained gateway receipt that permits exact outcome reconciliation.

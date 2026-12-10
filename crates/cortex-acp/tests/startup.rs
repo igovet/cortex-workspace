@@ -24,7 +24,7 @@ impl Fixture {
         }
         Self(root)
     }
-    fn run(&self, efforts: bool) -> Output {
+    fn run(&self) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_cortex-acp"));
         cmd.env_clear()
             .env("HOME", self.0.join("home"))
@@ -34,9 +34,6 @@ impl Fixture {
             .env("CORTEX_ENGINE_UPDATE", "off")
             .env("CORTEX_ENGINE_FOLLOW", "off")
             .env("CORTEX_ACP_RUNTIME_ROOT", self.0.join("payload"));
-        if efforts {
-            cmd.env("CORTEX_MODEL_EFFORTS", "1");
-        }
         cmd.current_dir(&self.0).output().unwrap()
     }
 }
@@ -46,7 +43,7 @@ impl Drop for Fixture {
     }
 }
 #[test]
-fn pinned_refusal_is_stderr_only_and_efforts_bypasses_startup_like_python() {
+fn pinned_refusal_is_stderr_only_and_refusal_leaves_no_config() {
     let f = Fixture::new();
     fs::write(
         f.0.join("payload/pinned-dependencies.json"),
@@ -56,20 +53,13 @@ fn pinned_refusal_is_stderr_only_and_efforts_bypasses_startup_like_python() {
         .to_string(),
     )
     .unwrap();
-    let output = f.run(false);
+    let output = f.run();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.starts_with(
         "cortex_acp: pinned dependency portable_contract_version mismatch: pinned 99 "
     ));
-    assert!(!f.0.join("home/config").exists());
-    let output = f.run(true);
-    assert!(output.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-        json!({})
-    );
     assert!(!f.0.join("home/config").exists());
 }
 #[test]
@@ -80,7 +70,7 @@ fn defaults_are_private_absent_only_and_stable_on_restart() {
         f.0.join("payload/pinned-dependencies.json"),
     )
     .unwrap();
-    let output = f.run(false);
+    let output = f.run();
     assert!(output.status.success(), "{:?}", output.stderr);
     assert!(output.stdout.is_empty());
     let base = f.0.join("home/config");
@@ -126,12 +116,12 @@ fn defaults_are_private_absent_only_and_stable_on_restart() {
         json!("high");
     let custom = serde_json::to_vec(&routing).unwrap();
     fs::write(&routing_path, &custom).unwrap();
-    assert!(f.run(false).status.success());
+    assert!(f.run().status.success());
     assert!(!profile_path.exists());
     assert_eq!(fs::read(&routing_path).unwrap(), custom);
     assert_eq!(fs::read(&auxiliary_path).unwrap(), b"{}\n");
 
     fs::write(&path, b"owner-invalid-json\n").unwrap();
-    assert!(f.run(false).status.success());
+    assert!(f.run().status.success());
     assert_eq!(fs::read(path).unwrap(), b"owner-invalid-json\n");
 }

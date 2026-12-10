@@ -183,7 +183,38 @@ pub(super) fn ensure_ignore(folder: &Path) -> Result<()> {
 // explicit: a shape the retained provider alone could answer refuses here.
 
 pub(super) fn management_profile(config: &crate::Config, p: &Value) -> Result<Value> {
+    if p["verb"] == "delete" {
+        if let Some(name) = p["name"].as_str() {
+            let users = projects_using_profile(&config.state_dir, name);
+            if !users.is_empty() {
+                return Err(refuse(
+                    "profile_in_use",
+                    format!(
+                        "The profile is the default profile of {}. Choose another profile there first.",
+                        users.join(", ")
+                    ),
+                )
+                .with(json!({"projects": users})));
+            }
+        }
+    }
     profiles::action(config, p)
+}
+/// The ids of the projects whose own default profile is `name` (sorted).
+fn projects_using_profile(state: &Path, name: &str) -> Vec<String> {
+    let mut users: Vec<String> = std::fs::read_dir(state.join("product"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name().into_string().ok()?;
+            let id = file.strip_suffix(".json")?.to_owned();
+            let saved: Value = serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+            (saved["profile"] == name).then_some(id)
+        })
+        .collect();
+    users.sort();
+    users
 }
 pub(super) fn management_connection(config: &crate::Config, p: &Value) -> Result<Value> {
     update(config, p, &cortex_core::now(), write::replace)

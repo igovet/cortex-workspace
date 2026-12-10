@@ -1606,8 +1606,21 @@ mod required_read_tests {
         std::fs::write(&path, b"changed").unwrap();
         assert!(unread(&store, &section, &section_identity).is_some());
         std::fs::write(&path, original).unwrap();
+        // Dispatch delivers the required reads up front on a fresh attempt: nothing is
+        // left unread there, without any refusal round.
         store.write(|db| {
             channels::revoke_tx(db, &section.channel_id)?;
+            db.execute("UPDATE runtime_nodes SET assignment_ref='dispatched' WHERE task_id='t' AND node_id='section'", [])?;
+            Ok(())
+        }).unwrap();
+        let (dispatched, dispatched_identity) = issue(&store, "dispatched");
+        assert!(unread(&store, &dispatched, &dispatched_identity).is_some());
+        let at_dispatch = crate::native_review_delivery::at_dispatch(&store, &dispatched, &dispatched_identity)
+            .expect("required reports are delivered at dispatch");
+        assert_eq!(at_dispatch["delivered_as_read"], true);
+        assert!(unread(&store, &dispatched, &dispatched_identity).is_none());
+        store.write(|db| {
+            channels::revoke_tx(db, &dispatched.channel_id)?;
             db.execute("UPDATE runtime_nodes SET assignment_ref='replacement' WHERE task_id='t' AND node_id='section'", [])?;
             Ok(())
         }).unwrap();

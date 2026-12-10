@@ -676,7 +676,7 @@ fn paid_command(value: &Value) -> bool {
     value.as_array().is_some_and(|a| {
         a.windows(2).any(|pair| {
             pair[0].as_str().and_then(|path| path.rsplit('/').next())
-                == Some("cortex-paseo-tools.sh")
+                == Some("cortex-owner-tools.sh")
                 && matches!(pair[1].as_str(), Some("probe-codex" | "probe-claude"))
         }) || a.iter().filter_map(Value::as_str).any(|w| {
             w.contains("cortex_codex_probe.py")

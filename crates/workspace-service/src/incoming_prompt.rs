@@ -59,20 +59,7 @@ fn percent_decode(raw: &str) -> Option<String> {
     }
     String::from_utf8(out).ok()
 }
-fn upload_root() -> Option<PathBuf> {
-    let value = std::env::var_os("PASEO_HOME")?;
-    let path = PathBuf::from(value);
-    let path = if let Ok(s) = path.strip_prefix("~") {
-        PathBuf::from(std::env::var_os("HOME")?).join(s)
-    } else {
-        path
-    };
-    if !path.is_absolute() {
-        return None;
-    }
-    Some(path.canonicalize().ok()?.join("uploads"))
-}
-fn resource(b: &mut Block, root: &Path, total: &mut usize, upload: Option<&Path>) {
+fn resource(b: &mut Block, root: &Path, total: &mut usize) {
     let Some(uri) = b.uri.clone() else {
         unavailable(b, "inaccessible", "missing_uri");
         return;
@@ -104,21 +91,7 @@ fn resource(b: &mut Block, root: &Path, total: &mut usize, upload: Option<&Path>
         unavailable(b, "inaccessible", "non_absolute_file_uri");
         return;
     }
-    let uploads = upload.filter(|p| raw.starts_with(p)).map(Path::to_owned);
-    let allowed = uploads.as_deref().unwrap_or(root);
-    if let Some(uploads) = &uploads {
-        match (uploads.canonicalize(), raw.canonicalize()) {
-            (Ok(u), Ok(p)) if u == *uploads && p.starts_with(uploads) => {}
-            (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => {
-                unavailable(b, "inaccessible", "missing_upload");
-                return;
-            }
-            _ => {
-                unavailable(b, "inaccessible", "symlink_escape");
-                return;
-            }
-        }
-    }
+    let allowed = root;
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -149,25 +122,12 @@ fn resource(b: &mut Block, root: &Path, total: &mut usize, upload: Option<&Path>
         }
     };
     if !real.starts_with(allowed) {
-        unavailable(
-            b,
-            if uploads.is_some() {
-                "inaccessible"
-            } else {
-                "reference_only"
-            },
-            if uploads.is_some() {
-                "symlink_escape"
-            } else {
-                "outside_allowed_attachment_roots"
-            },
-        );
+        unavailable(b, "reference_only", "outside_allowed_attachment_roots");
         return;
     }
     // The string filter cannot see a link inside the project that points at private
     // state; judge the resolved path too, with the same refusal.
-    if uploads.is_none()
-        && real.strip_prefix(allowed).is_ok_and(|rel| {
+    if real.strip_prefix(allowed).is_ok_and(|rel| {
             rel.components()
                 .any(|c| PRIVATE_COMPONENTS.iter().any(|p| c.as_os_str() == *p))
         })
@@ -225,17 +185,10 @@ pub(crate) fn observe_reference(root: &Path, uri: &str) -> (String, Option<Strin
         reason: None,
         body: None,
     };
-    resource(&mut block, root, &mut 0, upload_root().as_deref());
+    resource(&mut block, root, &mut 0);
     (block.availability, block.reason)
 }
 pub fn capture(root: &Path, blocks: &Value) -> io::Result<(String, Capture)> {
-    capture_with_upload(root, blocks, upload_root().as_deref())
-}
-fn capture_with_upload(
-    root: &Path,
-    blocks: &Value,
-    upload: Option<&Path>,
-) -> io::Result<(String, Capture)> {
     let blocks = blocks
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= 256)
@@ -313,7 +266,7 @@ fn capture_with_upload(
                     &format!("[image: {}]", block.mime.as_deref().unwrap()),
                 );
             }
-            "resource_link" => resource(&mut block, root, &mut total, upload),
+            "resource_link" => resource(&mut block, root, &mut total),
             "resource" => {
                 let r = &value["resource"];
                 block.mime = field(r, "mimeType");
@@ -382,7 +335,7 @@ mod tests {
         std::os::unix::fs::symlink("file", scope.join("link")).unwrap();
         std::fs::hard_link(scope.join("file"), scope.join("hard")).unwrap();
         let uri = |name: &str| format!("file://{}", scope.join(name).display());
-        let (_, capture) = capture_with_upload(
+        let (_, capture) = capture(
             &scope,
             &json!([
                 {"type":"resource_link","uri":uri("link")},
@@ -391,7 +344,6 @@ mod tests {
                 {"type":"resource_link","uri":"file:relative"},
                 {"type":"resource_link","uri":format!("file://{}",root.join("outside").display())}
             ]),
-            None,
         )
         .unwrap();
         assert_eq!(
@@ -409,10 +361,9 @@ mod tests {
             ]
         );
         let data = STANDARD.encode(vec![0u8; MAX_BYTES + 1]);
-        assert!(super::capture_with_upload(
+        assert!(super::capture(
             &root,
             &json!([{"type":"image","mimeType":"image/png","data":data}]),
-            None
         )
         .err()
         .unwrap()
@@ -420,11 +371,10 @@ mod tests {
         .contains("block_exceeds_10mib_cap"));
         let body = vec![0u8; MAX_BYTES / 2 + 1];
         let data = STANDARD.encode(body);
-        assert!(super::capture_with_upload(
+        assert!(super::capture(
             &root,
             &json!([{"type":"image","mimeType":"image/png","data":data},
             {"type":"image","mimeType":"image/png","data":data}]),
-            None
         )
         .err()
         .unwrap()
@@ -441,7 +391,7 @@ mod tests {
         std::fs::write(root.join(".git/config"), "c").unwrap();
         std::fs::write(root.join("ok.txt"), "ok").unwrap();
         let uri = |n: &str| format!("file://{}", root.join(n).display());
-        let (text, capture) = capture_with_upload(
+        let (text, capture) = capture(
             &root,
             &json!([
                 {"type":"text","text":"look"},
@@ -453,7 +403,6 @@ mod tests {
                 {"type":"image","mimeType":"image/bmp","data":"Qk0="},
                 {"type":"image","mimeType":"image/png","data":"YWJj"}
             ]),
-            None,
         )
         .unwrap();
         let reasons: Vec<_> = capture
@@ -507,13 +456,12 @@ mod tests {
         std::os::unix::fs::symlink(".cortex", root.join("link")).unwrap();
         std::os::unix::fs::symlink(".git", root.join("glink")).unwrap();
         let uri = |n: &str| format!("file://{}", root.join(n).display());
-        let (text, capture) = capture_with_upload(
+        let (text, capture) = capture(
             &root,
             &json!([
                 {"type":"resource_link","name":"a","uri":uri("link/secret")},
                 {"type":"resource_link","name":"b","uri":uri("glink/config")}
             ]),
-            None,
         )
         .unwrap();
         for b in &capture.blocks {

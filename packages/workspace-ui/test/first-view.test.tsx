@@ -43,7 +43,7 @@ function machine(count = 1, options: { open?: boolean; beforeQuestion?: string }
     "native.board": async () => { await holds.board; return envelope({ type: "board", value: { items: tasks, nextCursor: null, highWatermark: "3" } }); },
     "native.query": async raw => {
       const { operation, payload } = raw as { operation: string; payload: { target: string; cursor: string | null } };
-      if (operation === "history.earlier") {
+      if ((operation === "history.earlier" || operation === "history.tail")) {
         historyCalls.push(payload.target);
         await holds.byTask?.[payload.target];
         await holds.history;
@@ -260,7 +260,7 @@ it("does not reveal a cached-board conversation or combine mismatched native rev
   expect(feed()?.textContent).not.toContain("Which branch");
   history.release();
   // The first returned decision revision is not the transcript revision. Wait for a restarted history read.
-  await vi.waitFor(() => expect(svc.s.calls.filter(c => c.operation === "native.query" && (c.message as { operation: string }).operation === "history.earlier").length).toBeGreaterThanOrEqual(2));
+  await vi.waitFor(() => expect(svc.s.calls.filter(c => c.operation === "native.query" && (c.message as { operation: string }).operation === "history.tail").length).toBeGreaterThanOrEqual(2));
   expect(feed()?.getAttribute("aria-busy")).toBe("true");
   expect(seen).toEqual([]);
   svc.snapshot.decisions = newer;

@@ -2,7 +2,6 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
-
 > **Current contract:** former built-in name/family/position-based model rules described in historical sections below are removed. Current automatic and coordinator routing requires explicit version-2 owner settings and observed catalog identities. See [settings-only routing](#settings-only-routing).
 
 The additive Rust host now serves the native route menu and plan model-hint
@@ -46,18 +45,9 @@ the version probe must run in the OpenCode network-less namespace sandbox, which
 the Rust host does not provide. This neither completes Settings migration nor
 changes route authorization.
 
-The Paseo Routing editor keeps stored pins, automatic memberships, tiers and
-preferences when a model is switched off. They are configuration, not proof that
-a route is active: disabled references are marked with a warning and cannot be
-used under that file's rules. The pin's enabled-model choices omit denied or
-not-enabled models; re-enabling restores the choice without reconstructing
-preferences. Exact-id text fields remain available for explicit configuration
-repair, with the same disabled warning. Adding policy for a disabled identity
-requires re-enabling it first. Status describes the file being edited; a
-shadowing project or environment file is named separately because routing files
-are never merged. These are Settings-only changes, not dispatch policy changes.
+They are configuration, not proof that a route is active: disabled references are marked with a warning and cannot be used under that file's rules. The pin's enabled-model choices omit denied or not-enabled models; re-enabling restores the choice without reconstructing preferences. Exact-id text fields remain available for explicit configuration repair, with the same disabled warning. Adding policy for a disabled identity requires re-enabling it first. Status describes the file being edited; a shadowing project or environment file is named separately because routing files are never merged. These are Settings-only changes, not dispatch policy changes.
 
-The Paseo Routing editor offers cached per-model observed efforts for pins, floors, caps and ordered effort ladders. Unknown models use a marked global fallback; observed default-only models do not. Stored unsupported values are retained visibly, not rewritten. Conflicting connection observations are unknown. See [settings controls](../../configuration.md#manage-settings-in-paseo); dispatch policy and authorization remain unchanged.
+Unknown models use a marked global fallback; observed default-only models do not. Stored unsupported values are retained visibly, not rewritten. Conflicting connection observations are unknown.
 
 Cortex automatically selects worker engine, model, and effort from the runtime's
 current model catalog, task tier, work kind, routing policy and each engine's
@@ -341,15 +331,7 @@ moved: an effort the model does not support at all is refused
 route offers no effort setting may still coordinate, with no effort to
 constrain.
 
-Settings › Orchestration › **Coordinator models** (right after Defaults)
-edits the list: add a switched-on model, tick its categories, set the lowest
-and highest effort of each, remove it. The Defaults page shows the list under
-Coordinator with a link to it. Settings refuses to save an empty list, a
-model without a category, or an inverted or unknown range, and the runtime
-refuses an invalid file with `invalid_routing_overrides`. A profile stores
-the list with its routing section, so switching profiles switches it. Other
-management clients (the Paseo settings panel) keep `coordinator_models` as a
-key they preserve but do not edit.
+Settings › Orchestration › **Coordinator models** (right after Defaults) edits the list: add a switched-on model, tick its categories, set the lowest and highest effort of each, remove it. The Defaults page shows the list under Coordinator with a link to it. Settings refuses to save an empty list, a model without a category, or an inverted or unknown range, and the runtime refuses an invalid file with `invalid_routing_overrides`. A profile stores the list with its routing section, so switching profiles switches it.
 
 A profile written before the list (no `coordinator_models` key) keeps the
 older rule: once any engine places a model in a worker tier, only an enabled,
@@ -402,7 +384,6 @@ and language. The choice reads the usage
 known when the tasks are created; it does not refresh quota or reserve
 capacity.
 
-
 ### Explicit effort preservation
 
 A covered exact-model request can also select an exact effort in that **same
@@ -444,8 +425,7 @@ The read-only stage preflight now checks execution and reviewer effort against
 policy, refusing `selected_effort_conflicts_with_policy` even when the reviewer
 pin text matches the requested route. It does **not** inspect live engine
 support, grant a user request, configure a coordinator, or prove specialist
-readiness. Check exact native confirmations at each stage; see
-[removed qualification tooling](../../project/dev-environment.md#removed-python-era-qualification-tooling).
+readiness. Check exact native confirmations at each stage.
 
 Critical roles require qualified instruction delivery for the exact engine
 version. Dispatch excludes unregistered Claude versions before engine launch.
@@ -681,26 +661,7 @@ see `cleanup.finish_deletions`). `list_audit_for_task`/
 surface is the natural next consumer — not added here to
 stay within their own scope.
 
-The audited `model` column stays the routing id/alias (`opus[1m]`,
-`default`, `gpt-5.6-luna`, ...) — it is the value pin/deny and every other
-routing decision key on, and it is never replaced. Alongside it,
-`_record_route_audit` calls the new
-`live_adapters._resolve_route_model_name(connection_id, model, environ)`,
-which reads this connection's latest cached catalog snapshot
- and resolves the identical
-real, engine-observed display name `presented_entries`
-would show for a fresh `session/new` (`presented_model_name`:
-the engine's own named `configOptions` entry, `default`'s own resolved
-description, or a deterministically decodable versioned id such as
-`claude-opus-5-5[1m]` → `Opus 5.5 (1M)`). When resolved, it is written into
-the audit's own `detail["model_name"]`; every display reader
-(`_delegation_route_label` for worker cards/ACP
-titles, and Paseo's `worker-history.ts`/`worker-display.ts` for the
-worker detail panel) prefers this resolved name over the bare id and,
-when it is absent (no cached snapshot, no matching entry, or no evidence
-beyond the alias itself), shows the routing id explicitly marked as an
-alias (`opus[1m] (alias)`) rather than presenting it as though it were the
-concrete model. Never a guessed version string.
+The audited `model` column stays the routing id/alias (`opus[1m]`, `default`, `gpt-5.6-luna`, ...) — it is the value pin/deny and every other routing decision key on, and it is never replaced. Alongside it, `_record_route_audit` calls the new `live_adapters._resolve_route_model_name(connection_id, model, environ)`, which reads this connection's latest cached catalog snapshot and resolves the identical real, engine-observed display name `presented_entries` would show for a fresh `session/new` (`presented_model_name`: the engine's own named `configOptions` entry, `default`'s own resolved description, or a deterministically decodable versioned id such as `claude-opus-5-5[1m]` → `Opus 5.5 (1M)`). Never a guessed version string.
 
 On the native runtime (`crates/workspace-service`), a worker's route is
 selected per dispatch and recorded as `NATIVE_ROUTE_SELECTED` before its session
@@ -1489,19 +1450,7 @@ standalone word, so `gpt-6-luna.v2` or `vendor/gpt-6-luna` stay other identities
 audit the owner assigned to Opus once ran on Sol because neither rule existed
 (2026-10-22).
 
-Only recorded current user messages and verbatim user answers authorize routes.
-A terminated host-imported `<chat-history-summary>` is excluded from authorization:
-the installed Paseo formatter joins unescaped multiline entries with a newline,
-so a literal `[User]` inside assistant or tool output cannot be distinguished
-from a real turn. The summary is an attribution barrier: older grants cannot
-survive potentially hidden refusals, and no user revocation is invented from
-ambiguous text. Restate a model request or refusal outside that summary.
-An unterminated literal opening tag is ordinary user text, so it cannot erase
-a subsequent refusal (`auto_route._user_authored`). Emphasis that forbids substitution
-("без замены другой моделью", "without substitution", "no substitutes") is
-stripped before matching; it does not itself turn a bare mention into a request.
-The split subjunctive "что бы" counts like "чтобы". Coordinator `model_reason`
-text never participates in authorization, even if it says the user requires the model.
+Only recorded current user messages and verbatim user answers authorize routes. The summary is an attribution barrier: older grants cannot survive potentially hidden refusals, and no user revocation is invented from ambiguous text. Restate a model request or refusal outside that summary. An unterminated literal opening tag is ordinary user text, so it cannot erase a subsequent refusal (`auto_route._user_authored`). Emphasis that forbids substitution ("без замены другой моделью", "without substitution", "no substitutes") is stripped before matching; it does not itself turn a bare mention into a request. The split subjunctive "что бы" counts like "чтобы". Coordinator `model_reason` text never participates in authorization, even if it says the user requires the model.
 
 A variant suffix is not part of a model's name: without configured `request_names`,
 "opus" names `opus[1m]` (a one-word id without a suffix, such as `haiku`, is matched as
@@ -2209,7 +2158,6 @@ supersede the historical family recognition examples above.
 
 The public policy/model-settings-default.json is validated install-only data. Fresh installation creates only missing owner settings without replacement. Existing settings/profiles require explicit preview/apply migration against exact checked revisions and profile-specific candidate data; see [model-policy migration](../../project/packaging.md#model-policy-installation-and-explicit-migration). Unknown or ambiguous portable coordinator bindings remain unavailable diagnostics; no substitute account or route is selected.
 
-
 ### Settings-only quota applicability
 
 Model-window associations are optional `quota_windows` settings, never a built-in family/version substring table. Exact per-engine labels map to `models: null` (shared), exact model lists, or an explicit empty exclusion list; duplicate labels are refused. Unmapped windows conservatively apply to every model, including exhausted windows; no numeric evidence remains unknown rather than zero. The same effective first-existing routing file governs route menus, automatic selection and failure reset lookup. Invalid reset policy cannot erase a genuine engine refusal: availability retains its bounded default expiry. Provider time/cache/authentication algorithms are unchanged; ranking compares plan usage whenever every candidate's usage is known. See [exact field, diagnostics and migration semantics](../../configuration.md#exact-quota-window-associations). The route menu includes `quota_window_policy` with effective rules and its conservative-unmapped decision, while raw status remains provider evidence.
@@ -2262,3 +2210,59 @@ refuses admission rather than ignoring a limit. The process-wide counts are in
 memory: a service restart starts empty and engine sessions of a previous process
 are not counted. Wire 1.29 adds the optional `maxSlots` and `rpm` fields to the
 availability rule.
+
+### Automatic limits
+
+The owner does not have to type the limits. The effective value of each field is
+the manual `maxSlots`/`rpm` when set, else the value the service found out, else
+unlimited; an empty field means automatic. Settings states which source applies
+for each limited provider: `manual`, `auto: 20 from plan Go`, or
+`auto: 6 learned from rate-limit errors`.
+
+- **Plan tier.** OpenKodo's usage response carries the account's plan name in
+  `plan`. The usage reader keeps the last name it saw and the service maps it to the
+  concurrent-request limit OpenKodo publishes: Lite 5, Go 20, Pro 40, Max 200
+  (`PLAN_TIERS` in `crates/workspace-service/src/native_slots/auto.rs`, source
+  `https://openkodo.ai/pricing`, read 2026-12-10). An unknown or absent plan maps to
+  nothing. OpenKodo publishes no requests-per-minute figure, so none is derived.
+- **Learned ceiling.** The engines hide HTTP headers behind ACP, so response headers
+  and bare 429 codes are not observable. What is observable is the engine's typed
+  rate-limit refusal (Codex `rateLimitExceeded`, Claude `rate_limit`); quota
+  refusals are not rate signals. On one, the provider's concurrency ceiling drops to
+  the sessions then open (two or more), or its per-minute ceiling to the requests of
+  the last minute (a single session). Refusals within 30 seconds are one burst. A
+  ceiling regains one slot every five minutes (one request per minute every minute)
+  and is forgotten after 24 hours without a signal; with a plan tier the lower of
+  the two applies. Ceilings persist per provider in `learned-limits.json` of the
+  service's state folder and survive a restart; a damaged file only forgets them.
+  OpenCode providers other than a plan-tier provider learn nothing, because the
+  OpenCode adapter's rate-limit errors are not typed and are never inferred from
+  prose.
+
+Providers with no plan and no signal stay unlimited. Session and request counts of
+every provider are kept even while unlimited, so a learned ceiling is measured from
+real use.
+
+## Auto configuration
+
+The machine-level [settings assistant](../settings-assistant/index.md) picks its own model with this section's coordinator
+selection (`RouteResolver::assistant_route`): the owner's goal maps to a strategy (minimal spend: `fast`, balance:
+`balanced`, quality first: `quality`) and a declared complexity, on the machine's routing alone. It then writes
+`routing`, `model_availability`, `auxiliary_models` and `user_defaults` through the same save path as Settings.
+
+## Settings profiles per project, sprint and task
+
+A saved profile (Settings > Orchestration > Profiles) stores the routing, defaults and session-limit sections of the owner settings. The **global default profile is the machine's active profile**: activating it writes its sections into the owner files, so work that names no profile simply reads those files. A task may instead run under another profile.
+
+**Resolution, first match wins:** the task's own profile, the sprint's profile (a sprint hands its profile to every task created from it, and a task may still pick its own), the project's profile, then the global default. A project stores either "same as the global default" (no profile, the default) or an explicit profile id (Project settings > Settings profile, or Profiles > Project defaults). Changing the global default therefore moves exactly the projects that follow it; a project on an explicit profile is unaffected.
+
+**Snapshot, not live-follow.** When a task or sprint is saved with a profile (its own pick, its sprint's, or its project's explicit one) the service pins it: the profile's routing, `defaults` map and per-connection session limits are copied into `<config>/cortex/profile-snapshots/<sha256>.json` (private, content-addressed) and the task keeps `settings.profile = {id, digest}`. Later edits of the profile never change a task that has started, and the snapshot survives deleting the profile. **Re-apply profile** (task or sprint) pins the profile's current content again; for a running task it takes effect from the next use. A task that follows the project's global default is not pinned: it reads the machine files, like every task before this feature. A reference without a digest, or whose snapshot is missing or altered, is refused (`task_profile_unpinned`, `task_profile_snapshot_missing`, `task_profile_snapshot_invalid`); it never falls back to the live profile.
+
+**What a task's profile controls.** Every route decision for the task reads its snapshot instead of the machine files: the coordinator route and pin, Auto routing and its strategy, escalation and availability moves, the worker and reviewer selection (`WorkerRouteContext.profile`), the routing rules (pins, enable and auto lists, tiers, coordinator models, quota windows, engine affinity), the coordinator and language defaults, and each connection's concurrent session limit. A project's own `routing.json` does not shadow an explicit profile. The owner ceiling and the MCP usage policy are not task-scoped and keep following the machine files. The scope is applied around each synchronous route decision (`profile_scope::scoped`), so it cannot leak between tasks.
+
+**Deleting a profile.** Deleting a profile that a project names is refused in the UI with the project names ("Choose another profile there first"); sprints and tasks do not block it because they keep their snapshot. If a project's profile is missing anyway (removed by hand), new work falls back to the global default and the project settings say so. Choosing a profile that does not exist for a task or sprint is refused with `profile_unknown`.
+
+**Where it is shown.** New task and sprint pickers (the profile menu beside Project and Sprint, defaulting to "Same as the project/sprint/global default (name)"), Project settings, the task's Run details (profile, its source, Change, Re-apply profile), the sprint toolbar (Profile, Re-apply; locked once the plan created tasks), and the Profiles page (which projects, sprints and tasks use each profile, and Project defaults).
+
+**Limits.** A task created without a settings object (for example by an external ACP client) is not stamped, so it follows the global default even when its project names a profile. A profile section list that omits routing leaves the machine routing in place for that task.
+

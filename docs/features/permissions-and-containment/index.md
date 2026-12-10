@@ -2,7 +2,6 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
-
 The runtime owns action authority. Engine processes are not sandboxed; the engine
 session mode, its disabled native tools and the runtime's answer to each native
 permission request bound native tools (see [Native engines](#native-engines)); drafts,
@@ -158,66 +157,7 @@ in `native_engine_policy.rs`):
 | Live store files (`cortex.sqlite3` and its `-wal`, `-shm`, `-journal`, the store's `.*.lock` files), write | refused (`cortex_live_store`) | refused (`cortex_live_store`) | refused (`cortex_live_store`) |
 | Web fetch | ask the owner | allow | allow |
 
-Read-only roles and review-stage sessions get only the read rows and the web-fetch row.
-Their ordinary native edit, execute, delete and move requests are refused in every mode,
-Auto included, under the `read_only` rule. The structured `outside_command` tool is the
-explicit host-operation route. In Guarded and Development the owner approves the exact
-argv and working directory before launch. The child process has the current user’s
-read and write permissions. `outside_write` still
-requires a writing worker and an allowed scope. A native write to a live store file on such
-a channel is refused under `cortex_live_store`, which is checked first. A web fetch, which
-only reads, is not refused there and follows the web-fetch row like any other channel's.
-This table applies to native engine tools only. Cortex private state
-is allowed on request by owner decision (2026-11-25): a task that needs something
-changed there gets it once the owner allows it, never silently and never refused
-outright. Native writes to the live store files are refused in every access mode, Auto included
-(`cortex_live_store`); Auto allows only the remaining native requests without an owner card. The
-runtime holds POSIX locks on them and commits through the database and its WAL, so
-a write from another process can corrupt the running store. The gateway (project file
-tools and `outside_write`/`outside_command`) is decided separately and does not share that
-Auto refusal: a direct `project_read`, `project_write` or `project_edit` of
-Cortex private state and a gateway write of `.git` or of a credential file
-(`.env*`, keys and credential files by name in any directory, not source that only
-mentions a token or password) are allowed on request (`NATIVE_PROTECTED_PATH_DECIDED`;
-refused `protected_path_not_confirmed` when no owner can answer). A gateway write of a live
-store file (`cortex_live_store`) is refused in Guarded and Development, but in Auto the
-runtime admits it (`admit_protected` and the outside-effect decision in
-`crates/workspace-service/src/native_access.rs`). Safety implication: in Auto a gateway
-write can reach the running database or WAL and corrupt the store; it is not protected by
-the native refusal above. Inside
-`read_batch`, `project_mkdir`, `project_delete` and the skill-link tool these paths
-stay refused (deleting a credential file follows the ordinary deletion rules).
-A plan scope, `scope_request` or `access_request` may name Cortex private state,
-`.git` and credential files; it grants no write there, and each write is decided
-as above, so a task asking for such a change is planned and the owner is asked
-instead of the plan being refused. Other Cortex gateway
-commands follow a separate filesystem policy (see [the command backend](../../project/native-incoming-acp.md#brokered-command-namespace-backend)).
-"Ask the owner" opens a card on the
-connected owner client titled `Owner decision: <role> wants to <operation>
-<paths> because <reason>` with only Allow once and Deny; the engine's request
-waits until the owner answers, and a denial goes back as the engine's reject
-option. Each answer is a `NATIVE_PERMISSION_DECIDED` or
-`NATIVE_PERMISSION_CANCELLED` event with its rule and decider (`owner`,
-`mode:<access mode>`, `runtime`, `withdrawn:<reason>` or `no_owner_client`) and an
-owner-decided one also leaves a `permission_receipts` row. A request for a channel-bound MCP tool (the `cortex` gateway or an attached external
-server, rule `channel_mcp`), which the access mode allows and which re-checks the
-channel inside the call, is recorded as one `NATIVE_PERMISSION_AUTO_ALLOWED` event
-(request fields, outcome, rule and `mode:<access mode>` decider) written in one
-transaction with the channel, session and access-mode checks; every other request
-keeps its `NATIVE_PERMISSION_REQUESTED` record and its separate decision record.
-These channel-tool allowances were more than half of all runtime events. An incoming ACP client
-(Paseo, Zed) shows the card itself; in a native Workspace task it is an owner
-decision of kind `permission` in the task's Conversation ("Asked by <role>", the
-paths, why, Allow once and Deny), counted as needing the owner and raised as a
-desktop question notification. A pause, stop or ended session withdraws it and
-cancels the engine's request, and a service start withdraws any left open. Neither
-engine adapter limits how long a permission request may wait. Cortex's own
-`outside_write` and `outside_command` use the same table and card. A native
-request without a verifiable operation or target requires an owner decision
-where the channel can request that operation. Which tools each adapter exposes
-is listed in [SECURITY.md](../../../SECURITY.md#native-engine-tools).
-Display titles and raw argument text are never an authority. Channeled engine
-sessions cannot enable ACP filesystem or terminal bridges.
+Read-only roles and review-stage sessions get only the read rows and the web-fetch row. Their ordinary native edit, execute, delete and move requests are refused in every mode, Auto included, under the `read_only` rule. The structured `outside_command` tool is the explicit host-operation route. In Guarded and Development the owner approves the exact argv and working directory before launch. The child process has the current user’s read and write permissions. `outside_write` still requires a writing worker and an allowed scope. A native write to a live store file on such a channel is refused under `cortex_live_store`, which is checked first. A web fetch, which only reads, is not refused there and follows the web-fetch row like any other channel's. This table applies to native engine tools only. Cortex private state is allowed on request by owner decision (2026-11-25): a task that needs something changed there gets it once the owner allows it, never silently and never refused outright. Native writes to the live store files are refused in every access mode, Auto included (`cortex_live_store`); Auto allows only the remaining native requests without an owner card. The runtime holds POSIX locks on them and commits through the database and its WAL, so a write from another process can corrupt the running store. The gateway (project file tools and `outside_write`/`outside_command`) is decided separately and does not share that Auto refusal: a direct `project_read`, `project_write` or `project_edit` of Cortex private state and a gateway write of `.git` or of a credential file (`.env*`, keys and credential files by name in any directory, not source that only mentions a token or password) are allowed on request (`NATIVE_PROTECTED_PATH_DECIDED`; refused `protected_path_not_confirmed` when no owner can answer). A gateway write of a live store file (`cortex_live_store`) is refused in Guarded and Development, but in Auto the runtime admits it (`admit_protected` and the outside-effect decision in `crates/workspace-service/src/native_access.rs`). Safety implication: in Auto a gateway write can reach the running database or WAL and corrupt the store; it is not protected by the native refusal above. Inside `read_batch`, `project_mkdir`, `project_delete` and the skill-link tool these paths stay refused (deleting a credential file follows the ordinary deletion rules). A plan scope, `scope_request` or `access_request` may name Cortex private state, `.git` and credential files; it grants no write there, and each write is decided as above, so a task asking for such a change is planned and the owner is asked instead of the plan being refused. Other Cortex gateway commands follow a separate filesystem policy (see [the command backend](../../project/native-incoming-acp.md#brokered-command-namespace-backend)). "Ask the owner" opens a card on the connected owner client titled `Owner decision: <role> wants to <operation> <paths> because <reason>` with only Allow once and Deny; the engine's request waits until the owner answers, and a denial goes back as the engine's reject option. Each answer is a `NATIVE_PERMISSION_DECIDED` or `NATIVE_PERMISSION_CANCELLED` event with its rule and decider (`owner`, `mode:<access mode>`, `runtime`, `withdrawn:<reason>` or `no_owner_client`) and an owner-decided one also leaves a `permission_receipts` row. A request for a channel-bound MCP tool (the `cortex` gateway or an attached external server, rule `channel_mcp`), which the access mode allows and which re-checks the channel inside the call, is recorded as one `NATIVE_PERMISSION_AUTO_ALLOWED` event (request fields, outcome, rule and `mode:<access mode>` decider) written in one transaction with the channel, session and access-mode checks; every other request keeps its `NATIVE_PERMISSION_REQUESTED` record and its separate decision record. These channel-tool allowances were more than half of all runtime events. A pause, stop or ended session withdraws it and cancels the engine's request, and a service start withdraws any left open. Neither engine adapter limits how long a permission request may wait. Cortex's own `outside_write` and `outside_command` use the same table and card. A native request without a verifiable operation or target requires an owner decision where the channel can request that operation. Which tools each adapter exposes is listed in [SECURITY.md](../../../SECURITY.md#native-engine-tools). Display titles and raw argument text are never an authority. Channeled engine sessions cannot enable ACP filesystem or terminal bridges.
 
 The project is read-only through Cortex tools for the coordinator, reviewers and
 read-only roles. Writing workers' declared scopes coordinate parallel work but do
@@ -276,11 +216,7 @@ checked by the gateway. A refused permission ends OpenCode's turn as
 <a id="access-mode-guarded-and-auto"></a>
 ## Access mode: Development, Guarded and Auto
 
-Fresh ACP sessions start **Development**, durably recorded with session creation.
-Paseo receives ACP `modes` and `session/set_mode`; other clients receive the
-`access_mode` config option. The existing plugin forwards unrecognized mode
-ids unchanged; Development has no custom plugin visual in this release. No
-rendered client claim follows from that source behavior.
+Fresh ACP sessions start **Development**, durably recorded with session creation. The existing plugin forwards unrecognized mode ids unchanged; Development has no custom plugin visual in this release. No rendered client claim follows from that source behavior.
 
 Only client controls can select a mode. The additive
 `acp_session_access_defaults` record does not backfill old sessions or rewrite
@@ -332,16 +268,7 @@ eligible requests follow the current mode, with the live-store restrictions note
 above. On the full-host `outside_command` route there is no command sandbox. Its working-directory check and action decision do not constrain
 the payload's filesystem effects; this is an owner-trust route, not containment.
 
-Development is trusted local development, **not a hostile-code sandbox**.
-A Development command runs at the real paths with real HOME, owner devices,
-groups and shared network under Landlock: it writes the writer's checkout, its
-scratch (below the project's `.tmp`) and the owner's non-sensitive HOME tool directories (never the system `/tmp` or `/var/tmp`),
-honors owner write denials and keeps known runtime/configuration/native engine
-locations and the production Paseo home/profile read-only (see
-[the Landlock command boundary](../../../SECURITY.md#landlock-command-boundary)). Parent protections precede
-the bound task's grant, allowing host-created worktrees under those parents.
-Missing or invalid explicitly configured engine-state targets fail closed.
-Optional locations absent at preparation are not a promise about future files.
+Development is trusted local development, **not a hostile-code sandbox**. Parent protections precede the bound task's grant, allowing host-created worktrees under those parents. Missing or invalid explicitly configured engine-state targets fail closed. Optional locations absent at preparation are not a promise about future files.
 
 Docker resolves paths on the daemon host; existing socket access is already
 possible with read-only client mounts. Daemon privilege, rootless/remote context,
@@ -396,7 +323,6 @@ Coverage: the `workspace-service` and `cortex-engine` Rust tests for access mode
 unjailed launch replacement establishes receipts/cancellation, not containment
 or real Docker operation. A Landlock skip is an unverified containment result;
 no-paid smoke and source tests do not qualify a rendered client or paid engine.
-
 
 ## Channel and filesystem authority
 
@@ -773,49 +699,7 @@ command still needs current authorization and a live launch budget. This is a
 limit on when Cortex may start the payload, not a way to grant access, reorder
 mutations, or stop a command already released to its supervisor.
 
-An owner can also request stopping one exact running brokered worker command
-with a reason, through `/cortex-kill`, the Paseo worker-panel control, or the
-owner-local command CLI. This is a user-originated command-control path, not a
-new model tool and not task cancellation: the command runner records and handles
-the request, then reports a stopped command as a failed activity with the reason
-while the worker continues. See [stopping one worker command](../steering-and-questions/index.md#stop-one-worker-command-with-a-reason).
-A worker that repeats a host request (a redelivered tool call, including a
-`command_run` rerouted to the host) while its first launch is still observed is
-never answered `outside_outcome_unknown` and never relaunches the command: with
-`allow_wait` it receives the running `tool_call_ref` of that single launch to pass to
-`command_wait`, otherwise a pending reply bound to the same request whose terminal
-receipt the runtime delivers. Copy the reference and choose a fresh request key for
-the first wait. Reuse that wait key only for an identical retry. An already-settled
-command returns its retained outcome immediately without starting a continuation.
-A refused Cortex tool call keeps its refusal code in the worker's activity record even
-when inline read pages or further blocks follow the refusal in the same reply: the code
-is read from the leading JSON value of the reply text, which is the refusal envelope, so
-the record does not fall back to `engine_reported_failure_without_code`.
-`timeout_seconds` advertises only a minimum of 1 on `command_run` and
-`outside_command`. Ordinary `command_run` defaults to 1800 seconds when timeout is
-omitted (`native_command_handles.rs`); exceptional `outside_command` defaults to 600
-seconds, and a `command_run` rerouted to the host keeps its own timeout or 1800. The
-limits are absolute elapsed deadlines, not output-idle timers; a stop sends SIGKILL to
-the owned process group, with two seconds for output drain, and a descendant that left
-that group is not covered. A surviving outside-command output pipe keeps its scratch directory until the pipe closes. The retained output freezes at settlement. An incomplete drain is recorded separately from the primary stop reason. Keep long-running operations in the foreground and use the returned command wait reference. Preparation before launch has a separate 60-second bound per
-supervisor message, and an external MCP exchange a separate 300-second bound.
-The current Rust tool schema advertises no maximum for `timeout_seconds`; the
-runtime does not implement the former documented ceiling. This is not a
-guarantee that arbitrarily large values are supported.
-An invalid argument is refused on its exact field (`invalid_arguments`) before
-anything starts. A failure once the command may have started (for example its
-retained output could not be written), or an unexpected runtime exception, is
-`storage_error` with `write_state: uncertain` and `field: cause` naming the
-exception class (plus an `OSError`'s reason); the traceback goes to the
-engine's stderr log, and the request key is fenced so it is never re-run.
-Automatic verification uses the host-visible `read_only` profile in every mode,
-with networking disabled and a private scratch below the project's `.tmp`. Inside the checkout,
-only writes to existing Git-ignored directories (such as build and dependency
-directories) can persist; other checkout writes are discarded or refused. Git
-metadata stays read-only. A check cannot establish a pass if it fails, its output
-is incomplete or the project digest changes. Reviewers may reuse only eligible `read_only`
-checks, not a writing-worker profile. Profile eligibility and gap closure are
-described under [check history](../orchestration/index.md#check-history-and-current-outcome).
+See [stopping one worker command](../steering-and-questions/index.md#stop-one-worker-command-with-a-reason). A worker that repeats a host request (a redelivered tool call, including a `command_run` rerouted to the host) while its first launch is still observed is never answered `outside_outcome_unknown` and never relaunches the command: with `allow_wait` it receives the running `tool_call_ref` of that single launch to pass to `command_wait`, otherwise a pending reply bound to the same request whose terminal receipt the runtime delivers. Copy the reference and choose a fresh request key for the first wait. Reuse that wait key only for an identical retry. An already-settled command returns its retained outcome immediately without starting a continuation. A refused Cortex tool call keeps its refusal code in the worker's activity record even when inline read pages or further blocks follow the refusal in the same reply: the code is read from the leading JSON value of the reply text, which is the refusal envelope, so the record does not fall back to `engine_reported_failure_without_code`. `timeout_seconds` advertises only a minimum of 1 on `command_run` and `outside_command`. Ordinary `command_run` defaults to 1800 seconds when timeout is omitted (`native_command_handles.rs`); exceptional `outside_command` defaults to 600 seconds, and a `command_run` rerouted to the host keeps its own timeout or 1800. The limits are absolute elapsed deadlines, not output-idle timers; a stop sends SIGKILL to the owned process group, with two seconds for output drain, and a descendant that left that group is not covered. A surviving outside-command output pipe keeps its scratch directory until the pipe closes. The retained output freezes at settlement. An incomplete drain is recorded separately from the primary stop reason. Keep long-running operations in the foreground and use the returned command wait reference. Preparation before launch has a separate 60-second bound per supervisor message, and an external MCP exchange a separate 300-second bound. The current Rust tool schema advertises no maximum for `timeout_seconds`; the runtime does not implement the former documented ceiling. This is not a guarantee that arbitrarily large values are supported. An invalid argument is refused on its exact field (`invalid_arguments`) before anything starts. A failure once the command may have started (for example its retained output could not be written), or an unexpected runtime exception, is `storage_error` with `write_state: uncertain` and `field: cause` naming the exception class (plus an `OSError`'s reason); the traceback goes to the engine's stderr log, and the request key is fenced so it is never re-run. Automatic verification uses the host-visible `read_only` profile in every mode, with networking disabled and a private scratch below the project's `.tmp`. Inside the checkout, only writes to existing Git-ignored directories (such as build and dependency directories) can persist; other checkout writes are discarded or refused. Git metadata stays read-only. A check cannot establish a pass if it fails, its output is incomplete or the project digest changes. Reviewers may reuse only eligible `read_only` checks, not a writing-worker profile. Profile eligibility and gap closure are described under [check history](../orchestration/index.md#check-history-and-current-outcome).
 
 ### Git and tool state
 

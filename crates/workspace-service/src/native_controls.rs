@@ -4939,6 +4939,7 @@ impl Runtime {
                     .map_err(|_| CoreError::Refused("native_host_closed"))??;
                 let mut context = crate::native_routes::WorkerRouteContext {
                     held: self.host.route_holds.active_routes(),
+                    profile: self.task_profile(task).await?,
                     ..Default::default()
                 };
                 let escalated = reason != automatic::NO_MODEL_LISTED_FOR_WORK_KIND

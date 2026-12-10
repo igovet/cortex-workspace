@@ -59,15 +59,15 @@ qualification steps.
 
 1. Install OpenCode with its own installer (the binary normally lands in `~/.opencode/bin/opencode`) and log in once in a terminal: `opencode auth login`. The login is stored in `~/.local/share/opencode`: OpenCode 2.x keeps it in `opencode.db` there, while the connection state still checks for the `auth.json` marker that OpenCode 1.x wrote.
 2. Cortex requires that directory to be private. If `status` or the step below reports the connection `invalid`, run `chmod 700 ~/.local/share/opencode`. Cortex never changes it for you.
-3. Register the connection only after explicitly choosing to enable this optional engine. The plugin implements a [Paseo Cortex Settings screen](../../configuration.md#manage-settings-in-paseo) for discovery and onboarding, but a live Paseo 0.10.0 check did not find that screen in Settings or the command palette. If it is not available in your host, use the setup CLI below. Onboarding requires an explicit opt-in, never copies the existing owner login, and does not change routing. When the Settings panel is reachable, a successful “Enable OpenCode v2” shows a banner naming the connection’s exact next step (for example, making the login directory private) directly from the onboard response; it never shows the credential directory’s path, since Cortex never surfaces credential paths to the plugin layer. The Engines group under Connections also lists OpenCode's status, but offers no Add connection for it; “Enable OpenCode v2” is its only Settings onboarding. Cortex never downloads OpenCode.
+3. Register the connection only after explicitly choosing to enable this optional engine. If it is not available in your host, use the setup CLI below. Onboarding requires an explicit opt-in, never copies the existing owner login, and does not change routing. When the Settings panel is reachable, a successful “Enable OpenCode v2” shows a banner naming the connection’s exact next step (for example, making the login directory private) directly from the onboard response; it never shows the credential directory’s path, since Cortex never surfaces credential paths to the plugin layer. The Engines group under Connections also lists OpenCode's status, but offers no Add connection for it; “Enable OpenCode v2” is its only Settings onboarding. Cortex never downloads OpenCode.
 
 ```bash
-scripts/cortex-paseo-tools.sh add-opencode-connection
+scripts/cortex-owner-tools.sh add-opencode-connection
 # or, for a specific binary (and an optional display name):
-scripts/cortex-paseo-tools.sh add-opencode-connection --binary /absolute/path/to/opencode --name <name>
+scripts/cortex-owner-tools.sh add-opencode-connection --binary /absolute/path/to/opencode --name <name>
 ```
 
-The setup step looks at `--binary`, `$CORTEX_OPENCODE_BINARY`, `~/.opencode/bin/opencode` and `opencode` on `PATH`, in that order. The Paseo API deliberately does not accept an arbitrary binary path. Each candidate is resolved to its real file, then checked:
+The setup step looks at `--binary`, `$CORTEX_OPENCODE_BINARY`, `~/.opencode/bin/opencode` and `opencode` on `PATH`, in that order. Each candidate is resolved to its real file, then checked:
 
 - the path must be absolute and have no symlink component;
 - the file must be owned by you or root and writable by nobody else;
@@ -77,16 +77,16 @@ The connection references your own OpenCode login in place: it is never copied, 
 
 - `opencode auth login` when the login is missing;
 - the `chmod` when the directory is not private;
-- `refresh-catalog` (`scripts/cortex-paseo-tools.sh refresh-catalog [--workspace PROJECT]`) when the connection is ready.
+- `refresh-catalog` (`scripts/cortex-owner-tools.sh refresh-catalog [--workspace PROJECT]`) when the connection is ready.
 
-`scripts/cortex-paseo-tools.sh status` also reports a found OpenCode binary under `discovered_engines.opencode`, marked `optional` and `qualified`.
+`scripts/cortex-owner-tools.sh status` also reports a found OpenCode binary under `discovered_engines.opencode`, marked `optional` and `qualified`.
 
 The catalog fills the way it does for the other engines:
 
 - on each session open, from the `configOptions` OpenCode reports;
 - on demand, with `refresh-catalog`, which starts a prompt-free `opencode serve` inside the catalogue jail and reads its v2 API (see above); no session, prompt or model switch is involved.
 
-Efforts are read per model, because OpenCode offers different effort values per model and none at all for some. The Paseo Routing editor offers each OpenCode model's own observed levels for pins, floors, caps and ladders; a model that reports no effort selector offers only engine default or neutral, and a model not yet observed shows a marked global fallback (see [settings controls](../../configuration.md#manage-settings-in-paseo)).
+Efforts are read per model, because OpenCode offers different effort values per model and none at all for some.
 
 OpenCode observations must also offer `cortex` in the `mode` selector before
 either refresh or session capture saves a snapshot. Otherwise refresh reports
@@ -94,7 +94,7 @@ either refresh or session capture saves a snapshot. Otherwise refresh reports
 session capture likewise keeps the prior catalog. An advertised model list alone
 does not establish usable Cortex routes.
 
-Registering the connection is not enough by itself: OpenCode contributes no models to the selector until its catalog holds at least one successful refresh (there is no seed for it, unlike the built-in engines). A `configured` connection with no catalog snapshot yet is exactly as invisible in the model selector as an `invalid` one. After a `configured` state, run `refresh-catalog` (above), press **Refresh model lists** under Settings > Models, or open a new Cortex session, which also triggers a background refresh. That refresh runs in its own process session, so it still finishes and saves its snapshot when a short-lived host discovery process (Paseo stops it about a second after `session/new`) has already ended. Even with a catalog, every OpenCode model stays off until the owner switches it on under Settings > Models (routing `enabled`, see [configuration](../../configuration.md#routing-rules)); only switched-on models reach the selector, pins and automatic routing.
+Registering the connection is not enough by itself: OpenCode contributes no models to the selector until its catalog holds at least one successful refresh (there is no seed for it, unlike the built-in engines). A `configured` connection with no catalog snapshot yet is exactly as invisible in the model selector as an `invalid` one. After a `configured` state, run `refresh-catalog` (above), press **Refresh model lists** under Settings > Models, or open a new Cortex session, which also triggers a background refresh. Even with a catalog, every OpenCode model stays off until the owner switches it on under Settings > Models (routing `enabled`, see [configuration](../../configuration.md#routing-rules)); only switched-on models reach the selector, pins and automatic routing.
 
 ## What Cortex configures
 
@@ -196,28 +196,13 @@ The receiving gateway checks the role, stage and arguments for each dispatch.
   - The returned text is also placed in `rawOutput.result.content`, next to OpenCode's own `metadata`.
   - A completed call whose inner call reports `status: "error"`, or whose `metadata.error` is `true`, is shown as `failed`, with that text as `rawOutput.error`. An engine-reported `failed` wrapper also puts its returned text in `rawOutput.error`. Terminal updates repeat the resolved title so the durable completion observation keeps the MCP name rather than the initial `Code Mode` title.
 
-  Updates recorded before this change remain unchanged in the journal. The
-  Paseo plugin applies a presentation-only replay fallback
-  (`shared/gateway-presentation.ts`, `shared/tool-presentation.ts` and
-  `server/provider.ts`): an `execute` wrapper without native shell input
-  with retained JavaScript or an inner-call list uses the same provisional code
-  hint and authoritative inner-call naming rules,
-  MCP labels, arguments and native read/edit/shell detail as normalized calls.
-  An inner error changes a completed card to failed; engine-reported failures
-  remain failed. Native shell inputs and Codex/Claude MCP cards are unchanged.
+Updates recorded before this change remain unchanged in the journal. An inner error changes a completed card to failed; engine-reported failures remain failed. Native shell inputs and Codex/Claude MCP cards are unchanged.
 
   A title-only pending snapshot is ambiguous after the bridge drops the kind;
   it keeps the existing presentation until code or inner calls arrive, rather
   than guessing and relabeling native shells.
 
-  The installed Paseo ACP bridge retains `rawInput` and `rawOutput`, but
-  drops ACP `content`. Therefore old cards whose returned text existed only
-  in `content` cannot display that text through this fallback. They show the
-  truthful label, arguments and status, with no invented output; execution
-  metadata alone is not displayed as a result. If a result already exists in
-  `rawOutput.result`, it uses the normal MCP output path. A failed replay card
-  uses available error/result text, otherwise a generic failure label.
-  No stored session or task evidence is rewritten.
+Therefore old cards whose returned text existed only in `content` cannot display that text through this fallback. They show the truthful label, arguments and status, with no invented output; execution metadata alone is not displayed as a result. If a result already exists in `rawOutput.result`, it uses the normal MCP output path. A failed replay card uses available error/result text, otherwise a generic failure label. No stored session or task evidence is rewritten.
 
 ## Process isolation (control-server credential)
 
@@ -301,7 +286,7 @@ For the Nexum Router (`https://dialagram.me/router/v1`, one flat plan, no Cortex
   - automatic-routing exclusion and refusal continuation.
 - The former Python qualification test ran the real binary through `EngineSessionManager`, the engine jail, the brokered Cortex MCP server and the permission bridge. It uses a loopback fake OpenAI-compatible provider, which is the only test seam: it is added to Cortex's configuration. The disposable owner configuration also defines a provider on the same endpoint with a stand-in key: it must be offered, a turn on it must authenticate with that key read from its jail file, and no OpenCode process environment may hold the key. The disposable data directory is created by the binary itself (one prompt-free `session/new`, which fetches the public models.dev catalog) and holds stand-in logins for `nvidia` and for a third owner-configured provider: `session/new` must still offer only `cortex`, list `nvidia` models, and a turn on the third provider must authenticate with its login; native credential rows must stay unchanged while session state uses the same database. Opt in with `CORTEX_PINNED_OPENCODE_BINARY=<absolute path>`.
 - On 2026-09-29, against 2.0.19, the qualification test failed once and then passed 10 consecutive runs. The failed run was the first after the MCP settle wait was added: the test provider's model was missing from `session/new`'s options. Twelve raw ACP launches outside the jail did not reproduce it, and the cause was not isolated. In production, a route model that is not offered fails configuration closed.
-- The original 2026-09-29 qualification made no paid model, real-provider, Zed or Paseo run. On 2026-09-30, the same no-paid installed-binary qualification passed against OpenCode 2.0.20 with a loopback fake provider. This does not establish the owner's BytePlus model in ACP or a live user-route outcome.
+- On 2026-09-30, the same no-paid installed-binary qualification passed against OpenCode 2.0.20 with a loopback fake provider. This does not establish the owner's BytePlus model in ACP or a live user-route outcome.
 - **Native-login qualification passes on 2.0.20** (2026-09-30):
   the former Python qualification test passed (6 consecutive runs),
   including a manual `/compact` turn. With the plugin removal switched off, it
@@ -319,17 +304,7 @@ For the Nexum Router (`https://dialagram.me/router/v1`, one flat plan, no Cortex
   file, a different cwd spelling) all hit the memoized catalog. `opencode acp`
   has no `--agent`, attach or server option: it always spawns its own
   `serve --stdio --port 0` child.
-- **Fresh owner-account dev refresh, native database** (2026-09-30): catalog
-  snapshots `cs_01fd91b8145a` and `cs_3199ac0a6401`, 148 routes each, every
-  route in mode `cortex`: `byteplus-plan` 10 (including `glm-5.3-flash`),
-  `minimax-coding-plan` 8, `moonshotai` 4, `nvidia` 57, `opencode` 40,
-  `opencode-go` 29. No new database file appeared and the credential-row
-  metadata was unchanged. The earlier failing refresh (build/plan) counted 79
-  `opencode` models; that snapshot predates OpenCode's account configuration,
-  which is fetched for a native `opencode` login and applied with the other
-  plugins. This was a prompt-free setup refresh with the dev wrapper's isolated
-  Cortex XDG environment and a disposable project, not a Paseo turn or a paid
-  model call.
+- **Fresh owner-account dev refresh, native database** (2026-09-30): catalog snapshots `cs_01fd91b8145a` and `cs_3199ac0a6401`, 148 routes each, every route in mode `cortex`: `byteplus-plan` 10 (including `glm-5.3-flash`), `minimax-coding-plan` 8, `moonshotai` 4, `nvidia` 57, `opencode` 40, `opencode-go` 29. No new database file appeared and the credential-row metadata was unchanged. The earlier failing refresh (build/plan) counted 79 `opencode` models; that snapshot predates OpenCode's account configuration, which is fetched for a native `opencode` login and applied with the other plugins.
 - Cortex now permits every OpenCode 2.x patch/minor release without a per-release behavior test. This relaxes **release-specific compatibility qualification**, not binary path trust, sandboxed version probing, jail/process isolation, permission-bridge policy or launch-time `agentInfo.version` major checking. The 2.0.19 behavior observations above may differ on a later 2.x release; a session still fails closed when a requested model, effort or mode is not offered or confirmed by its ACP options.
 
-`opencode models` is not Cortex's route catalog. Cortex derives offered routes from an onboarded connection's prompt-free ACP `session/new` `configOptions`, then applies the owner's `models.opencode` selection. The Paseo host's separate `provider models opencode` catalogue is not the Cortex `route_catalog` settings surface. A missing model in that host catalogue does not prove a Cortex route is missing; nor does a CLI-only `opencode models` listing prove ACP can select it. Refresh a configured connection and inspect its `route_catalog` before claiming the exact route is usable.
+`opencode models` is not Cortex's route catalog. Cortex derives offered routes from an onboarded connection's prompt-free ACP `session/new` `configOptions`, then applies the owner's `models.opencode` selection. A missing model in that host catalogue does not prove a Cortex route is missing; nor does a CLI-only `opencode models` listing prove ACP can select it. Refresh a configured connection and inspect its `route_catalog` before claiming the exact route is usable.

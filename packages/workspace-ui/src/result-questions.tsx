@@ -78,7 +78,7 @@ function createResultQuestions(port: ResultQaPort | undefined, target: Accessor<
   };
 }
 
-function suggestsEdit(question: string) {
+export function suggestsEdit(question: string) {
   if (question.includes("?")) return false;
   const words = question.trim().toLowerCase().split(/[\s,.!:]+/u);
   const verb = ["please", "пожалуйста"].includes(words[0]) ? words[1] : words[0];

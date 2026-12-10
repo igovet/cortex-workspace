@@ -38,7 +38,7 @@ export type TaskOverlay = Partial<Pick<Task, "title" | "titleState" | "projectRe
  * One project's facts from the machine itself: Git, workers and owner decisions. They move on their own, without the
  * runtime's project version moving, so they are not a projection and each read replaces the last.
  */
-export type ProjectFacts = { hasGit?: boolean; projectId: string; openBranch: string; defaultBranch: string; repo: ProjectRepo | null; workers: Worker[]; reviews: TaskChanges[]; overlays: Record<string, TaskOverlay>; sprints: Sprint[];
+export type ProjectFacts = { hasGit?: boolean; /** The project's own settings profile; null or absent follows the global default. */ profile?: string | null; projectId: string; openBranch: string; defaultBranch: string; repo: ProjectRepo | null; workers: Worker[]; reviews: TaskChanges[]; overlays: Record<string, TaskOverlay>; sprints: Sprint[];
   /** What the owner said or queued in this app. The runtime keeps no owner messages a screen can read back. */
   messages?: Message[];
   /** Answers kept for a batch of questions, which the machine takes only as a whole. By decision. */
@@ -240,6 +240,12 @@ export interface WorkspacePort {
    * `ask` answers the entry it started or the refusal; `poll` reads one entry again, null when it could not be read.
    */
   sideChat?: SideChatPort;
+  /**
+   * The machine's settings assistant ("Auto configuration", `machine.call` `settings.assistant`): one owner chat that belongs
+   * to no project and no task. A model chosen by automatic selection for the picked goal reconfigures the model settings
+   * through the same save path as Settings; each apply keeps a before and after difference and can be undone.
+   */
+  settingsAssistant?: SettingsAssistantPort;
   resultQa?: ResultQaPort;
   readReleaseLog?(projectId: string, taskId: string, ref: import("./types").ReleaseLogRef): Promise<string>;
   projectRelease?: import("./project-release").ProjectReleasePort;
@@ -248,6 +254,29 @@ export interface WorkspacePort {
 export type SideChatEntry = {
   id: string; question: string; at: number; state: "running" | "done" | "failed" | "interrupted"; answer?: string; reason?: string;
   route?: { engine?: string; model?: string; effort?: string | null; fileAccess?: "read_tools" | "context_only" };
+};
+export type AssistantGoalId = "saving" | "balanced" | "quality";
+export type AssistantTarget = { kind: "active" } | { kind: "new_profile"; name: string };
+export type AssistantDiffRow = { path: string; before: string | null; after: string | null };
+export type AssistantRevision = {
+  id: string; entry: string; at: number; summary: string; surfaces: string[]; diff: AssistantDiffRow[]; truncated: boolean; undone: boolean;
+  profile?: { kind: "saved" | "created" | "removed" | "kept" | "none"; name?: string; failed?: string; reason?: string };
+};
+export type AssistantEntry = SideChatEntry & { strategy?: string };
+export type AssistantChat = {
+  strategy: AssistantGoalId | null; target: AssistantTarget; entries: AssistantEntry[]; revisions: AssistantRevision[];
+  goals: { id: AssistantGoalId; label: string }[];
+};
+export type AssistantRefusal = { ok: false; code: string; message: string };
+export type SettingsAssistantPort = {
+  history(): Promise<AssistantChat | null>;
+  /** The first message: one of the three goals. */
+  start(goal: AssistantGoalId, target?: AssistantTarget): Promise<{ ok: true; entry: AssistantEntry; chat: AssistantChat } | AssistantRefusal>;
+  /** Any later message; it runs on the goal the chat remembers. */
+  send(message: string, target?: AssistantTarget): Promise<{ ok: true; entry: AssistantEntry; chat: AssistantChat } | AssistantRefusal>;
+  poll(entryId: string): Promise<{ entry: AssistantEntry; chat: AssistantChat } | null>;
+  undo(revisionId: string): Promise<{ ok: true; chat: AssistantChat } | AssistantRefusal>;
+  clear(): Promise<boolean>;
 };
 export type ResultBinding = { taskId: string; sourceVersion: string; digest: string };
 export type ResultQaPort = {
@@ -552,7 +581,7 @@ export function applyFacts(state: WorkspaceState, facts: ProjectFacts): Workspac
   const planning = new Set(Object.entries(facts.overlays).flatMap(([id, o]) => o.planning === true ? [id] : []));
   return {
     ...state,
-    projects: state.projects.map(p => p.id === facts.projectId ? { ...p, openBranch: facts.openBranch, defaultBranch: facts.defaultBranch, issue: facts.issue ?? null, hasGit: facts.hasGit ?? facts.repo?.hasGit ?? (facts.repo ? true : p.hasGit) } : p),
+    projects: state.projects.map(p => p.id === facts.projectId ? { ...p, openBranch: facts.openBranch, defaultBranch: facts.defaultBranch, issue: facts.issue ?? null, hasGit: facts.hasGit ?? facts.repo?.hasGit ?? (facts.repo ? true : p.hasGit), ...(facts.profile !== undefined ? { profile: facts.profile } : {}) } : p),
     tasks: state.tasks.filter(t => !own(t) || !gone(t.id)).map(t => own(t) ? overlayTask(t, facts.overlays[t.id], facts.openBranch) : t),
     workers: reinstall(state.workers, w => ids.has(w.taskId), facts.workers, w => w.id),
     repos: reinstall(state.repos, r => r.projectId === facts.projectId, facts.repo ? [facts.repo] : facts.hasGit === false ? [] : state.repos.filter(r => r.projectId === facts.projectId), r => r.projectId),

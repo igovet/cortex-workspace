@@ -6,7 +6,7 @@ import { conversationOf } from "../src/port/history";
 import { same } from "../src/stable";
 import { displayStep, feedOf, oneRowPerCall, STEP_PREFIX, toolLabel, viewOfText } from "../src/tool-names";
 
-it.each(["mcp__cortex__outside_write","mcp.cortex.project_mkdir","mcp__codebase_memory_mcp__get_code_snippet","mcp__cortex__read_report"])("uses the shared Paseo naming policy for %s",name=>{
+it.each(["mcp__cortex__outside_write","mcp.cortex.project_mkdir","mcp__codebase_memory_mcp__get_code_snippet","mcp__cortex__read_report"])("uses the shared reference naming policy for %s",name=>{
   expect(toolLabel(name)).toBe(presentToolSemantics({name}).label);
   expect(viewOfText(name).label).not.toMatch(/mcp[_.]/);
 });
@@ -78,7 +78,7 @@ it("keeps repeated structured calls readable rather than appending a count to se
   const result=conversationOf([1,2].map(n=>({historyId:String(n),revision:"1",kind:"tool",text:step})),{description:"",answers:[]})[0].entry;
   expect(result.kind==="fold"&&result.steps.map(s=>viewOfText(s).label)).toEqual(["Read","Read"]);
 });
-it("renders Claude and Codex native/gateway inputs through the real service selector and the shared Paseo semantics",()=>{
+it("renders Claude and Codex native/gateway inputs through the real service selector and the shared reference semantics",()=>{
   const pkg=existsSync(resolve(process.cwd(),"src/layout.tsx"))?process.cwd():resolve(process.cwd(),"packages/workspace-ui");
   const root=resolve(pkg,"../..");
   const events=[

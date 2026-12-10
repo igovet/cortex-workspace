@@ -103,12 +103,7 @@ every coordinator chunk while that coordinator channel had a
 which is the 2026-09-29 withholding rule below. That rule's stated trade-off
 (pre-question text delivered after the commit is omitted too) was the cause.
 
-The owner decided that the runtime does not hide or stop the coordinator's text
-around questions; the coordinator's instructions are the only mechanism against
-a rewrite after the question. The 2026-09-29 withholding rule is removed on both
-surfaces: the Workspace display session (`cortex-native`) and the incoming ACP
-host session (`cortex-rust-acp`, used from Paseo or Zed) record every chunk the
-engine emits, in order, before and after the question commit.
+The owner decided that the runtime does not hide or stop the coordinator's text around questions; the coordinator's instructions are the only mechanism against a rewrite after the question.
 
 ## 2026-10-14 orchestration audit decisions
 
@@ -377,18 +372,6 @@ exhausted. The plan preview reports `ignored:owner_preferred` and
 `ignored:near_quota_limit` before dispatch. `list_route_options` still shows
 every route's quota band and used percentage. `RANK_VERSION` is 15.
 
-### Paseo cancel followed by a prompt
-
-In a Paseo session, `session/cancel` followed by `session/prompt` on the same session is
-steering, not Stop. The cancelled coordinator turn ends at once. Running workers continue,
-and the new prompt is applied as steering. A lone cancel still pauses the task, but only
-after a grace window of 5 seconds (`DEFAULT_HOST_CANCEL_GRACE_SECONDS`) with no follow-up
-prompt. Non-Paseo clients keep the immediate pause. A user who wants Stop sends a lone
-cancel and waits out the window. The pause notice is shown on the next turn, because the cancelled
-turn can no longer emit updates. A failed deferred pause leaves a `host_cancel_pause_failed`
-progress event. A prompt that answers a question on the held session also resolves the hold, so
-it is steering, not a later pause.
-
 ### Natural-language deny-write
 
 Only the explicit form `deny-write: <path>` (bare, single-quoted, double-quoted or
@@ -616,7 +599,6 @@ wins wholesale, so project or `$CORTEX_ROUTING` configuration can shadow a
 user profile. A test that loads the original source and sees five expected
 pre-fix regression failures is causal reproduction, not a post-fix failure.
 
-
 ## 2026-09-30 model selection, tiers and policy come from configuration
 
 Automatic worker routing knew models only by name: tier tables (families,
@@ -707,13 +689,7 @@ refused request routes the node normally with its reason in
 
 ## 2026-09-29 the runtime withholds coordinator text after its own question
 
-In Paseo session bb142018 the coordinator wrote the full details, asked with
-`user_question_request`, and then, in the same turn, wrote a second full
-version of the same details (similarity 0.69). The runtime forwarded both
-(re-checked at the then-current HEAD).
-The 2026-09-27 fix below was prompt-only: it banned a *shorter* recap and
-lowered the frequency, but a same-length rewrite still happened
-intermittently.
+The runtime forwarded both (re-checked at the then-current HEAD). The 2026-09-27 fix below was prompt-only: it banned a *shorter* recap and lowered the frequency, but a same-length rewrite still happened intermittently.
 
 After the question commits `WAITING_USER`, `controller.run` suppresses newly
 received coordinator text for the rest of that engine turn, using the state
@@ -735,8 +711,7 @@ rewritten. The prompts changed to match:
 
 ## 2026-09-28 queued, cancelled and re-reviewed workers recover instead of failing
 
-Paseo session 7bda9342 lost workers in three ways. All
-evidence was read from a copy of the project store.
+All evidence was read from a copy of the project store.
 
 - **Capacity.** Seven Opus workers ran on a four-slot connection. The three queued
   workers timed out after 600 s (`capacity_timeout`) while the four live holders
@@ -750,10 +725,7 @@ evidence was read from a copy of the project store.
   nothing writable. A concurrent change to this checkout now makes
   `plan_submit` refuse nonexistent paths in a read-only task's scope
   (`read_only_scope_not_writable`).
-- **User cancel.** A Paseo cancel at 08:36:19 UTC cancelled the remaining
-  workers by design. The two still queued were also reported as
-  `assignment_failed` (`attempt`, `channel_revoked`); that duplicate report is
-  now suppressed for a durably cancelled node.
+- The two still queued were also reported as `assignment_failed` (`attempt`, `channel_revoked`); that duplicate report is now suppressed for a durably cancelled node.
 
 Separately, a review result was refused for good once the project changed during
 review, because the `REVIEW_STARTED` binding was never refreshed. A changed
@@ -884,18 +856,7 @@ The measurements do not estimate total task-time savings or provider behavior.
 
 ## 2026-09-28 paid live checks only on an explicit owner request
 
-The owner revoked the 2026-09-24 standing paid-call approval. Live QA through
-Paseo Desktop took hours per change, mostly on GUI driving rather than on the
-model run. Default verification is now no-paid: targeted pytest, the Paseo
-plugin type-check and `test:*` scripts, and the no-paid smoke harness. A paid
-live check runs only when the owner explicitly requests it for the current work
-and names the mode: `cli` (headless through the guarded Paseo CLI, checked
-against the disposable project's channel store) or `desktop` (the Electron
-app, for rendered behavior). Without a request, an applicable live check is
-reported as not run with the blocker "paid live check not requested by the
-owner", never as passing. The isolated dev Paseo, production-account and model
-rules are unchanged. The probe scripts still enforce both flags; the approval
-reference names the request instead of `owner-standing-2026-09-24`.
+The owner revoked the 2026-09-24 standing paid-call approval. A paid live check runs only when the owner explicitly requests it for the current work and names the mode: Without a request, an applicable live check is reported as not run with the blocker "paid live check not requested by the owner", never as passing. The probe scripts still enforce both flags; the approval reference names the request instead of `owner-standing-2026-09-24`.
 
 Rejected alternatives: keeping the standing approval and moving the checks to
 the CLI, which still spends paid calls on every change; and treating `cli`
@@ -933,19 +894,7 @@ marker.
 
 ## 2026-09-27 per-task budget for coordinator tool cards
 
-A review found that worker cards were bounded but
-coordinator/engine tool cards were not. A coordinator making N distinct calls
-sent N retained Paseo cards, and the emitter's `seen` set grew without bound.
-The fix adds a total budget per task, not per emitter. The first 150 distinct
-calls, or 4 MiB of their updates, get normal delta cards with at most 10
-updates each; the last slot is kept for the terminal update. Later calls are
-counted on one aggregate card. It is created at once, then updated at most
-once per 30 seconds, with the interval doubling after each update, and
-refreshed at turn end. It sends at most 20 updates per task. Failures past the
-budget keep their own card for up to 50 calls. The budget survives turns,
-emitter recreation and restarts because a new runtime seeds it from the host
-journal. Bookkeeping uses 1,024-entry LRU maps. `session/load` folds older
-journals to the same bound.
+A review found that worker cards were bounded but coordinator/engine tool cards were not. The fix adds a total budget per task, not per emitter. The first 150 distinct calls, or 4 MiB of their updates, get normal delta cards with at most 10 updates each; the last slot is kept for the terminal update. Later calls are counted on one aggregate card. It is created at once, then updated at most once per 30 seconds, with the interval doubling after each update, and refreshed at turn end. It sends at most 20 updates per task. Failures past the budget keep their own card for up to 50 calls. The budget survives turns, emitter recreation and restarts because a new runtime seeds it from the host journal. Bookkeeping uses 1,024-entry LRU maps. `session/load` folds older journals to the same bound.
 
 Rejected alternatives: a per-turn budget (turns are unbounded), dropping
 folded calls silently (the user would lose the count), and an unbounded final
@@ -957,21 +906,7 @@ updates are not covered by this budget.
 
 ## 2026-09-26 bounded ACP emissions, schema visibility and mobile compatibility
 
-The approved change set is P1–P6, A1–A3 and B1–B5; P7 (compressing old
-journals) is excluded. Runtime worker cards omit transcripts and raw inputs,
-generic clients receive a rolling tail capped at 20 entries/4 KiB, result
-projections are capped at 16 KiB, coordinator tool fields at 16 KiB each, and
-serialized `session/update` payloads at 32 KiB. Each worker card also has a
-fixed event budget: forward-only status transitions are immediate; other
-changes are progress updates, the first immediate and then at most one per
-30 seconds and eight per card; and a settled card allows at most two further
-refinements. One card is therefore at most 13 updates, whatever the worker's
-size. Titles pass through one normalizer; two spellings of one long title had
-produced 296 worker updates in the live three-worker run, against 9 on the
-baseline. These are bounds on streamed projections; complete task history is
-still retained and grows with work performed. Paseo 0.9.2 retains provider
-events in session history until the session closes, which makes limiting each
-emitted event material to host memory use.
+The approved change set is P1–P6, A1–A3 and B1–B5; P7 (compressing old journals) is excluded. Runtime worker cards omit transcripts and raw inputs, generic clients receive a rolling tail capped at 20 entries/4 KiB, result projections are capped at 16 KiB, coordinator tool fields at 16 KiB each, and serialized `session/update` payloads at 32 KiB. Each worker card also has a fixed event budget: forward-only status transitions are immediate; other changes are progress updates, the first immediate and then at most one per 30 seconds and eight per card; and a settled card allows at most two further refinements. One card is therefore at most 13 updates, whatever the worker's size. Titles pass through one normalizer; two spellings of one long title had produced 296 worker updates in the live three-worker run, against 9 on the baseline. These are bounds on streamed projections; complete task history is still retained and grows with work performed.
 
 The same release makes array contracts self-describing for Codex's MCP
 TypeScript-schema view, returns multiple argument validation errors together,
@@ -985,37 +920,9 @@ the field guidance. The coordinator communication rule remains one complete
 user-facing message without a shorter recap (runtime-enforced after a user
 question since 2026-09-29, see above).
 
-Timeline emission now sends only changed tool-card fields, drops exact
-MCP-text mirrors of structured results, suppresses no-op updates, and uses
-`same_as` references for repeated completed outputs with a bounded 64-key
-cache. An identical `task_get_context` poll returns a compact receipt, and the
-accepted-plan/context results advise the coordinator to end its turn when no
-action is needed. The hint reduces needless polling but is not enforced, and
-worker dispatch began after the coordinator turn ended (since 2026-10-13 it
-begins as soon as the plan is accepted, during that turn). Scale tests show
-bounded event bytes for the tested 10- and 200-tool workload; they do not prove
-constant daemon memory or bound durable history. A live dev-Paseo heap run was
-not performed.
+Timeline emission now sends only changed tool-card fields, drops exact MCP-text mirrors of structured results, suppresses no-op updates, and uses `same_as` references for repeated completed outputs with a bounded 64-key cache. An identical `task_get_context` poll returns a compact receipt, and the accepted-plan/context results advise the coordinator to end its turn when no action is needed. The hint reduces needless polling but is not enforced, and worker dispatch began after the coordinator turn ended (since 2026-10-13 it begins as soon as the plan is accepted, during that turn). Scale tests show bounded event bytes for the tested 10- and 200-tool workload; they do not prove constant daemon memory or bound durable history.
 
-Implementation covered runtime emission and race fix, schema visibility and communication, Paseo timeline bounds, and the phone Hermes diagnosis and fix. Current contracts are
-documented in [ACP observability](../features/observability/index.md#bounded-acp-event-projections)
-and the Codex schema rendering gotcha in [gotchas](gotchas.md).
-
-## 2026-09-26 remove the Paseo Workers composer button and popover
-
-The user steered that the Paseo "Workers" composer pill and the popover it
-opened duplicated the Pipeline panel and should be removed entirely, keeping
-only the popup surface (not the Pipeline panel/tab, worker cards in the chat
-timeline, or the worker detail panel/tab those cards and Pipeline's
-"open worker" action still open). Implemented by removing the
-`workers-${agentId}` composer pill and `WorkerPopover` wiring from
-`integrations/paseo/index.client.tsx`, deleting `client/worker-popover.tsx`
-and the now-dead `client/worker-history-poll.ts` (its only caller), and
-trimming the now-dead `orderPopoverWorkers` helper out of
-`client/worker-popover-status.ts` (its `workerPopoverStatus` export stays:
-`worker-panel.tsx` and `pipeline-model.ts` still use it). The "workers"
-workspace panel, its command-center entry, and the Pipeline panel/pill are
-unchanged. Requested via a delivered user steer.
+Current contracts are documented in [ACP observability](../features/observability/index.md#bounded-acp-event-projections) and the Codex schema rendering gotcha in [gotchas](gotchas.md).
 
 ## 2026-09-23 audit remediation (user-approved)
 
@@ -1051,24 +958,6 @@ or appear in the structured not-verified list with a blocker. The runtime
 renders the list into the stored synthesis. This prevents
 silent omission while leaving the coordinator able to replan verifiable gaps.
 
-## 2026-09-24 standing live-call approval and isolated Paseo decision
-
-Superseded on 2026-09-28: paid live checks now need an explicit owner request
-naming `cli` or `desktop`; the isolation rules below still apply.
-
-The owner authorized paid model calls by default for live verification and
-directed that such testing run through the isolated dev Paseo instance. For
-applicable live checks, use the permanent `~/.paseo-dev` daemon, its separate
-Electron profile at `~/.config/Paseo-dev`, a disposable project, and the
-Cortex runtime launched by that dev daemon from the explicit absolute checkout
-plugin path. Never run these checks through production `~/.paseo` or the
-production Cortex agent. The existing production Codex and Claude accounts may
-be used through the approved isolated setup; do not create test accounts, copy
-credentials, or perform isolated engine login. Check native login status
-without printing credentials before relying on either engine.
-
-Historical rule (superseded and revoked): the 2026-09-24 standing paid-call approval and named route are no longer valid. Current qualification is no-paid by default; only a new explicit owner request naming an allowed mode and exact supported route can authorize a paid check. Heavy models remain prohibited in routine live qualification. The probe scripts still require both `--i-authorize-paid-call` and `--approval-ref`. Never mark an unobserved check as passed.
-
 ## 2026-09-28 review follow-ups, prompt rollback and worker hand-off
 
 The follow-up defects and operational improvements were
@@ -1081,8 +970,7 @@ and [observability](../features/observability/index.md).
   `command_run` or a runtime-owned final-verification command with identical
   argv, complete exit-0 execution, untruncated output and the current reviewed
   digest matching the gap author's runtime-observed publication or review binding,
-  regardless of execution order. Only authoritative credit makes a speculative
-  run eligible. Closure references are durable but rederived, not trusted as claims. Same-name fix-lineage closure is reserved
+  regardless of execution order. Closure references are durable but rederived, not trusted as claims. Same-name fix-lineage closure is reserved
   for command-less legacy gaps. Broad fallback fix cycles preserve direct plan
   dependency edges
   while retaining parallelism between independent branches.

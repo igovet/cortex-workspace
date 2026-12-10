@@ -1112,7 +1112,7 @@ html[data-hidden] *, html[data-hidden] *::after { animation-play-state: paused !
 .ws-list, .ws-pal-b, .term-body { margin-bottom: 0; }
 ::-webkit-scrollbar-thumb { min-height: 32px; min-width: 32px; }
 
-/* Tool steps, the same in Conversation and in a worker's feed: the Paseo rows. */
+/* Tool steps, the same in Conversation and in a worker's feed: the reference rows. */
 .fold-block { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .fold-h { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .fold-h .fold { flex: 1 1 auto; display: flex; align-items: center; gap: 8px; min-width: 0; height: auto; min-height: 30px; padding: 5px 10px 5px 6px; border-radius: var(--r-ctl); background: var(--bg-input); text-align: left; }
@@ -1839,3 +1839,5 @@ html:has(.ws-pane:not([data-parked]) .mobile-sprint-bar) { overscroll-behavior-x
 }
 .l-page:has(.mobile-sprint-bar) .ws-list .lrow > .st { grid-column: 2; }
 .l-page:has(.mobile-sprint-bar) .ws-list .lrow > :is(:nth-child(3), :nth-child(5)) { display: none; }
+.dc-discard { display: grid; gap: 4px; padding: 8px 12px; }
+.dc-discard-files { margin: 0; padding-left: 18px; max-height: 8em; overflow: auto; font-family: var(--ws-mono, monospace); }

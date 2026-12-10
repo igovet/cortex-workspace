@@ -47,6 +47,10 @@ impl Observation {
                 .collect();
             packet["read_scope_covers_change"] = json!(excluded.is_empty());
             packet["outside_read_scope"] = json!(excluded);
+            // What the runtime's early checks did while the node's worker edited:
+            // passed, failed or not run, each with its reason. It is not a
+            // verification pass; the final run is complete.
+            add_early_checks(&mut packet, task);
             review_reading(db, task, node, &mut packet)?;
             return Ok(packet);
         }
@@ -85,6 +89,35 @@ impl Observation {
             });
         }
         Ok(packet)
+    }
+}
+
+/// Put the early-check report of the task into a node review packet.
+fn add_early_checks(packet: &mut Value, task: &str) {
+    packet["early_checks"] = crate::native_early_checks::shared().report(task);
+}
+
+#[cfg(test)]
+mod early_check_tests {
+    use super::*;
+    use crate::native_early_checks::{shared, Target};
+
+    #[tokio::test]
+    async fn a_node_review_packet_carries_the_early_check_report() {
+        let root = std::env::temp_dir().join(format!("packet-early-{}", native_effects::identity().unwrap()));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/a.md"), "x").unwrap();
+        let task = format!("packet-{}", native_effects::identity().unwrap());
+        let mut packet = json!({"node_review":{}});
+        add_early_checks(&mut packet, &task);
+        assert_eq!(packet["early_checks"]["status"], "not_run");
+        assert_eq!(packet["early_checks"]["final_full_suite_required"], true);
+        let check: Vec<String> = ["cargo", "test", "-p", "a"].map(String::from).to_vec();
+        shared().register(&task, Target { root, logical: None }, vec![check], None);
+        shared().note_change(&task, ["docs/a.md".to_owned()]);
+        add_early_checks(&mut packet, &task);
+        assert_eq!(packet["early_checks"]["declared_checks"]["not_run"][0]["reason"], "docs_only");
+        shared().stop(&task);
     }
 }
 

@@ -52,7 +52,7 @@ describe("interface rules", () => {
     expect(workingBranchCopy("en-US").label).toBe("Working branch");
     expect(workingBranchCopy("ru-RU").label).toBe("Рабочая ветка");
     for (const locale of ["en-US", "ru-RU", "ru"]) {
-      expect(workspaceCopy("questionRecommended", locale)).toBe("suggested");
+      expect(workspaceCopy("questionRecommended", locale)).toBe("Recommended");
       expect(workspaceCopy("reviewGoalNotMet", locale)).toBe("Stage approved, goal not met");
       expect(workspaceCopy("coordinatorModels", locale)).toBe("Coordinator models");
     }

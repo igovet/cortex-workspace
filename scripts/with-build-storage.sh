@@ -98,6 +98,9 @@ elif [[ ${1##*/} == cargo && ${2:-} == test ]]; then
     test_tmp=$(outside_git_scratch cortex-test "$caller_tmp")
     chmod 700 -- "$test_tmp"
     export TMPDIR="$test_tmp"
+    # The service's sprint scenarios nest about eight async calls; their debug frames
+    # exceed a test thread's 2 MiB default (3 MiB suffices; the depth is fixed, not recursive).
+    export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"
 fi
 echo "Build evidence: $CORTEX_BUILD_EVIDENCE" >&2
 "$@"

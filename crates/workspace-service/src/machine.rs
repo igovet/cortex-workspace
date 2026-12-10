@@ -35,6 +35,7 @@ pub(crate) mod native;
 pub(crate) use native::{product as native_product, queue_driven_mode};
 mod product;
 // The service takes the owner's queued messages at a task boundary.
+pub(crate) use product::project_profile;
 pub(crate) use product::{
     settle_taken as settle_taken_message, take_queued as take_queued_messages,
 };
@@ -48,6 +49,7 @@ mod project_skills;
 pub(crate) mod retention;
 pub(crate) mod settings;
 pub mod settings_api;
+pub(crate) mod settings_assistant;
 pub(crate) mod short_text;
 pub(crate) mod side_chat;
 mod sprint_dag;
@@ -209,6 +211,54 @@ pub(crate) fn cleanup_review_checkout(
         .map_err(|error| CoreError::Refused(error.code))?
         .ok_or(CoreError::Refused("assignment_worktree_target_busy"))?;
     assignments::cleanup_review(store, task, owner, assignment).map(|_| ())
+}
+
+/// Bounded reconciliation of automatic worker checkouts: removes integrated copies
+/// and copies of finished tasks that provably hold nothing, prunes records whose
+/// directory is gone, and reports (never removes) copies holding unintegrated
+/// changes. The database lane is held only for the short record steps; the
+/// deletion itself runs on a blocking thread under the repository lock.
+pub(crate) async fn reconcile_assignment_checkouts(
+    executor: &std::sync::Arc<cortex_core::store::executor::StoreExecutor>,
+    state: &std::path::Path,
+) -> cortex_core::CoreResult<cortex_core::workspace::worktrees::assignments::cleanup::CleanupReport>
+{
+    use cortex_core::{workspace::worktrees::assignments::cleanup, CoreError};
+    let closed = || CoreError::Refused("native_host_closed");
+    let first_state = state.to_owned();
+    let planned = executor
+        .publication(move |store| {
+            let Some(lock) =
+                settings::Lock::try_new(&first_state, &git::repo_lock(store.key().root()))
+                    .map_err(|error| CoreError::Refused(error.code))?
+            else {
+                return Ok(None);
+            };
+            let worktrees = worktree_directory(&first_state).ok();
+            let (planned, retained) = cleanup::plan(store, worktrees.as_deref())?;
+            Ok(Some((
+                lock,
+                store.key().checkout_root().to_owned(),
+                planned,
+                retained,
+            )))
+        })?
+        .await
+        .map_err(|_| closed())??;
+    let Some((lock, root, planned, retained)) = planned else {
+        return Ok(Default::default());
+    };
+    let results = tokio::task::spawn_blocking(move || {
+        let results = cleanup::run(&root, planned);
+        drop(lock);
+        results
+    })
+    .await
+    .map_err(|_| closed())?;
+    executor
+        .publication(move |store| Ok(cleanup::settle(store, results, retained)))?
+        .await
+        .map_err(|_| closed())?
 }
 
 pub(crate) fn prepare_assignment_checkout(

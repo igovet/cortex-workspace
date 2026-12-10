@@ -1,7 +1,7 @@
 import { taskBranch } from "./task-branch";
 import { externalWaiters, recordedCoordinatorRoute } from "./session-model";
 import { createEffect, createMemo, createSignal, on, Show, type JSX } from "solid-js";
-import { capabilityOf, taskRenamable, type Activity, type CommandReceipt, type Task, type Worker } from "@cortex/workspace-domain";
+import { capabilityOf, effectiveProfile, taskRenamable, type Activity, type CommandReceipt, type Task, type Worker } from "@cortex/workspace-domain";
 import { asOf, automaticAcceptanceHold, clock, dayClock, engineLimits, humanStatus, nothingToCommit, ownerHold, sameBranch, windowTitle, sprintModeLabel, sprintTitle, type TaskView } from "./selectors";
 import { useWs } from "./ctx";
 import { taskActionsFor } from "./task-actions-model";
@@ -17,10 +17,12 @@ import { pauseSettingsPage, checkedResult, checksOf, closeBlocked, closeConseque
 import { StopCommand, VERIFICATION } from "./worker";
 import { archiveBlocked, ARCHIVE_STOP_UNCONFIRMED } from "./git-actions-model";
 import { spendRows, StallBadge, useLiveSpend } from "./task-spend";
+import { breakdownView, TimeBreakdownView } from "./time-breakdown";
 import { CheckRows } from "./review";
 import { WorkFold } from "./work-dock";
 import { LoadingStrip } from "./skeleton";
 import { autoOf, autoRouteRows, autoText } from "./auto-route";
+import { PROFILE_SOURCE_WORD, ProfileMenu, profileName } from "./profile-pick";
 
 const useModel = (id: () => string) => {
   const ws = useWs();
@@ -194,6 +196,12 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
     return stateChip(m());
   };
   const settings = () => taskSettings(m());
+  // Task, then sprint, then project, then the global default. A pinned task keeps its settings; Re-apply takes the profile's current ones.
+  const profile = () => effectiveProfile(m().view.machine.config, { project: m().view.project, sprint: m().view.sprint, task: { settings: settings() } });
+  const profileOff = () => ws.gate("set_task_settings");
+  const inheritedProfile = () => effectiveProfile(m().view.machine.config, { project: m().view.project, sprint: m().view.sprint });
+  // A saved settings object cannot drop its profile, so "same as inherited" pins the profile that is inherited now.
+  const setProfile = (id: string | null) => { const target = id ?? inheritedProfile().id; if (target) void ws.run({ type: "set_task_settings", taskId: m().view.id, settings: { ...settings(), profile: { id: target } } }); };
   const checks = createMemo(() => checksOf(m()));
 
   const limits = createMemo(() => engineLimits(ws.store.state(), m().view.machine));
@@ -271,6 +279,8 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
           <button class="btn btn-line btn-sm ws-mt8" type="button" onClick={() => { if (!ws.panels.terminalOpen()) ws.toggleTerminal(); }}>Open terminal here</button>
         </Show>
       </WorkFold></Show>
+      <Show when={t().spend?.timeBreakdown}>{b =>
+        <WorkFold label="Where the time went" icon="hourglass" value={breakdownView(b(), ws.store.clock())?.summary} defer><TimeBreakdownView task={t()} /></WorkFold>}</Show>
       <WorkFold label="Run details" icon="settings" defer>
         <Show when={m().view.sprint}>{s => <div class="ins-sec"><div class="ins-h"><span>Sprint</span></div>
           <Kv rows={[["Sprint", sprintTitle(s())], ["Run mode", sprintModeLabel[s().runMode]], ["Blocks", `${blocks()} task${blocks() === 1 ? "" : "s"}`]]} /></div>}</Show>
@@ -279,7 +289,14 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
           <Show when={ws.store.taskRouteKnown?.(m().view.id) ?? true} fallback={<LoadingStrip label="Reading this task's route" class="ws-route-pending" />}>
             <Kv rows={[["Coordinator model", recordedCoordinatorRoute(m(), ws.store.mode === "demo") ? ws.route(recordedCoordinatorRoute(m(), ws.store.mode === "demo")) ?? "" : autoOf(settings()) ? autoText(autoOf(settings())!) : ws.route(settings()) ?? ""], ...(ws.store.state().options.modes.length ? [["Access", modeLabel(settings().mode)] as [string, string]] : []), ...(ws.store.state().options.languages.length ? [["Language", languageLabel(settings().language)] as [string, string]] : [])]} />
             <Show when={usesMachineRoute(m()) && ws.route(settings())}><div class="cap faint">What this machine sets for every task.</div></Show>
-          </Show></div>
+          </Show>
+          <Kv rows={[["Settings profile", profile().id ? `${profileName(profile())}, from ${PROFILE_SOURCE_WORD[profile().source]}` : "No profile applies"]]} />
+          <Show when={profile().deleted}><div class="cap faint">This profile was deleted. The task keeps the settings it was pinned with.</div></Show>
+          <div class="row ws-gap4 ws-mt8">
+            <ProfileMenu id="m-task-profile" label="Settings profile" config={m().view.machine.config} inherited={inheritedProfile()}
+              value={settings().profile?.id ?? null} onPick={setProfile} disabled={profileOff()} />
+            <Show when={settings().profile}><button class="btn btn-line btn-sm" type="button" disabled={!!profileOff()} data-tooltip="Pin the profile's current settings to this task" onClick={() => setProfile(settings().profile!.id)}>Re-apply profile</button></Show>
+          </div></div>
         {/* Cortex Adaptive Auto: what the runtime resolved for the coordinator, and why. */}
         <Show when={t().coordinatorResolution}>{r =>
           <div class="ins-sec" data-auto-route=""><div class="ins-h"><span>Auto routing</span></div><Kv rows={autoRouteRows(r(), autoModelLabel)} /></div>}</Show>

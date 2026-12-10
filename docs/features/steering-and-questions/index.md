@@ -2,7 +2,6 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
-
 The runtime retains the original goal separately from coordinator messages and
 worker reports. User sources continue to be captured with exact source/session
 identity before they are delivered. Replayed user text does not become a new
@@ -19,60 +18,7 @@ While the coordinator decides how to proceed, Workspace shows that the
 coordinator is deciding the next step. The owner's decision appears when the
 runtime records the question.
 
-The coordinator requests a user question through the advertised
-`user_question_request` schema. The runtime atomically records its delivery
-receipt, pending question, resume phase and `WAITING_USER` transition before
-contacting the ACP client. Supported clients receive the existing elicitation
-form; other clients receive the question and options as ordinary chat text.
-A declined, cancelled or timed-out elicitation leaves the question open.
-Each question includes the context the owner needs to decide, with
-choice-specific consequences shown alongside the options. Each member of a
-batch carries its own explanation. Cortex stores this text with the question,
-so it is available when the form opens and when a pending question is restored.
-In Workspace, resuming a task paused on a question restores the same wait;
-it does not start another engine turn. Decision history is paged by both card
-count and encoded bytes so long answers do not hide the next question. The
-cursor stays tied to one decision revision, and each card is returned whole.
-The optional Markdown description appears below each question heading, including
-each member of a batch. It carries the circumstances, evidence and consequences
-that help the owner choose. When a choice depends on inspecting files, the
-description names each verified variant and its path in backticks and says what to compare. Option details
-state what each answer does. Russian worker-question translation preserves
-these paths in the saved card. A failed translation turn or an invalid translation
-gets up to two retries with the same source. If translation remains unavailable, or the source exceeds the
-translation service’s input limit, the worker opens the ordinary question in its
-original language. A batch retains each question, description, topic, option
-order and recommendation. For a failed assignment with a previously recorded
-untranslated question, the blocked-node coordinator can prepare the decision.
-If that turn times out, the runtime uses the retained source question.
-Workspace also restores an existing generic fallback card when its opening
-matches one retained source question from that assignment and revision. The
-owner can answer it under the same question ID after reopening the task.
-Workspace opens available checkout files via
-its existing link handling and offers the path when a file cannot be opened.
-Reopening uses the stored heading and description. Older questions continue
-to display their original text. ACP clients with a single question text field
-receive the heading and description together.
-Workspace attributes a question to its recorded coordinator, worker role, or
-runtime source, including after an answer or reopen. An existing answer reused
-by a batch keeps the attribution of its original question. Older questions
-without source evidence have no author label.
-For a normal coordinator or worker question, the asker supplies one recommended
-option by its 1-based position, independently for each member of a batch.
-Cortex refuses a missing or out-of-list recommendation before opening the
-question. Workspace marks it beside the label; Paseo shows the mark as the
-option description. Neither client preselects it. Labels, answer identities
-and custom answers stay unchanged, and older questions without recommendation
-metadata still display. Exact skill proposals keep their approval/decline
-pair and recommend approval unless explicitly marked otherwise; runtime stop
-questions retain the runtime's own recommendation. No recommendation counts
-as an answer.
-The runtime marks one answer in its own fixed-answer questions the same way
-(retry now after an infrastructure interruption, retry later after a broken
-loop). Plain ACP clients receive the recommended option with a visible suffix
-on its label, " (Recommended)" or " (рекомендую)" by task language; the answer
-identity is unchanged. Workspace shows "Recommended": its interface is English
-whatever the task language.
+The coordinator requests a user question through the advertised `user_question_request` schema. The runtime atomically records its delivery receipt, pending question, resume phase and `WAITING_USER` transition before contacting the ACP client. Supported clients receive the existing elicitation form; other clients receive the question and options as ordinary chat text. A declined, cancelled or timed-out elicitation leaves the question open. Each question includes the context the owner needs to decide, with choice-specific consequences shown alongside the options. Each member of a batch carries its own explanation. Cortex stores this text with the question, so it is available when the form opens and when a pending question is restored. In Workspace, resuming a task paused on a question restores the same wait; it does not start another engine turn. Decision history is paged by both card count and encoded bytes so long answers do not hide the next question. The cursor stays tied to one decision revision, and each card is returned whole. The optional Markdown description appears below each question heading, including each member of a batch. It carries the circumstances, evidence and consequences that help the owner choose. When a choice depends on inspecting files, the description names each verified variant and its path in backticks and says what to compare. Option details state what each answer does. Russian worker-question translation preserves these paths in the saved card. A failed translation turn or an invalid translation gets up to two retries with the same source. If translation remains unavailable, or the source exceeds the translation service’s input limit, the worker opens the ordinary question in its original language. A batch retains each question, description, topic, option order and recommendation. For a failed assignment with a previously recorded untranslated question, the blocked-node coordinator can prepare the decision. If that turn times out, the runtime uses the retained source question. Workspace also restores an existing generic fallback card when its opening matches one retained source question from that assignment and revision. The owner can answer it under the same question ID after reopening the task. Workspace opens available checkout files via its existing link handling and offers the path when a file cannot be opened. Reopening uses the stored heading and description. Older questions continue to display their original text. ACP clients with a single question text field receive the heading and description together. Workspace attributes a question to its recorded coordinator, worker role, or runtime source, including after an answer or reopen. An existing answer reused by a batch keeps the attribution of its original question. Older questions without source evidence have no author label. For a normal coordinator or worker question, the asker supplies one recommended option by its 1-based position, independently for each member of a batch. Cortex refuses a missing or out-of-list recommendation before opening the question. Workspace marks it beside the label; Neither client preselects it. Labels, answer identities and custom answers stay unchanged, and older questions without recommendation metadata still display. Exact skill proposals keep their approval/decline pair and recommend approval unless explicitly marked otherwise; runtime stop questions retain the runtime's own recommendation. No recommendation counts as an answer. The runtime marks one answer in its own fixed-answer questions the same way (retry now after an infrastructure interruption, retry later after a broken loop). Plain ACP clients receive the recommended option with a visible suffix on its label, " (Recommended)" or " (рекомендую)" by task language; the answer identity is unchanged. Workspace shows "Recommended": its interface is English whatever the task language.
 
 Only an answer recorded against that exact question resumes the requesting
 phase. A completed worker-local question (or complete batch) also restores the
@@ -151,6 +97,14 @@ answered, with the retained and new answers available together in request order.
 
 The coordinator's `user_question_request` (single question or each member of a `questions` batch) accepts the optional `decision_kind: "technical"`. It marks a purely technical or process choice, such as whether to run a full test suite, retry, keep both versions of a conflicting file or re-route work, that carries the coordinator's own recommended option. The runtime applies that option without opening an owner question, records `OWNER_QUESTION_DECIDED_BY_RUNTIME` (question, options, chosen option and position, reason `technical_decision_recommended_option`, whether the task is Automatic, revision and request key) so the owner sees the decision and its reason in the task's events, and returns it to the coordinator in the same call (`outcome: decided_by_runtime`, or `decided_by_runtime` beside the batch receipt). The task keeps its state; an Automatic task therefore never stops for such a question. In a batch only the remaining members are asked, together, as one batch and one notification. A question whose text, description or options mention credentials, secrets, tokens, sudo, deletion, paid or production actions, deployment, consent or permission, or Cortex private state is never decided this way, whatever the coordinator declared: it is asked. Skill proposals, scope reductions and owner actions are never decided this way either. A second coordinator question cannot open while one is pending (the task is waiting for the owner), and an exact repeat of an answered question returns the owner's earlier answer. A worker's `ask_question` (single or each batch member) accepts the same optional `decision_kind: "technical"`. When every member is marked and carries the worker's recommended option and none trips the same safety-wording guard (one guard shared by both paths), the runtime applies the recommendations before any consultation, records one `OWNER_QUESTION_DECIDED_BY_RUNTIME` event per question (with `asked_by: worker`) and returns `status: decided_by_runtime` with the chosen answers to the worker; a retry with the same request key replays that receipt. Anything else (unmarked, a mixed batch, a member without a recommendation or with safety wording) takes the existing path: the coordinator is consulted first and only a product, scope or consent decision it cannot settle is asked of the owner. The coordinator's `decision_kind` description tells it to use the marker by default for technical choices. Checkout dispositions keep their existing coordinator consultation and automatic keep-both decision; runtime stops take the continuation ladder and never open a stop question.
 
+#### Technical question timeout
+
+An optional Defaults setting, Technical question timeout (whole minutes, 1 to 10080; empty is off and is the default), lets the runtime decide a technical question the owner has left unanswered. The value is stored in the Workspace's own `defaults.json` as `technical_question_timeout_minutes`, applies to every project of the machine and is read again every few seconds, so a change needs no restart.
+
+Today a question that is marked technical, carries a recommendation and passes the safety wording guard is decided when it is asked, so it never reaches the owner. The timeout is therefore a safety net, not a second decision route. It applies to exactly one kind of open question: one whose every member was declared technical, has a recommended option and passes the same guard, but was nonetheless opened for the owner. The runtime records that fact when a worker question opens (`OWNER_QUESTION_TECHNICAL_PENDING`); a coordinator question in the same position is decided at once and so is never open. Questions asked before this was recorded, unmarked questions, mixed batches (a member that is not technical or has no recommendation), and every question the guard refuses are never marked, so the setting never applies to them. Product and scope decisions, safety consents, permissions, credentials, deletion, sudo, Cortex private state, skill proposals, scope reductions and owner actions are never applied by it, whatever the setting.
+
+The first look after the setting is on records the deadline (`OWNER_QUESTION_TECHNICAL_DEADLINE`: minutes and an absolute time) in the task's event log, so a service restart keeps it and does not restart the wait. Changing the number of minutes records a new deadline counted from the next look; a changed or replaced question no longer matches its record and is never applied. When the deadline passes, one transaction answers every member with its recommended option through the same path as an owner answer and records `OWNER_QUESTION_DECIDED_BY_RUNTIME` with reason `owner_timeout`, the question, the chosen option and the minutes, so the owner finds the decision and its reason in the task's events and the task resumes as after an owner answer. The owner's own answer and this decision commit in the same single writer, so whichever commits first wins: an answer given first is kept and the runtime does nothing; after the runtime has decided, the question is closed. A paused or finished task is not decided for; its question stays open.
+
 Ordinary single and batch questions (coordinator and worker) take each option as a plain string label or as an object `{label, detail}`. The optional `detail` is a short explanation (1–1000 characters, like the label); unknown object fields are refused. Plain-string options stay accepted. Workspace shows the detail under the option; selecting the option returns only its label, so answer matching, routing and replay are unchanged. Skill-proposal approve/decline pairs require plain strings, and runtime stop questions keep their own options. Question text should write file paths in backticks so Workspace can make them clickable. A worker's `ask_question` is one short question line: the details, evidence and consequences go once into the worker's message before the call. This is prompt guidance, not runtime enforcement of Markdown or of one line.
 
 When the coordinator asks about an unavailable word-for-word check for a private
@@ -167,15 +121,15 @@ The runtime records the answer and pauses the task under the normal Pause
 rules. The task keeps its pending work and resumes through Continue. Permission
 cards, skill proposals and runtime stop options keep their own answer rules.
 
-The question contract is role-neutral: structured questions emitted from coordinator, worker, and runtime fallback paths use the same provider handling. The runtime request carries the question text and any answer options; a supported client can render them as a structured form. Paseo uses its installed `QuestionFormCard` with choice labels and an "Other..." field. Related questions can be carried in one batch and displayed in one **paginated** form; the user navigates among members and must answer every member before one all-member submission. This does not mean every field is simultaneously visible. Tabs use the supplied short topic (or bounded question-text fallback), never raw ids. Duplicate headers gain ` 2`, ` 3`, etc., within 24 characters. The provider uses that same unique header list to map Paseo's header-keyed submission back to exact question identities; complete legacy id-keyed maps remain accepted, but mixed key spaces are rejected.
+The question contract is role-neutral: structured questions emitted from coordinator, worker, and runtime fallback paths use the same provider handling. The runtime request carries the question text and any answer options; a supported client can render them as a structured form. Related questions can be carried in one batch and displayed in one **paginated** form; the user navigates among members and must answer every member before one all-member submission. This does not mean every field is simultaneously visible. Tabs use the supplied short topic (or bounded question-text fallback), never raw ids. Duplicate headers gain ` 2`, ` 3`, etc., within 24 characters.
 
-Paseo's provider binds a response to the exact question/session (and, for a batch, each member identity) and sends it to Cortex through the `cortex_question_answer` session-config route. It waits for Cortex's durable acknowledgement before echoing answers or retiring the native card; it retires with deny, never grants an option action. Partial, foreign, conflicting, or rejected answers do not complete the question. Retries preserve the delivery key and payload. On rejection the form remains recoverable; after a successful answer, replay does not add duplicate answer history. A chat reply is also an answer through the normal runtime route.
+Partial, foreign, conflicting, or rejected answers do not complete the question. Retries preserve the delivery key and payload. On rejection the form remains recoverable; after a successful answer, replay does not add duplicate answer history. A chat reply is also an answer through the normal runtime route.
 
-After that acknowledgement, the live chat echo is one user bubble per answered question, reading `Question: <question text> → Answer: <answer>`. A batch member whose question carried a topic gets the topic as a prefix (`<topic>: Question: … → Answer: …`). A single question, a free-text "Other..." answer and each member of a batch all get their own bubble, so the timeline shows what was asked next to what was chosen. The echo is presentation only: the answer Cortex records and the durable replay event are unchanged. The durable replay event is worded differently, `Answered question ('<question>'): <answer>` (or `Answered question ('<question>') via elicitation: <answer>`), so a reloaded chat and a live chat show the same pair in different phrasing. Unit tests cover the echo text in `integrations/paseo/server/provider-question.test.ts` and `provider-question-batch.test.ts`. No rendered Paseo GUI check of the bubble has been recorded.
+After that acknowledgement, the live chat echo is one user bubble per answered question, reading `Question: <question text> → Answer: <answer>`. A batch member whose question carried a topic gets the topic as a prefix (`<topic>: Question: … → Answer: …`). A single question, a free-text "Other..." answer and each member of a batch all get their own bubble, so the timeline shows what was asked next to what was chosen. The echo is presentation only: the answer Cortex records and the durable replay event are unchanged. The durable replay event is worded differently, `Answered question ('<question>'): <answer>` (or `Answered question ('<question>') via elicitation: <answer>`), so a reloaded chat and a live chat show the same pair in different phrasing.
 
-The "Other..." field permits a custom answer for each question. Paseo trims custom text at its UI boundary; the provider does not reinterpret ordinal-looking custom text as an option number. Dismissing/cancelling a form does not invent an answer, and the open question can be presented again during recovery. For legacy scalar cards lacking an exact question identity, the provider retains the native option path. A free-text legacy question may use an instructional card action to expose "Other..."; selecting that action is not an answer and leaves the durable wait open.
+The "Other..." field permits a custom answer for each question. Dismissing/cancelling a form does not invent an answer, and the open question can be presented again during recovery. For legacy scalar cards lacking an exact question identity, the provider retains the native option path. A free-text legacy question may use an instructional card action to expose "Other..."; selecting that action is not an answer and leaves the durable wait open.
 
-A task-global coordinator question still needs an exact answer to its pending question; multiple independently open questions require explicit `/cortex-answer` selection. Text fallback prefixes each question with its current open-list number and separates blocks with a blank line. Both display and command lookup use creation order, immutable batch-member order for tied timestamps, then id as a final tie-breaker. Answering removes a member from the open list, so remaining numbers change; use the latest displayed list. Worker assignment-local questions resume the matching assignment/session when its bound channel permits; a recovered channel without retained session metadata uses task-global recovery instead, without promising same-session continuation. Cancelled or superseded questions cannot be revived by late replies. Other ACP hosts may lack structured forms and receive question/options as chat text: neither the runtime nor plugin can force every model to ask a question or every host to render a UI form. See [Paseo structured-question tests](../../project/verification.md#paseo-plugin-integrationspaseo).
+A task-global coordinator question still needs an exact answer to its pending question; multiple independently open questions require explicit `/cortex-answer` selection. Text fallback prefixes each question with its current open-list number and separates blocks with a blank line. Both display and command lookup use creation order, immutable batch-member order for tied timestamps, then id as a final tie-breaker. Answering removes a member from the open list, so remaining numbers change; use the latest displayed list. Worker assignment-local questions resume the matching assignment/session when its bound channel permits; a recovered channel without retained session metadata uses task-global recovery instead, without promising same-session continuation. Cancelled or superseded questions cannot be revived by late replies. Other ACP hosts may lack structured forms and receive question/options as chat text: neither the runtime nor plugin can force every model to ask a question or every host to render a UI form.
 
 `/cortex-stop` persists cancellation before process cleanup. Cancellation is
 idempotent, fences late runtime results and prevents completion. Engine process
@@ -184,45 +138,15 @@ does not prove that an external process is gone.
 
 ### Stop one worker command with a reason
 
-`/cortex-kill <command-ref> <reason>` requests stopping one exact running
-worker command without cancelling the assignment or current turn. In the Paseo
-CLI, send the same slash command as a user chat message with `paseo send` to the
-bound chat. The required reason is delivered to that worker; it continues its assignment with that
-constraint and must not repeat the same command unchanged. The command ref is
-the gateway command identity shown in the Paseo worker panel or returned by the
-local listing command. Cortex records the request durably; acknowledgement means
-requested, not that the process has already exited. A race with natural command
-exit is reported as missed/already finished, not as a successful stop.
+`/cortex-kill <command-ref> <reason>` requests stopping one exact running worker command without cancelling the assignment or current turn. The required reason is delivered to that worker; it continues its assignment with that constraint and must not repeat the same command unchanged. Cortex records the request durably; acknowledgement means requested, not that the process has already exited. A race with natural command exit is reported as missed/already finished, not as a successful stop.
 
-In Paseo Desktop, open the **Workers** panel, select the worker, then use
-**Running commands → Stop** on the command. Enter a reason and confirm; the
-control remains in the worker panel, not on a native chat tool card. The panel
-shows sending, requested, refused or unconfirmed states and the terminal command
-row shows the command with a stop icon. Open the row to read the recorded reason. Rendered Desktop behavior has
-not been live-qualified for this change.
+Enter a reason and confirm; the control remains in the worker panel, not on a native chat tool card. The panel shows sending, requested, refused or unconfirmed states and the terminal command row shows the command with a stop icon. Open the row to read the recorded reason. Rendered Desktop behavior has not been live-qualified for this change.
 
 For a local owner CLI, inspect or stop commands without launching a model:
 
-The former owner CLI (`cortex_commands`) was removed. In an ACP chat
-send `/cortex-kill <command-ref> <reason>`; for a read-only listing use the
-`cortex-paseo-tools running-commands <project-root> <task-id> <assignment-ref>`
-reader (an empty assignment ref lists every assignment). The list includes only live or unresolved brokered worker commands and a
-scrubbed, bounded argument summary. A stop request must identify one command and
-include non-whitespace reason text (up to 2000 Unicode characters). A refusal
-is reported with its code. These controls cover
-Cortex gateway commands, not native Codex `apply_patch` or OpenCode `execute`
-actions. The Paseo UI and the ACP command have automated coverage, but live
-Paseo Desktop/CLI qualification was not run.
+The former owner CLI (`cortex_commands`) was removed. In an ACP chat send `/cortex-kill <command-ref> <reason>`; for a read-only listing use the `cortex-owner-tools running-commands <project-root> <task-id> <assignment-ref>` reader (an empty assignment ref lists every assignment). The list includes only live or unresolved brokered worker commands and a scrubbed, bounded argument summary. A stop request must identify one command and include non-whitespace reason text (up to 2000 Unicode characters). A refusal is reported with its code. These controls cover Cortex gateway commands, not native Codex `apply_patch` or OpenCode `execute` actions.
 
-`/cortex-finish` (with no argument) is the explicit owner command to close the
-current task **without** claiming unfinished checks passed. It captures the
-command as a real user source before the runtime's stop marker, uses the same
-task-owned worker/coordinator termination and question/steering fencing as
-`/cortex-stop`, and records `USER_FORCE_FINISHED`. The terminal state is
-`CANCELLED`, not verified `COMPLETED`. Paseo's queued-message channel handles an
-exact `/cortex-finish` during an active turn immediately after durable capture,
-instead of waiting for the current worker and review to finish. A replay of
-the same queued message identity cannot create a second closure event.
+`/cortex-finish` (with no argument) is the explicit owner command to close the current task **without** claiming unfinished checks passed. It captures the command as a real user source before the runtime's stop marker, uses the same task-owned worker/coordinator termination and question/steering fencing as `/cortex-stop`, and records `USER_FORCE_FINISHED`. The terminal state is `CANCELLED`, not verified `COMPLETED`. A replay of the same queued message identity cannot create a second closure event.
 
 Force-finish keywords (`Stop`, `Закрыть как есть`, `close as is`, `finish now` and
 the like) apply **only** to the runtime's own stop question, recognised by its structured
@@ -506,70 +430,7 @@ cancelled work (`task_not_resumable`). Workspace's explicit
 [Return for rework](../../cortex-workspace/local-task-execution.md#return-for-rework)
 action is separate and requires a fresh plan.
 
-The previously inspected Paseo 0.9.2 ACP bridge had no native `prompt.steer` (observed in the live implementation checks). The Cortex provider sends a message (text, and any inline
-image or uploaded-file content) through the bridge's concurrent configuration
-channel as `cortex_queued_message` -- durably captured pending steering, not a
-Paseo composer draft --
-waits for durable capture, then acknowledges Paseo's own `steer` result for
-the still-active turn (Paseo's own ACP contract, unrelated to Cortex's
-terminology for the item). If capture races with the end of that turn, the
-provider still acknowledges it for that turn, and the agent starts a
-background continuation using the same source identity so the queued message
-is still processed once, in order, after the turn (and any worker it started)
-finishes. A session loaded before coordinator recovery retains its old ownership
-epoch until the replacement opens; a queued message may use the replacement
-epoch only while this process has an active turn for that exact host session
-and a matching coordinator channel. A different owner or an ended turn is
-refused rather than adopting the database's newer epoch. An image or uploaded
-file is resolved and staged exactly as it would be for an ordinary new-turn
-`session/prompt` (capped at 10 MiB per block, 10 MiB per message); an oversized
-or unreadable image is refused before
-capture, same as a first prompt. Paseo accepts this only as a `steer` result
-for the turn it expects. Any other result makes it cancel that turn
-(`session/cancel`) and resend the message as a new prompt. A `session/cancel`
-followed by a `session/prompt` on the same session is treated as steering, not
-Stop: the cancelled coordinator turn ends, running workers continue, and the
-prompt is applied as steering. A lone `session/cancel` pauses the task only if no
-such prompt follows within a 5-second grace window (`DEFAULT_HOST_CANCEL_GRACE_SECONDS`).
-This pairing rule applies to Paseo sessions only; other clients' cancel pauses at
-once. So when the provider cannot queue a message, it fails the send
-instead of returning a result. An attachment kind this queue path does not
-carry (a forge/review/GitHub attachment, for instance) and a failed config
-acknowledgment both do this. Paseo 0.9.2 displays a rejected send as a host
-error. It cannot suppress that host error while preserving the running turn,
-and a provider notice would display the same error a second time. The provider
-therefore emits no notice on refusal; the single host error says that nothing
-was sent and, when available, includes Cortex's reason and retry guidance.
-Nothing reaches Cortex. The current turn and its workers keep running, and the
-user can send the message again. This failure is not displayed in the styled
-plugin notice block because Paseo does not expose a safe single-channel outcome
-for it. An explicit Stop
-(a lone `session/cancel` that is not followed by a prompt, after the grace window) or
-`/cortex-stop` remains an interruption: the former moves the task to RECOVERING and
-fences unfinished work; the latter permanently cancels it. A worker that steering
-leaves running keeps a running card (see
-[worker cards across steering](#worker-cards-across-steering)). Worker questions are assignment-local persisted waits.
-The worker ends its tool turn without an incomplete result; after a real answer,
-the runtime resumes that same assignment and attempt with the next prompt in the
-same healthy engine session. Sibling work can continue. The answer counts as delivered when that
-turn ends normally on a still-current channel, when the attempt records its result,
-or when the engine made any tool call through the channel during the answer's turn.
-A call in that turn can itself end the assignment (a replan request cancels it and
-closes the resuming wait as `cancelled`); the answer is then settled, not reported
-as `native_answer_delivery_unconfirmed` (`SessionDriver::continue_answer` in
-`crates/workspace-service/src/native_sessions.rs`). The worker is not
-reprovisioned and the coordinator does not need to submit a replacement plan for
-this ordinary question flow. Multiple open worker questions require explicit
-selection; decline, timeout or a text-only host response leaves the wait open.
-Stop, cancellation, replan or loss of the owning session can cancel or orphan a
-wait; process-loss recovery may replace the worker rather than continue its old
-session. These worker waits are distinct from the coordinator's task-global
-`WAITING_USER` question described above. If a recovered worker channel has no
-retained engine-session binding, ordinary tools still use their normal authority
-checks and its question uses task-global `WAITING_USER` recovery instead.
-The exact answer resumes the saved execution/review phase, without a guarantee
-of continuing the original session. Access-decision continuation still requires
-a retained session binding.
+If capture races with the end of that turn, the provider still acknowledges it for that turn, and the agent starts a background continuation using the same source identity so the queued message is still processed once, in order, after the turn (and any worker it started) finishes. A session loaded before coordinator recovery retains its old ownership epoch until the replacement opens; a queued message may use the replacement epoch only while this process has an active turn for that exact host session and a matching coordinator channel. A different owner or an ended turn is refused rather than adopting the database's newer epoch. An image or uploaded file is resolved and staged exactly as it would be for an ordinary new-turn `session/prompt` (capped at 10 MiB per block, 10 MiB per message); an oversized or unreadable image is refused before capture, same as a first prompt. Any other result makes it cancel that turn (`session/cancel`) and resend the message as a new prompt. A `session/cancel` followed by a `session/prompt` on the same session is treated as steering, not Stop: the cancelled coordinator turn ends, running workers continue, and the prompt is applied as steering. A lone `session/cancel` pauses the task only if no such prompt follows within a 5-second grace window (`DEFAULT_HOST_CANCEL_GRACE_SECONDS`). So when the provider cannot queue a message, it fails the send instead of returning a result. An attachment kind this queue path does not carry (a forge/review/GitHub attachment, for instance) and a failed config acknowledgment both do this. Nothing reaches Cortex. The current turn and its workers keep running, and the user can send the message again. An explicit Stop (a lone `session/cancel` that is not followed by a prompt, after the grace window) or `/cortex-stop` remains an interruption: the former moves the task to RECOVERING and fences unfinished work; the latter permanently cancels it. A worker that steering leaves running keeps a running card (see [worker cards across steering](#worker-cards-across-steering)). Worker questions are assignment-local persisted waits. The worker ends its tool turn without an incomplete result; after a real answer, the runtime resumes that same assignment and attempt with the next prompt in the same healthy engine session. Sibling work can continue. The answer counts as delivered when that turn ends normally on a still-current channel, when the attempt records its result, or when the engine made any tool call through the channel during the answer's turn. A call in that turn can itself end the assignment (a replan request cancels it and closes the resuming wait as `cancelled`); the answer is then settled, not reported as `native_answer_delivery_unconfirmed` (`SessionDriver::continue_answer` in `crates/workspace-service/src/native_sessions.rs`). The worker is not reprovisioned and the coordinator does not need to submit a replacement plan for this ordinary question flow. Multiple open worker questions require explicit selection; decline, timeout or a text-only host response leaves the wait open. Stop, cancellation, replan or loss of the owning session can cancel or orphan a wait; process-loss recovery may replace the worker rather than continue its old session. These worker waits are distinct from the coordinator's task-global `WAITING_USER` question described above. If a recovered worker channel has no retained engine-session binding, ordinary tools still use their normal authority checks and its question uses task-global `WAITING_USER` recovery instead. The exact answer resumes the saved execution/review phase, without a guarantee of continuing the original session. Access-decision continuation still requires a retained session binding.
 
 Workers may also request additional exact project paths needed for their
 assignment. Safe requests are granted only after runtime validation against role,
@@ -682,33 +543,7 @@ position and elapsed time (`Verify project · 2/4 · 12 min`); a full Storybook 
 
 ## Worker cards across steering
 
-A worker's coordinator-timeline card is one ACP tool call (`worker:<assignment>`)
-that outlives the coordinator turn which created it; the runtime keeps sending
-its updates, and its real outcome, in later turns. The ACP feed of a
-cancelled prompt therefore still carries `worker:` card updates
-(`Agent._make_emit_tool_call`); its other updates stop with the turn. Before
-that, every update to a card created by a turn Paseo cancelled was dropped
-(not sent and not journaled), so a steered worker's outcome and a lone Stop's
-cancellation never reached the card.
-
-The Paseo ACP bridge settles every tool call that is still `pending` or
-`in_progress` when a prompt ends. It does this itself
-(`terminalizeTransientItems`), not from an agent update, and merges later
-updates that carry no status into that settled status. In `@getpaseo/plugin`
-0.9.1 (this plugin's pinned dev dependency) the settled timeline item is
-`failed` for a cancelled turn and `completed` for a completed one; in the
-bridge bundled with the Paseo 0.11.4 application, a cancelled turn's
-item is `canceled` (its merged snapshot is still `failed`). Under
-cancel-then-prompt steering this showed a still-running worker as Failed
-(`Tool call failed: <title>`) or, on 0.11.4, Canceled.
-
-The Cortex provider keeps each worker card on the status Cortex last sent
-(`integrations/paseo/server/worker-card-fence.ts`). It reads the raw ACP frames
-before the bridge, restores that status in the bridge's merged snapshot, and
-withholds the bridge's own settlement (`failed`, `canceled` or `completed`) of
-a worker card Cortex still reports running when the turn was cancelled
-(steering or Stop) or completed. The card
-keeps its identity and stays running until Cortex reports the outcome. Limits:
+A worker's coordinator-timeline card is one ACP tool call (`worker:<assignment>`) that outlives the coordinator turn which created it; the runtime keeps sending its updates, and its real outcome, in later turns. The ACP feed of a cancelled prompt therefore still carries `worker:` card updates (`Agent._make_emit_tool_call`); its other updates stop with the turn.
 
 - A prompt that itself failed (an agent error or a lost transport) keeps the
   bridge's failure: nothing then shows the worker survived.
@@ -721,49 +556,21 @@ keeps its identity and stays running until Cortex reports the outcome. Limits:
 - Other tool calls, and cards Cortex never reported in this connection, keep the
   bridge's behavior.
 
-The runtime half is covered by the Rust incoming-ACP suite (the
-runtime never settles the steered worker's card; the same card later reports
-its result). `integrations/paseo/server/provider-worker-steer.test.ts` (in
-`npm --prefix integrations/paseo run test:steer`) drives the real installed
-bridge through the assembled provider with a scripted agent: durable steer,
-repeated cancel-then-prompt steering, a turn that completes while the worker
-runs, the real outcome, a stale late frame, genuine failures, a lone Stop, a
-failed prompt and history reload. `integrations/paseo/client/client-bundle.test.ts` checks the
-resulting card props. These establish provider and presentation inputs, not
-rendered Paseo Desktop behavior. Timeline records Paseo already stored from an
-earlier plugin version are not rewritten.
-
 ## Native composer queue versus captured steering
-
-Read-only inspection of the installed Paseo 0.10.2 client on 2026-10-02 confirmed a separate native composer queue with Edit and Send now, but no Cancel/Remove action. Its plugin runtime exposes no composer-write or native-queue mutation API. Installed-helper tests exercise native queue/edit/send behavior without launching Paseo; they are not rendered GUI qualification.
 
 ### Why sent messages have no Edit icon
 
-Paseo renders the pencil only for items in its **client-side composer queue**,
-as chips above the composer, not for sent timeline bubbles. In default Steer
-mode, Enter sends the message to Cortex immediately. Cortex acknowledges durable
-capture and emits a normal `user_message` plus a `steer` result; waiting for the
-workers to finish does not turn that captured source into a native composer
-queue item. No provider capability, pending-message status or edit handler in
-the installed API makes a sent bubble editable. The earlier change implemented
-safe native queue draining and documented native Edit, not editing delivered
-Cortex steering. Those are different queues.
+In default Steer mode, Enter sends the message to Cortex immediately. Cortex acknowledges durable capture and emits a normal `user_message` plus a `steer` result; waiting for the workers to finish does not turn that captured source into a native composer queue item. No provider capability, pending-message status or edit handler in the installed API makes a sent bubble editable. The earlier change implemented safe native queue draining and documented native Edit, not editing delivered Cortex steering. Those are different queues.
 
-After the first successful busy-turn send per provider session, Cortex now
-shows an informational notice explaining this distinction and the actual
-Ctrl/Cmd+Enter/pencil workflow. It does not change settings, resurrect a draft,
-or claim the delivered message can be edited. Capture refusals still use only
-Paseo's host error, without a duplicate notice.
+After the first successful busy-turn send per provider session, Cortex now shows an informational notice explaining this distinction and the actual Ctrl/Cmd+Enter/pencil workflow. It does not change settings, resurrect a draft, or claim the delivered message can be edited.
 
 This native queue is not Cortex's durably captured steering ledger described above. Once Cortex acknowledges steering, its immutable source history and requirement revision already include that input, and recovery capsules include it even before reconciliation. A plugin cannot safely implement Cancel by deleting captured history or Edit by pretending that history was never received. Full per-message Cancel/Edit restoring all content to the existing host composer is not implemented. The owner-selected alternative uses native Edit and the two-step cancellation workaround below; Cortex adds no Withdraw action, separate editor or simulated native controls. CLI checks cannot qualify that rendered interaction.
 
 ### Owner-selected native Edit workaround
 
-Keep Paseo's default `sendBehavior: "steer"`; this guidance does not change the
-owner's settings or drafts. While Cortex works:
+"steer"`; this guidance does not change the owner's settings or drafts. While Cortex works:
 
-- **Ctrl/Cmd+Enter** puts the message in Paseo's native, pre-delivery composer
-  queue. Plain **Enter** sends durable Cortex steering immediately instead.
+- Plain **Enter** sends durable Cortex steering immediately instead.
 - The **pencil on the chip above the composer** is Edit; it is not an icon on
   a sent chat bubble. On a still-queued native item, **Edit** removes it from
   that queue and restores it to the existing composer without sending. Edit
@@ -781,14 +588,7 @@ owner's settings or drafts. While Cortex works:
 - The native queue appears to be in-memory; loss on reload/restart is inferred,
   not qualified. Do not rely on it as durable storage.
 
-Do **not** switch to `sendBehavior: "queue"` for this workflow. In the installed
-Paseo 0.11.2 bundle, **Send now** in that mode, and sending while a question card
-is pending, replace the active turn: the host sends `session/cancel`, then
-`session/prompt` once the cancelled run settles. Cortex treats that pair as steering
-(see the grace-window rule above), so the running workers are not cancelled. A lone
-cancel still pauses the task after the grace window. In default `steer` mode, Send
-now uses the durable steering path. Re-verify this against the installed Paseo before
-relying on it; the rendered GUI behaviour was not qualified.
+Do **not** switch to `sendBehavior: "queue"` for this workflow. Cortex treats that pair as steering (see the grace-window rule above), so the running workers are not cancelled. A lone cancel still pauses the task after the grace window. In default `steer` mode, Send now uses the durable steering path.
 
 Native Edit happens **before Cortex receives anything**: only the replacement
 text is sent/captured when resubmitted; the original native item is gone.
@@ -802,14 +602,6 @@ to send a new correction. A legacy capture lacking this checksum (or damaged
 metadata) also fails closed on retry because exact content cannot be established.
 No source history, requirement revision or pending steering is replaced by a
 refused edit. This adds no schema migration or new client edit API.
-
-The explicit no-paid installed-helper check is
-`npm --prefix integrations/paseo run test:native-queue -- "$PASEO_CLIENT_BUNDLE"`,
-where `PASEO_CLIENT_BUNDLE` is the inspected installed Metro JavaScript bundle
-under `/opt/Paseo/resources/app-dist/`. It executes only selected queue helpers
-with stand-in dependencies and the real Cortex provider wrapper: edited content
-only, consumed-id refusal, and send-failure restoration. It does not start a
-daemon, call an engine, or qualify rendered controls or reload persistence.
 
 ### Continuation delivery ownership
 

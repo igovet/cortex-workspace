@@ -53,6 +53,8 @@ export function createPanels(phone = false, streaming = createStreamingTextPrefe
   const [links, setLinks] = persisted<"direct" | "chain">("cw.graph.links", "direct", v => v === "direct" || v === "chain");
   // The side chat's place, size and state, the same for every task.
   const [sideChat, setSideChat] = persisted<SideChatPlace>("cw.ws.sideChat", SIDE_CHAT_PLACE, isSideChatPlace);
+  // The settings assistant's panel ("Auto configuration"): its own place, shown on every Settings page.
+  const [autoConfig, setAutoConfig] = persisted<SideChatPlace>("cw.ws.autoConfig", SIDE_CHAT_PLACE, isSideChatPlace);
   // Held by the screen on view. Nothing here is stored: a yield ends as soon as its screen lets go.
   const holds = new Map<object, { why: Exclude<SidebarYield, null>; opened: () => void }>();
   const [held, setHeld] = createSignal<SidebarYield>(null);
@@ -72,7 +74,7 @@ export function createPanels(phone = false, streaming = createStreamingTextPrefe
     sidebarHidden, sidebarView, setSidebarView, sidebarWidth, rightWidth, setRightWidth, terminalOpen, expanded, pins, sort, setSort, lastMachine, setLastMachine, wide,
     notifications, setNotifications, autosave, setAutosave, showAllTools, setShowAllTools, ...streaming, voice, setVoice, advanced,
     planView, setPlanView, convHidden, setConvHidden, minimap, setMinimap, links, setLinks, graph,
-    sideChat, setSideChat,
+    sideChat, setSideChat, autoConfig, setAutoConfig,
     setAdvanced(id: string, open: boolean) { setAdvanced({ ...untrack(advanced), [id]: open }); },
     /** The sidebar as drawn: the owner's choice, unless a screen holds it away for now. */
     sidebarShown: () => !sidebarHidden() && held() === null,

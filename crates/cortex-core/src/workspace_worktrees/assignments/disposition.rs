@@ -32,6 +32,40 @@ struct Binding {
 struct Retained {
     binding: Binding,
     path: std::path::PathBuf,
+    tree: Worktree,
+}
+
+pub(super) const DISCARD_DECIDED: &str = "ASSIGNMENT_WORKTREE_DISCARD_DECIDED";
+const DISCARD_ACTION: &str = "discard_worktree";
+const DISCARD_PATCH_ACTION: &str = "discard_worktree_save_patch";
+/// Longest file list carried in the owner's question; the digest covers all files.
+const DISCARD_SHOWN_FILES: usize = 50;
+
+/// The two owner-only options the runtime appends to an authored checkout
+/// question that holds unintegrated changes. They are never part of the
+/// action list a coordinator may author, recommend or decide.
+fn discard_options(retained: &Retained) -> CoreResult<Vec<Value>> {
+    let loss = retained.tree.loss()?;
+    if loss.files.is_empty() && loss.commits == 0 {
+        return Ok(Vec::new());
+    }
+    let facts = |save_patch: bool| {
+        json!({
+            "files":loss.files.iter().take(DISCARD_SHOWN_FILES).map(|(path, _)| path).collect::<Vec<_>>(),
+            "file_count":loss.files.len(),"commits":loss.commits,"bytes":loss.bytes(),
+            "digest":loss.digest(),"save_patch":save_patch,
+        })
+    };
+    let summary = format!(
+        "{} changed file(s), {} byte(s), {} unmerged commit(s). The worktree, its branch and its directory are deleted permanently and this cannot be undone.",
+        loss.files.len(), loss.bytes(), loss.commits
+    );
+    Ok(vec![
+        json!({"label":"Discard the worktree and its changes","detail":summary,
+            "action":DISCARD_ACTION,"destructive":true,"discard":facts(false)}),
+        json!({"label":"Save a patch, then discard the worktree","detail":format!("{summary} A patch of every change is first saved to the task's attachments."),
+            "action":DISCARD_PATCH_ACTION,"destructive":true,"discard":facts(true)}),
+    ])
 }
 
 fn observed(db: &Connection, task: &str, assignment: &str) -> CoreResult<Option<Retained>> {
@@ -85,12 +119,13 @@ fn observed(db: &Connection, task: &str, assignment: &str) -> CoreResult<Option<
             current_plan_event,
             owner_epoch,
             assignment_ref: assignment.to_owned(),
-            checkout_id: tree.id,
+            checkout_id: tree.id.clone(),
             plan_digest: crate::digest(plan.as_bytes()),
             witness_digest: crate::digest(witness.as_bytes()),
             source_head,
         },
-        path: tree.path,
+        path: tree.path.clone(),
+        tree,
     }))
 }
 
@@ -668,7 +703,10 @@ fn publish_authored_question(
            AND dedup_key LIKE 'assignment-checkout-disposition:%'",
         (crate::now(), task, assignment),
     )?;
-    let options = authored.stored_options();
+    let mut options = authored.stored_options();
+    let discard_from = options.len();
+    options.extend(discard_options(&retained)?);
+    let discard_indices: Vec<usize> = (discard_from..options.len()).collect();
     let keep_both_index = authored
         .action_ids()
         .iter()
@@ -692,7 +730,8 @@ fn publish_authored_question(
             "text_resolver_checked":(reason=="assignment_worktree_conflict").then_some(true),
             "keep_both_index":keep_both_index,"ignored_output_blocker_event":policy.keep_both_event,
             "custody_policy":(reason=="assignment_worktree_cancelled_changes").then_some(super::retained_ignored::POLICY_VERSION),
-            "resume_state":policy.resume_state,"supersedes":supersedes,"option_ids":authored.action_ids()
+            "resume_state":policy.resume_state,"supersedes":supersedes,"option_ids":authored.action_ids(),
+            "discard_indices":discard_indices
         }),
     )?;
     if policy.resume_state.is_some()
@@ -766,7 +805,43 @@ pub(crate) fn answer_tx(
     if retained.binding != binding {
         return refuse("assignment_worktree_disposition_stale");
     }
-    if selected == 0 {
+    let discard = packet["discard_indices"]
+        .as_array()
+        .is_some_and(|all| all.iter().any(|i| i.as_u64() == Some(selected as u64)));
+    if discard {
+        // Irreversible and owner-only: this is the only caller that records it, and
+        // only for an option the runtime itself appended and the owner selected.
+        let facts = &packet["options"][selected]["discard"];
+        let loss = retained.tree.loss()?;
+        if facts["digest"].as_str() != Some(loss.digest().as_str()) {
+            return refuse("assignment_worktree_disposition_stale");
+        }
+        let save_patch = facts["save_patch"] == true;
+        event_tx(
+            db,
+            task,
+            DISCARD_DECIDED,
+            json!({
+                "revision":binding.revision,"current_revision":binding.current_revision,
+                "assignment_ref":binding.assignment_ref,"checkout_id":binding.checkout_id,
+                "question_id":question,"decided_by":"owner","witness_digest":binding.witness_digest,
+                "source_head":binding.source_head,"retained_path":retained.path,
+                "file_list_digest":loss.digest(),"file_count":loss.files.len(),
+                "bytes":loss.bytes(),"commits":loss.commits,"save_patch":save_patch,
+            }),
+        )?;
+        event_tx(
+            db,
+            task,
+            RETAINED,
+            json!({
+                "revision":binding.revision,"current_revision":binding.current_revision,
+                "assignment_ref":binding.assignment_ref,"checkout_id":binding.checkout_id,
+                "question_id":question,"reason":"owner_discarded_checkout","witness_digest":binding.witness_digest,
+                "source_head":binding.source_head,"retained_path":retained.path,
+            }),
+        )?;
+    } else if selected == 0 {
         event_tx(
             db,
             task,

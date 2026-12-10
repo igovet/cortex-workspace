@@ -38,6 +38,10 @@ pub(in crate::machine) fn project(environment: &RouteEnvironment, view: &mut Val
         .as_ref()
         .map(RouteResolver::pace_overview)
         .unwrap_or_default();
+    let provider_keys: Vec<String> = providers
+        .iter()
+        .filter_map(|p| p["provider"].as_str().map(str::to_owned))
+        .collect();
     let revision_number = revision
         .get(7..19)
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
@@ -48,7 +52,8 @@ pub(in crate::machine) fn project(environment: &RouteEnvironment, view: &mut Val
     view["config"]["modelAvailability"] = json!({
         "providers":providers,"pace":pace,
         // Live counts of limited targets: sessions in use, waiting, requests this minute.
-        "slots":crate::native_slots::snapshot()
+        // Each row also says where its limits come from (manual, plan tier, learned).
+        "slots":crate::native_slots::snapshot_with(environment, &availability, &provider_keys)
     });
 }
 

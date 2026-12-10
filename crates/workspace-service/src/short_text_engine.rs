@@ -41,6 +41,9 @@ use std::{
     time::Duration,
 };
 
+/// The machine-level settings assistant's engine run (its own MCP tool channel).
+pub mod assistant;
+
 /// The longest answer kept.
 const MAX_ANSWER: usize = 64 * 1024;
 /// One ACP request inside the run (initialize, session/new, configure).
@@ -456,6 +459,9 @@ async fn turn(
             if let Event::Update(params) = event {
                 collect(&params);
             }
+        }
+        if let Err(error) = &reply {
+            crate::native_slots::observe_error(slot_identity.0, slot_identity.1, error);
         }
         let reply = reply.map_err(|_| "engine_failed")?;
         // A side chat's rejected request (a credential file, a path outside the

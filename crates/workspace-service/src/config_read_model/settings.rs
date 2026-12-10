@@ -183,6 +183,13 @@ fn defaults(v: &Value, workspace: &Value) -> Value {
         out["autoCoordinator"] = json!({"mode":"auto","strategy":or(&auto["strategy"],json!("balanced")),
             "adaptiveEscalation":auto["adaptiveEscalation"].as_bool().unwrap_or(true)});
     }
+    // The optional technical question timeout: absent while it is off.
+    if let Some(minutes) = workspace
+        .get("technical_question_timeout_minutes")
+        .filter(|m| m.is_u64())
+    {
+        out["technicalQuestionTimeoutMinutes"] = minutes.clone();
+    }
     out
 }
 pub(super) fn mcp(v: &Value) -> Value {

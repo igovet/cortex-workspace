@@ -4,7 +4,6 @@ Workers receive recent question and answer pairs in their assignment constraints
 
 > Runtime ownership, tool admission and synthesis are grounded in the Rust sources linked below. Detailed behavior without a Rust source or versioned observation remains unverified.
 
-
 Cortex is the incoming ACP agent and the owner of orchestration. Its [native driver](../../../crates/workspace-service/src/native_driver.rs) runs the shared [Core lifecycle](../../../crates/cortex-core/src/lifecycle.rs), and [the tool catalogue](../../../crates/cortex-engine/src/schema.rs) defines the available model operations. ACP transports
 messages and sessions; the models propose plans, solve assignments and synthesize
 results. The runtime chooses what executes and whether the task can complete.
@@ -26,7 +25,8 @@ material the coordinator can inspect under its existing read permissions. A
 reopened Direct answer can be clarified the same way if the runtime matches
 the exact closed answer and finds no plan, worker or attributed write. Rework of
 planned changes requires a fresh plan. A
-validated plan with one routine execution node uses Fast with targeted checks.
+validated plan with one routine execution node uses Fast with targeted checks
+(related-check selection and early checks: [task lifecycle](../task-lifecycle/index.md#related-checks-and-early-checks)).
 Multi-node work uses Collaborative with checks covering the integration points.
 Sensitive scope, explicit high complexity, a consultant or at least six execution
 nodes select Deep. Authentication and authorization names are recognized from path
@@ -98,7 +98,9 @@ takes a worker slot and the usual write-conflict holds like any other worker. A
 node review is queued only when it can run in parallel: the last node to finish
 and every node of a single-node plan (Fast) are covered by the final review alone,
 so no task is reviewed twice back to back. Review-repair and other runtime-created
-nodes are not node-reviewed.
+nodes are not node-reviewed. The packet of a node review includes the early-check
+report of the task (passed, failed or not run, with reasons); it is never a
+verification pass.
 
 A node review that requests changes about only that node's own files returns that
 node, and only that node, to a worker with the findings (`NODE_REVIEW_SETTLED`
@@ -141,7 +143,8 @@ bound. It merges two nodes into one when all of these hold:
   their typed outputs do not collide.
 
 A merged node keeps the upstream id, the union of scope paths, `delivers`,
-typed outputs and competencies, the union of outside dependencies, and the
+typed outputs, competencies and `context` (a union that would exceed the
+context bounds keeps the nodes apart), the union of outside dependencies, and the
 objectives in order. It stands for at most 3 submitted nodes and 8 scope
 paths, so merging never builds a giant node. Independent nodes with disjoint
 paths stay parallel, nodes of different roles or access classes never merge,
@@ -153,6 +156,35 @@ The merge is recorded: the `PLAN_NODES_MERGED` event and `merged_nodes` in
 the `plan_submit` reply carries `nodes_merged_by_runtime`. Depth (Fast,
 Collaborative, Deep) is chosen from the plan as submitted, not from the merged
 graph.
+
+## Worker context and predecessor digest
+
+A worker should know what it needs on its first turn instead of rediscovering
+it. Each plan node may carry an optional `context` object, advertised in the
+`plan_submit` schema: `files` (path, optional line range, why), `facts`,
+`decisions` taken that the worker must respect, and `avoid` (areas not to touch
+or explore). The runtime bounds it at plan acceptance (12 files, 12 facts, 8
+decisions, 8 avoid items, 6000 characters in total, with per-item limits) and
+refuses an oversize context with `invalid_plan_context`, naming the exact
+field, limit and actual size. The context carries no authority: the node scope
+still decides what may change.
+
+The assignment brief leads with `coordinator_context`, then
+`predecessor_digest`, then every other field in key order; the leading part is
+identical across retries and refills of one node, which keeps a provider's
+prompt-cache prefix intact. The digest is built by the runtime from retained
+records for each completed direct predecessor: its summary, outcome, the files
+the runtime observed it change (line counts are not recorded; the digest says
+so), the checks that did not pass, and the report to read on demand. A digest
+never replaces the report and is not a read.
+
+Required reports (`required_reports`) keep their exact read accounting. At
+dispatch the runtime reads the unread pages of each required report (whole
+report or section) for the worker through `read_report` on the worker's own
+channel and attempt, so they are recorded reads, and lists them as
+`required_reports_delivered`. The first `result_submit` therefore does not meet
+`required_reports_unread`. Delivery is bounded; a report it does not reach to
+its end stays listed with `next_cursor` and stays required.
 
 ## Risk-based review
 
@@ -396,9 +428,7 @@ Two aliases of one runtime command cannot verify two checks of one result.
 Failure-closure ordering uses the original runtime execution start, not the later
 alias request, so returning an old receipt cannot masquerade as a new rerun.
 
-This is observation reuse, not final acceptance: speculative checks remain
-candidates until the existing controller credits the approving reviewer and
-unchanged digest. Independent diff analysis, review approval, worker teardown,
+This is observation reuse, not final acceptance. Independent diff analysis, review approval, worker teardown,
 mandatory verification and synthesis gates are unchanged. No storage-format or
 permission change is introduced. Implemented in `crates/cortex-core/src/lifecycle` and the `workspace-service` native host.
 
@@ -418,7 +448,6 @@ separators and trailing slashes collapse; `.` still denotes the project root
 and glob syntax is preserved. Plan admission, scope requests, access grants and
 comparisons of older stored reservations share that identity. This does not
 resolve symlinks or add a filesystem security boundary.
-
 
 `plan.outcomes` (1–32 items) names every required result of the original goal and
 the owner's later messages; each task lists the outcomes it delivers (`delivers`), an
@@ -941,7 +970,7 @@ Before the existing git status/diff, the runtime adds a metadata-only
   not asserted to bind to the reviewed digest.
 - Exact planned verification argv, labelled as planned, not passing evidence.
   The runtime itself runs that exact argv, authoritatively, on the approved
-  digest, or credits an eligible speculative run after approval; the reviewer
+  digest after approval; the reviewer
   should not re-run the same argv solely to duplicate it, and never records it
   as its own deferred or not-run check, since the runtime closes it from its
   own receipt. Matching deferred checks close only through complete passing
@@ -1298,42 +1327,22 @@ with its `claimed_outcome`/`evidence_gap`, and `closed_by` for a closed failure
 citing exit 0), `command_unrecorded`, `trivial_command`, `revision_mismatch`,
 `later_run_failed`, `later_run_unresolved` (below).
 
-### Speculative verification during review
+### Verification runs after approval
 
-Once the capacity-checked reviewer is running and `REVIEW_STARTED` binds its
-assignment to a project digest, the controller may run the plan's verification
-commands concurrently. There is at most one speculative command sequence at a
-time per task turn; it creates no engine session or extra worker reservation. Reviewer
-capacity follows the ordinary worker admission rules. Speculation requires a
-reviewer that has already started. Commands use the same
-verification sandbox and retained-output path as ordinary verification: only
-git-ignored project directories and private scratch are writable, and the real
-runtime store remains inaccessible.
+Verification is not run concurrently with review. The native driver starts the
+plan's verification commands only after an independent APPROVE on the exact plan
+revision, reviewer assignment and project digest, and after worker teardown is
+confirmed. A failed command on that approved digest follows the coordinator
+repair path and repair limit; it is never softened into a diagnostic pass. A
+REQUEST_CHANGES, replan, rebound review or digest drift means verification runs
+for the new approved binding.
 
-A speculative result is candidate evidence, not a `VERIFICATION_PASSED` or
-`VERIFICATION_FAILED` event. After APPROVE and confirmed worker teardown, credit
-requires the same plan revision, reviewer assignment and digest, complete
-commands and a fresh unchanged-project observation. Credit and the existing
-authoritative verification event commit together. A failed command on that
-approved digest follows the existing coordinator repair path and repair limit;
-it is never softened into a diagnostic pass.
-
-REQUEST_CHANGES, replan, a rebound review or digest drift discards the candidate.
-Verification runs again for the new approved binding; a run that itself changes
-the digest is stale. A change after approval cannot authorize verification on
-an unreviewed digest: the existing review-revision gate still applies.
-Stopping/disconnecting/ending the controller turn cancels and joins its owned
-sequence, killing the running subprocess group. Interrupted candidates cannot
-pass. Restart recovery reruns ordinary verification rather than replaying
-speculative diagnostic events. Metadata-only `SPECULATIVE_VERIFICATION_*`
-events record start, finish, discard and credit; command output stays in the
-private retained-output store, not in those events. The runner records
-`CHECK_EXECUTION_STARTED` for each literal command before launch. This neutral
-execution marker is diagnostic metadata, not a `VERIFICATION_*` lifecycle event;
-it cannot close a deferred check without authoritative passing verification on
-the approved digest. Closure binds execution and the gap author to that same
-current digest, regardless of publication or credit ordering. Discarded or stale
-candidates never close gaps.
+The runner records `CHECK_EXECUTION_STARTED` for each literal command before
+launch. This neutral execution marker is diagnostic metadata, not a
+`VERIFICATION_*` lifecycle event; it cannot close a deferred check without
+authoritative passing verification on the approved digest. Closure binds
+execution and the gap author to that same current digest, regardless of
+publication ordering.
 
 ### Automatic repair of failed verification
 
@@ -1613,9 +1622,9 @@ that runtime evidence. The runtime retains `closed_by` with the verification
 command reference in the node result, preserving the original disclosure and
 immutable report. Context and synthesis rederive closure from evidence, never
 trust a stored `closed_by`. Failed, pending, ambiguous, missing-start, stale or
-truncated evidence keeps the gap open. Speculative verification can close a
-reviewer's later-recorded gap only after authoritative credit on the same approved
-and current digest; diagnostic starts or discarded candidates cannot close it. A
+truncated evidence keeps the gap open. A
+reviewer's later-recorded gap closes only through authoritative verification on the same approved
+and current digest; diagnostic starts cannot close it. A
 same-name passing check in the original node or one of its later fix nodes does
 not override a different or missing command. For a legacy gap without a
 command, the compatibility rule allows a same-name passing check in that node's
@@ -1745,19 +1754,7 @@ authorize this exception. Unresolved checks still appear in the final answer.
 The close decision does not certify later changes for a release or a dependent
 handoff that requires independent approval.
 
-Paseo hides thinking and protocol bookkeeping (including wait) in chat and worker
-panels, live and on replay. Meaningful MCP operations, private-store tool cards,
-CUA calls and generic/titleless tool updates retain readable, expandable details. Logical tool IDs remain stable across lifecycle updates and replay.
-Credential redaction remains; a downstream terminal reference cannot be relayed as
-if it belonged to the incoming client's terminal namespace. Only actually exposed
-engine events can be forwarded—absent native events are never fabricated.
-Each worker has one timeline card with a fixed event budget of at most 13 updates,
-whatever its tool count, output or duration. Its complete activity lives in the
-durable Workers panel history, not in host timeline events. The coordinator's
-own tool cards share one per-task budget: after 150 distinct calls, further
-calls are counted on a single aggregate card, and failures keep their own card
-for another 50 calls. User questions and permission requests are never folded. See
-[bounded ACP event projections](../observability/index.md#bounded-acp-event-projections).
+Meaningful MCP operations, private-store tool cards, CUA calls and generic/titleless tool updates retain readable, expandable details. Logical tool IDs remain stable across lifecycle updates and replay. Credential redaction remains; a downstream terminal reference cannot be relayed as if it belonged to the incoming client's terminal namespace. Only actually exposed engine events can be forwarded—absent native events are never fabricated. Each worker has one timeline card with a fixed event budget of at most 13 updates, whatever its tool count, output or duration. Its complete activity lives in the durable Workers panel history, not in host timeline events. The coordinator's own tool cards share one per-task budget: after 150 distinct calls, further calls are counted on a single aggregate card, and failures keep their own card for another 50 calls. User questions and permission requests are never folded. See [bounded ACP event projections](../observability/index.md#bounded-acp-event-projections).
 
 Engine processes run in the engine jail, whose launch-time writable project
 mount for a writing worker can be broader than its runtime-declared assignment

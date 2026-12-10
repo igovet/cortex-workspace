@@ -145,6 +145,7 @@ fn compatible(nodes: &[Value], i: usize, j: usize, originals: &[usize]) -> Optio
     if outputs.len() > 16 {
         return None;
     }
+    let context = crate::plan_context::union(&first["context"], &second["context"])?;
     let objective = format!(
         "{}{SEPARATOR}{}",
         first["objective"].as_str()?,
@@ -175,6 +176,14 @@ fn compatible(nodes: &[Value], i: usize, j: usize, originals: &[usize]) -> Optio
         }
     } else if let Some(map) = merged.as_object_mut() {
         map.remove("base_sufficiency_reason");
+    }
+    match context {
+        Some(context) => merged["context"] = context,
+        None => {
+            if let Some(map) = merged.as_object_mut() {
+                map.remove("context");
+            }
+        }
     }
     if delivers.is_empty() {
         if let Some(map) = merged.as_object_mut() {
@@ -403,5 +412,27 @@ mod tests {
         guarded["required_reports"] = json!([{"from_node":"a"}]);
         let (plan, _) = run(vec![node("a", "worker-general", &["src/x.rs"], &[]), guarded]);
         assert_eq!(ids(&plan).len(), 2);
+    }
+
+    #[test]
+    fn merged_nodes_union_their_contexts_within_bounds() {
+        let mut a = node("a", "worker-general", &["src/x.rs"], &[]);
+        a["context"] = json!({"files":[{"path":"src/x.rs","lines":"10-20","why":"entry"}],
+            "facts":["one","shared"],"avoid":["docs"]});
+        let mut b = node("b", "worker-general", &["src/x.rs"], &["a"]);
+        b["context"] = json!({"facts":["shared","two"],"decisions":["keep the API"]});
+        let (plan, records) = run(vec![a.clone(), b]);
+        assert_eq!(ids(&plan), ["a"]);
+        assert_eq!(records.len(), 1);
+        let context = &plan["tasks"][0]["context"];
+        assert_eq!(context["facts"], json!(["one", "shared", "two"]));
+        assert_eq!(context["decisions"], json!(["keep the API"]));
+        assert_eq!(context["files"][0]["path"], "src/x.rs");
+        // A union beyond a bound keeps the nodes apart instead of dropping context.
+        let mut c = node("c", "worker-general", &["src/x.rs"], &["a"]);
+        c["context"] = json!({"facts":(0..crate::plan_context::MAX_FACTS).map(|n| format!("f{n}")).collect::<Vec<_>>()});
+        let (plan, records) = run(vec![a, c]);
+        assert_eq!(ids(&plan).len(), 2);
+        assert!(records.is_empty());
     }
 }

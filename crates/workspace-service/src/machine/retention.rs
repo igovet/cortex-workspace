@@ -459,7 +459,12 @@ fn archive_done(record: &mut Value, at: u64, settings: &Value) -> bool {
 
 /// A rotating cursor ensures repeatedly busy/refused archives cannot starve
 /// other records. An attempted deletion is always settled before advancing.
-const PURGES_PER_VISIT: usize = 4;
+/// Only a committed purge uses the purge budget: archives that stay protected (unmerged
+/// work, dirty checkout, busy store) are refused cheaply and never crowd out an expired
+/// archive behind them. A visit also stops at its attempt and time bounds.
+const PURGES_PER_VISIT: usize = 8;
+const ATTEMPTS_PER_VISIT: usize = 48;
+const VISIT_BUDGET: Duration = Duration::from_secs(120);
 
 pub(crate) async fn scheduled_project(
     config: &crate::Config,
@@ -510,21 +515,32 @@ pub(crate) async fn scheduled_project(
     if changed {
         settings::write_json(&path, &product)?;
     }
+    let mut summary = Summary::default();
     if settings["automaticArchivePurge"] == true {
         if let Some(days) = settings["retentionDays"].as_u64() {
+            let started = std::time::Instant::now();
             let start = ids.partition_point(|id| cursor.as_ref().is_some_and(|c| id <= c));
-            let mut attempted = 0;
             for task in ids[start..].iter().chain(&ids[..start]) {
-                if stopping() {
+                if stopping()
+                    || summary.purged == PURGES_PER_VISIT
+                    || summary.attempted == ATTEMPTS_PER_VISIT
+                    || started.elapsed() >= VISIT_BUDGET
+                {
+                    summary.more = summary.purged == PURGES_PER_VISIT
+                        || summary.attempted == ATTEMPTS_PER_VISIT
+                        || started.elapsed() >= VISIT_BUDGET;
                     break;
                 }
-                if !cortex_core::store::expired_closed_archive(&product["tasks"][task], at, days)
-                    || settings::idle(state, id, task, &lock).is_err()
-                {
+                if !cortex_core::store::expired_closed_archive(&product["tasks"][task], at, days) {
+                    continue;
+                }
+                summary.eligible += 1;
+                if settings::idle(state, id, task, &lock).is_err() {
+                    summary.refused += 1;
                     continue;
                 }
                 *cursor = Some(task.clone());
-                attempted += 1;
+                summary.attempted += 1;
                 let result = purge_impl(
                     root,
                     id,
@@ -534,20 +550,52 @@ pub(crate) async fn scheduled_project(
                     Purge::Scheduled { at, days },
                 )
                 .await;
-                if result.is_ok() {
-                    settings::write_json(&path, &product)?;
-                    changed = true;
-                }
-                if attempted == PURGES_PER_VISIT {
-                    break;
+                match result {
+                    Ok(_) => {
+                        settings::write_json(&path, &product)?;
+                        changed = true;
+                        summary.purged += 1;
+                    }
+                    Err(e) => {
+                        summary.refused += 1;
+                        summary.asked += u64::from(e.code == "unmerged_work");
+                    }
                 }
             }
         }
     }
     if !stopping() {
-        compact_closed_activity(root).await;
+        compact_closed_activity(root, &mut summary).await;
     }
+    // One line per pass: counts only, never task titles, paths or payloads.
+    eprintln!(
+        "storage retention: project={id} eligible={} purged={} refused={} unmerged={} more={} \
+         compacted_rows={} file_mb={} free_mb={} released_pages={} incremental_vacuum={}",
+        summary.eligible,
+        summary.purged,
+        summary.refused,
+        summary.asked,
+        summary.more,
+        summary.compacted_rows,
+        summary.usage.file_bytes >> 20,
+        summary.usage.free_bytes >> 20,
+        summary.usage.pages_released,
+        summary.usage.incremental,
+    );
     Ok(changed)
+}
+
+/// What one scheduled visit of a project did (counts only).
+#[derive(Default)]
+struct Summary {
+    eligible: usize,
+    attempted: usize,
+    purged: usize,
+    refused: u64,
+    asked: u64,
+    more: bool,
+    compacted_rows: u64,
+    usage: cortex_core::store::StorageUsage,
 }
 
 pub(crate) fn scheduled_attachments(state: &Path, at: SystemTime) {
@@ -766,14 +814,21 @@ const ACTIVITY_COMPACTION_DAYS: u64 = 7;
 
 /// Best effort and bounded: a busy store, a high load average or any error leaves the rows for the
 /// next hourly pass. It never publishes an invalidation, because nothing a client shows changes.
-async fn compact_closed_activity(root: &Path) {
+/// It then returns free pages to the file in one bounded step when the database supports it.
+async fn compact_closed_activity(root: &Path, summary: &mut Summary) {
     let Ok(key) = context::key(root) else { return };
-    let _ = tokio::task::spawn_blocking(move || {
+    let done = tokio::task::spawn_blocking(move || {
         let store = cortex_core::Store::open_for_workspace_retention(key)?;
-        store.compact_closed_task_activity(
+        let report = store.compact_closed_task_activity(
             ACTIVITY_COMPACTION_DAYS,
             cortex_core::store::CompactionBudget::default(),
-        )
+        )?;
+        let usage = store.reclaim_free_pages(cortex_core::store::RECLAIM_PAGES_PER_PASS)?;
+        Ok::<_, CoreError>((report.rows_deleted, usage))
     })
     .await;
+    if let Ok(Ok((rows, usage))) = done {
+        summary.compacted_rows = rows;
+        summary.usage = usage;
+    }
 }

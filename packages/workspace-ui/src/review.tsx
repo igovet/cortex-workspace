@@ -5,6 +5,7 @@ import { acceptedVersionSuffix, type Check, type FileDiff, type GitFile, type Re
 import { useWs } from "./ctx";
 import { REQUESTING, RequestLabel } from "./request-feedback";
 import { Counts, Diff, GitLetter, type HunkActions } from "./diff";
+import { Lazy, Windowed } from "./windowed";
 import { A, I, Keyed, LazyDetails, MenuItem, Pop } from "./kit";
 import { ActionBar, Page, Region, Row, SectionHead, Strip, Toolbar, revealWhenCut } from "./layout";
 import type { Route } from "./router";
@@ -15,6 +16,8 @@ import { CHECK_ICON } from "./worker";
 import { ReportText } from "./report-links";
 import { ResultText } from "./result-text";
 import { CopySource } from "./message-copy";
+/** Estimated height of one file's head, standing in for it until the block is near. */
+const FILE_HEAD_ESTIMATE = 72;
 
 type TaskRoute = Extract<Route, { name: "task" }>;
 const sourceLabel = (c: Check, none: string) => c.source === "runtime" ? "Recorded by runtime" : c.source === "worker" ? "Reported by worker" : none;
@@ -510,9 +513,11 @@ export function ChangesPanel(props: { requestChanges?: () => void; m: SessionMod
         <Region class="rv-top">{top()}</Region>
         {tools()}
         <div class="chg-body">
-          <div class="flist" role="region" aria-label="Changed files" tabIndex={0} ref={rememberScroll("list")}><Keyed each={files()} by={f => f.path}>{f => <FileContext path={f().path} source={() => ({ projectId: t().projectId, taskId: t().id, checkoutId: checkout()?.id })}><button class="fitem" aria-current={current() === f().path ? "true" : undefined} onClick={() => pick(f().path)}><GitLetter status={f().status} /><span class="trunc">{f().path}</span><span class="r"><Counts add={f().add} del={f().del} /></span></button></FileContext>}</Keyed></div>
+          <div class="flist" role="region" aria-label="Changed files" tabIndex={0} ref={rememberScroll("list")}><Windowed each={files()} by={f => f.path} height={28}>{f => <FileContext path={f().path} source={() => ({ projectId: t().projectId, taskId: t().id, checkoutId: checkout()?.id })}><button class="fitem" aria-current={current() === f().path ? "true" : undefined} onClick={() => pick(f().path)}><GitLetter status={f().status} /><span class="trunc">{f().path}</span><span class="r"><Counts add={f().add} del={f().del} /></span></button></FileContext>}</Windowed></div>
           {/* Keyed by path: a background read that changes one file's diff redraws only that diff, and a comment being written stays. */}
           <div class="dview" role="region" aria-label="File differences" tabIndex={0} ref={el => { diffPane = el; rememberScroll("diff")(el); }}><Keyed each={files()} by={f => f.path}>{f => <div id={`diff-${f().path}`}>
+            {/* The head and the body both wait until the block is near: 500 changed files must not draw 500 heads at once. */}
+            <Lazy estimate={FILE_HEAD_ESTIMATE + Math.min(4000, 80 + (f().add + f().del) * 20)}>
             <FileHead file={f()} working={working(f().path)} onOpen={() => go(f())} onStage={() => { const c = checkout(), w = working(f().path); if (c && w) ws.run({ type: "git_stage", checkoutId: c.id, path: f().path, staged: w.stage !== "staged" }); }} onRevert={() => { const c = checkout(); if (c) ws.open({ kind: "revert", checkoutId: c.id, path: f().path }); }} />
             <Show when={f().hunks.length || !ws.store.readTaskFileDiff || review()?.sha} fallback={
               <Show when={current() === f().path} fallback={<button class="btn btn-sm" onClick={() => pick(f().path)}>Load file diff</button>}>
@@ -525,6 +530,7 @@ export function ChangesPanel(props: { requestChanges?: () => void; m: SessionMod
             }>
             <Diff file={f()} layout={layout()} hideSpace={hideSpace()} actions={hunkActions(f().path)} taskId={t().id} comments={review()?.comments.filter(c => c.path === f().path)} />
             </Show>
+            </Lazy>
           </div>}</Keyed></div>
         </div>
       </Show>

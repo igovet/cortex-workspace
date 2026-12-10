@@ -1086,6 +1086,433 @@ impl Worktree {
     }
 }
 
+/// Bytes a directory tree occupies on disk (allocated blocks, symlinks not followed).
+pub(super) fn tree_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            total = total.saturating_add(meta.blocks().saturating_mul(512));
+            if meta.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    total
+}
+
+/// Deletion of an owned checkout whose content the caller already proved to be
+/// integrated or unchanged. Git's own `worktree remove` has a 30-second ceiling
+/// in [`run`], which a checkout with build outputs can exceed.
+pub(super) struct Removed {
+    pub bytes: u64,
+    pub branch_deleted: bool,
+}
+
+fn remove_admin(logical: &Path, path: &Path, common: &Path, admin: &Path) -> CoreResult<()> {
+    if admin.parent() != Some(common.join("worktrees").as_path())
+        || git_path(logical, "--git-common-dir")? != *common
+    {
+        return refuse("worktree_unavailable");
+    }
+    if !absent(admin) {
+        if no_submounts(admin).is_err()
+            || fs::read(admin.join("gitdir")).ok().as_deref()
+                != Some(format!("{}\n", path.join(".git").display()).as_bytes())
+        {
+            return refuse("worktree_unavailable");
+        }
+        fs::remove_dir_all(admin)?;
+    }
+    if !absent(admin) || worktree_registered_at(logical, path)? {
+        return refuse("worktree_cleanup_unconfirmed");
+    }
+    Ok(())
+}
+
+/// Delete `refs/heads/<branch>` only while it still points at `tip`.
+fn delete_branch_at(logical: &Path, branch: &str, tip: &str) -> CoreResult<bool> {
+    let reference = format!("refs/heads/{branch}");
+    checked(git(logical).args(["check-ref-format", &reference]))?;
+    let exists = run(git(logical).args(["show-ref", "--verify", "--quiet", &reference]))?;
+    match exists.status.code() {
+        Some(1) => return Ok(true),
+        Some(0) => {}
+        _ => return refuse("worktree_git_failed"),
+    }
+    if check_branch_occupancy(logical, branch, None).is_err() {
+        return Ok(false);
+    }
+    Ok(run(git(logical).args(["update-ref", "-d", &reference, tip]))?
+        .status
+        .success())
+}
+
+/// Registered linked checkouts of the repository: path, branch (when attached),
+/// locked flag. The main checkout is first and is excluded.
+pub(crate) fn linked_checkouts(logical: &Path) -> CoreResult<Vec<(PathBuf, Option<String>, bool)>> {
+    let listing = checked(git(logical).args(["worktree", "list", "--porcelain", "-z"]))?;
+    let mut found = Vec::new();
+    let mut current: Option<(PathBuf, Option<String>, bool)> = None;
+    for field in listing.split(|b| *b == 0) {
+        if let Some(raw) = field.strip_prefix(b"worktree ") {
+            if let Some(entry) = current.take() {
+                found.push(entry);
+            }
+            current = Some((PathBuf::from(std::ffi::OsStr::from_bytes(raw)), None, false));
+        } else if let Some(entry) = current.as_mut() {
+            if let Some(name) = field.strip_prefix(b"branch refs/heads/") {
+                entry.1 = String::from_utf8(name.to_vec()).ok();
+            } else if field == b"locked" || field.starts_with(b"locked ") {
+                entry.2 = true;
+            }
+        }
+    }
+    found.extend(current);
+    if !found.is_empty() {
+        found.remove(0);
+    }
+    Ok(found)
+}
+
+/// A recorded linked checkout whose directory no longer exists: drop only its own
+/// administrative entry (what `git worktree prune` would do for this one path).
+pub(crate) fn prune_missing_checkout(
+    logical: &Path,
+    path: &Path,
+    branch: &str,
+    base_sha: &str,
+    admin: &Path,
+) -> CoreResult<bool> {
+    if !absent(path) {
+        return refuse("worktree_occupied");
+    }
+    let common = git_path(logical, "--git-common-dir")?;
+    remove_admin(logical, path, &common, admin)?;
+    delete_branch_at(logical, branch, base_sha)
+}
+
+/// What an owner would lose by discarding a copy.
+#[derive(Clone, Debug)]
+pub(crate) struct Loss {
+    pub files: Vec<(String, u64)>,
+    pub commits: u64,
+    pub head: String,
+}
+
+impl Loss {
+    pub fn bytes(&self) -> u64 {
+        self.files.iter().map(|(_, size)| *size).sum()
+    }
+    /// Binds the owner's decision to exactly the files, sizes and head shown.
+    pub fn digest(&self) -> String {
+        crate::digest(
+            serde_json::to_vec(&serde_json::json!([self.files, self.commits, self.head]))
+                .unwrap_or_default()
+                .as_slice(),
+        )
+    }
+}
+
+impl Worktree {
+    /// The commit checked out in the copy.
+    pub(super) fn head_commit(&self) -> CoreResult<String> {
+        line(&self.path, &["rev-parse", "--verify", "HEAD^{commit}"])
+    }
+
+    /// What discarding the copy would lose: every changed or untracked
+    /// non-ignored path with its size, and the commits above the base.
+    pub(super) fn loss(&self) -> CoreResult<Loss> {
+        let head = self.head_commit()?;
+        let mut cmd = git(&self.path);
+        neutralize_filters(&self.path, &mut cmd)?;
+        let diff = checked(cmd.env("GIT_OPTIONAL_LOCKS", "0").args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=none",
+            &self.base_sha,
+        ]))?;
+        let mut paths = std::collections::BTreeSet::new();
+        for raw in diff.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            paths.insert(String::from_utf8_lossy(raw).into_owned());
+        }
+        for (code, path) in self.visible_changes()? {
+            if code == "??" {
+                paths.insert(path);
+            }
+        }
+        let commits: u64 = line(
+            &self.path,
+            &["rev-list", "--count", &format!("{}..{head}", self.base_sha)],
+        )?
+        .parse()
+        .map_err(|_| CoreError::Refused("worktree_git_failed"))?;
+        let files = paths
+            .into_iter()
+            .map(|path| {
+                let size = self
+                    .path
+                    .join(&path)
+                    .symlink_metadata()
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                (path, size)
+            })
+            .collect();
+        Ok(Loss {
+            files,
+            commits,
+            head,
+        })
+    }
+
+    /// Write the copy's whole difference from its base (commits, working changes
+    /// and untracked files, binary-safe) to `dir/name`. Uses a private index so
+    /// the copy itself is not touched. Returns the file and its SHA-256.
+    pub(super) fn save_patch(&self, dir: &Path, name: &str) -> CoreResult<(PathBuf, String)> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let index = dir.join(format!(".index-{id}"));
+        let staged = dir.join(format!(".{name}.{id}.tmp"));
+        let result = (|| -> CoreResult<()> {
+            let mut base = git(&self.path);
+            neutralize_filters(&self.path, &mut base)?;
+            checked(base.env("GIT_INDEX_FILE", &index).args(["read-tree", &self.base_sha]))?;
+            let mut add = git(&self.path);
+            neutralize_filters(&self.path, &mut add)?;
+            checked(add.env("GIT_INDEX_FILE", &index).args(["add", "-A", "--", "."]))?;
+            let mut diff = git(&self.path);
+            neutralize_filters(&self.path, &mut diff)?;
+            let output = format!("--output={}", staged.display());
+            checked(diff.env("GIT_INDEX_FILE", &index).args([
+                "diff",
+                "--cached",
+                "--binary",
+                "--no-color",
+                "--no-renames",
+                &output,
+                &self.base_sha,
+            ]))?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&index);
+        if let Err(error) = result {
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
+        let digest = crate::digest(&fs::read(&staged)?);
+        let target = dir.join(name);
+        fs::rename(&staged, &target)?;
+        Ok((target, digest))
+    }
+
+    /// Non-ignored changes as `(XY, path)`; empty for a copy equal to HEAD.
+    pub(super) fn visible_changes(&self) -> CoreResult<Vec<(String, String)>> {
+        let mut cmd = git(&self.path);
+        neutralize_filters(&self.path, &mut cmd)?;
+        let status = checked(cmd.env("GIT_OPTIONAL_LOCKS", "0").args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ]))?;
+        let mut records = status.split(|b| *b == 0).filter(|r| !r.is_empty());
+        let mut changes = Vec::new();
+        while let Some(record) = records.next() {
+            if record.len() < 4 {
+                return refuse("worktree_git_failed");
+            }
+            let code = String::from_utf8_lossy(&record[..2]).into_owned();
+            let path = String::from_utf8_lossy(&record[3..]).into_owned();
+            if code.starts_with(['R', 'C']) {
+                records.next();
+            }
+            changes.push((code, path));
+        }
+        Ok(changes)
+    }
+
+    /// Remove an owned copy after the caller proved its content is integrated or
+    /// unchanged. Build outputs and dependency directories go with it.
+    pub(super) fn remove_proven(
+        &self,
+        logical: &Path,
+        witness: &Witness,
+        resume: bool,
+    ) -> CoreResult<Removed> {
+        self.remove_checkout(logical, witness, resume, false)
+    }
+
+    /// Remove a copy the owner decided to discard: its own `cw/assignment-*`
+    /// branch goes too, even when it holds commits no other ref reaches.
+    pub(super) fn remove_discarded(
+        &self,
+        logical: &Path,
+        witness: &Witness,
+        resume: bool,
+    ) -> CoreResult<Removed> {
+        if !self.branch.starts_with("cw/assignment-") || self.retained_head.is_some() {
+            return refuse("worktree_unavailable");
+        }
+        self.remove_checkout(logical, witness, resume, true)
+    }
+
+    fn remove_checkout(
+        &self,
+        logical: &Path,
+        witness: &Witness,
+        resume: bool,
+        discard: bool,
+    ) -> CoreResult<Removed> {
+        let mut bytes = 0;
+        if resume {
+            // A recorded removal intent already passed its proof. Finish only
+            // what it covers: the recorded directory and administrative entry.
+            if let Ok(meta) = self.path.symlink_metadata() {
+                if !meta.is_dir() || self.path.canonicalize()? != self.path {
+                    return refuse("worktree_unavailable");
+                }
+                no_submounts(&self.path)?;
+                bytes = tree_bytes(&self.path);
+                fs::remove_dir_all(&self.path)?;
+            }
+        } else {
+            self.verify(logical, witness)?;
+            no_submounts(&self.path)?;
+            no_submounts(&witness.admin)?;
+            if OCCUPIED_ENTRIES
+                .iter()
+                .any(|name| !absent(&witness.admin.join(name)))
+            {
+                return refuse("worktree_occupied");
+            }
+            bytes = tree_bytes(&self.path);
+            fs::remove_dir_all(&self.path)?;
+        }
+        if !absent(&self.path) {
+            return refuse("worktree_cleanup_unconfirmed");
+        }
+        remove_admin(logical, &self.path, &self.common, &witness.admin)?;
+        let branch_deleted = if self.retained_head.is_some() {
+            false
+        } else if discard {
+            let reference = format!("refs/heads/{}", self.branch);
+            let tip = run(git(logical).args(["rev-parse", "--verify", "--quiet", &reference]))?;
+            match tip.status.code() {
+                Some(0) => {
+                    let tip = String::from_utf8_lossy(&tip.stdout).trim().to_owned();
+                    delete_branch_at(logical, &self.branch, &tip)?
+                }
+                Some(1) => true,
+                _ => return refuse("worktree_git_failed"),
+            }
+        } else {
+            delete_branch_at(logical, &self.branch, &self.base_sha)?
+        };
+        Ok(Removed {
+            bytes,
+            branch_deleted,
+        })
+    }
+
+    pub(super) fn prune_missing(&self, logical: &Path, witness: &Witness) -> CoreResult<bool> {
+        if self.retained_head.is_some() {
+            remove_admin(logical, &self.path, &self.common, &witness.admin)?;
+            return Ok(false);
+        }
+        prune_missing_checkout(
+            logical,
+            &self.path,
+            &self.branch,
+            &self.base_sha,
+            &witness.admin,
+        )
+    }
+}
+
+/// An unrecorded linked checkout (no store row names it). Removed only when it
+/// shows no local change and every commit it holds is reachable from another ref.
+pub(crate) fn remove_unrecorded_clean(
+    logical: &Path,
+    path: &Path,
+    branch: Option<&str>,
+) -> CoreResult<Removed> {
+    let common = git_path(logical, "--git-common-dir")?;
+    if path.starts_with(logical)
+        || path.canonicalize()? != *path
+        || git_path(path, "--git-common-dir")? != common
+        || Path::new(&line(path, &["rev-parse", "--show-toplevel"])?) != path
+    {
+        return refuse("worktree_unavailable");
+    }
+    let admin = git_path(path, "--absolute-git-dir")?;
+    if OCCUPIED_ENTRIES
+        .iter()
+        .any(|name| !absent(&admin.join(name)))
+    {
+        return refuse("worktree_occupied");
+    }
+    no_submounts(path)?;
+    let copy = Worktree {
+        id: String::new(),
+        path: path.to_owned(),
+        branch: branch.unwrap_or_default().to_owned(),
+        base_sha: String::new(),
+        common: common.clone(),
+        retained_head: None,
+        ordinary_baseline: None,
+        ordinary_target_ref: None,
+        ordinary_target_root: None,
+        ordinary_batch_id: None,
+        ordinary_declared_scope: None,
+        selected_common_identity: None,
+    };
+    if !copy.visible_changes()?.is_empty() {
+        return refuse("worktree_dirty");
+    }
+    let head = copy.head_commit()?;
+    let own = branch.map(|name| format!("refs/heads/{name}"));
+    let held = checked(git(logical).args(["for-each-ref", "--contains", &head, "--format=%(refname)"]))?;
+    let elsewhere = String::from_utf8_lossy(&held)
+        .lines()
+        .any(|name| Some(name) != own.as_deref());
+    if !elsewhere {
+        return refuse("worktree_unintegrated_commits");
+    }
+    let bytes = tree_bytes(path);
+    fs::remove_dir_all(path)?;
+    remove_admin(logical, path, &common, &admin)?;
+    let branch_deleted = match branch {
+        Some(name) => delete_branch_at(logical, name, &head)?,
+        None => false,
+    };
+    Ok(Removed {
+        bytes,
+        branch_deleted,
+    })
+}
+
+const OCCUPIED_ENTRIES: &[&str] = &[
+    "locked",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-apply",
+    "rebase-merge",
+    "sequencer",
+    "BISECT_START",
+    "index.lock",
+    "HEAD.lock",
+];
+
 // Git's non-force cleanup is not a mount boundary. In particular a bind
 // mount can have the same device number, so check this namespace's mount table.
 fn no_submounts(path: &Path) -> CoreResult<()> {

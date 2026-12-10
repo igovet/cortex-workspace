@@ -15,7 +15,7 @@ Slint is the only UI toolkit for the Workspace desktop and phone clients. There 
 - **Licence.** Slint is used under its Royalty-free licence. The product shows a visible "Made with Slint" attribution in the desktop Settings About page, the phone About page and the [README](../../../README.md); the README keeps the owner's wording. The [pinned licence (v1.19.1, section 2)](https://raw.githubusercontent.com/slint-ui/slint/v1.19.1/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md#2-license-conditions---attribution) accepts the `AboutSlint` widget in an appropriate About screen (or a splash screen where there is none), or the official attribution badge on a public web page. A plain sentence is not one of those options and is not the compliance criterion. Before the clients are distributed, the planned desktop Settings About and phone About screens must therefore include the `AboutSlint` widget. Neither About screen exists yet; the reusable block they will include is the kit's `AboutSlint` wrapper ([native design system](../native-design-system.md#about-block)).
 - **Parallel stacks.** The Tauri 2 / SolidJS stack (`apps/cortex-workspace-desktop`, `apps/cortex-workspace-android`, `packages/workspace-ui`) stays in parallel until every screen is ported and verified on Slint. It is then removed. Until then the workspace pin checker keeps its Tauri checks.
 - **Android Kotlin.** Android keeps thin Kotlin wrappers only where Android requires a Java class: the foreground notification service and the speech recognizer. Everything else is Rust.
-- **Out of scope.** The Paseo plugin (`integrations/paseo`) is not part of this change.
+- **Out of scope.** Other ACP-client integrations are not part of this change.
 
 ### Pinned versions
 

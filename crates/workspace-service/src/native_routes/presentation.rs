@@ -45,11 +45,6 @@ impl Entry {
     fn engine(&self) -> &str {
         self.candidate.engine()
     }
-    fn description(&self) -> Option<&str> {
-        self.candidate.entry["model_description"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-    }
 }
 /// Python `_current_selection_context` for one session.
 #[derive(Default)]
@@ -436,70 +431,6 @@ fn model_option(
     decorate(&mut option, description, state, revision);
     Some(option)
 }
-/// Python `combined_model_values`: a model id when it names exactly one route.
-pub(super) fn combined_values(entries: &[Entry]) -> HashMap<String, String> {
-    let model = |e: &Entry| -> String {
-        match e.description() {
-            Some(d) if e.model().to_lowercase() == "default" => d.to_owned(),
-            _ => e.model().to_owned(),
-        }
-    };
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for e in entries {
-        *counts.entry(model(e)).or_default() += 1;
-    }
-    entries
-        .iter()
-        .map(|e| {
-            let m = model(e);
-            let unique = counts[&m] == 1 && !entries.iter().any(|x| x.route() == m);
-            (
-                e.route().to_owned(),
-                if unique { m } else { e.route().to_owned() },
-            )
-        })
-        .collect()
-}
-fn combined_model_option(
-    entries: &[Entry],
-    current: Option<&str>,
-    fallback: &str,
-    state: Option<&str>,
-    revision: Option<i64>,
-) -> Option<Value> {
-    let first = entries.first()?;
-    let values = combined_values(entries);
-    let pairs: Vec<_> = entries
-        .iter()
-        .map(|e| {
-            (
-                e.route().to_owned(),
-                sanitize(&e.name).unwrap_or_else(|| e.model().into()),
-            )
-        })
-        .collect();
-    let labels = disambiguate(&pairs);
-    let options: Vec<_> = entries
-        .iter()
-        .map(|e| json!({"value":values[e.route()],"name":labels[e.route()],"description":engine_short_name(e.engine())}))
-        .collect();
-    let preferred = entries
-        .iter()
-        .find(|e| e.connection() == fallback)
-        .map(|e| values[e.route()].clone())
-        .unwrap_or_else(|| values[first.route()].clone());
-    let lost = current.is_some_and(|c| !entries.iter().any(|e| e.route() == c));
-    let (value, state, description) = if lost {
-        (preferred, Some(lost_state(state)), Some(UNAVAILABLE))
-    } else {
-        let value = current.map(|c| values[c].clone()).unwrap_or(preferred);
-        (value, state, state_suffix(state))
-    };
-    let mut option = json!({"id":"model","name":"Model","type":"select","category":"model",
-        "currentValue":value,"options":options});
-    decorate(&mut option, description, state, revision);
-    Some(option)
-}
 pub(super) fn effort_rank(value: &str) -> (usize, String) {
     let folded = value.to_lowercase();
     (
@@ -568,11 +499,11 @@ fn thought_option(
     Some(option)
 }
 /// Python `build_config_options` without the language/access options.
-fn build(entries: &[Entry], current: &Current, combined: bool) -> Vec<Value> {
+fn build(entries: &[Entry], current: &Current) -> Vec<Value> {
     let mut options = Vec::new();
-    let Some(first) = entries.first() else {
+    if entries.is_empty() {
         return options;
-    };
+    }
     let current_entry = current
         .route
         .as_deref()
@@ -580,59 +511,36 @@ fn build(entries: &[Entry], current: &Current, combined: bool) -> Vec<Value> {
     let current_connection = current_entry
         .map(Entry::connection)
         .or(current.route.as_deref());
-    let (provider_state, chosen) = if combined {
-        (
-            current.state.map(str::to_owned),
-            current_entry.unwrap_or(first).connection().to_owned(),
-        )
-    } else {
-        let Some(provider) =
-            provider_option(entries, current_connection, current.state, current.revision)
-        else {
-            return options;
-        };
-        let state = effective_state(&provider, current.state).map(str::to_owned);
-        let chosen = provider["currentValue"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        options.push(provider);
-        (state, chosen)
+    let Some(provider) =
+        provider_option(entries, current_connection, current.state, current.revision)
+    else {
+        return options;
     };
+    let provider_state = effective_state(&provider, current.state).map(str::to_owned);
+    let chosen = provider["currentValue"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    options.push(provider);
     let provider_entries: Vec<&Entry> = entries
         .iter()
         .filter(|e| e.connection() == chosen)
         .collect();
-    let model = if combined {
-        combined_model_option(
-            entries,
-            current.route.as_deref(),
-            &chosen,
-            provider_state.as_deref(),
-            current.revision,
-        )
-    } else {
-        model_option(
-            &provider_entries,
-            current_entry.map(Entry::model),
-            provider_state.as_deref(),
-            current.revision,
-        )
-    };
+    let model = model_option(
+        &provider_entries,
+        current_entry.map(Entry::model),
+        provider_state.as_deref(),
+        current.revision,
+    );
     if let Some(model) = model {
         let chosen_model = model["currentValue"]
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let chosen_entry = if combined {
-            let values = combined_values(entries);
-            entries.iter().find(|e| values[e.route()] == chosen_model)
-        } else {
-            provider_entries
-                .iter()
-                .copied()
-                .find(|e| e.model() == chosen_model)
-        };
+        let chosen_entry = provider_entries
+            .iter()
+            .copied()
+            .find(|e| e.model() == chosen_model);
         let state = effective_state(&model, provider_state.as_deref()).map(str::to_owned);
         options.push(model);
         if let Some(thought) = thought_option(
@@ -839,7 +747,7 @@ impl RouteResolver {
         let entries = self.entries(root);
         let current = self.current(&entries, settings);
         View {
-            options: build(&entries, &current, settings["combined"] == true),
+            options: build(&entries, &current),
             entries,
             current,
         }
@@ -855,7 +763,6 @@ impl RouteResolver {
         value: &str,
     ) -> CoreResult<Value> {
         let view = self.view(root, settings);
-        let combined = settings["combined"] == true;
         // Python `_apply_pre_task_selection` first resolves a saved portable
         // coordinator default; when it cannot bind, the route choice itself
         // is refused with that resolution error.
@@ -884,21 +791,9 @@ impl RouteResolver {
         };
         let provider = current_of("provider");
         let model = current_of("model");
-        let values = combined_values(&view.entries);
-        let model_name = if combined {
-            model
-                .as_deref()
-                .and_then(|m| view.entries.iter().find(|e| values[e.route()] == m))
-                .map(|e| e.model().to_owned())
-        } else {
-            model.clone()
-        };
+        let model_name = model.clone();
         let matches = |e: &&Entry, wanted: Option<&str>| {
-            if combined {
-                Some(values[e.route()].as_str()) == wanted
-            } else {
-                Some(e.connection()) == provider.as_deref() && Some(e.model()) == wanted
-            }
+            Some(e.connection()) == provider.as_deref() && Some(e.model()) == wanted
         };
         let target = match id {
             "provider" => {
@@ -995,16 +890,12 @@ mod tests {
             entry("cn_b", "xr_b1", "large", &[]),
             entry("cn_b", "xr_b2", "small", &[]),
         ];
-        let values = combined_values(&entries);
-        assert_eq!(values["xr_a1"], "xr_a1");
-        assert_eq!(values["xr_b1"], "xr_b1");
-        assert_eq!(values["xr_b2"], "small");
         let current = Current {
             route: Some("xr_b2".into()),
             state: Some("pending_next_use"),
             ..Current::default()
         };
-        let options = build(&entries, &current, false);
+        let options = build(&entries, &current);
         assert_eq!(options[0]["currentValue"], "cn_b");
         assert_eq!(options[1]["currentValue"], "small");
         assert_eq!(
@@ -1018,12 +909,10 @@ mod tests {
             state: Some("default"),
             ..Current::default()
         };
-        let options = build(&entries, &lost, true);
+        let options = build(&entries, &lost);
         assert_eq!(
             options[0]["_meta"]["_cortex"]["state"],
             "default_unavailable"
         );
-        assert_eq!(options[0]["currentValue"], "xr_a1");
-        assert_eq!(options[1]["currentValue"], "Low");
     }
 }

@@ -1,6 +1,6 @@
 import { CopyButton } from "./message-copy";
 import { createMemo, createSignal, For, Show } from "solid-js";
-import { matchesProfile, missingSections, PROFILE_SECTION_LABELS, PROFILE_SECTIONS, projectsWithRouting, routingSource, sessionsOf, type Profile } from "@cortex/workspace-domain";
+import { matchesProfile, missingSections, profileDeleteBlocker, profileUsers, PROFILE_SECTION_LABELS, PROFILE_SECTIONS, projectEffectiveProfile, projectsFollowingGlobal, projectsWithRouting, routingSource, sessionsOf, type Profile } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { NameEdit } from "./field-edit";
 import { A, I, Keyed, MenuItem, Pop } from "./kit";
@@ -8,6 +8,7 @@ import { HELP, profilesLead } from "./orch-help";
 import { orchTo, Shell, useProjectName, useReadOnly, useSwitchProfile } from "./orch-shared";
 import { clock } from "./selectors";
 import { Chk, Hint, Lock, SetH, Srow } from "./settings-kit";
+import { ProfileMenu, profileName } from "./profile-pick";
 import { share } from "./stable";
 
 const dayOf = (at: number | null) => at === null ? "" : clock(at);
@@ -15,6 +16,15 @@ export function Profiles() {
   const ws = useWs(), off = useReadOnly(), switchTo = useSwitchProfile();
   const m = () => ws.machine(), c = () => m().config, sessions = () => sessionsOf(m());
   const run = (command: Parameters<typeof ws.run>[0]) => ws.run(command).then(r => r.ok);
+  const projects = createMemo(() => ws.store.state().projects.filter(p => p.machineId === m().id));
+  const tasksHere = createMemo(() => ws.store.state().tasks.filter(t => projects().some(p => p.id === t.projectId)));
+  const sprintsHere = createMemo(() => ws.store.state().sprints.filter(s => projects().some(p => p.id === s.projectId)));
+  const users = (id: string) => profileUsers(id, projects(), sprintsHere(), tasksHere());
+  const usedText = (id: string) => {
+    const u = users(id), parts = [u.projects.length ? `${u.projects.length} project${u.projects.length === 1 ? "" : "s"}` : "", u.sprints.length ? `${u.sprints.length} sprint${u.sprints.length === 1 ? "" : "s"}` : "", u.tasks.length ? `${u.tasks.length} task${u.tasks.length === 1 ? "" : "s"}` : ""].filter(Boolean);
+    return parts.length ? `Used by ${parts.join(", ")}` : "";
+  };
+  const followers = () => projectsFollowingGlobal(projects());
   const stored = (p: Profile) => PROFILE_SECTIONS.filter(s => p.sections[s] !== undefined).map(s => PROFILE_SECTION_LABELS[s]).join(", ");
   const btn = (label: string, go: () => void) => <button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={() => { if (!off()) go(); }}>{label}</button>;
   return <Shell section="profiles" wide title="Profiles" lead={profilesLead()}>
@@ -25,8 +35,8 @@ export function Profiles() {
       <Keyed each={c().profiles} by={p => p.id}>{p => {
         const isActive = () => p().id === c().active, matches = () => matchesProfile(c(), p(), sessions()), missing = () => missingSections(p());
         return <div class="gr ofrow">
-          <span class="trunc"><NameEdit class="w500 mono" label="Profile name" hint="Lowercase letters, digits and dashes." value={p().name} disabled={off()} onSave={name => ws.run({ type: "rename_profile", machineId: m().id, profileId: p().id, name })} /><Show when={isActive()}><span class="sub st-ok">Active</span></Show></span>
-          <span class="cap muted trunc">{p().description}</span>
+          <span class="trunc"><NameEdit class="w500 mono" label="Profile name" hint="Lowercase letters, digits and dashes." value={p().name} disabled={off()} onSave={name => ws.run({ type: "rename_profile", machineId: m().id, profileId: p().id, name })} /><Show when={isActive()}><span class="sub st-ok">Active, the global default</span></Show></span>
+          <span class="cap muted trunc">{p().description}<Show when={usedText(p().id)}><span class="sub">{usedText(p().id)}</span></Show></span>
           <span class="cap muted ws-wrap">{stored(p())}<Show when={missing().length > 0}><span class="sub st-warn">Stores only {stored(p())}. Save to store every section.</span></Show></span>
           <span class="cap muted tnum">{dayOf(p().updatedAt)}</span>
           <span class="cap">{matches() ? "Matches" : ""}</span>
@@ -36,12 +46,25 @@ export function Profiles() {
             <Pop id={`m-prof-${p().id}`} class="pop-right" align="right" label={p().name}>
               <MenuItem icon="pencil" label="Edit description…" onSelect={() => ws.open({ kind: "prompt", title: `Describe ${p().name}`, label: "Description", value: p().description, optional: true, action: "Save", go: description => run({ type: "describe_profile", machineId: m().id, profileId: p().id, description }) })} />
               <Show when={isActive()}><MenuItem icon="x" label="Detach" sub="Keeps the settings, with no active profile" needs="deactivate_profile" onSelect={() => run({ type: "deactivate_profile", machineId: m().id })} /></Show>
-              <MenuItem icon="trash" label="Delete…" danger disabled={isActive() ? "Activate another profile first" : undefined} onSelect={() => ws.open({ kind: "confirm", title: `Delete the profile ${p().name}?`, note: "Only this snapshot is removed.", action: "Delete", danger: true, go: () => run({ type: "delete_profile", machineId: m().id, profileId: p().id }) })} />
+              <MenuItem icon="trash" label="Delete…" danger disabled={isActive() ? "Activate another profile first" : profileDeleteBlocker(p().id, projects()) ?? undefined} onSelect={() => ws.open({ kind: "confirm", title: `Delete the profile ${p().name}?`, note: "Only this snapshot is removed.", action: "Delete", danger: true, go: () => run({ type: "delete_profile", machineId: m().id, profileId: p().id }) })} />
             </Pop></Show>
           </span>
         </div>;
       }}</Keyed>
     </div></div>
+    </Show>
+    <Show when={projects().length > 0}>
+    <SetH title="Project defaults"><Hint text={HELP.profilesProjects} label="project defaults" /></SetH>
+    <div class="surface">
+      <Keyed each={projects()} by={p => p.id}>{p => {
+        const inherited = () => projectEffectiveProfile(c(), p());
+        return <Srow t={p().name} d={p().profile ? (inherited().deleted ? `${p().profile} no longer exists, so this project follows the global default.` : "Its own profile. A change of the global default does not move it.") : `Follows the global default (${c().profiles.find(x => x.id === c().active)?.name ?? "no profile"}).`}>
+          <ProfileMenu id={`m-prof-project-${p().id}`} label={`Default profile of ${p().name}`} config={c()} inherited={inherited()} value={p().profile && !inherited().deleted ? p().profile! : null} disabled={off() ?? ws.gate("set_project_profile")}
+            onPick={profile => run({ type: "set_project_profile", projectId: p().id, profile })} />
+        </Srow>;
+      }}</Keyed>
+      <Show when={c().active}><div class="cap faint" style={{ padding: "8px 14px" }}>Activating another profile changes only the {followers().length} project{followers().length === 1 ? "" : "s"} that follow the global default. {profileName({ source: "global", id: c().active, profile: c().profiles.find(x => x.id === c().active) ?? null, deleted: false })} is active now.</div></Show>
+    </div>
     </Show>
     <div class="note-box plain"><I n="lock" s={14} /><span>Profiles never hold project settings, MCP commands, arguments, environment or credentials.</span></div>
     <Show when={routingSource(m(), null).kind === "environment"}><div class="note-box"><I n="alert" s={14} /><span>An environment override takes priority over this profile's routing here.</span></div></Show>

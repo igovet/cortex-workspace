@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 
 #[path = "native_progress.rs"]
 pub(crate) mod progress;
+#[path = "native_time_breakdown.rs"]
+pub(crate) mod time_breakdown;
 
 const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";

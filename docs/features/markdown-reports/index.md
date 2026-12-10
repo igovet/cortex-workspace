@@ -104,6 +104,12 @@ A null next cursor marks the final page. Each direct read produces an exact rece
 An oversized page requests a smaller limit. Reads on another channel, skipped
 page chains and incomplete ranges do not satisfy the requirement.
 
+The runtime also delivers these reads when the assignment is dispatched: the
+same pages, under the same budget, recorded on the worker's own channel and
+attempt and listed as `required_reports_delivered` in the brief, so the first
+submission does not meet the refusal below. A predecessor digest in the brief is
+context only and never counts as a read.
+
 The worker receives an observation of outstanding required reads with the
 assignment. Refresh it in `read_capsule` under `result_preflight.required_reports`.
 For a whole report, use the saved `next_cursor`, or start at the beginning

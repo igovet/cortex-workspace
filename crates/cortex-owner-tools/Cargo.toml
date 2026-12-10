@@ -1,0 +1,32 @@
+[package]
+name = "cortex-owner-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Owner and development tools for the Rust cortex-acp entry. The `task-timings`
+# reader opens the project store through cortex-core's non-initializing live
+# read-only mode; nothing here writes, migrates or repairs a store. The `config`
+# command answers the native settings API with workspace-service's configuration
+# readers and management-API writers; `setup` runs cortex-acp's native automatic
+# first-run pass.
+
+[[bin]]
+name = "cortex-owner-tools"
+path = "src/main.rs"
+
+[[test]]
+# Byte parity of the settings API on fixture homes with the frozen outcomes of the retired Python entry.
+name = "config_parity"
+harness = false
+
+[dependencies]
+cortex-acp = { path = "../cortex-acp" }
+cortex-core = { path = "../cortex-core" }
+workspace-protocol = { path = "../workspace-protocol" }
+workspace-service = { path = "../workspace-service" }
+regex = "=1.13.1"
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+libc = "=0.2.191"

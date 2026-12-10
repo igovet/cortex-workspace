@@ -1,6 +1,6 @@
 # Implementation backlog
 
-> Source and test references in these items that name modules, scripts and tests of the former Python runtime (removed on 2026-11-16) appear as "the former ..." and are history. Commands in acceptance sections that name removed Python tools are not current commands: use `scripts/cortex-xtask.sh` and `scripts/cortex-paseo-tools.sh` equivalents (see the verification page).
+> Source and test references in these items that name modules, scripts and tests of the former Python runtime (removed on 2026-11-16) appear as "the former ..." and are history. Commands in acceptance sections that name removed Python tools are not current commands: use `scripts/cortex-xtask.sh` and `scripts/cortex-owner-tools.sh` equivalents (see the verification page).
 
 The Status column states what the code in the repository implements, in these terms:
 

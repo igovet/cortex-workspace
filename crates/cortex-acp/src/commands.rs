@@ -180,32 +180,32 @@ pub(crate) fn status(options: &Value, summary: &str, ru: bool) -> String {
     lines.push((if ru { "- выполнение: сервер на Rust; процессы движков не изолированы от выполнения недоверенного кода" } else { "- execution: Rust native host; engine processes are not jailed (not hostile-code isolation)" }).into());
     lines.join("\n")
 }
-const SETUP_GUIDANCE: &str = "No model is selectable yet for this project. To connect an engine:\n1. Install the pinned engine adapter with `cortex-paseo-tools install-engine --engine ENGINE`, then register its native account with `cortex-paseo-tools add-connection --engine ENGINE`.\n2. Complete the engine's native login in the isolated directory shown by setup.\n3. Run `cortex-paseo-tools validate-connection --connection ID` using the ID returned by setup. Once it reports 'configured', start a new Cortex session to refresh models.\nThis message never contains a secret and never mutates any connection.";
+const SETUP_GUIDANCE: &str = "No model is selectable yet for this project. To connect an engine:\n1. Install the pinned engine adapter with `cortex-owner-tools install-engine --engine ENGINE`, then register its native account with `cortex-owner-tools add-connection --engine ENGINE`.\n2. Complete the engine's native login in the isolated directory shown by setup.\n3. Run `cortex-owner-tools validate-connection --connection ID` using the ID returned by setup. Once it reports 'configured', start a new Cortex session to refresh models.\nThis message never contains a secret and never mutates any connection.";
 /// Python `build_setup_text`.
 pub(crate) fn setup(states: &[String], ru: bool) -> &'static str {
     if count(states, "authorization_required") > 0 {
         return if ru {
-            "Подключение уже зарегистрировано, но ждёт авторизации.\n1. Войдите в учётную запись средствами движка в изолированном каталоге, указанном при настройке.\n2. Запускайте `cortex-paseo-tools validate-connection --connection ID` с текущим ID, пока команда не выдаст 'configured'.\n3. После настройки модели появятся в списке выбора и в /cortex-model.\nНе регистрируйте повторно тот же движок с той же учётной записью. Это сообщение не раскрывает секреты и не меняет подключения."
+            "Подключение уже зарегистрировано, но ждёт авторизации.\n1. Войдите в учётную запись средствами движка в изолированном каталоге, указанном при настройке.\n2. Запускайте `cortex-owner-tools validate-connection --connection ID` с текущим ID, пока команда не выдаст 'configured'.\n3. После настройки модели появятся в списке выбора и в /cortex-model.\nНе регистрируйте повторно тот же движок с той же учётной записью. Это сообщение не раскрывает секреты и не меняет подключения."
         } else {
-            "A connection is already registered but is awaiting authorization.\n1. Complete that engine's native login in the isolated engine directory shown during connection setup.\n2. Run `cortex-paseo-tools validate-connection --connection ID` using its existing ID until it reports 'configured'.\n3. Once configured, its models will start appearing in the model selector (or /cortex-model).\nDo not register another connection for the same engine and account. This message never contains a secret and never mutates any connection."
+            "A connection is already registered but is awaiting authorization.\n1. Complete that engine's native login in the isolated engine directory shown during connection setup.\n2. Run `cortex-owner-tools validate-connection --connection ID` using its existing ID until it reports 'configured'.\n3. Once configured, its models will start appearing in the model selector (or /cortex-model).\nDo not register another connection for the same engine and account. This message never contains a secret and never mutates any connection."
         };
     }
     if count(states, "unavailable") > 0 {
         return if ru {
-            "Зарегистрированное подключение сейчас недоступно.\nПроверьте, установлен ли движок и доступен ли он, затем выполните `cortex-paseo-tools validate-connection --connection ID`. Если подключение больше нельзя использовать, исправьте или удалите его перед добавлением нового.\nЭто сообщение не раскрывает секреты и не меняет подключения."
+            "Зарегистрированное подключение сейчас недоступно.\nПроверьте, установлен ли движок и доступен ли он, затем выполните `cortex-owner-tools validate-connection --connection ID`. Если подключение больше нельзя использовать, исправьте или удалите его перед добавлением нового.\nЭто сообщение не раскрывает секреты и не меняет подключения."
         } else {
-            "A registered connection is currently unavailable.\nCheck that the configured engine is installed and reachable, then run `cortex-paseo-tools validate-connection --connection ID`. If the connection is no longer usable, repair or remove that registration before adding a replacement.\nThis message never contains a secret and never mutates any connection."
+            "A registered connection is currently unavailable.\nCheck that the configured engine is installed and reachable, then run `cortex-owner-tools validate-connection --connection ID`. If the connection is no longer usable, repair or remove that registration before adding a replacement.\nThis message never contains a secret and never mutates any connection."
         };
     }
     if count(states, "invalid") > 0 {
         return if ru {
-            "В настройках зарегистрированного подключения есть ошибка.\nПроверьте настройки движка, провайдера и авторизации. Исправьте существующее подключение, затем повторите `cortex-paseo-tools validate-connection --connection ID`.\nЭто сообщение не раскрывает секреты и не меняет подключения."
+            "В настройках зарегистрированного подключения есть ошибка.\nПроверьте настройки движка, провайдера и авторизации. Исправьте существующее подключение, затем повторите `cortex-owner-tools validate-connection --connection ID`.\nЭто сообщение не раскрывает секреты и не меняет подключения."
         } else {
-            "A registered connection has invalid configuration.\nReview its engine, provider, and authentication settings, repair the existing registration, then run `cortex-paseo-tools validate-connection --connection ID` again.\nThis message never contains a secret and never mutates any connection."
+            "A registered connection has invalid configuration.\nReview its engine, provider, and authentication settings, repair the existing registration, then run `cortex-owner-tools validate-connection --connection ID` again.\nThis message never contains a secret and never mutates any connection."
         };
     }
     if ru {
-        "Для этого проекта пока нет доступных моделей. Чтобы подключить движок:\n1. Установите закреплённую версию адаптера командой `cortex-paseo-tools install-engine --engine ENGINE`, затем зарегистрируйте учётную запись движка командой `cortex-paseo-tools add-connection --engine ENGINE`.\n2. Войдите в учётную запись средствами движка в изолированном каталоге, указанном при настройке.\n3. Выполните `cortex-paseo-tools validate-connection --connection ID` с полученным ID. Когда команда выдаст 'configured', начните новый сеанс Cortex, чтобы обновить список моделей.\nЭто сообщение не раскрывает секреты и не меняет подключения."
+        "Для этого проекта пока нет доступных моделей. Чтобы подключить движок:\n1. Установите закреплённую версию адаптера командой `cortex-owner-tools install-engine --engine ENGINE`, затем зарегистрируйте учётную запись движка командой `cortex-owner-tools add-connection --engine ENGINE`.\n2. Войдите в учётную запись средствами движка в изолированном каталоге, указанном при настройке.\n3. Выполните `cortex-owner-tools validate-connection --connection ID` с полученным ID. Когда команда выдаст 'configured', начните новый сеанс Cortex, чтобы обновить список моделей.\nЭто сообщение не раскрывает секреты и не меняет подключения."
     } else {
         SETUP_GUIDANCE
     }
@@ -243,7 +243,7 @@ mod tests {
             assert!(status.contains(summary));
             let setup = setup(&states, ru);
             assert!(setup.starts_with(setup_title));
-            assert!(setup.contains("`cortex-paseo-tools validate-connection --connection ID`"));
+            assert!(setup.contains("`cortex-owner-tools validate-connection --connection ID`"));
         }
     }
     /// The status options a real session presents: the host's own language and

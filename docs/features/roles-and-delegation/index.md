@@ -2,7 +2,6 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed. The former Python runtime was removed on 2026-11-16: references to its modules and tests were dropped, and statements that cited them describe behavior carried from that implementation that has not been re-verified against the Rust runtime.
 
-
 The coordinator proposes a structured plan and submits synthesis. The runtime
 validates the plan, reserves ready nodes, selects the configured role route,
 provisions each engine session, delivers a bounded assignment and schedules review.
@@ -165,25 +164,9 @@ refused it there with `read_only_role`). Exceptional outside
 command/write routes belong to writing workers, never to read-only escalation
 or denial bypass.
 
-Unknown external source locations become worker discovery objectives. The
-coordinator orients with its permitted reads, then proposes a suitable investigator
-rather than demanding pasted data because its own tools cannot reach the source.
-A Paseo session UUID identifies host history, not a current-project Cortex report;
-`read_report` cannot resolve that host identity. Ordinary workers receive canonical
-shared guidance to inspect actual installed help, storage or export mechanisms
-read-only, validate the authorized exact-session binding, and report bounded
-page/byte/event coverage and truncation. A reader that may load, resume or create
-an agent does not satisfy a no-resume investigation. If no safe mechanism is
-observable, evidence remains unavailable; an export request is a last supported
-option, not the starting assumption. No host path or API is assumed.
+Unknown external source locations become worker discovery objectives. The coordinator orients with its permitted reads, then proposes a suitable investigator rather than demanding pasted data because its own tools cannot reach the source. `read_report` cannot resolve that host identity. Ordinary workers receive canonical shared guidance to inspect actual installed help, storage or export mechanisms read-only, validate the authorized exact-session binding, and report bounded page/byte/event coverage and truncation. A reader that may load, resume or create an agent does not satisfy a no-resume investigation. If no safe mechanism is observable, evidence remains unavailable; an export request is a last supported option, not the starting assumption. No host path or API is assumed.
 
-The former Python no-paid regressions exercised
-arbitrarily named multi-server grants, engine/access filtering, sanitized bounds,
-missing inventory, built-in discovery without external attachments, unknown
-locations, Paseo UUID/report separation, composed instructions, unchanged role
-tool offers, real cwd validation, command refusal and scripted plan-to-worker handoff. Existing direct-answer tests retain
-informational reads without workers. These prove delivery and deterministic
-runtime behavior, not that a paid model will choose delegation correctly.
+Existing direct-answer tests retain informational reads without workers. These prove delivery and deterministic runtime behavior, not that a paid model will choose delegation correctly.
 
 ## Coordinator-to-worker location hand-off
 
@@ -233,7 +216,6 @@ backend and consultant channels do not receive them. See
 [requirements intake](../requirements-intake/index.md) and the
 [UI/UX design workflow](../design-workflow/index.md) for intake, document
 ownership and screenshot evidence responsibilities.
-
 
 Read-only roles (`READ_ONLY`: architect, ux-designer, code-reviewer, senior-consultant, explorer, planner, security-auditor, accessibility-auditor, database-architect, performance-engineer and the runtime-reserved build-verification profile) never change the project, whatever scope a plan requests. `plan_submit` therefore refuses a read-only task whose scope names a literal path (no `*`, `?` or `[`) that does not exist yet (`read_only_scope_not_writable`): with no writer behind it, such a path is an output the worker could never write. On 2026-09-28 a plan gave seven Opus ux-designer tasks an output file each; every worker did the work and then failed to save it against the read-only project. The task returns content in its report and a dependent writing task creates the file. A nonexistent path is accepted when a writing task of the same plan whose scope overlaps it (the scheduler's the runtime) is ordered with the read-only task, transitively: the read-only task depends on it (a reviewer of the directory its predecessor writer creates), or it depends on the read-only task (the remedy above). An unordered parallel writer does not count, since the read could precede the write. The refusal lists every remaining path in `violations`, so one correction fixes them all. On 2026-10-14 three coordinator plans in one design project were refused on their first attempt for exactly those writer-covered reviewer and art-direction paths.
 

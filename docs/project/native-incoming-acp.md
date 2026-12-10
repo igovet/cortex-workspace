@@ -2,8 +2,7 @@
 
 The `cortex-acp` binary in `crates/cortex-acp` is the Rust ACP-v1 NDJSON stdio
 ingress over the window-independent native service host. It is the only Cortex
-agent entry for Zed registration, the Paseo setup launch record and a Paseo
-source-root launch. The former Python entry (`src/cortex_acp.py`) and its
+agent entry for Zed registration. The former Python entry (`src/cortex_acp.py`) and its
 runtime were removed on 2026-11-16; there is no Python opt-out, no Python
 fallback and no interpreter requirement. Sections below that mention behavior
 "carried from the former implementation" describe how the Rust runtime
@@ -19,13 +18,13 @@ Build the binaries from this checkout. The entry is this checkout's
 
 ```sh
 timeout 180 cargo build --locked --offline -p cortex-acp
-# Paseo only: the plugin's store readers, Settings and automatic setup for this launch (same target dir).
-timeout 180 cargo build --locked --offline -p cortex-paseo-tools
+# Owner tools: Settings API, automatic setup and the no-paid smoke for this launch (same target dir).
+timeout 180 cargo build --locked --offline -p cortex-owner-tools
 # Preview only; no editor settings are read or written:
-scripts/cortex-paseo-tools.sh print-client-recipes
+scripts/cortex-owner-tools.sh print-client-recipes
 # No-paid protocol smoke in disposable HOME/XDG and project roots:
-timeout 90 scripts/cortex-paseo-tools.sh acp-smoke
-timeout 90 scripts/cortex-paseo-tools.sh acp-smoke --rust-binary "$PWD/target/debug/cortex-acp"
+timeout 90 scripts/cortex-owner-tools.sh acp-smoke
+timeout 90 scripts/cortex-owner-tools.sh acp-smoke --rust-binary "$PWD/target/debug/cortex-acp"
 ```
 
 The binary's channel is compiled in; an environment variable cannot turn a Dev
@@ -36,7 +35,7 @@ no interpreter.
 
 ### Zed
 
-`scripts/cortex-paseo-tools.sh print-client-recipes` emits the Zed entry: the
+`scripts/cortex-owner-tools.sh print-client-recipes` emits the Zed entry: the
 command `<checkout>/target/debug/cortex-acp` with no arguments and only the
 public runtime-root variable in `env`. `--rust-binary /absolute/path/to/cortex-acp`
 names another binary. Preview does not execute or require the binary; it prints a
@@ -47,64 +46,7 @@ entry. Writing still requires an explicit `--settings` path,
 Use only a throwaway Zed profile for qualification; never edit the owner's stable
 settings to test this route. See [Zed setup](../features/zed-agent/index.md).
 
-### Paseo
-
-Three launch sources select the entry, in this order:
-
-1. `CORTEX_ACP_RUST_BINARY=/absolute/path/to/cortex-acp` in the daemon's launch
-   environment, not merely an unrelated shell, names an explicit binary. It must
-   name an existing absolute target; an invalid target refuses rather than
-   falling back. It takes precedence over `CORTEX_ACP_COMMAND` and the source-tree
-   entry.
-2. `CORTEX_PASEO_SOURCE_ROOT` (set by the guarded dev wrapper) launches that
-   checkout's `target/debug/cortex-acp` with its public runtime root by default.
-   An unbuilt binary refuses with a remedy; there is no other entry.
-3. Otherwise the existing `CORTEX_ACP_COMMAND` JSON-argv override, then the
-   profile-local launch record written by setup.
-
-Without a source root, configure the shim through a profile-local launch record or
-`CORTEX_PASEO_SHIM`, and retain the binary's compiled payload root or explicitly
-set `CORTEX_ACP_RUNTIME_ROOT`. The shim accepts `CORTEX_ACP_RUNTIME_ROOT`
-alongside HOME and the XDG config/state roots in the target environment; every
-value must be absolute, and other target keys refuse.
-
-The explicit setup operations record the Rust entry:
-
-```sh
-# Set HOME/XDG_CONFIG_HOME/XDG_STATE_HOME to disposable profile roots first.
-# Default: the target/ directory beside cortex-paseo-tools (cortex-acp and cortex-paseo-tools must both be built there).
-scripts/cortex-paseo-tools.sh configure-paseo-plugin-launch
-# Another binary (cortex-paseo-tools must sit beside it) and an explicit runtime root:
-scripts/cortex-paseo-tools.sh configure-paseo-plugin-launch \
-  --rust-binary /absolute/path/to/cortex-acp --runtime-root /absolute/runtime-root
-```
-
-`install-paseo-plugin` takes `--rust-binary` and `--source-root` and writes the
-same record. `configure-paseo-plugin-launch` also takes `--replace`. Both steps
-require `cortex-acp` and `cortex-paseo-tools` to be executable files and
-otherwise refuse before any record or daemon change, naming the build command.
-The record stays private (0600), stores the existing storage roots plus the
-public runtime root, and retains the Paseo load shim. Either step replaces an
-existing Cortex-managed record for the same storage roots; unrelated records are
-refused unless `--replace` explicitly authorizes replacing that exact record, and
-a repeated identical selection is unchanged.
-
-The Git-install build step (`integrations/paseo/paseo-plugin.json`) runs
-`cargo build --release --locked -p cortex-acp -p cortex-paseo-tools` and then
-`cortex-paseo-tools bootstrap-paseo-git-install`. That command stages an
-owner-private runtime `<state>/paseo-runtime/<version>` (the non-code payload the
-Rust entries read from `CORTEX_ACP_RUNTIME_ROOT`, the load shim and the two built
-binaries) and writes the launch record; it requires no interpreter. Unset
-`CORTEX_ACP_RUST_BINARY` to roll back an environment-selected launch. No
-production Paseo installation or account migration is part of these commands.
-Follow the [dev isolation guide](dev-environment.md); paid CLI/desktop checks
-require their own explicit owner request.
-
-Paseo's existing `modelEfforts` path invokes the selected binary directly with
-`CORTEX_MODEL_EFFORTS=1`, its selected target environment and the existing
-15-second deadline. It does not start an engine.
-
-### Paseo Settings under the Rust launch
+### Settings and automatic setup under the Rust launch
 
 Build the adjacent agent and tools binaries for the same compiled channel.
 Settings, automatic setup and the agent share a host-channel resolver: dev
@@ -113,19 +55,18 @@ appends `cortex-workspace-dev` to raw XDG config roots and
 for project configuration. Release retains ordinary XDG roots and `.cortex`.
 Runtime channel environment values do not change this compiled identity.
 HOME/native-account references and explicit `CORTEX_ROUTING` are unchanged.
-The plugin asks `cortex-paseo-tools config --host` for read-free root metadata
-before a Settings operation, so its displayed binding follows the actual writer;
-unavailable metadata refuses before the operation. No existing files are moved.
+`cortex-owner-tools config --host` returns read-free root metadata, so a
+displayed binding follows the actual writer; unavailable metadata refuses before
+the operation. No existing files are moved.
 
 The channel regression uses the actual setup, Settings and ACP binaries with
 isolated roots and engine following/updating disabled. Build both binaries before
-`cargo test --locked --offline -p cortex-paseo-tools --test channel_settings`.
+`cargo test --locked --offline -p cortex-owner-tools --test channel_settings`.
 
-`server/config.ts` sends each Settings request to `cortex-paseo-tools config`
-beside `cortex-acp` (stdin/stdout JSON protocol, working directory `/`, and only
-`HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `CORTEX_ROUTING`,
+Each Settings request goes to `cortex-owner-tools config` (stdin/stdout JSON
+protocol; `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `CORTEX_ROUTING`,
 `CORTEX_WORKSPACE_CHANNEL`, `PATH`, `CORTEX_ACP_RUNTIME_ROOT` and
-`CORTEX_OPENCODE_BINARY` from the launch environment). Reads use
+`CORTEX_OPENCODE_BINARY` are the environment values it reads). Reads use
 workspace-service's native `ConfigurationReader` producers; every other
 operation uses its native management-API implementation
 (`workspace_service::settings_api`):
@@ -172,13 +113,13 @@ Only shapes the native producers cannot answer refuse, with
 An `onboard_connection` whose engine the native catalogue verifier does not admit
 keeps the connection and reports `catalog_status: catalog_failed`
 (`native_catalog_unavailable` in its first-run status), like the Rust first-run pass.
-Plugin activation runs `cortex-paseo-tools setup` with the full launch environment:
+`cortex-owner-tools setup` runs, with the full launch environment,
 cortex-acp's own native first-run pass (`cortex_acp::startup::first_run`), waiting
 for it; a concurrent pass makes it skip. Its owner root is cortex-acp's own, so a
 dev-channel build uses its channel subdirectory while `config` uses
 `XDG_CONFIG_HOME/cortex`.
 
-`cargo test --locked --offline -p cortex-paseo-tools` (`tests/config_parity.rs` and
+`cargo test --locked --offline -p cortex-owner-tools` (`tests/config_parity.rs` and
 `tests/config_parity/workflows.rs`) runs every read, the request-shape cases and
 write workflows for each operation class above (successful changes, read-back,
 stale revisions, every validation family and named loader refusal) through the
@@ -201,36 +142,22 @@ than rounding them. Ceiling validation lists multiple problems in sorted key
 order. An unsafe-storage refusal keeps the native message text. A project-ceiling
 write opens a format-11 store without migrating it.
 
-The store readers (project root, task binding, worker history, worker results,
-running commands and pipeline) are Rust. `server/store-reader.ts` recognizes the
-Rust target as a launch argv of exactly one absolute path named `cortex-acp` and
-runs `cortex-paseo-tools` from that same directory (never `PATH`), with an empty
-environment and working directory `/`. The tool opens the store only through
-cortex-core's non-initializing live read-only mode, so a format-11 store refuses
-(`legacy_storage_migration_required`) instead of being migrated. Incoming ACP
-upgrades a format-11 store only on its writable initializing open (`session/new`,
-or `session/load` of an exact session carrying a persisted Rust-session marker),
-with a verified private backup and validation before commit; these readers do not
-upgrade, and loading an old or unknown session does not either. The project itself
-opens, but continuing Python-era tasks or sessions through incoming ACP is
-intentionally not supported (a product decision): such a session is refused with
-reason `legacy_session_read_only` and a message telling the owner to open a new
-chat and create a new task. A missing tool refuses each read with an
-explicit message; there is no fallback. `cargo test --locked --offline -p
-cortex-paseo-tools` compares 37 cases byte-for-byte with golden outcomes
-(`tests/parity-golden.json`, recorded once from the former Python readers) on real
-format-12 fixture stores, and checks that a full Rust pass leaves the database
-bytes unchanged; `npm --prefix integrations/paseo run test:store-reader` runs the
-plugin's store and Settings handlers on the Rust route with `PATH` emptied. Known
-differences are limited to inputs a format-12 store cannot hold: lone UTF-16
-surrogate escapes (replaced by U+FFFD), JSON nested deeper than 10,000 levels
-(refused), and Unicode edge cases where Rust's character tables differ from the
-former Python ones. Native session execution currently selects native-account
+`cortex-owner-tools task-timings` is the one read-only store reader. It opens the
+store only through cortex-core's non-initializing live read-only mode, so a
+format-11 store refuses (`legacy_storage_migration_required`) instead of being
+migrated. Incoming ACP upgrades a format-11 store only on its writable
+initializing open (`session/new`, or `session/load` of an exact session carrying a
+persisted Rust-session marker), with a verified private backup and validation
+before commit; the reader does not upgrade, and loading an old or unknown session
+does not either. The project itself opens, but continuing Python-era tasks or
+sessions through incoming ACP is intentionally not supported (a product
+decision): such a session is refused with reason `legacy_session_read_only` and a
+message telling the owner to open a new chat and create a new task. Native session execution currently selects native-account
 routes only; API-key catalogue/efforts visibility is not execution support.
 
 ### What the smoke check proves
 
-`scripts/cortex-paseo-tools.sh acp-smoke` checks initialize, new session,
+`scripts/cortex-owner-tools.sh acp-smoke` checks initialize, new session,
 status/no task, missing-route refusal and clean EOF exit against the selected
 binary. Reports name the selected argv. It replies to a missing route with
 `-32001 / orchestration_unavailable` and `data.reason`
@@ -322,7 +249,6 @@ Reply text for these commands is English.
   default. `session/cancel` cancels only the task executing that prompt, never an
   unrelated task bound to the invoking session. Idle cancellation has no task
   effect; `/cortex-stop` and `/cortex-finish` remain explicit bound-task controls.
-  A Paseo session's cancel is held as described under Busy sessions.
 - An ordinary prompt and `/cortex-new-task` read the task state before each
   page of public history. After observing a terminal state, they wait for
   settlement and send any remaining updates in sequence. An empty page after
@@ -346,20 +272,12 @@ A prompt sent while a turn of the same session runs follows these rules:
   open; use /cortex-answer <question-number> <answer text>.`; `/cortex-answer <n> <text>`
   answers question `n`, and a malformed or out-of-range number refuses with
   `Use /cortex-answer <question-number> <answer text>.`
-- A coordinator question is answered by typed text only when the agent runs with
-  Paseo's question cards (`CORTEX_PASEO_QUESTION_UI=1`, which the Paseo provider sets)
-  and its card is open; the typed text is not recorded.
-  Otherwise, and for every other command, the prompt refuses with `A prompt
-  is already in flight for this session.`
+- A coordinator question is not answered by typed text: it is answered through
+  its question card. For it, and for every other command, the prompt refuses with
+  `A prompt is already in flight for this session.`
 - A member of a question batch cannot be answered alone: Rust refuses with
   `question_batch_requires_complete_answer`. Answer
   a batch with one complete `cortex_question_answer` submission.
-- Paseo sends `session/cancel` before every message it sends in its default mode, and
-  ACP cannot tell that cancel from a Stop click. For five seconds, a cancel of a running Paseo prompt ends that turn at once with
-  `cancelled` without pausing its task. A prompt on the same session that arrives
-  meanwhile waits for the cancelled turn to end and then runs: a message steers the
-  task, and `/cortex-answer` still finds the task's open question. A lone cancel
-  pauses the task once the five seconds pass. Other clients' cancels pause at once.
 
 The Rust entry runs no background continuation in the transport (a late card
 answer or queued-message drain): such a prompt is admitted at once as follow-up
@@ -391,7 +309,7 @@ The facade owns no separate scheduler: it composes the same
 project/channel owner fences before writable initialization. If another
 participating service owns the project, session creation refuses with
 `scheduler_owner_busy`; connecting to that daemon is not implemented.
-Several `cortex-acp` processes (one per Paseo agent) may share a project: a
+Several `cortex-acp` processes (one per agent) may share a project: a
 process hands the scheduler lease over once it has been idle for a second with
 no unfinished task, and retakes it on its next write. A new process waits up to
 five seconds for such a release; a process that cannot retake the lease refuses
@@ -419,7 +337,6 @@ The service-only `_cortex/workspace` and `_cortex/workspace_control` routes are
 not activated by an external ACP session, just as with standalone legacy ingress.
 They retain explicit workspace-not-activated/project-inactive refusals; no
 incompatible replacement envelope is invented under those method names.
-Paseo's replay acknowledgements remain handled by its existing load shim.
 
 ## Startup gates and model-efforts mode
 
@@ -549,7 +466,7 @@ outside the exact native range refuse and change nothing. Task-bound language
 changes stay task settings. The setting controls coordinator-authored prose
 in the coordinator feed and can localize runtime status and consent text.
 Reports, sprint deliverables, plans and worker or consultant communication
-are English regardless of the setting. Incoming ACP clients, including Paseo,
+are English regardless of the setting. Incoming ACP clients
 use the same language rules as Workspace. Clearly mismatched streamed
 coordinator prose is withheld. The runtime then sends one correction prompt to
 the same coordinator session, and the restatement in the selected language is
@@ -581,10 +498,6 @@ the enabled, non-denied, launchable owner routes in registry and snapshot order:
   id suffix on collision; model values are the chosen provider's model ids, named
   from the observed catalogue (`default` aliases and unnamed versioned ids get a
   derived name), described by the engine short name.
-- Paseo gets one `model` option across every account: a model id names exactly
-  one route, duplicates keep exact route ids. Its language is the
-  "Coordinator language" mode-category option and access stays in `modes`, which
-  carries fixed labels and descriptions.
 - `thought_level` lists the selected route's observed efforts in strength
   order without `default`, current the saved effort when offered, else the first.
 - `_meta._cortex.state` and the description suffix are: `default` for an
@@ -625,16 +538,6 @@ not translated. Typed commands and
 replies are recorded for replay with stable message ids. Other text, including
 unknown `/cortex-*` names, is an ordinary prompt.
 
-`CORTEX_MODEL_EFFORTS=1` now prints one JSON object and exits, before pinned
-verification or first-run setup's ordering. It maps
-Paseo model selector values to ordered unique effort arrays, including exact route
-IDs for duplicate model names, resolved default aliases, enabled/deny filtering
-and empty arrays for models without efforts. It reuses the native configuration
-reader and explicit filesystem/native-marker credential refresh; no engine is
-started. OS-keyring connections explicitly refuse this mode as
-`native_model_efforts_keyring_unavailable`. The native reader's stricter
-snapshot identity, size and ambiguity refusals remain in force.
-
 Ownership is a safety invariant: a writable open of a project with unadopted
 legacy tasks goes through the shared fenced recovery, never an unfenced path, and
 a busy owner refuses with `scheduler_owner_busy`.
@@ -662,7 +565,7 @@ tests. A refused prompt records its text row, and an image that fails capture
 refuses with `-32602` and `data.reason` before any row, task or source exists.
 HOME/XDG/project roots are disposable and separate; fake engine launch
 sentinels must stay absent. These checks do not qualify paid engines, installed
-Paseo/Zed clients or packaging. The earlier differential oracle against the
+Zed clients or packaging. The earlier differential oracle against the
 Python entry can no longer be run; its recorded outcomes survive only as the
 frozen golden files described above.
 
@@ -690,37 +593,22 @@ accept or port.
 
 #### Live qualification
 
-- Paseo `cli` (owner-requested, paid, 2026-11-16) ran through the isolated dev
-  daemon with `CORTEX_ACP_RUST_BINARY`, default Paseo settings and disposable Git
-  projects, on Codex `gpt-6.1-sol` and Claude `claude-sonnet-5` native accounts.
-  Every scenario passed on both engines: launch; a task with mandatory review
-  and verification to completion; a question answered through the Paseo card;
-  steering a running task; model-remark consent; stop; and `/cortex-status`.
-  Some rows were carried over from earlier rounds on earlier binaries of the
-  same day. The owner's Codex `config.toml` stayed byte-identical. An earlier
-  round found Codex persisting project trust there; pinning the session launcher
-  (see Accepted fail-closed limits) fixed it, and the rerun on fresh,
-  never-trusted project paths confirmed byte identity. That evidence predates
-  the removal of the Python runtime and the Rust-only packaging and was not
-  repeated afterwards.
 - Not run: live Zed qualification (a throwaway Zed profile written by
-  `print-client-recipes`), rendered Paseo Desktop behavior, and the installed
+  `print-client-recipes`), and the installed
   package/real-input gate for this entry. The Cortex Workspace desktop app does
   not launch this binary, so its live results do not qualify this entry.
 
 Resolved (each has a no-paid Rust regression test): malformed, oversized and
 unterminated client lines and duplicate request ids; the lone-surrogate registry
 in the default-profile seed; NFKC label normalization; the per-session refresh's
-`.refresh.lock`; the Paseo launch shim's runtime-root variable; question and
+`.refresh.lock`; question and
 permission responses that arrive after 30 seconds; client `mcpServers` entries
-no engine is handed, including the HTTP server Paseo injects into every session
+no engine is handed, including an HTTP server an ACP host injects into every session
 (see External MCP boundary); the exact-hash Codex 2.3.0 install's model
 catalogue; the native Codex launcher (`codex-acp-runtime`) written by
-`cortex-acp` or `cortex-paseo-tools setup`/`config`, which names the writing
+`cortex-acp` or `cortex-owner-tools setup`/`config`, which names the writing
 binary as its interpreter and which each of those binaries now runs
-(`--native-codex-runtime`), so its Codex App Server starts and lists models; and
-Paseo question cards and the cancel Paseo sends before a follow-up message (see
-Busy sessions).
+(`--native-codex-runtime`), so its Codex App Server starts and lists models.
 
 #### Known differences
 
@@ -814,7 +702,7 @@ Busy sessions).
   explicit boundaries, not by fallback.
 - Prompts/tools: unconfigured client stdio MCP and the former
   runtime's `read_diagnostics` summary are not implemented. As in the former runtime,
-  a steering message (including one sent after a held Paseo cancel, and a
+  a steering message (including a
   `cortex_queued_message`) to a working task interrupts nothing: its workers,
   review and verification keep running, and the coordinator receives the message
   once at its next boundary; the prompt that carried it then follows the task
@@ -858,16 +746,13 @@ Busy sessions).
   cancel, permission, question and follow-up attachment journeys) require real
   namespaces: the documented disposable-container route or a host-direct run
   with `CORTEX_REQUIRE_NAMESPACE_FIXTURES=1`.
-- Deployment: the binary is built separately from this checkout, and the Paseo
-  Git-install build step builds and stages it (see above). Product
-  settings/history sidecars are the Rust `cortex-paseo-tools` commands.
+- Deployment: the binary is built separately from this checkout. Product
+  settings sidecars are the Rust `cortex-owner-tools` commands.
 
 ## Access authority and startup
 
-Paseo's ACP `modes` and other clients' `access_mode` expose the same Development,
-Guarded and Auto choices without duplicate presentation. The standard
-`session/set_mode` remains available to both; Paseo cannot select the hidden
-`access_mode` config option. Only trusted client/owner controls select access; model arguments, display
+The `access_mode` config option and the standard `session/set_mode` expose the
+same Development, Guarded and Auto choices. Only trusted client/owner controls select access; model arguments, display
 history and route parameters cannot grant it. Pre-task selections persist in
 the existing session-default table and bind atomically with Start. Task changes
 are append-only native runtime events, with origin and revision; no storage
@@ -1036,7 +921,7 @@ and consultant dispatch. Question-card versions bind their own question/wait
 event rather than unrelated engine activity; current channel, epoch and wait
 status still fence late answers. Core tests cover budgets, stale channels/epochs,
 overflow, disclosure formatting, conflicts and completion failures. These do not
-qualify installed Paseo/Zed, live model recall, token savings or a release.
+qualify installed Zed, live model recall, token savings or a release.
 
 ## Native document tools and selectors
 
@@ -1180,15 +1065,13 @@ conflicts, Unicode pages, principal separation and published-result binding.
 Fake-client tests cover selector commands and explicit completed-session refusal.
 These checks do not establish complete authoring, permissions or installed-client parity.
 
-Question cards use the Paseo card shape, which the Paseo plugin needs to show
-its question form and send answers back: tool call `cortex-question:<question>`,
+Question cards use one card shape: tool call `cortex-question:<question>`,
 options `cortex-question-<n>` (a batch: `cortex-batch:<question>:<n>`), the
 `__cortex_question` input marker and `_meta.cortexQuestion`. A question without
 options offers an instructional action, which is never an answer. Question
 cards bind to the prompt's cancellation generation. A card computed
 before cancellation cannot open a new wait after pending permissions were cleared;
-an in-flight question is interrupted, and a fresh prompt can ask again. Outside
-Paseo's held cancel, cancellation still waits for the host's observed settlement
+an in-flight question is interrupted, and a fresh prompt can ask again. Cancellation still waits for the host's observed settlement
 rather than certifying a stopped task from the transport notification alone.
 
 ## Native source, project and command tools
@@ -1457,8 +1340,7 @@ remain separate from containment. See
 A configured name in incoming `mcpServers` is accepted, but cannot override its
 owner registry command, environment or grants. Entries no engine is
 ever handed are accepted and ignored: an entry without a stdio `command` (an
-`http` or `sse` server, such as the `paseo` server Paseo injects when
-`daemon.mcp.injectIntoAgents` is on), an entry named `cortex`, `coordinator` or
+`http` or `sse` server an ACP host injects into agents), an entry named `cortex`, `coordinator` or
 `worker`, and a repeated name. Their URLs, headers and environment are neither
 stored nor forwarded. An unconfigured stdio entry still refuses before session
 admission with `external_mcp_server_unconfigured`. An empty client list still
@@ -1576,8 +1458,7 @@ does not establish agreement.
 Bodies are stored in private task source-block files, not SQLite or base64 prose.
 The existing source/revision/report tables retain hashes, user_direct trust labels
 and capture-time availability/reasons. Local resources require fd-verified
-containment, regular-file/owner/single-hardlink checks. The launch environment may
-supply a Paseo uploads root; prompt metadata cannot. Remote links remain references,
+containment, regular-file/owner/single-hardlink checks. Remote links remain references,
 never network fetches. Per-block and total attachment caps are both 10 MiB, and
 a task's retained attachments across all source revisions stay within 10 MiB.
 Rejected images never create a task or a source revision. Outgoing engine prompts verify retained hashes
@@ -1641,8 +1522,8 @@ runs its positive journeys instead of skipping them. Add `-- separate-task` to
 run only separate-task Guarded authority (including an executed worker command
 receipt), cancellation with a running parent, ordinary cancel and explicit-stop
 journeys, or `-- steering` for the tool-activity contract and its replay, permission
-request shape and allow/reject mapping, busy-session answers (worker, batch and
-Paseo coordinator cards) and follow-up attachments. The same argument works with the disposable-container Cargo runner in
+request shape and allow/reject mapping, busy-session answers (worker and batch
+questions) and follow-up attachments. The same argument works with the disposable-container Cargo runner in
 [verification](verification.md#native-command-namespace-checks).
 `cargo test --locked --offline -p cortex-acp --test codex_task_trust` runs a
 task through the real `cortex-acp` binary against a fake codex-acp and App

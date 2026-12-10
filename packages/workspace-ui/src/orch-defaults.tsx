@@ -7,7 +7,7 @@ import { A, I } from "./kit";
 import { HELP } from "./orch-help";
 import { MachineCeiling } from "./orch-limits";
 import { Bar, orchTo, Shell, useDefaults, useReadOnly } from "./orch-shared";
-import { Adv, Err, Hint, KeyValues, Pick, Rec, Seg, SetH, Srow, Sw } from "./settings-kit";
+import { Adv, Err, Hint, KeyValues, NumField, Pick, Rec, Seg, SetH, Srow, Sw } from "./settings-kit";
 import { STRATEGIES } from "./auto-route";
 import { share } from "./stable";
 
@@ -104,6 +104,7 @@ export function Defaults(props: { focus?: "ceiling" }) {
   const inProfile = (e: EngineKey, id: string) => coordinatorAllowed(c().surfaces.routing, e, id, c().catalogue[e].models.find(x => x.id === id)?.efforts ?? [])?.length !== 0;
   const coord = () => v().coordinator;
   const auto = () => v().autoCoordinator ?? null;
+  const timeoutProblem = () => { const n = v().technicalQuestionTimeoutMinutes; return n === null || n === undefined || (Number.isInteger(n) && n >= 1 && n <= 10080) ? null : "Enter a whole number of minutes from 1 to 10080, or leave it empty."; };
   const listed = () => !!c().surfaces.routing.coordinatorModels;
   /** The coordinator list in words: each model with its categories. */
   const listWords = () => (c().surfaces.routing.coordinatorModels ?? []).map(x => `${modelLabel(c().catalogue, x.engine, x.model)} (${TIERS.filter(t => x.tiers[t]).map(t => CATEGORY_LABELS[t]).join(", ")})`).join("; ");
@@ -177,6 +178,7 @@ export function Defaults(props: { focus?: "ceiling" }) {
       <SetH title={<span id="set-new-h">New tasks</span>} />
       <div class="surface">
         <Srow t="Access mode" d="What engine tools may do without asking. In every mode a command can read anything your account can read."><Seg label="Access mode" value={v().mode} disabled={off()} options={ACCESS_MODES} onChange={mode => set({ mode })} /></Srow>
+        <Srow t="Technical question timeout" d="Minutes a question the runtime may decide waits for you. A question counts only when every part is a purely technical choice with a recommended option and mentions nothing about credentials, deletion, payment, production or permission. After this time the recommended option is applied, the owner is told in the task's events, and your own answer before then always wins. Product choices, consents, permissions and other questions always wait for you. Empty means off." r="Leave empty unless you want unattended tasks to keep moving."><NumField label="Technical question timeout in minutes" placeholder="Off" value={v().technicalQuestionTimeoutMinutes ?? null} disabled={off() || undefined} onChange={n => set({ technicalQuestionTimeoutMinutes: n })} /><Show when={timeoutProblem()}>{text => <span class="ws-err" data-problem="">{text()}</span>}</Show></Srow>
         <Srow t="Checkout for new tasks" d="Preselected in New task. You choose each time."><Seg label="Default checkout" value={v().checkout} disabled={off()} options={[{ id: "worktree", label: "Worktree" }, { id: "main", label: "Project folder" }] as const} onChange={checkout => set({ checkout })} /></Srow>
       </div>
     </section>

@@ -652,17 +652,7 @@ before lock creation. The internal dispatch test injects failed/superseded
 post-refresh projections; the existing helper tests retain the real persistence
 failure/lock/concurrency coverage. These are host-library checks, not installed-client, keyring-backend or live qualification.
 
-`cargo test --locked --offline -p workspace-service --test config_read_service`
-starts the real service binary and calls machine.call over its private socket.
-Fourteen full replies compare against the offline Python captures above, adjusting
-only the declared OpenCode status, independently hashed connection byte tokens and
-additive diagnostics (asserted separately in full). Disposable HOME/XDG, fake
-executables and an execution sentinel prevent reliance on the owner's config or
-real engines. It also covers first-run missing-state noncreation, malformed-state
-safe refusal without partial results, ignored refresh/root JSON, stored keyring
-diagnostic delivery, byte/mode nonmutation and explicit service shutdown. Socket
-roots remain short independently of TMPDIR. This is no-paid service-boundary
-evidence, not installed desktop/Paseo/Zed or full side-effect parity.
+`cargo test --locked --offline -p workspace-service --test config_read_service` starts the real service binary and calls machine.call over its private socket. Fourteen full replies compare against the offline Python captures above, adjusting only the declared OpenCode status, independently hashed connection byte tokens and additive diagnostics (asserted separately in full). Disposable HOME/XDG, fake executables and an execution sentinel prevent reliance on the owner's config or real engines. It also covers first-run missing-state noncreation, malformed-state safe refusal without partial results, ignored refresh/root JSON, stored keyring diagnostic delivery, byte/mode nonmutation and explicit service shutdown. Socket roots remain short independently of TMPDIR.
 
 ## Offline checks
 

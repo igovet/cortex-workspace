@@ -108,6 +108,15 @@ VALUES ('webdev-worker',${quote(task)},'worker-general','ready','completed','web
 INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
 VALUES (${quote(task)},'NATIVE_GUIDANCE_QUEUED','webdev',${quote(JSON.stringify({request:"webdev-guidance",worker:"webdev-worker",text:"Synthetic queued worker guidance"}))},${quote(at)});`);
   }
+  // WEBDEV_SEED_WORKERS=N adds N more completed worker nodes to the first task, to measure long worker lists.
+  const extraWorkers = Math.min(Math.max(Number.parseInt(process.env.WEBDEV_SEED_WORKERS || "0", 10) || 0, 0), 500);
+  for (let i = 0; i < extraWorkers; i++) {
+    const node = "bulk-node-" + i, ref = "bulk-worker-" + i;
+    sql.push(`INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
+VALUES ('webdev-runtime-0',1,${quote(node)},'worker-general',${quote("Synthetic bulk worker " + i + " " + "work ".repeat(30))},'[]','[]','execution','completed',${quote(ref)});
+INSERT INTO delegation_provisioning(idempotency_key,task_id,role_id,step,status,attempt_id,owner_epoch,created_at,updated_at)
+VALUES (${quote(ref)},'webdev-runtime-0','worker-general','ready','completed',${quote("bulk-attempt-" + i)},1,${quote(at)},${quote(at)});`);
+  }
   const goal = "Synthetic original request: measure speed and memory on iOS and Android devices.";
   const summary = "Synthetic build 47 confirmed on one iPhone; wider device measurements remain unrun.";
   const plan = {outcomes:[{id:"phone",statement:"Confirm build 47 on iPhone."},{id:"ios",statement:"Measure iOS devices with at least 6 GB memory."}]};

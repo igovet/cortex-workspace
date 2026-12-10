@@ -220,3 +220,36 @@ fn measure_on_private_copy() {
     }
     println!("total rows={} payload_bytes={}", total.0, total.1);
 }
+
+/// A store created now is INCREMENTAL: freed pages leave the file in bounded steps. One step
+/// releases at most the requested pages, and a pass with nothing free releases nothing.
+#[test]
+fn reclaims_free_pages_in_bounded_steps_on_a_new_store() {
+    let p = Project::new();
+    let s = p.open();
+    s.write(|db| {
+        db.execute_batch("CREATE TABLE scratch_blob(v BLOB)")?;
+        for _ in 0..64 {
+            db.execute("INSERT INTO scratch_blob VALUES (zeroblob(65536))", [])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let grown = s.reclaim_free_pages(0).unwrap();
+    assert!(grown.incremental, "a database created now is INCREMENTAL");
+    assert_eq!(grown.free_pages, 0);
+    s.write(|db| Ok(db.execute("DELETE FROM scratch_blob", []).map(|_| ())?))
+        .unwrap();
+    let freed = s.reclaim_free_pages(0).unwrap();
+    assert!(freed.free_pages >= 1000, "deleted rows leave free pages: {freed:?}");
+    assert_eq!(freed.pages_released, 0, "a zero-page step releases nothing");
+    let step = s.reclaim_free_pages(100).unwrap();
+    assert_eq!(step.pages_released, 100, "bounded to the requested pages");
+    assert_eq!(step.free_pages, freed.free_pages - 100);
+    assert!(step.file_bytes < freed.file_bytes);
+    let mut left = step.free_pages;
+    while left > 0 {
+        left = s.reclaim_free_pages(4096).unwrap().free_pages;
+    }
+    assert_eq!(s.reclaim_free_pages(4096).unwrap().pages_released, 0);
+}

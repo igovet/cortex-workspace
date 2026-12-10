@@ -784,8 +784,9 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
     const loaded = detail.latest?.key === lookup() ? detail.latest?.worker : null;
     return loaded && roster ? { ...loaded, status: roster.status, elapsedMs: roster.elapsedMs, runningSince: roster.runningSince } : loaded;
   };
-  createEffect(on(() => rosterWorker()?.status, () => {
-    if (lookup()) void refetch();
+  // A worker's status moving on re-reads it; its first appearance in the roster is not a move (the read already runs).
+  createEffect(on(() => rosterWorker()?.status, (status, previous) => {
+    if (previous !== undefined && status !== previous && lookup()) void refetch();
   }, { defer: true }));
   onMount(() => {
     const timer = setInterval(() => {

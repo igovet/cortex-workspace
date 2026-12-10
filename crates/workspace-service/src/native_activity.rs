@@ -2,7 +2,10 @@
 use cortex_core::{channels::Credential, store::executor::StoreExecutor, CoreError, CoreResult};
 use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+};
 
 fn clipped(s: &str, limit: usize) -> String {
     let mut chars = s.chars();
@@ -898,9 +901,9 @@ fn prior_call(
     }
     Ok(prior)
 }
-/// Records one engine update in display history. A message chunk is not committed on
-/// its own: its row is a deferred writer job ([`StoreExecutor::write_deferred`]) that
-/// commits within 250 ms in one transaction with the other pending display rows, and
+/// Records one engine update in display history. Neither a message chunk nor a tool update is
+/// committed on its own: its row is a deferred writer job ([`StoreExecutor::write_deferred`]) that
+/// commits within the executor's defer window in one transaction with the other pending display rows, and
 /// always before any later ordinary write (a tool update, the turn's settle event, an
 /// owner message). Each chunk still runs the same statement in the same order, so seq
 /// allocation, message identities and the turn boundary are decided exactly as for a
@@ -914,6 +917,97 @@ pub(crate) async fn record(
     params: Value,
 ) -> CoreResult<()> {
     record_in_turn(executor, credential, engine_session, engine, params, None).await
+}
+
+/// The newest still-pending message job of one stream: the chunks that directly follow it
+/// are appended to its text instead of becoming rows of their own.
+struct PendingChunk {
+    executor: std::sync::Weak<StoreExecutor>,
+    ticket: u64,
+    engine_id: Option<String>,
+    reply_turn: Option<String>,
+    shared: Arc<Mutex<PendingText>>,
+}
+struct PendingText {
+    text: String,
+    /// Set by the writer when it takes the text: later chunks start a new job.
+    taken: bool,
+}
+/// One stored row never grows past this many bytes of coalesced text.
+const COALESCE_BYTES: usize = 16 * 1024;
+type PendingKey = (String, String);
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+fn pending_chunks() -> &'static Mutex<HashMap<PendingKey, PendingChunk>> {
+    static PENDING: OnceLock<Mutex<HashMap<PendingKey, PendingChunk>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Queues one streamed message chunk. A chunk that directly follows a chunk of the same
+/// message (same stream, engine message id and reply turn) whose write has not started and
+/// that nothing else was submitted after joins that write: the two would have become
+/// adjacent rows with the same message id, and the history reader joins adjacent rows of
+/// one message anyway. Any other submission to the writer lane (a tool update, a settle
+/// event, another stream's chunk) ends the run, so seq order, message identity and the
+/// turn boundary are decided exactly as for separate rows.
+fn coalesced_chunk(
+    executor: &Arc<StoreExecutor>,
+    credential: &Credential,
+    engine_session: &str,
+    text: String,
+    engine_id: Option<String>,
+    reply_turn: Option<String>,
+) -> CoreResult<()> {
+    let key = (credential.channel_id.clone(), engine_session.to_owned());
+    let mut pending = held(pending_chunks());
+    if let Some(open) = pending.get(&key) {
+        if open.executor.ptr_eq(&Arc::downgrade(executor))
+            && open.ticket == executor.submitted()
+            && open.engine_id == engine_id
+            && open.reply_turn == reply_turn
+        {
+            let mut shared = held(&open.shared);
+            if !shared.taken && shared.text.len() + text.len() <= COALESCE_BYTES {
+                shared.text.push_str(&text);
+                return Ok(());
+            }
+        }
+    }
+    let shared = Arc::new(Mutex::new(PendingText { text, taken: false }));
+    let job = shared.clone();
+    let (credential_for_job, session_for_job) = (credential.clone(), engine_session.to_owned());
+    let (id_for_job, turn_for_job) = (engine_id.clone(), reply_turn.clone());
+    let ticket = executor.write_deferred(move |db| {
+        let text = {
+            let mut shared = held(&job);
+            shared.taken = true;
+            std::mem::take(&mut shared.text)
+        };
+        record_tx(
+            db,
+            &credential_for_job,
+            &session_for_job,
+            &Value::Null,
+            Some((text, id_for_job, turn_for_job)),
+            None,
+        )
+        .map(|_| ())
+    })?;
+    if pending.len() >= 256 {
+        pending.retain(|_, open| !held(&open.shared).taken);
+    }
+    pending.insert(
+        key,
+        PendingChunk {
+            executor: Arc::downgrade(executor),
+            ticket,
+            engine_id,
+            reply_turn,
+            shared,
+        },
+    );
+    Ok(())
 }
 
 pub(crate) async fn record_in_turn(
@@ -931,33 +1025,17 @@ pub(crate) async fn record_in_turn(
         None => Ok(()),
         Some(Display::Message(text, engine_id)) => {
             let reply_turn = reply_turn.map(str::to_owned);
+            coalesced_chunk(executor, &credential, &engine_session, text, engine_id, reply_turn)
+        }
+        // A tool/progress update is observational like a message chunk: it joins the
+        // deferred batch (one transaction, <= DEFER_WINDOW). Its announcement is committed
+        // before a later update of the same call reads it (batch order is submission order).
+        Some(Display::Update(_)) => {
             executor.write_deferred(move |db| {
-                record_tx(
-                    db,
-                    &credential,
-                    &engine_session,
-                    &Value::Null,
-                    Some((text, engine_id, reply_turn)),
-                    None,
-                )
-                .map(|_| ())
+                record_tx(db, &credential, &engine_session, &params, None, Some(engine)).map(|_| ())
             })?;
             Ok(())
         }
-        Some(Display::Update(_)) => executor
-            .write(move |db| {
-                record_tx(
-                    db,
-                    &credential,
-                    &engine_session,
-                    &params,
-                    None,
-                    Some(engine),
-                )
-                .map(|_| ())
-            })?
-            .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))?,
     }
 }
 /// Only an acknowledged transcript write can attest to a live steering reply.
@@ -1410,17 +1488,96 @@ mod tests {
             .unwrap()
             .unwrap();
         let rows = s.rows().await;
-        assert_eq!(rows.len(), 202, "{rows:?}");
+        let (body, tail) = rows.split_at(rows.len() - 2);
+        // Consecutive chunks of one message share one row where they were still pending
+        // together; whatever the batching, the text and the identity are the same.
+        assert!(!body.is_empty() && body.len() < 200, "{} rows", body.len());
         let first = Some(format!("{attempt}:display:0"));
-        for (seq, row) in rows[..200].iter().enumerate() {
-            assert_eq!(*row, (seq as i64, "ab".into(), first.clone()));
+        for (seq, row) in body.iter().enumerate() {
+            assert_eq!((row.0, &row.2), (seq as i64, &first));
         }
-        assert_eq!(rows[200], (200, format!("{attempt}:read-1"), None));
+        assert_eq!(
+            body.iter().map(|r| r.1.as_str()).collect::<String>(),
+            "ab".repeat(200)
+        );
+        let call = body.len() as i64;
+        assert_eq!(tail[0], (call, format!("{attempt}:read-1"), None));
         // A row after another update starts a new message, exactly as before.
         assert_eq!(
-            rows[201],
-            (201, "after".into(), Some(format!("{attempt}:display:201")))
+            tail[1],
+            (call + 1, "after".into(), Some(format!("{attempt}:display:{}", call + 1)))
         );
+    }
+    /// A chunk after an update, a different message or another reply turn is never joined
+    /// into the earlier row, and a chunk submitted after the writer took the earlier one
+    /// is a row of its own.
+    #[tokio::test]
+    async fn coalescing_never_crosses_an_update_a_message_or_a_taken_job() {
+        let s = Streaming::new();
+        let msg = |text: &str, id: &str| json!({"sessionId":"wire","update":{"sessionUpdate":"agent_message_chunk",
+            "messageId":id,"content":{"type":"text","text":text}}});
+        let send = |update: Value| async {
+            record(s.executor(), &s.credential, "wire", cortex_engine::environment::EngineKind::Claude, update)
+                .await
+                .unwrap()
+        };
+        s.chunk("one ").await;
+        s.chunk("two ").await;
+        s.tool("c1").await;
+        s.chunk("three").await;
+        send(msg("m2 ", "m-a")).await;
+        send(msg("again", "m-b")).await;
+        tokio::time::sleep(cortex_core::store::executor::DEFER_WINDOW * 4).await;
+        s.chunk("late").await;
+        let texts: Vec<String> = s.rows().await.into_iter().filter(|r| !r.1.starts_with("xa_")).map(|r| r.1).collect();
+        let joined = texts.concat();
+        assert!(joined.contains("one two "), "{texts:?}");
+        // The update sits between "two " and "three"; engine ids keep m-a and m-b apart.
+        let at = |needle: &str| texts.iter().position(|t| t.contains(needle));
+        assert!(at("one ") < at("three") && at("three") < at("m2 ") && at("m2 ") < at("again") && at("again") < at("late"), "{texts:?}");
+        assert!(texts.iter().all(|t| !(t.contains("two ") && t.contains("three"))), "{texts:?}");
+        assert!(texts.iter().all(|t| !(t.contains("m2 ") && t.contains("again"))), "{texts:?}");
+    }
+    /// Display rows still pending when the process is lost are simply absent after a
+    /// restart: the store opens, task state and the committed rows are untouched, and
+    /// the stream continues with a fresh message.
+    #[tokio::test]
+    async fn display_rows_lost_with_a_killed_executor_are_harmless() {
+        let mut s = Streaming::new();
+        s.chunk("committed ").await;
+        let before = s.rows().await;
+        assert_eq!(before.len(), 1);
+        s.chunk("pending-a ").await;
+        s.chunk("pending-b").await;
+        let executor = s.executor.take().unwrap();
+        tokio::task::spawn_blocking(move || drop(executor)).await.unwrap();
+        // The kill never reaches the shutdown flush: the pending rows are not there.
+        let key = s.key.clone();
+        let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+        store
+            .write(|db| {
+                db.execute("DELETE FROM host_transcript WHERE seq>=1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
+        let (state, rows): (String, i64) = store
+            .read(|db| {
+                Ok((
+                    db.query_row("SELECT state FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?,
+                    db.query_row("SELECT count(*) FROM host_transcript", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((state.as_str(), rows), ("PLANNING", 1));
+        drop(store);
+        s.executor = Some(Arc::new(StoreExecutor::open(key).unwrap()));
+        s.chunk("after restart").await;
+        let rows = s.rows().await;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!((rows[0].0, rows[0].1.as_str()), (0, "committed "));
+        assert_eq!((rows[1].0, rows[1].1.as_str()), (1, "after restart"));
     }
     /// The settle event of a turn is an ordinary write: the turn's streamed text commits
     /// before it, so the next turn's first chunk starts a new message.
@@ -1448,15 +1605,18 @@ mod tests {
             let rows = db.prepare("SELECT session_id,seq,message_id,text FROM host_transcript ORDER BY session_id,seq")?
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
-            assert_eq!(rows.len(), 4);
-            assert_eq!((&rows[0].3[..], &rows[1].3[..]), ("Hello ", "world."));
-            assert!(!rows[0].2.contains(turn) && !rows[1].2.contains(turn));
-            assert!(rows[2].2.contains(turn) && rows[2].2 == rows[3].2);
+            // The two chunks may share one row or be two: the text and identities are the same.
+            let of = |session: &str| rows.iter().filter(|r| r.0 == session).collect::<Vec<_>>();
+            let (display, client) = (of("display"), of("client"));
+            assert_eq!(display.iter().map(|r| r.3.as_str()).collect::<String>(), "Hello world.");
+            assert_eq!(client.iter().map(|r| r.3.as_str()).collect::<String>(), "Hello world.");
+            assert!(client.iter().all(|r| !r.2.contains(turn)));
+            assert!(display.iter().all(|r| r.2.contains(turn) && r.2 == display[0].2));
             let marker: (String, i64, String) = db.query_row(
                 "SELECT session_id,seq,json_extract(update_json,'$.replyTurn') FROM host_updates
                  WHERE json_extract(update_json,'$.sessionUpdate')='workspace_reply_closed'",
                 [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            assert_eq!(marker, ("display".into(), 2, turn.into()));
+            assert_eq!(marker, ("display".into(), display.len() as i64, turn.into()));
             Ok(())
         }).unwrap().await.unwrap().unwrap();
     }
@@ -1489,10 +1649,12 @@ mod tests {
             .unwrap();
         s.chunk("second").await;
         let rows = s.rows().await;
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        assert_eq!(rows[0].2, rows[1].2, "one message within the turn");
-        assert_ne!(rows[1].2, rows[2].2, "a new turn starts a new message");
-        assert_eq!(rows[2].1, "second");
+        let last = rows.len() - 1;
+        assert!(rows.len() >= 2, "{rows:?}");
+        assert!(rows[..last].iter().all(|r| r.2 == rows[0].2), "one message within the turn");
+        assert_eq!(rows[..last].iter().map(|r| r.1.as_str()).collect::<String>(), "first turn");
+        assert_ne!(rows[last - 1].2, rows[last].2, "a new turn starts a new message");
+        assert_eq!(rows[last].1, "second");
     }
     /// Deferred text commits on its own within the window, and on executor shutdown.
     /// Only a process killed inside the window loses it (display text only).
@@ -1661,6 +1823,7 @@ mod tests {
             .await
             .unwrap();
         }
+        settle(&f).await;
         f.executor().read(|db| {
             let rows: Vec<String> = db.prepare("SELECT update_json FROM host_updates
                 WHERE session_id='display' AND json_extract(update_json,'$.status')='failed' ORDER BY seq")?
@@ -1703,7 +1866,13 @@ mod tests {
         .unwrap();
     }
 
+    /// Display rows are deferred writes: an ordinary writer job runs after them and
+    /// returns once they are committed, which a reader-pool read alone does not wait for.
+    async fn settle(f: &Streaming) {
+        f.executor().write(|_| Ok(())).unwrap().await.unwrap().unwrap();
+    }
     async fn recorded_mcp_rows(f: &Streaming) -> Vec<Value> {
+        settle(f).await;
         f.executor()
             .read(|db| {
                 let rows = db
@@ -2057,6 +2226,7 @@ mod tests {
                 .unwrap();
             }
         }
+        settle(&f).await;
         f.executor().read(|db| {
             let rows: Vec<String> = db.prepare("SELECT update_json FROM host_updates
                 WHERE session_id='display' AND json_extract(update_json,'$.status')='failed' ORDER BY seq")?

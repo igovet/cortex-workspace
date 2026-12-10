@@ -250,9 +250,9 @@ describe("question language from the runtime", () => {
   it.each([
     // The coordinator's language is only the question's content language: the chrome around it stays English.
     { language: "ru", browser: "en-US", from: "Question from the coordinator", send: "Send answer",
-      choose: "Choose an option or write an answer first.", recommendation: "suggested", label: "Your answer" },
+      choose: "Choose an option or write an answer first.", recommendation: "Recommended", label: "Your answer" },
     { language: "en", browser: "ru-RU", from: "Question from the coordinator", send: "Send answer",
-      choose: "Choose an option or write an answer first.", recommendation: "suggested", label: "Your answer" },
+      choose: "Choose an option or write an answer first.", recommendation: "Recommended", label: "Your answer" },
   ])("shows one $language question with a $browser browser", async data => {
     vi.spyOn(navigator, "language", "get").mockReturnValue(data.browser);
     const d = { ...questions[0], language: data.language, askedBy: "coordinator",

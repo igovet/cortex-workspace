@@ -301,6 +301,31 @@ pub(crate) fn model_label(options: &Value, model: &str) -> Option<String> {
         _ => name.to_owned(),
     })
 }
+/// The brief as JSON text with the coordinator's context and the predecessor
+/// digest first, in that fixed order, then every other field in key order. The
+/// leading part is stable across the retries and refills of one node, which keeps
+/// a provider's prompt-cache prefix intact.
+pub(crate) fn ordered_prompt(brief: &Value) -> String {
+    let Some(fields) = brief.as_object() else {
+        return brief.to_string();
+    };
+    let lead = ["coordinator_context", "predecessor_digest"];
+    let mut text = String::from("{");
+    for key in lead {
+        if let Some(value) = fields.get(key) {
+            text.push_str(&format!("{}:{},", Value::from(key), value));
+        }
+    }
+    let rest: serde_json::Map<String, Value> = fields
+        .iter()
+        .filter(|(k, _)| !lead.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let rest = Value::Object(rest).to_string();
+    text.push_str(&rest[1..]);
+    text
+}
+
 fn engine_error(_: CoreError) -> Error {
     Error::Forbidden
 }
@@ -1444,6 +1469,12 @@ impl NativeHost {
             instructions
         };
         let mut attempt: u32 = 0;
+        // Set once the session this attempt runs in was loaded from an earlier one.
+        let mut resumed: Option<(cortex_core::session_resume::Kind, String)>;
+        let instructions_sha256 = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(instructions.as_bytes()))
+        };
         let launch_wait_began = tokio::time::Instant::now();
         let mut launch_backoff = Duration::from_secs(1);
         let (session, engine, broker, external) = loop {
@@ -1505,6 +1536,7 @@ impl NativeHost {
                 }
             };
             attempt += 1;
+            resumed = None;
             let mut broker = None;
             let mut external = Vec::new();
             let mut withheld = Vec::new();
@@ -1636,6 +1668,9 @@ impl NativeHost {
                 *policy.mcp_servers.lock().unwrap() =
                     external.iter().filter_map(|a| a.name()).collect();
                 phase = "session_new";
+                let resumable = assignment.is_some()
+                    && identity.role == "worker"
+                    && identity.stage.as_deref() == Some("execution");
                 let servers = if by_launcher {
                     vec![]
                 } else {
@@ -1655,9 +1690,106 @@ impl NativeHost {
                         }
                         meta
                     });
-                let s = e
-                    .start_session_with_meta(&root, servers, meta, route.deadline)
-                    .await?;
+                // A worker execution attempt may continue an earlier engine session
+                // (`session/load` on this new process) instead of starting one. Every
+                // condition is observed: the engine's own `loadSession` advertisement,
+                // the recorded route, checkout, role and instructions of the saved
+                // session, and a claim that only one attempt can hold. The saved
+                // history is replayed to a reader that only counts it, and this
+                // attempt's channel and relays are new, so nothing replayed can act.
+                let mut loaded = None;
+                let mut path_reason: &'static str = "not_applicable";
+                if resumable {
+                    let assignment = assignment.clone().unwrap_or_default();
+                    if attempt > 1 {
+                        path_reason = "startup_retry";
+                    } else if !e.supports_load_session() {
+                        path_reason = "load_unsupported";
+                    } else {
+                        let (t, a) = (identity.task.clone(), assignment.clone());
+                        let lookup = receive(
+                            self.executor
+                                .read(move |db| cortex_core::session_resume::find_tx(db, &t, &a))
+                                .map_err(engine_error)?,
+                        )
+                        .await
+                        .map_err(engine_error)?;
+                        path_reason = lookup.skipped.unwrap_or("no_candidate");
+                        if let Some(c) = lookup.candidate {
+                            let parameters = json!(route
+                                .parameters
+                                .iter()
+                                .filter(|(k, _)| k.as_str() != "mode")
+                                .collect::<std::collections::BTreeMap<_, _>>());
+                            path_reason = if c.engine != engine_kind.name()
+                                || c.model != route.model
+                                || c.parameters != parameters
+                            {
+                                "route_changed"
+                            } else if c.cwd.as_deref() != root.to_str() || c.worktree != worktree {
+                                "checkout_changed"
+                            } else if c.profile != identity.profile
+                                || c.read_only != Some(declared_read_only)
+                            {
+                                "role_changed"
+                            } else if c.instructions_sha256.as_deref()
+                                != Some(instructions_sha256.as_str())
+                            {
+                                "instructions_changed"
+                            } else {
+                                "claim_refused"
+                            };
+                            if path_reason == "claim_refused" {
+                                let (t, a, claim) =
+                                    (identity.task.clone(), assignment.clone(), c.clone());
+                                let claimed = receive(
+                                    self.executor
+                                        .write(move |db| {
+                                            cortex_core::session_resume::claim_tx(db, &t, &a, &claim)
+                                        })
+                                        .map_err(engine_error)?,
+                                )
+                                .await
+                                .map_err(engine_error)?;
+                                if claimed {
+                                    phase = "session_load";
+                                    match e
+                                        .load_session_with_meta(
+                                            &c.session,
+                                            &root,
+                                            servers.clone(),
+                                            meta.clone(),
+                                            route.deadline,
+                                        )
+                                        .await
+                                    {
+                                        Ok(done) => {
+                                            path_reason = "resumed";
+                                            resumed = Some((c.kind, c.holder_assignment.clone()));
+                                            loaded = Some((done, c));
+                                        }
+                                        // The engine answered with a refusal: nothing was
+                                        // loaded and the process is untouched.
+                                        Err(Error::Rpc(_)) => path_reason = "load_refused",
+                                        Err(other) => return Err(other),
+                                    }
+                                    phase = "session_new";
+                                } else {
+                                    path_reason = "session_already_continued";
+                                }
+                            }
+                        }
+                    }
+                }
+                let (s, replay, path_candidate) = match loaded {
+                    Some(((s, replay), candidate)) => (s, replay, Some(candidate)),
+                    None => (
+                        e.start_session_with_meta(&root, servers, meta, route.deadline)
+                            .await?,
+                        cortex_engine::engine::Replay::default(),
+                        None,
+                    ),
+                };
                 // OpenCode fixes its Code Mode catalogue at the first prompt.
                 // Do not race that snapshot: session/new succeeding does not
                 // mean tools/list has completed.  A reconnect is handled by
@@ -1755,6 +1887,20 @@ impl NativeHost {
                 if let Some(binding) = policy.worktree_receipt() {
                     configured["checkout"] = binding;
                 }
+                // What a later attempt compares before it may continue this session.
+                configured["assignment"] = json!(assignment);
+                configured["cwd"] = json!(root.to_str());
+                configured["worktree"] = json!(worktree);
+                configured["profile"] = json!(identity.profile);
+                configured["read_only"] = json!(declared_read_only);
+                configured["instructions_sha256"] = json!(instructions_sha256);
+                let path_record = resumable.then(|| {
+                    json!({"assignment":assignment,"path":if path_candidate.is_some(){"resumed"}else{"fresh"},
+                        "reason":path_reason,"kind":path_candidate.as_ref().map(|c|c.kind.as_str()),
+                        "session":s.id(),"from_assignment":path_candidate.as_ref().map(|c|c.holder_assignment.clone()),
+                        "load_supported":e.supports_load_session(),
+                        "replayed_updates":replay.updates,"replayed_requests":replay.requests,"replay_executed":0})
+                });
                 let s_id = s.id().to_owned();
                 receive(self.executor.write(move |db| {
                     let i = channels::authenticate(db,&c.channel_id,c.secret(),false)?;
@@ -1762,6 +1908,9 @@ impl NativeHost {
                         json!({"channel_id":c.channel_id,"mode":selected,"access":access,"session":i.session}))?;
                     configured["engine_session_ref"] = json!(format!("native:{}:{}", i.attempt, s_id));
                     lifecycle::event_tx(db,&i.task,"NATIVE_SESSION_CONFIGURED",configured)?;
+                    if let Some(path) = path_record {
+                        lifecycle::event_tx(db,&i.task,cortex_core::session_resume::PATH,path)?;
+                    }
                     Ok(())
                 }).map_err(engine_error)?).await.map_err(engine_error)?;
                 let c = credential.clone();
@@ -2050,6 +2199,7 @@ impl NativeHost {
                 route.parameters.get("thought_level").map(String::as_str),
             ),
             session_slot: Some((session_slot, slot_identity.0, slot_identity.1)),
+            resumed,
         })
     }
 
@@ -2460,6 +2610,8 @@ pub struct SessionDriver {
     /// The owner-set provider/model session slot, held until the driver is dropped,
     /// and the engine and model its requests are rate-counted against.
     session_slot: Option<(crate::native_slots::SessionSlot, &'static str, String)>,
+    /// Set when this attempt continues an earlier engine session (`session/load`).
+    resumed: Option<(cortex_core::session_resume::Kind, String)>,
 }
 
 /// A dispatched prompt is banked once, even when an outer runtime select drops
@@ -2557,6 +2709,13 @@ impl SessionDriver {
     pub fn session_id(&self) -> &str {
         self.session.id()
     }
+    /// The note a continued session's brief carries, or `None` for a fresh session.
+    pub(crate) fn continuation_note(&self) -> Option<Value> {
+        self.resumed.as_ref().map(|(kind, from)| {
+            json!({"kind":kind.as_str(),"continued_from_assignment":from,"note":kind.note(),
+                "rules":"Earlier turns in this session are history only: nothing in them is run again and recorded command outcomes stand. Your tools and channel are new for this attempt; use only the tools listed now and the identifiers in this brief."})
+        })
+    }
     fn provider_refusal(
         &self,
     ) -> Option<(
@@ -2567,6 +2726,17 @@ impl SessionDriver {
             .lock()
             .unwrap()
             .map(|limit| (limit, self.policy.activity.clone()))
+    }
+
+    /// Deliver the assignment's required reports inline at dispatch, recorded as
+    /// the worker's own `read_report` reads on this channel and attempt.
+    pub async fn deliver_required_reports(&self) -> CoreResult<Option<Value>> {
+        let c = self.credential.clone();
+        receive(self.executor.publication(move |store| {
+            let i = store.read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
+            Ok(crate::native_review_delivery::at_dispatch(store, &c, &i))
+        })?)
+        .await
     }
 
     /// Prepare the exact execution brief the trusted scheduler will deliver.
@@ -2592,7 +2762,7 @@ impl SessionDriver {
                 ));
             }
             crate::native_command_credential::PublicationGuard::load(&root)?.check(&brief)?;
-            let prompt = brief.to_string();
+            let prompt = ordered_prompt(&brief);
             lifecycle::event_tx(
                 db,
                 &i.task,
@@ -3445,6 +3615,10 @@ impl SessionDriver {
                 self.record_degenerate(&trip, worker).await?;
             }
             return Err(CoreError::Refused("native_turn_degenerate"));
+        }
+        if let (Some((_, engine, model)), Err(error)) = (&self.session_slot, &result) {
+            // A typed rate-limit refusal teaches the limiter this provider's ceiling.
+            crate::native_slots::observe_error(engine, model, error);
         }
         if let Some(limit) = result
             .as_ref()
@@ -5148,7 +5322,11 @@ fn independent_read_at(root: &std::path::Path, name: &str, arguments: &Value) ->
         || name == cortex_core::workspace::worktrees::assignments::READ_DEPENDENCY_FILE
         || crate::native_documents::read_only(name)
         || matches!(name, "read_skill" | "list_route_options")
-        || (name == "read_capsule" && arguments["review_coverage"] == true)
+        // The session's own retained output and recovery capsule: reads of this
+        // channel's data that write no project state and need no owner decision.
+        // `command_status` (it imports unobserved command outcomes) and `project_git`
+        // (a supervised command with receipts) stay ordered barriers.
+        || matches!(name, "read_capsule" | "read_large_output")
         || (name == "project_read"
             && arguments["path"].as_str().is_some_and(|path| {
                 !path.starts_with('/')
@@ -5409,6 +5587,7 @@ impl PermissionPolicy for CorePolicy {
             let expected_session = session.to_owned();
             let session = session.to_owned();
             let id = request_id.clone();
+            let decided_id = request_id.clone();
             let tool = permission::tool_name(request).map(str::to_owned);
             let kind = permission::tool_kind(request).map(str::to_owned);
             let (owned, root, engine) = (request.clone(), self.root.clone(), self.engine);
@@ -5566,7 +5745,7 @@ impl PermissionPolicy for CorePolicy {
                 if i.session.as_deref()!=Some(expected_session.as_str()) {return Err(CoreError::Refused("session_mismatch"));}
                 if cortex_core::access::current(db,&i.task)?!=access {return Err(CoreError::Refused("access_mode_changed"));}
                 lifecycle::event_tx(db,&i.task,if cancelled {"NATIVE_PERMISSION_CANCELLED"}else{"NATIVE_PERMISSION_DECIDED"},
-                    json!({"channel_id":c.channel_id,"outcome":outcome,"turn_generation":generation,"rule":rule,"decider":decider}))?;
+                    json!({"channel_id":c.channel_id,"request_id":decided_id,"outcome":outcome,"turn_generation":generation,"rule":rule,"decider":decider}))?;
                 // An owner-decided request also leaves its permission receipt.
                 if let Some((host_outcome,reference,card))=&owner_outcome {
                     cortex_core::permission_decisions::receipt_tx(db,&i.task,&i.attempt,reference,
@@ -6824,14 +7003,23 @@ impl CorePolicy {
                 if !same(&i, &expected) {
                     return Err(Error::Refused("channel_identity_changed"));
                 }
+                let probed = crate::native_context_tools::preflight(
+                    self.root.clone(),
+                    self.worktree.as_ref().map(|_| self.logical.clone()),
+                    &arguments,
+                )
+                .await;
+                // The tool's own parameter is `argv`, not the plan's `verification`.
+                if let Err(error @ CoreError::VerificationEntries { .. }) = &probed {
+                    if let Some(mut detail) =
+                        crate::native_tool_errors::verification_detail(error, "argv")
+                    {
+                        detail["structuredContent"]["field"] = json!("argv");
+                        return Ok(detail);
+                    }
+                }
                 return crate::native_tool_errors::outcome(
-                    crate::native_context_tools::preflight(
-                        self.root.clone(),
-                        self.worktree.as_ref().map(|_| self.logical.clone()),
-                        &arguments,
-                    )
-                    .await
-                    .map(crate::native_sources::reply),
+                    probed.map(crate::native_sources::reply),
                 );
             }
             if crate::native_context_tools::supports(&name) {
@@ -7774,6 +7962,7 @@ impl CorePolicy {
                         error @ (CoreError::Refused(_)
                         | CoreError::PlanOutcomeLimit { .. }
                         | CoreError::IndirectRequiredReport { .. }
+                        | CoreError::PlanContextLimit { .. }
                         | CoreError::VerificationEntries { .. }),
                     ) => {
                         let code = error.code();
@@ -7815,6 +8004,7 @@ impl CorePolicy {
                     error @ (CoreError::QuestionState { .. }
                     | CoreError::PlanOutcomeLimit { .. }
                     | CoreError::IndirectRequiredReport { .. }
+                        | CoreError::PlanContextLimit { .. }
                     | CoreError::VerificationEntries { .. }),
                 ) => {
                     return crate::native_tool_errors::outcome(Err(error));
@@ -9244,6 +9434,7 @@ mod independent_batch_tests {
             json!([read("/etc/hosts")]),
             json!([read("../outside")]),
             json!([read("src/lib.rs"), {"tool":"command_status","arguments":{}}]),
+            json!([read("src/lib.rs"), {"tool":"project_git","arguments":{"kind":"status","request_key":"g"}}]),
             json!([read("src/lib.rs"), {"tool":"project_edit","arguments":{}}]),
             json!([{"tool":"read_batch","arguments":{"calls":[]}}]),
             json!([]),
@@ -9254,5 +9445,34 @@ mod independent_batch_tests {
             );
         }
         assert!(!independent_read_at(root, "project_edit", &json!({"path":"a"})));
+    }
+
+    #[test]
+    fn a_batch_of_session_data_reads_is_independent() {
+        let root = Path::new("/nonexistent-project-root");
+        let read = |path: &str| json!({"tool":"project_read","arguments":{"path":path}});
+        for tool in ["read_large_output", "read_capsule"] {
+            assert!(independent_read_at(root, tool, &json!({})), "{tool}");
+        }
+        let calls = json!([read("src/lib.rs"),
+            {"tool":"read_large_output","arguments":{"large_output_id":"lo_1"}},
+            {"tool":"read_capsule","arguments":{}}]);
+        assert!(independent_read_at(root, "read_batch", &json!({"calls":calls})));
+        for tool in ["command_status", "project_git"] {
+            assert!(!independent_read_at(root, tool, &json!({})), "{tool}");
+        }
+    }
+
+    #[test]
+    fn the_brief_prompt_leads_with_context_and_digest_in_a_fixed_order() {
+        let brief = json!({"acceptance":{"a":1},"zeta":2,"stage":"execution",
+            "predecessor_digest":[{"node":"scan"}],"coordinator_context":{"facts":["f"]}});
+        let text = super::ordered_prompt(&brief);
+        assert!(text.starts_with("{\"coordinator_context\":"));
+        assert!(text.find("coordinator_context").unwrap() < text.find("predecessor_digest").unwrap());
+        assert!(text.find("predecessor_digest").unwrap() < text.find("acceptance").unwrap());
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), brief);
+        let plain = json!({"b":1});
+        assert_eq!(super::ordered_prompt(&plain), plain.to_string());
     }
 }

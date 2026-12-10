@@ -80,6 +80,9 @@ pub(crate) struct OutsideSpec {
     pub wait_supported: bool,
     pub late: PathBuf,
     pub scratch: Option<PathBuf>,
+    /// Build-cache variables for a command in an isolated copy (see `cortex_core::build_cache`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_env: Vec<(String, std::ffi::OsString)>,
 }
 pub(crate) fn identity(pid: u32) -> Option<Value> {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -195,13 +198,44 @@ fn drain(
                     if stop.load(Ordering::Acquire) {
                         return Err(io::Error::other("output_incomplete"));
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    // Wake on data or hangup at once; the stop flag is still seen within 10 ms.
+                    let mut ready = libc::pollfd {
+                        fd: pipe.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    unsafe { libc::poll(&mut ready, 1, 10) };
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }
     })
+}
+/// Waits up to `timeout` for the process `pid` to exit (a pidfd becomes readable when
+/// it does, without reaping it), so an exit is seen at once instead of at the next
+/// poll tick. Without pidfd support it sleeps the whole interval, as the old poll did.
+pub(super) struct ExitWatch(Option<std::os::fd::OwnedFd>);
+impl ExitWatch {
+    pub(super) fn new(pid: u32) -> Self {
+        use std::os::fd::FromRawFd;
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        Self((fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) }))
+    }
+    pub(super) fn wait(&self, timeout: Duration) {
+        use std::os::fd::AsRawFd;
+        match &self.0 {
+            Some(fd) => {
+                let mut ready = libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut ready, 1, timeout.as_millis() as i32) };
+            }
+            None => std::thread::sleep(timeout),
+        }
+    }
 }
 /// Called just before exec, after the last launch gate and sandbox preparation.
 pub(super) fn check_launch_deadline(deadline: Option<u64>) -> io::Result<()> {
@@ -368,6 +402,7 @@ pub fn run() -> io::Result<()> {
             let deadline = Instant::now() + Duration::from_secs(spec.timeout);
             let mut group_owned = true;
             let mut renewed = launched_at;
+            let exit_watch = ExitWatch::new(pid);
             loop {
                 // Keep the exited leader unreaped until group cleanup. Its PID
                 // cannot be recycled into an unrelated stop target in this gap.
@@ -403,7 +438,7 @@ pub fn run() -> io::Result<()> {
                     failure = Some("timeout");
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                exit_watch.wait(Duration::from_millis(20));
             }
             if group_owned {
                 unsafe {
@@ -430,7 +465,8 @@ pub fn run() -> io::Result<()> {
             }
             let until = Instant::now() + Duration::from_secs(2);
             while !(out.is_finished() && err.is_finished()) && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(10));
+                // The drain threads end as soon as both pipes close: a short tick suffices.
+                std::thread::sleep(Duration::from_millis(1));
             }
             stopping.store(true, Ordering::Release);
             let out = out.join();

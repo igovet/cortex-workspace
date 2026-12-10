@@ -18,7 +18,7 @@ export type ToolPresentationKind =
 
 export type ToolPresentation = {
   kind: ToolPresentationKind;
-  /** Stable icon token understood by the Paseo clients. */
+  /** Stable icon token understood by chat clients. */
   icon: "FileText" | "FilePenLine" | "Terminal" | "BookOpen" | "Scale" | "Wrench";
   /** Short human action, e.g. Read, Update plan, or Publish result. */
   action: string;
@@ -282,7 +282,7 @@ export function presentToolSemantics(input: ToolPresentationInput): ToolPresenta
   return {
     ...mapped,
     target,
-    // Keep-verbatim form: the installed Paseo client humanizes (strips `-`,
+    // Keep-verbatim form: the reference client humanizes (strips `-`,
     // `_`, lowercases) any tool row name that contains none of `:` `.` `/`
     // and no `__`. A target without a dot or slash (a bare argv, a report
     // id) used to trip that rule through the old "Action — target" em-dash

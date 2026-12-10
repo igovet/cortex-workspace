@@ -20,7 +20,4 @@ reports required for that assignment. A worker may implement, verify and
 document a bounded change. Add another worker only for a concrete independent
 benefit.
 
-Use the Rust tooling (`scripts/cortex-xtask.sh`, `scripts/cortex-paseo-tools.sh`), preserve the no-paid default test policy, and report live ACP
-client checks as unverified until observed and retained; follow the isolated
-dev Paseo procedure in `docs/project/dev-environment.md`. Release-sensitive generation, stamping, package and sync checks
-run sequentially.
+Release-sensitive generation, stamping, package and sync checks run sequentially.

@@ -508,6 +508,7 @@ async fn native_query(
         }
         CoreQuery::History(_)
         | CoreQuery::HistoryEarlier(_)
+        | CoreQuery::HistoryTail(_)
         | CoreQuery::TaskGet(_)
         | CoreQuery::TaskState(_)
         | CoreQuery::TaskDescription(_) => false,
@@ -539,7 +540,7 @@ async fn native_query(
         (CoreQuery::TaskGet(t), QueryReply::Task(row))
         | (CoreQuery::TaskState(t), QueryReply::State(row)) => t.id == row.task_id,
         (CoreQuery::TaskDescription(t), QueryReply::TaskDescription(row)) => t.id == row.task_id,
-        (CoreQuery::History(_) | CoreQuery::HistoryEarlier(_), QueryReply::History(_)) => true,
+        (CoreQuery::History(_) | CoreQuery::HistoryEarlier(_) | CoreQuery::HistoryTail(_), QueryReply::History(_)) => true,
         _ => false,
     };
     if !matches {

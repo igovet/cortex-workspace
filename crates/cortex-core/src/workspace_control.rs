@@ -544,6 +544,10 @@ mod coordinator_card_tests {
             assert_eq!(card["headline"], "The task was paused before you answered.");
             // The wire identity stays; the interface formats it for display.
             assert_eq!(card["askedBy"], "code-reviewer");
+            // The runtime recommends the safe answer: Deny, never Allow once.
+            assert_eq!(card["options"][0]["label"], "Allow once");
+            assert!(card["options"][0].get("recommended").is_none());
+            assert_eq!(card["options"][1]["recommended"], true);
             Ok(())
         }).unwrap();
         drop(store);
@@ -676,6 +680,33 @@ pub struct Binding {
     pub execution_version: i64,
     pub goal: String,
 }
+/// The words the owner's client appends to an irreversible option's label to confirm it.
+/// The answer is refused without them, so no client can discard by a stray click.
+pub const DESTRUCTIVE_CONFIRMATION: &str = "Confirmed: permanently delete this worktree and its changes.";
+
+/// The answer recorded for an irreversible option: its label, only when the typed
+/// answer is exactly the label followed by the confirmation.
+fn confirmed_destructive(typed: &str, label: &str) -> CoreResult<String> {
+    if typed != format!("{label}\n\n{DESTRUCTIVE_CONFIRMATION}") {
+        return refuse("destructive_confirmation_required");
+    }
+    Ok(label.to_owned())
+}
+
+#[cfg(test)]
+mod destructive_confirmation_tests {
+    use super::*;
+
+    #[test]
+    fn an_irreversible_option_needs_the_exact_confirmation() {
+        let label = "Discard the worktree and its changes";
+        for typed in [label.to_owned(), format!("{label}\n\nyes"), format!("{label}\n\n{DESTRUCTIVE_CONFIRMATION} "), String::new()] {
+            assert_eq!(confirmed_destructive(&typed, label).unwrap_err().code(), "destructive_confirmation_required");
+        }
+        assert_eq!(confirmed_destructive(&format!("{label}\n\n{DESTRUCTIVE_CONFIRMATION}"), label).unwrap(), label);
+    }
+}
+
 pub fn binding(
     db: &Connection,
     root: &str,
@@ -1669,7 +1700,14 @@ fn permission_item(
         "open" => "pending",
         _ => "superseded",
     };
-    let option = |label: &str| json!({"optionId":format!("wo_{}", &crate::digest(format!("{id}:{label}").as_bytes())[..40]),"label":label});
+    // Deny is the runtime's recommendation: the safe answer when nothing says otherwise.
+    let option = |label: &str| {
+        let mut o = json!({"optionId":format!("wo_{}", &crate::digest(format!("{id}:{label}").as_bytes())[..40]),"label":label});
+        if label == pd::DENY {
+            o["recommended"] = json!(true);
+        }
+        o
+    };
     let asked_by: Option<String> = match &assignment {
         Some(key) => db
             .query_row(
@@ -1860,6 +1898,11 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
                             }
             if option["recommended"] == true {
                 wire["recommended"] = json!(true);
+            }
+            // An irreversible choice carries what it deletes so the client can show it.
+            if option["destructive"] == true && option["discard"].is_object() {
+                wire["destructive"] = json!(true);
+                wire["discard"] = option["discard"].clone();
             }
             Ok(wire)
         }).collect::<CoreResult<Vec<_>>>()?;
@@ -2154,6 +2197,38 @@ pub(crate) fn history_decision_revision(
     Ok(Some(revision))
 }
 
+/// The decision revision of `history_decision_revision` and the conversation positions of every decision card of the
+/// task (`conversationSequence`, ascending): the places where a reader ends the text above a card. `history.tail` does
+/// not join text fragments across one.
+pub(crate) fn history_decision_view(
+    db: &Transaction<'_>,
+    root: &str,
+    project: &str,
+    actor: &str,
+    draft: &str,
+) -> CoreResult<(Option<String>, Vec<i64>)> {
+    let execution: Option<String> = db.query_row(
+        "SELECT execution_id FROM workspace_tasks WHERE project_id=? AND task_id=?",
+        (project, draft),
+        |row| row.get(0),
+    )?;
+    let Some(execution) = execution else {
+        return Ok((None, Vec::new()));
+    };
+    let b = match read_binding(db, root, project, actor, &execution) {
+        Ok(b) if b.draft == draft => b,
+        Ok(_) | Err(CoreError::Refused("native_execution_binding_invalid")) => return Ok((None, Vec::new())),
+        Err(error) => return Err(error),
+    };
+    let (items, revision) = conversation_decisions(db, root, project, actor, &execution, &b)?;
+    let mut breaks: Vec<i64> = items
+        .iter()
+        .filter_map(|item| item["conversationSequence"].as_str()?.parse().ok())
+        .collect();
+    breaks.sort_unstable();
+    Ok((Some(revision), breaks))
+}
+
 /// The current actionable decision IDs and stop-notice labels consumed by Workspace notifications.
 pub fn notification_decisions(
     db: &Transaction<'_>,
@@ -2411,6 +2486,15 @@ fn answer_in_transaction(
                                 .ok_or(CoreError::Refused("invalid_request"))?;
                             (format!("{label}\n\n{words}"), true, Some(selected))
                         }
+                    };
+                    // An irreversible option (discarding a worker checkout) is chosen only with the
+                    // owner's explicit confirmation; the recorded answer is the option's label alone.
+                    let (text, comment) = match selected {
+                        Some(i) if d["options"][i]["destructive"] == true => {
+                            let label = d["options"][i]["label"].as_str().unwrap_or_default();
+                            (confirmed_destructive(typed, label)?, false)
+                        }
+                        _ => (text, comment),
                     };
                     if text.trim().is_empty() {
                         return refuse("invalid_request");

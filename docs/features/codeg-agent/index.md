@@ -32,7 +32,7 @@ Candidate approaches, explicitly marked unverified:
   packaging work; this must be reported honestly, not worked around with a
   fake distribution artifact.
 
-`scripts/cortex-paseo-tools.sh print-client-recipes --print-codeg-recipe` prints these
+`scripts/cortex-owner-tools.sh print-client-recipes --print-codeg-recipe` prints these
 same candidate steps for convenience; it never writes to any codeg
 configuration file (codeg's own data lives under `~/.config/app.codeg` and
 `~/.local/share/app.codeg`, which the recipe does not open or modify).

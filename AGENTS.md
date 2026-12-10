@@ -198,21 +198,14 @@ copy credentials, or run an isolated engine login. Check native login status
 without printing credentials before relying on either engine.
 
 Default automated verification is no-paid: targeted `cargo test` runs, the
-Paseo plugin type-check and `npm --prefix integrations/paseo run test:*` scripts,
-and the no-paid smoke harness. The only standing paid approval is the one
+workspace package scripts and the no-paid smoke harness. The only standing paid approval is the one
 short light-model standalone Workspace Dev desktop scenario required below
-(`owner-answer-2026-11-29-dev-deb`). For every other paid live check or live
-Paseo run, require an explicit owner request for the current work naming the
+(`owner-answer-2026-11-29-dev-deb`). For every other paid live check, require an explicit owner request for the current work naming the
 mode and surface, and record its approval reference. Without that request,
 report each applicable live check as not run with the blocker "paid live check
 not requested by the owner". Approval covers only the named work, mode and
 surface.
 
-- **Paseo:** `cli` (guarded headless CLI) or `desktop` (Electron), only through
-  the permanent isolated `~/.paseo-dev` daemon, separate
-  `~/.config/Paseo-dev` Electron profile, a disposable project, and the Cortex
-  runtime launched by that daemon from the explicit absolute checkout plugin
-  path. Never use production `~/.paseo` or the production Cortex agent.
 - **Standalone Cortex Workspace:** Run all functional checks of every change first
   in the checkout web loop described in [verification](docs/project/verification.md#fast-workspace-web-loop),
   with targeted no-paid tests, before any build. Build an archive only after they
@@ -234,11 +227,11 @@ surface.
   XDG roots, private authenticated Xvfb for the required checks, and a
   disposable project. The separate host installation must not require the
   owner to type a sudo password. Never install, modify or restart the release
-  package or service, touch production `~/.paseo`, or use or change the owner's
+  package or service, or use or change the owner's
   projects, settings, registrations or stores during qualification. Observe
   the real window with XTEST input and screenshots or recordings.
 
-On either route, preserve the production-account rules above: no copied
+On the Zed and standalone routes, preserve the production-account rules above: no copied
 credentials, test accounts or engine login; check native login status without
 printing credentials. Use only an explicit owner-selected engine/model route
 supported by current settings and observed host data; do not substitute or
@@ -248,17 +241,16 @@ qualification.
 The no-paid default automated suite
 (`scripts/cortex-xtask.sh test-fast`, see
 `docs/project/test-matrix.md`) cannot reach a paid engine and is not a
-substitute for live qualification. The only paid Paseo probes are
-`scripts/cortex-paseo-tools.sh probe-codex` and `probe-claude`; both
+substitute for live qualification. The only paid probes are
+`scripts/cortex-owner-tools.sh probe-codex` and `probe-claude`; both
 continue to require `--i-authorize-paid-call` and `--approval-ref`; run them
 only on an explicit owner request and pass a reference naming that request
-(for example `owner-request-<date>-cli`). `scripts/cortex-paseo-tools.sh acp-smoke` is the no-paid
+(for example `owner-request-<date>-zed`). `scripts/cortex-owner-tools.sh acp-smoke` is the no-paid
 startup smoke harness (schema-validated launch/protocol surface only, not GUI
 evidence).
 
 The default runner runs its steps one at a time under GNU `timeout`
-(`--kill-after=5`; 900 s for build, 1140 s for cargo, 600 s for npm, 180 s per Paseo
-script), passes a 60-second per-test deadline to the Vitest suites, points
+(`--kill-after=5`; 900 s for build, 1140 s for cargo, and 600 s for npm), passes a 60-second per-test deadline to the Vitest suites, points
 `HOME`/`XDG_*` at a scratch directory and runs cargo `--locked --offline`.
 A missing prerequisite (cargo, npm, installed `node_modules`, GNU `timeout`)
 fails explicitly with exit 2. Do not run an unbounded whole-workspace test
@@ -360,102 +352,3 @@ ask the owner to sign in through the question route while other work
 continues, or report the step as not run. Never present an unobserved step as
 a pass. Build an archive once and reuse it (`--archive newest`); do not rebuild
 packages repeatedly, and never write isolation infrastructure for a run.
-
-## Paseo development and plugin safety
-
-Never update, reinstall, or otherwise modify the production Paseo installation,
-~/.paseo, or its cortex-acp plugin. All Paseo/plugin validation must use only the
-permanent dev instance at ~/.paseo-dev, its separate Electron profile
-~/.config/Paseo-dev, a distinct daemon endpoint, and a disposable project. Refresh
-that dev home only with `scripts/cortex-paseo-tools.sh paseo-clone` while its dev daemon
-is stopped; the production home is read-only to that utility. Before using an
-isolation flag or environment variable, verify it against the installed Paseo version
-and ACP bridge. Follow [the dev Paseo environment guide](docs/project/dev-environment.md).
-A read-only `/opt/Paseo/resources/bin/paseo --version` check on 2026-10-14 reported
-installed Paseo 0.11.2; CLI/isolation observations recorded for 0.10.x and 0.9.x are
-historical and do not qualify 0.11.2.
-A read-only `--version` check on 2026-10-16 reported installed Paseo 0.11.4, and its guarded CLI help matched the `run`, `send`, `wait` and `inspect` options recorded in the dated note of docs/project/dev-environment.md. This does not requalify 0.11.2 or the historical 0.10.x and 0.9.x observations.
-A read-only `--version` check on 2026-10-23 reported installed Paseo 0.12.0, and the guarded wrapper's `run`, `send`, `permit`, `wait` and `inspect` help each exited 0 with the options recorded in the dated note of docs/project/dev-environment.md. An owner-requested paid `cli` qualification that day, through the isolated `~/.paseo-dev` daemon and a disposable project, passed the lifecycle/review/verification, model-remark consent and question/answer resume scenarios. This qualifies CLI runtime/protocol behavior on 0.12.0 only: rendered desktop/GUI behavior was not run, and it does not requalify the 0.11.x, 0.10.x or 0.9.x observations.
-A read-only `--version` check on 2026-11-03 reported installed Paseo 0.15.0, and the guarded wrapper's `run`, `send`, `permit`, `wait` and `inspect` help each exited 0 with the options recorded in the dated note of docs/project/dev-environment.md (`send` also advertises `--behavior`, and `permit allow` supports `--input`). An owner-requested paid `cli` qualification that day, through the isolated `~/.paseo-dev` daemon and disposable projects, passed the lifecycle/review/verification, model-remark consent (on a Git-initialized fixture; an earlier non-Git fixture failure is recorded in the dated note) and question/answer resume scenarios. This qualifies CLI runtime/protocol behavior on 0.15.0 only: rendered desktop/GUI behavior was not run, and it does not requalify the 0.12.0, 0.11.x, 0.10.x or 0.9.x observations.
-Recheck the installed CLI/bridge and guarded wrapper before live use. Invoke `scripts/cortex-paseo-tools.sh paseo-dev --
-...`; it defaults to ~/.paseo-dev, rejects ~/.paseo, and blocks command-level endpoint
-overrides. If the installed build cannot be shown to isolate every required state and
-the daemon endpoint, do not launch Paseo or install the plugin; report the missing
-evidence.
-
-### Requested Paseo live modes: `cli` and `desktop`
-
-Both modes run only on an explicit owner request naming the mode (see above).
-In `cli` mode, drive a Cortex agent headlessly through the guarded wrapper
-(`run`, `send`, `permit`, `wait`, `inspect`) and check outcomes against the
-disposable project's channel store; it establishes runtime and protocol
-behavior, not rendered GUI behavior. In `desktop` mode, use the Electron app as
-described below. See the dev Paseo environment guide for the `cli` commands.
-
-### Dev Paseo GUI verification
-
-For a requested `desktop` check, use the persistent isolated dev home with the
-Paseo Electron Desktop application. The historically inspected Paseo 0.10.0 CLI help listed CLI commands but no web-client launch
-command. This does not establish whether a daemon-served UI exists. Use the
-Electron app connected to the isolated dev daemon for rendered behavior unless
-a supported alternative is independently verified. Until recovery is qualified for the deployed version, apply plugin updates between active tasks. A host SIGKILL without SIGTERM cannot be recorded; native engine actions have no retained command receipt. Outside a
-requested `cli` check, CLI use is secondary and covers daemon health, plugin
-registration and logs only.
-
-Before testing, install plugin dev dependencies and pass type-check:
-
-~~~bash
-npm --prefix integrations/paseo ci
-npm --prefix integrations/paseo run typecheck
-npm --prefix integrations/paseo run test:activation
-npm --prefix integrations/paseo run test:steer
-~~~
-
-Type-check failures block GUI testing. Always supply the plugin directory as a
-full absolute path during testing. The plugin is edited in isolated git worktrees,
-so its path changes between sessions. Resolve it from the current worktree root,
-for example:
-
-~~~bash
-scripts/cortex-paseo-tools.sh paseo-dev -- start --timeout 60 --json
-scripts/cortex-paseo-tools.sh paseo-dev -- plugin install "$PWD/integrations/paseo" --json
-scripts/cortex-paseo-tools.sh paseo-dev gui
-~~~
-
-For Xvfb environments use:
-
-~~~bash
-scripts/cortex-paseo-tools.sh paseo-dev gui --xvfb
-~~~
-
-The `gui` helper selects ~/.paseo-dev, the separate ~/.config/Paseo-dev Electron
-profile, binds remote debugging to 127.0.0.1 on a free port it selects by default
-(or the explicit `--port`), and removes ELECTRON_RUN_AS_NODE before launch. A
-busy explicit port fails before launch. It prints the selected DevTools URL and
-private DISPLAY when using --xvfb. With `--xvfb`, it starts a private Xvfb on a free display, sets that
-display only for the Electron child, and stops the Xvfb when the GUI exits; it never
-inherits the user desktop display in that mode. The wrapper passes the current
-worktree root to the dev daemon for the local plugin runtime. After the GUI check,
-stop the dev daemon:
-
-~~~bash
-scripts/cortex-paseo-tools.sh paseo-dev -- daemon stop --timeout 15 --json
-~~~
-
-In Paseo Desktop, inspect the rendered timeline and the specific UI behavior under
-test. CLI output, logs and CDP inspection alone do not establish a rendered GUI
-result. Use CLI through the guarded wrapper for secondary diagnostics, with the
-plugin path explicit when installing:
-
-~~~bash
-scripts/cortex-paseo-tools.sh paseo-dev -- status --json
-scripts/cortex-paseo-tools.sh paseo-dev -- plugin ls --json
-scripts/cortex-paseo-tools.sh paseo-dev -- logs <agent-id> --json
-~~~
-
-For retained-history checks, omit `--tail` and retain the exit status, output
-byte count, structural event count, safe first/last event identities and any
-explicit error. The currently installed Paseo's `logs --help` and retained-history behavior must be checked before
-relying on historical 0.9.2 observations; if completeness cannot be independently
-established, mark that check unverified. Do not store message bodies or raw logs in
-repository documents or reports.

@@ -16,6 +16,7 @@ import { A, I, Keyed, MenuItem, Modal, Pop } from "./kit";
 import { ActionBar, revealCutIn, Toolbar } from "./layout";
 import { addedLines, allDirs, checkoutFiles, codeTree, dirName, fileName, READING_NOTE, searchFiles, sourceOf, splitMatch, treeRows, type FolderView } from "./review-model";
 import { same } from "./stable";
+import { Windowed } from "./windowed";
 import type { Route } from "./router";
 
 /** Its own chunk, so the first window pays nothing for an editor until a file opens. */
@@ -343,11 +344,11 @@ export function CodeView(props: { repo: ProjectRepo; checkout: RepoCheckout; fil
           <div class="tree" role="tree" aria-label="Files">
             {/* Kept by kind and path: the rows are rebuilt whenever a folder opens or the checkout's files move, and a row that
                 is still there must keep its node, so focus, hover and the tree's scroll stay where they were. */}
-            <Keyed each={rows()} by={r => `${r.kind}:${r.path}`}>{row => row().kind === "more"
+            <Windowed each={rows()} by={r => `${r.kind}:${r.path}`} height={30}>{row => row().kind === "more"
               ? <div class="tn ws-tree-note" role="treeitem" style={{ "--d": row().depth }}><Show when={row().name === READING_NOTE} fallback={<span class="trunc">{row().name}</span>}><LoadingBar label={row().name} /></Show></div>
               : row().kind === "dir"
               ? <button class="tn" classList={{ "ws-ignored": !!row().ignored }} role="treeitem" style={{ "--d": row().depth }} aria-label={row().ignored ? `${row().name}, ignored` : undefined} aria-expanded={!shut().has(row().path)} onClick={() => toggleDir(row().path, row().lazy)}><I n={shut().has(row().path) ? "chevron-right" : "chevron-down"} s={14} /><span data-tooltip-cut="" class="trunc">{row().name}</span></button>
-              : <FileContext path={row().path} source={() => ({ projectId: props.repo.projectId, taskId: props.checkout.taskId ?? undefined, checkoutId: props.checkout.id, projectCode: !props.checkout.taskId })}><button class="tn" classList={{ "ws-ignored": !!row().ignored }} role="treeitem" style={{ "--d": row().depth }} aria-label={row().ignored ? `${row().name}, ignored` : undefined} aria-current={open() === row().path ? "true" : undefined} onClick={() => show(row().path)}><I n={row().link ? "link" : "file"} s={14} /><span data-tooltip-cut="" class="trunc">{row().name}</span><Show when={diffOf(row().path)}>{d => <GitLetter status={d().status} />}</Show></button></FileContext>}</Keyed>
+              : <FileContext path={row().path} source={() => ({ projectId: props.repo.projectId, taskId: props.checkout.taskId ?? undefined, checkoutId: props.checkout.id, projectCode: !props.checkout.taskId })}><button class="tn" classList={{ "ws-ignored": !!row().ignored }} role="treeitem" style={{ "--d": row().depth }} aria-label={row().ignored ? `${row().name}, ignored` : undefined} aria-current={open() === row().path ? "true" : undefined} onClick={() => show(row().path)}><I n={row().link ? "link" : "file"} s={14} /><span data-tooltip-cut="" class="trunc">{row().name}</span><Show when={diffOf(row().path)}>{d => <GitLetter status={d().status} />}</Show></button></FileContext>}</Windowed>
           </div>
         </Show>
       </aside>

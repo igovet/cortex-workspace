@@ -1,7 +1,7 @@
 //! "Ask the owner" for a native permission request (the access mode's decision
 //! table, `permission::classify`) and for Cortex's `outside_*` consent cards.
 //!
-//! An incoming ACP client (Paseo, Zed) answers on its own transport, as before.
+//! An incoming ACP client (for example Zed) answers on its own transport, as before.
 //! A native Workspace task has no such client: its request becomes an owner
 //! decision of kind `permission` in the task's decisions projection
 //! (`cortex_core::permission_decisions`), shown in the Conversation and raised
