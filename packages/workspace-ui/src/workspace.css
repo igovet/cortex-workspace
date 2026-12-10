@@ -1044,21 +1044,17 @@ body[data-tab="conversation"] .task-body { grid-template-columns: minmax(0, 1fr)
   body[data-tab="workers"] .tb-main { overflow-x: auto; }
   body[data-tab="workers"] .crumbs { flex: 1 0 100px; }
 }
-/* A loader icon turns only while it is on screen, and it is on screen only while something is pending. The turn is stepped,
-   twelve positions a turn, so the page draws a few frames a second, not sixty, and each is a transform of a small layer.
-   A working status, which can last for hours, turns slowly; a wait for a reply (`ws-wait`, and the words of a loading
-   list or page) turns briskly. A parked tab and a hidden window pause every one of them. */
-.spin { animation: spin 2.4s steps(12, end) infinite; will-change: transform; }
-/* Keep the small working arc in a fixed viewport: step the stroke, not a composited CSS mask. */
-.i.ws-loader { background: none; -webkit-mask: none; mask: none; overflow: hidden; }
-.ws-loader.spin { animation: none; will-change: auto; }
-/* The arc is stepped by `loader-clock.ts` (one timer, a few frames a second); a CSS animation would restyle every display frame. */
+/* A loader icon is a small dot that breathes in place (opacity only, no turn, no layout change). Every one on screen shares a
+   phase: `loader-clock.ts` gives each the animation delay for the current time. A wait for a reply (`ws-wait`, and the words
+   of a loading list or page) breathes a little faster than a working status, which can last for hours. */
+.spin { animation: ws-pulse 1.3s ease-in-out infinite alternate; will-change: opacity; }
 .ws-loading .spin, .spin.ws-wait { animation-duration: .9s; }
+.i.ws-loader { background: none; -webkit-mask: none; mask: none; overflow: visible; }
 .typing .tick { animation: none; }
 .shimmer { background: none; -webkit-text-fill-color: currentColor; will-change: opacity; animation: ws-pulse 1.2s ease-in-out infinite alternate; }
 html[data-hidden] *, html[data-hidden] *::after { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) {
-  .spin, .ws-loading .spin, .spin.ws-wait { will-change: opacity; animation: ws-pulse 2s ease-in-out infinite alternate !important; }
+  .spin, .ws-loading .spin, .spin.ws-wait { animation: none !important; will-change: auto; opacity: .85; }
   .shimmer { animation: ws-pulse 2s ease-in-out infinite alternate !important; }
 }
 /* Words for something still on its way, with the loader beside them. */

@@ -31,7 +31,8 @@ describe("interface rules", () => {
     expect(css).toMatch(/\.ws-pane\[data-parked\] \*, \.ws-pane\[data-parked\] \*::after \{[^}]*animation-play-state: paused/);
     // Reduced motion still shows life, as a slow pulse.
     expect(css).toMatch(/prefers-reduced-motion: reduce\)\s*\{[^}]*\[data-busy\]::after[^{]*\{[^}]*animation: ws-pulse/);
-    expect(css).toMatch(/prefers-reduced-motion: reduce\)\s*\{\s*\.spin[^{]*\{[^}]*animation: ws-pulse/);
+    // A loader dot is still, not pulsing, when the owner asked for reduced motion.
+    expect(css).toMatch(/prefers-reduced-motion: reduce\)\s*\{\s*\.spin[^{]*\{[^}]*animation: none/);
   });
 
   it("keeps Workspace chrome in English except for controls that follow the device locale", () => {

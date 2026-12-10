@@ -1,60 +1,44 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { LOADER_STEP_MS, loaderClockState, turnLoader } from "../src/loader-clock";
+import { afterEach, describe, expect, it } from "vitest";
+import { loaderClockState, PULSE_MS, pulseDelay, turnLoader } from "../src/loader-clock";
 
 const loader = (cls = "i i-loader spin ws-loader", parent: HTMLElement = document.body) => {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("class", cls);
-  svg.append(document.createElementNS("http://www.w3.org/2000/svg", "circle"));
   parent.append(svg);
   return svg;
 };
-const offset = (svg: SVGElement) => (svg.firstElementChild as SVGElement).style.strokeDashoffset;
 
 describe("loader clock", () => {
-  afterEach(() => { vi.useRealTimers(); document.body.replaceChildren(); document.documentElement.removeAttribute("data-hidden"); });
+  afterEach(() => { document.body.replaceChildren(); });
 
-  it("steps a working loader a few times a second and stops with it", async () => {
-    vi.useFakeTimers();
-    const svg = loader();
-    const stop = turnLoader(svg);
+  it("puts every pulsing dot in the same phase and releases it with the dot", async () => {
+    const a = loader(), b = loader();
+    const stops = [turnLoader(a), turnLoader(b)];
     await Promise.resolve();
-    expect(loaderClockState()).toEqual({ turning: 1, timers: 1 });
-    await vi.advanceTimersByTimeAsync(LOADER_STEP_MS.slow * 3);
-    expect(offset(svg)).toBe("-6");
-    // Two and a half positions a second, not a frame per display refresh.
-    expect(vi.getTimerCount()).toBe(1);
-    stop();
-    expect(loaderClockState()).toEqual({ turning: 0, timers: 0 });
-    expect(vi.getTimerCount()).toBe(0);
+    expect(loaderClockState()).toEqual({ pulsing: 2 });
+    expect(a.style.animationDelay).toMatch(/^-?\d+(\.\d+)?ms$/);
+    expect(Math.abs(parseFloat(a.style.animationDelay) - parseFloat(b.style.animationDelay))).toBeLessThan(50);
+    stops.forEach(stop => stop());
+    expect(loaderClockState()).toEqual({ pulsing: 0 });
   });
 
-  it("turns a wait for a reply briskly and leaves an icon without the spin class still", async () => {
-    vi.useFakeTimers();
+  it("paces a wait for a reply faster and leaves an icon without the spin class still", async () => {
     const line = document.createElement("div");
     line.className = "ws-loading";
     document.body.append(line);
     const wait = loader("i i-loader spin ws-loader", line), still = loader("i i-loader ws-loader");
     const stops = [turnLoader(wait), turnLoader(still)];
     await Promise.resolve();
-    expect(loaderClockState()).toEqual({ turning: 1, timers: 1 });
-    await vi.advanceTimersByTimeAsync(LOADER_STEP_MS.brisk * 2);
-    expect(offset(wait)).toBe("-2");
-    expect(offset(still)).toBe("");
+    expect(loaderClockState()).toEqual({ pulsing: 1 });
+    expect(still.style.animationDelay).toBe("");
+    expect(parseFloat(wait.style.animationDelay)).toBeGreaterThan(-2 * PULSE_MS.brisk - 1);
     stops.forEach(stop => stop());
   });
 
-  it("runs nothing while the window is hidden", async () => {
-    vi.useFakeTimers();
-    const svg = loader();
-    const stop = turnLoader(svg);
-    await Promise.resolve();
-    document.documentElement.setAttribute("data-hidden", "");
-    await vi.advanceTimersByTimeAsync(0);
-    expect(loaderClockState().timers).toBe(0);
-    const before = offset(svg);
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(offset(svg)).toBe(before);
-    stop();
+  it("starts a cycle partway through by the clock", () => {
+    expect(pulseDelay("slow", 0)).toBe("0ms");
+    expect(pulseDelay("slow", 1000)).toBe("-1000ms");
+    expect(pulseDelay("brisk", 2 * PULSE_MS.brisk + 5)).toBe("-5ms");
   });
 });
