@@ -149,6 +149,36 @@ fn policy(p: &Value) -> bool {
     }
     true
 }
+/// The `(engine, model)` pairs whose policy carries preferred work although the model is not
+/// automatic. An omitted `auto` list means no model is automatic in version 2 rules.
+pub(crate) fn non_automatic_preferred(r: &Value) -> Vec<(String, String)> {
+    let mut out = vec![];
+    for (engine, c) in r["models"].as_object().into_iter().flatten() {
+        let auto = c["auto"].as_array();
+        for (name, p) in c["policy"].as_object().into_iter().flatten() {
+            let automatic = auto.is_some_and(|a| a.contains(&json!(name)));
+            if !automatic
+                && (super::workers::truthy(&p["preferred_for"])
+                    || super::workers::truthy(&p["preferred_when"]))
+            {
+                out.push((engine.clone(), name.clone()));
+            }
+        }
+    }
+    out
+}
+/// Drops the preferred work and condition of every model that is not automatic, so the rules
+/// satisfy the save check. Returns whether anything changed. Everything else stays as given.
+pub(crate) fn normalize_preferred(r: &mut Value) -> bool {
+    let targets = non_automatic_preferred(r);
+    for (engine, name) in &targets {
+        if let Some(p) = r["models"][engine]["policy"][name].as_object_mut() {
+            p.remove("preferred_for");
+            p.remove("preferred_when");
+        }
+    }
+    !targets.is_empty()
+}
 pub(super) fn valid(r: &Value) -> bool {
     valid_inner(r, true, true)
 }
@@ -316,14 +346,8 @@ fn valid_inner(r: &Value, editor: bool, final_policy: bool) -> bool {
                     if !crate::native_routes::tier_efforts_valid(&p["tier_efforts"], &placed) {
                         return false;
                     }
-                    if let Some(auto) = c.get("auto") {
-                        if !auto.as_array().unwrap().contains(&json!(name))
-                            && (super::workers::truthy(&p["preferred_for"])
-                                || super::workers::truthy(&p["preferred_when"]))
-                        {
-                            return false;
-                        }
-                    }
+                    // Preferred work on a model outside automatic routing is inert, so reading it
+                    // stays tolerant; `normalize_preferred` clears it wherever rules are saved.
                     for label in p["request_names"].as_array().into_iter().flatten() {
                         if policy_v2 && final_policy && !labels.insert(label.to_string()) {
                             return false;

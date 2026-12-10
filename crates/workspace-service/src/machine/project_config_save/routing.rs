@@ -362,6 +362,7 @@ pub(super) fn save(
             d["tiers"] = t.clone();
         }
     }
+    super::super::project_routing::normalize_preferred(&mut d);
     validate::rules(&d)?;
     let folder = reader::owner_folder(config)?;
     let _lock = super::owner_lock(&folder)?;

@@ -8,6 +8,16 @@ pub(super) fn build(
     now: &str,
     notes: &mut Vec<String>,
 ) -> Result<Option<Vec<u8>>> {
+    // A saved profile may carry preferred work on a model outside automatic routing: activate it cleared.
+    let cleared;
+    let saved = if index == 0 {
+        let mut routing = saved.clone();
+        super::super::clear_non_automatic_preferred(&mut routing);
+        cleared = routing;
+        &cleared
+    } else {
+        saved
+    };
     let settings = value(saved);
     let item = &items[index];
     let current = item.observation.capture.as_ref().ok();

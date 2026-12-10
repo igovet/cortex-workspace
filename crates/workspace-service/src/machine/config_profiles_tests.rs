@@ -623,3 +623,84 @@ fn config_profiles_match_the_recorded_oracle() {
         }
     }
 }
+
+/// The owner's shape: automatic routing omitted, yet preferred work on a model.
+const OWNER_ROUTING: &str = r#"{"model_policy_version":2,"models":{"claude-agent-acp":{"policy":{"claude-opus-5.5":{"effort_floor":"low","preferred_for":["review"],"preferred_when":"hard bugs"}}}}}"#;
+fn owner_profiles() -> String {
+    format!(
+        r#"{{"format":2,"active":null,"applied":null,"pending":null,"profiles":{{"a":{{"description":"d","created_at":"old","updated_at":"old","sections":["routing"],"settings":{{"routing":{OWNER_ROUTING}}}}}}}}}"#
+    )
+}
+fn stored_routing(f: &Fixture) -> Value {
+    let doc: Value =
+        serde_json::from_slice(&fs::read(f.folder().join("routing-profiles.json")).unwrap())
+            .unwrap();
+    doc["profiles"]["a"]["settings"]["routing"].clone()
+}
+
+#[test]
+fn a_profile_with_preferred_work_on_a_model_that_is_not_automatic_reads_and_shows_normalized() {
+    let rules: Value = serde_json::from_str(OWNER_ROUTING).unwrap();
+    assert!(crate::machine::project_routing::valid_profile(&rules));
+    let parsed =
+        model::parse_profiles(Some(&serde_json::from_str(&owner_profiles()).unwrap())).unwrap();
+    let policy = &parsed["document"]["profiles"]["a"]["settings"]["routing"]["models"]
+        ["claude-agent-acp"]["policy"]["claude-opus-5.5"];
+    assert_eq!(policy, &json!({"effort_floor":"low"}));
+    // The same holds when an auto list exists but leaves the model out.
+    let mut listed = rules.clone();
+    listed["models"]["claude-agent-acp"]["auto"] = json!([]);
+    assert!(crate::machine::project_routing::valid_profile(&listed));
+}
+
+#[test]
+fn activating_a_profile_with_preferred_work_on_a_model_that_is_not_automatic_clears_it() {
+    let f = Fixture::new();
+    let body = owner_profiles();
+    f.install(&json!({"routing-profiles.json": body}));
+    let reply = action_with(
+        &f.config,
+        &json!({"action":"profile","verb":"activate","name":"a","expected_revision":write::token(Some(body.as_bytes())),
+            "expected_revisions":{"routing":"absent","user_defaults":"absent","mcp_servers":"absent","connections":"absent"}}),
+        "2026-11-14T01:02:03.456789+00:00",
+        write::replace,
+    )
+    .unwrap();
+    assert_eq!(reply["active"], "a");
+    let written: Value =
+        serde_json::from_slice(&fs::read(f.folder().join("routing.json")).unwrap()).unwrap();
+    assert_eq!(
+        written["models"]["claude-agent-acp"]["policy"]["claude-opus-5.5"],
+        json!({"effort_floor":"low"})
+    );
+}
+
+#[test]
+fn the_next_profile_write_repairs_the_stored_profile_and_a_read_never_writes() {
+    let f = Fixture::new();
+    let body = owner_profiles();
+    f.install(&json!({"routing-profiles.json": body}));
+    let read = action_with(
+        &f.config,
+        &json!({"action":"profile","verb":"read"}),
+        "2026-11-14T01:02:03.456789+00:00",
+        write::replace,
+    )
+    .unwrap();
+    assert!(read.get("revision").is_some());
+    assert_eq!(
+        fs::read_to_string(f.folder().join("routing-profiles.json")).unwrap(),
+        body
+    );
+    action_with(
+        &f.config,
+        &json!({"action":"profile","verb":"update","name":"a","description":"changed","expected_revision":write::token(Some(body.as_bytes()))}),
+        "2026-11-14T01:02:03.456789+00:00",
+        write::replace,
+    )
+    .unwrap();
+    assert_eq!(
+        stored_routing(&f)["models"]["claude-agent-acp"]["policy"]["claude-opus-5.5"],
+        json!({"effort_floor":"low"})
+    );
+}

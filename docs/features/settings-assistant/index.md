@@ -86,11 +86,10 @@ model to its work.
 
 ### Validation parity
 
-The service's routing validation refuses what the page flags with field paths: a model with `preferred_for` or
-`preferred_when` that is not in its engine's `auto` list is refused, also when the list is omitted (an empty list is not
-saved, so an omitted list is how the page's "Automatic off" arrives). The Engines and models page shows a **Clean up**
-button in a note when models outside Automatic still carry preferred work, tiers or efforts; it clears them in the draft
-(`cleanUpRules`), and **Save** writes it through the normal save path.
+A model outside its engine's `auto` list (an omitted list means none is automatic) cannot carry `preferred_for` or
+`preferred_when`. Reading never refuses this shape; every routing save, the assistant's apply and profile save, create and
+activation clear both fields from such models before validating, and the Engines and models page shows the cleared view and
+clears them itself when Automatic is turned off (`normalizeRules`).
 
 Editable surfaces are `routing`, `model_availability`, `auxiliary_models` and `user_defaults`. Accounts, connections,
 credentials and MCP servers cannot be changed, and no tool output contains credentials, tokens, launch commands,

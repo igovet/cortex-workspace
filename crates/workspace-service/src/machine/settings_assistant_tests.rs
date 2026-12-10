@@ -797,7 +797,7 @@ fn every_selected_model_must_be_engaged_and_the_rest_is_normalized() {
 }
 
 #[test]
-fn the_save_refuses_the_owners_shape_and_the_assistant_never_leaves_it_behind() {
+fn the_save_clears_the_owners_shape_and_the_assistant_never_leaves_it_behind() {
     // Automatic off with preferred work kept is what the page flags; a proposal carrying it for a
     // model that stays out is normalized, never saved as is, and the saved file validates.
     let f = Fixture::new();
@@ -828,14 +828,12 @@ fn the_save_refuses_the_owners_shape_and_the_assistant_never_leaves_it_behind() 
     let view = config_read::read_passive(&f.config).unwrap();
     let mut bad = view["config"]["surfaces"]["routing"].clone();
     bad["engines"]["codex-acp"]["policy"]["gpt-b"] = json!({"preferredFor":["testing"]});
-    let refused = config_save::save(
+    config_save::save(
         &f.config,
         &json!({"surface":"routing","value":bad,"tokens":{"routing":view["tokens"]["routing"]}}),
     )
-    .unwrap_err();
-    assert!(
-        refused.message.contains("models.codex-acp.policy.gpt-b.preferred_for"),
-        "{}",
-        refused.message
-    );
+    .unwrap();
+    let after = config_read::read_passive(&f.config).unwrap();
+    let policy = &after["config"]["surfaces"]["routing"]["engines"]["codex-acp"]["policy"]["gpt-b"];
+    assert!(policy["preferredFor"].is_null(), "{policy}");
 }
