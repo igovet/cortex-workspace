@@ -144,12 +144,15 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
-fn one_row(db: &Connection, task: &str, revision: i64, assignment: &str) -> CoreResult<Option<Row>> {
+fn one_row(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    assignment: &str,
+) -> CoreResult<Option<Row>> {
     Ok(db
         .query_row(
-            &format!(
-                "{SELECT} AND w.task_id=?1 AND w.revision=?2 AND w.assignment_ref=?3"
-            ),
+            &format!("{SELECT} AND w.task_id=?1 AND w.revision=?2 AND w.assignment_ref=?3"),
             (task, revision, assignment),
             map_row,
         )
@@ -185,9 +188,8 @@ fn integrated_proof(
             |r| r.get(0),
         )
         .optional()?;
-    let event: Value = serde_json::from_str(
-        &event.ok_or(CoreError::Refused("assignment_worktree_unproven"))?,
-    )?;
+    let event: Value =
+        serde_json::from_str(&event.ok_or(CoreError::Refused("assignment_worktree_unproven"))?)?;
     let recorded = event["patch_digest"]
         .as_str()
         .ok_or(CoreError::Refused("assignment_worktree_unproven"))?;
@@ -281,7 +283,10 @@ fn evaluate(db: &Connection, logical: &Path, row: &Row) -> CoreResult<Option<Can
         witness: witness.clone(),
     };
     let discard = row.discard.as_ref().map(|decided| Discard {
-        digest: decided["file_list_digest"].as_str().unwrap_or_default().to_owned(),
+        digest: decided["file_list_digest"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
         save_patch: decided["save_patch"] == true,
         patch_dir: None,
     });
@@ -292,7 +297,9 @@ fn evaluate(db: &Connection, logical: &Path, row: &Row) -> CoreResult<Option<Can
         why,
         missing,
         resume,
-        discard: discard.clone().filter(|_| why == "owner_discard" || why == "resumed"),
+        discard: discard
+            .clone()
+            .filter(|_| why == "owner_discard" || why == "resumed"),
     };
     // A paused task's copy is needed to resume. Only proven integration (or the
     // owner's explicit discard) removes it.
@@ -409,7 +416,8 @@ pub fn candidates(
                     .and_then(|plan| plan["path"].as_str().map(PathBuf::from))
                     .unwrap_or_default();
                 // Only a copy that was a removal candidate is worth reporting.
-                if row.state == "integrated" || terminal(row) || row.retired_unchanged || row.paused {
+                if row.state == "integrated" || terminal(row) || row.retired_unchanged || row.paused
+                {
                     retained.push(kept(row, &path, error.code()));
                 }
             }
@@ -426,15 +434,17 @@ fn paused_reference(db: &Connection, path: &Path, branch: Option<&str>) -> CoreR
             [table],
             |r| r.get(0),
         )?;
-        if present && db.query_row(
-            &format!(
+        if present
+            && db.query_row(
+                &format!(
                 "SELECT EXISTS(SELECT 1 FROM {table} w JOIN runtime_tasks t ON t.task_id=w.task_id
                  WHERE t.state='PAUSED' AND (json_extract(w.plan_json,'$.path')=?1
                    OR json_extract(w.plan_json,'$.branch')=?2))"
             ),
-            (path.to_str().unwrap_or_default(), branch.unwrap_or("\u{0}")),
-            |r| r.get::<_, bool>(0),
-        )? {
+                (path.to_str().unwrap_or_default(), branch.unwrap_or("\u{0}")),
+                |r| r.get::<_, bool>(0),
+            )?
+        {
             return Ok(true);
         }
     }
@@ -460,7 +470,9 @@ pub fn unrecorded(
             return Ok(false);
         }
         Ok(db.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE json_extract(plan_json,'$.path')=?)"),
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} WHERE json_extract(plan_json,'$.path')=?)"
+            ),
             [path.to_str().unwrap_or_default()],
             |r| r.get(0),
         )?)
@@ -470,7 +482,10 @@ pub fn unrecorded(
         if found.len() >= ORPHAN_LIMIT {
             break;
         }
-        let leaf = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let leaf = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         let generated = branch
             .as_deref()
             .is_some_and(|b| b.starts_with("cw/assignment-") || b.starts_with("cw/review-"))
@@ -485,7 +500,8 @@ pub fn unrecorded(
             continue;
         }
         if paused_reference(db, &path, branch.as_deref())? {
-            retained.push(json!({"path":path,"reason":"paused_task","intended":"unrecorded_clean"}));
+            retained
+                .push(json!({"path":path,"reason":"paused_task","intended":"unrecorded_clean"}));
             continue;
         }
         found.push(Candidate {
@@ -514,15 +530,18 @@ pub fn begin(db: &Transaction<'_>, logical: &Path, candidate: &Candidate) -> Cor
     };
     let row = one_row(db, task, *revision, assignment)?
         .ok_or(CoreError::Refused("assignment_worktree_stale"))?;
-    let current = evaluate(db, logical, &row)?
-        .ok_or(CoreError::Refused("assignment_worktree_stale"))?;
+    let current =
+        evaluate(db, logical, &row)?.ok_or(CoreError::Refused("assignment_worktree_stale"))?;
     if current.missing != candidate.missing || current.resume != candidate.resume {
         return refuse("assignment_worktree_stale");
     }
     if candidate.resume || !event_target_exists(db, task)? {
         return Ok(());
     }
-    let plan = candidate.plan.as_ref().expect("recorded candidates have a plan");
+    let plan = candidate
+        .plan
+        .as_ref()
+        .expect("recorded candidates have a plan");
     event_tx(
         db,
         task,
@@ -580,7 +599,10 @@ pub fn execute(logical: &Path, candidate: &Candidate) -> CoreResult<Outcome> {
                         crate::store::locks::private_directory(parent, true)?;
                     }
                     crate::store::locks::private_directory(dir, true)?;
-                    let name = format!("discarded-worktree-{}.patch", &crate::digest(plan.id.as_bytes())[..16]);
+                    let name = format!(
+                        "discarded-worktree-{}.patch",
+                        &crate::digest(plan.id.as_bytes())[..16]
+                    );
                     patch = Some(plan.save_patch(dir, &name)?);
                 }
             }
@@ -608,12 +630,15 @@ pub fn execute(logical: &Path, candidate: &Candidate) -> CoreResult<Outcome> {
 
 /// Record the removal with the bytes it reclaimed.
 pub fn finish(db: &Transaction<'_>, candidate: &Candidate, outcome: &Outcome) -> CoreResult<()> {
-    let (Subject::Recorded {
-        task,
-        revision,
-        assignment,
-        ..
-    }, Some(plan)) = (&candidate.subject, &candidate.plan)
+    let (
+        Subject::Recorded {
+            task,
+            revision,
+            assignment,
+            ..
+        },
+        Some(plan),
+    ) = (&candidate.subject, &candidate.plan)
     else {
         return Ok(());
     };

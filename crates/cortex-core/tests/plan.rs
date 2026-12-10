@@ -1150,18 +1150,33 @@ fn node_context_is_accepted_within_bounds_and_refused_with_exact_limits() {
     };
     assert!(matches!(
         refused(json!({"facts":(0..13).map(|n| format!("f{n}")).collect::<Vec<_>>()})),
-        Err(cortex_core::CoreError::PlanContextLimit { node: 0, limit: 12, actual: 13, .. })
+        Err(cortex_core::CoreError::PlanContextLimit {
+            node: 0,
+            limit: 12,
+            actual: 13,
+            ..
+        })
     ));
     assert!(matches!(
         refused(json!({"decisions":["x".repeat(401)]})),
-        Err(cortex_core::CoreError::PlanContextLimit { limit: 400, actual: 401, .. })
+        Err(cortex_core::CoreError::PlanContextLimit {
+            limit: 400,
+            actual: 401,
+            ..
+        })
     ));
     assert!(refused(json!({"facts":(0..12).map(|_| "y".repeat(400)).collect::<Vec<_>>()})).is_ok());
     assert!(matches!(
-        refused(json!({"facts":(0..12).map(|_| "y".repeat(400)).collect::<Vec<_>>(),
+        refused(
+            json!({"facts":(0..12).map(|_| "y".repeat(400)).collect::<Vec<_>>(),
             "decisions":(0..4).map(|_| "z".repeat(400)).collect::<Vec<_>>(),
-            "avoid":(0..8).map(|_| "w".repeat(240)).collect::<Vec<_>>()})),
-        Err(cortex_core::CoreError::PlanContextLimit { limit: 6000, actual: 8320, .. })
+            "avoid":(0..8).map(|_| "w".repeat(240)).collect::<Vec<_>>()})
+        ),
+        Err(cortex_core::CoreError::PlanContextLimit {
+            limit: 6000,
+            actual: 8320,
+            ..
+        })
     ));
     assert!(refused(json!({"unknown":[]})).is_err());
     assert!(refused(json!({"files":[{"why":"no path"}]})).is_err());

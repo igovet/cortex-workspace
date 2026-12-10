@@ -1540,14 +1540,14 @@ pub fn review_changed_checkout_tx(
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or(Value::Null);
     let mut changed = json!({"review_event":review_event,"reviewed_digest":reviewed,"observed_digest":current,
-        "binding":{"kind":bound["kind"],"reason":bound["reason"]},
-        "why":if bound["kind"] == "task_files" {
-            "A file this task's review bound changed after the review."
-        } else if let Some(reason) = bound["reason"].as_str() {
-            checkout_binding_why(reason)
-        } else {
-            "The review bound the whole checkout, so any change in it, including another task's, invalidated it."
-        }});
+    "binding":{"kind":bound["kind"],"reason":bound["reason"]},
+    "why":if bound["kind"] == "task_files" {
+        "A file this task's review bound changed after the review."
+    } else if let Some(reason) = bound["reason"].as_str() {
+        checkout_binding_why(reason)
+    } else {
+        "The review bound the whole checkout, so any change in it, including another task's, invalidated it."
+    }});
     if bound["kind"] != "task_files" && bound["reason"].is_null() {
         changed["binding"]["reason"] = json!("not_recorded");
     }
@@ -4932,19 +4932,20 @@ pub fn verification_diagnostics(
         if check["complete"] == true && check["exit_code"] == 0 {
             continue;
         }
-        let output: Option<(String, String)> = db
+        let output: Option<(String, String, String)> = db
             .query_row(
                 "SELECT coalesce(json_extract(result_json,'$.observation.test_fast_failures'),'')||char(10)||
                         coalesce(json_extract(result_json,'$.observation.stdout'),'')||char(10)||
                         coalesce(json_extract(result_json,'$.observation.stderr'),''),
-                        coalesce(json_extract(result_json,'$.observation.restart_failures'),'')
+                        coalesce(json_extract(result_json,'$.observation.restart_failures'),''),
+                        coalesce(json_extract(result_json,'$.observation.stderr'),'')
                  FROM runtime_requests WHERE task_id=? AND actor='native-verifier-output'
                  AND operation='native_command_output' AND json_extract(result_json,'$.tool_call_ref')=? LIMIT 1",
                 (task, check["receipt_ref"].as_str().unwrap_or("")),
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let (ordinary, captured) = output.unwrap_or_default();
+        let (ordinary, captured, stderr) = output.unwrap_or_default();
         // Restart records are priority evidence only from the verifier capture of a
         // `test-fast` run, and only the typed form the capture retained. Any other
         // command's output, and the raw prefix of a `test-fast` run, never promotes one.
@@ -4956,12 +4957,88 @@ pub fn verification_diagnostics(
         } else {
             build_excerpt(&format!("{ordinary}\n{captured}"), None)
         };
+        // A failed command that wrote stderr but matched no formatter mark (a sandbox
+        // startup error such as `bwrap: Failed to make / slave`) still keeps a bounded,
+        // redacted tail of that stderr, so recovery never sees only a generic exit code.
+        let excerpt = if excerpt.is_empty() {
+            stderr_tail_excerpt(&stderr)
+        } else {
+            excerpt
+        };
         if excerpt.is_empty() {
             continue;
         }
         out.push(json!({"argv":check["argv"],"exit_code":check["exit_code"],"failure":check["failure"],"excerpt":excerpt}));
     }
     Ok(out)
+}
+/// Last lines of a failed command's stderr kept when no formatter mark matched.
+const STDERR_FALLBACK_LINES: usize = 8;
+
+/// Bounded, redacted tail of `stderr`: the last [`STDERR_FALLBACK_LINES`] non-empty
+/// lines, each control-stripped, redacted and cut to 300 characters, within
+/// [`DIAGNOSTIC_CHARS`]. Empty when stderr has no text.
+fn stderr_tail_excerpt(stderr: &str) -> String {
+    let lines: Vec<String> = stderr
+        .lines()
+        .map(|l| {
+            redact_diagnostic_line(l)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        })
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let mut tail: Vec<&String> = lines.iter().rev().take(STDERR_FALLBACK_LINES).collect();
+    tail.reverse();
+    let mut out = String::new();
+    for line in tail {
+        if out.chars().count() + line.chars().count() + 1 > DIAGNOSTIC_CHARS {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Masks what must never reach a diagnostic: absolute paths, the value of a
+/// `NAME=value` assignment whose name looks secret, and long token-like words.
+fn redact_diagnostic_line(line: &str) -> String {
+    let clean: String = line
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\t')
+        .collect();
+    clean
+        .split(' ')
+        .map(|word| {
+            if let Some((name, value)) = word.split_once('=') {
+                let n = name.to_ascii_lowercase();
+                if !value.is_empty()
+                    && [
+                        "token", "secret", "key", "password", "passwd", "auth", "cookie",
+                    ]
+                    .iter()
+                    .any(|m| n.contains(m))
+                {
+                    return format!("{name}=[redacted]");
+                }
+            }
+            let tokenish = word.len() >= 24
+                && word.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'/' | b'=')
+                })
+                && word.bytes().any(|b| b.is_ascii_digit());
+            if tokenish {
+                return "[redacted]".to_owned();
+            }
+            if word.starts_with('/') && word.len() > 1 && word[1..].contains('/') {
+                return "[path]".to_owned();
+            }
+            word.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 const DIAGNOSTIC_LINES: usize = 40;
 const DIAGNOSTIC_CHARS: usize = 4000;
@@ -5157,6 +5234,8 @@ fn build_excerpt(ordinary: &str, priority: Option<&str>) -> String {
         "✗",
         "×",
         "timed out",
+        // Sandbox startup failures, which never name a test or compiler error.
+        "bwrap:",
     ];
     let lines: Vec<&str> = text.lines().collect();
     let mut stages = Vec::new();
@@ -5422,6 +5501,54 @@ mod failure_excerpt_tests {
         assert!(verification_diagnostics(&db, "other-task", &checks)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn sandbox_startup_stderr_reaches_recovery_diagnostics_redacted() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE runtime_requests(task_id, actor, operation, result_json)")
+            .unwrap();
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let observation = json!({
+            "tool_call_ref": "receipt-1",
+            "observation": {
+                "stdout": "",
+                "stderr": format!(
+                    "bwrap: Failed to make / slave: Operation not permitted\nGH_TOKEN={secret} at /home/owner/project\n"
+                ),
+            }
+        });
+        db.execute(
+            "INSERT INTO runtime_requests VALUES ('task', 'native-verifier-output', 'native_command_output', ?)",
+            [observation.to_string()],
+        )
+        .unwrap();
+        // A second failed command whose only stderr matches no formatter mark.
+        let unmatched = json!({
+            "tool_call_ref": "receipt-2",
+            "observation": {"stdout": "", "stderr": "gate: cannot proceed\n"}
+        });
+        db.execute(
+            "INSERT INTO runtime_requests VALUES ('task', 'native-verifier-output', 'native_command_output', ?)",
+            [unmatched.to_string()],
+        )
+        .unwrap();
+        let checks = [
+            json!({"argv":["gate"],"complete":true,"exit_code":2,"failure":null,"receipt_ref":"receipt-1"}),
+            json!({"argv":["gate2"],"complete":true,"exit_code":2,"failure":null,"receipt_ref":"receipt-2"}),
+        ];
+        let diagnostics = verification_diagnostics(&db, "task", &checks).unwrap();
+        assert_eq!(diagnostics.len(), 2);
+        let first = diagnostics[0]["excerpt"].as_str().unwrap();
+        assert!(first.contains("bwrap: Failed to make / slave: Operation not permitted"));
+        assert!(
+            !first.contains(secret) && !first.contains("/home/owner"),
+            "{first}"
+        );
+        assert_eq!(diagnostics[0]["exit_code"], 2);
+        let second = diagnostics[1]["excerpt"].as_str().unwrap();
+        assert!(second.contains("gate: cannot proceed"));
+        assert!(second.chars().count() <= DIAGNOSTIC_CHARS);
     }
 
     #[test]

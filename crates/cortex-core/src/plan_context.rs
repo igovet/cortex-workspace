@@ -30,12 +30,7 @@ fn chars(value: &Value) -> usize {
     value.as_str().map_or(0, |s| s.chars().count())
 }
 
-fn list<'a>(
-    context: &'a Value,
-    key: &str,
-    node: usize,
-    max: usize,
-) -> CoreResult<&'a [Value]> {
+fn list<'a>(context: &'a Value, key: &str, node: usize, max: usize) -> CoreResult<&'a [Value]> {
     match context.get(key) {
         None => Ok(&[]),
         Some(v) => {
@@ -50,13 +45,7 @@ fn list<'a>(
     }
 }
 
-fn text(
-    value: &Value,
-    node: usize,
-    field: &str,
-    max: usize,
-    required: bool,
-) -> CoreResult<usize> {
+fn text(value: &Value, node: usize, field: &str, max: usize, required: bool) -> CoreResult<usize> {
     match value {
         Value::Null if !required => Ok(0),
         Value::String(s) if !s.trim().is_empty() => {
@@ -95,9 +84,27 @@ pub(crate) fn validate(node_value: &Value, node: usize) -> CoreResult<()> {
             })
             .ok_or(CoreError::Refused("invalid_plan_context"))?;
         let at = |name: &str| format!("context.files[{index}].{name}");
-        total += text(&object.get("path").cloned().unwrap_or(Value::Null), node, &at("path"), MAX_PATH, true)?;
-        total += text(object.get("lines").unwrap_or(&Value::Null), node, &at("lines"), MAX_LINES, false)?;
-        total += text(object.get("why").unwrap_or(&Value::Null), node, &at("why"), MAX_WHY, false)?;
+        total += text(
+            &object.get("path").cloned().unwrap_or(Value::Null),
+            node,
+            &at("path"),
+            MAX_PATH,
+            true,
+        )?;
+        total += text(
+            object.get("lines").unwrap_or(&Value::Null),
+            node,
+            &at("lines"),
+            MAX_LINES,
+            false,
+        )?;
+        total += text(
+            object.get("why").unwrap_or(&Value::Null),
+            node,
+            &at("why"),
+            MAX_WHY,
+            false,
+        )?;
     }
     for (key, max, each) in [
         ("facts", MAX_FACTS, MAX_FACT),
@@ -118,10 +125,18 @@ pub(crate) fn validate(node_value: &Value, node: usize) -> CoreResult<()> {
 fn size(context: &Value) -> usize {
     let mut total = 0;
     for file in context["files"].as_array().into_iter().flatten() {
-        total += ["path", "lines", "why"].iter().map(|k| chars(&file[*k])).sum::<usize>();
+        total += ["path", "lines", "why"]
+            .iter()
+            .map(|k| chars(&file[*k]))
+            .sum::<usize>();
     }
     for key in ["facts", "decisions", "avoid"] {
-        total += context[key].as_array().into_iter().flatten().map(chars).sum::<usize>();
+        total += context[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(chars)
+            .sum::<usize>();
     }
     total
 }

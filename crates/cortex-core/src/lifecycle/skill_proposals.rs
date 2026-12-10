@@ -397,7 +397,8 @@ pub fn request(
             // recommendation is decided by the runtime and recorded for the owner;
             // only the remaining members are asked, together as one batch.
             let mut decided = Vec::new();
-            let (forms, asked) = if proposal.is_none() && scope.is_none() && owner_action.is_none() {
+            let (forms, asked) = if proposal.is_none() && scope.is_none() && owner_action.is_none()
+            {
                 let mut kept_forms = Vec::new();
                 let mut kept_asked = Vec::new();
                 for (f, form) in forms.into_iter().zip(asked) {
@@ -429,9 +430,11 @@ pub fn request(
                 (forms, asked)
             };
             if forms.is_empty() {
-                return Ok(json!({"outcome":"decided_by_runtime","recorded":true,"state":state,
+                return Ok(
+                    json!({"outcome":"decided_by_runtime","recorded":true,"state":state,
                     "decisions":decided,
-                    "next":"These technical decisions were applied with your recommended options and recorded for the owner. Continue the work from them; do not ask the owner again."}));
+                    "next":"These technical decisions were applied with your recommended options and recorded for the owner. Continue the work from them; do not ask the owner again."}),
+                );
             }
             let mut asked = asked;
             if owner_action == Some("close_as_is") {

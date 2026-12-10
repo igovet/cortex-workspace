@@ -289,7 +289,10 @@ fn a_deferred_burst_keeps_order_and_is_complete_before_the_next_ordinary_write()
         executor
             .write_deferred(move |db| {
                 // Sequence allocation inside the body, as the display recorder does.
-                db.execute("INSERT INTO burst SELECT coalesce(max(n),-1)+1 FROM burst", [])?;
+                db.execute(
+                    "INSERT INTO burst SELECT coalesce(max(n),-1)+1 FROM burst",
+                    [],
+                )?;
                 let _ = n;
                 Ok(())
             })

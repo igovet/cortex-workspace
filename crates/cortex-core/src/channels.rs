@@ -746,19 +746,38 @@ mod recommendation_tests {
     use serde_json::json;
 
     fn question(actions: &[&str], recommended: Option<&str>) -> TechnicalRecoveryQuestion {
-        let options: Vec<_> = actions.iter().map(|a| json!({"action":a,"label":format!("Do {a}")})).collect();
-        serde_json::from_value(json!({"text":"Q?","options":options,"recommended":recommended})).unwrap()
+        let options: Vec<_> = actions
+            .iter()
+            .map(|a| json!({"action":a,"label":format!("Do {a}")}))
+            .collect();
+        serde_json::from_value(json!({"text":"Q?","options":options,"recommended":recommended}))
+            .unwrap()
     }
     fn marked(q: &TechnicalRecoveryQuestion) -> Vec<bool> {
-        q.stored_options().iter().map(|o| o["recommended"] == true).collect()
+        q.stored_options()
+            .iter()
+            .map(|o| o["recommended"] == true)
+            .collect()
     }
 
     #[test]
     fn an_unrecommended_runtime_question_gets_a_deterministic_safe_recommendation() {
-        assert_eq!(marked(&question(&["ask_owner", "retry"], None)), [false, true]);
-        assert_eq!(marked(&question(&["keep_both", "preserve_separate", "ask_owner"], None)), [false, true, false]);
+        assert_eq!(
+            marked(&question(&["ask_owner", "retry"], None)),
+            [false, true]
+        );
+        assert_eq!(
+            marked(&question(
+                &["keep_both", "preserve_separate", "ask_owner"],
+                None
+            )),
+            [false, true, false]
+        );
         assert_eq!(marked(&question(&["x", "y"], None)), [true, false]);
         // The author's own choice is kept.
-        assert_eq!(marked(&question(&["retry", "ask_owner"], Some("ask_owner"))), [false, true]);
+        assert_eq!(
+            marked(&question(&["retry", "ask_owner"], Some("ask_owner"))),
+            [false, true]
+        );
     }
 }

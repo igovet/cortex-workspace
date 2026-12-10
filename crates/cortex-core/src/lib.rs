@@ -2,6 +2,7 @@
 //! Blocking Store methods must run on a dedicated executor, never a Tokio reactor.
 pub mod access;
 pub mod assignment_brief;
+pub mod build_cache;
 pub mod channels;
 pub mod deliverables;
 pub mod error;
@@ -14,23 +15,22 @@ pub mod observability;
 pub mod ownership;
 pub mod permission_decisions;
 pub mod pipeline;
+pub mod plan_context;
 pub mod ports;
-pub mod build_cache;
 pub mod project_tmp;
 pub mod projections;
 pub mod question_narration;
 pub mod recovery_context;
-pub mod plan_context;
 pub mod required_reports;
 pub mod routing;
 pub mod scheduler;
+pub mod session_resume;
 pub mod store;
 pub mod strategy;
 #[cfg(feature = "test-observations")]
 #[doc(hidden)]
 pub mod test_observations;
 pub mod visual_evidence;
-pub mod session_resume;
 pub mod worker_checkpoint;
 pub mod workspace;
 pub use error::{CoreError, CoreResult};

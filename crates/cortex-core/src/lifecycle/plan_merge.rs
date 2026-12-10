@@ -52,10 +52,12 @@ fn mergeable(node: &Value) -> bool {
 fn specific_overlap(a: &Value, b: &Value) -> bool {
     let specific = |s: &String| s != "." && !s.is_empty();
     let right = strings(b, "scope");
-    strings(a, "scope")
-        .iter()
-        .filter(|s| specific(s))
-        .any(|l| right.iter().filter(|s| specific(s)).any(|r| policy::overlaps(l, r)))
+    strings(a, "scope").iter().filter(|s| specific(s)).any(|l| {
+        right
+            .iter()
+            .filter(|s| specific(s))
+            .any(|r| policy::overlaps(l, r))
+    })
 }
 
 /// True when `to` is reachable from `from` over dependency edges, skipping the
@@ -134,7 +136,10 @@ fn compatible(nodes: &[Value], i: usize, j: usize, originals: &[usize]) -> Optio
     let scope = union(first, second, "scope", MAX_SCOPE_PATHS)?;
     let delivers = union(first, second, "delivers", 32)?;
     let competencies = union(first, second, "competencies", 4)?;
-    let outputs_a = first["typed_outputs"].as_array().cloned().unwrap_or_default();
+    let outputs_a = first["typed_outputs"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     let mut outputs = outputs_a.clone();
     for output in second["typed_outputs"].as_array().into_iter().flatten() {
         if outputs_a.contains(output) {
@@ -243,8 +248,7 @@ pub fn normalize(plan: &mut Value, keep: &BTreeSet<String>) -> Vec<Value> {
                 };
                 let moved = std::mem::take(&mut members[drop_index]);
                 originals[keep_index] += originals[drop_index];
-                let upstream_dropped = strings(&nodes[keep_index], "dependencies")
-                    .contains(&gone);
+                let upstream_dropped = strings(&nodes[keep_index], "dependencies").contains(&gone);
                 if upstream_dropped {
                     members[keep_index] =
                         [moved, std::mem::take(&mut members[keep_index])].concat();
@@ -292,7 +296,11 @@ fn rewrite(node: &mut Value, from: &str, to: &str) {
     if node["id"] == to {
         return;
     }
-    for entry in node["required_reports"].as_array_mut().into_iter().flatten() {
+    for entry in node["required_reports"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
         if entry["from_node"] == from {
             entry["from_node"] = json!(to);
         }
@@ -308,7 +316,12 @@ mod tests {
             "dependencies":deps,"model":"auto","competencies":["testing"]})
     }
     fn ids(plan: &Value) -> Vec<String> {
-        plan["tasks"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap().to_owned()).collect()
+        plan["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap().to_owned())
+            .collect()
     }
     fn run(tasks: Vec<Value>) -> (Value, Vec<Value>) {
         let mut plan = json!({"tasks":tasks,"verification":[["true"]]});
@@ -362,7 +375,12 @@ mod tests {
         let mut b = node("b", "worker-general", &["src/y.rs"], &["a"]);
         b["delivers"] = json!(["one"]);
         let c = node("c", "worker-qa-engineer", &["src/y.rs"], &["b"]);
-        let (plan, _) = run(vec![node("pre", "worker-architect", &["docs"], &[]), a, b, c]);
+        let (plan, _) = run(vec![
+            node("pre", "worker-architect", &["docs"], &[]),
+            a,
+            b,
+            c,
+        ]);
         assert_eq!(ids(&plan), ["pre", "a", "c"]);
         let a = &plan["tasks"][1];
         assert_eq!(a["scope"], json!(["src/x.rs", "src/y.rs"]));
@@ -410,7 +428,10 @@ mod tests {
         assert!(normalize(&mut plan, &keep).is_empty());
         let mut guarded = node("b", "worker-general", &["src/x.rs"], &["a"]);
         guarded["required_reports"] = json!([{"from_node":"a"}]);
-        let (plan, _) = run(vec![node("a", "worker-general", &["src/x.rs"], &[]), guarded]);
+        let (plan, _) = run(vec![
+            node("a", "worker-general", &["src/x.rs"], &[]),
+            guarded,
+        ]);
         assert_eq!(ids(&plan).len(), 2);
     }
 

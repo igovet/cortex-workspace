@@ -56,9 +56,14 @@ pub enum Outcome {
     Free,
     Released(Vec<Released>),
     /// Another active task holds it with work in progress; nothing was changed.
-    Waiting { task: String, path: PathBuf },
+    Waiting {
+        task: String,
+        path: PathBuf,
+    },
     /// A checkout the runtime does not own holds it; nothing was changed.
-    Foreign { paths: Vec<PathBuf> },
+    Foreign {
+        paths: Vec<PathBuf>,
+    },
 }
 
 struct Holder {
@@ -96,7 +101,10 @@ fn clean(path: &Path) -> bool {
 }
 
 fn admin_dir(path: &Path) -> CoreResult<PathBuf> {
-    Ok(PathBuf::from(line(path, &["rev-parse", "--absolute-git-dir"])?))
+    Ok(PathBuf::from(line(
+        path,
+        &["rev-parse", "--absolute-git-dir"],
+    )?))
 }
 
 /// Free `branch` in the repository at `repo` for a checkout there. All holders
@@ -116,11 +124,7 @@ pub fn release(
         match classify(&h.path) {
             Ownership::Foreign => foreign.push(h.path.clone()),
             Ownership::Own { task } => plan.push((h, Some(task), true)),
-            Ownership::Cortex {
-                task,
-                active,
-                busy,
-            } => {
+            Ownership::Cortex { task, active, busy } => {
                 if active && (busy || !clean(&h.path)) {
                     return Ok(Outcome::Waiting {
                         task,
@@ -145,7 +149,9 @@ pub fn release(
         fs::write(&marker, format!("{branch} {tip}\n"))
             .map_err(|_| CoreError::Refused("worktree_release_failed"))?;
         if checked(git(&h.path).args(["switch", "--detach", "--quiet"])).is_err()
-            || line(&h.path, &["rev-parse", "--verify", "HEAD^{commit}"]).ok().as_deref()
+            || line(&h.path, &["rev-parse", "--verify", "HEAD^{commit}"])
+                .ok()
+                .as_deref()
                 != Some(tip.as_str())
         {
             let _ = fs::remove_file(&marker);
@@ -201,7 +207,9 @@ pub fn reattach(worktree: &Path, repo: &Path) -> Reattach {
         return Reattach::NotReleased;
     }
     let reference = format!("refs/heads/{branch}");
-    if holders(repo, &branch).map(|h| !h.is_empty()).unwrap_or(true)
+    if holders(repo, &branch)
+        .map(|h| !h.is_empty())
+        .unwrap_or(true)
         || line(repo, &["rev-parse", "--show-toplevel"])
             .ok()
             .and_then(|top| {
@@ -252,9 +260,11 @@ pub fn classify(db: &Connection, requester: &str, path: &Path) -> Ownership {
         return Ownership::Own { task };
     }
     let state: String = db
-        .query_row("SELECT state FROM runtime_tasks WHERE task_id=?", [&task], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT state FROM runtime_tasks WHERE task_id=?",
+            [&task],
+            |r| r.get(0),
+        )
         .unwrap_or_default();
     let active = matches!(
         state.as_str(),
@@ -282,7 +292,11 @@ mod tests {
             .current_dir(dir)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     struct Fixture {
@@ -308,7 +322,10 @@ mod tests {
         sh(&repo, &["add", "a"]);
         sh(&repo, &["commit", "-q", "-m", "one"]);
         sh(&repo, &["branch", "stage"]);
-        sh(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "stage"]);
+        sh(
+            &repo,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "stage"],
+        );
         Fixture { base, repo, wt }
     }
     fn branch_of(p: &Path) -> Option<String> {
@@ -327,14 +344,22 @@ mod tests {
             Ownership::Own { task: "t1".into() }
         })
         .unwrap();
-        let Outcome::Released(done) = out else { panic!("{out:?}") };
+        let Outcome::Released(done) = out else {
+            panic!("{out:?}")
+        };
         assert_eq!(done[0].commit, tip);
         assert!(done[0].own);
         assert_eq!(branch_of(&f.wt), None);
-        assert_eq!(fs::read_to_string(f.wt.join("work.txt")).unwrap(), "unsaved");
+        assert_eq!(
+            fs::read_to_string(f.wt.join("work.txt")).unwrap(),
+            "unsaved"
+        );
         sh(&f.repo, &["switch", "-q", "stage"]);
         assert_eq!(branch_of(&f.repo).as_deref(), Some("stage"));
-        assert_eq!(fs::read_to_string(f.repo.join("mount-data.zip")).unwrap(), "zip");
+        assert_eq!(
+            fs::read_to_string(f.repo.join("mount-data.zip")).unwrap(),
+            "zip"
+        );
         // The branch is now taken, so the released copy stays detached and says why.
         assert!(detached_by_release(&f.wt, "stage"));
         assert_eq!(reattach(&f.wt, &f.repo), Reattach::Kept("branch_occupied"));
@@ -362,11 +387,21 @@ mod tests {
         let f = fixture();
         let wt = f.wt.clone();
         let idle = |a: bool, b: bool| {
-            move |_: &Path| Ownership::Cortex { task: "t2".into(), active: a, busy: b }
+            move |_: &Path| Ownership::Cortex {
+                task: "t2".into(),
+                active: a,
+                busy: b,
+            }
         };
         // An active holder with an open command is waited for and left unchanged.
         let out = release(&f.repo, "stage", &idle(true, true)).unwrap();
-        assert_eq!(out, Outcome::Waiting { task: "t2".into(), path: wt.clone() });
+        assert_eq!(
+            out,
+            Outcome::Waiting {
+                task: "t2".into(),
+                path: wt.clone()
+            }
+        );
         assert_eq!(branch_of(&f.wt).as_deref(), Some("stage"));
         // An active holder with unsaved changes is waited for too.
         fs::write(f.wt.join("dirty"), "x").unwrap();
@@ -377,7 +412,12 @@ mod tests {
         fs::remove_file(f.wt.join("dirty")).unwrap();
         // A foreign checkout is reported and untouched.
         let out = release(&f.repo, "stage", &|_| Ownership::Foreign).unwrap();
-        assert_eq!(out, Outcome::Foreign { paths: vec![wt.clone()] });
+        assert_eq!(
+            out,
+            Outcome::Foreign {
+                paths: vec![wt.clone()]
+            }
+        );
         assert_eq!(branch_of(&f.wt).as_deref(), Some("stage"));
         assert!(!admin_dir(&f.wt).unwrap().join(MARKER).exists());
         // A clean idle active holder is released.
@@ -410,14 +450,27 @@ mod tests {
         )
         .unwrap();
         let c = |p: &str| classify(&db, "mine", Path::new(p));
-        assert_eq!(c("/w/mine"), Ownership::Own { task: "mine".into() });
+        assert_eq!(
+            c("/w/mine"),
+            Ownership::Own {
+                task: "mine".into()
+            }
+        );
         assert_eq!(
             c("/w/busy"),
-            Ownership::Cortex { task: "busy".into(), active: true, busy: true }
+            Ownership::Cortex {
+                task: "busy".into(),
+                active: true,
+                busy: true
+            }
         );
         assert_eq!(
             c("/w/paused"),
-            Ownership::Cortex { task: "paused".into(), active: false, busy: false }
+            Ownership::Cortex {
+                task: "paused".into(),
+                active: false,
+                busy: false
+            }
         );
         assert_eq!(c("/elsewhere"), Ownership::Foreign);
     }

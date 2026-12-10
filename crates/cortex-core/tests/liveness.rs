@@ -12,7 +12,9 @@ const NOW: i64 = 1_800_000_000;
 
 fn setup(project: &Project, nodes: &str) -> cortex_core::Store {
     let store = project.open();
-    TaskMachine::new(&store).create("t", "Goal", "owner").unwrap();
+    TaskMachine::new(&store)
+        .create("t", "Goal", "owner")
+        .unwrap();
     store
         .write(|db| {
             db.execute(
@@ -73,10 +75,7 @@ fn a_ready_node_without_assignment_is_a_violation_after_the_grace() {
             // The ordinary technical stop: the task is owed a coordinator continuation
             // that names the reason.
             let owed = automatic::owed(db, "t")?.expect("a continuation is owed");
-            assert_eq!(
-                owed.evidence["reason"],
-                "liveness_ready_node_unassigned"
-            );
+            assert_eq!(owed.evidence["reason"], "liveness_ready_node_unassigned");
             let shown = liveness::exposed(db, "t")?.expect("the owner can read the reason");
             assert_eq!(shown["owner"], false);
             assert!(shown["text"].as_str().unwrap().contains("coordinator"));
@@ -111,7 +110,10 @@ fn a_paused_or_finished_task_is_inactive() {
     for state in ["PAUSED", "COMPLETED", "CANCELLED"] {
         store
             .write(|db| {
-                db.execute("UPDATE runtime_tasks SET state=? WHERE task_id='t'", [state])?;
+                db.execute(
+                    "UPDATE runtime_tasks SET state=? WHERE task_id='t'",
+                    [state],
+                )?;
                 assert_eq!(liveness::verdict(db, "t")?, Verdict::Inactive);
                 Ok(())
             })
@@ -134,7 +136,10 @@ fn the_graph_names_why_nothing_can_run() {
                 liveness::verdict(db, "t")?,
                 Verdict::Violation("dependency_never_settles")
             );
-            db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id IN ('a','b')", [])?;
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed' WHERE node_id IN ('a','b')",
+                [],
+            )?;
             assert_eq!(
                 liveness::verdict(db, "t")?,
                 Verdict::Violation("execution_finished_without_transition")
@@ -183,7 +188,10 @@ fn repeated_recovery_backs_off_then_shows_the_owner_a_reason() {
         .write(|db| {
             let shown = liveness::exposed(db, "t")?.unwrap();
             assert_eq!(shown["owner"], true);
-            assert!(shown["text"].as_str().unwrap().contains("did not restore progress"));
+            assert!(shown["text"]
+                .as_str()
+                .unwrap()
+                .contains("did not restore progress"));
             // Real progress ends both the count and the exposed reason.
             cortex_core::lifecycle::event_tx(db, "t", "WORKER_COMPLETED", json!({}))?;
             assert_eq!(liveness::attempts(db, "t")?, 0);

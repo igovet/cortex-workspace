@@ -1166,7 +1166,10 @@ fn brief_carries_coordinator_context_and_predecessor_digest() {
         .read(|db| extras(db, "t", "build", "worker-backend-dev", "execution"))
         .unwrap();
     assert_eq!(brief["coordinator_context"]["from"], "coordinator");
-    assert_eq!(brief["coordinator_context"]["files"][0]["path"], "src/lib.rs");
+    assert_eq!(
+        brief["coordinator_context"]["files"][0]["path"],
+        "src/lib.rs"
+    );
     assert_eq!(brief["coordinator_context"]["decisions"][0], "Keep the API");
     let entry = &brief["predecessor_digest"][0];
     assert_eq!(entry["node"], "scan");
@@ -1176,8 +1179,14 @@ fn brief_carries_coordinator_context_and_predecessor_digest() {
     assert_eq!(entry["open_limits"][0]["name"], "live");
     assert!(entry["changed_files"].is_object());
     // A node without context or completed predecessors gets neither section; a review gets neither.
-    let scan = s.read(|db| extras(db, "t", "scan", "worker-explorer", "execution")).unwrap();
+    let scan = s
+        .read(|db| extras(db, "t", "scan", "worker-explorer", "execution"))
+        .unwrap();
     assert!(scan.get("coordinator_context").is_none() && scan.get("predecessor_digest").is_none());
-    let review = s.read(|db| extras(db, "t", "build", "worker-code-reviewer", "review")).unwrap();
-    assert!(review.get("coordinator_context").is_none() && review.get("predecessor_digest").is_none());
+    let review = s
+        .read(|db| extras(db, "t", "build", "worker-code-reviewer", "review"))
+        .unwrap();
+    assert!(
+        review.get("coordinator_context").is_none() && review.get("predecessor_digest").is_none()
+    );
 }

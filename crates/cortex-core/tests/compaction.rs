@@ -241,7 +241,10 @@ fn reclaims_free_pages_in_bounded_steps_on_a_new_store() {
     s.write(|db| Ok(db.execute("DELETE FROM scratch_blob", []).map(|_| ())?))
         .unwrap();
     let freed = s.reclaim_free_pages(0).unwrap();
-    assert!(freed.free_pages >= 1000, "deleted rows leave free pages: {freed:?}");
+    assert!(
+        freed.free_pages >= 1000,
+        "deleted rows leave free pages: {freed:?}"
+    );
     assert_eq!(freed.pages_released, 0, "a zero-page step releases nothing");
     let step = s.reclaim_free_pages(100).unwrap();
     assert_eq!(step.pages_released, 100, "bounded to the requested pages");

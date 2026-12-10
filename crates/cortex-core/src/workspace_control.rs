@@ -111,7 +111,14 @@ mod coordinator_card_tests {
         let machine = lifecycle::TaskMachine::new(&store);
         let owner = machine.create("t", "g", "o").unwrap();
         machine
-            .transition("t", &owner, "plan", TaskState::Planning, None, &lifecycle::FoundationGuards)
+            .transition(
+                "t",
+                &owner,
+                "plan",
+                TaskState::Planning,
+                None,
+                &lifecycle::FoundationGuards,
+            )
             .unwrap();
         store.write(|db| {
             let q = lifecycle::skill_proposals::request(
@@ -737,7 +744,8 @@ pub struct Binding {
 }
 /// The words the owner's client appends to an irreversible option's label to confirm it.
 /// The answer is refused without them, so no client can discard by a stray click.
-pub const DESTRUCTIVE_CONFIRMATION: &str = "Confirmed: permanently delete this worktree and its changes.";
+pub const DESTRUCTIVE_CONFIRMATION: &str =
+    "Confirmed: permanently delete this worktree and its changes.";
 
 /// The answer recorded for an irreversible option: its label, only when the typed
 /// answer is exactly the label followed by the confirmation.
@@ -755,10 +763,22 @@ mod destructive_confirmation_tests {
     #[test]
     fn an_irreversible_option_needs_the_exact_confirmation() {
         let label = "Discard the worktree and its changes";
-        for typed in [label.to_owned(), format!("{label}\n\nyes"), format!("{label}\n\n{DESTRUCTIVE_CONFIRMATION} "), String::new()] {
-            assert_eq!(confirmed_destructive(&typed, label).unwrap_err().code(), "destructive_confirmation_required");
+        for typed in [
+            label.to_owned(),
+            format!("{label}\n\nyes"),
+            format!("{label}\n\n{DESTRUCTIVE_CONFIRMATION} "),
+            String::new(),
+        ] {
+            assert_eq!(
+                confirmed_destructive(&typed, label).unwrap_err().code(),
+                "destructive_confirmation_required"
+            );
         }
-        assert_eq!(confirmed_destructive(&format!("{label}\n\n{DESTRUCTIVE_CONFIRMATION}"), label).unwrap(), label);
+        assert_eq!(
+            confirmed_destructive(&format!("{label}\n\n{DESTRUCTIVE_CONFIRMATION}"), label)
+                .unwrap(),
+            label
+        );
     }
 }
 
@@ -2276,7 +2296,9 @@ pub(crate) fn history_decision_view(
     };
     let b = match read_binding(db, root, project, actor, &execution) {
         Ok(b) if b.draft == draft => b,
-        Ok(_) | Err(CoreError::Refused("native_execution_binding_invalid")) => return Ok((None, Vec::new())),
+        Ok(_) | Err(CoreError::Refused("native_execution_binding_invalid")) => {
+            return Ok((None, Vec::new()))
+        }
         Err(error) => return Err(error),
     };
     let (items, revision) = conversation_decisions(db, root, project, actor, &execution, &b)?;

@@ -64,7 +64,14 @@ fn dry_run_counts_by_state_and_changes_nothing() {
     assert_eq!(report.by_state["EXECUTING"], 1);
     assert_eq!(report.bound_untouched, 1);
     assert_eq!(report.deleted, 0);
-    for id in ["gone-done", "gone-paused", "gone-executing", "live", "recent", "bound"] {
+    for id in [
+        "gone-done",
+        "gone-paused",
+        "gone-executing",
+        "live",
+        "recent",
+        "bound",
+    ] {
         assert!(exists(&s, id), "{id}");
     }
 }
@@ -82,7 +89,13 @@ fn deletes_unbound_tasks_with_dependents_and_keeps_bound_live_and_recent() {
     }
     let mut kept: Vec<_> = report.retained.clone();
     kept.sort();
-    assert_eq!(kept, vec![("live".into(), "live_process".into()), ("recent".into(), "recently_active".into())]);
+    assert_eq!(
+        kept,
+        vec![
+            ("live".into(), "live_process".into()),
+            ("recent".into(), "recently_active".into())
+        ]
+    );
     // A second run has nothing left to delete.
     assert_eq!(s.purge_unbound_tasks(false, 8, IDLE).unwrap().deleted, 0);
 }

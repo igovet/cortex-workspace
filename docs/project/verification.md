@@ -541,6 +541,13 @@ excerpt does not include a separate capture-overflow note. Ordinary output excer
 without priority capture remain byte-identical to their prior behavior; commands run
 outside `test-fast` retain only ordinary output. The excerpt consumer also ignores
 passing `... ok` test lines so their names cannot crowd failures out.
+A sandbox startup line (`bwrap: ...`) counts as a failure line. When a failed command
+wrote stderr but no line matched any failure mark, the diagnostics keep a fallback: the
+last eight non-empty stderr lines, each cut to 300 characters within the 4,000-character
+bound, with control characters removed, absolute paths and long token-like words masked
+and the value of secret-named `NAME=value` assignments replaced. The entry stays bound to
+the failed check's argv and exit code and to its own retained receipt, so the recovery
+packet never shows only a generic nonzero exit for a command that explained itself on stderr.
 `restart_census.rs` exercises the real validator and excerpt, including holder state,
 distinct startup/recheck stat reasons, the latest fence's holder surviving five older
 identities and overflow, the fence membership (none, empty, overflow, a later clear, and the

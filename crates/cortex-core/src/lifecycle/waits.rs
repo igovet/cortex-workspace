@@ -398,10 +398,41 @@ pub fn recommended_options(
 /// for the owner, whatever its author declared. Shared by the coordinator and
 /// worker question paths.
 const SAFETY_WORDS: &[&str] = &[
-    "sudo", "password", "credential", "secret", "token", "api key", "private key", "delet",
-    "erase", "wipe", "destroy", "force-push", "force push", "production", "deploy", "release",
-    "paid", "billing", "payment", "purchase", "consent", "permission", "authoriz", ".cortex",
-    "парол", "учётн", "учетн", "секрет", "токен", "удал", "платн", "продакш", "выкат", "согласи", "разрешени",
+    "sudo",
+    "password",
+    "credential",
+    "secret",
+    "token",
+    "api key",
+    "private key",
+    "delet",
+    "erase",
+    "wipe",
+    "destroy",
+    "force-push",
+    "force push",
+    "production",
+    "deploy",
+    "release",
+    "paid",
+    "billing",
+    "payment",
+    "purchase",
+    "consent",
+    "permission",
+    "authoriz",
+    ".cortex",
+    "парол",
+    "учётн",
+    "учетн",
+    "секрет",
+    "токен",
+    "удал",
+    "платн",
+    "продакш",
+    "выкат",
+    "согласи",
+    "разрешени",
 ];
 
 /// The option the runtime may apply for a question declared technical: its
@@ -414,7 +445,11 @@ pub(super) fn technical_choice(asked: &QuestionForm) -> Option<(usize, String)> 
         text.push_str(&description.to_lowercase());
     }
     // An option that pauses the task is the owner's own decision to wait.
-    if asked.options.iter().any(|option| option.get("after").is_some()) {
+    if asked
+        .options
+        .iter()
+        .any(|option| option.get("after").is_some())
+    {
         return None;
     }
     for option in &asked.options {
@@ -445,7 +480,10 @@ pub fn decide_worker_technical_tx(
     if forms.is_empty() || technical.len() != forms.len() || !technical.iter().all(|t| *t) {
         return Ok(None);
     }
-    let choices = forms.iter().map(technical_choice).collect::<Option<Vec<_>>>();
+    let choices = forms
+        .iter()
+        .map(technical_choice)
+        .collect::<Option<Vec<_>>>();
     let Some(choices) = choices else {
         return Ok(None);
     };

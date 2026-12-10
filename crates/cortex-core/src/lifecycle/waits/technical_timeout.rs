@@ -56,7 +56,11 @@ pub fn mark_open_tx(
     if recorded {
         return Ok(false);
     }
-    let Some(choices) = forms.iter().map(technical_choice).collect::<Option<Vec<_>>>() else {
+    let Some(choices) = forms
+        .iter()
+        .map(technical_choice)
+        .collect::<Option<Vec<_>>>()
+    else {
         return Ok(false);
     };
     // Snapshot what the owner is shown (a translated card differs from the
@@ -206,7 +210,9 @@ pub fn sweep_tx(
         };
         if now_ms < deadline {
             if outcome == Sweep::Idle {
-                outcome = Sweep::Waiting { deadline_ms: deadline };
+                outcome = Sweep::Waiting {
+                    deadline_ms: deadline,
+                };
             }
             continue;
         }
@@ -221,7 +227,15 @@ pub fn sweep_tx(
             let question = member["question_id"].as_str().unwrap_or("");
             let label = member["chosen"].as_str().unwrap_or("");
             let position = member["chosen_position"].as_u64().unwrap_or(1) as usize;
-            if !answer_selected_tx(db, task, question, label, "text", None, Some(position.saturating_sub(1)))? {
+            if !answer_selected_tx(
+                db,
+                task,
+                question,
+                label,
+                "text",
+                None,
+                Some(position.saturating_sub(1)),
+            )? {
                 return Err(CoreError::Refused("technical_timeout_not_applicable"));
             }
             event_tx(

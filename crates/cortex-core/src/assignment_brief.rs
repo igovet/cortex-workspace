@@ -570,7 +570,9 @@ pub fn predecessor_digest(db: &Connection, task: &str, node: &str) -> CoreResult
             Some(paths) => json!({"paths":paths.iter().take(DIGEST_FILES).collect::<Vec<_>>(),
                 "total":paths.len(),
                 "line_stats":"not recorded by the runtime; run git diff --stat on these paths when counts matter"}),
-            None => json!({"unavailable":"the runtime could not list this node's changes completely; use its report"}),
+            None => {
+                json!({"unavailable":"the runtime could not list this node's changes completely; use its report"})
+            }
         };
         let open: Vec<Value> = result["checks"]
             .as_array()

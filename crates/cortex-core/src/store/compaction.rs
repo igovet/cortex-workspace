@@ -165,7 +165,9 @@ impl Store {
         if deleted == 0 {
             return Ok(0);
         }
-        Ok(self.reclaim_free_pages(RECLAIM_PAGES_PER_PASS)?.pages_released)
+        Ok(self
+            .reclaim_free_pages(RECLAIM_PAGES_PER_PASS)?
+            .pages_released)
     }
 
     /// One bounded, incremental reclamation step: at most `max_pages` free pages leave the file in
@@ -175,7 +177,9 @@ impl Store {
         self.write(|tx| {
             let mode: i64 = tx.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
             let count = |name: &str| -> CoreResult<u64> {
-                Ok(tx.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0))?.max(0) as u64)
+                Ok(tx
+                    .query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, i64>(0))?
+                    .max(0) as u64)
             };
             let size = count("page_size")?;
             let before = count("freelist_count")?;

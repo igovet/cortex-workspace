@@ -197,10 +197,7 @@ fn nodes(db: &Connection, task: &str, revision: i64) -> CoreResult<Graph> {
                     .any(|d| matches!(status(d), None | Some("failed" | "cancelled")))
                 {
                     graph.dead_dependency.push(id.clone());
-                } else if dependencies
-                    .iter()
-                    .all(|d| status(d) == Some("completed"))
-                {
+                } else if dependencies.iter().all(|d| status(d) == Some("completed")) {
                     if assignment.is_some() {
                         graph.assignment_not_started.push(id.clone());
                     } else {
@@ -395,7 +392,9 @@ fn describe(reason: &str) -> &'static str {
         "running_node_without_worker" => "a step was marked running with no worker",
         "dependency_never_settles" => "a step waits on a dependency that will not finish",
         "failed_node_unhandled" => "a failed step was not handled",
-        "execution_finished_without_transition" => "all steps finished but the task did not advance",
+        "execution_finished_without_transition" => {
+            "all steps finished but the task did not advance"
+        }
         "review_without_reviewer" => "a review had no reviewer",
         "verification_without_runner" => "verification had no runner",
         "reconciliation_without_coordinator" => "reconciliation had no coordinator",

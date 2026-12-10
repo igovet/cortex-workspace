@@ -69,7 +69,11 @@ fn periodic_queries_never_scan_a_large_table() {
                     let per_task = ["runtime_tasks", "task_owners", "pending_questions"]
                         .iter()
                         .any(|t| line == &format!("SCAN {t}"));
-                    if line.starts_with("SCAN ") && !line.contains("USING") && !line.contains("CONSTANT ROW") && !per_task {
+                    if line.starts_with("SCAN ")
+                        && !line.contains("USING")
+                        && !line.contains("CONSTANT ROW")
+                        && !per_task
+                    {
                         bad.push(format!("{name}: {line}"));
                     }
                 }
