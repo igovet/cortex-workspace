@@ -32,7 +32,7 @@ export function CoordinatorModels() {
     <Show when={list()} fallback={
       <section class="set-grp" aria-labelledby="set-cm-legacy-h">
         <SetH title={<span id="set-cm-legacy-h">{workspaceCopy("coordinatorModelsNone")}</span>}><Hint text={HELP.coordinatorModels} label="coordinator models" /></SetH>
-        <div class="note-box plain"><I n="alert" s={14} /><span>{workspaceCopy("coordinatorModelsLegacy")}</span></div>
+        <p class="set-grp-lead">{workspaceCopy("coordinatorModelsLegacy")}</p>
         <div class="surface"><div class="srow"><span><span class="t">{workspaceCopy("coordinatorModelsStart")}</span><span class="d">{seed().length ? `Starts with ${seed().map(c => modelLabel(cat(), c.engine, c.model)).join(", ")}, at the categories and efforts their tiers allow now. Edit it before you save.` : "Starts an empty list: add the models the coordinator may use."}</span></span>
           <span class="ctl"><button class="btn btn-line btn-sm" aria-disabled={off() ? "true" : undefined} data-why={off()} onClick={() => { if (!off()) d.set(startCoordinatorList(v(), cat())); }}>{workspaceCopy("coordinatorModelsStart")}</button></span></div></div>
       </section>}>

@@ -89,7 +89,7 @@ export function Availability() {
   </div>;
 
   return <Shell section="availability" title="Availability" lead="Mark providers and models unlimited and set the hours each may be used, in your local 24-hour time." bar={<Bar d={d} />}>
-    <Show when={view()} fallback={<p role="status">Availability settings have not been read from this machine.</p>}>
+    <Show when={view()} fallback={<div class="surface ws-empty" role="status">Availability settings have not been read from this machine.</div>}>
       <Show when={view()?.problem} fallback={<>
         <Show when={view()!.pace.length}>
           <section class="set-grp" aria-label="Plan pace">
@@ -112,8 +112,8 @@ export function Availability() {
             </LazyDetails>
           </section>
         }</For>
-        <Show when={!view()!.providers.length}><p role="status">No enabled provider or model has been observed on this machine yet.</p></Show>
-      </>}>{problem => <p role="alert">{problem()}</p>}</Show>
+        <Show when={!view()!.providers.length}><div class="surface ws-empty" role="status">No enabled provider or model has been observed on this machine yet.</div></Show>
+      </>}>{problem => <div class="surface ws-empty" role="alert">{problem()}</div>}</Show>
     </Show>
   </Shell>;
 }

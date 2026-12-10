@@ -395,8 +395,8 @@ function ServerList(props: { tab?: string }) {
       </div>
     </Show>
     <Show when={d.scope()}><InheritedServers d={d} /></Show>
-    <SetH title={d.scope() ? workspaceCopy("mcpOwn") : "Servers"} count={d.value().length || undefined}><Hint text={HELP.mcpIntro} label="MCP servers" /></SetH>
-    <p class="set-grp-lead">Switching a server on or off is a draft change: it is written when you save.</p>
+    <Show when={d.scope()}><SetH title={workspaceCopy("mcpOwn")} count={d.value().length || undefined}><Hint text={HELP.mcpIntro} label="MCP servers" /></SetH></Show>
+    <p class="set-grp-lead">Switching a server on or off is a draft change: it is written when you save.<Show when={!d.scope()}><Hint text={HELP.mcpIntro} label="MCP servers" /></Show></p>
     <Show when={d.value().length > 0} fallback={<div class="surface ws-empty">{d.scope() ? workspaceCopy("mcpOwnNone") : "No servers. Add one to give workers extra tools."}</div>}>
       <div class="surface"><div class="gt">
         <div class="gr osrow th"><span>Server</span><span>Tools</span><span>Engines</span><span>Network</span><span>Checked</span><span>Enabled</span><span></span></div>

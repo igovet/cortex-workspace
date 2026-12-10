@@ -676,7 +676,25 @@ impl crate::Service {
                 if *shutdown.borrow() {
                     break;
                 }
-                pass(&service.owner_places().await).await;
+                // A recheck that found the access closes cards: windows read the list again.
+                if pass(&service.owner_places().await).await > 0 {
+                    let _ = service.events.send(json!({"type":"owner_state"}));
+                }
+            }
+        });
+        // An open or closed sudo prompt: windows read the prompts (and the cards) again instead of asking on a timer.
+        let service = self.clone();
+        tokio::spawn(async move {
+            let mut shutdown = service.shutdown.subscribe();
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {}
+                    _ = crate::native_askpass::changed() => {}
+                }
+                if *shutdown.borrow() {
+                    break;
+                }
+                let _ = service.events.send(json!({"type":"owner_state"}));
             }
         });
     }

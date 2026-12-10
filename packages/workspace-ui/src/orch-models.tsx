@@ -121,8 +121,8 @@ export function Models() {
     <SourceStrips />
     <section class="set-grp" aria-labelledby="set-lists-h">
       <SetH title={<span id="set-lists-h">Model lists</span>}><Hint text={HELP.modelLists} label="model lists" /></SetH>
-      <Rec>After an engine update, refresh to see new models.</Rec>
-      <Show when={connections().length > 0} fallback={<div class="surface ws-empty">No connection is registered. Add one under <A class="lnk" to={sectionTo(m().id, "connections")}>Connections</A>.</div>}>
+      <Rec label="Tip">After an engine update, refresh to see new models.</Rec>
+      <Show when={connections().length > 0} fallback={<div class="surface ws-empty"><span>No connection is registered. Add one under <A class="lnk" to={sectionTo(m().id, "connections")}>Connections</A>.</span></div>}>
         <div class="surface"><For each={connections()}>{x => {
           const c = () => cat()[CONNECTION_ENGINE[x.engine]];
           return <Srow t={`${ENGINES.find(e => e.id === CONNECTION_ENGINE[x.engine])?.label ?? x.engine} · ${x.label}`} d={c()?.failed ? "List could not be read; the previous one is kept." : c()?.observedAt ? `Observed ${clock(c()!.observedAt)}, ${c()!.models.length} model${c()!.models.length === 1 ? "" : "s"} listed.` : "Not read yet."}>
@@ -209,15 +209,17 @@ export function EnginesModels() {
       const own = () => m().connections.filter(x => CONNECTION_ENGINE[x.engine] === e.id);
       const rows = () => c().models.filter(x => rules().enabled.includes(x.id));
       const hasConnection = () => own().length > 0;
+      /** Without a connection a switch only records a wish: it shows neutral and says why. */
+      const noLink = () => hasConnection() ? undefined : `${e.label} has no connection. Add one under Connections.`;
       return <section class="set-grp" aria-labelledby={`set-em-${slug(e.id)}`}>
         <SetH title={<span id={`set-em-${slug(e.id)}`}>{e.label}<Show when={e.id === "opencode"}><span class="faint ws-w400"> optional engine</span></Show></span>} />
         <div class="surface">
           <Srow t="Now" d={`${SETUP_WORDS[m().config.setup[e.id].status]}${own().length ? `. ${own().map(x => `${x.label}, ${STATE_WORDS[x.state] ?? "unavailable"}`).join("; ")}` : ". No connection."}`} />
           <Srow t={`Use ${e.label}`} d={used() ? "Its models can be chosen and routed." : `Off: every ${e.label} model is hidden from the selector, refused when chosen or pinned, and never routed. Connections and logins stay.`} r="On for every engine you pay for.">
-            <Sw label={`Use ${e.label}`} checked={used()} disabled={off()} onChange={on => d.set(setEngineUse(v(), e.id, on))} />
+            <Sw label={`Use ${e.label}`} checked={used()} disabled={off() ?? noLink()} onChange={on => d.set(setEngineUse(v(), e.id, on))} />
           </Srow>
           <Srow t={`Automatic routing may use ${e.label}`} d={auto() ? "Workers may be routed to its models automatically." : "Its models stay selectable by hand; automatic routing, fallback and pins skip it."} r="On, so workers can use both plans.">
-            <Sw label={`Automatic routing may use ${e.label}`} checked={auto()} disabled={off() ?? (last() ? "At least one engine must stay available to automatic routing" : undefined)} onChange={on => d.set(setProvider(v(), e.id, on))} />
+            <Sw label={`Automatic routing may use ${e.label}`} checked={auto()} disabled={off() ?? noLink() ?? (last() ? "At least one engine must stay available to automatic routing" : undefined)} onChange={on => d.set(setProvider(v(), e.id, on))} />
             <Err problems={d.problems()} path="providers" />
           </Srow>
         </div>

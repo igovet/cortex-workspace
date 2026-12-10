@@ -1,14 +1,17 @@
 import { createEffect, createMemo, createRoot, createSignal, For, onCleanup, Show, untrack } from "solid-js";
 import type { OwnerAction } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
+import { createPushedRead } from "./freshness";
 import { I } from "./kit";
 import { ActionBar } from "./layout";
 import { notificationKinds } from "./notifications";
 import { queueTerminalCommand } from "./terminal-command";
 import "./owner-actions.css";
 
-/** How often the machine's open owner actions are read again. An action waits until the owner acts, so this is quick enough. */
-export const OWNER_ACTIONS_POLL_MS = 5000;
+/** Safety-net read of the machine's open owner actions. The machine tells the window when they change; this only covers a lost event. */
+export const OWNER_ACTIONS_POLL_MS = 30_000;
+/** How often they are read when the machine cannot push (an older port). An action waits until the owner acts, so this is quick enough. */
+export const OWNER_ACTIONS_POLL_QUICK_MS = 5000;
 /** How long a card the owner settled stays closed against reads that still list it. */
 export const OWNER_ACTION_SETTLED_HOLD_MS = 60_000;
 /** Where this app keeps the actions it has already announced, so a relaunch does not announce them again. */
@@ -38,24 +41,17 @@ function createOwnerActions(): OwnerActionsFeed {
   const ws = useWs();
   const [actions, setActions] = createSignal<OwnerAction[]>([]);
   const [phoneTokens, setPhoneTokens] = createSignal(true);
-  let reading = false;
   // Cards the owner just settled. A read that began before the settling (or a late delivery of the same list) still lists
   // them; they stay closed until the service stops listing them, or for a bounded time.
   const settledAt = new Map<string, number>();
-  const read = () => {
-    if (reading || ws.store.connection().state !== "connected") return;
-    reading = true;
-    void ws.store.ownerActions().then(next => {
-      if (next) {
-        const listed = new Set(next.actions.map(keyOf)), now = Date.now();
-        for (const [key, at] of settledAt) if (!listed.has(key) || now - at > OWNER_ACTION_SETTLED_HOLD_MS) settledAt.delete(key);
-        setActions(next.actions.filter(a => !settledAt.has(keyOf(a)))); setPhoneTokens(next.phoneTokens);
-      } else setActions([]);
-    }, () => {}).finally(() => { reading = false; });
-  };
-  read();
-  const timer = setInterval(read, OWNER_ACTIONS_POLL_MS);
-  onCleanup(() => clearInterval(timer));
+  const read = createPushedRead(async () => {
+    const next = await ws.store.ownerActions();
+    if (next) {
+      const listed = new Set(next.actions.map(keyOf)), now = Date.now();
+      for (const [key, at] of settledAt) if (!listed.has(key) || now - at > OWNER_ACTION_SETTLED_HOLD_MS) settledAt.delete(key);
+      setActions(next.actions.filter(a => !settledAt.has(keyOf(a)))); setPhoneTokens(next.phoneTokens);
+    } else setActions([]);
+  }, ws.store.watchOwnerActions, { slow: OWNER_ACTIONS_POLL_MS, quick: OWNER_ACTIONS_POLL_QUICK_MS, connected: () => ws.store.connection().state === "connected" });
   const closed = (key: string) => { settledAt.set(key, Date.now()); setActions(list => list.filter(x => keyOf(x) !== key)); read(); };
   return { actions, phoneTokens, read, closed };
 }

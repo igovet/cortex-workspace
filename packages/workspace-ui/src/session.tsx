@@ -1140,10 +1140,13 @@ export function Conversation(props: {
   const timers: ReturnType<typeof setTimeout>[] = [];
   const watchBoundary = (state: Accessor<string | undefined>, key: () => string, asked: () => string, forget: () => void, check: () => void, read: () => void, near: () => boolean) => {
     let tried = 0, lastKey = "", timer: ReturnType<typeof setTimeout> | undefined;
+    // A timer that fired or was replaced leaves `timers`, so it holds only the ones still pending.
+    const drop = (t: ReturnType<typeof setTimeout> | undefined) => { clearTimeout(t); const at = t === undefined ? -1 : timers.indexOf(t); if (at >= 0) timers.splice(at, 1); };
     const arm = (now: string, here: string) => {
-      clearTimeout(timer);
+      drop(timer);
       if (tried >= (now === "failed" ? RETRY_MOST : RETRY_IDLE)) return;
       timer = setTimeout(() => {
+        drop(fired);
         if (disposed || !visibleScreen() || props.hidden || state() !== now || key() !== here) return;
         // Whatever was asked at this boundary is over: it may be asked for again.
         if (now === "available" && asked() === here) forget();
@@ -1153,11 +1156,12 @@ export function Conversation(props: {
         // Nothing may change when the ask is ignored: the next pause is set from here, not from a change.
         arm(now, here);
       }, Math.min(RETRY_MS * 2 ** tried, RETRY_CAP));
+      const fired = timer;
       timers.push(timer);
     };
     createEffect(() => {
       const now = state(), here = key();
-      clearTimeout(timer);
+      drop(timer);
       if (now === undefined) { tried = 0; lastKey = ""; return; }
       if (here !== lastKey) { tried = 0; lastKey = here; }
       if (now !== "loading") arm(now, here);

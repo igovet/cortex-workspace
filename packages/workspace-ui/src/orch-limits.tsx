@@ -2,10 +2,11 @@ import { createMemo, For, Show } from "solid-js";
 import { allRoutes, ceilingProblems, ceilingState, effectiveCeiling, ENGINES, FAILURE_CLASSES, HARD_DENIALS, SURFACE_LABELS, type Ceiling, type CeilingFieldState, type UserDefaults } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { I, Keyed } from "./kit";
+import { projectsOn } from "./selectors";
 import { share } from "./stable";
 import { HELP } from "./orch-help";
 import { Bar, Shell, useProjectName, useReadOnly } from "./orch-shared";
-import { Adv, Chk, Err, Hint, Lock, NumField, Rec, SetH, Srow, Sw } from "./settings-kit";
+import { Adv, Chk, Err, Hint, Lock, NumField, Pick, Rec, SetH, Srow, Sw } from "./settings-kit";
 import { useDraft, type Draft } from "./settings-state";
 
 const recipients = () => [...new Set(ENGINES.map(e => e.recipient))].map(id => ({ id, label: id }));
@@ -128,7 +129,9 @@ export function ProjectCeiling() {
   return <Show when={ws.settings.scope()} keyed fallback={
     <Shell section="ceiling" title="Project ceiling" lead={LEAD}>
       <Rec>{RECOMMEND}</Rec>
-      <div class="surface ws-empty" role="status">{none() ? "This machine has no projects." : "Choose a project in the bar above to read or set its ceiling."}</div>
+      <Show when={!none()} fallback={<div class="surface ws-empty" role="status">This machine has no projects.</div>}>
+        <div class="surface"><Srow t="Project" d="A ceiling belongs to one project, so pick the project whose ceiling you want to read or set. The machine's own limits are under Defaults."><Pick id="m-ceiling-project" label="Project" width="220px" value="" empty="Choose a project" options={projectsOn(ws.store.index(), ws.machine().id).map(p => ({ id: p.project.id, label: p.project.name }))} onPick={id => ws.settings.setScope(id || null)} /></Srow></div>
+      </Show>
     </Shell>
   }>{id => <ProjectLimits projectId={id} />}</Show>;
 }

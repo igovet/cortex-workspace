@@ -189,6 +189,8 @@ export interface WorkspacePort {
    */
   sudoPrompts?: {
     list(): Promise<import("./sudo").SudoPrompts | null>;
+    /** Tells when a prompt opened or closed, so `list` is read then and not on a short timer. Absent where the port cannot be told. */
+    watch?(listener: () => void): () => void;
     answer(promptId: string, password: string): Promise<void>;
     cancel(promptId: string): Promise<void>;
   };
@@ -198,6 +200,8 @@ export interface WorkspacePort {
    */
   ownerActions?: {
     list(): Promise<import("./owner-actions").OwnerActions | null>;
+    /** Tells when the open actions may have changed, so `list` is read then and not on a short timer. Absent where the port cannot be told. */
+    watch?(listener: () => void): () => void;
     act(projectId: string, actionId: string, action: import("./owner-actions").OwnerActionVerb): Promise<import("./owner-actions").OwnerActionReply>;
     token(projectId: string, actionId: string, token: string): Promise<import("./owner-actions").OwnerActionReply>;
     /** Opens a machine MCP sign-in in the computer's browser (desktop only; absent elsewhere). */

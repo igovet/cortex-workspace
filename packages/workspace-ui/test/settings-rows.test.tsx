@@ -40,4 +40,7 @@ it("a switch that is off for a reason leaves its control column and reads under 
   expect(sw.getAttribute("data-why")).toBe("Needs the native app.");
   expect(document.querySelector(".srow > span:first-child .l-reason")?.textContent).toBe("Needs the native app.");
   expect(document.querySelector(".srow > .ctl .l-reason")).toBeNull();
+  expect(document.querySelector(".ws-why")).toBeNull();
+  expect(document.body.textContent?.split("Needs the native app.").length).toBe(2);
+  expect(sw.closest(".ctl")).not.toBeNull();
 });

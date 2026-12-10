@@ -813,6 +813,8 @@ pub fn incoming(message: &Value) -> Result<Incoming, Refused> {
         }
         // Remote access changed (pairing, a device, the relay): an open remote access page rereads it, and nothing else.
         Some("remote_state") => Ok(Incoming::Forward(json!({"type":"remote_state"}))),
+        // A sudo prompt opened or closed, or an owner action was settled by the service: windows read those lists again.
+        Some("owner_state") => Ok(Incoming::Forward(json!({"type":"owner_state"}))),
         // One project gained or lost its runtime, or settled a merge: the window rereads that project, not every project.
         // One it cannot name is still a change: the whole window rereads, as before, and the subscription stays up.
         Some("project_state") => Ok(Incoming::Forward(match project_named(event) {
@@ -1643,6 +1645,10 @@ mod tests {
         assert_eq!(
             forwarded(serde_json::json!({"type":"remote_state"})),
             serde_json::json!({"type":"remote_state"})
+        );
+        assert_eq!(
+            forwarded(serde_json::json!({"type":"owner_state"})),
+            serde_json::json!({"type":"owner_state"})
         );
         assert_eq!(
             forwarded(serde_json::json!({"type":"project_state","projectId":"p"})),

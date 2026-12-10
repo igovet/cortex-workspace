@@ -28,6 +28,14 @@ export function QrCode(props: { rows: string[]; label: string }) {
   </svg>;
 }
 
+/** Words for the codes a machine answers with, so a banner never shows a raw code. Anything else readable passes through. */
+const REMOTE_WORDS: Record<string, string> = {
+  web_dev_operation_refused: "Remote access is not available here. Use the installed desktop app.",
+  remote_operation_refused: "Remote access is turned off on this computer.",
+  unsupported: "This machine cannot do this.",
+  unavailable: "Remote access is unavailable on this machine.",
+};
+export const remoteWords = (text: string) => /^[a-z][a-z0-9_]*$/.test(text) ? REMOTE_WORDS[text] ?? "The machine could not complete this request. Try again." : text;
 const left = (ms: number) => { const s = Math.max(0, Math.ceil(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 /** The address a relay override must have. The machine checks it again; this only spares a round trip for an obvious slip. */
 export function relayProblem(text: string): string | null {
@@ -56,7 +64,7 @@ export function RemoteAccessBody() {
   const [relayIssue, setRelayIssue] = createSignal<string | null>(null);
   const offered = () => ws.can(FEATURES.remoteAccess);
   const connected = () => ws.store.connection().state === "connected";
-  const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+  const message = (error: unknown) => remoteWords(error instanceof Error ? error.message : String(error));
 
   let reading = 0;
   const read = () => {
@@ -98,7 +106,7 @@ export function RemoteAccessBody() {
 
   return <Show when={connected()} fallback={<div class="note-box plain" role="status">{ws.t("disconnected")}</div>}>
     <Show when={offered()} fallback={<div class="note-box plain" role="status">Remote access is not available in this build.</div>}>
-      <Show when={problem()}>{why => <div class="note-box" role="alert"><I n="alert" s={14} class="st-warn" /><span>{why()}</span><button class="btn btn-line btn-sm" onClick={() => void read()}>Try again</button></div>}</Show>
+      <Show when={problem()}>{why => <div class="note-box" role="alert"><I n="alert" s={14} class="st-warn" /><span>{why()}</span><span class="ws-push"></span><button class="btn btn-line btn-sm" onClick={() => void read()}>Try again</button></div>}</Show>
       <Show when={status()} fallback={<Show when={!problem()}><LoadingStrip label="Reading remote access…" /></Show>}>{s => <>
         <Show when={s().available} fallback={<div class="note-box plain" role="status"><I n="alert" s={14} class="faint" /><span>Remote access is unavailable on this machine.{s().reason ? ` ${s().reason}` : ""}</span></div>}>
           <div class="surface">

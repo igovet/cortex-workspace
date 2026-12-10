@@ -59,7 +59,7 @@
   color: var(--fg);
   text-transform: none;
 }
-.set-wrap .set-h .l-sect { min-height: var(--section-h); height: auto; }
+.set-wrap .set-h .l-sect { min-height: var(--section-h); height: auto; padding-inline-end: 8px; }
 .set-wrap .set-h :is(.l-sect-t, .l-whole), .set-wrap .srow > :first-child {
   white-space: normal;
   overflow-wrap: anywhere;

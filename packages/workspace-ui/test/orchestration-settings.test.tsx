@@ -317,7 +317,7 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
 
   it("Project ceiling: says what to do with no project chosen, then edits that project's ceiling", async () => {
     await open(`${M}/orchestration/ceiling`);
-    expect(document.body.textContent).toContain("Choose a project in the bar above to read or set its ceiling.");
+    expect(document.body.textContent).toContain("A ceiling belongs to one project");
     expect($(".savebar")).toBeNull();
     all("#m-scope-project .mi").find(b => b.textContent?.includes("Cedar"))!.click();
     await settled();
