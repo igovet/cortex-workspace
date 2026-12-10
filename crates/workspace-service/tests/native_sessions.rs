@@ -4672,7 +4672,13 @@ async fn desktop_permission_decisions() {
         .unwrap();
         item
     };
-    let (turn, item) = tokio::join!(d.prompt(&text), owner);
+    // The owner denied notes.txt, which is final; this is another request.
+    let paused = outside.0.join("paused.txt");
+    let paused_request = json!({"toolCall":{"toolCallId":"toolu_read","title":"Read","kind":"read","rawInput":{"file_path":paused},
+        "locations":[{"path":paused}]},"options":[{"optionId":"allow-once","name":"Yes","kind":"allow_once"},
+        {"optionId":"reject","name":"No","kind":"reject_once"}]});
+    let paused_text = format!("permission-request:{paused_request}");
+    let (turn, item) = tokio::join!(d.prompt(&paused_text), owner);
     let _ = turn;
     let withdrawn = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -5379,8 +5385,8 @@ async fn owner_cards_stay_pending_and_record_the_owner() {
         )
         .await
         .unwrap();
-    let host = outside.0.join("notes.txt");
-    let request = json!({"toolCall":{"toolCallId":"toolu_read","title":"Read","kind":"read","rawInput":{"file_path":host},
+    // A denied request is final, so each answer concerns its own file.
+    let request_for = |host: &PathBuf| json!({"toolCall":{"toolCallId":"toolu_read","title":"Read","kind":"read","rawInput":{"file_path":host},
         "locations":[{"path":host}]},"options":[{"optionId":"allow-once","name":"Yes","kind":"allow_once"},
         {"optionId":"allow-always","name":"Always","kind":"allow_always"},{"optionId":"reject","name":"No","kind":"reject_once"}]});
     let decided = |s: &Store| {
@@ -5396,6 +5402,8 @@ async fn owner_cards_stay_pending_and_record_the_owner() {
     .into_iter()
     .enumerate()
     {
+        let host = outside.0.join(format!("notes{n}.txt"));
+        let request = request_for(&host);
         let text = format!("permission-request:{request}");
         let prompt = d.prompt(&text);
         let owner_side = async {
@@ -5439,6 +5447,39 @@ async fn owner_cards_stay_pending_and_record_the_owner() {
             "{choice}"
         );
     }
+    // The owner denied notes1.txt: the same request asked again is refused without a
+    // new card and recorded; a different request still raises its own card.
+    let cards = owner.cards.lock().unwrap().len();
+    let denied_again = request_for(&outside.0.join("notes1.txt"));
+    let turn = d.prompt(&format!("permission-request:{denied_again}")).await.unwrap();
+    assert_eq!(turn.stop_reason, "end_turn");
+    assert_eq!(owner.cards.lock().unwrap().len(), cards, "a denied request raised a new card");
+    let auto: Value = serde_json::from_str(&s.read(|db| Ok(db.query_row(
+        "SELECT payload_json FROM runtime_events WHERE type='NATIVE_PERMISSION_AUTO_DENIED' ORDER BY id DESC LIMIT 1",
+        [], |r| r.get::<_, String>(0))?)).unwrap()).unwrap();
+    assert_eq!(auto["reason"], "repeated_after_owner_deny");
+    let last: Value = serde_json::from_str(&s.read(|db| Ok(db.query_row(
+        "SELECT payload_json FROM runtime_events WHERE type='NATIVE_PERMISSION_DECIDED' ORDER BY id DESC LIMIT 1",
+        [], |r| r.get::<_, String>(0))?)).unwrap()).unwrap();
+    assert_eq!(
+        (last["outcome"]["optionId"].as_str(), last["decider"].as_str()),
+        (Some("reject"), Some("runtime"))
+    );
+    let other = request_for(&outside.0.join("other.txt"));
+    let other_text = format!("permission-request:{other}");
+    let prompt = d.prompt(&other_text);
+    let owner_side = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while owner.cards.lock().unwrap().len() <= cards {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a different request raised no card");
+        answer.send("reject".to_owned()).await.unwrap();
+    };
+    let (turn, ()) = tokio::join!(prompt, owner_side);
+    assert_eq!(turn.unwrap().stop_reason, "end_turn");
     d.shutdown().await.unwrap();
     drop(s);
     close(h).await;
