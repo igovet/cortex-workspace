@@ -1,9 +1,13 @@
-import { createUniqueId, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, createUniqueId, on, onCleanup, Show, untrack, type JSX } from "solid-js";
 import { I, Pop } from "./kit";
 import "./composer-status.css";
 
 /** What the capsule's dot says: a working run pulses; waiting, answered and paused are still; an error is red. */
 export type StatusTone = "working" | "waiting" | "answered" | "paused" | "external" | "error" | "idle";
+
+/** Tones a resource gate can flip between within seconds; a change among them waits until it holds. */
+const FLAPPY = new Set<StatusTone>(["working", "waiting", "external"]);
+const STEADY_MS = 2000;
 
 const ACRONYMS = /\b(api|ci|pr|ui|url|sql|cli|mcp|gpu|cpu|acp|ssh|http|https|json|yaml|html|css|todo)\b/g;
 /**
@@ -42,23 +46,34 @@ export type ComposerStatusProps = {
 
 /**
  * The one status line above every chat input: a detached capsule with a dot, who, what and how long, and the plan and
- * team counters on the right. The words crossfade when the state changes; the dot pulses only while something works.
+ * team counters on the right. The dot pulses only while something works. A run that flips between working and waiting
+ * (a resource gate letting it go and holding it again) shows the new state only once it has held for `STEADY_MS`, so
+ * the capsule never flickers between green and amber.
  */
 export function ComposerStatus(props: ComposerStatusProps) {
   const popId = createUniqueId();
+  const now = () => ({ tone: props.tone, who: props.who, what: props.what });
+  const [shown, setShown] = createSignal(untrack(now));
+  let hold: ReturnType<typeof setTimeout> | undefined;
+  createEffect(on(now, next => {
+    clearTimeout(hold);
+    const prev = untrack(shown);
+    if (FLAPPY.has(prev.tone) && FLAPPY.has(next.tone) && prev.tone !== next.tone) hold = setTimeout(() => setShown(now()), STEADY_MS);
+    else setShown(next);
+  }, { defer: true }));
+  onCleanup(() => clearTimeout(hold));
   const objective = () => props.objective ? sentenceCase(props.objective) : undefined;
   const lead = () => <>
-    <Show when={props.tone === "paused"} fallback={<span class="mc-status-dot" data-tone={props.tone} aria-hidden="true" />}><I n="pause" s={14} class="mc-status-pause" /></Show>
-    {/* Remounted on a change of words, so the new ones fade in. */}
-    <Show when={`${props.who}\u0000${props.what}`} keyed>{_key => <span class="mc-status-words" data-tooltip-cut="">
-      <span class="mc-status-who">{props.who}</span><span class="mc-status-sep" aria-hidden="true"> · </span><span class="mc-status-what">{props.what}</span>
-    </span>}</Show>
+    <Show when={shown().tone === "paused"} fallback={<span class="mc-status-dot" data-tone={shown().tone} aria-hidden="true" />}><I n="pause" s={14} class="mc-status-pause" /></Show>
+    <span class="mc-status-words" data-tooltip-cut="">
+      <span class="mc-status-who">{shown().who}</span><span class="mc-status-sep" aria-hidden="true"> · </span><span class="mc-status-what">{shown().what}</span>
+    </span>
     <Show when={props.time}><span class="mc-status-time tnum">{props.time}</span></Show>
   </>;
   const sheet = () => !!props.phone && !!objective();
-  return <div class={`mc-status${props.class ? ` ${props.class}` : ""}`} data-tone={props.tone}><div class="mc-status-pill" role="group" aria-label={props.label ?? "Status"}>
+  return <div class={`mc-status${props.class ? ` ${props.class}` : ""}`} data-tone={shown().tone}><div class="mc-status-pill" role="group" aria-label={props.label ?? "Status"}>
     <Show when={props.onLead || sheet()} fallback={<div class="mc-status-lead" role="status" tabindex={objective() ? 0 : undefined} data-tooltip={objective()}>{lead()}</div>}>
-      <button type="button" class="mc-status-lead" aria-label={props.leadLabel ?? `${props.who}, ${props.what}`} data-tooltip={sheet() ? undefined : objective()}
+      <button type="button" class="mc-status-lead" aria-label={props.leadLabel ?? `${shown().who}, ${shown().what}`} data-tooltip={sheet() ? undefined : objective()}
         popovertarget={sheet() ? popId : undefined} aria-haspopup={sheet() ? "dialog" : undefined}
         onClick={e => { if (!sheet()) props.onLead?.(e.currentTarget); }}>{lead()}</button>
     </Show>

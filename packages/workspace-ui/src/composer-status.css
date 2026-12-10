@@ -45,9 +45,7 @@ button.mc-status-lead:hover { color: var(--fg); }
 
 @media (prefers-reduced-motion: no-preference) {
   .mc-status-dot[data-tone="working"] { animation: ws-pulse .9s ease-in-out infinite alternate; }
-  .mc-status-words { animation: mc-status-in var(--motion-base) var(--ease-out); }
 }
-@keyframes mc-status-in { from { opacity: 0; } to { opacity: 1; } }
 .mc-status-dot { transition: background-color var(--motion-base) var(--ease-out); }
 
 /* A narrow capsule gives up its elapsed time first, then the state words' lead. */

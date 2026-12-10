@@ -39,13 +39,31 @@ describe("composer status capsule", () => {
     (lead as HTMLButtonElement).click();
     expect(go).toHaveBeenCalledOnce();
   });
-  it("re-renders its words when the state changes", () => {
+  it("updates its words in place when the state changes", () => {
     const [what, setWhat] = createSignal("working");
     const h = mount(() => <ComposerStatus tone="working" who="Coordinator" what={what()} />);
     const before = h.querySelector(".mc-status-words");
     setWhat("paused");
     expect(h.querySelector(".mc-status-what")?.textContent).toBe("paused");
-    expect(h.querySelector(".mc-status-words")).not.toBe(before);
+    expect(h.querySelector(".mc-status-words")).toBe(before);
+  });
+
+  it("shows a working/waiting flip only once it holds, so the capsule never flickers", () => {
+    vi.useFakeTimers();
+    try {
+      const [tone, setTone] = createSignal<"working" | "waiting" | "error">("working");
+      const h = mount(() => <ComposerStatus tone={tone()} who="Builder" what={tone() === "waiting" ? "waiting for memory" : "working"} />);
+      const dot = () => h.querySelector(".mc-status-dot")?.getAttribute("data-tone");
+      setTone("waiting"); vi.advanceTimersByTime(500); setTone("working"); vi.advanceTimersByTime(3000);
+      expect(dot()).toBe("working");
+      setTone("waiting"); vi.advanceTimersByTime(1000);
+      expect(dot()).toBe("working");
+      vi.advanceTimersByTime(1500);
+      expect(dot()).toBe("waiting");
+      expect(h.querySelector(".mc-status-what")?.textContent).toBe("waiting for memory");
+      setTone("error");
+      expect(dot()).toBe("error");
+    } finally { vi.useRealTimers(); }
   });
 });
 
