@@ -56,7 +56,9 @@ html[data-shell="phone"] .task-row { height: 48px; }
 
 /* ---------- Elevation ---------- */
 html:not([data-shell="phone"]) [popover]:not(.ws-tooltip) { box-shadow: var(--elev-2); }
-html:not([data-shell="phone"]) dialog.dlg { box-shadow: var(--elev-3); border-radius: var(--r-dialog); }
+/* No blurred drop shadow: software-drawn WebKitGTK blurs it again on every repaint of the dialog, and scrolling a report in a 3200x1900
+   window painted one frame in three seconds (test/big-feed.mjs, `report`). The dialog's border and the scrim set it apart. */
+html:not([data-shell="phone"]) dialog.dlg { border-radius: var(--r-dialog); }
 .ws-tooltip[popover] { box-shadow: var(--elev-1); border: 1px solid var(--line-strong); }
 .composer { box-shadow: var(--elev-1); transition: border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-base) var(--ease-out); }
 .task-conversation .composer, .composer.mc.mc-chat { box-shadow: var(--elev-1); }

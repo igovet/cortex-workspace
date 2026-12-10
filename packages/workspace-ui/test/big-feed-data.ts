@@ -8,7 +8,20 @@ import type { Worker } from "@cortex/workspace-domain";
 import { STEP_PREFIX } from "../src/tool-names";
 import { capabilitiesWire, scriptedTransport, wireTask } from "./support";
 
-export type BigOptions = { turns?: number; toolsPerTurn?: number; workers?: number; workerNotes?: number; seed?: number };
+/** A worker's report as the real ones read: headings, bullets full of code spans and links, a wide table, a fenced block. */
+export function reportMarkdown(characters: number): string {
+  const out: string[] = ["# Native worker report", "", "Summary of the work with `code spans`, [links](https://example.com/a) and **emphasis**.", ""];
+  for (let i = 0; out.join("\n").length < characters; i++) {
+    out.push(`## Section ${i}`, "",
+      ...Array.from({ length: 6 }, (_, k) => `- \`src/module${i}/file${k}.ts\` calls \`runStep(${k})\` and [records](https://example.com/${i}/${k}) \`status=${k}\` with \`retry\` and \`limit\``), "",
+      "| Check | Command | Result | Notes | Duration | Owner | Retries | Artifact | Log |", "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+      ...Array.from({ length: 4 }, (_, k) => `| check ${k} | \`cargo test -p crate${k} --locked --offline\` | passed | no notes recorded for this run | ${k}.2 s | worker-${k} | 0 | target/debug/artifact-${i}-${k}.json | logs/section-${i}/check-${k}.log |`), "",
+      "```ts", `export function section${i}(input: string) {`, "  return input.split(\",\").map(p => p.trim());", "}", "```", "");
+  }
+  return out.join("\n");
+}
+
+export type BigOptions = { reportSize?: number; turns?: number; toolsPerTurn?: number; workers?: number; workerNotes?: number; seed?: number };
 
 const TOOLS: [string, string, string][] = [
   ["Read", "read", "src/components/Panel.tsx"], ["Search", "search", "useMemo"], ["Edit", "edit", "src/store/update.ts"], ["Run command", "execute", "npm test -- --run"],
@@ -31,6 +44,7 @@ export function reply(i: number, rnd: () => number): string {
 }
 
 export function bigService(options: BigOptions = {}) {
+  let { reportSize = 5000 } = options;
   const { turns = 130, toolsPerTurn = 8, workers = 165, workerNotes = 400, seed = 7 } = options;
   const rnd = random(seed);
   const rows: Record<string, unknown>[] = [];
@@ -44,7 +58,7 @@ export function bigService(options: BigOptions = {}) {
   };
   const turn = (i: number) => {
     if (i % 20 === 0) add("user", `Please continue with part ${i} of the plan.`);
-    const reply0 = reply(i, rnd);
+    const reply0 = reply(i, rnd) + (i === turns - 1 ? " Details are in r_0123456789ab and, longer, in r_0123456789cd." : i % 13 === 0 ? " Details are in r_0123456789ab." : "");
     add("assistant", reply0, null, { replyTurn: (i + 1).toString(16).padStart(24, "0") });
     for (let t = 0; t < toolsPerTurn; t++) {
       const id = call++;
@@ -110,7 +124,7 @@ export function bigService(options: BigOptions = {}) {
   const s = scriptedTransport({
     "service.capabilities": () => ({ methods: ["native.query", "native.board", "machine.call"], machine: true }),
     "projects.list": () => [{ projectId: "p", displayName: "Project", canonicalRoot: "/p", activation: {} }],
-    "capabilities.get": () => capabilitiesWire(["capabilities.get", "project.snapshot", "tasks.create", "tasks.start", "decisions.list", "decisions.answer", "history.page"], 11),
+    "capabilities.get": () => capabilitiesWire(["capabilities.get", "project.snapshot", "tasks.create", "tasks.start", "decisions.list", "decisions.answer", "history.page", "reports.read"], 11),
     "native.board": () => envelope({ type: "board", value: { items: [task()], nextCursor: null, highWatermark: String(high) } }),
     "native.query": raw => {
       const { operation, payload } = raw as { operation: string; payload: { cursor: string | null; limit: number; sequence?: string } };
@@ -129,6 +143,13 @@ export function bigService(options: BigOptions = {}) {
       return reply;
     },
     "decisions.list": () => ({ items: [], nextCursor: null, highWatermark: "1" }),
+    "reports.read": raw => {
+      // Pages of at most `limit` characters, as the service reads them: a cursor is the offset of the next one.
+      const { payload } = raw as { payload?: { cursor?: string; limit?: number }; cursor?: string; limit?: number };
+      const ask = (raw as { cursor?: string; limit?: number }), cursor = payload?.cursor ?? ask.cursor, limit = payload?.limit ?? ask.limit ?? 4000;
+      const all = reportMarkdown(reportSize), from = cursor ? Number(cursor.slice(1)) : 0, to = Math.min(all.length, from + limit);
+      return { reportId: String(((raw as { payload?: { target?: string }; target?: string }).payload ?? raw as { target?: string }).target ?? "r_0123456789ab"), title: "Native worker report", sha256: "0".repeat(64), markdown: all.slice(from, to), totalCharacters: all.length, nextCursor: to < all.length ? `c${to}` : null, partial: false };
+    },
     "machine.call": raw => {
       const { op } = raw as { op: string };
       if (op === "overview") return { ok: true, result: { name: "This machine" } };
@@ -142,7 +163,7 @@ export function bigService(options: BigOptions = {}) {
   let liveTick = 0;
   const live = () => {
     const tick = liveTick++;
-    if (tick % 3 === 0) { turnNo++; add("assistant", reply(turnNo, rnd), null, { replyTurn: (turnNo + 1).toString(16).padStart(24, "0") }); }
+    if (tick % 3 === 0) { turnNo++; add("assistant", reply(turnNo, rnd) + " Details are in r_0123456789ab and, longer, in r_0123456789cd.", null, { replyTurn: (turnNo + 1).toString(16).padStart(24, "0") }); }
     const id = call++;
     add("tool", step(id, "pending"), "pending");
     add("tool", step(id, "completed", "line of output\n".repeat(30)), "completed");
@@ -151,5 +172,5 @@ export function bigService(options: BigOptions = {}) {
     s.send({ type: "native_delta", projectId: "p", batch: { generation: "g", streamKey: { scope: "project", project_id: "p" }, fromSequence: String(from), throughSequence: String(high),
       changes: [{ kind: "task", id: "task-1", baseVersion: String(base), newVersion: String(version), operation: { type: "upsert", data: { kind: "task_projection", data: task() } } }] } } as never);
   };
-  return { s, rows, live, bytes, route: `/m/${LOCAL_MACHINE_ID}/t/task-1`, team };
+  return { s, rows, live, bytes, setReport: (n: number) => { reportSize = n; }, route: `/m/${LOCAL_MACHINE_ID}/t/task-1`, team };
 }

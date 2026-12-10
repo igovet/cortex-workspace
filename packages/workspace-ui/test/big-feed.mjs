@@ -26,6 +26,6 @@ const server=createServer(async(req,res)=>{
 try {
  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
  const url="http://127.0.0.1:"+server.address().port+"/";
- const child=spawn("timeout",["--kill-after=5","900","docker","run","--rm","-i","--network","host","--user",process.getuid()+":"+process.getgid(),"-e","HOME=/tmp","-e","BIG_FEED_KNOWN="+(process.env.BIG_FEED_KNOWN??"{}"),"-v",shots+":/evidence","-v",fileURLToPath(new URL(".",import.meta.url))+":/driver:ro",(process.env.CW_RENDERED_IMAGE??"cortex-workspace-rendered:ubuntu26.04"),"node","/driver/big-feed.driver.mjs",url,label,...process.argv.slice(3)],{stdio:"inherit"});
+ const child=spawn("timeout",["--kill-after=5","900","docker","run","--rm","-i","--network","host","--user",process.getuid()+":"+process.getgid(),"-e","HOME=/tmp","-e","BIG_FEED_SIZE="+(process.env.BIG_FEED_SIZE??"1440x900"),"-e","BIG_FEED_KNOWN="+(process.env.BIG_FEED_KNOWN??"{}"),"-v",shots+":/evidence","-v",fileURLToPath(new URL(".",import.meta.url))+":/driver:ro",(process.env.CW_RENDERED_IMAGE??"cortex-workspace-rendered:ubuntu26.04"),"node","/driver/big-feed.driver.mjs",url,label,...process.argv.slice(3)],{stdio:"inherit"});
  process.exitCode=await new Promise((resolve,reject)=>{child.on("error",reject);child.on("exit",code=>resolve(code??1));});
 }finally{await new Promise(resolve=>server.close(resolve));}

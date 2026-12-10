@@ -449,6 +449,20 @@ The opening reads are now fewer and larger (a compact page holds 100 rows, a ful
 
 The ratchet table in `big-feed.driver.mjs` now holds `open` 500 ms, `worker-open` 200, `worker-live` 70, `typing-idle` 500 (key) and `switch` 100; `typing-live` left it. Not reached: the first frame of the app (a bundle of 1.4 MB over 35 chunks, 125 ms to evaluate, then one 420-460 ms task of first layout and paint that Chrome splits into 88 ms of script, 55 ms of style and 32 ms of layout; disabling shadows, filters and animations by CSS did not change it, so it is not a paint effect), splitting that bundle by screen (Settings, Orchestration and the other pages are imported eagerly by `workspace.tsx`), the first keystrokes after a busy period (the frames, not scripts, are slow there: no stall and no named callback, p50 frame 27 ms against 16 ms; `contain: layout paint style` on the feed gave p50 17 ms in one run but the variance of the host was larger than the effect, so no CSS was changed), a worker page's first paint, and a keystroke handler that yields to feed work other than by those slices. The Tauri window on the owner's GPU, Wayland and the real service IPC were not measured.
 
+### Report dialog scrolling (2026-12-10)
+
+Scrolling a report in the report dialog (a worker's "Native worker report") was nearly frozen in the installed app. The gate now opens the dialog over the big task page and wheel-scrolls it (`report`: 5,000 characters of headings, bullets with code spans and links, a nine-column table and fenced code; `report-long`: 50,000 characters; `report-live`: the short one while live updates arrive behind it; `BIG_FEED_SIZE=3200x1900` runs a 4K-sized window). Cause: the desktop dialog carried `box-shadow: var(--elev-3)` (an 18 px offset, 48 px blur plus a second 14 px blur), which software-drawn WebKitGTK blurs again on every repaint of the dialog, and the cost grows with the window's pixels. Removing the shadow from `dialog.dlg` (`polish.css`; the 1 px border and the scrim remain) was the change; transitions, the backdrop and `contain` made no difference in the experiments (`css=` in the gate).
+
+| Phase (gate, load average 20-28) | Frames in the 2.9 s of wheel | Longest frame | Frames over 50 ms |
+|---|---:|---:|---:|
+| `report`, 1440x900, shadow | 6 | 1,016 ms | 3 |
+| `report`, 1440x900, no shadow | 171 | 87 ms | 1 |
+| `report-long`, shadow / no shadow | 988 / 1,121 | 212 / 28 ms | 17 / 0 |
+| `report-live`, shadow / no shadow | 713 / 1,112 | 503 / 72 ms | 57 / 1 |
+| `report`, 3200x1900, shadow / no shadow | 1 / 135 | 1,185 / 91 ms | 1 / 2 |
+
+The first frame of the first wheel step stays above 50 ms (87-91 ms), so `report` is held at 100 ms in the ratchet and `report-live` at 150 (its stalls are the live updates behind the dialog, as in `wheel-live`). `content-visibility: auto` on the report's blocks gave no measurable change and was not applied. Other desktop dialogs lose the same shadow; popovers keep theirs.
+
 ## Board update latency: fake-transport baseline
 
 Run `timeout --kill-after=5s 90s npm --prefix packages/workspace-ui test -- test/latency-baseline.test.tsx` from the repository root. The fixture mounts the Workspace board in jsdom with the real UI port and store, a scripted transport, and a monotonic virtual clock. It measures the board after automatic card flights were removed. The Start and invalidation cases use a scripted snapshot reply; the delta case seeds a native board and sends a contiguous event for one task. Time zero is the click or delivery of the fake event. There is no service commit clock: the pushed change is prepared and delivered in the same virtual instant.

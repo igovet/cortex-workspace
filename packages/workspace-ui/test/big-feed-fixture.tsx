@@ -25,7 +25,7 @@ svc.s.transport.request = (async (operation: string, message: unknown) => {
 }) as typeof svc.s.transport.request;
 Object.assign(window, { __trace: trace });
 history.replaceState(null, "", query.get("route") ?? svc.route);
-Object.assign(window, { __load: query.get("load"), bigFeed: { live: () => svc.live(), rows: () => svc.rows.length, stats: () => ({ ...svc.bytes }) } });
+Object.assign(window, { __load: query.get("load"), bigFeed: { live: () => svc.live(), report: (n: number) => svc.setReport(n), rows: () => svc.rows.length, stats: () => ({ ...svc.bytes }) } });
 // The open is timed from here (the data above is the service's, not the page's): when the first conversation entry is in the
 // document, and when the frame after it was painted.
 const opened = performance.now();
