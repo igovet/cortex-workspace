@@ -3822,6 +3822,75 @@ async fn real_sudo_prompt_cancel() {
     close(h).await;
 }
 
+// A running supervised host command ends within a second of its channel losing
+// authority, whichever way the authority is lost, and its receipt says so.
+async fn outside_command_stops_when_authority_is_lost() {
+    for (index, loss) in ["channel_revoked", "node_completed"].into_iter().enumerate() {
+        let p = Project::new();
+        let h = p.host().await;
+        let o = h
+            .create("t".into(), "Stop a revoked host command".into(), "owner".into())
+            .await
+            .unwrap();
+        let s = p.store();
+        s.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='t'", [])?;
+            db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'n','worker-backend-dev','Work','[]','[\"src\"]','execution','running','a',NULL)", [])?;
+            cortex_core::access::switch_tx(db, "t", "auto", "fixture", "acp_set_mode")
+        })
+        .unwrap();
+        let d = h
+            .dispatch("t".into(), o, SessionRole::Worker { assignment: "a".into() }, p.legacy_route())
+            .await
+            .unwrap();
+        let key = format!("revoked-{index}");
+        let prompt = format!(
+            "call:{}",
+            json!({"name":"command_run","arguments":{"argv":["/bin/sleep","60"],"request_key":key,
+                "allow_wait":true,"timeout_seconds":120},
+                "__fixture_expect":{"/result/isError":false,"/result/structuredContent/state":"running"}})
+        );
+        assert_eq!(d.prompt(&prompt).await.unwrap().stop_reason, "end_turn");
+        let receipt = |s: &cortex_core::store::Store| -> Value {
+            s.read(|db| {
+                let raw: String = db.query_row(
+                    "SELECT result_json FROM runtime_requests WHERE task_id='t' AND request_key=? AND operation='outside_command'",
+                    [format!("{key}.host")], |r| r.get(0))?;
+                Ok(serde_json::from_str(&raw)?)
+            })
+            .unwrap()
+        };
+        let live = receipt(&s);
+        assert_ne!(live["settled"], true, "{live}");
+        let started = std::time::Instant::now();
+        s.write(|db| {
+            if loss == "channel_revoked" {
+                db.execute("UPDATE trusted_channels SET revoked_at=? WHERE task_id='t' AND role='worker'", [cortex_core::now()])?;
+            } else {
+                db.execute("UPDATE runtime_nodes SET status='completed',result_json='{}' WHERE task_id='t' AND assignment_ref='a'", [])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let value = receipt(&s);
+                if value["settled"] == true {
+                    return value;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{loss}: the command outlived its authority: {}", receipt(&s)));
+        assert!(started.elapsed() < Duration::from_secs(3), "{loss}: {:?}", started.elapsed());
+        assert_eq!(settled["failure"], "authority_changed", "{loss}: {settled}");
+        drop(s);
+        let _ = d.shutdown().await;
+        close(h).await;
+    }
+}
+
 async fn access_modes_and_outside_routes() {
     // A writing worker keeps the same asking/workspace-write mode in every access
     // mode: no session runs in bypassPermissions or agent-full-access.
@@ -15836,6 +15905,13 @@ fn main() {
             tokio::time::timeout(Duration::from_secs(60), trusted_credential_check())
                 .await
                 .unwrap();
+            return;
+        }
+        if mode == "outside-revoke" {
+            tokio::time::timeout(Duration::from_secs(60), outside_command_stops_when_authority_is_lost())
+                .await
+                .expect("outside revoke scenario exceeded deadline");
+            println!("outside command stops when its authority is lost");
             return;
         }
         if mode == "outside-tool-path" {

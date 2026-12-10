@@ -1474,6 +1474,72 @@ pub(super) async fn recover(runtime: &crate::native_runtime::Runtime) -> CoreRes
     Ok(())
 }
 
+/// A monitor that failed after its payload was released no longer watches it. The
+/// process must not outlive that loss: stop it through its handle, wait a bounded
+/// time for the supervisor's terminal status, and settle the receipt from that
+/// status (without a change record). Returns whether the receipt is settled now;
+/// anything else is left to the live re-settlement of orphaned receipts.
+pub(super) async fn conclude_after_monitor_loss(
+    ex: &Arc<StoreExecutor>,
+    task: &str,
+    actor: &str,
+    key: &str,
+) -> CoreResult<bool> {
+    let (t, a, k) = (task.to_owned(), actor.to_owned(), key.to_owned());
+    let Some(handle) = recv(ex.read(move |db| {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?
+                 AND operation='outside_command'",
+                (&t, &a, &k),
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else { return Ok(None) };
+        let receipt: Value = serde_json::from_str(&raw)?;
+        Ok((receipt["settled"] != true && receipt["handle"].is_object())
+            .then(|| receipt["handle"].clone()))
+    })?)
+    .await?
+    else {
+        return Ok(false);
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut stopped = false;
+    loop {
+        let (t, a, k, h) = (
+            task.to_owned(),
+            actor.to_owned(),
+            key.to_owned(),
+            handle.clone(),
+        );
+        let write_stop = !stopped;
+        let step = recv(ex.publication(move |s| {
+            let dir = directory(s, &t);
+            let status = observe(&dir, &h)?;
+            if status["state"] == "finished" {
+                settle(s, &t, &a, &k, &h, &status, None, None, None)?;
+                return Ok(true);
+            }
+            if write_stop {
+                stop(&dir, &h)?;
+            }
+            Ok(false)
+        })?)
+        .await;
+        match step {
+            Ok(true) => return Ok(true),
+            Ok(false) => stopped = true,
+            Err(_) => return Ok(false),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// What one check of an orphaned command receipt did.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Resettled {

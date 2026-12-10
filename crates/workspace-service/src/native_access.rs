@@ -213,6 +213,13 @@ async fn monitor_outside_command(
         .ok_or(CoreError::Refused("invalid_request"))?
         .to_owned();
     let actor = credential.channel_id;
+    if launched {
+        // The monitor failed but the process may still run: stop it and settle its receipt.
+        let _ = crate::native_command_handles::conclude_after_monitor_loss(
+            &executor, &task, &actor, &key,
+        )
+        .await;
+    }
     let cause = match &error {
         CoreError::Io(_) => "outside_command_io_failed",
         CoreError::Sql(_) => "outside_command_store_failed",
