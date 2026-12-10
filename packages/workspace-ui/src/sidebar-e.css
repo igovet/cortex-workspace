@@ -1,5 +1,28 @@
 /* Workspace navigation, matching the compact variant E while retaining touch targets. */
 .sidebar-e .sb-top { padding: 8px 8px 0; border: 0; }
+/* The Workspace head: New task with Search and Settings on one line, then the four places as one row of tabs. */
+.sidebar-e .sb-head { display: flex; align-items: center; gap: 2px; }
+.sidebar-e .sb-new { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border-radius: var(--r-ctl); background: var(--accent); color: var(--on-accent, #fff); font: 600 14px/21px var(--font); text-decoration: none; }
+.sidebar-e .sb-new .i { color: inherit; }
+.sidebar-e .sb-new:hover { filter: brightness(1.08); }
+.sidebar-e .sb-new .kbd { margin-inline-start: auto; color: inherit; opacity: .8; font: 400 12px/18px var(--font); visibility: hidden; }
+.sidebar-e .sb-new:is(:hover, :focus-visible) .kbd { visibility: visible; }
+.sidebar-e .sb-head > .ib { flex: none; width: 32px; height: 32px; color: var(--fg-3); }
+.sidebar-e .sb-head > .ib:hover { color: var(--fg); }
+.sidebar-e .sb-nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; margin-top: 6px; }
+.sidebar-e .nav.sb-tab { flex-direction: column; justify-content: center; gap: 1px; height: 42px; padding: 0 2px; font-size: 11px; line-height: 14px; text-align: center; }
+.sidebar-e .sb-tab-i { position: relative; display: inline-flex; }
+.sidebar-e .sb-tab-i > .i { width: 16px; height: 16px; }
+.sidebar-e .sb-tab .count { position: absolute; top: -5px; left: calc(100% - 4px); min-width: 14px; padding: 0 4px; border-radius: 7px; background: var(--bg-tab-strip); color: var(--fg-2); font: 600 10px/14px var(--font); text-align: center; font-variant-numeric: tabular-nums; }
+.sidebar-e .nav.sb-tab[aria-current="page"] .count { background: var(--bg-raised); color: var(--fg); }
+/* The list head: Projects / Active work with sort and Add project, always in view above the scrolling list. */
+.sidebar-e .sb-view-head { flex: none; gap: 2px; height: 36px; margin-top: 4px; padding: 2px 8px; border: 0; border-bottom: 1px solid var(--line); box-sizing: border-box; justify-content: flex-start; }
+.sidebar-e .sb-view-head .seg { flex: 1 1 auto; min-width: 0; gap: 0; padding: 2px; border-radius: 8px; background: var(--bg-tab-strip); }
+.sidebar-e .sb-view-head .seg > button { flex: 1 1 auto; min-height: 24px; padding: 0 8px; font-size: 12px; line-height: 18px; gap: 0; border-radius: 6px; background: none; box-shadow: none; color: var(--fg-3); font-weight: 400; white-space: nowrap; }
+.sidebar-e .sb-view-head .seg > [aria-pressed="true"] { background: var(--bg-raised); color: var(--fg); }
+.sidebar-e .sb-view-head > .ib { flex: none; width: 28px; height: 28px; color: var(--fg-3); }
+.sidebar-e .sb-view-head > .ib:hover { color: var(--fg); }
+.sidebar-e .sb-why { flex: none; margin-inline: 8px; }
 .sidebar-e { --r-ctl: 7px; }
 .sidebar-e .nav { min-width: 0; font-size: 14px; line-height: 21px; height: 30px; padding: 0 10px; color: var(--fg-2); }
 .sidebar-e .nav.sub { padding-inline-start: 34px; }
@@ -11,11 +34,6 @@
 .sidebar-e .nav:is(:hover, :focus-visible) .kbd { visibility: visible; }
 .sidebar-e .sb-scroll { padding: 0 8px 12px; }
 .sidebar-e .sb-scroll > section { margin-inline-end: 10px; }
-.sidebar-e .sb-view-head { gap: 2px; min-height: 48px; margin-inline-start: -8px; margin-inline-end: 2px; padding: 14px 4px 4px 10px; }
-.sidebar-e .sb-view-head .seg { gap: 0; padding: 2px; border-radius: 8px; background: var(--bg-tab-strip); }
-.sidebar-e .sb-view-head .seg > button { min-height: 24px; padding: 0 10px; font-size: 13px; line-height: 19.5px; gap: 0; border-radius: 6px; background: none; box-shadow: none; color: var(--fg-3); font-weight: 400; }
-.sidebar-e .sb-view-head .seg > [aria-pressed="true"] { background: var(--bg-raised); color: var(--fg); }
-.sidebar-e .sb-view-head > .ib { width: 30px; height: 30px; color: var(--fg-3); }
 .titlebar .crumbs a { color: var(--fg-3); }
 .titlebar .crumbs .sep { color: var(--line-strong); }
 .titlebar .crumbs .ws-title { font-weight: 600; }
@@ -76,14 +94,6 @@
 .sidebar-e :is(.proj-x, .sb-foot > .ib, .task-row-actions > .ib) { color: var(--fg-3); }
 .sidebar-e .task-row .sig:not(.sb-sprint-progress) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .sidebar-e .task-row.all { height: 30px; font-size: 13px; line-height: 1.5; padding: 0 10px 0 56px; gap: 10px; }
-.sidebar-e .sb-usage { line-height: 18px; color: var(--fg-3); padding: 10px 18px 8px; column-gap: 10px; row-gap: 5px; }
-.sidebar-e .sb-usage .bar { height: 3px; background: var(--limit-track); }
-.sidebar-e .sb-usage .bar > i { background: var(--fg-3); }
-.sidebar-e .sb-usage .tnum { color: var(--fg-2); }
-.sidebar-e .sb-foot { --ctl-h: 30px; gap: 0; height: auto; min-height: 42px; padding: 4px 8px 8px; border: 0; }
-.sidebar-e .sb-foot .btn { height: 30px; gap: 8px; padding: 0 8px; border: 0; background: none; box-shadow: none; color: var(--fg-2); font: 400 13px/1.5 var(--font); }
-.sidebar-e .sb-foot .btn > .i { color: var(--fg-3); }
-.sidebar-e .sb-foot .btn:hover { background: var(--bg-hover); color: var(--fg); }
 html[data-shell="phone"] .sidebar-e .task-row-actions > .ib { opacity: 1; }
 html[data-shell="phone"] .sidebar-e .proj-wrap { grid-template-columns: minmax(0, 1fr) 40px; }
 html[data-shell="phone"] .sidebar-e .proj .sig { margin-inline-end: 0; }
@@ -94,7 +104,6 @@ html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row { height: auto
 html[data-shell="phone"] .sidebar-e .task-row:has(> .sb-row-title) { grid-template-rows: auto; }
 html[data-shell="phone"] .sidebar-e .task-row:has(> .sb-row-title > .task-branch) { grid-template-rows: auto 15px; }
 html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row[aria-current="page"] { color: var(--fg); }
-html[data-shell="phone"] .sidebar-e .sb-foot .btn { height: 44px; }
 html[data-shell="phone"] .sidebar-e :is(.nav, .proj) { font-size: 14px; gap: 10px; }
 html[data-shell="phone"] .sidebar-e .sb-scroll > section { margin-inline-end: 0; }
 html[data-shell="phone"] .ws-phonebar { gap: 0; padding: 0 4px; }
@@ -103,7 +112,6 @@ html[data-shell="phone"] .ws-phonebar .ib .i { width: 16px; height: 16px; }
 html[data-shell="phone"] .work-phone-title { line-height: 24px; }
 html[data-shell="phone"] .work-phone-title > .trunc:first-child { font-size: 16px; font-weight: 600; }
 html[data-shell="phone"] .work-phone-title > .cap { font-size: 12px; line-height: 18px; }
-html[data-shell="phone"] .sidebar-e .sb-view-head > .ib { width: 44px; height: 44px; }
 /* Android mounts the same Workspace inside a phone shell; its drawer follows the
    reference width and leaves the rest of the viewport as a dismissible scrim. */
 html[data-shell="phone"] .ws-drawer-layer > .ws-drawer { width: var(--phone-drawer-width); border-right: 1px solid var(--line); }
@@ -111,17 +119,43 @@ html[data-shell="phone"] .ws-drawer-h { height: 44px; padding: 0 8px 0 6px; gap:
 html[data-shell="phone"] .ws-drawer-h > .ib { width: 44px; height: 44px; }
 html[data-shell="phone"] .ws-drawer .ws-machine-m { height: 100%; gap: 8px; padding: 0 8px; font-size: 14px; line-height: 21px; }
 html[data-shell="phone"] .ws-drawer .ws-machine-m-t > :first-child { font-weight: 600; }
-html[data-shell="phone"] .ws-drawer .sidebar-e .sb-view-head { min-height: 62px; padding-block: 14px 4px; margin-inline-end: -8px; }
 html[data-shell="phone"] .ws-machine-m-t { flex-direction: row; align-items: center; gap: 8px; }
 html[data-shell="phone"] .ws-machine-m-t > :last-child { margin-left: auto; }
 html[data-shell="phone"] .ws-drawer .ws-machine-m-t { flex-direction: row; }
-html[data-shell="phone"] .ws-drawer .sidebar-e .sb-foot { height: auto; min-height: 56px; box-sizing: border-box; }
-html[data-shell="phone"] .ws-drawer .sidebar-e .sb-foot > .ib { flex: none; width: 44px; height: 44px; }
-html[data-shell="phone"] .ws-drawer .sidebar-e .sb-foot { --ctl-h: 44px; }
 
-html[data-shell="phone"] .ws-drawer .sidebar-e .sb-view-head .seg > button { height: 24px; font-size: 13px; line-height: 19.5px; }
-html[data-shell="phone"] .ws-drawer .sidebar-e :is(.sb-view-head > .ib, .sb-foot > .ib) > .i { width: 16px; height: 16px; }
 .sidebar-e .proj-x .i, html[data-shell="phone"] .ws-drawer .sidebar-e .proj-x .i { width: 14px; height: 14px; }
 html[data-shell="phone"] .ws-drawer .ws-machine-m-t > :first-child { line-height: 21px; }
 html[data-shell="phone"] .ws-drawer .ws-machine-m-t > :last-child { line-height: 18px; }
 .titlebar .machine > .i, html[data-shell="phone"] .ws-drawer .ws-machine-m > .i { color: var(--fg-3); }
+
+/* The list takes all the height the head and the foot leave; its project heads stay in view while their tasks scroll. */
+.sidebar-e .sb-scroll { padding-top: 2px; }
+.sidebar-e .proj-group { position: relative; }
+.sidebar-e .proj-group > .proj-wrap { position: sticky; top: 0; z-index: 1; margin-top: 0; background: var(--bg-sidebar); box-shadow: 0 -2px 0 var(--bg-sidebar); }
+.sidebar-e .proj-group > .proj-wrap:hover { background: linear-gradient(var(--bg-hover), var(--bg-hover)), var(--bg-sidebar); }
+.sidebar-e .proj-group > .proj-wrap:has(> .proj[aria-current="page"]) { background: linear-gradient(var(--bg-selected), var(--bg-selected)), var(--bg-sidebar); }
+.sidebar-e .proj { height: 32px; }
+.sidebar-e .task-row-actions > .task-row, .sidebar-e .task-row.all { height: 32px; }
+/* The foot is one slim line: the limits as micro-bars, then help. */
+.sidebar-e .sb-foot { flex: none; --ctl-h: 28px; gap: 2px; height: 36px; min-height: 36px; padding: 0 4px 0 0; border-top: 1px solid var(--line); box-sizing: border-box; }
+.sidebar-e .sb-foot > .ib { flex: none; width: 28px; height: 28px; color: var(--fg-3); }
+.sidebar-e .sb-foot > .sb-usage { flex: 1 1 auto; min-width: 0; align-self: stretch; display: flex; align-items: center; gap: 10px; width: auto; padding: 0 10px 0 12px; border: 0; border-radius: var(--r-ctl); color: var(--fg-3); line-height: 14px; }
+.sidebar-e .sb-usage .um { display: grid; flex: 1 1 0; min-width: 0; grid-template-columns: minmax(0, 1fr) auto; column-gap: 4px; row-gap: 2px; align-items: baseline; font-size: 11px; line-height: 14px; }
+.sidebar-e .sb-usage .um > :first-child { grid-column: 1; grid-row: 1; }
+.sidebar-e .sb-usage .um > .tnum { grid-column: 2; grid-row: 1; color: var(--fg-2); }
+.sidebar-e .sb-usage .um > .bar { grid-column: 1 / -1; grid-row: 2; height: 3px; background: var(--limit-track); }
+.sidebar-e .sb-usage .um > .bar > i { background: var(--fg-3); }
+.sidebar-e .sb-usage .um > .na { grid-column: 2; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sidebar-e .sb-usage .um.stale > .bar > i { opacity: .5; }
+html[data-shell="phone"] .sidebar-e .nav.sb-tab { height: 48px; font-size: 12px; }
+html[data-shell="phone"] .sidebar-e .sb-new, html[data-shell="phone"] .sidebar-e .sb-head > .ib { height: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-head > .ib { width: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-view-head { height: 48px; }
+html[data-shell="phone"] .sidebar-e .sb-view-head > .ib { width: 44px; height: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-view-head .seg > button { min-height: 32px; font-size: 13px; }
+html[data-shell="phone"] .sidebar-e .proj, html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row, html[data-shell="phone"] .sidebar-e .task-row.all { height: 48px; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .task-row { height: auto; min-height: 48px; }
+html[data-shell="phone"] .sidebar-e .task-row-actions > .ib { height: 48px; }
+html[data-shell="phone"] .sidebar-e .sb-foot { height: 48px; min-height: 48px; --ctl-h: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-foot > .ib { width: 44px; height: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-foot > .ib > .i, html[data-shell="phone"] .sidebar-e .sb-view-head > .ib > .i, html[data-shell="phone"] .sidebar-e .sb-head > .ib > .i { width: 16px; height: 16px; }

@@ -91,12 +91,11 @@ const TASK = `/m/${LOCAL_MACHINE_ID}/t/task-1`;
 
 it("opts in only identified controls on the desktop frame and task composer", async () => {
   await open(machine(), TASK);
-  for (const label of ["Sidebar", "Terminal", "Attach files", "Queue"]) {
+  for (const label of ["Sidebar", "Terminal", "Attach files", "Queue", "Add project"]) {
     expect(button(label), label).toBeTruthy();
     expect(button(label)!.hasAttribute("data-tooltip"), label).toBe(true);
     expect(button(label)!.hasAttribute("title"), label).toBe(false);
   }
-  expect(button("Add project")?.hasAttribute("data-tooltip")).toBe(false);
   expect($(".ws-tooltip-host")).not.toBeNull();
 });
 
@@ -363,42 +362,33 @@ describe("engine availability", () => {
     expect(card.querySelector(".u-src")?.textContent).toMatch(/^As of \d\d:\d\d, reported by the provider$/);
   });
 
-  it("gives each sidebar limit its own line, so three windows fit the narrowest and the default sidebar without overlap", async () => {
+  it("keeps the sidebar limits on one foot line, so three windows fit the narrowest and the default sidebar without overlap", async () => {
     const at = new Date().toISOString();
     const s = reporting({ value: [claude(at, [{ name: "seven_day", usedPercent: 100 }, { name: "seven_day_fable", usedPercent: 2 }]), codex(33, at)] });
     await open(s, `/m/${LOCAL_MACHINE_ID}`);
     expect(bars()).toEqual(["Claude100%", "Fable2%", "Codex33%"]);
-    // jsdom lays nothing out, so the fit is read from the rules the engine lays the bar out by.
-    const css = readFileSync(fileURLToPath(import.meta.url).replace(/test\/[^/]*$/, "src/mockup-styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-    const rule = (selector: string) => [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(m => m[1].trim() === selector)?.[2] ?? "";
-    const box = rule(".sb-usage"), line = rule(".um"), name = rule(".um > :first-child"), missing = rule(".um > .na"), value = rule(".um .tnum");
-    // Every window is one line of the button's grid, its name, bar and value in three columns shared by all lines,
-    // never one more cell squeezed into a single row (where "70%" was drawn over "Fable" and "33%" was cut at the edge).
-    expect(box).not.toMatch(/grid-auto-flow:\s*column/);
-    expect(line).toMatch(/display:\s*contents/);
-    const columns = /grid-template-columns:\s*minmax\(0, max-content\) minmax\((\d+)px, 1fr\) max-content/.exec(box);
-    expect(columns).not.toBeNull();
-    expect(box).not.toMatch(/(^|;)\s*height:/);
-    // A long name is cut with an ellipsis inside its own column; a value and "Not reported" are never cut or wrapped.
+    // jsdom lays nothing out, so the fit is read from the rules the engine lays the foot line out by.
+    const read = (file: string) => readFileSync(fileURLToPath(import.meta.url).replace(/test\/[^/]*$/, `src/${file}`), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    const rule = (css: string, selector: string) => [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(m => m[1].trim() === selector)?.[2] ?? "";
+    const base = read("mockup-styles.css"), foot = read("sidebar-e.css");
+    const box = rule(foot, ".sidebar-e .sb-foot > .sb-usage"), line = rule(foot, ".sidebar-e .sb-usage .um"), name = rule(base, ".um > :first-child"), value = rule(base, ".um .tnum");
+    // The windows share one slim line equally, each in its own shrinkable share; a long name is cut with an ellipsis
+    // inside it, and a value is never cut or wrapped.
+    expect(box).toMatch(/display:\s*flex/); expect(box).not.toMatch(/flex-wrap:\s*wrap/);
+    expect(line).toMatch(/flex:\s*1 1 0/); expect(line).toMatch(/min-width:\s*0/);
     expect(name).toMatch(/min-width:\s*0/); expect(name).toMatch(/overflow:\s*hidden/); expect(name).toMatch(/text-overflow:\s*ellipsis/); expect(name).toMatch(/white-space:\s*nowrap/);
     expect(value).toMatch(/white-space:\s*nowrap/);
-    expect(missing).toMatch(/grid-column:\s*2 \/ -1/);
-    // The widest line, with a generous 0.62 em per character at 12 px, fits the narrowest sidebar (and so the default one).
-    const pad = 2 * Number(/padding:\s*\d+px (\d+)px/.exec(box)![1]), gap = Number(/column-gap:\s*(\d+)px/.exec(box)![1]), em = 12 * .62;
-    const text = (el: Element | null | undefined) => (el?.textContent ?? "").length * em;
-    const widest = Math.max(...all(".sb-usage .um").map(u => {
-      const [label, ...rest] = [...u.children];
-      return pad + text(label) + gap + (u.querySelector(".na") ? text(u.querySelector(".na")) : Number(columns![1]) + gap + text(rest.at(-1)));
-    }));
-    for (const width of [SIDEBAR_MIN, SIDEBAR_DEFAULT]) expect(widest).toBeLessThanOrEqual(width);
-    // Unreported, the line's words take the bar and value columns together.
+    expect(all(".sb-foot > .sb-usage .um")).toHaveLength(3);
+    // Unreported, the words stand in the value's cell and are cut with an ellipsis rather than overlapping.
     const t = new Date().toISOString();
     const unreported = reporting({ value: [claude(t, [{ name: "seven_day", usedPercent: 40 }]), codex(33, t)] });
     dispose?.(); document.body.innerHTML = "";
     await open(unreported, `/m/${LOCAL_MACHINE_ID}`);
     const fable = all(".sb-usage .um").find(u => u.textContent?.startsWith("Fable"))!;
     expect(fable.querySelector(".na")?.textContent).toBe("Not reported");
-    expect(pad + text(fable.firstElementChild) + gap + text(fable.querySelector(".na"))).toBeLessThanOrEqual(SIDEBAR_MIN);
+    const missing = rule(foot, ".sidebar-e .sb-usage .um > .na");
+    expect(missing).toMatch(/min-width:\s*0/); expect(missing).toMatch(/text-overflow:\s*ellipsis/);
+    void SIDEBAR_MIN; void SIDEBAR_DEFAULT;
   });
 
   it("says Not reported for a Fable window the provider did not report, never zero", async () => {

@@ -16,7 +16,7 @@ const settle = async () => { for (let i = 0; i < 8; i++) await flush(); };
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const HOME = "/home/owner";
 const dialog = () => document.querySelector<HTMLDialogElement>("dialog[open]");
-const button = (text: string) => all("button").find(b => b.textContent?.trim().endsWith(text))!;
+const button = (text: string) => all("button").find(b => b.textContent?.trim().endsWith(text) || b.getAttribute("aria-label") === text)!;
 const options = () => all('dialog[open] [role="option"]');
 const titles = () => options().map(o => o.querySelector(".grow")!.firstChild!.textContent);
 const option = (title: string) => options().find(o => o.querySelector(".grow")!.firstChild!.textContent === title)!;
@@ -77,7 +77,7 @@ describe("project progress", () => {
 describe("entry points", () => {
   it("opens the same flow from the empty state, the sidebar and the palette", async () => {
     await mount(machine());
-    for (const control of all("button").filter(b => b.textContent?.includes("Add project"))) {
+    for (const control of all("button").filter(b => b.textContent?.includes("Add project") || b.getAttribute("aria-label") === "Add project")) {
       control.click(); await settle();
       expect(dialog()?.getAttribute("data-dialog")).toBe("Add a project");
       // Named by its visible title, which says which step it is on.
@@ -87,7 +87,7 @@ describe("entry points", () => {
       escape(); await settle();
       expect(dialog()).toBeNull();
     }
-    expect(all("button").filter(b => b.textContent?.includes("Add project")).length).toBeGreaterThan(1);
+    expect(all("button").filter(b => b.textContent?.includes("Add project") || b.getAttribute("aria-label") === "Add project").length).toBeGreaterThan(1);
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
     await settle();
     const palette = dialog()!.querySelector<HTMLInputElement>("input")!;
