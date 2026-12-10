@@ -22,6 +22,8 @@ mod policy;
 pub(crate) mod profile_scope;
 #[cfg(test)]
 mod rule_properties;
+#[cfg(test)]
+mod warm_tests;
 pub(crate) use policy::{
     coordinator_models_valid, tier_efforts_valid, CoordinatorAsk, COORDINATOR_MODELS,
 };
@@ -162,6 +164,10 @@ pub struct WorkerRouteContext {
     pub(crate) block: Value,
     /// The task's pinned settings profile reference (`{id, digest}`), when it has one.
     pub(crate) profile: Value,
+    /// Saved sessions of earlier nodes this node could continue, as the store
+    /// allows it (`session_resume::warm_routes_tx`); route selection prefers a route
+    /// that can continue one, among routes the owner's rules already allow.
+    pub(crate) warm: Vec<cortex_core::session_resume::Candidate>,
 }
 
 fn refuse<T>(code: &'static str) -> CoreResult<T> {
@@ -1291,7 +1297,11 @@ impl ConfiguredRoutes {
         let key = super::native_runtime::key(root)?;
         let directory = crate::store_locations::directory(key.clone())?;
         // An explicit reference wins; otherwise the profile of the enclosing task scope.
-        let profile = if profile.is_object() { profile.clone() } else { profile_scope::current() };
+        let profile = if profile.is_object() {
+            profile.clone()
+        } else {
+            profile_scope::current()
+        };
         let snapshot = if profile.is_object() {
             Some(profile_scope::load(&self.environment, &profile)?)
         } else {
@@ -1669,6 +1679,14 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
             resolver.choose_with_context(role, node, evidence, escalated, previous, context)?;
         let mut decision = selected.decision.clone();
         decision["route_engine"] = json!(selected.engine());
+        // The catalogue's window of the chosen model: a saved session's size is judged
+        // against it when the engine reports none (`session_resume`).
+        if let Some(window) = selected.candidate.entry["context_window_tokens"]
+            .as_u64()
+            .filter(|w| *w > 0)
+        {
+            decision["context_window_tokens"] = json!(window);
+        }
         Ok((self.worker_session(root, &resolver, selected)?, decision))
     }
     fn menu(&self, root: &Path, evidence: &cortex_core::routing::Evidence) -> CoreResult<Value> {
@@ -1724,7 +1742,8 @@ impl crate::native_runtime::NativeRoutes for ConfiguredRoutes {
         }))
     }
     fn select(&self, root: &Path, settings: &Value, id: &str, value: &str) -> CoreResult<Value> {
-        self.resolver_in(root, settings)?.select(root, settings, id, value)
+        self.resolver_in(root, settings)?
+            .select(root, settings, id, value)
     }
     fn listing(&self, root: &Path) -> Vec<Value> {
         self.resolver(root)

@@ -667,8 +667,28 @@ predecessor's channel is revoked:
 - `review_repair`: the node is re-executed after its own independent review asked
   for changes; the findings in `node_review_repair` are the continuation prompt;
 - `same_role_node`: the next node of the same plan revision overlaps the paths of a
-  node whose session just completed, and the session's last reported turn total is
-  at most 120,000 tokens (an unreported size is not assumed small).
+  node whose session just completed;
+- `dependency_node`: the holder of the latest completed execution node this node
+  depends on, from this or any earlier plan revision (a replan keeps finished nodes,
+  and their sessions stay with the assignment that ran them);
+- `required_report_node`: the holder of the completed node whose report this node
+  lists under `required_reports`;
+- `prior_revision_node`: the holder of the same node id completed in an earlier
+  revision, else of a node of the same role in the latest earlier revision that
+  completed one.
+
+The four node kinds share one context gate. The session's size is the last turn total
+the engine reported; at most 120,000 tokens, and, when the route's model catalogue
+entry carries a context window (`context_window_tokens`, recorded in the route
+decision), small enough to leave the new brief (12,000 tokens assumed) and a fifth of
+the window free (`context_too_large` otherwise). When the engine reported nothing and
+the catalogue has the window, the size is estimated from what was delivered to the
+session's attempts (four bytes a token) plus 40,000 tokens for each recorded turn's
+tool output (`context_basis: estimated`); with neither, the size is unknown and the
+session is not continued (`context_unknown`). Among the sessions that pass, the one
+configured most recently is continued. Route selection prefers a route that can
+continue such a session, never against the owner's rules
+([warm session](../routing-and-fallback/index.md)).
 
 The brief of a continued session adds `session_continuation`, saying that earlier
 turns are history only and that its tools and channel are new. A quality failure
@@ -699,7 +719,9 @@ start failure and the start is not retried on the loaded session.
 `context_unknown`, `predecessor_channel_active`, `no_saved_session`,
 `startup_retry`), the `kind` and `from_assignment` when resumed, whether the engine
 advertised `loadSession`, and the counts of replayed updates and requests
-(`replay_executed` is always 0).
+(`replay_executed` is always 0). The task's time breakdown (`counts.sessionsResumed`,
+`sessionsFresh` and `freshReasons`, shown as "N of M sessions resumed") counts the
+attempts by path and, for fresh ones, by reason.
 
 A service stop records the checkpoint of each running worker after the workers have
 ended and before the store closes (`ASSIGNMENT_CHECKPOINT_RECORDED` with

@@ -2606,6 +2606,28 @@ impl RouteResolver {
                     .collect()
             };
             let paced = |c: &Candidate| pace_class.get(c.route_id()).copied().unwrap_or(0);
+            // A saved session of an earlier node this node could continue on this
+            // route (same engine, model and effort, and room in the route's window).
+            // Only a tie-break among routes that already qualify: the pool above is
+            // the owner's rules, tier, effort, quota and availability.
+            let warm = |c: &Candidate| -> Option<&cortex_core::session_resume::Candidate> {
+                let window = c.entry["context_window_tokens"].as_u64().filter(|w| *w > 0);
+                let effort = options
+                    .get(c.route_id())
+                    .and_then(|(_, p)| p.effort.as_deref());
+                context.warm.iter().find(|w| {
+                    w.engine == c.engine()
+                        && w.model == c.model()
+                        && w.parameters["thought_level"].as_str() == effort
+                        && match (w.context_tokens, window) {
+                            (None, _) => true,
+                            (Some(used), Some(window)) => {
+                                cortex_core::session_resume::fits_window(used, window)
+                            }
+                            (Some(_), None) => w.context_basis == Some("reported"),
+                        }
+                })
+            };
             let key = |(c, u): &(&Candidate, Option<f64>)| {
                 (
                     u8::from(!(provider_active && Some(c.engine()) == provider)),
@@ -2618,6 +2640,7 @@ impl RouteResolver {
                             && !failover
                             && previous_engine.is_some_and(|e| e != c.engine())),
                     ),
+                    u8::from(warm(c).is_none()),
                     u8::from(Some(c.engine()) != affinity),
                 )
             };
@@ -2661,6 +2684,8 @@ impl RouteResolver {
                 } else if a.5 != b.5 {
                     "diversify"
                 } else if a.6 != b.6 {
+                    "warm_session"
+                } else if a.7 != b.7 {
                     "affinity"
                 } else if weak_active
                     && weak.contains(candidates[0].0.route_id())
@@ -2676,6 +2701,18 @@ impl RouteResolver {
                 }
             };
             decision["decided_by"] = json!(decided_by);
+            match warm(c) {
+                Some(w) => {
+                    decision["warm_session"] = json!({"kind":w.kind.as_str(),
+                        "from_assignment":w.holder_assignment,"context_tokens":w.context_tokens,
+                        "context_basis":w.context_basis});
+                }
+                None if !context.warm.is_empty() => {
+                    decision["warm_session"] = json!({"available":false,
+                        "reason":"no_eligible_route_matches"});
+                }
+                None => {}
+            }
             if weak_active {
                 decision["history"] =
                     json!({"applied":true,"demoted":weak.iter().collect::<Vec<_>>()});

@@ -5,7 +5,7 @@
 //! (`NATIVE_SESSION_CONFIGURED`: engine session id, engine, model, parameters, the
 //! working directory and checkout it was created with, the instructions' digest). A
 //! later attempt continues that session (`session/load` on a new engine process) in
-//! three cases, each only when the host also confirms that the engine advertised
+//! these cases, each only when the host also confirms that the engine advertised
 //! `loadSession` and that the route, checkout and instructions are unchanged:
 //!
 //! - `retry_checkpoint`: the node is retried after an infrastructure interruption
@@ -13,7 +13,19 @@
 //! - `review_repair`: the node is re-executed after its own independent review
 //!   requested changes (the findings are the continuation prompt);
 //! - `same_role_node`: the next node of the same task revision overlaps the paths of
-//!   a node the session just completed and the session's reported context is small.
+//!   a node the session just completed and the session's context is small;
+//! - `dependency_node`: the previous holder of a completed node this node depends on,
+//!   in any earlier or the same plan revision;
+//! - `required_report_node`: the holder of the completed node whose report this node
+//!   must read (`required_reports`);
+//! - `prior_revision_node`: the holder of the same node id, else of a node of the same
+//!   role, completed in the latest earlier plan revision that has one.
+//!
+//! The four node kinds share one gate: the saved session's context must be small
+//! (reported by the engine, or, when the engine reported none and the route's catalogue
+//! entry carries a context window, estimated from the delivered bytes and the turns it
+//! took) and must leave room for the new brief inside the window. Of the candidates
+//! that pass, the most recently configured session wins.
 //!
 //! A session is continued at most once per holder: [`claim_tx`] records the claim in
 //! the transaction that decides it, so two attempts never load the same session. The
@@ -33,19 +45,38 @@ pub const PATH: &str = "NATIVE_SESSION_PATH";
 /// not continue it: a long context is re-read at every call, so a fresh session
 /// with the brief is cheaper than carrying it.
 pub const CONTEXT_LIMIT_TOKENS: u64 = 120_000;
+/// What the new brief, capsule and instructions are assumed to add to a continued
+/// session when sizing it against the route's window (the brief is composed after the
+/// session opens).
+pub const BRIEF_ALLOWANCE_TOKENS: u64 = 12_000;
+/// A worker turn's tool output is not reported by every engine: when the context is
+/// estimated, each recorded turn counts this much besides the delivered text.
+pub const ESTIMATED_TURN_TOKENS: u64 = 40_000;
+/// The share of a catalogue window kept free (a fifth) when sizing a continued session.
+pub const WINDOW_MARGIN_DIVISOR: u64 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     RetryCheckpoint,
     ReviewRepair,
     SameRoleNode,
+    DependencyNode,
+    RequiredReportNode,
+    PriorRevisionNode,
 }
 impl Kind {
+    /// A continuation for a different node, which therefore passes the context gate.
+    fn new_node(self) -> bool {
+        !matches!(self, Kind::RetryCheckpoint | Kind::ReviewRepair)
+    }
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::RetryCheckpoint => "retry_checkpoint",
             Kind::ReviewRepair => "review_repair",
             Kind::SameRoleNode => "same_role_node",
+            Kind::DependencyNode => "dependency_node",
+            Kind::RequiredReportNode => "required_report_node",
+            Kind::PriorRevisionNode => "prior_revision_node",
         }
     }
     /// The runtime's note placed in the brief of a continued session.
@@ -54,6 +85,9 @@ impl Kind {
             Kind::RetryCheckpoint => "Your earlier engine session for this assignment is continued after an interruption. The recorded checkpoint in this brief is authoritative for what already ran.",
             Kind::ReviewRepair => "Your earlier engine session for this node is continued so you can repair it. The review findings in this brief are authoritative.",
             Kind::SameRoleNode => "Your earlier engine session is continued for a new node whose paths overlap your last one. Only this brief's assignment is current; the earlier node's work is finished.",
+            Kind::DependencyNode => "Your earlier engine session is continued for a node that depends on the node you just completed. Only this brief's assignment is current; the earlier node's work is finished and its report is the record.",
+            Kind::RequiredReportNode => "Your earlier engine session is continued for a node that must read the report of the node you completed. Only this brief's assignment is current; the earlier node's work is finished.",
+            Kind::PriorRevisionNode => "Your earlier engine session is continued for the same or a like node of a newer plan revision. Only this brief's assignment and plan revision are current; earlier plan revisions are history.",
         }
     }
 }
@@ -72,6 +106,11 @@ pub struct Candidate {
     pub profile: Option<String>,
     pub read_only: Option<bool>,
     pub instructions_sha256: Option<String>,
+    /// The session's context in tokens when it was offered, and whether the engine
+    /// reported it (`reported`) or the runtime estimated it (`estimated`). `None` for
+    /// the continuations that do not size the session.
+    pub context_tokens: Option<u64>,
+    pub context_basis: Option<&'static str>,
 }
 #[derive(Debug, Default)]
 pub struct Lookup {
@@ -140,6 +179,8 @@ fn candidate_from(kind: Kind, holder: &str, configured: &Value) -> Option<Candid
         instructions_sha256: configured["instructions_sha256"]
             .as_str()
             .map(str::to_owned),
+        context_tokens: None,
+        context_basis: None,
     })
 }
 
@@ -226,30 +267,30 @@ pub fn find_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<Look
                 skipped: Some("quality_failure"),
             });
         };
-        return holder(db, task, previous, kind);
+        return holder(
+            db,
+            task,
+            previous,
+            kind,
+            Gate {
+                window: None,
+                estimate: false,
+            },
+        );
     }
     let scope: Vec<String> = serde_json::from_str(&scope).unwrap_or_default();
+    let window = catalogue_window(db, task, assignment)?;
+    let gate = Gate {
+        window,
+        estimate: window.is_some(),
+    };
     let mut skipped = None;
-    let nodes = db
-        .prepare(
-            "SELECT assignment_ref,coalesce(scope_json,'[]') FROM runtime_nodes
-             WHERE task_id=? AND revision=? AND stage='execution' AND status='completed'
-               AND node_id!=? AND assignment_ref IS NOT NULL",
-        )?
-        .query_map((task, revision, &node), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
     let mut best: Option<(i64, Candidate)> = None;
-    for (done, done_scope) in nodes {
-        let done_scope: Vec<String> = serde_json::from_str(&done_scope).unwrap_or_default();
-        if !paths_overlap(&scope, &done_scope) {
-            continue;
-        }
+    for (done, kind) in node_sources(db, task, revision, &node, &scope, assignment)? {
         let Some((id, _)) = configured_by(db, task, &done)? else {
             continue;
         };
-        let found = holder(db, task, &done, Kind::SameRoleNode)?;
+        let found = holder(db, task, &done, kind, gate)?;
         match found.candidate {
             Some(candidate) => {
                 if best.as_ref().is_none_or(|(best_id, _)| id > *best_id) {
@@ -271,7 +312,256 @@ pub fn find_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<Look
     })
 }
 
-fn holder(db: &Connection, task: &str, previous: &str, kind: Kind) -> CoreResult<Lookup> {
+/// The earlier assignments whose session a new node could continue, with the reason
+/// each is related to it, strongest relation first (an assignment appears once).
+fn node_sources(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
+    scope: &[String],
+    assignment: &str,
+) -> CoreResult<Vec<(String, Kind)>> {
+    let (role, deps): (Option<String>, Option<String>) = db.query_row(
+        "SELECT role,dependencies_json FROM runtime_nodes
+         WHERE task_id=? AND revision=? AND node_id=? AND stage='execution'",
+        (task, revision, node),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let deps: Vec<String> = deps
+        .and_then(|d| serde_json::from_str(&d).ok())
+        .unwrap_or_default();
+    let mut out: Vec<(String, Kind)> = Vec::new();
+    let mut add = |assignment_ref: String, kind: Kind| {
+        if assignment_ref != assignment && !out.iter().any(|(a, _)| *a == assignment_ref) {
+            out.push((assignment_ref, kind));
+        }
+    };
+    // The latest completed execution holder of each dependency, in any revision of the
+    // task up to this one: a replan keeps its finished nodes, which hold the sessions.
+    for dependency in &deps {
+        let done: Option<String> = db
+            .query_row(
+                "SELECT assignment_ref FROM runtime_nodes
+                 WHERE task_id=? AND revision<=? AND node_id=? AND stage='execution'
+                   AND status='completed' AND assignment_ref IS NOT NULL
+                 ORDER BY revision DESC LIMIT 1",
+                (task, revision, dependency),
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(done) = done {
+            add(done, Kind::DependencyNode);
+        }
+    }
+    // The node whose report this node must read, when it is not a dependency edge
+    // (an exact report id of an earlier node).
+    for entry in crate::required_reports::selected(db, task, node).unwrap_or_default() {
+        let Some(report) = entry["report_id"].as_str() else {
+            continue;
+        };
+        let producer: Option<String> = db
+            .query_row(
+                "SELECT assignment_ref FROM runtime_nodes
+                 WHERE task_id=? AND stage='execution' AND status='completed'
+                   AND assignment_ref IS NOT NULL
+                   AND json_extract(result_json,'$.report_ref')=?
+                 ORDER BY revision DESC LIMIT 1",
+                (task, report),
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(done) = producer {
+            add(done, Kind::RequiredReportNode);
+        }
+    }
+    // The same node id in an earlier revision, else the nodes of the same role in the
+    // latest earlier revision that completed one.
+    let same: Option<String> = db
+        .query_row(
+            "SELECT assignment_ref FROM runtime_nodes
+             WHERE task_id=? AND revision<? AND node_id=? AND stage='execution'
+               AND status='completed' AND assignment_ref IS NOT NULL
+             ORDER BY revision DESC LIMIT 1",
+            (task, revision, node),
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(done) = same {
+        add(done, Kind::PriorRevisionNode);
+    } else if let Some(role) = role.as_deref() {
+        let mut statement = db.prepare(
+            "SELECT assignment_ref FROM runtime_nodes
+             WHERE task_id=?1 AND stage='execution' AND status='completed' AND assignment_ref IS NOT NULL
+               AND role=?2 AND revision=(SELECT max(revision) FROM runtime_nodes
+                 WHERE task_id=?1 AND revision<?3 AND stage='execution' AND status='completed'
+                   AND assignment_ref IS NOT NULL AND role=?2)
+             ORDER BY rowid DESC LIMIT 8",
+        )?;
+        let rows = statement
+            .query_map((task, role, revision), |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for done in rows {
+            add(done, Kind::PriorRevisionNode);
+        }
+    }
+    // Completed nodes of this revision whose paths overlap this node's.
+    let mut statement = db.prepare(
+        "SELECT assignment_ref,coalesce(scope_json,'[]') FROM runtime_nodes
+         WHERE task_id=? AND revision=? AND stage='execution' AND status='completed'
+           AND node_id!=? AND assignment_ref IS NOT NULL",
+    )?;
+    let overlapping = statement
+        .query_map((task, revision, node), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (done, done_scope) in overlapping {
+        let done_scope: Vec<String> = serde_json::from_str(&done_scope).unwrap_or_default();
+        if paths_overlap(scope, &done_scope) {
+            add(done, Kind::SameRoleNode);
+        }
+    }
+    Ok(out)
+}
+
+/// The window the route the assignment was dispatched on reports in the model
+/// catalogue (`context_window_tokens`, recorded with its route decision).
+fn catalogue_window(db: &Connection, task: &str, assignment: &str) -> CoreResult<Option<u64>> {
+    let raw: Option<Option<i64>> = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.decision.context_window_tokens') FROM runtime_events
+             WHERE task_id=? AND type='NATIVE_ROUTE_SELECTED' AND json_extract(payload_json,'$.assignment_ref')=?
+             ORDER BY id DESC LIMIT 1",
+            (task, assignment),
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .flatten()
+        .and_then(|w| u64::try_from(w).ok())
+        .filter(|w| *w > 0))
+}
+
+/// The saved sessions the assignment's node could continue, whatever the route, so
+/// route selection can prefer a route that matches one. The same relations and
+/// checks as [`find_tx`], made before the node has a route: a session whose size the
+/// engine did not report carries its estimate and [`fits_window`] decides against
+/// each candidate route's own window.
+pub fn warm_routes_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<Vec<Candidate>> {
+    // A retried or repaired node continues its own predecessor's session, if any.
+    if let Some(candidate) = find_tx(db, task, assignment)?
+        .candidate
+        .filter(|c| !c.kind.new_node())
+    {
+        return Ok(vec![candidate]);
+    }
+    let current: Option<(i64, String, String)> = db
+        .query_row(
+            "SELECT revision,node_id,coalesce(scope_json,'[]') FROM runtime_nodes
+             WHERE task_id=? AND assignment_ref=? AND stage='execution'",
+            (task, assignment),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((revision, node, scope)) = current else {
+        return Ok(Vec::new());
+    };
+    let scope: Vec<String> = serde_json::from_str(&scope).unwrap_or_default();
+    let gate = Gate {
+        window: None,
+        estimate: true,
+    };
+    let mut found = Vec::new();
+    for (done, kind) in node_sources(db, task, revision, &node, &scope, assignment)? {
+        if configured_by(db, task, &done)?.is_none() {
+            continue;
+        }
+        if let Some(candidate) = holder(db, task, &done, kind, gate)?.candidate {
+            found.push(candidate);
+        }
+    }
+    Ok(found)
+}
+
+/// A session's size when the engine reported none: the delivered instructions, capsule
+/// and briefs of its attempts (four bytes a token) plus an allowance for each turn's
+/// tool output. `None` when nothing was recorded for it.
+fn estimated_context(db: &Connection, task: &str, session: &str) -> CoreResult<Option<u64>> {
+    let (turns, attempts): (i64, Option<String>) = db.query_row(
+        "SELECT count(*),json_group_array(DISTINCT attempt_id) FROM usage_records
+         WHERE task_id=? AND engine_session_ref LIKE ?",
+        (task, format!("%:{session}")),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if turns == 0 {
+        return Ok(None);
+    }
+    let bytes: i64 = db.query_row(
+        "SELECT coalesce(sum(coalesce(json_extract(payload_json,'$.instructions.bytes'),0)
+            +coalesce(json_extract(payload_json,'$.capsule.bytes'),0)
+            +coalesce(json_extract(payload_json,'$.brief.bytes'),0)),0)
+         FROM runtime_events WHERE task_id=? AND type='NATIVE_ATTEMPT_DELIVERY'
+           AND json_extract(payload_json,'$.attempt') IN (SELECT value FROM json_each(?))",
+        (task, attempts.unwrap_or_else(|| "[]".into())),
+        |r| r.get(0),
+    )?;
+    Ok(Some(
+        u64::try_from(bytes).unwrap_or(0) / 4
+            + u64::try_from(turns).unwrap_or(0) * ESTIMATED_TURN_TOKENS,
+    ))
+}
+
+/// Whether a session may carry a new node: small enough to be worth re-reading and,
+/// with a catalogue window, small enough to leave room for the new brief.
+fn context_gate(
+    db: &Connection,
+    task: &str,
+    session: &str,
+    gate: Gate,
+) -> CoreResult<Result<(u64, &'static str), &'static str>> {
+    let window = gate.window;
+    let (used, basis) = match reported_context(db, task, session)? {
+        Some(total) => (total, "reported"),
+        // Without a figure from the engine only the route's own window lets the
+        // runtime size the session.
+        None if gate.estimate => match estimated_context(db, task, session)? {
+            Some(total) => (total, "estimated"),
+            None => return Ok(Err("context_unknown")),
+        },
+        None => return Ok(Err("context_unknown")),
+    };
+    if used > CONTEXT_LIMIT_TOKENS {
+        return Ok(Err("context_too_large"));
+    }
+    if window.is_some_and(|w| !fits_window(used, w)) {
+        return Ok(Err("context_too_large"));
+    }
+    Ok(Ok((used, basis)))
+}
+
+/// Whether a session of `used` tokens leaves room in `window` for the new brief and a
+/// fifth of the window kept free.
+pub fn fits_window(used: u64, window: u64) -> bool {
+    used + BRIEF_ALLOWANCE_TOKENS + window / WINDOW_MARGIN_DIVISOR <= window
+}
+
+/// What the context gate may use: the route's catalogue window, and whether a size
+/// the engine did not report may be estimated (with a window to size it against, or
+/// when route selection sizes it per route afterwards).
+#[derive(Clone, Copy)]
+struct Gate {
+    window: Option<u64>,
+    estimate: bool,
+}
+
+fn holder(
+    db: &Connection,
+    task: &str,
+    previous: &str,
+    kind: Kind,
+    gate: Gate,
+) -> CoreResult<Lookup> {
     let skip = |why| {
         Ok(Lookup {
             candidate: None,
@@ -281,7 +571,7 @@ fn holder(db: &Connection, task: &str, previous: &str, kind: Kind) -> CoreResult
     let Some((_, configured)) = configured_by(db, task, previous)? else {
         return skip("no_saved_session");
     };
-    let Some(candidate) = candidate_from(kind, previous, &configured) else {
+    let Some(mut candidate) = candidate_from(kind, previous, &configured) else {
         return skip("no_saved_session");
     };
     if !channels_ended(db, task, previous)? {
@@ -298,11 +588,13 @@ fn holder(db: &Connection, task: &str, previous: &str, kind: Kind) -> CoreResult
     if later || claimed(db, task, &candidate.session, previous)? {
         return skip("session_already_continued");
     }
-    if kind == Kind::SameRoleNode {
-        match reported_context(db, task, &candidate.session)? {
-            None => return skip("context_unknown"),
-            Some(total) if total > CONTEXT_LIMIT_TOKENS => return skip("context_too_large"),
-            Some(_) => {}
+    if kind.new_node() {
+        match context_gate(db, task, &candidate.session, gate)? {
+            Ok((used, basis)) => {
+                candidate.context_tokens = Some(used);
+                candidate.context_basis = Some(basis);
+            }
+            Err(why) => return skip(why),
         }
     }
     Ok(Lookup {
@@ -319,7 +611,12 @@ pub fn claim_tx(
     assignment: &str,
     candidate: &Candidate,
 ) -> CoreResult<bool> {
-    let again = holder(db, task, &candidate.holder_assignment, candidate.kind)?;
+    let window = catalogue_window(db, task, assignment)?;
+    let gate = Gate {
+        window,
+        estimate: window.is_some(),
+    };
+    let again = holder(db, task, &candidate.holder_assignment, candidate.kind, gate)?;
     if again.candidate.as_ref().map(|c| &c.session) != Some(&candidate.session) {
         return Ok(false);
     }

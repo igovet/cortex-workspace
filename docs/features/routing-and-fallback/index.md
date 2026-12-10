@@ -1327,14 +1327,26 @@ eligible candidates the rank criteria are, first difference wins:
    so no affinity or diversification preference moves a hot route ahead of a
    non-hot one. Unknown usage is never treated as hot.
 5. On escalation, an engine other than the one whose attempt fell short.
-6. Engine affinity (effective work-kind suitability). Built-in defaults
+6. Warm session: a route that can continue a saved engine session of an earlier
+   node this node depends on, reads the report of, or replaces (see
+   [session continuation](../failures-and-cancellation/index.md)) ranks ahead of
+   engine affinity, cost and plan usage. It only breaks a tie among routes that
+   already passed every rule above (owner rules, tier, effort, availability,
+   quota band, review independence): it never admits a route, changes a tier or
+   an effort, or overrides a pin, an owner request or a hint. The route must
+   match the saved session's engine, model and effort and, with the model
+   catalogue's window, leave room for the new brief. The decision records
+   `warm_session` (`kind`, `from_assignment`, `context_tokens`, `context_basis`), or
+   `warm_session.available: false` when sessions were warm but no eligible route
+   matched.
+7. Engine affinity (effective work-kind suitability). Built-in defaults
    (`WORK_KIND_ENGINES`): backend implementation, frontend without design and
    operations lean to `codex-acp`; frontend implementation with UI design,
    investigation, review, design, writing, planning and analysis lean to
    `claude-agent-acp`; debugging and testing are neutral. `routing.json`
    `engine_affinity` overrides it per work kind (see
    [configuration](../../configuration.md#routing-rules)).
-7. Plan usage, only as the last tie-breaker (rank version 15): among
+8. Plan usage, only as the last tie-breaker (rank version 15): among
    candidates equal on every step above, the lower exact used percentage
    wins, whenever every compared usage is known. Rank versions 13 and 14
    instead ranked a plan at least 10 points (`USAGE_MARGIN`) less used ahead
@@ -1353,10 +1365,10 @@ eligible candidates the rank criteria are, first difference wins:
    disappear from the observed catalog or are filtered out by hard
    eligibility, usage still compares nothing (`usage.scope` `none`). This
    does not make an unavailable or ineligible preferred route executable.
-8. Stable engine order.
+9. Stable engine order.
 
 `decided_by` names the first of these keys (`preference`, `purpose`, `hint`, `quota`,
-`diversify`, `affinity`, `used_percent`, `engine_order`) that
+`diversify`, `warm_session`, `affinity`, `used_percent`, `engine_order`) that
 separated the chosen candidate from the runner-up, or `only_candidate`; a pin
 records `pin`. It is never `balance`. The runner-up can be another model on
 the same engine, in which case `engine_order` is the usual answer.

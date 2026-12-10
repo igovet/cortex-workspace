@@ -38,7 +38,8 @@ export function breakdownView(b: TimeBreakdown | undefined, now: number): Breakd
   const working = WORKING.reduce((sum, key) => sum + ms(key), 0);
   const c = b.counts, plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
   const counts = [c.assignments && plural(c.assignments, "assignment"), c.reviewStarts && plural(c.reviewStarts, "review start"), c.retries && plural(c.retries, "retry", "retries"),
-    c.refusals && plural(c.refusals, "refusal"), c.verificationFailures && plural(c.verificationFailures, "failed verification")].filter(Boolean).join(" · ");
+    c.refusals && plural(c.refusals, "refusal"), c.verificationFailures && plural(c.verificationFailures, "failed verification"),
+    (c.sessionsResumed || c.sessionsFresh) && `${c.sessionsResumed ?? 0} of ${(c.sessionsResumed ?? 0) + (c.sessionsFresh ?? 0)} sessions resumed`].filter(Boolean).join(" · ");
   return { wallMs, rows, truncated: b.truncated, counts,
     summary: wallMs > 0 ? `${spendDuration(wallMs)}, ${Math.round(100 * working / wallMs)}% working` : "Nothing recorded yet" };
 }
