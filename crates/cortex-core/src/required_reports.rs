@@ -173,10 +173,64 @@ pub struct ReadCoverage {
     pub complete: bool,
     pub missing: Vec<Range<u64>>,
     pub next_cursor: Option<String>,
+    /// A whole report whose delivered digest satisfies it except for the
+    /// essential ranges listed in `missing`.
+    pub digest: bool,
+}
+
+/// Runtime receipt that the digest of one required report was delivered to a
+/// worker channel and attempt. Its `essential` ranges (possibly none) are the only
+/// parts of a whole-report requirement that still need a full read.
+pub const DIGEST_EVENT: &str = "REQUIRED_REPORT_DIGEST_DELIVERED";
+
+/// The essential character ranges recorded by the digest receipt of a whole-report
+/// requirement on this assignment, channel and attempt, or `None` without one.
+fn digest_receipt(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    channel: &str,
+    attempt: &str,
+    required: &Value,
+) -> CoreResult<Option<Vec<(u64, u64)>>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type=?2 AND actor='runtime' AND id>?3
+             AND json_extract(payload_json,'$.assignment_ref')=?4 AND json_extract(payload_json,'$.channel_id')=?5
+             AND json_extract(payload_json,'$.attempt')=?6 AND json_extract(payload_json,'$.report_id')=?7
+             AND json_extract(payload_json,'$.sha256')=?8 ORDER BY id DESC LIMIT 1",
+            (
+                task,
+                DIGEST_EVENT,
+                required["binding_event"].as_i64().unwrap_or(0),
+                assignment,
+                channel,
+                attempt,
+                required["report_id"].as_str(),
+                required["sha256"].as_str(),
+            ),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let payload: Value = serde_json::from_str(&raw)?;
+    Ok(Some(
+        payload["essential"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["start"].as_u64().zip(r["end"].as_u64()))
+            .filter(|(start, end)| start < end)
+            .collect(),
+    ))
 }
 
 /// Match receipts from the current channel and attempt. Whole reports retain
-/// their linked-cursor requirement. Sections may combine positioned pages.
+/// their linked-cursor requirement unless the runtime delivered the report digest
+/// on this channel and attempt: that satisfies everything but the digest's
+/// essential sections. Sections may combine positioned pages.
 pub fn read_coverage(
     db: &Connection,
     task: &str,
@@ -186,6 +240,27 @@ pub fn read_coverage(
     required: &Value,
     verified_total: Option<u64>,
 ) -> CoreResult<ReadCoverage> {
+    let section = required["section"]["start"]
+        .as_u64()
+        .zip(required["section"]["end"].as_u64());
+    // A delivered digest turns a whole-report requirement into one over the ranges
+    // it marked essential (none: satisfied).
+    let sections: Vec<(u64, u64)> = match section {
+        Some(one) => vec![one],
+        None => match digest_receipt(db, task, assignment, channel, attempt, required)? {
+            Some(essential) if essential.is_empty() => {
+                return Ok(ReadCoverage {
+                    complete: true,
+                    missing: Vec::new(),
+                    next_cursor: None,
+                    digest: true,
+                })
+            }
+            Some(essential) => essential,
+            None => Vec::new(),
+        },
+    };
+    let section_end = sections.iter().map(|s| s.1).max();
     let mut statement = db.prepare(
         "SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type='REPORT_PAGE_READ' AND actor='runtime' AND id>?2
          AND json_extract(payload_json,'$.assignment_ref')=?3 AND json_extract(payload_json,'$.channel_id')=?4
@@ -202,9 +277,6 @@ pub fn read_coverage(
         required["report_id"].as_str(),
         required["sha256"].as_str(),
     ))?;
-    let section = required["section"]["start"]
-        .as_u64()
-        .zip(required["section"]["end"].as_u64());
     let mut ranges = Vec::new();
     let mut whole_pages = Vec::new();
     let mut count = 0;
@@ -227,7 +299,7 @@ pub fn read_coverage(
         if start >= end || end > total || verified_total.is_some_and(|expected| total != expected) {
             continue;
         }
-        if let Some((_, required_end)) = section {
+        if let Some(required_end) = section_end {
             if required_end <= total {
                 ranges.push((start, end));
             }
@@ -266,6 +338,7 @@ pub fn read_coverage(
                     complete: true,
                     missing: Vec::new(),
                     next_cursor: None,
+                    digest: false,
                 });
             }
         }
@@ -273,25 +346,32 @@ pub fn read_coverage(
     if count > 10000 {
         return refuse("required_report_read_limit");
     }
-    if let Some((mut covered, required_end)) = section {
+    if section_end.is_some() {
         ranges.sort_unstable();
         let mut missing = Vec::new();
-        for (start, end) in ranges {
-            if covered >= required_end {
-                break;
+        for (from, required_end) in sections {
+            let mut covered = from;
+            for &(start, end) in &ranges {
+                if covered >= required_end {
+                    break;
+                }
+                if end <= covered {
+                    continue;
+                }
+                if start > covered {
+                    missing.push(covered..start.min(required_end));
+                }
+                covered = covered.max(end);
             }
-            if start > covered {
-                missing.push(covered..start.min(required_end));
+            if covered < required_end {
+                missing.push(covered..required_end);
             }
-            covered = covered.max(end);
-        }
-        if covered < required_end {
-            missing.push(covered..required_end);
         }
         return Ok(ReadCoverage {
             complete: missing.is_empty(),
             missing,
             next_cursor: None,
+            digest: section.is_none(),
         });
     }
     let missing = verified_total
@@ -303,5 +383,6 @@ pub fn read_coverage(
         complete: false,
         missing,
         next_cursor: resume_cursor,
+        digest: false,
     })
 }

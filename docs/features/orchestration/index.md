@@ -183,13 +183,32 @@ the runtime observed it change (line counts are not recorded; the digest says
 so), the checks that did not pass, and the report to read on demand. A digest
 never replaces the report and is not a read.
 
-Required reports (`required_reports`) keep their exact read accounting. At
-dispatch the runtime reads the unread pages of each required report (whole
-report or section) for the worker through `read_report` on the worker's own
-channel and attempt, so they are recorded reads, and lists them as
-`required_reports_delivered`. The first `result_submit` therefore does not meet
-`required_reports_unread`. Delivery is bounded; a report it does not reach to
-its end stays listed with `next_cursor` and stays required.
+Required reports (`required_reports`) keep their exact read accounting, bound
+to the worker's own channel, attempt and report edition. At dispatch the runtime
+delivers each whole required report as a runtime-built digest (at most 1 500
+characters, with section headings and character ranges) and records a receipt
+that counts as reading it, except for the essential sections the digest names;
+those pages, and the pages of a plan-specified section, are read for the worker
+through `read_report` on its channel and listed in `required_reports_delivered`.
+The first `result_submit` therefore does not meet `required_reports_unread`.
+Delivery is bounded (16 000 characters of pages); whatever it does not reach
+stays listed and required, and the full report text stays available through
+`read_report`.
+
+## Size of a worker's first turn
+
+A worker's brief and capsule are bounded so its first turn is fast and cheap
+(typically at most 12 KB and 15 KB). The brief delivers the owner's messages
+once: the newest three whole, older ones as ids with a one-line summary, a size
+and a digest, readable with `read_source` `steering:<id>:constraint`. The
+worker capsule does not repeat them: owner messages, constraints, event history,
+answered questions and other attempts are ids with one-line summaries; nodes the
+worker does not depend on carry status and report ids only; the plan summary
+holds the plan in force; the original goal is a preview with a source reference.
+A capsule above its typical size drops the sections a worker least needs to
+counts and carries `capsule_budget` (`truncated: true`, the original character
+count, the dropped sections and where to read them). The worker's own objective
+is never reduced.
 
 ## Risk-based review
 

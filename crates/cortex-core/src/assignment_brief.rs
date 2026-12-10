@@ -27,10 +27,14 @@ pub const SECTIONS_MISSING: &str = "report_sections_missing";
 pub const PAGE_CHARACTERS: i64 = 4000;
 /// Owner messages carried in a brief, newest kept; each text bounded below.
 const OWNER_MESSAGES: usize = 10;
+/// Newest owner messages delivered whole; older ones are ids with a one-line summary.
+const RECENT_MESSAGES: usize = 3;
+const SHORT_MESSAGE_CHARS: usize = 240;
+const SUMMARY_CHARS: usize = 120;
 const MESSAGE_CHARS: usize = 1500;
-const DENIAL_CHARS: usize = 4000;
+const DENIAL_CHARS: usize = 1500;
 /// Bound exact owner decisions in the worker brief. Entries are never partially copied.
-const OWNER_DECISION_BRIEF_CHARS: usize = 6000;
+const OWNER_DECISION_BRIEF_CHARS: usize = 2500;
 
 /// One `##` section of a report structure.
 pub struct Section {
@@ -879,11 +883,27 @@ pub fn constraints(db: &Connection, task: &str) -> CoreResult<Value> {
         .query_map((task, OWNER_MESSAGES as i64 + 1), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     let more = rows.len() > OWNER_MESSAGES;
-    let messages: Vec<Value> = rows
+    // The newest messages are delivered whole; an older long one is listed by id with
+    // a one-line summary and stays readable through read_source `steering:<id>:constraint`.
+    let kept: Vec<&(i64, String)> = rows.iter().take(OWNER_MESSAGES).collect();
+    let messages: Vec<Value> = kept
         .iter()
-        .take(OWNER_MESSAGES)
+        .take(RECENT_MESSAGES)
         .rev()
         .map(|(id, text)| json!({"event_id":id,"text":bounded(text, MESSAGE_CHARS)}))
+        .collect();
+    let earlier: Vec<Value> = kept
+        .iter()
+        .skip(RECENT_MESSAGES)
+        .rev()
+        .map(|(id, text)| {
+            if text.chars().count() <= SHORT_MESSAGE_CHARS {
+                json!({"event_id":id,"text":text})
+            } else {
+                json!({"event_id":id,"summary":text.chars().take(SUMMARY_CHARS).collect::<String>(),
+                    "size_chars":text.chars().count()})
+            }
+        })
         .collect();
     let all = crate::lifecycle::steering::denials(db, task)?;
     let mut paths = Vec::new();
@@ -919,10 +939,73 @@ pub fn constraints(db: &Connection, task: &str) -> CoreResult<Value> {
     if total > retained_count {
         value["owner_decisions_omitted"] = json!(total - retained_count);
     }
+    if !earlier.is_empty() {
+        value["earlier_owner_messages"] = json!(earlier);
+        value["earlier_owner_messages_read_with"] =
+            json!("read_source steering:<event_id>:constraint (full text, size_chars and sha256)");
+    }
     if more {
-        value["older_owner_messages"] = json!("retained in the capsule's retained_user_messages");
+        value["older_owner_messages"] = json!("older still: list_sources, then read_source with steering:<id>:constraint; the capsule lists their ids");
     }
     Ok(value)
+}
+
+/// Typical size of an execution brief, in characters of its JSON. A brief above it
+/// sheds the reference material below, in order; the assignment itself (objective,
+/// scope, required reading, delivered digests and pages) is never reduced.
+pub const BRIEF_CHARS: usize = 12_000;
+
+/// Hold an execution brief to [`BRIEF_CHARS`] where the reference material allows.
+/// Reduced parts become ids and counts, and `brief_budget` records
+/// `truncated: true`, the original size and what was reduced.
+pub fn bound(brief: &mut Value) {
+    let size = |v: &Value| v.to_string().chars().count();
+    let original = size(brief);
+    if original <= BRIEF_CHARS {
+        return;
+    }
+    let mut reduced: Vec<&str> = Vec::new();
+    // Owner answers and write denials are never reduced here.
+    let steps: [(&str, fn(&mut Value)); 3] = [
+        ("predecessor_digest summaries", |b| {
+            for entry in b["predecessor_digest"].as_array_mut().into_iter().flatten() {
+                if let Some(text) = entry["summary"].as_str() {
+                    entry["summary"] = json!(text.chars().take(300).collect::<String>());
+                }
+                entry["changed_files"]["paths"] = json!([]);
+            }
+        }),
+        ("earlier_owner_messages", |b| {
+            if let Some(list) = b["constraints"]["earlier_owner_messages"].as_array() {
+                let ids: Vec<Value> = list.iter().map(|m| m["event_id"].clone()).collect();
+                b["constraints"]["earlier_owner_messages"] = json!({"ids":ids,
+                    "read_with":"read_source steering:<id>:constraint"});
+            }
+        }),
+        ("predecessor_reports", |b| {
+            if let Some(list) = b["predecessor_reports"].as_array().cloned() {
+                if list.len() > 6 {
+                    let rest = list.len() - 6;
+                    let mut kept: Vec<Value> = list.into_iter().take(6).collect();
+                    kept.push(json!({"more_reports":rest,"read_with":"list_reports"}));
+                    b["predecessor_reports"] = json!(kept);
+                }
+            }
+        }),
+    ];
+    for (name, step) in steps {
+        if size(brief) <= BRIEF_CHARS {
+            break;
+        }
+        let before = size(brief);
+        step(brief);
+        if size(brief) < before {
+            reduced.push(name);
+        }
+    }
+    brief["brief_budget"] = json!({"truncated":!reduced.is_empty(),"original_characters":original,
+        "characters":size(brief),"limit":BRIEF_CHARS,"reduced":reduced,
+        "source":"read_capsule, read_report, list_sources and read_source"});
 }
 
 /// What the plan requires for acceptance: the runtime's own verification commands.

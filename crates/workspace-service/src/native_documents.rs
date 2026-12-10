@@ -1712,14 +1712,26 @@ mod required_read_tests {
         )
         .expect("required reports are delivered inline");
         assert_eq!(delivery["delivered_as_read"], true);
-        let delivered: Vec<&str> = delivery["items"]
+        // A whole report arrives as a runtime digest (its receipt counts as the
+        // read); the planner-specified section arrives as its pages.
+        let digests: Vec<&str> = delivery["digests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["report_id"].as_str())
+            .collect();
+        let pages: Vec<&str> = delivery["items"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|p| p["report_id"].as_str())
             .collect();
-        assert!(delivered.contains(&seed.report_id.as_str()));
-        assert!(delivered.contains(&report.report_id.as_str()));
+        assert!(digests.contains(&seed.report_id.as_str()));
+        assert!(pages.contains(&report.report_id.as_str()));
+        assert!(!pages.contains(&seed.report_id.as_str()));
+        for digest in delivery["digests"].as_array().unwrap() {
+            assert!(digest.to_string().chars().count() <= 1_500);
+        }
         assert!(unread(&store, &replacement, &replacement_identity).is_none());
         assert!(crate::native_review_delivery::inline(
             &store,

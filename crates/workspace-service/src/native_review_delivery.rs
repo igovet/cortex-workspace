@@ -35,12 +35,12 @@ pub(super) fn inline(
     // An execution worker refused `required_reports_unread` gets the unread pages of
     // its required reports the same way, recorded as the matching `read_report` reads.
     if code == "required_reports_unread" && i.stage.as_deref() == Some("execution") {
-        let delivered = required(store, c, i);
-        if delivered.is_empty() {
+        let (digests, delivered) = required(store, c, i);
+        if delivered.is_empty() && digests.is_empty() {
             return None;
         }
-        return Some(json!({"delivered_as_read":true,"items":delivered,
-            "note":"These pages of your required reports were read for you on this channel and count as read. Submit the same result again; a report not fully delivered (its entry has next_cursor) stays listed in missing and the next refusal continues where this one stopped."}));
+        return Some(json!({"delivered_as_read":true,"digests":digests,"items":delivered,
+            "note":"Each required report was delivered to you as a digest and counts as read, except the essential sections the digest names; those pages were read for you and count as read. A section requirement and anything not delivered stays listed in missing and the next refusal continues where this one stopped. Submit the same result again."}));
     }
     if i.stage.as_deref() != Some("review") {
         return None;
@@ -228,73 +228,152 @@ fn reports(store: &Store, c: &Credential, i: &Identity, missing: &[String]) -> V
     out
 }
 
-/// The unread pages of the execution worker's required reports (whole report or its
-/// required section), read through `read_report` so each page is the recorded read.
-fn required(store: &Store, c: &Credential, i: &Identity) -> Vec<Value> {
+/// Content bytes of required-report pages delivered inline to an execution worker:
+/// planner-specified sections and the essential sections a digest names. Whole
+/// reports are delivered as digests and add none.
+const REQUIRED_INLINE_BYTES: usize = 16_000;
+
+/// The text of a report edition, read directly (no receipt), for section anchors
+/// only. `None` when it cannot be read; the digest then has no anchors.
+fn report_text(store: &Store, i: &Identity, id: &str) -> Option<String> {
+    let filename: String = store
+        .read(|db| {
+            Ok(rusqlite::OptionalExtension::optional(db.query_row(
+                "SELECT filename FROM reports WHERE task_id=? AND id=? AND kind='report'",
+                (&i.task, id),
+                |r| r.get::<_, String>(0),
+            ))?)
+        })
+        .ok()??;
+    if filename.contains('/') || filename.contains("..") {
+        return None;
+    }
+    std::fs::read_to_string(store.key().directory().join(&i.task).join(filename)).ok()
+}
+
+/// Read `start..end` of a required report through `read_report`, each page the
+/// recorded read, into `out`.
+#[allow(clippy::too_many_arguments)]
+fn read_range(
+    store: &Store,
+    c: &Credential,
+    i: &Identity,
+    id: &str,
+    start: u64,
+    end: u64,
+    spent: &mut usize,
+    out: &mut Vec<Value>,
+) {
+    let mut args = if start == 0 {
+        json!({"report_id":id})
+    } else {
+        json!({"report_id":id,"start":start})
+    };
+    for _ in 0..25 {
+        let Ok(page) = crate::native_documents::execute(store, c, i, "read_report", &args) else {
+            break;
+        };
+        let Some(markdown) = page["markdown"].as_str() else {
+            break;
+        };
+        *spent += markdown.len();
+        let next = page["next_cursor"].clone();
+        out.push(json!({"report_id":id,"markdown":markdown,"next_cursor":next,
+            "sha256":page["sha256"],"total_characters":page["total_characters"],
+            "start_character":page["start_character"],"end_character":page["end_character"]}));
+        let reached = page["end_character"].as_u64().is_some_and(|got| got >= end);
+        let Some(cursor) = next
+            .as_str()
+            .filter(|_| !reached && *spent < REQUIRED_INLINE_BYTES)
+        else {
+            break;
+        };
+        args = json!({"cursor":cursor});
+    }
+}
+
+/// What the execution worker's pending required reports are delivered as, recorded
+/// by the runtime on its own channel and attempt: for each whole report its digest
+/// (with the receipt that satisfies the requirement except for the essential
+/// sections the digest names), and the pages of the essential sections and of any
+/// planner-specified section, read through `read_report` so each page is the
+/// recorded read. The full report text stays readable with `read_report`.
+fn required(store: &Store, c: &Credential, i: &Identity) -> (Vec<Value>, Vec<Value>) {
     let pending = store
         .read(|db| crate::native_results::required_report_preflight(store, db, &c.channel_id, i))
         .unwrap_or_default();
-    let mut out = Vec::new();
+    let (mut digests, mut pages) = (Vec::new(), Vec::new());
     let mut spent = 0usize;
     for item in pending.iter().take(MAX_ITEMS) {
         let Some(id) = item["report_id"].as_str().filter(|_| item["reason"].is_null()) else {
             continue;
         };
-        if spent >= INLINE_BYTES {
+        if spent >= REQUIRED_INLINE_BYTES {
             break;
         }
-        let section_end = item["section"]["end"].as_u64();
-        let mut args = if let Some(cursor) = item["next_cursor"].as_str() {
-            json!({"cursor":cursor})
-        } else {
+        if let Some(end) = item["section"]["end"].as_u64() {
+            // A planner-specified section is the required reading itself.
             let start = item["missing_characters"][0]["start"].as_u64().unwrap_or(0);
-            if start == 0 {
-                json!({"report_id":id})
-            } else {
-                json!({"report_id":id,"start":start})
+            read_range(store, c, i, id, start, end, &mut spent, &mut pages);
+            continue;
+        }
+        let ranges: Vec<(u64, u64)> = if item["digest_essential"] == true {
+            item["missing_characters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["start"].as_u64().zip(r["end"].as_u64()))
+                .collect()
+        } else {
+            let sha = item["sha256"].as_str().unwrap_or_default();
+            let text = report_text(store, i, id);
+            let Ok((digest, essential)) = store.read(|db| {
+                cortex_core::report_digest::build(db, &i.task, id, sha, text.as_deref())
+            }) else {
+                continue;
+            };
+            let Some(assignment) = i.assignment.as_deref() else {
+                continue;
+            };
+            let payload = json!({"assignment_ref":assignment,"channel_id":c.channel_id,
+                "attempt":i.attempt,"report_id":id,"sha256":sha,
+                "essential":essential.iter().map(|(s, e)| json!({"start":s,"end":e})).collect::<Vec<_>>(),
+                "digest_characters":digest.to_string().chars().count()});
+            let task = i.task.clone();
+            let recorded = store.write(|db| {
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    &task,
+                    cortex_core::required_reports::DIGEST_EVENT,
+                    payload,
+                )
+                .map(|_| ())
+            });
+            if recorded.is_err() {
+                continue;
             }
+            digests.push(digest);
+            essential
         };
-        let mut pages = 0;
-        loop {
-            let Ok(page) = crate::native_documents::execute(store, c, i, "read_report", &args)
-            else {
-                break;
-            };
-            let Some(markdown) = page["markdown"].as_str() else {
-                break;
-            };
-            spent += markdown.len();
-            let next = page["next_cursor"].clone();
-            out.push(json!({"report_id":id,"markdown":markdown,"next_cursor":next,
-                "sha256":page["sha256"],"total_characters":page["total_characters"],
-                "start_character":page["start_character"],"end_character":page["end_character"]}));
-            let reached = section_end
-                .zip(page["end_character"].as_u64())
-                .is_some_and(|(end, got)| got >= end);
-            let Some(cursor) = next.as_str().filter(|_| !reached) else {
-                break;
-            };
-            pages += 1;
-            if pages >= 25 || spent >= INLINE_BYTES {
-                break;
-            }
-            args = json!({"cursor":cursor});
+        for (start, end) in ranges {
+            read_range(store, c, i, id, start, end, &mut spent, &mut pages);
         }
     }
-    out
+    (digests, pages)
 }
 
-/// The required reports of an execution assignment delivered at dispatch: the same
-/// recorded `read_report` pages a `required_reports_unread` refusal would deliver,
-/// so the first submission needs no refusal round. Bounded like the refusal
-/// delivery; whatever it does not reach stays required and unread.
+/// The required reports of an execution assignment delivered at dispatch: a digest
+/// of each whole report plus the pages of its essential and specified sections, so
+/// the first submission needs no refusal round. Bounded; whatever is not reached
+/// stays required and unread.
 pub(super) fn at_dispatch(store: &Store, c: &Credential, i: &Identity) -> Option<Value> {
     if i.stage.as_deref() != Some("execution") {
         return None;
     }
-    let delivered = required(store, c, i);
-    (!delivered.is_empty()).then(|| json!({"delivered_as_read":true,"items":delivered,
-        "note":"These pages of your required reports were read for you on this channel and count as read. A report whose entry has next_cursor was not delivered to its end: read the rest with read_report before submitting."}))
+    let (digests, delivered) = required(store, c, i);
+    (!digests.is_empty() || !delivered.is_empty()).then(|| json!({"delivered_as_read":true,
+        "digests":digests,"items":delivered,
+        "note":"Each digest was built by the runtime from the report's recorded result and headings; receiving it counts as reading that report, except for the essential sections it names, whose pages are in items and count as read. A digest is not the report: use read_report with report_id (and start for a section) when you need the full text. A page in items whose entry has next_cursor was not delivered to its end: read the rest with read_report before submitting."}))
 }
 
 /// The refusal reply with its inline delivery attached (and the message naming it).

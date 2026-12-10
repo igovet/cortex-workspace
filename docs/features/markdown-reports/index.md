@@ -104,11 +104,20 @@ A null next cursor marks the final page. Each direct read produces an exact rece
 An oversized page requests a smaller limit. Reads on another channel, skipped
 page chains and incomplete ranges do not satisfy the requirement.
 
-The runtime also delivers these reads when the assignment is dispatched: the
-same pages, under the same budget, recorded on the worker's own channel and
-attempt and listed as `required_reports_delivered` in the brief, so the first
-submission does not meet the refusal below. A predecessor digest in the brief is
-context only and never counts as a read.
+The runtime also delivers the required reports when the assignment is dispatched,
+listed as `required_reports_delivered` in the brief, so the first submission does not
+meet the refusal below. A whole report is delivered as a digest (at most 1 500
+characters: conclusion, outcome, changed files, open blocker or remaining work,
+verified checks, and the report's section headings with character ranges), built by
+the runtime and never by a model, with a receipt recorded on the worker's own channel
+and attempt for that exact edition; receiving the digest counts as reading the
+report, except for the essential sections it names (the sections with open items,
+each at most 6 000 characters), whose pages are delivered with it and recorded as
+reads. A digest that had to drop content carries `truncated: true`, the original
+size and the report to read. Read the full text any time with `read_report`
+(`start` positions a section). A required section set by the plan is delivered as
+pages, never as a digest, under a 16 000 character budget. A predecessor digest
+(`predecessor_digest`) in the brief is context only and never counts as a read.
 
 The worker receives an observation of outstanding required reads with the
 assignment. Refresh it in `read_capsule` under `result_preflight.required_reports`.
@@ -118,11 +127,11 @@ and refresh for any further gaps. Satisfied requirements disappear while their
 report binding and attempt remain valid. A replacement attempt reads the
 material on its own channel. The same outstanding reads produce
 `required_reports_unread` if a submission is attempted before they are complete.
-That refusal names the missing reports and carries `inline_reads`: the current
-unread pages (the required section, or the whole report within a 64 000 byte
-budget) read for the worker on its own channel exactly as `read_report` records
-them, so the same submission passes next. Pages beyond the budget stay listed and
-the next refusal continues there; the second identical refusal is recorded with
+That refusal names the missing reports and carries `inline_reads`: the digests of
+whole reports not yet delivered and the current unread pages (a required section or
+an essential section) read for the worker on its own channel exactly as `read_report`
+records them, so the same submission passes next. Pages beyond the 16 000 byte
+budget stay listed and the next refusal continues there; the second identical refusal is recorded with
 the unread reports disclosed instead of repeated.
 The runtime rechecks the immutable bytes on submission. If an exact input is
 unavailable, the worker can report the blocker through its question route.

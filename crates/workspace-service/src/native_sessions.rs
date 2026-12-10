@@ -2753,8 +2753,9 @@ impl SessionDriver {
     pub async fn prepare_assignment_brief(
         &self,
         owner: &OwnerEpoch,
-        brief: Value,
+        mut brief: Value,
     ) -> CoreResult<String> {
+        cortex_core::assignment_brief::bound(&mut brief);
         let c = self.credential.clone();
         let owner = owner.clone();
         let root = self.policy.root.clone();
