@@ -5,7 +5,7 @@
   position: relative; padding: 12px 14px 10px; border-radius: var(--r-composer); border: 1px solid var(--line-strong); background: var(--bg-raised);
   box-shadow: var(--elev-1); transition: border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-base) var(--ease-out);
 }
-.composer.mc.mc-chat:focus-within { border-color: color-mix(in srgb, var(--accent) 50%, var(--line-strong)); box-shadow: var(--focus-ring-soft), var(--elev-1); }
+.composer.mc.mc-chat:focus-within { border-color: var(--line-strong); box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 18%, transparent), var(--elev-1); }
 .composer.mc.mc-chat .mc-field > :is(textarea, .mc-mirror) { font-family: var(--font); font-size: 15px; line-height: 1.5; }
 .composer.mc.mc-chat .mc-field > :is(textarea, .mc-mirror)::placeholder { color: var(--fg-3); }
 .composer.mc.mc-chat .mc-field > textarea:not(:disabled) { min-height: 52px; max-height: min(40vh, 280px); }
@@ -33,9 +33,9 @@
 .composer.mc.mc-chat .c-end .ib:not(.mc-send) { width: 32px; height: 32px; border-radius: 50%; color: var(--fg-3); }
 
 /* One primary button; its role follows the state: Stop, Send, or a compact Resume. */
-.composer.mc.mc-chat .mc-send { position: relative; width: 32px; height: 32px; min-height: 32px; padding: 0; border-radius: 50%; transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), opacity var(--motion-fast) var(--ease-out); }
+.composer.mc.mc-chat .mc-send { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px; min-height: 32px; padding: 0; line-height: 0; border-radius: 50%; transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), opacity var(--motion-fast) var(--ease-out); }
 .composer.mc.mc-chat .mc-send.mc-send-text { width: auto; padding: 0 12px; gap: 6px; border-radius: var(--r-pill); font: 550 13px/1 var(--font); white-space: nowrap; }
-.composer.mc.mc-chat .mc-send .i { width: 18px; height: 18px; }
+.composer.mc.mc-chat .mc-send .i { display: block; flex: none; margin: 0; width: 18px; height: 18px; }
 .composer.mc.mc-chat .mc-send.mc-send-text > .i { width: 14px; height: 14px; flex: none; }
 .composer.mc.mc-chat .mc-send .i-stop { width: 16px; height: 16px; }
 

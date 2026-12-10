@@ -60,7 +60,7 @@ html:not([data-shell="phone"]) dialog.dlg { box-shadow: var(--elev-3); border-ra
 .ws-tooltip[popover] { box-shadow: var(--elev-1); border: 1px solid var(--line-strong); }
 .composer { box-shadow: var(--elev-1); transition: border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-base) var(--ease-out); }
 .task-conversation .composer, .composer.mc.mc-chat { box-shadow: var(--elev-1); }
-.task-conversation .composer:focus-within, .composer.mc.mc-chat:focus-within, .composer:focus-within { border-color: color-mix(in srgb, var(--accent) 50%, var(--line-strong)); box-shadow: var(--focus-ring-soft), var(--elev-1); }
+.task-conversation .composer:focus-within, .composer.mc.mc-chat:focus-within, .composer:focus-within { border-color: var(--line-strong); box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg) 18%, transparent), var(--elev-1); }
 .d-dock .composer { box-shadow: var(--elev-1); }
 
 /* ---------- Toggles, checks, scrollbars, empty states ---------- */
