@@ -88,30 +88,36 @@ impl Credential {
 pub(crate) fn providers(home: &Path) -> Vec<Provider> {
     let dir = home.join(".config/opencode");
     let (config, problems) = read_native_owner_configuration(&dir);
-    if !problems.is_empty()
-        || NATIVE_OWNER_FILES.iter().any(|name| {
-            Path::new("/etc/opencode")
-                .join(name)
-                .try_exists()
-                .unwrap_or(true)
-        })
-        || [dir.as_path(), Path::new("/etc/opencode")]
-            .into_iter()
-            .any(|root| {
-                ["plugins", "plugin"].into_iter().any(|name| {
-                    match std::fs::read_dir(root.join(name)) {
-                        Ok(mut entries) => entries.next().is_some(),
-                        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-                    }
-                })
-            })
-    {
+    if !problems.is_empty() {
         return vec![];
     }
-    extract(&config, home, &dir)
+    // A system config file or a plugin directory can change a provider's transport or
+    // credential in ways this reader cannot see. The provider is still listed, so its
+    // usage row is never silently absent, but no key is read and no request is sent for it.
+    let overridden = NATIVE_OWNER_FILES.iter().any(|name| {
+        Path::new("/etc/opencode")
+            .join(name)
+            .try_exists()
+            .unwrap_or(true)
+    }) || [dir.as_path(), Path::new("/etc/opencode")]
+        .into_iter()
+        .any(|root| {
+            ["plugins", "plugin"].into_iter().any(|name| {
+                match std::fs::read_dir(root.join(name)) {
+                    Ok(mut entries) => entries.next().is_some(),
+                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                }
+            })
+        });
+    extract(&config, home, &dir, !overridden)
 }
 
-fn extract(config: &Map<String, Value>, home: &Path, dir: &Path) -> Vec<Provider> {
+fn extract(
+    config: &Map<String, Value>,
+    home: &Path,
+    dir: &Path,
+    send_credentials: bool,
+) -> Vec<Provider> {
     fn list<'a>(config: &'a Map<String, Value>, key: &str) -> Option<Option<&'a Vec<Value>>> {
         match config.get(key) {
             None => Some(None),
@@ -176,7 +182,7 @@ fn extract(config: &Map<String, Value>, home: &Path, dir: &Path) -> Vec<Provider
                     v.as_object()
                         .is_none_or(|models| models.values().any(has_model_override))
                 });
-            let credential = if package && !overrides {
+            let credential = if send_credentials && package && !overrides {
                 provider[options]["apiKey"].as_str().and_then(|raw| {
                     if raw.contains("{env:") {
                         return None;

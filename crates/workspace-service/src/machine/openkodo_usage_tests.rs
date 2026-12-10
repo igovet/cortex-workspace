@@ -351,3 +351,27 @@ fn the_observed_plan_name_is_kept_for_the_concurrency_limit() {
     assert_eq!(plan_name(&json!({"api_version":1,"plan":"Go\nrm -rf"})), None);
     assert_eq!(plan_name(&json!({"api_version":2,"plan":"Go"})), None);
 }
+
+#[test]
+fn a_plugin_directory_keeps_the_provider_listed_but_sends_no_key() {
+    let f = Fixture::new();
+    // The shape of a real owner config: no apiKey (the key comes from the environment).
+    f.config(&json!({"providers":{"openkodo":{
+        "name":"OpenKodo Pro",
+        "env":["OPENKODO_KEY"],
+        "package":"@opencode/ai/providers/openai-compatible",
+        "settings":{"baseURL":"https://api.openkodo.ai/v1"},
+        "models":{"m":{"name":"M","variants":[{"id":"low","body":{"reasoning_effort":"low"}}]}}
+    }}}));
+    let ps = f.providers();
+    assert_eq!(ps.len(), 1);
+    assert!(ps[0].target().is_none());
+    assert_eq!(ps[0].usage_record(&f.0, AT)["id"], "openkodo");
+    let plugins = f.0.join(".config/opencode/plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(plugins.join("limits.js"), "export default {}").unwrap();
+    f.config(&json!({"providers":{"openkodo":definition("https://api.openkodo.ai/v1", KEY)}}));
+    let ps = f.providers();
+    assert_eq!(ps.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["openkodo"]);
+    assert!(ps[0].target().is_none(), "no key is used while a plugin may change the route");
+}

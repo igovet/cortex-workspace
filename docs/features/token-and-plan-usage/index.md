@@ -430,4 +430,6 @@ removed provider shows nothing and keeps no cache), at most once a minute per ke
 without a model turn, and feeds the same plan-window observations that routing and
 Auto use for Codex and Claude. See `crates/workspace-service/src/machine/openkodo_usage.rs`.
 
+An enabled OpenKodo provider always has a row in the sidebar usage line and the limits popover. When no key can be read for it (the key comes from an environment variable or the OpenCode credential store, a plugin directory or a system configuration file may change the route, or the first read has not returned yet) the row shows each window as "Not reported" and no request is sent: the provider stays listed, but only a plain `apiKey` in an unmodified configuration is ever used.
+
 The OpenKodo usage reader also keeps the response's `plan` name (short plain text, only from an `api_version` 1 response) in its private cache. It is not shown as usage; the service maps it to the plan's published concurrent-request limit as an automatic session-slot limit (see Automatic limits in routing and fallback).
