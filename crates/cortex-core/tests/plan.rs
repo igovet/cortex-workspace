@@ -1417,6 +1417,14 @@ fn owner_message_naming_a_removed_path_retires_its_owed_checks() {
 }
 
 #[test]
+fn bare_directory_name_retires_the_owed_checks_under_it() {
+    let (_p, s, _) = owed_dist_scenario(Some("удали dist, тесты только проектные"), false);
+    assert_eq!(owed(&s), vec![json!(["bash", "test-all.sh"])]);
+    let (_p, s, _) = owed_dist_scenario(Some("remove the tests"), false);
+    assert_eq!(owed(&s).len(), 5);
+}
+
+#[test]
 fn only_the_named_path_is_retired() {
     let text = "А зачем ты используешь dist/cortex-pr12-gate-20261210 - удали его";
     let (_p, s, dist) = owed_dist_scenario(Some(text), false);

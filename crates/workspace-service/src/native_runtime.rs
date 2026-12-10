@@ -1641,6 +1641,9 @@ impl Runtime {
                         if initial == InitialPlanning::WaitingForOwner {
                             return Ok(None);
                         }
+                        if cortex_core::lifecycle::automatic::consultation_dead_end_tx(db, &t)? {
+                            return Ok(None);
+                        }
                         if coordinator_continuations(db, &t)? >= 3 {
                             return Err(CoreError::Refused("coordinator_no_progress_limit"));
                         }
