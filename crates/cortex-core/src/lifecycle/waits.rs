@@ -20,7 +20,9 @@ pub use command::{
 };
 pub use external_job::{
     external_job_probe_version, external_job_wait_history, observe_external_job_tx,
-    request_external_job_tx, restore_external_job_poll,
+    request_external_job_renewing_tx, request_external_job_tx, restore_external_job_poll,
+    DEFAULT_OVERALL_SECONDS as EXTERNAL_JOB_DEFAULT_OVERALL_SECONDS,
+    MAX_OVERALL_SECONDS as EXTERNAL_JOB_MAX_OVERALL_SECONDS,
 };
 
 pub(crate) fn field<'a>(v: &'a Value, key: &str) -> CoreResult<&'a str> {

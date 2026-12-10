@@ -911,7 +911,14 @@ earlier failure had the same failing commands and failure scenarios and the same
 observed checkout digest, which stops the task at the second failure, or when
 (`cycle_cap`) five consecutive failures share the same commands and scenarios whatever
 the digest did (a snapshot the runtime could not take, or only the task's own probe
-files changing). A failure that owes a diagnosis first gets that cycle; the guard stays
+files changing), or (`set_cycle`) six consecutive failures drew on only two or three
+failure signatures that each repeat (two failing checks alternating, A,B,A,B,A,B). A check
+that records no argv is identified by its name (`check:<name>`), so it is guarded like
+a command. An answer resets the window only when it can change something: an answer to the
+guard's own question (except "Try once more"), free text (the owner's own words), or a
+typed retry choice. Picking one of the offered options of an ordinary question does not.
+The five-failure `cycle_cap` stays: three direct repairs and the first strategy rung run
+before it, and `same_state` already stops an unchanged project at the second failure. A failure that owes a diagnosis first gets that cycle; the guard stays
 armed for the next one. When it fires the runtime records `VERIFICATION_NO_PROGRESS`
 (rule, commands, digests, cycle count, whether the owner had already deferred the task
 until something outside changes), creates no plan, worker or review, and raises the

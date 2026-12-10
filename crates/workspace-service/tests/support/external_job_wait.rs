@@ -148,6 +148,26 @@ pub(super) async fn finish_in_session(fixture: &Fixture, store: &Store, scenario
             update(&file, &job(RUN, "success").to_string());
             "success"
         }
+        "external-job-wait-renew" => {
+            // The window ends while the job still runs: the runtime renews it without
+            // resuming the worker, then delivers the later terminal record once.
+            let renewed = until("no renewed window", || {
+                rows(store, "WORKER_WAIT_CHANGED")
+                    .into_iter()
+                    .find(|candidate| {
+                        candidate["wait_id"] == wait["wait_id"]
+                            && candidate["status"] == "open"
+                            && candidate["renewals"].as_i64().unwrap_or(0) >= 1
+                    })
+            })
+            .await;
+            assert!(
+                renewed["deadline_ms"].as_i64().unwrap() > wait["deadline_ms"].as_i64().unwrap()
+            );
+            assert!(rows(store, "WORKER_CONTINUATION_STARTED").is_empty());
+            update(&file, &job(RUN, "success").to_string());
+            "success"
+        }
         "external-job-wait-failure" => {
             let file = project.join("external-job.jsonl");
             // A torn row that resembles success must never be interpreted as terminal.

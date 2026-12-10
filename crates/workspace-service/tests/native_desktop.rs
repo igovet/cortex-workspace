@@ -10465,6 +10465,7 @@ fn main() {
                     "external-job-wait-failure",
                     "external-job-wait-error",
                     "external-job-wait-deadline",
+                    "external-job-wait-renew",
                     "external-job-wait-mismatch",
                     "external-job-wait-stop",
                 ] {

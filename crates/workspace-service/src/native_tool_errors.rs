@@ -304,6 +304,7 @@ fn hint(code: &str) -> &'static str {
         "worker_waiting_for_external_job" => "End this turn. Cortex will continue this assignment with the observed status of the existing external job.",
         "external_job_wait_already_requested" => "A wait for this job is already active or its result is retained. End the turn if it is waiting; to read the retained outcome, retry the identical request.",
         "external_job_wait_requires_read_only_observer" => "The previous window for this job reached its deadline and was delivered. Only a read-only observer can open the next window; request a read-only observation route (replan) instead of retrying.",
+        "long_sleep_command_refused" => "A command that only sleeps, or sleeps longer than 60 seconds, holds a worker for nothing. To wait for an existing job, use external_job_wait with its status file and run_id and end the turn; Cortex renews the window while the job runs and resumes you on its result. To run something long, give command_run its own timeout_seconds.",
         "external_job_path_refused" => "Choose a project-relative .json or .jsonl status file outside protected locations.",
         "command_wait_unsupported" => "This outside command was started without a supervised wait. Use its original outcome and do not launch it again just to wait.",
         "command_wait_already_requested" => "This command already has a retained wait. A new request cannot resume it again.",

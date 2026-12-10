@@ -2829,6 +2829,80 @@ fn privileged_words<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
     }
     false
 }
+/// A command that sleeps longer than this many seconds is a polling workaround, not work:
+/// `external_job_wait` observes a running job without holding a command open.
+const LONG_SLEEP_SECONDS: f64 = 60.0;
+
+/// The seconds one simple command sleeps when it starts `sleep` (past wrappers, options
+/// and variable assignments); zero for any other command.
+fn sleep_seconds(words: &[String]) -> f64 {
+    let mut i = 0;
+    while let Some(word) = words.get(i).map(String::as_str) {
+        let assignment = word.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+        if WRAPPERS.contains(&program(word))
+            || word.starts_with('-')
+            || assignment
+            || word
+                .trim_end_matches(['s', 'm', 'h', 'd'])
+                .parse::<f64>()
+                .is_ok()
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if words.get(i).is_none_or(|word| program(word) != "sleep") {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for word in &words[i + 1..] {
+        let (digits, unit) = match word.char_indices().last() {
+            Some((at, c @ ('s' | 'm' | 'h' | 'd'))) => (&word[..at], c),
+            _ => (word.as_str(), 's'),
+        };
+        let seconds = if matches!(word.as_str(), "infinity" | "inf") {
+            f64::INFINITY
+        } else if let Ok(n) = digits.parse::<f64>() {
+            n * match unit {
+                'm' => 60.0,
+                'h' => 3_600.0,
+                'd' => 86_400.0,
+                _ => 1.0,
+            }
+        } else {
+            break;
+        };
+        total += seconds;
+    }
+    total
+}
+
+/// Whether a `command_run` argv sleeps longer than [`LONG_SLEEP_SECONDS`]: `sleep N`
+/// directly, past wrappers, or in a command position of an `sh`/`bash`/`dash`/`zsh`
+/// script. A worker that sleeps to wait for a job has `external_job_wait`.
+pub(super) fn long_sleep(argv: &[String]) -> bool {
+    if sleep_seconds(argv) > LONG_SLEEP_SECONDS {
+        return true;
+    }
+    let Some(shell) = argv
+        .iter()
+        .position(|w| matches!(program(w), "sh" | "bash" | "dash" | "zsh"))
+    else {
+        return false;
+    };
+    argv[shell + 1..]
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .any(|script| {
+            shell_commands(script)
+                .iter()
+                .any(|command| sleep_seconds(command) > LONG_SLEEP_SECONDS)
+        })
+}
+
 /// Whether a `command_run` argv starts `sudo`, `pkexec` or `doas`, directly, through
 /// a wrapper (`env`, `timeout`, ...) or in a command position of a `sh`/`bash`/`dash`/
 /// `zsh` script. A routing decision, not a security boundary: a privileged program
@@ -3159,6 +3233,9 @@ pub(super) async fn execute(
     } else {
         serde_json::from_value(args["argv"].clone())?
     };
+    if name == "command_run" && long_sleep(&argv) {
+        return Err(CoreError::Refused("long_sleep_command_refused"));
+    }
     if crate::native_command_credential::request(&argv)?.is_some() {
         return Err(CoreError::Refused("command_credential_requires_outside"));
     }
@@ -3675,7 +3752,7 @@ pub(super) async fn execute(
 
 #[cfg(test)]
 mod reroute_tests {
-    use super::{administrative, eligible_prestart_receipt, privileged, reroute_request};
+    use super::{administrative, eligible_prestart_receipt, long_sleep, privileged, reroute_request};
     use crate::native_command_handles::PRESTART_LAUNCHER_FAILURE;
     use serde_json::json;
 
@@ -3706,6 +3783,35 @@ mod reroute_tests {
             &["cargo", "test", "--", "sudo"],
         ] {
             assert!(!privileged(&argv(no)), "{no:?}");
+        }
+    }
+
+    #[test]
+    fn long_sleeps_are_found_directly_past_wrappers_and_in_shell_scripts() {
+        for yes in [
+            &["sleep", "280"][..],
+            &["/bin/sleep", "5m"],
+            &["sleep", "1m", "30s"],
+            &["sleep", "infinity"],
+            &["timeout", "900", "sleep", "840"],
+            &["bash", "-c", "sleep 280"],
+            &["bash", "-lc", "cd work && sleep 120; tail -n 5 run.log"],
+            &["sh", "-c", "tail run.log\nsleep 61"],
+            &["sh", "-c", "until false; do sleep 90; done"],
+        ] {
+            assert!(long_sleep(&argv(yes)), "{yes:?}");
+        }
+        for no in [
+            &["sleep", "5"][..],
+            &["sleep", "60"],
+            &["sleep", "0.1"],
+            &["sh", "-c", "while [ ! -f ready ]; do sleep 0.1; done"],
+            &["echo", "sleep", "280"],
+            &["grep", "-r", "sleep 280", "."],
+            &["sh", "-c", "echo 'sleep 280'"],
+            &["cargo", "test", "--", "sleep"],
+        ] {
+            assert!(!long_sleep(&argv(no)), "{no:?}");
         }
     }
 

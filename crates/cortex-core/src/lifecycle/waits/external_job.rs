@@ -6,6 +6,10 @@ use serde_json::{json, Value};
 
 const PROBE_INTERVAL_MS: i64 = 2_000;
 const MAX_TIMEOUT_SECONDS: u64 = 3_600;
+/// The longest overall limit of one renewing wait (24 hours).
+pub const MAX_OVERALL_SECONDS: u64 = 86_400;
+/// The overall limit applied when the worker names none (6 hours).
+pub const DEFAULT_OVERALL_SECONDS: u64 = 21_600;
 
 fn bounded_id(value: &str) -> bool {
     !value.trim().is_empty() && value.chars().count() <= 128 && !value.chars().any(char::is_control)
@@ -119,7 +123,9 @@ fn reply(wait: &Value) -> Value {
         wait["status"].clone()
     };
     let mut reply = json!({"state":state,"wait_id":wait["wait_id"],"job":wait["job"],
-        "deadline_ms":wait["deadline_ms"],"next_probe_ms":wait["next_probe_ms"]});
+        "deadline_ms":wait["deadline_ms"],"next_probe_ms":wait["next_probe_ms"],
+        "overall_deadline_ms":wait["overall_deadline_ms"].as_i64().map_or(wait["deadline_ms"].clone(), |o| json!(o)),
+        "renewals":wait["renewals"].as_i64().unwrap_or(0)});
     if !outcome.is_null() {
         reply["external_job_outcome"] = outcome.clone();
     }
@@ -129,6 +135,8 @@ fn reply(wait: &Value) -> Value {
     reply
 }
 
+/// One observation window of `timeout_seconds` and nothing more: the model is woken
+/// when it ends. [`request_external_job_renewing_tx`] is the renewing form.
 pub fn request_external_job_tx(
     db: &Transaction<'_>,
     identity: &crate::channels::Identity,
@@ -138,6 +146,35 @@ pub fn request_external_job_tx(
     run_id: &str,
     key: &str,
     timeout_seconds: u64,
+) -> CoreResult<Value> {
+    request_external_job_renewing_tx(
+        db,
+        identity,
+        channel,
+        session,
+        path,
+        run_id,
+        key,
+        timeout_seconds,
+        timeout_seconds,
+    )
+}
+
+/// A wait whose window the runtime renews itself: while each probe at a window's end
+/// still reads the job as `running`, the next window of `timeout_seconds` opens without
+/// a model turn or a new assignment, up to `overall_seconds` from now (the overall
+/// deadline, recorded as `overall_deadline_ms`). The model wakes on a terminal record, a
+/// failed or unconfirmed (pending) observation at a window's end, or the overall deadline.
+pub fn request_external_job_renewing_tx(
+    db: &Transaction<'_>,
+    identity: &crate::channels::Identity,
+    channel: &str,
+    session: &str,
+    path: &str,
+    run_id: &str,
+    key: &str,
+    timeout_seconds: u64,
+    overall_seconds: u64,
 ) -> CoreResult<Value> {
     if identity.role != "worker"
         || !matches!(identity.stage.as_deref(), Some("execution" | "review"))
@@ -150,6 +187,7 @@ pub fn request_external_job_tx(
     if !relative_status_path(path)
         || !bounded_id(run_id)
         || !(1..=MAX_TIMEOUT_SECONDS).contains(&timeout_seconds)
+        || !(timeout_seconds..=MAX_OVERALL_SECONDS).contains(&overall_seconds)
     {
         return refuse("invalid_external_job_wait");
     }
@@ -175,7 +213,9 @@ pub fn request_external_job_tx(
         "task_id":task,"assignment_ref":assignment,"attempt_id":identity.attempt,"channel_id":channel,
         "owner_epoch":identity.epoch,"engine_session_ref":session,"revision":revision,"node_id":node,
         "created_at":crate::now(),"status":"open","job":{"path":path,"run_id":run_id},"last_observation":null,
-        "deadline_ms":now + timeout_seconds as i64 * 1_000,"next_probe_ms":now});
+        "deadline_ms":now + timeout_seconds as i64 * 1_000,"next_probe_ms":now,
+        "window_ms":timeout_seconds as i64 * 1_000,
+        "overall_deadline_ms":now + overall_seconds as i64 * 1_000,"renewals":0});
     if !valid_tx(db, &wait)? {
         return refuse("stale_worker_authority");
     }
@@ -185,7 +225,8 @@ pub fn request_external_job_tx(
         channel,
         key,
         "external_job_wait",
-        &json!({"path":path,"run_id":run_id,"timeout_seconds":timeout_seconds}),
+        &json!({"path":path,"run_id":run_id,"timeout_seconds":timeout_seconds,
+            "overall_timeout_seconds":overall_seconds}),
         || {
             let mut writer_needs_observer = false;
             for old in projection_tx(db, task)? {
@@ -281,25 +322,48 @@ fn observe_at_tx(
     let deadline = wait["deadline_ms"]
         .as_i64()
         .ok_or(CoreError::Refused("invalid_worker_wait"))?;
-    let (state, reason) = if now >= deadline {
-        ("deadline", Some("external_job_deadline"))
-    } else if state == "deadline" {
-        return Ok(None);
-    } else {
-        (
-            state,
-            reason.filter(|reason| {
+    // A renewing wait (an overall deadline beyond this window) keeps its window while
+    // the job is confirmed running and reports a terminal or failed probe as it is; the
+    // plain deadline outcome is for an unconfirmed job or the overall deadline.
+    let overall = wait["overall_deadline_ms"].as_i64().unwrap_or(deadline);
+    let renewable = now >= deadline && now < overall;
+    let sanitized = |given: Option<&str>| -> Option<String> {
+        given
+            .filter(|reason| {
                 !reason.is_empty()
                     && reason.len() <= 80
                     && reason
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-            }),
-        )
+            })
+            .map(str::to_owned)
+    };
+    let (state, reason) = if now >= deadline
+        && !(renewable && matches!(state, "running" | "success" | "failure" | "error"))
+    {
+        ("deadline", Some("external_job_deadline".to_owned()))
+    } else if state == "deadline" {
+        return Ok(None);
+    } else {
+        (state, sanitized(reason))
     };
     let mut observation = json!({"state":state,"observed_at_ms":now});
     if let Some(reason) = reason {
         observation["reason"] = json!(reason);
+    }
+    if renewable && state == "running" {
+        // The window ended with the job still running: open the next one in place.
+        let window = wait["window_ms"]
+            .as_i64()
+            .filter(|window| *window > 0)
+            .ok_or(CoreError::Refused("invalid_worker_wait"))?;
+        let renewed = overall.min(now.saturating_add(window));
+        wait["deadline_ms"] = json!(renewed);
+        wait["renewals"] = json!(wait["renewals"].as_i64().unwrap_or(0).saturating_add(1));
+        wait["next_probe_ms"] = json!(renewed.min(now.saturating_add(PROBE_INTERVAL_MS)));
+        wait["last_observation"] = observation;
+        record_tx(db, &mut wait)?;
+        return Ok(Some(wait));
     }
     if matches!(state, "pending" | "running") {
         let next_probe = deadline.min(now.saturating_add(PROBE_INTERVAL_MS));
@@ -771,5 +835,129 @@ mod tests {
         assert!(external_job_wait_history(&db, "t", Some("other"))
             .unwrap()
             .is_empty());
+    }
+
+    fn renewing(db: &Transaction<'_>, key: &str, window: u64, overall: u64) -> CoreResult<Value> {
+        request_external_job_renewing_tx(
+            db,
+            &worker(true),
+            "channel",
+            "session",
+            "ci/status.json",
+            "run-77",
+            key,
+            window,
+            overall,
+        )
+    }
+
+    fn events(db: &Connection, kind: &str) -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
+            [kind],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_running_job_renews_its_window_without_waking_the_model() {
+        let mut db = connection();
+        let db = db.transaction().unwrap();
+        let original = renewing(&db, "key", 5, 17).unwrap();
+        assert_eq!(original["state"], "waiting");
+        let wait_id = original["wait_id"].as_str().unwrap();
+        let first_deadline = original["deadline_ms"].as_i64().unwrap();
+        let overall = original["overall_deadline_ms"].as_i64().unwrap();
+        assert_eq!(overall, first_deadline + 12_000);
+        let mut wait = exact_tx(&db, "t", "a", wait_id).unwrap().unwrap();
+        let observe = |wait: &Value, state: &str, now: i64| {
+            observe_at_tx(
+                &db,
+                "t",
+                "a",
+                wait_id,
+                external_job_probe_version(wait).unwrap(),
+                state,
+                None,
+                now,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        wait = observe(&wait, "running", first_deadline - 1_000);
+        // At the window's end the job is still running: the runtime renews the window.
+        wait = observe(&wait, "running", first_deadline);
+        assert_eq!(wait["status"], "open");
+        assert_eq!(wait["deadline_ms"], first_deadline + 5_000);
+        assert_eq!(wait["renewals"], 1);
+        assert!(wait["external_job_outcome"].is_null());
+        assert!(super::super::claim_tx(&db, "t", "a", "session")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            super::super::check_mutation_tx(&db, "t", "a")
+                .unwrap_err()
+                .code(),
+            "worker_waiting_for_external_job"
+        );
+        let second_deadline = first_deadline + 5_000;
+        wait = observe(&wait, "running", second_deadline);
+        assert_eq!(wait["renewals"], 2);
+        assert_eq!(wait["deadline_ms"], second_deadline + 5_000);
+        // The last window is cut at the overall deadline.
+        wait = observe(&wait, "running", second_deadline + 5_000);
+        assert_eq!(wait["renewals"], 3);
+        assert_eq!(wait["deadline_ms"], overall);
+        // The overall deadline wakes the model with the deadline outcome.
+        let done = observe(&wait, "running", overall);
+        assert_eq!(done["status"], "ready");
+        assert_eq!(done["external_job_outcome"]["state"], "deadline");
+        assert_eq!(events(&db, "WORKER_WAIT_CHANGED"), 6);
+    }
+
+    #[test]
+    fn a_window_end_without_a_running_job_wakes_the_model() {
+        for (state, expected) in [
+            ("pending", "deadline"),
+            ("success", "success"),
+            ("failure", "failure"),
+            ("error", "error"),
+        ] {
+            let mut db = connection();
+            let db = db.transaction().unwrap();
+            let original = renewing(&db, "key", 5, 600).unwrap();
+            let wait_id = original["wait_id"].as_str().unwrap();
+            let deadline = original["deadline_ms"].as_i64().unwrap();
+            let wait = exact_tx(&db, "t", "a", wait_id).unwrap().unwrap();
+            let done = observe_at_tx(
+                &db,
+                "t",
+                "a",
+                wait_id,
+                external_job_probe_version(&wait).unwrap(),
+                state,
+                Some("probe_failed"),
+                deadline,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(done["status"], "ready", "{state}");
+            assert_eq!(done["external_job_outcome"]["state"], expected, "{state}");
+        }
+    }
+
+    #[test]
+    fn the_overall_deadline_is_bounded_and_never_below_the_window() {
+        let mut db = connection();
+        let db = db.transaction().unwrap();
+        for overall in [4, 86_401] {
+            assert_eq!(
+                renewing(&db, "bad", 5, overall).unwrap_err().code(),
+                "invalid_external_job_wait"
+            );
+        }
+        let legacy = request(&db, "ci/legacy.json", "run-1", "legacy").unwrap();
+        assert_eq!(legacy["overall_deadline_ms"], legacy["deadline_ms"]);
     }
 }

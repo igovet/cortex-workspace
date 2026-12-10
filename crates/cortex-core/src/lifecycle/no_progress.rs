@@ -15,6 +15,16 @@
 //!   checkout digest did (a snapshot the runtime could not take, or only the task's own
 //!   probe files changing, never counts as progress).
 //!
+//! - `set_cycle`: [`MAX_SET_CYCLES`] consecutive failed verifications since the owner's last
+//!   input drew only on two or three failure signatures (commands plus scenarios), each
+//!   seen at least twice (an A,B,A,B alternation of two failing checks), whatever the
+//!   checkout digest did. The same alternation on an unchanged checkout is already
+//!   `same_state`.
+//!
+//! A check that records no argv (a diagnosis or an outcome binding) is identified by its
+//! name (`check:<name>`), so it is guarded like a command. The owner's input resets the
+//! window only when it can change the situation (see [`window_start`]).
+//!
 //! A `failure_key` never takes part: it changes with every plan. Detection records
 //! `VERIFICATION_NO_PROGRESS` and stops the task through the `verification_no_progress`
 //! stop, which asks the owner at once (the coordinator words the question; the options
@@ -37,6 +47,11 @@ pub const ACTIONS: [&str; 3] = ["pause", "retry_once", "close_as_is"];
 /// project state the runtime cannot compare; it leaves the strategy ladder (three direct
 /// repairs, then its first rung) its turn before the owner is asked.
 pub const MAX_CYCLES: usize = 5;
+/// Failed verifications, drawn from at most [`MAX_SET_SIGNATURES`] distinct failure
+/// signatures that each repeat, after which the runtime stops replanning.
+pub const MAX_SET_CYCLES: usize = 6;
+/// The most distinct failure signatures the `set_cycle` rule treats as one repeating set.
+pub const MAX_SET_SIGNATURES: usize = 3;
 
 struct Failure {
     id: i64,
@@ -45,8 +60,25 @@ struct Failure {
     scenarios: BTreeSet<String>,
 }
 
+/// The identity of a failing check that records no argv: `check:<name>`, from its name,
+/// check or kind field, else its id.
+fn named_check(check: &Value) -> Option<String> {
+    ["name", "check", "kind", "id"]
+        .iter()
+        .find_map(|key| check[*key].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(|name| format!("check:{name}"))
+}
+
 fn failure(id: i64, payload: &Value) -> Failure {
     let argvs = super::completion::unresolved_commands(payload, &Value::Null);
+    let named = payload["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["argv"].as_array().is_none_or(|a| a.is_empty()))
+        .filter(|c| c["exit_code"] != 0 || c["complete"] != true)
+        .map(|c| named_check(c).unwrap_or_else(|| "check:unnamed".to_owned()))
+        .chain(payload["check"].as_str().map(|n| format!("check:{}", n.trim())));
     let commands = argvs
         .iter()
         .filter_map(Value::as_array)
@@ -58,6 +90,7 @@ fn failure(id: i64, payload: &Value) -> Failure {
                 .join(" ")
         })
         .filter(|command| !command.is_empty())
+        .chain(named)
         .collect();
     let scenarios = payload["failure_scenarios"]
         .as_array()
@@ -77,9 +110,12 @@ fn failure(id: i64, payload: &Value) -> Failure {
 }
 
 /// The owner's newest input that can change the situation: a reopen, steering, a
-/// renewed automatic budget, or an answer to a question. The one exception is the
-/// owner's "Try once more" to this guard's own question, which keeps the earlier
-/// failures in view so that exactly one more cycle runs before the guard asks again.
+/// renewed automatic budget, or an answer that carries something new. An answer to the
+/// guard's own question counts, except the owner's "Try once more", which keeps the
+/// earlier failures in view so that exactly one more cycle runs before the guard asks
+/// again. An answer to any other question counts only when it is free text (the owner's
+/// own words are steering) or a typed `retry*` choice; picking one of the offered options
+/// of an ordinary question (a branch, a name) changes nothing for a failing check.
 fn window_start(db: &Connection, task: &str) -> CoreResult<i64> {
     let mut start: i64 = db.query_row(
         "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?
@@ -106,9 +142,66 @@ fn window_start(db: &Connection, task: &str) -> CoreResult<i64> {
         if retry_once(db, task, question.as_deref(), selected)? {
             continue;
         }
+        if !changes_something(db, task, question.as_deref(), selected)? {
+            continue;
+        }
         start = start.max(id);
     }
     Ok(start)
+}
+
+/// Whether the owner's answer to `question` can change a failing check's outcome. The
+/// guard's own question and free text always can; an option picked from an ordinary
+/// question cannot unless its typed id is a retry. An unknown question counts, as before.
+fn changes_something(
+    db: &Connection,
+    task: &str,
+    question: Option<&str>,
+    selected: Option<i64>,
+) -> CoreResult<bool> {
+    let Some(question) = question else {
+        return Ok(true);
+    };
+    let asked: Option<(Option<String>, bool)> = db
+        .query_row(
+            "SELECT json_extract(payload_json,'$.option_ids'),
+                    coalesce(json_type(payload_json,'$.no_progress')='object',0)
+             FROM runtime_events WHERE task_id=?1 AND type='USER_QUESTION_REQUESTED'
+               AND json_extract(payload_json,'$.question_id')=?2 ORDER BY id DESC LIMIT 1",
+            (task, question),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    if asked.as_ref().is_some_and(|(_, guard)| *guard) {
+        return Ok(true);
+    }
+    let stored: Option<(Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT options_json,answer_text FROM pending_questions WHERE task_id=? AND id=?",
+            (task, question),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((options, answer)) = stored else {
+        return Ok(true);
+    };
+    if let Some(index) = selected.and_then(|i| usize::try_from(i).ok()) {
+        let ids: Vec<String> = asked
+            .and_then(|(ids, _)| ids)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        return Ok(ids.get(index).is_some_and(|id| id.starts_with("retry")));
+    }
+    let options: Vec<Value> = options
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let answer = answer.unwrap_or_default();
+    let answer = answer.trim();
+    let offered = options.iter().any(|option| {
+        super::waits::option_label(option)
+            .is_some_and(|label| label.trim().eq_ignore_ascii_case(answer))
+    });
+    Ok(!offered)
 }
 
 fn retry_once(
@@ -191,12 +284,32 @@ pub fn detect(db: &Connection, task: &str, current: i64) -> CoreResult<Option<Va
         .take(MAX_CYCLES)
         .filter(|f| f.commands == now.commands && f.scenarios == now.scenarios)
         .collect();
+    let set_tail: Vec<&Failure> = failures.iter().rev().take(MAX_SET_CYCLES).collect();
+    let mut signatures: Vec<(&BTreeSet<String>, &BTreeSet<String>)> = Vec::new();
+    for f in &set_tail {
+        let signature = (&f.commands, &f.scenarios);
+        if !signatures.contains(&signature) {
+            signatures.push(signature);
+        }
+    }
+    let repeating_set = failures.len() >= MAX_SET_CYCLES
+        && set_tail.iter().all(|f| !f.commands.is_empty())
+        && (2..=MAX_SET_SIGNATURES).contains(&signatures.len())
+        && signatures.iter().all(|signature| {
+            set_tail
+                .iter()
+                .filter(|f| (&f.commands, &f.scenarios) == *signature)
+                .count()
+                >= 2
+        });
     let (rule, matched): (&str, Vec<&Failure>) = if !same_state.is_empty() {
         let mut matched = same_state;
         matched.push(now);
         ("same_state", matched)
     } else if failures.len() >= MAX_CYCLES && tail.len() == MAX_CYCLES {
         ("cycle_cap", tail.into_iter().rev().collect())
+    } else if repeating_set {
+        ("set_cycle", set_tail.into_iter().rev().collect())
     } else {
         return Ok(None);
     };
@@ -206,6 +319,7 @@ pub fn detect(db: &Connection, task: &str, current: i64) -> CoreResult<Option<Va
         "failure_event":current,
         "failures":matched.iter().map(|f| f.id).collect::<Vec<_>>(),
         "cycles":failures.len(),
+        "signatures":signatures.len(),
         "commands":now.commands,
         "digest":now.digest,
         "digests":digests,

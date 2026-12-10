@@ -4587,7 +4587,11 @@ impl SessionDriver {
         }
         let root = self.policy.root.clone();
         let now = clock_ms();
-        let (state, reason) = if now >= deadline {
+        // A renewing wait probes at its window's end too: the runtime renews the window
+        // while the job reads as running (`waits::observe_external_job_tx`). Only the
+        // overall deadline ends the observation without a probe.
+        let overall = wait["overall_deadline_ms"].as_i64().unwrap_or(deadline);
+        let (state, reason) = if now >= deadline.max(overall) {
             ("deadline", Some("external_job_deadline"))
         } else {
             let path = wait["job"]["path"]
@@ -4597,7 +4601,7 @@ impl SessionDriver {
             let run = waits_ref(&wait["job"], "run_id")?.to_owned();
             let probe_root = root.clone();
             let observation = tokio::time::timeout(
-                Duration::from_millis((deadline - now).min(3_000) as u64),
+                Duration::from_millis((deadline.max(overall) - now).clamp(1, 3_000) as u64),
                 tokio::task::spawn_blocking(move || {
                     external_job_artifact::observe(&probe_root, &path, &run)
                 }),
@@ -6979,7 +6983,8 @@ impl CorePolicy {
                                 .session
                                 .as_deref()
                                 .ok_or(CoreError::Refused("stale_worker_authority"))?;
-                            waits::request_external_job_tx(
+                            let window = arguments["timeout_seconds"].as_u64().unwrap_or(600);
+                            waits::request_external_job_renewing_tx(
                                 db,
                                 &i,
                                 &c.channel_id,
@@ -6989,7 +6994,10 @@ impl CorePolicy {
                                     .ok_or(CoreError::Refused("external_job_path_refused"))?,
                                 waits_ref(&arguments, "run_id")?,
                                 waits_ref(&arguments, "request_key")?,
-                                arguments["timeout_seconds"].as_u64().unwrap_or(600),
+                                window,
+                                arguments["overall_timeout_seconds"].as_u64().unwrap_or(
+                                    waits::EXTERNAL_JOB_DEFAULT_OVERALL_SECONDS.max(window),
+                                ),
                             )
                         })
                         .map_err(tool_error)?,
