@@ -574,7 +574,7 @@ fn live_binding_connection(key: &ProjectKey) -> CoreResult<Connection> {
 /// Moves a project-local store to the channel's state root. Too little free space
 /// there is not fatal: nothing has been copied or changed, the store stays where
 /// it is, and the next initializing open tries again.
-fn relocate_or_stay(key: &ProjectKey, home: &Path) -> CoreResult<bool> {
+fn relocate_or_stay(key: &ProjectKey, home: &Path, any_refusal: bool) -> CoreResult<bool> {
     eprintln!(
         "cortex: moving project history of {} to {}",
         key.root().display(),
@@ -585,10 +585,24 @@ fn relocate_or_stay(key: &ProjectKey, home: &Path) -> CoreResult<bool> {
             eprintln!("cortex: moved project history of {}", key.root().display());
             Ok(true)
         }
-        Err(error) if error.code() == "store_relocation_no_space" => {
+        // A refusal never fails the open: nothing was switched, so the store
+        // is used in place and the move is retried on the next activation.
+        Err(error)
+            if error.code() == "store_relocation_no_space"
+                || (any_refusal
+                    && matches!(
+                        error.code(),
+                        "store_relocation_pending_publication"
+                            | "store_relocation_linked_workspace"
+                            | "store_relocation_conflict"
+                            | "migration_integrity_failed"
+                            | "busy"
+                    )) =>
+        {
             eprintln!(
-                "cortex: not enough free space to move project history of {}; it stays in the project until space is freed (store_relocation_no_space)",
-                key.root().display()
+                "cortex: project history of {} stays in the project for now ({}); the move is retried at the next activation",
+                key.root().display(),
+                error.code()
             );
             Ok(false)
         }
@@ -664,7 +678,7 @@ pub(super) fn resolve_open(
         root.validate(home.parent().unwrap())?;
         require_local(&home)?;
         drop(guard);
-        if !relocate_or_stay(&key, &home)? {
+        if !relocate_or_stay(&key, &home, false)? {
             return stay_local(key, &anchor);
         }
         return resolve_open(key, mode, wait);
@@ -688,7 +702,7 @@ pub(super) fn resolve_open(
                 require_local(&home)?;
             }
             drop(guard);
-            if !relocate_or_stay(&key, &home)? {
+            if !relocate_or_stay(&key, &home, true)? {
                 return stay_local(key, &anchor);
             }
             return resolve_open(key, mode, wait);

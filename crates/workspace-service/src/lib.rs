@@ -900,12 +900,19 @@ impl Service {
                     let key = native_runtime::key(&root)?.observe_relocation(observe);
                     // History lives only in the channel's state root: a project-local
                     // store is moved there by this open, then its verified project-side
-                    // copy is removed. A failed removal is retried by the next activation.
+                    // copy is removed (only for a store moved by this very activation; any
+                    // other retained original is left to `cleanup-original`). A refused move
+                    // leaves the store in place and the next activation retries it.
+                    let local_before = key
+                        .clone()
+                        .resolve_existing()
+                        .is_ok_and(|k| k.directory() == key.anchor_directory());
                     if cortex_core::store::Store::open(
                         key.clone(),
                         cortex_core::store::OpenMode::Initialize,
                     )
                     .is_ok()
+                        && local_before
                     {
                         match cortex_core::store::administration::discard_relocated_originals(&key)
                         {
