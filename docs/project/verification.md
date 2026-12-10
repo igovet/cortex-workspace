@@ -991,6 +991,45 @@ update on the existing page and restores the source; screenshots are
 seed uses Node's experimental SQLite API; it validates the private project
 binding and format before writing, and never opens an owner store.
 
+#### Paid live mode
+
+```bash
+bash scripts/web-dev.sh run --live --approval-ref <owner-request-reference> [--project /abs/path/to/disposable/git/repo]
+```
+
+This mode can start real engines and spend the owner's quota. It refuses to
+start without a nonempty `--approval-ref` naming an explicit owner request for
+the current work (see the live rules in `AGENTS.md`); the reference is recorded
+in the run directory as `live-approval-ref`. It cannot be combined with `--seed`.
+
+- The Dev checkout service runs with private per-run `XDG_*` roots and the
+  owner's real `HOME` and `PATH` (plus `GH_CONFIG_DIR`, the session bus,
+  `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when set), as `qualify-dev-deb.sh` does,
+  so `codex-acp`, `claude-agent-acp` and `opencode` use the existing native
+  logins. No credential is copied or printed. Login status is recorded by exit
+  code only (`live-login-status.txt`; OpenCode's login is not probed).
+- `scripts/web-dev-live-settings.mjs` copies the release channel's machine
+  settings read-only into the private Dev config root: `connections.json`,
+  `routing.json`, `routing-profiles.json`, `defaults.json`,
+  `model-availability.json` and `auxiliary-models.json`, and nothing else (no
+  `secrets/`, `command-credentials/`, MCP server files, locks, backups or
+  stores). A secret-like key in any copied file aborts the run. In the copy
+  only, `opencode` is added to the routing providers and `opencode/*` leaves the
+  deny list. Because that edit changes the routing document, the copied
+  profile registry reports it as modified relative to its applied revision.
+- The project is the given repository or a fresh one under
+  `$HOME/.cache/cortex-scratch/live-projects/`, removed on exit when the launcher
+  created it. A given project must be an absolute Git top level outside the checkout and
+  without a `.cortex` or `.cortex-dev` marker; it is never deleted.
+- The bridge (`WEBDEV_LIVE=1`) additionally allows task edit/start, execution and
+  worker control, question and permission resolution, result review, and the
+  `product.task`, `product.sprint` and `settings.assistant` machine operations;
+  the seeded and default modes keep refusing them. It stays on loopback behind
+  the capability fragment in `<run>/url`.
+
+Choose a light model route yourself; do not escalate. Record rendered outcomes
+and report paid checks that were not run.
+
 Worker messaging and native history-follow are not forwarded by this bridge.
 For a no-paid substitute, use the mocked-machine worker-message test in
 `packages/workspace-ui/test/real-screens.test.tsx` (the “targets a worker safe
