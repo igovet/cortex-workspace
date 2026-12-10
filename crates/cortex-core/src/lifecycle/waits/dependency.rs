@@ -246,6 +246,11 @@ pub fn pending(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
             };
             let (attempts, clean_startup_failures, settled) =
                 decision_launches(db, task, field(&wait, "wait_id")?, digest)?;
+            // The same snapshot already had its turns without a decision: never
+            // another identical turn. `no_progress_tx` escalates to the owner.
+            if decision_turns(db, task, field(&wait, "wait_id")?, digest)? >= NO_PROGRESS_TURNS {
+                continue;
+            }
             if (attempts == 0 || attempts == 1 && clean_startup_failures == 1)
                 && wait["unresolved_plan"].as_str() != Some(digest.as_str())
             {
@@ -270,6 +275,77 @@ pub fn pending(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
         }
     }
     Ok(None)
+}
+
+/// Coordinator turns on the same wait and decision snapshot after which the runtime
+/// starts no further identical turn (deliveries that never started a session do not
+/// count).
+pub const NO_PROGRESS_TURNS: i64 = 2;
+pub const NO_PROGRESS_EVENT: &str = "DEPENDENCY_NO_PROGRESS";
+
+/// Turns the coordinator already had on this wait and snapshot: its started
+/// non-repair launches except clean startup failures, plus its repair launches.
+fn decision_turns(db: &Connection, task: &str, wait: &str, snapshot: &str) -> CoreResult<i64> {
+    let (attempts, clean, _) = decision_launches(db, task, wait, snapshot)?;
+    let repairs: i64 = db.query_row(
+        "SELECT count(*) FROM runtime_events e
+         WHERE e.task_id=?1 AND e.type='DEPENDENCY_COORDINATOR_STARTED'
+           AND json_extract(e.payload_json,'$.wait_id')=?2
+           AND json_extract(e.payload_json,'$.decision_snapshot')=?3
+           AND json_extract(e.payload_json,'$.revision')=(SELECT revision FROM runtime_tasks WHERE task_id=?1)
+           AND json_extract(e.payload_json,'$.repair')=1",
+        (task, wait, snapshot),
+        |r| r.get(0),
+    )?;
+    Ok((attempts - clean).max(0) + repairs)
+}
+
+/// A wait whose coordinator turns ended without a decision, `NO_PROGRESS_TURNS` times
+/// on one snapshot, is never silently retried: the runtime records
+/// `DEPENDENCY_NO_PROGRESS` once per snapshot and asks the owner (fixed options). The
+/// owner's answer or any new input changes the snapshot and allows a fresh decision.
+/// Returns whether a question was opened by this call.
+pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    if state != TaskState::Executing {
+        return Ok(false);
+    }
+    let mut opened = false;
+    for wait in waits(db, task, revision)? {
+        if !(wait["decision"].is_null() && decision_open(db, &wait)?) {
+            continue;
+        }
+        let id = field(&wait, "wait_id")?;
+        let snapshot = decision_snapshot(db, task, revision)?;
+        if decision_turns(db, task, id, &snapshot)? < NO_PROGRESS_TURNS
+            || repair_launch(db, task, id, &snapshot)?.1
+        {
+            continue;
+        }
+        let node = wait["node_id"].as_str().unwrap_or("").to_owned();
+        let recorded: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type=?
+             AND json_extract(payload_json,'$.wait_id')=? AND json_extract(payload_json,'$.decision_snapshot')=?)",
+            (task, NO_PROGRESS_EVENT, id, &snapshot),
+            |r| r.get(0),
+        )?;
+        if !recorded {
+            event_tx(
+                db,
+                task,
+                NO_PROGRESS_EVENT,
+                json!({"wait_id":id,"node":node,"revision":revision,"decision_snapshot":snapshot,
+                    "turns":NO_PROGRESS_TURNS}),
+            )?;
+        }
+        opened |= crate::scheduler::retry::ask_owner_stall_tx(
+            db,
+            task,
+            &node,
+            "dependency_no_progress",
+        )?;
+    }
+    Ok(opened)
 }
 
 /// Read the exact snapshot's repair admission and any coordinator with a live
@@ -357,7 +433,7 @@ pub(crate) fn decision_snapshot(db: &Connection, task: &str, revision: i64) -> C
         .collect::<Result<Vec<_>, _>>()?;
     let owner_input: i64 = db.query_row(
         "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?
-         AND type IN ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','OWNER_RETRY_REQUESTED')",
+         AND type IN ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','OWNER_RETRY_REQUESTED','OWNER_REPLAN_REQUESTED')",
         [task], |r| r.get(0),
     )?;
     Ok(crate::digest(&serde_json::to_vec(&(

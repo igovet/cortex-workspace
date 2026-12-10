@@ -2285,7 +2285,15 @@ impl Runtime {
         let (t, o) = (task.to_owned(), owner.clone());
         let unresolved = self.host.executor.write(move |db| {
             cortex_core::ownership::check_tx(db, &t, &o)?;
-            dependency::unresolved_turn(db, &t, &wait, &snapshot, repair)
+            let changed = dependency::unresolved_turn(db, &t, &wait, &snapshot, repair)?;
+            // Two turns on one snapshot without a decision: ask the owner now.
+            cortex_core::lifecycle::stall::sweep_tx(
+                db,
+                &t,
+                unix_seconds(),
+                cortex_core::lifecycle::stall::threshold_secs(),
+            )?;
+            Ok(changed)
         });
         let changed = match unresolved {
             Err(error) if error.code() == "busy" => return Ok(false),

@@ -41,6 +41,8 @@ const PROGRESS: &[&str] = &[
     "USER_STEERING",
     "TASK_REOPENED",
     "OWNER_TASK_RESUMED",
+    "OWNER_RETRY_REQUESTED",
+    "OWNER_REPLAN_REQUESTED",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -303,7 +305,7 @@ pub fn next_due(db: &Connection, task: &str, now: i64) -> CoreResult<Option<i64>
 /// The SQL that the periodic liveness check runs, for the query-plan regression test.
 pub const ACTIVE_TASKS_SQL: &str = "SELECT runtime_tasks.task_id,o.owner_ref,o.epoch FROM runtime_tasks
                          JOIN task_owners o USING(task_id)
-                         WHERE runtime_tasks.state IN ('EXECUTING','REVIEWING','VERIFYING','RECONCILING')
+                         WHERE runtime_tasks.state IN ('PLANNING','EXECUTING','RECOVERING','REVIEWING','VERIFYING','RECONCILING')
                          ORDER BY runtime_tasks.rowid";
 
 /// Records one recovery: the event (reason, graph, attempt, whether the owner can see

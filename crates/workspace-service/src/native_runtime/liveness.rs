@@ -63,6 +63,44 @@ impl Runtime {
             if self.driven(&task).await || self.pull_drivers.lock().await.contains(&task) {
                 continue;
             }
+            // The stall guard behind the liveness recovery: no driver, nothing
+            // recorded for the threshold and no question shown is a dead end.
+            let (t, now) = (task.clone(), unix_seconds());
+            let threshold = cortex_core::lifecycle::stall::threshold_secs();
+            let stalled = self
+                .host
+                .executor
+                .read(move |db| cortex_core::lifecycle::stall::stalled(db, &t, now, threshold))?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))
+                .and_then(|r| r)
+                .unwrap_or(false);
+            let dependency = {
+                let t = task.clone();
+                self.host
+                    .executor
+                    .read(move |db| cortex_core::lifecycle::waits::dependency::decision_stalled(db, &t))?
+                    .await
+                    .map_err(|_| CoreError::Refused("native_host_closed"))
+                    .and_then(|r| r)
+                    .unwrap_or(false)
+            };
+            if stalled || dependency {
+                let (t, o) = (task.clone(), owner.clone());
+                let swept = self.host.executor.write(move |db| {
+                    cortex_core::ownership::check_tx(db, &t, &o)?;
+                    cortex_core::lifecycle::stall::sweep_tx(db, &t, now, threshold)
+                });
+                match swept {
+                    Ok(receiver) => {
+                        if let Err(error) = receiver.await.map_err(|_| CoreError::Refused("native_host_closed")).and_then(|r| r) {
+                            eprintln!("workspace-service: stall check did not settle ({})", error.code());
+                        }
+                    }
+                    Err(error) if error.code() == "busy" => {}
+                    Err(error) => eprintln!("workspace-service: stall check did not settle ({})", error.code()),
+                }
+            }
             let (t, now) = (task.clone(), unix_seconds());
             let wait = self
                 .host

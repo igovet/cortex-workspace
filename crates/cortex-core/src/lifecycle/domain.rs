@@ -916,6 +916,11 @@ pub fn owner_pause_as_tx(
                 (TaskState::Paused, blocker)
             };
             state_tx(db, task, target, blocker.as_deref())?;
+            // A decision that ended without progress before the pause is asked about
+            // now instead of being restarted into the same loop.
+            if resume && target == TaskState::Executing {
+                super::stall::on_resume_tx(db, task)?;
+            }
             // A barrier for an effect with an unknown outcome is not an owner hold: the
             // resumed task continues with that uncertainty recorded for its coordinator.
             if resume

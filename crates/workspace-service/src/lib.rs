@@ -54,6 +54,7 @@ mod native_command_scope;
 pub mod native_command_supervisor;
 mod native_branch_release;
 mod native_commands;
+mod native_shared_guard;
 mod native_context_tools;
 mod native_controls;
 mod native_documents;
