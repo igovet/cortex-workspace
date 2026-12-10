@@ -1619,6 +1619,134 @@ fn a_later_review_round_skips_files_an_earlier_review_read_at_the_same_bytes() {
     approve(&s, &e).unwrap();
 }
 
+/// A review assignment the runtime replaced after it was lost (a service restart or
+/// a lost worker: `ASSIGNMENT_RETRIED` with `previous_assignment`) keeps the reads its
+/// channel already made: the replacement does not start the whole change set again,
+/// only the files whose bytes changed since need a fresh read.
+#[test]
+fn a_replaced_review_assignment_keeps_the_reads_it_made_at_the_same_bytes() {
+    let same = "a".repeat(64);
+    let moved = "b".repeat(64);
+    let now_moved = "c".repeat(64);
+    let (_p, s, _e) = review_with_packet(json!({"files":[
+        {"path":"src/same.rs","change":"written","by":["n"],"current_sha256":same},
+        {"path":"src/moved.rs","change":"written","by":["n"],"current_sha256":now_moved}],
+        "total":2,"complete":true}));
+    use sha2::Digest;
+    let key = |p: &str| format!("file-read:{:x}", sha2::Sha256::digest(p.as_bytes()));
+    s.write(|db| {
+        // The lost assignment `ar0` of the same review node: never completed, its node
+        // row now belongs to the replacement `ar`, only the retry event names it.
+        db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
+            VALUES ('cr0','fixture','t','thread0','worker','ar0','xr0',1,'now','later')", [])?;
+        for (path, sha) in [("src/same.rs", &same), ("src/moved.rs", &moved)] {
+            db.execute("INSERT INTO runtime_requests VALUES ('t',?,'cr0','native_file_read','fixture',?)",
+                (key(path), json!({"complete":true,"sha256":sha}).to_string()))?;
+        }
+        event_tx(db, "t", "ASSIGNMENT_RETRIED", json!({"node":"_review_1","revision":1,"retry":1,
+            "previous_assignment":"ar0","failure_class":"runtime_restart"}))?;
+        Ok(())
+    })
+    .unwrap();
+    let missing = s
+        .read(|db| review_coverage_missing_tx(db, "t", "ar", &json!({"verdict":"APPROVE"})))
+        .unwrap();
+    assert_eq!(
+        missing,
+        vec![json!({"path":"src/moved.rs","reason":"current complete read is missing or stale"})]
+    );
+    let mut packet = json!({"changed_files":{"files":[
+        {"path":"src/same.rs","current_sha256":same},
+        {"path":"src/moved.rs","current_sha256":now_moved}]}});
+    s.read(|db| cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet))
+        .unwrap();
+    assert_eq!(packet["changed_files"]["files"][0]["reviewed_before"], true);
+    assert!(packet["changed_files"]["files"][1].get("reviewed_before").is_none());
+}
+
+/// Reads of a replaced assignment of an execution node are not review evidence.
+#[test]
+fn a_replaced_execution_assignment_is_not_review_evidence() {
+    let same = "a".repeat(64);
+    let (_p, s, _e) = review_with_packet(json!({"files":[
+        {"path":"src/same.rs","change":"written","by":["n"],"current_sha256":same}],
+        "total":1,"complete":true}));
+    use sha2::Digest;
+    let key = format!("file-read:{:x}", sha2::Sha256::digest("src/same.rs".as_bytes()));
+    s.write(|db| {
+        db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
+            VALUES ('cw0','fixture','t','thread0','worker','aw0','xw0',1,'now','later')", [])?;
+        db.execute("INSERT INTO runtime_requests VALUES ('t',?,'cw0','native_file_read','fixture',?)",
+            (key, json!({"complete":true,"sha256":same}).to_string()))?;
+        event_tx(db, "t", "ASSIGNMENT_RETRIED", json!({"node":"n","revision":1,"retry":1,
+            "previous_assignment":"aw0","failure_class":"runtime_restart"}))?;
+        Ok(())
+    })
+    .unwrap();
+    let missing = s
+        .read(|db| review_coverage_missing_tx(db, "t", "ar", &json!({"verdict":"APPROVE"})))
+        .unwrap();
+    assert_eq!(missing.len(), 1, "{missing:?}");
+}
+
+/// A file the previous review flagged in a finding stays required in the next
+/// round even when an earlier review read the same bytes: a finding names a
+/// problem, so the reviewer re-checks the file after the repair. Unflagged
+/// unchanged files stay skipped.
+#[test]
+fn a_file_the_previous_review_flagged_is_required_again() {
+    let flagged = "a".repeat(64);
+    let quiet = "b".repeat(64);
+    let (_p, s, _e) = review_with_packet(json!({"files":[
+        {"path":"src/flagged.rs","change":"written","by":["n"],"current_sha256":flagged},
+        {"path":"src/quiet.rs","change":"written","by":["n"],"current_sha256":quiet}],
+        "total":2,"complete":true}));
+    use sha2::Digest;
+    let key = |p: &str| format!("file-read:{:x}", sha2::Sha256::digest(p.as_bytes()));
+    s.write(|db| {
+        db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
+            VALUES ('t',0,'_review_0','worker-code-reviewer','review','[]','[]','review','completed','ar0')", [])?;
+        db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at)
+            VALUES ('cr0','fixture','t','thread0','worker','ar0','xr0',1,'now')", [])?;
+        for (path, sha) in [("src/flagged.rs", &flagged), ("src/quiet.rs", &quiet)] {
+            db.execute("INSERT INTO runtime_requests VALUES ('t',?,'cr0','native_file_read','fixture',?)",
+                (key(path), json!({"complete":true,"sha256":sha}).to_string()))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut packet = json!({
+        "previous_review":{"assignment_ref":"ar0","findings":[
+            {"node":"n","files":["src/flagged.rs"],"fix":"Handle the error path"}]},
+        "changed_files":{"files":[
+            {"path":"src/flagged.rs","current_sha256":flagged,"required":true},
+            {"path":"src/quiet.rs","current_sha256":quiet,"required":true}]}});
+    s.read(|db| cortex_core::lifecycle::completion::mark_reviewed_before(db, "t", "ar", &mut packet))
+        .unwrap();
+    let files = &packet["changed_files"]["files"];
+    assert!(files[0].get("reviewed_before").is_none(), "{files}");
+    assert_eq!(files[0]["previous_finding"], true);
+    assert_eq!(files[1]["reviewed_before"], true);
+    assert_eq!(packet["changed_files"]["coverage_at_brief"]["listed_reads_remaining"], 1);
+    // The stored packet carries the same marks, so the coverage check agrees.
+    s.write(|db| {
+        event_tx(db, "t", "REVIEW_PACKET", json!({"assignment_ref":"ar","node":"_review_1","packet":packet}))
+    })
+    .unwrap();
+    let missing = s
+        .read(|db| review_coverage_missing_tx(db, "t", "ar", &json!({"verdict":"APPROVE"})))
+        .unwrap();
+    assert_eq!(
+        missing,
+        vec![json!({"path":"src/flagged.rs","reason":"current complete read is missing or stale"})]
+    );
+    read_completely(&s, "src/flagged.rs", &flagged);
+    assert!(s
+        .read(|db| review_coverage_missing_tx(db, "t", "ar", &json!({"verdict":"APPROVE"})))
+        .unwrap()
+        .is_empty());
+}
+
 /// An executed plan whose workers all only read (an investigation and its review)
 /// never closes itself with a runtime-composed "work done": the coordinator keeps
 /// the turn and its capsule says to ask the owner or plan the change (owner store

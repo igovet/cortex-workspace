@@ -2193,6 +2193,7 @@ impl NativeHost {
             refusal_is_degenerate: std::sync::atomic::AtomicBool::new(false),
             worker_refused: std::sync::atomic::AtomicBool::new(false),
             dispatched_prompts: std::sync::atomic::AtomicI64::new(0),
+            runtime_cancelled: std::sync::atomic::AtomicBool::new(false),
             provider_refusal: Default::default(),
             ledger: crate::native_routes::cost::Subject::new(
                 &route.connection,
@@ -2563,6 +2564,9 @@ struct WriterTurn {
 }
 /// How often an active worker prompt checks whether its authority was revoked.
 const REVOCATION_POLL: Duration = Duration::from_secs(1);
+/// How long the runtime waits for an engine it terminated after an unanswered cancel
+/// to be observed gone (SIGTERM, then SIGKILL after 2 s, see `cortex_engine`).
+const RUNTIME_TERMINATION_WAIT: Duration = Duration::from_secs(6);
 /// How often a running turn is checked for silence.
 const SILENCE_POLL: Duration = Duration::from_secs(15);
 /// How long a revoked worker turn may keep running to end by itself (its closing
@@ -2606,6 +2610,10 @@ pub struct SessionDriver {
     refusal_is_degenerate: std::sync::atomic::AtomicBool,
     worker_refused: std::sync::atomic::AtomicBool,
     dispatched_prompts: std::sync::atomic::AtomicI64,
+    /// The runtime itself asked the engine to cancel the current turn (a revoked
+    /// worker, a tripped guard or the owner's guidance preemption), so an unanswered
+    /// cancel is the runtime's own interruption, not an unexplained loss.
+    runtime_cancelled: std::sync::atomic::AtomicBool,
     provider_refusal: std::sync::Mutex<Option<cortex_engine::ProviderLimit>>,
     /// The route this session runs on, for the observed-cost journal.
     ledger: Option<crate::native_routes::cost::Subject>,
@@ -3266,6 +3274,7 @@ impl SessionDriver {
                                 if since.elapsed() >= REVOKED_FINISH_GRACE {
                                     let _ = self.engine.cancel(&self.session).await;
                                     cancel_sent = true;
+                                    self.runtime_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
                                     REVOKED_CANCEL_GRACE
                                 } else {
                                     REVOCATION_POLL
@@ -3289,6 +3298,7 @@ impl SessionDriver {
                                     let _ = self.engine.cancel(&self.session).await;
                                 }
                                 cancel_sent = true;
+                                self.runtime_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
                                 revocation.as_mut().reset(tokio::time::Instant::now() + REVOKED_CANCEL_GRACE);
                             }
                         }
@@ -3300,6 +3310,7 @@ impl SessionDriver {
                                     let _ = self.engine.cancel(&self.session).await;
                                 }
                                 cancel_sent = true;
+                                self.runtime_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
                                 revocation.as_mut().reset(tokio::time::Instant::now() + REVOKED_CANCEL_GRACE);
                             }
                         }
@@ -3317,6 +3328,7 @@ impl SessionDriver {
                                                 let _ = self.engine.cancel(&self.session).await;
                                             }
                                             cancel_sent = true;
+                                            self.runtime_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
                                             revocation.as_mut().reset(tokio::time::Instant::now() + REVOKED_CANCEL_GRACE);
                                             continue;
                                         }
@@ -3783,6 +3795,8 @@ impl SessionDriver {
         let c = self.credential.clone();
         let t = turn.clone();
         let checkout = self.policy.worktree_receipt();
+        self.runtime_cancelled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if checkout.is_some() {
             self.policy
                 .identity(true)
@@ -3831,19 +3845,38 @@ impl SessionDriver {
             // A turn without a reply is only unknown while its engine can still write.
             // Once the engine process was observed to exit (before the listing below),
             // that listing is the turn's complete change set.
+            // When the runtime itself cancelled the turn and the engine never answered,
+            // the runtime ends the process now (the failed turn shuts its session down
+            // next anyway) and waits for the exit, so its own interruption is not
+            // reported as an unknown outcome.
+            let cancelled = !ended
+                && self
+                    .runtime_cancelled
+                    .load(std::sync::atomic::Ordering::SeqCst);
+            if cancelled {
+                self.engine.terminate();
+            }
+            let bound = if cancelled {
+                RUNTIME_TERMINATION_WAIT
+            } else {
+                std::time::Duration::from_millis(50)
+            };
             let engine_gone = !ended
-                && tokio::time::timeout(std::time::Duration::from_millis(50), self.engine.exited())
+                && tokio::time::timeout(bound, self.engine.exited())
                     .await
                     .is_ok();
             let after = crate::native_change_set::snapshot(self.policy.root.clone()).await;
             let mut observed = crate::native_change_set::record(&window.before, &after);
-            if engine_gone && observed["changed_paths_complete"] == true {
-                observed["changed_paths_source"] = json!("listing_after_engine_exit");
-            } else if !ended && observed["changed_paths_complete"] == true {
-                observed["changed_paths_complete"] = json!(false);
-                observed["changed_paths_source"] = json!("partial_listing");
-                observed["changed_paths_reason"] = json!("turn_outcome_unknown");
-            }
+            crate::native_change_set::settle(
+                &mut observed,
+                if ended {
+                    crate::native_change_set::TurnEnd::Replied
+                } else if engine_gone {
+                    crate::native_change_set::TurnEnd::EngineGone
+                } else {
+                    crate::native_change_set::TurnEnd::Unknown
+                },
+            );
             observed
         } else {
             crate::native_change_set::incomplete("worktree_binding_invalid")
@@ -4248,6 +4281,8 @@ impl SessionDriver {
         receive(reply).await.unwrap_or(false)
     }
     pub async fn cancel(&self) -> CoreResult<()> {
+        self.runtime_cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.engine
             .cancel(&self.session)
             .await

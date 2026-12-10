@@ -825,7 +825,13 @@ changed since an earlier one: a listed file that an earlier completed review of
 the same task read completely (or through all of its own packet's `review_lines`)
 at exactly the current `current_sha256` counts as read, and the packet marks it
 `reviewed_before: true` with `reviewed_before_guidance`; any change produces new
-bytes that need a fresh read. The file-coverage refusal is a chance to
+bytes that need a fresh read. The earlier read also counts when its review assignment
+was lost and replaced by the runtime (an `ASSIGNMENT_RETRIED` of a review node names
+the replaced assignment as `previous_assignment`; reads of replaced execution
+assignments never count). The one exception is a file named in the `files` of the
+previous review's findings: the packet marks it `previous_finding: true`, it is not
+`reviewed_before` and it must be read again even at unchanged bytes. A review still
+happens in every round; only reads of identical bytes are retained. The file-coverage refusal is a chance to
 read, never a loop: after two `review_file_coverage_required` refusals of the same
 review assignment the next result is recorded, but an approval that still leaves
 required files unread is never recorded as an approval: the runtime records it as

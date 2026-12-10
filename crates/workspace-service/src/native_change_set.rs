@@ -687,6 +687,37 @@ pub(crate) fn unchanged(source: &str) -> Value {
 pub(crate) fn incomplete(reason: &str) -> Value {
     json!({"changed_paths_complete":false,"changed_paths_reason":reason})
 }
+/// How a writing turn ended, which decides what its closing listing proves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnEnd {
+    /// The engine replied to the prompt (including a reply to a runtime cancel).
+    Replied,
+    /// No reply, but the engine process was observed gone before the listing: it can
+    /// write nothing more, whoever ended it (a crash or the runtime's own termination
+    /// after its cancel went unanswered).
+    EngineGone,
+    /// No reply and the engine may still be running: the outcome is unknown.
+    Unknown,
+}
+/// Settle a turn's listing record by how the turn ended. A listing taken once the
+/// engine can no longer write is the turn's complete change set; one taken while it
+/// may still write only diagnoses.
+pub(crate) fn settle(observed: &mut Value, end: TurnEnd) {
+    if observed["changed_paths_complete"] != true {
+        return;
+    }
+    match end {
+        TurnEnd::Replied => {}
+        TurnEnd::EngineGone => {
+            observed["changed_paths_source"] = json!("listing_after_engine_exit");
+        }
+        TurnEnd::Unknown => {
+            observed["changed_paths_complete"] = json!(false);
+            observed["changed_paths_source"] = json!("partial_listing");
+            observed["changed_paths_reason"] = json!("turn_outcome_unknown");
+        }
+    }
+}
 /// Add a change record to a command observation.
 pub(crate) fn add(observation: &mut Value, record: &Value) {
     if let (Some(observation), Some(record)) = (observation.as_object_mut(), record.as_object()) {
@@ -798,6 +829,25 @@ pub(crate) async fn bind_task_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn turn_end_decides_what_the_listing_proves() {
+        let listed = || json!({"changed_paths":["a"],"changed_paths_complete":true,"changed_paths_source":"listing"});
+        let mut replied = listed();
+        settle(&mut replied, TurnEnd::Replied);
+        assert_eq!(replied, listed());
+        let mut gone = listed();
+        settle(&mut gone, TurnEnd::EngineGone);
+        assert_eq!(gone["changed_paths_complete"], true);
+        assert_eq!(gone["changed_paths_source"], "listing_after_engine_exit");
+        assert_eq!(gone["changed_paths"], json!(["a"]));
+        let mut unknown = listed();
+        settle(&mut unknown, TurnEnd::Unknown);
+        assert_eq!(unknown["changed_paths_complete"], false);
+        assert_eq!(unknown["changed_paths_reason"], "turn_outcome_unknown");
+        let mut failed = incomplete("listing_failed");
+        settle(&mut failed, TurnEnd::EngineGone);
+        assert_eq!(failed["changed_paths_reason"], "listing_failed");
+    }
     fn git(root: &Path, args: &[&str]) {
         assert!(std::process::Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@t"])

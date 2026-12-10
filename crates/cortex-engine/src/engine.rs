@@ -1458,6 +1458,14 @@ impl Engine {
         let count = queue.len();
         (0..count).filter_map(|_| queue.try_recv().ok()).collect()
     }
+    /// Ask for the supervised termination of the engine process (SIGTERM, then SIGKILL)
+    /// without consuming the handle: pending calls fail as closed. `exited` resolves
+    /// once the process is gone; `shutdown` later still collects it.
+    pub fn terminate(&self) {
+        self.inner.diagnostics.closed("runtime_termination");
+        close(&self.inner);
+        let _ = self.inner.shutdown.send(true);
+    }
     pub async fn shutdown(mut self) -> Result<i32> {
         self.inner.diagnostics.closed("host_shutdown");
         close(&self.inner);

@@ -650,6 +650,29 @@ async fn drop_supervises_owned_process() {
     .await
     .unwrap();
 }
+/// The runtime ends an engine that never answered its cancel without consuming the
+/// handle: the pending prompt fails as closed, the process is observed gone, and the
+/// later `shutdown` still completes.
+#[tokio::test]
+async fn terminate_ends_the_process_and_the_pending_prompt_without_consuming_the_handle() {
+    let e = launch("").await;
+    e.initialize(D).await.unwrap();
+    let s = e
+        .start_session(&std::env::current_dir().unwrap(), vec![], D)
+        .await
+        .unwrap();
+    let pid = e.pid();
+    {
+        let prompt = e.prompt(&s, "hang");
+        tokio::pin!(prompt);
+        tokio::select! {_=tokio::time::sleep(Duration::from_millis(20))=>{},_=&mut prompt=>panic!()}
+        e.terminate();
+        assert!(tokio::time::timeout(D, &mut prompt).await.unwrap().is_err());
+    }
+    tokio::time::timeout(D, e.exited()).await.unwrap();
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    tokio::time::timeout(D, e.shutdown()).await.unwrap().ok();
+}
 #[tokio::test]
 async fn channel_revocation_terminates_native_engine_and_pending_prompt() {
     struct Toggle(std::sync::atomic::AtomicBool);
