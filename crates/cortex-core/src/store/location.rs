@@ -618,9 +618,10 @@ fn relocate_or_stay(key: &ProjectKey, home: &Path, any_refusal: bool) -> CoreRes
         // project still opens; the move is tried once more at the next service start.
         Err(error) if any_refusal => {
             eprintln!(
-                "cortex: moving the project history of {} failed ({}); it stays in the project until the next service start",
+                "cortex: moving the project history of {} failed ({}: {:?}); it stays in the project until the next service start",
                 key.root().display(),
-                error.code()
+                error.code(),
+                error
             );
             if let Ok(mut failed) = FAILED_MOVES.lock() {
                 failed.push(root);
