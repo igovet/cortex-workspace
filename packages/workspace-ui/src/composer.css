@@ -62,6 +62,13 @@ html[data-shell="phone"] .composer.mc.mc-chat .c-route-combined > .sel::before {
 
 /* The model chip is the part of the bar that gives way: its words end in an ellipsis, and the buttons on the right keep
    their size and their place inside the card at any width. */
-.composer.mc.mc-chat .c-route-combined > .sel { overflow: hidden; }
-.composer.mc.mc-chat .c-route-combined .sel-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.composer.mc.mc-chat .c-bar > :not(.c-route) { flex-shrink: 0; }
+html:not([data-shell="phone"]) .composer.mc.mc-chat .c-route-combined > .sel { overflow: hidden; }
+html:not([data-shell="phone"]) .composer.mc.mc-chat .c-route-combined .sel-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html:not([data-shell="phone"]) .composer.mc.mc-chat .c-bar > :not(.c-route) { flex-shrink: 0; }
+/* Phone: nothing in the bar is cut and nothing scrolls. When the choices do not fit one line they wrap, the model reads
+   whole, and Queue and the round button stand at the right of the last line, inside the card's padding. */
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar { flex-wrap: wrap; overflow: visible; row-gap: 8px; padding-right: 0; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-route { flex: 0 1 auto; min-width: 0; flex-wrap: wrap; row-gap: 6px; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-route > .sel { flex: none; max-width: 100%; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end { position: static; flex: none; margin-inline-start: auto; padding: 0; background: none; }
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end::before { content: none; }

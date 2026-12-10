@@ -799,7 +799,6 @@ html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text)::befor
   content: ""; position: absolute; width: 32px; height: 32px; inset-inline-end: 0; border-radius: 50%; background: var(--fg); z-index: -1;
 }
 html[data-shell="phone"] .composer.mc.mc-chat .mc-send[aria-disabled="true"]::before { background: var(--bg-input); }
-html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text) > .i { transform: translateX(6px); }
 .task-conversation .dock .ws-team-all > .tnum { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 html[data-shell="phone"] .task-conversation .dock :is(.ws-team-lead, .ws-team-all) { height: 40px; min-height: 40px; }
 .task-conversation [data-question-form] .opt .sub { line-height: 1.5; }
