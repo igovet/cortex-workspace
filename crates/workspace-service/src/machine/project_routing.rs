@@ -316,13 +316,17 @@ fn valid_inner(r: &Value, editor: bool, final_policy: bool) -> bool {
                     if !crate::native_routes::tier_efforts_valid(&p["tier_efforts"], &placed) {
                         return false;
                     }
-                    if let Some(auto) = c.get("auto") {
-                        if !auto.as_array().unwrap().contains(&json!(name))
-                            && (super::workers::truthy(&p["preferred_for"])
-                                || super::workers::truthy(&p["preferred_when"]))
-                        {
-                            return false;
-                        }
+                    // An omitted auto list means no model is automatic (version 2 rules).
+                    let automatic = c
+                        .get("auto")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.contains(&json!(name)));
+                    if (policy_v2 || c.contains_key("auto"))
+                        && !automatic
+                        && (super::workers::truthy(&p["preferred_for"])
+                            || super::workers::truthy(&p["preferred_when"]))
+                    {
+                        return false;
                     }
                     for label in p["request_names"].as_array().into_iter().flatten() {
                         if policy_v2 && final_policy && !labels.insert(label.to_string()) {
