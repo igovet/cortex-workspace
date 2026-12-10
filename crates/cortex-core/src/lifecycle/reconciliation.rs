@@ -1925,19 +1925,19 @@ pub fn answer_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'static
     }
     let boundary:i64=db.query_row("SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?
         AND type IN ('PLAN_ACCEPTED','ASSIGNMENT_CREATED','REPLAN_REQUEST_ACCEPTED','VERIFICATION_REVISED')",[task],|r|r.get(0))?;
+    // A runtime stop question releases the answer only by its structured Finish
+    // selection (the option's recorded action at `selected_option_index`); the words of
+    // a free-text answer, in any language, never do.
     let stopped_release:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events q JOIN pending_questions a
         ON a.task_id=q.task_id AND a.id=json_extract(q.payload_json,'$.question_id') AND a.status='answered'
         AND a.answer_source IN ('text','elicitation')
+        JOIN runtime_events r ON r.task_id=q.task_id AND r.id>q.id AND r.type='USER_ANSWER_RECEIVED'
+        AND json_extract(r.payload_json,'$.question_id')=a.id
         WHERE q.task_id=? AND q.type='USER_QUESTION_REQUESTED' AND q.id>? AND json_extract(q.payload_json,'$.revision')=?
         AND json_extract(q.payload_json,'$.runtime_stop')=1
-        AND lower(trim(a.answer_text)) NOT IN ('1','2','continue','finish','продолжить','завершить',
-            'continue: resume planning and ask for a new plan','continue: let the coordinator decide how to proceed',
-            'finish: close the task as is, without certifying unfinished work',
-            'продолжить: координатор решит, как действовать дальше',
-            'завершить: закрыть задачу как есть, без подтверждения незавершённой работы',
-            -- SQLite lower() folds ASCII only: the Russian options also as offered.
-            'Продолжить','Завершить','Продолжить: координатор решит, как действовать дальше',
-            'Завершить: закрыть задачу как есть, без подтверждения незавершённой работы'))",
+        AND json_type(r.payload_json,'$.selected_option_index')='integer'
+        AND json_extract(q.payload_json,'$.option_details['||json_extract(r.payload_json,'$.selected_option_index')||'].action')
+            IN ('finish','close_as_is'))",
         (task,boundary,revision),|r|r.get(0))?;
     let release:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_events q JOIN runtime_events a ON a.task_id=q.task_id
         AND a.type='USER_ANSWER_RECEIVED' AND json_extract(a.payload_json,'$.question_id')=json_extract(q.payload_json,'$.question_id')

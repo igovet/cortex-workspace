@@ -76,7 +76,10 @@ mod coordinator_card_tests {
             )?;
             let id = q["question_id"].as_str().unwrap();
             let text = "Завершим, сообщу, когда обработка закончится.";
-            assert!(defer_answer(text));
+            // Free text in a natural language never pauses; only the explicit command does.
+            assert!(!defer_answer(text));
+            assert!(!defer_answer("I'll let you know when processing finishes"));
+            assert!(defer_answer("/cortex-defer"));
             assert!(!defer_answer("When processing finishes"));
             assert!(!defer_answer("Не жди, пока обработка закончится"));
             assert!(waits::answer_tx(db, "t", id, text, "text", None)?);
@@ -420,16 +423,64 @@ mod coordinator_card_tests {
                     )?;
                     assert_eq!(forced, 0);
                 }
-                // A runtime stop question an earlier version recorded keeps its finish keywords.
+                // A runtime stop question an earlier version recorded: free text in any
+                // language never finishes (or releases) it; only the Finish option does,
+                // chosen by its structured index or its offered label.
+                let stop_id = |db: &rusqlite::Transaction<'_>| -> crate::CoreResult<String> {
+                    Ok(db.query_row(
+                        "SELECT id FROM pending_questions WHERE task_id='t' AND status='open' AND dedup_key LIKE 'runtime:stop:%'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                };
+                for free_text in ["Stop", "стоп", "finish now", "Закрыть как есть", "Продовжити"] {
+                    domain::state_tx(db, "t", TaskState::Executing, None)?;
+                    domain::legacy_stop_question_tx(db, "t", "native_session_start_failed")?;
+                    let id = stop_id(db)?;
+                    assert!(waits::answer_tx(db, "t", &id, free_text, "text", None)?);
+                    assert_ne!(
+                        domain::task_tx(db, "t")?.0,
+                        TaskState::Cancelled,
+                        "free text {free_text} finished the task"
+                    );
+                }
                 domain::state_tx(db, "t", TaskState::Executing, None)?;
                 domain::legacy_stop_question_tx(db, "t", "native_session_start_failed")?;
-                let id: String = db.query_row(
-                    "SELECT id FROM pending_questions WHERE task_id='t' AND status='open' AND dedup_key LIKE 'runtime:stop:%'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                assert!(waits::answer_tx(db, "t", &id, "Stop", "text", None)?);
+                let id = stop_id(db)?;
+                // The index decides, not the words.
+                assert!(waits::answer_selected_tx(db, "t", &id, "Ok, whatever", "text", None, Some(1))?);
                 assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Cancelled);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn free_text_on_a_stop_question_never_grounds_a_direct_answer_as_owner_closed() {
+        let root = std::env::temp_dir().join(format!("stop-release-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let key = crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap();
+        let store = Store::open(key, crate::OpenMode::Initialize).unwrap();
+        lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        store
+            .write(|db| {
+                db.execute("UPDATE runtime_tasks SET revision=1 WHERE task_id='t'", [])?;
+                for free_text in ["Продовжити", "Do whatever you think best", "Продолжай"] {
+                    domain::state_tx(db, "t", TaskState::Executing, None)?;
+                    domain::legacy_stop_question_tx(db, "t", "native_session_start_failed")?;
+                    let id: String = db.query_row(
+                        "SELECT id FROM pending_questions WHERE task_id='t' AND status='open' AND dedup_key LIKE 'runtime:stop:%'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    assert!(waits::answer_tx(db, "t", &id, free_text, "text", None)?);
+                    assert_ne!(
+                        lifecycle::reconciliation::answer_grounds(db, "t")?,
+                        Some("owner_closed"),
+                        "free text {free_text} read as an owner close"
+                    );
+                }
                 Ok(())
             })
             .unwrap();
@@ -2725,22 +2776,13 @@ fn option_pauses(decision: &Value, selected: usize) -> bool {
     decision["kind"] != "permission" && decision["options"][selected]["after"] == "pause"
 }
 
-/// An explicit future owner callback or defer directive can pause the task.
-/// Ordinary options and open-ended answers still follow the question's route.
+/// The explicit `/cortex-defer` command can pause the task. Ordinary options and
+/// open-ended answers (free text in any language) still follow the question's route.
 fn defer_answer(text: &str) -> bool {
-    let normalized = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    [
-        "/cortex-defer",
-        "завершим, сообщу, когда обработка закончится",
-        "сообщу, когда обработка закончится",
-        "i'll let you know when processing finishes",
-        "i’ll let you know when processing finishes",
-    ]
-    .contains(&normalized.trim_end_matches(['.', '!', '…']))
+    // Only the explicit command defers. Natural-language phrases are not matched: a
+    // fixed phrase list is one language's wording and misreads rephrasings (the
+    // structured route is an option that carries `after: pause`, see `option_pauses`).
+    text.trim() == "/cortex-defer"
 }
 
 fn pause_after_answer_tx(

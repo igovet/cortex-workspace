@@ -1516,35 +1516,24 @@ pub fn answer_selected_tx(
         // A coordinator or worker question may legitimately offer "Stop" as an
         // option; its text is an ordinary answer and never cancels the task.
         let runtime_stop = saved["runtime_stop"] == true;
-        let force = runtime_stop
-            && [
-                "/cortex-finish",
-                "закрыть как есть",
-                "завершить задачу",
-                "заверши задачу",
-                "закрыть задачу",
-                "закрой задачу",
-                "finish the task",
-                "close the task",
-                "close as is",
-                "finish now",
-                "стоп",
-                "остановить",
-                "остановить задачу",
-                "останови задачу",
-                "stop",
-                "stop the task",
-            ]
-            .contains(&normalized.as_str());
-        let stop_option = runtime_stop
-            && [
-                "2",
-                "finish",
-                "завершить",
-                "finish: close the task as is, without certifying unfinished work",
-                "завершить: закрыть задачу как есть, без подтверждения незавершённой работы",
-            ]
-            .contains(&normalized.as_str());
+        // Only the explicit command is a force-finish word. Natural-language phrases
+        // ("stop", "закрыть как есть") are free text and never finish the task.
+        let force = runtime_stop && normalized == "/cortex-finish";
+        let finish_selected = runtime_stop
+            && selected.is_some_and(|index| match saved["option_details"].get(index) {
+                Some(detail) => matches!(detail["action"].as_str(), Some("finish" | "close_as_is")),
+                None => index == 1,
+            });
+        let stop_option = finish_selected
+            || runtime_stop
+                && [
+                    "2",
+                    "finish",
+                    "завершить",
+                    "finish: close the task as is, without certifying unfinished work",
+                    "завершить: закрыть задачу как есть, без подтверждения незавершённой работы",
+                ]
+                .contains(&normalized.as_str());
         if members.len() == 1 && (force || stop_option) {
             db.execute(
                 "INSERT OR IGNORE INTO task_stopped(task_id,stopped_at) VALUES (?,?)",
