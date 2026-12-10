@@ -125,8 +125,8 @@ it("a running task's page with a question, its workers and its waiting line remo
   const page = root.querySelector(".l-task")!;
   expect(page.textContent).toContain("Workers: 1 finished");
   // The question is open and no worker runs: the dock says so, as the header does.
-  const waiting = page.querySelector(".dock .ws-waiting")!;
-  expect(waiting.textContent).toBe("Waiting for your answer");
+  const waiting = page.querySelector(".dock .mc-status-lead")!;
+  expect(waiting.textContent).toContain("waiting for your answer");
   expect(page.textContent).not.toContain("Working…");
   const card = page.querySelector(".timeline .dc")!, plane = card.querySelector('[aria-label="Send answer"]')!, answer = card.querySelector("textarea")!;
   // Every element taken off the page, counted with all it held.
@@ -142,7 +142,7 @@ it("a running task's page with a question, its workers and its waiting line remo
   await new Promise(resolve => setTimeout(resolve, 1100)); await settle();
   observer.disconnect();
   expect(removed).toBe(0);
-  expect(page.querySelector(".dock .ws-waiting")).toBe(waiting);
+  expect(page.querySelector(".dock .mc-status-lead")).toBe(waiting);
   expect(card.isConnected && plane.isConnected && answer.isConnected).toBe(true);
   // The answer goes into the running session: its form offers no model or effort.
   expect(card.querySelector(".c-route")).toBeNull();

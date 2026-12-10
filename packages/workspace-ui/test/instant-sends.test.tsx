@@ -141,17 +141,17 @@ it("reads an answer as given at the press, keeps it through a refusal, and settl
   const p = await mount(world(live, [], [question()]));
   all(".dc-panel .opt").find(o => o.textContent?.includes("50 parallel"))!.click(); await settle();
   $<HTMLElement>('.dc [aria-label="Send answer"]')!.click();
-  expect($(".ws-team-question")).toBeNull();
+  expect($(".mc-status-what")?.textContent).not.toBe("waiting for your answer");
   expect(all(".dc .qa-a").map(a => a.textContent)).toEqual(["50 parallel"]);
   expect($('.dc [role="status"]')?.textContent).toBe("Sending…");
   expect($<HTMLElement>(".dc-panel")!.hidden).toBe(true);
   p.receipt(false); await settle();
-  expect($(".ws-team-question")?.textContent).toBe("Waiting for your answer");
+  expect($(".mc-status-what")?.textContent).toBe("waiting for your answer");
   expect(all(".dc .qa")).toEqual([]);
   expect(all(".opt").filter(o => o.getAttribute("aria-checked") === "true").map(o => o.querySelector(".t")?.textContent)).toEqual(["50 parallel"]);
   named("Retry", ".dc")!.click(); await settle();
   expect(p.commands.filter(c => c.payload.type === "answer_decision")).toHaveLength(2);
-  expect($(".ws-team-question")).toBeNull();
+  expect($(".mc-status-what")?.textContent).not.toBe("waiting for your answer");
   expect(all(".dc .qa-a").map(a => a.textContent)).toEqual(["50 parallel"]);
   p.receipt(); await settle();
   expect($('.dc [role="status"]')?.textContent).toBe("Answer sent");
@@ -305,7 +305,7 @@ it("allows editing and sending when the device cannot persist text", async () =>
   try {
     typeMessage("Text held in this window");
     expect(fieldValue()).toBe("Text held in this window");
-    expect($(".dock [role=status]")?.textContent).toContain("The local draft could not be updated on this device.");
+    expect(all(".dock [role=status]").map(e => e.textContent).join(" ")).toContain("The local draft could not be updated on this device.");
     named("Send message now")!.click(); await settle();
     expect(sends(p).at(-1)?.payload).toMatchObject({ text: "Text held in this window" });
     p.receipt(); await settle();

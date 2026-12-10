@@ -3,6 +3,7 @@ import { createComputed, createEffect, createMemo, createResource, createSignal,
 import { ConversationVerification } from "./conversation-attempt";
 import { createOpenState, DiffBox, Fold, maskSecrets, OutputBox, RecordedEditStep, StepRow, ToolWords, VerificationStep, type OpenState } from "./feed";
 import { FEATURES, type Activity, type Check, type Message, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
+import { ComposerStatus } from "./composer-status";
 import { AttachChips, createAttachments, createDictation, MessageComposer, pasteTargetForTask, stageTaskText } from "./composer";
 import { exceedsTextLimit, MAX_TEXT_CHARACTERS, PASTE_ATTACH_CHARS } from "./attachments";
 import { useWs } from "./ctx";
@@ -276,13 +277,16 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
   const stop = () => !!props.onStop && live() && empty() && files.files().length === 0;
   const stopEffect = () => props.w.status === "working" ? `Stop ends only ${workerLabel(props.w)}; the task keeps running. Write a message to send it instead.`
     : `Stop ends only ${workerLabel(props.w)}; the task keeps running.`;
-  return <MessageComposer group="Worker composer" label={`Message ${workerLabel(props.w)}`} placeholder={direct() ? `Message ${workerLabel(props.w)} directly, tag @files…` : `Message ${workerLabel(props.w)}, tag @files…`} text={text()} onText={write} files={files} mic={mic} off={closed()}
+  const face = () => workerState(props.w);
+  const scopeText = () => direct() ? `To ${workerLabel(props.w)}, this attempt only. It does not widen scope or access.` : `To the coordinator about ${workerLabel(props.w)}. It decides how to pass it on and does not widen scope or access.`;
+  return <MessageComposer group="Worker composer" label={`Message ${workerLabel(props.w)}`} placeholder={`Message ${workerLabel(props.w)}\u2026`} text={text()}
+    status={<ComposerStatus label="Worker status" tone={closed() ? "idle" : face().tone === "st-run" ? "working" : face().tone === "st-bad" ? "error" : face().tone === "st-warn" ? "waiting" : "idle"}
+      who={`Only ${workerLabel(props.w)}`} what={closed() && props.w.status !== "working" ? "not running" : "the task keeps running"} objective={scopeText()} />} onText={write} files={files} mic={mic} off={closed()}
     pasteTarget={pasteTargetForTask(props.model().view)}
     draft={{ shown: local.hasDraft(), warning: local.warning() ? ws.t("textDraftStorageUnavailable") : undefined, discard: () => local.set("") }}
     suggest={{ projectId: props.model().view.project.id, taskId: props.model().view.id }}
     attachOff={textOnly() ? moveNotice : undefined} onTextOnlyPaste={() => { if (textOnly()) setUnattachedPaste(true); }}
     extra={<Show when={needsTaskMessage(text())}><span class="cap st-warn" role="status">{moveNotice}</span><button type="button" class="btn btn-line btn-sm" onClick={move}>Move text to task message</button></Show>}
-    effect={stop() ? stopEffect() : direct() ? `To ${workerLabel(props.w)}, this attempt only. It does not widen scope or access.` : `To the coordinator about ${workerLabel(props.w)}. It decides how to pass it on and does not widen scope or access.`}
     route={<div class="c-route c-route-combined"><Show when={route()}>{r => <span class="sel mc-fixed" role="note" data-tooltip={r()} aria-label={`Recorded model: ${r()}`}><span class="sel-t">{r()}</span></span>}</Show></div>}
     delivery={<Show when={direct()}>
       <button type="button" class="sel worker-delivery" data-tooltip="Delivery: Next step" popovertarget={`m-delivery-${idBase()}`} aria-label="Delivery: Next step"><I n="clock" s={14} /><span class="sel-t">Next step</span><I n="chevron-down" s={12} /></button>
@@ -292,7 +296,7 @@ function WorkerComposer(props: { model: Accessor<SessionModel>; w: Worker; onSen
         <MenuItem option label="Interrupt now" disabled="Unavailable: not qualified for this engine" />
       </Pop>
     </Show>}
-    send={stop() ? { label: "Stop worker…", needs: "stop_worker", go: () => props.onStop?.(), run: { icon: "stop" } }
+    send={stop() ? { label: "Stop worker…", needs: "stop_worker", go: () => props.onStop?.(), run: { icon: "stop", hint: stopEffect() } }
       : { label: `Send to ${workerLabel(props.w)}`, needs: "send_message", why: files.busy() ? "Attachments are still loading" : needsTaskMessage(text()) ? moveNotice : empty() ? "Write a message first" : undefined, go: () => send(text()), insertAndSend: send }} />;
 }
 

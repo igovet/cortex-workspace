@@ -47,7 +47,7 @@ it("makes the composer's action button Stop while the worker runs and the field 
   expect(action().classList.contains("mc-send")).toBe(true);
   expect(action().querySelector("i.i-stop")).not.toBeNull();
   expect(action().getAttribute("aria-disabled")).toBeNull();
-  expect(composer().querySelector(".mc-effect")?.textContent).toMatch(/Stop ends only Frontend dev; the task keeps running/);
+  expect(action().getAttribute("aria-description")).toMatch(/Stop ends only Frontend dev; the task keeps running/);
   // Enter in an empty field never presses Stop.
   const field = composer().querySelector<HTMLTextAreaElement>('textarea[aria-label="Message Frontend dev"]')!;
   field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
@@ -55,8 +55,8 @@ it("makes the composer's action button Stop while the worker runs and the field 
   expect($("dialog[open]")).toBeNull();
   await write(field, "Use the old colors");
   expect(action().getAttribute("aria-label")).toBe("Send to Frontend dev");
-  expect(action().querySelector("i.i-send")).not.toBeNull();
-  expect(composer().querySelector(".mc-effect")?.textContent).not.toMatch(/Stop ends/);
+  expect(action().querySelector("i.i-arrow-up")).not.toBeNull();
+  expect(action().getAttribute("aria-description")).toBeNull();
   await write(field, "");
   expect(action().getAttribute("aria-label")).toBe("Stop worker…");
 });

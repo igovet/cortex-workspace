@@ -161,11 +161,21 @@ The writing area shows its Markdown as it is typed, read by the same parser as t
 
 Attach and Voice keep their positions in every mode. A control that cannot be used stays visible and disabled; no words sit beside the plane, and each control says why in its own box, opened by a press or keyboard focus. Model and effort appear wherever an engine route applies. They are omitted only where no engine call exists, such as a saved comment or a stop reason, and are never shown as a fake choice. A worker's recorded model and effort are read-only.
 
-The send control is a paper-plane icon named for its real consequence: "Send message", "Send answer", "Send to <role>", "Send and reopen", "Save comment", "Save draft" or "Start planning". No generic "Send" may hide starting work or clearing an acceptance. The plane is the standard control in the row, not a round exception.
+The send control is an arrow-up icon named for its real consequence: "Send message", "Send answer", "Send to <role>", "Send and reopen", "Save comment", "Save draft" or "Start planning". No generic "Send" may hide starting work or clearing an acceptance. The plane is the standard control in the row, not a round exception.
 
 Start, Resume and Stop are the task composer's one action button while its field is empty, and entries of the task menu; with text or files the button is the plane. They are not in the title band, which shows no state chip. Enter never presses them. A running worker's composer follows the same rule: with its field empty its action button is Stop (named "Stop worker…"), which opens the worker's stop dialog; the worker's header has no Stop of its own.
 
 Where delivery is a choice (task messages), it sits beside the plane as one Queue toggle: off, the message is sent now; on, it waits in the queue. With a pointer resting on it, or keyboard focus, a small label reads what it does. Each queued item appears on one line at the top of the composer. Its **…** menu offers Edit, Send now and Remove. Two or more queued items can be reordered. Its files do not appear in the queue row; they return in Edit and in the sent conversation. Worker messages show their own delivery state and offer no interruption.
+
+### Composer redesign (web)
+
+Owner-approved on 2026-12-10 for the webview; the native app is unchanged. One component draws every chat input (`MessageComposer` in `composer.tsx`, styles in `composer.css`, the capsule in `composer-status.tsx` and `composer-status.css`): the task conversation, the worker side chat, the side chat, Auto configuration and New task.
+
+- **Status capsule above the card.** A detached one-line pill: the shared pulse dot, who, what, elapsed time, and on the right the plan and team counters with icons, each a button. The dot pulses only while something works; waiting, answered, paused and external waits are still, an error is red. Words crossfade over `--motion-base`; reduced motion shows the final state. The objective is never in the row: hover or focus shows it as a tooltip, a tap on a phone opens it in a popover, and an all-capitals objective is shown in sentence case.
+- **One card.** 16 px radius, `--elev-1`, the soft focus ring, 15 px text, attachment chips above the text, a field that grows to a bounded height and then scrolls. Dropping a file on the card shows a dashed drop overlay where attachments are supported.
+- **One primary button.** Running with an empty field: Stop (square). Text present: Send (arrow up, named for its consequence). Paused with an empty field: a labelled Resume (icon and text). Everything else about the buttons, their keys and their rules is unchanged: sending while paused still resumes.
+- **Hints are placeholders.** The line above the field is gone: paused reads "Write what changed — the task continues", a worker chat "Message Frontend dev…". What a button does stays in its description (tooltip and accessible description); consequences that need to be read before sending (reopening a task, clearing an acceptance) keep their line.
+- **Phone.** Controls and the capsule are 48 px high; the capsule shows the dot and a short state label; the page already ends at the on-screen keyboard (`visualViewport`), so the card stays above it.
 
 ## Editing text
 

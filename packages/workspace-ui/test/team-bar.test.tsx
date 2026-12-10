@@ -28,7 +28,7 @@ async function mount(state: WorkspaceState, shell?: PhoneFrame) {
   await settle(); p.emit(projection("1", state)); await settle();
   return p;
 }
-const bar = () => document.querySelector<HTMLElement>(".ws-team");
+const bar = () => document.querySelector<HTMLElement>(".mc-status");
 const panel = () => document.querySelector<HTMLElement>(".work-dock")!;
 const openDetails = async () => { bar()!.querySelector<HTMLButtonElement>(".ws-team-all")!.click(); await settle(); };
 
@@ -39,7 +39,7 @@ it("shows the service role label in the plan, worker list and live status", asyn
     { id: "audit", title: "Check permissions", who: "explorer", roleLabel: "Security investigator", workerId: null },
   ] };
   await mount(state);
-  expect(bar()?.querySelector(".ws-team-role")?.textContent).toBe("Frontend / UX developer");
+  expect(bar()?.querySelector(".mc-status-who")?.textContent).toBe("Frontend / UX developer");
   await openDetails();
   expect(panel().querySelector(".work-dock-worker strong")?.textContent).toBe("Frontend / UX developer");
   // The composer's team line names the worker; the feed no longer repeats it as "Waiting for ..." (faa663f9).
@@ -141,7 +141,7 @@ it("keeps Current workers as the last block of Work details, below every fold", 
 
 it("shows a role id without hyphens, as a readable name, wherever a worker is named", async () => {
   await mount(world([worker({ role: "build-verification", roleLabel: "build-verification" })]));
-  expect(bar()?.querySelector(".ws-team-role")?.textContent).toBe("Build verification");
+  expect(bar()?.querySelector(".mc-status-who")?.textContent).toBe("Build verification");
   await openDetails();
   expect(panel().querySelector(".work-dock-worker strong")?.textContent).toBe("Build verification");
 });
@@ -149,7 +149,8 @@ it("shows a role id without hyphens, as a readable name, wherever a worker is na
 it("shows no team bar and no workers block in the feed while a task has no workers", async () => {
   await mount(world([]));
   expect(document.querySelector(".timeline .ai")).not.toBeNull();
-  expect(bar()).toBeNull();
+  // No workers and no plan: the capsule states the coordinator only and has no counters.
+  expect(bar()?.querySelector(".ws-team-all, .ws-plan-fab")).toBeNull();
   expect(document.querySelector(".ws-pane-header .ws-tabstrip")).not.toBeNull();
   expect(document.querySelector(".timeline .wrow, .timeline .ws-team")).toBeNull();
 });
@@ -185,15 +186,16 @@ it("pins one worker's bar above the composer, outside the feed's scroller, namin
   // Not part of the feed: the scroller holds no part of it, and it stands in the dock just above the composer.
   expect(document.querySelector(".timeline")!.contains(b)).toBe(false);
   expect(b.closest(".task-panel > .dock")).not.toBeNull();
-  // The bar heads the composer's one surface: inside it, before the field.
-  const surface = b.closest(".dock-surface")!;
-  expect(surface?.matches(".composer")).toBe(true);
+  // The capsule stands just above the composer's card, outside it, before its field.
+  const surface = document.querySelector(".task-panel > .dock .dock-surface")!;
+  expect(surface.matches(".composer")).toBe(true);
+  expect(surface.contains(b)).toBe(false);
   const field = surface.querySelector(".mc-field")!;
   expect(b.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  const lead = b.querySelector(".ws-team-lead")!;
-  expect(lead.querySelector(".ws-team-role")?.textContent).toBe("Frontend dev");
-  expect(lead.querySelector(".ws-team-now")?.textContent).toBe("Editing the header");
-  expect(lead.querySelector(".ws-team-live")).not.toBeNull();
+  const lead = b.querySelector(".mc-status-lead")!;
+  expect(lead.querySelector(".mc-status-who")?.textContent).toBe("Frontend dev");
+  expect(lead.getAttribute("data-tooltip")).toContain("Editing the header");
+  expect(lead.querySelector(".mc-status-dot")).not.toBeNull();
   expect(b.querySelector(".ws-team-all")?.textContent).toBe("Workers: 1 of 1 working");
   await openDetails();
   expect(document.querySelector(".timeline .work-dock-worker")).toBeNull();
@@ -209,8 +211,7 @@ it("with many workers names the newest one at work first and lists the team besi
   ]));
   const b = bar()!;
   // The newest worker at work leads: workers read newest first everywhere.
-  expect(b.querySelector(".ws-team-role")?.textContent).toBe("Frontend dev");
-  expect(b.querySelector(".ws-team-more")?.textContent).toBe("+1 working");
+  expect(b.querySelector(".mc-status-who")?.textContent).toBe("Frontend dev");
   expect(b.querySelector(".ws-team-all")?.textContent).toMatch(/^Workers: 2 of 4 working/);
   const dock = panel();
   expect(dock.hidden).toBe(true);
@@ -224,7 +225,7 @@ it("with many workers names the newest one at work first and lists the team besi
   expect(roster.querySelector(".work-fold-value")?.textContent).toBe("4");
   expect([...feed.querySelectorAll("*")]).toEqual(before);
   expect(b.isConnected).toBe(true);
-  const lead = b.querySelector(".ws-team-lead")!, row = dock.querySelector(".work-dock-worker")!;
+  const lead = b.querySelector(".mc-status-lead")!, row = dock.querySelector(".work-dock-worker")!;
   const next = world([
     worker({ id: "a", role: "architect", status: "completed", result: { summary: "Planned", checks: [] } as never }),
     worker({ id: "b", role: "backend-dev", status: "completed", result: { summary: "API done", checks: [] } as never }),
@@ -233,17 +234,16 @@ it("with many workers names the newest one at work first and lists the team besi
   ]);
   p.emit(projection("2", next)); await settle();
   expect(bar()).toBe(b);
-  expect(b.querySelector(".ws-team-lead")).toBe(lead);
+  expect(b.querySelector(".mc-status-lead")).toBe(lead);
   expect(dock.querySelector(".work-dock-worker")).toBe(row);
   expect(dock.querySelector(".work-dock-roster-open")).toBe(roster);
-  expect(b.querySelector(".ws-team-role")?.textContent).toBe("Frontend dev");
-  expect(b.querySelector(".ws-team-now")?.textContent).toBe("Styling the form");
-  expect(b.querySelector(".ws-team-more")).toBeNull();
+  expect(b.querySelector(".mc-status-who")?.textContent).toBe("Frontend dev");
+  expect(b.querySelector(".mc-status-lead")?.getAttribute("data-tooltip")).toContain("Styling the form");
 });
 
 it("opens a worker's activity from the bar", async () => {
   await mount(world([worker({ id: "b", role: "backend-dev" })]));
-  (bar()!.querySelector(".ws-team-lead") as HTMLButtonElement).click(); await settle();
+  (bar()!.querySelector(".mc-status-lead") as HTMLButtonElement).click(); await settle();
   expect(location.pathname).toBe(`/m/${LOCAL_MACHINE_ID}/t/t/workers/b`);
 });
 

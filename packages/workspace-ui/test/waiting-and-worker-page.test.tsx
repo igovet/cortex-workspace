@@ -38,8 +38,8 @@ async function mount(state: WorkspaceState, path = `/m/${LOCAL_MACHINE_ID}/t/t`)
 it("says the task waits for the owner, not that it is working, while its question is open and nothing runs", async () => {
   const stopped = worker({ status: "cancelled" });
   const p = await mount(world({ status: "needs_you" }, [stopped], [question], [{ id: "e-d1", kind: "decision", decisionId: "d1" }]));
-  const line = document.querySelector(".dock .ws-waiting[role=status]");
-  expect(line?.textContent).toBe("Waiting for your answer");
+  const line = document.querySelector(".dock .mc-status-lead[role=status]");
+  expect(line?.textContent).toContain("waiting for your answer");
   expect(line?.querySelector(".spin")).toBeNull();
   expect(document.querySelector(".timeline")!.textContent).not.toContain("Working…");
   // The header says the same thing.
@@ -53,7 +53,7 @@ it("says the task waits for the owner, not that it is working, while its questio
   p.emit(projection("3", world({ status: "working" }, [worker({ id: "w2" })], []))); await settle();
   // With the question answered, the composer's team line names the running worker and the feed no longer repeats it (faa663f9).
   expect(document.querySelector(".timeline .ws-working")).toBeNull();
-  expect(document.querySelector(".dock .ws-team-lead")?.textContent).toContain("Backend dev");
+  expect(document.querySelector(".dock .mc-status-lead")?.textContent).toContain("Backend dev");
   p.emit(projection("4", world({ status: "working" }, [], []))); await settle();
   expect(document.querySelector(".timeline [role=status]")?.textContent).toBe("Working…");
 });
@@ -68,7 +68,7 @@ it("does not claim the owner is needed when the coordinator is idle without a pe
 it("prioritizes an open owner decision over a simultaneous system wait", async () => {
   const state = world({ status: "needs_you", warnings: ["waiting_for_files"], filesWait: { message: "Waiting for files", holder: { holderTaskId: "holder", releaseTarget: "a.rs", paths: ["a.rs"] } } }, [], [question]);
   await mount(state);
-  expect(document.querySelector(".dock .ws-waiting")?.textContent).toBe("Waiting for your answer");
+  expect(document.querySelector(".dock .mc-status-what")?.textContent).toBe("waiting for your answer");
   expect(document.querySelector(".timeline .ws-waiting")).toBeNull();
   expect(document.querySelector(".timeline")?.textContent).not.toContain("Waiting for files");
 });

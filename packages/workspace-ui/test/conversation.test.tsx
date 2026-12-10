@@ -396,7 +396,7 @@ it("keeps Attach and Voice first and ends with one action button: Stop while the
   expect($('.dock [role="group"][aria-label="Task composer"]')).not.toBeNull();
   const field = typeMessage("Lock the row"); await settle();
   expect(last().getAttribute("aria-label")).toBe("Send message now");
-  expect(last().querySelector(".i-send")).not.toBeNull();
+  expect(last().querySelector(".i-arrow-up")).not.toBeNull();
   expect(all(".dock button").some(b => b.getAttribute("aria-label") === "Stop" || /^Stop$/.test(b.textContent?.trim() ?? ""))).toBe(false);
   // Enter with an empty field never stops: clear it, press Enter, nothing is sent.
   field.value = ""; field.dispatchEvent(new Event("input", { bubbles: true })); await settle();
@@ -453,7 +453,11 @@ it("keeps Stop in the empty composer when another task holds the files and no wo
 it("resumes a paused task from the empty composer, and sends and resumes once it has text", async () => {
   const p = await mount(world({ status: "paused", process: "stopped", executionId: "e" }));
   expect(action().getAttribute("aria-label")).toBe("Resume");
-  expect($(".dock .mc-effect")?.textContent).toMatch(/^Resume continues the task/);
+  // The hint is the button's description and the placeholder; the button reads as a labelled Resume.
+  expect(action().getAttribute("aria-description")).toMatch(/^Resume continues the task/);
+  expect(action().textContent).toBe("Resume");
+  expect($<HTMLTextAreaElement>(".dock textarea")!.placeholder).toBe("Write what changed \u2014 the task continues");
+  expect($(".dock .mc-effect")).toBeNull();
   typeMessage("Carry on"); await settle();
   expect(action().getAttribute("aria-label")).toBe("Send and resume");
   typeMessage(""); await settle();

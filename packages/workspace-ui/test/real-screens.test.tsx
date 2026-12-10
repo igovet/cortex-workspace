@@ -1248,7 +1248,8 @@ describe("messages on real data", () => {
     const s = machine(undefined, [worker({})]);
     await open(s, `${TASK}/workers/w1`);
     const field = $<HTMLTextAreaElement>('[aria-label="Message Frontend dev"]')!;
-    expect(field.placeholder).toContain("directly");
+    expect(field.placeholder).toBe("Message Frontend dev\u2026");
+    expect($(".livepane .mc-status")?.textContent).toContain("Only Frontend dev");
     expect($(".livepane .c-bar")?.textContent).toContain("Next step");
     type("Message Frontend dev", "Keep the old colors");
     $<HTMLElement>('[aria-label="Send to Frontend dev"]')!.click();

@@ -3,6 +3,7 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, useCo
 import { machineDefaults, orderedEfforts, type SessionOptions, type SideChatEntry, type SideChatPort, type TaskSettings } from "@cortex/workspace-domain";
 import { autoGrow } from "./autogrow";
 import { exceedsTextLimit, PASTE_ATTACH_CHARS, textAtSelection } from "./attachments";
+import { ComposerStatus } from "./composer-status";
 import { createAttachments, createDictation, MessageComposer, moveSideChatText, RouteBar } from "./composer";
 import { useWs, WsContext } from "./ctx";
 import { createFollow } from "./follow";
@@ -240,6 +241,7 @@ export function SideChatPanel(props: SideChatProps) {
   const WorkspaceComposer = () => {
     const files = createAttachments(), mic = createDictation();
     return <MessageComposer group="Side chat composer" label="Side chat question" placeholder="Ask about this task"
+      status={<ComposerStatus label="Side chat status" tone={running() ? "working" : "idle"} who="Side chat" what={running() ? "answering\u2026" : "reads the task, changes nothing"} />}
       text={text()} onText={writeText} files={files} mic={mic} inputRef={el => { field = el; }}
       attachOff="Side chat accepts text only." route={<RouteBar id="side-chat" combined up compact
         options={{ ...props.options(), models: lists().models, modes: [], languages: [] }}
