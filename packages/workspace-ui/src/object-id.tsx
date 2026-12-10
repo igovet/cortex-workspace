@@ -25,7 +25,7 @@ export function CopyObjectId(props: { object: ObjectId; menu?: boolean; autofocu
     if (copied) timer = setTimeout(() => setResult("idle"), 1600);
     else { field?.focus(); field?.select(); }
   }
-  return <span class="ws-object-id">
+  return <span class={props.menu ? "ws-object-id ws-object-id-menu" : "ws-object-id"}>
     <button ref={button} type="button" autofocus={props.autofocus} class={props.menu ? "mi" : "ib"} role={props.menu ? "menuitem" : undefined} aria-label={label()} data-tooltip={props.menu ? undefined : label()} onClick={() => void copy()}>
       <I n={result() === "copied" ? "check" : "copy"} s={14} /><Show when={props.menu}><span>{label()}</span></Show>
     </button>

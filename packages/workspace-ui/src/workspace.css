@@ -1696,6 +1696,8 @@ button.step-t { text-align: left; font: inherit; }
 
 .ws-object-id { display: inline-flex; flex: none; }
 .ws-object-id [aria-live] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+/* In a menu the wrapper adds no box: the item spans the menu and highlights like every other item. */
+.ws-object-id-menu { display: contents; }
 .ws-object-id-manual { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 45; width: min(340px, calc(100vw - 32px)); padding: 12px; display: grid; gap: 8px; border: 1px solid var(--line); border-radius: var(--r-menu); background: var(--bg-raised); color: var(--fg); }
 .ws-revision-request { padding: 10px 12px; }
 .ws-revision-request summary { cursor: pointer; }
