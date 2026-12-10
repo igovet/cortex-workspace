@@ -103,6 +103,9 @@ export function WorkDock(props: {
     </header>}>{props.children}</WorkDockFrame>;
 }
 
+/** True while a finger drags the work panel open: its contents are drawn from the first frame of the drag, not after the release. */
+export const [dockPeek, setDockPeek] = createSignal(false);
+
 export function WorkDockFrame(props: { id: string; toggleId: string; open: boolean; close: () => void; header: JSX.Element; children: JSX.Element }) {
   const ws = useWs();
   const { rightWidth: width, setRightWidth: setWidth } = ws.panels;
@@ -159,7 +162,7 @@ export function WorkDockFrame(props: { id: string; toggleId: string; open: boole
         closer();
       }
     }}>
-    <Show when={shown() && props.open}><PanelWidthGrip side="right" class="work-dock-grip work-dock-grip-x" label="Resize work panel" controls={props.id} width={width()} min={260} max={720} initial={340} save={setWidth} />{heightGrip()}
+    <Show when={shown() && (props.open || dockPeek())}><PanelWidthGrip side="right" class="work-dock-grip work-dock-grip-x" label="Resize work panel" controls={props.id} width={width()} min={260} max={720} initial={340} save={setWidth} />{heightGrip()}
     {props.header}</Show>
     <div class="work-dock-content" ref={revealCutIn}>{props.children}</div>
   </aside>;

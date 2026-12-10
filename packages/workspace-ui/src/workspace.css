@@ -665,7 +665,9 @@ input.chk { margin: 0; }
 .ws-review { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; flex: none; max-height: 180px; overflow-y: auto; padding: 8px 24px; border-top: 1px solid var(--line); font-size: var(--t-cap); line-height: 17px; }
 .ws-review b { font-weight: 500; }
 .omrow { --cols: minmax(190px, 1.4fr) 100px 110px 54px 54px 92px 24px; }
-.orrow { --cols: minmax(170px, 1.2fr) 190px 180px minmax(170px, 1.2fr) 24px; }
+.orrow { --cols: minmax(170px, 1.2fr) 190px 180px minmax(170px, 1.2fr) 84px; }
+.orrow > :last-child { justify-self: end; }
+.orrow > :nth-child(2), .orrow > :nth-child(3) { min-width: 0; }
 .okrow { --cols: minmax(190px, 1.2fr) 170px minmax(220px, 1.6fr) 130px; }
 .oqrow { --cols: minmax(170px, 1fr) minmax(300px, 1.6fr) 130px 24px; }
 .olrow { --cols: minmax(150px, .9fr) minmax(130px, 1fr) minmax(220px, 1.4fr) minmax(130px, 1fr); }
@@ -679,7 +681,7 @@ input.chk { margin: 0; }
 /* On a compact pane the tables give their text columns less, so a row never runs past its surface. */
 @container page (max-width: 899.98px) {
   .lrow { grid-template-columns: 18px minmax(160px, 2fr) 112px minmax(140px, 1.4fr) 56px; }
-  .orrow { --cols: minmax(120px, 1fr) 150px 140px minmax(120px, 1fr) 24px; }
+  .orrow { --cols: minmax(120px, 1fr) 150px 140px minmax(120px, 1fr) 84px; }
   .ofrow { --cols: 110px minmax(110px, 1fr) minmax(120px, 1.2fr) 60px 70px 100px; }
   .osrow { --cols: minmax(130px, 1.2fr) 130px 120px 64px 60px 44px 84px; }
   .oerow { --cols: minmax(130px, 1fr) 84px minmax(150px, 1.2fr) minmax(100px, .8fr) 28px; }
@@ -1383,7 +1385,9 @@ button.step-t { text-align: left; font: inherit; }
 /* The two halves read as one control: the menu button is the split's second button even though its popover follows it in
    the markup, so the joined corners and the shared edge are set by class, not by first/last child. */
 .split.hs > .hs-a { gap: 6px; padding: 0 8px; border-radius: var(--r-ctl) 0 0 var(--r-ctl); }
-.split.hs > .hs-m { margin-left: -1px; padding: 0 5px; border-radius: 0 var(--r-ctl) var(--r-ctl) 0; }
+.split.hs > .hs-a { flex: none; min-width: max-content; }
+.split.hs > .hs-a > .hs-t { overflow: visible; text-overflow: clip; }
+.split.hs > .hs-m { flex: none; box-sizing: border-box; width: 28px; justify-content: center; margin-left: -1px; padding: 0; border-radius: 0 var(--r-ctl) var(--r-ctl) 0; }
 .split.hs > .hs-m.btn-primary { margin-left: 0; border-left: 1px solid color-mix(in srgb, var(--primary-fg) 22%, transparent); }
 .split.hs > :is(.hs-a, .hs-m):is(:hover, :focus-visible) { position: relative; z-index: 1; }
 .tb-actions > .hg-sync { margin-inline: 2px -2px; }
@@ -1398,7 +1402,7 @@ button.step-t { text-align: left; font: inherit; }
 @container tb (max-width: 799px) {
   .tb-actions > :is(.hg-sync, .hs-open, .tb-state) { display: none; }
   .split.hs > .hg-a.btn-line { display: none; }
-  .split.hs > .hg-a.btn-line + .hs-m { gap: 4px; margin-left: 0; padding: 0 6px; border-left: 1px solid var(--line-ctl); border-radius: var(--r-ctl); }
+  .split.hs > .hg-a.btn-line + .hs-m { width: auto; gap: 4px; margin-left: 0; padding: 0 6px; border-left: 1px solid var(--line-ctl); border-radius: var(--r-ctl); }
   .split.hs > .hg-a.btn-line + .hs-m > .hs-n { display: inline-block; }
 }
 .ws-pane { position: absolute; inset: 0; display: flex; flex-direction: column; min-width: 0; min-height: 0; }

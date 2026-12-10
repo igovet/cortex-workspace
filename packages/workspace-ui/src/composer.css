@@ -55,3 +55,7 @@ html[data-shell="phone"] .composer.mc.mc-chat .c-bar > .c-end::before { content:
 html[data-shell="phone"] .composer.mc.mc-chat .c-bar :is(.ib, .sel, .mc-send)::after { content: ""; position: absolute; inset: -8px -4px; }
 html[data-shell="phone"] .composer.mc.mc-chat .c-route-combined > .sel { position: relative; }
 html[data-shell="phone"] .composer.mc.mc-chat .c-route-combined > .sel::before { content: none; }
+
+/* Settings popovers carry mode descriptions that state security consequences: they get a wider column and up to four lines, never a cut sentence. */
+.pop-wide { max-width: min(360px, calc(100vw - 16px)); }
+.pop-wide .mi .sub { -webkit-line-clamp: 4; line-clamp: 4; }

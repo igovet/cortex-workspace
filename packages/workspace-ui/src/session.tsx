@@ -53,7 +53,7 @@ import { createRowSlots, sameItems } from "./row-slots";
 import { watchArrivals } from "./arrival";
 import { createHistoryWindow, historyPosition, saveHistoryPosition, type HistoryPosition } from "./history-window";
 import { SideChat } from "./side-chat";
-import { taskAt, hasTaskPanelDestination, WorkDock, workDockId } from "./work-dock";
+import { taskAt, hasTaskPanelDestination, WorkDock, workDockId, dockPeek } from "./work-dock";
 import type { Ws } from "./ctx";
 
 /** The link leads away from where the reader is only when the newest row is not already on screen. */
@@ -1935,7 +1935,7 @@ export function TaskPage(props: { id: string }) {
           </div>
           <Show when={ws.compactControls?.()}><button type="button" class="ws-right-backdrop" data-open={open() ? "" : undefined} tabindex="-1" aria-hidden={open() ? undefined : "true"} aria-label="Dismiss work panel" onClick={closeDock} /></Show>
           <WorkDock open={open()} route={route()} changes={m().session.changes?.files} close={closeDock}>
-            <Show when={shown() && open()}><Switch>
+            <Show when={shown() && (open() || dockPeek())}><Switch>
               <Match when={tab() === "workers"}>
                 <DockWorkers model={model} now={now()} route={route()} />
               </Match>

@@ -336,7 +336,11 @@ describe("machines on a phone", () => {
     expect(location.pathname).not.toContain("archive");
     expect(document.querySelector(".ws-phonebar")?.textContent).toContain("Home");
     expect(all(".ws-app")).toHaveLength(1);
+    // The first Back on the first screen only says how to leave; a second one within two seconds exits.
+    expect(app.back()).toBe(true); await settle();
+    expect(document.querySelector(".ws-exit-hint")?.textContent).toBe("Press Back again to exit");
     expect(app.back()).toBe(false);
+    expect(document.querySelector(".ws-exit-hint")).toBeNull();
   });
 
   it("forgetting the last machine returns to the connect screen", async () => {
@@ -495,7 +499,11 @@ describe("the phone shell of the shared interface", () => {
     expect(location.pathname).toMatch(/archive$/);
     expect(app.back()).toBe(true); await settle();
     expect(location.pathname).toMatch(/\/m\/[^/]+$/);
+    // The first Back on the first screen only says how to leave; a second one within two seconds exits.
+    expect(app.back()).toBe(true); await settle();
+    expect(document.querySelector(".ws-exit-hint")?.textContent).toBe("Press Back again to exit");
     expect(app.back()).toBe(false);
+    expect(document.querySelector(".ws-exit-hint")).toBeNull();
   });
 
   it("Back closes an open dialog before it leaves the page", async () => {
