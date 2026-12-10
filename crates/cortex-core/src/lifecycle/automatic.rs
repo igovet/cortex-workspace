@@ -1984,6 +1984,62 @@ pub enum InitialPlanning {
     WaitingForOwner,
 }
 
+/// The dead end after the automatic senior consultation: the task resumed into PLANNING
+/// on the `consult` rung, and a coordinator turn since then ended with no plan, no
+/// consultation request, no owner input and no question. The coordinator is never
+/// asked again in a loop; the runtime shows the owner its own fixed question (Retry
+/// now, Pause the task, Close as is) and the driver ends. Returns whether the driver
+/// must end here (a question was opened now or is already open).
+pub fn consultation_dead_end_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
+    if domain::task_tx(db, task)?.0 != TaskState::Planning {
+        return Ok(false);
+    }
+    let resumed: Option<i64> = db
+        .query_row(
+            "SELECT id FROM runtime_events WHERE task_id=? AND type='AUTOMATIC_RESUMED'
+             AND json_extract(payload_json,'$.evidence.strategy')='consult'
+             ORDER BY id DESC LIMIT 1",
+            [task],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(resumed) = resumed else {
+        return Ok(false);
+    };
+    let (progressed, turns): (bool, i64) = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND id>?2 AND type IN
+            ('PLAN_ACCEPTED','REPLAN_REQUEST_ACCEPTED','CONSULTATION_REQUIRED','USER_ANSWER_RECEIVED',
+             'USER_STEERING','OWNER_RETRY_REQUESTED','OWNER_TASK_RESUMED','TASK_REOPENED',
+             'AUTOMATIC_CONTINUATION','AUTOMATIC_PAUSED')),
+         (SELECT count(*) FROM runtime_events WHERE task_id=?1 AND id>?2 AND type='NATIVE_COORDINATOR_CONTINUED')",
+        (task, resumed),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if progressed || turns < 1 {
+        return Ok(false);
+    }
+    let asked = crate::scheduler::retry::ask_owner_stall_tx(
+        db,
+        task,
+        "",
+        crate::scheduler::retry::NO_PLAN_CLASS,
+    )?;
+    if asked {
+        event_tx(
+            db,
+            task,
+            "CONSULTATION_NO_PLAN",
+            json!({"resumed_event":resumed,"coordinator_turns":turns}),
+        )?;
+    }
+    let open: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_questions WHERE task_id=? AND status='open')",
+        [task],
+        |r| r.get(0),
+    )?;
+    Ok(asked || open)
+}
+
 /// Count continuation turns since the last durable planning advance. A sprint
 /// draft advances only when it grows past its previous size, even if part 1
 /// replaced an abandoned draft. A validated final submission starts a new draft.

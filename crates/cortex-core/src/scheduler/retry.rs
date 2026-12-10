@@ -934,6 +934,10 @@ pub fn infrastructure_pause_tx(db: &Transaction<'_>, task: &str, details: Value)
 /// step try again (a fresh decision, and for a policy refusal the owner's explicit
 /// go-ahead), `replan` hands the work to its coordinator through the ordinary technical
 /// stop, `pause` is the owner pause, `close_as_is` the uncertified close.
+/// The stall class of a coordinator that ended a planning turn without a plan after the
+/// automatic senior consultation; its question carries only the three fixed options
+/// of [`INFRASTRUCTURE_QUESTION_OPTIONS`].
+pub const NO_PLAN_CLASS: &str = "consultation_no_plan";
 pub const STALL_QUESTION_OPTIONS: [&str; 4] = ["retry_now", "replan", "pause", "close_as_is"];
 
 fn stall_words(class: &str, ru: bool) -> &'static str {
@@ -943,6 +947,12 @@ fn stall_words(class: &str, ru: bool) -> &'static str {
         }
         ("dependency_no_progress", true) => {
             "шаг ждёт зависимость, а координатор дважды завершил ход без решения"
+        }
+        (NO_PLAN_CLASS, false) => {
+            "the coordinator ended its turn after the senior consultation without submitting a plan"
+        }
+        (NO_PLAN_CLASS, true) => {
+            "координатор завершил ход после консультации старшего специалиста, не представив план"
         }
         (_, false) => "nothing is scheduled or running for it and no answer is awaited",
         (_, true) => "для неё ничего не запланировано и не выполняется, и ответа никто не ждёт",
@@ -978,23 +988,49 @@ pub fn ask_owner_stall_tx(
     let name = crate::lifecycle::automatic::task_name(db, task)?;
     let what = stall_words(class, ru);
     let subject = if node.is_empty() { String::new() } else { format!(" \"{}\"", node_base(node)) };
-    let (text, labels): (String, [&str; 4]) = if ru {
+    let three = class == NO_PLAN_CLASS;
+    let (text, labels): (String, Vec<&str>) = if ru {
         (
             format!("Задача «{name}»: работа{subject} не продвигается: {what}. Как продолжить?"),
-            ["Retry now (allow it to try again)", "Replan the step", "Pause the task", "Close as is"],
+            if three {
+                vec!["Retry now", "Pause the task", "Close as is"]
+            } else {
+                vec!["Retry now (allow it to try again)", "Replan the step", "Pause the task", "Close as is"]
+            },
         )
     } else {
         (
             format!("Task \"{name}\": the work{subject} is not progressing: {what}. How should it continue?"),
-            ["Retry now (allow it to try again)", "Replan the step", "Pause the task", "Close as is"],
+            if three {
+                vec!["Retry now", "Pause the task", "Close as is"]
+            } else {
+                vec!["Retry now (allow it to try again)", "Replan the step", "Pause the task", "Close as is"]
+            },
         )
     };
-    let options = json!([
-        {"label":labels[0],"recommended":true},
-        {"label":labels[1]},
-        {"label":labels[2],"after":"pause"},
-        {"label":labels[3],"action":"close_as_is"}
-    ]);
+    let (ids, close): (&[&str], usize) = if three {
+        (&INFRASTRUCTURE_QUESTION_OPTIONS, 2)
+    } else {
+        (&STALL_QUESTION_OPTIONS, 3)
+    };
+    let pause = labels.len() - 2;
+    let options = Value::Array(
+        labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                if i == 0 {
+                    json!({"label":label,"recommended":true})
+                } else if i == pause {
+                    json!({"label":label,"after":"pause"})
+                } else if i == labels.len() - 1 {
+                    json!({"label":label,"action":"close_as_is"})
+                } else {
+                    json!({"label":label})
+                }
+            })
+            .collect(),
+    );
     let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
     db.execute(
         "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
@@ -1006,10 +1042,10 @@ pub fn ask_owner_stall_tx(
         task,
         "USER_QUESTION_REQUESTED",
         json!({"question_id":question,"question":text,"options":labels,
-            "option_ids":STALL_QUESTION_OPTIONS,"recommended":1,
+            "option_ids":ids,"recommended":1,
             "resume_state":state.as_str(),"revision":revision,"blocker":"task_stalled",
             "asked_by":"runtime","owner_action":"close_as_is",
-            "option_details":[{"label":labels[3],"action":"close_as_is"}],
+            "option_details":[{"label":labels[close],"action":"close_as_is"}],
             "runtime_infra":{"key":key,"node":node_base(node),"class":class,"count":0,"attempt":asked+1}}),
     )?;
     Ok(true)

@@ -215,3 +215,58 @@ fn russian_task_gets_english_option_labels_and_old_russian_labels_still_answer()
         })
         .unwrap();
 }
+
+#[test]
+fn a_coordinator_turn_without_a_plan_after_the_consultation_asks_the_owner() {
+    use lifecycle::automatic::consultation_dead_end_tx;
+    let (_project, store, _owner) = setup();
+    store
+        .write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='PLANNING'", [])?;
+            // Not after a consultation: nothing to guard.
+            assert!(!consultation_dead_end_tx(db, "t")?);
+            event_tx(db, "t", "AUTOMATIC_RESUMED", json!({"stop_event":1,"evidence":{"strategy":"consult"}}))?;
+            // No coordinator turn has ended since the resume.
+            assert!(!consultation_dead_end_tx(db, "t")?);
+            event_tx(db, "t", "NATIVE_COORDINATOR_CONTINUED", json!({"state":"PLANNING"}))?;
+            assert!(consultation_dead_end_tx(db, "t")?, "the owner question opens");
+            let (options, ids): (String, String) = db.query_row(
+                "SELECT q.options_json,json_extract(e.payload_json,'$.option_ids') FROM pending_questions q,
+                 runtime_events e WHERE q.task_id='t' AND q.status='open' AND e.type='USER_QUESTION_REQUESTED'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let options: serde_json::Value = serde_json::from_str(&options).unwrap();
+            let labels: Vec<_> = options.as_array().unwrap().iter().map(|o| o["label"].as_str().unwrap()).collect();
+            assert_eq!(labels, ["Retry now", "Pause the task", "Close as is"]);
+            assert_eq!(options[1]["after"], "pause");
+            assert_eq!(options[2]["action"], "close_as_is");
+            assert_eq!(ids, r#"["retry_now","pause","close_as_is"]"#);
+            // Asked once; the open question keeps the driver ended.
+            assert!(consultation_dead_end_tx(db, "t")?);
+            let asked: i64 = db.query_row(
+                "SELECT count(*) FROM pending_questions WHERE task_id='t'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(asked, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_plan_after_the_consultation_is_not_a_dead_end() {
+    use lifecycle::automatic::consultation_dead_end_tx;
+    let (_project, store, _owner) = setup();
+    store
+        .write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='PLANNING'", [])?;
+            event_tx(db, "t", "AUTOMATIC_RESUMED", json!({"stop_event":1,"evidence":{"strategy":"consult"}}))?;
+            event_tx(db, "t", "NATIVE_COORDINATOR_CONTINUED", json!({"state":"PLANNING"}))?;
+            event_tx(db, "t", "PLAN_ACCEPTED", json!({}))?;
+            assert!(!consultation_dead_end_tx(db, "t")?);
+            Ok(())
+        })
+        .unwrap();
+}
