@@ -311,7 +311,14 @@ export function ReasonTip() {
     window.addEventListener("scroll", hide, true);
     window.addEventListener("resize", hide);
     window.addEventListener("keydown", onKey, true);
+    // The box belongs to its control: when that control leaves the page or is no longer disabled (a
+    // "Sending…" button that re-rendered once the send went through), the box goes with it.
+    const gone = new MutationObserver(() => {
+      if (owner && (!owner.isConnected || !owner.matches(TARGET))) hide();
+    });
+    gone.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-disabled", "data-why", "data-whole"] });
     onCleanup(() => {
+      gone.disconnect();
       window.removeEventListener("click", onClick);
       document.removeEventListener("focusin", onFocus);
       document.removeEventListener("focusout", onBlur);
