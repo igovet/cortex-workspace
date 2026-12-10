@@ -54,12 +54,18 @@ describe("composer status capsule", () => {
       const [tone, setTone] = createSignal<"working" | "waiting" | "error">("working");
       const h = mount(() => <ComposerStatus tone={tone()} who="Builder" what={tone() === "waiting" ? "waiting for memory" : "working"} />);
       const dot = () => h.querySelector(".mc-status-dot")?.getAttribute("data-tone");
-      setTone("waiting"); vi.advanceTimersByTime(500); setTone("working"); vi.advanceTimersByTime(3000);
-      expect(dot()).toBe("working");
-      setTone("waiting"); vi.advanceTimersByTime(1000);
-      expect(dot()).toBe("working");
-      vi.advanceTimersByTime(1500);
+      // A change to waiting shows at once; a change back to working is held until it lasts.
+      setTone("waiting");
       expect(dot()).toBe("waiting");
+      setTone("working"); vi.advanceTimersByTime(1000);
+      expect(dot()).toBe("waiting");
+      setTone("waiting"); vi.advanceTimersByTime(3000);
+      expect(dot()).toBe("waiting");
+      setTone("working"); vi.advanceTimersByTime(1500);
+      expect(dot()).toBe("waiting");
+      vi.advanceTimersByTime(1000);
+      expect(dot()).toBe("working");
+      setTone("waiting");
       expect(h.querySelector(".mc-status-what")?.textContent).toBe("waiting for memory");
       setTone("error");
       expect(dot()).toBe("error");

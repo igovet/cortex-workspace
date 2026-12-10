@@ -128,6 +128,13 @@ function repeatsReply(out: Dated[], body: string): boolean {
   return false;
 }
 
+/** The streamed prose and the submitted answer are one answer when they are equal or one holds the other. */
+function sameAnswer(streamed: string, submitted: string): boolean {
+  const norm = (v: string) => v.replace(/\s+/g, " ").trim();
+  const a = norm(streamed), b = norm(submitted);
+  return a === b || (b.length > 0 && a.includes(b));
+}
+
 export function conversationOf(rows: FeedRow[], known: { description: string; answers: string[]; partial?: boolean; hasQuestion?: boolean; breaks?: readonly string[]; noteCutReply?: boolean }): Dated[] {
   // Split ACP updates have one call id. Merge fields without losing the initial input.
   const calls = new Map<string, FeedRow>(), ordered: FeedRow[] = [], closedTurns = new Set<string>();
@@ -161,6 +168,7 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
   }
   const out: Dated[] = [], answers = [...known.answers];
   const seenResults = new Set<string>();
+  const turnOfEntry = new WeakMap<Dated, string>();
   let text: { row: FeedRow; parts: string[]; replyTurn?: string } | null = null, steps: Steps | null = null;
   // With only the latest part of the conversation read (`partial`), its first message or turn of steps may have begun among
   // the rows not read: its text would read cut at its start and its fold would count only part of that work. It is left out
@@ -179,7 +187,9 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
       else if (body && !waiting && !published && !repeatsReply(out, body)) {
         const at = recordedInstant(text.row.recordedAt);
         const streaming = text.replyTurn !== undefined && !closedTurns.has(text.replyTurn);
-        out.push({ ...position(text.row), questionContextSequence: text.row.questionContextSequence, entry: { id, kind: "cortex", text: body, ...(at === undefined ? {} : { at }), ...(streaming ? { streaming: true } : {}) } });
+        const pushed: Dated = { ...position(text.row), questionContextSequence: text.row.questionContextSequence, entry: { id, kind: "cortex", text: body, ...(at === undefined ? {} : { at }), ...(streaming ? { streaming: true } : {}) } };
+        if (text.replyTurn) turnOfEntry.set(pushed, text.replyTurn);
+        out.push(pushed);
       }
     }
     text = null;
@@ -216,8 +226,13 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
       // an adjacent, verbatim display copy with no question boundary between.
       const previous = out.at(-1), lastDecision = known.breaks?.[boundary - 1];
       if (!replyTurnOf(row) && previous?.entry.kind === "cortex" && !previous.questionContextSequence
-        && row.text != null && previous.entry.text === row.text.trim() && (lastDecision === undefined
-          || (previous.sequence !== undefined && sequenceOrder(lastDecision, previous.sequence) < 0))) out.pop();
+        && row.text != null && sameAnswer(previous.entry.text, row.text) && (lastDecision === undefined
+          || (previous.sequence !== undefined && sequenceOrder(lastDecision, previous.sequence) < 0))) {
+        out.pop();
+        // The turn that streamed the answer is the turn that submitted it: its later prose is not a second answer.
+        const turn = turnOfEntry.get(previous);
+        if (turn) resultTurns.add(turn);
+      }
       const at = recordedInstant(row.recordedAt);
       const paged = row.text == null && (row.reason === "content_exceeds_page_limit" || row.reason === "content_exceeds_wire_limit");
       out.push({ ...position(row), entry: { id: `result:${sourceEventId}`, kind: "result", sourceEventId, version, text: row.text ?? null,

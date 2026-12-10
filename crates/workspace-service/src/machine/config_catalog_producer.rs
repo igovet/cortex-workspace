@@ -155,11 +155,11 @@ fn credential_path(env: &RouteEnvironment, r: &Value) -> PathBuf {
             .join(r["id"].as_str().unwrap());
     }
     if r["credential_ref"]["owned"] == false {
-        return env.home.join(match r["engine"].as_str() {
-            Some("codex-acp") => ".codex",
-            Some("opencode") => ".local/share/opencode",
-            _ => ".claude",
-        });
+        return match r["engine"].as_str() {
+            Some("codex-acp") => env.home.join(".codex"),
+            Some("opencode") => oc::native_data_dir(&env.home),
+            _ => env.home.join(".claude"),
+        };
     }
     engine_home(env, r)
 }

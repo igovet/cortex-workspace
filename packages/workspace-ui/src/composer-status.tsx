@@ -5,7 +5,7 @@ import "./composer-status.css";
 /** What the capsule's dot says: a working run pulses; waiting, answered and paused are still; an error is red. */
 export type StatusTone = "working" | "waiting" | "answered" | "paused" | "external" | "error" | "idle";
 
-/** Tones a resource gate can flip between within seconds; a change among them waits until it holds. */
+/** Tones a resource gate can flip between within seconds; a change to waiting shows at once, a change back from it waits until it holds. */
 const FLAPPY = new Set<StatusTone>(["working", "waiting", "external"]);
 const STEADY_MS = 2000;
 
@@ -58,7 +58,7 @@ export function ComposerStatus(props: ComposerStatusProps) {
   createEffect(on(now, next => {
     clearTimeout(hold);
     const prev = untrack(shown);
-    if (FLAPPY.has(prev.tone) && FLAPPY.has(next.tone) && prev.tone !== next.tone) hold = setTimeout(() => setShown(now()), STEADY_MS);
+    if (prev.tone === "waiting" && FLAPPY.has(next.tone) && next.tone !== "waiting") hold = setTimeout(() => setShown(now()), STEADY_MS);
     else setShown(next);
   }, { defer: true }));
   onCleanup(() => clearTimeout(hold));

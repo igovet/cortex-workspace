@@ -834,6 +834,16 @@ pub(crate) struct Launch {
     pub skipped: Vec<(String, String)>,
     _data: Vec<fs::File>,
 }
+/// The data directory of the owner's own OpenCode installation. It lives under the real HOME, never under the service's
+/// `XDG_DATA_HOME` (a Dev service runs with private XDG roots): the engine launch, the connection records and the usage
+/// reader all name the owner's credential store through this one function, so they cannot disagree.
+pub(crate) fn native_data_dir(home: &Path) -> PathBuf {
+    native_data_root(home).join("opencode")
+}
+/// The XDG data root the owner's OpenCode installation sits in (`native_data_dir`'s parent).
+pub(crate) fn native_data_root(home: &Path) -> PathBuf {
+    home.join(".local/share")
+}
 /// `EngineProcess(..., jail={"scopes": [], "readonly": []})` for OpenCode with no
 /// project grant: `workspace` is a private, read-only, empty directory and `jail_tmp`
 /// the process's scratch. `base` carries the allowlisted caller environment

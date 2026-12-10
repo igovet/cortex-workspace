@@ -103,3 +103,19 @@ it("shows an identical coordinator reply once when only steps lie between the tw
   const owner = { historyId: "u", revision: "1", kind: "user", text: "And now?", recordedAt: at(2) } as FeedRow;
   expect(entries([say(1, "The answer."), owner, say(3, "The answer.")])).toHaveLength(2);
 });
+
+it("shows a submitted answer once when the turn also streamed different prose", () => {
+  const turn = "c".repeat(24);
+  const publication = (n: number, text: string, replyTurn?: string): FeedRow => ({
+    historyId: `publication-${n}`, sequence: String(n), revision: "1", kind: "system", text,
+    recordedAt: at(n), resultSnapshot: { sourceEventId: `event-${n}`, version: "1" }, replyTurn,
+  });
+  const answer = "Both calls were denied.";
+  const kinds = (rows: FeedRow[]) => conversationOf(rows, { description: "", answers: [] }).map(d => d.entry.kind);
+  // The turn's streamed prose is worded differently from the submitted answer.
+  expect(kinds([publication(1, answer, turn), { ...say(2, "I could not read either file because both requests were refused."), replyTurn: turn }])).toEqual(["result"]);
+  // A publication without its turn: the streamed answer came first, and the same turn's later prose is not a second answer.
+  expect(kinds([{ ...say(1, `Done. ${answer}`), replyTurn: turn }, publication(2, answer), { ...say(3, "Reworded second paragraph."), replyTurn: turn }])).toEqual(["result"]);
+  // Another turn's prose is another message and stays.
+  expect(kinds([publication(1, answer, turn), { ...say(2, "A later turn."), replyTurn: "d".repeat(24) }])).toEqual(["result", "cortex"]);
+});
