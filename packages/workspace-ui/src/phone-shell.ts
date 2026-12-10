@@ -1,5 +1,6 @@
 import { workspaceCopy, type CopyKey } from "./copy";
 import type { RealTransport } from "./port/real";
+import type { HapticsPort } from "./haptics";
 import type { VoicePort } from "./voice-client";
 
 /**
@@ -30,6 +31,8 @@ export interface PhoneShell {
   appLock?: { read(): Promise<{ enabled: boolean; available: boolean }>; write(enabled: boolean): Promise<void> };
   /** Dictation through the phone's own speech recognition, where the phone has one. Text is only ever inserted for review. */
   voice?: VoicePort;
+  /** Haptic feedback through the phone's own vibrator, where the native side has one. Without it the interface uses `navigator.vibrate`. */
+  haptics?: HapticsPort;
   /** The phone's own notifications of every paired machine's owner moments, where the phone has them. */
   notifications?: PhoneNotifications;
   version: string;

@@ -259,7 +259,7 @@ export function SideChatPanel(props: SideChatProps) {
     }>
       {/* Focusable itself, so a press anywhere in the panel keeps focus inside it and Esc collapses it from there too. */}
       <Show when={props.phone && !props.docked}><button type="button" class="sidechat-sheet-scrim" tabindex="-1" aria-label="Dismiss side chat" onClick={close} /></Show>
-      <section ref={el => { box = el; if (props.phone && !props.docked) onCleanup(bindSheetGesture(el, close)); }} tabindex="-1" class="sidechat" classList={{ "sidechat-sheet": !!props.phone && !props.docked, "sidechat-docked": !!props.docked }} role={props.docked ? "region" : "dialog"} aria-modal={props.docked ? undefined : "false"} aria-label={props.title} style={props.docked ? undefined : style()}
+      <section ref={el => { box = el; if (props.phone && !props.docked) onCleanup(bindSheetGesture(el, close)); }} tabindex="-1" class="sidechat" data-sheet-snaps={props.phone && !props.docked ? "" : undefined} classList={{ "sidechat-sheet": !!props.phone && !props.docked, "sidechat-docked": !!props.docked }} role={props.docked ? "region" : "dialog"} aria-modal={props.docked ? undefined : "false"} aria-label={props.title} style={props.docked ? undefined : style()}
         onKeyDown={e => { if (!props.docked && e.key === "Escape" && !e.defaultPrevented && !document.querySelector('[popover="auto"]:popover-open')) { e.preventDefault(); e.stopPropagation(); collapse(); } }}>
         <header class="sidechat-head" onPointerDown={props.docked ? undefined : pointer("move")}>
           <I n="message" s={14} />

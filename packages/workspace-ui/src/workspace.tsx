@@ -67,6 +67,8 @@ import "./phone.css";
 import "./page-surfaces.css";
 import "./review-surfaces.css";
 import type { TerminalPort } from "./terminal-client";
+import { closeTopLayer, useHistoryBack } from "./back-stack";
+import { haptic } from "./haptics";
 
 const typing = (el: Element | null) => el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement
   || (el instanceof HTMLInputElement && !["checkbox", "radio", "button"].includes(el.type)) || (el as HTMLElement | null)?.isContentEditable === true;
@@ -289,6 +291,18 @@ export function Workspace(props: WorkspaceProps) {
   const compactWeb = () => !phone && !props.chrome && narrow();
   const onNarrow = () => { setNarrow(!!narrowQuery?.matches); if (!drawerMode()) setDrawer(false); };
   narrowQuery?.addEventListener("change", onNarrow);
+  // Menus, pickers and dialogs are bottom sheets in the phone shell and in a narrow browser window (phone.css, sheet-gesture.ts).
+  createEffect(() => {
+    const sheets = !!phone || compactWeb();
+    document.documentElement.toggleAttribute("data-sheet-ui", sheets);
+    // The phone's Back button arrives as Tauri's back-button event (phoneBack); a plain narrow browser gets a history entry per open layer.
+    onCleanup(useHistoryBack(!phone && sheets));
+  });
+  onCleanup(() => document.documentElement.removeAttribute("data-sheet-ui"));
+  // Every switch in the interface ticks on change; haptic() is quiet unless the owner or the phone shell has turned feedback on.
+  const tickSwitch = (e: Event) => { if (e.target instanceof Element && e.target.matches(".sw > input")) haptic("toggle"); };
+  document.addEventListener("change", tickSwitch);
+  onCleanup(() => document.removeEventListener("change", tickSwitch));
   const panels = { ...desktopPanels, toggleSidebar: () => drawerMode() ? setDrawer(open => !open) : desktopPanels.toggleSidebar() };
   const sidebarVisible = () => drawerMode() ? drawer() : panels.sidebarShown();
   // Local seen accounting follows the ready store even when the drawer is
@@ -673,6 +687,7 @@ export function Workspace(props: WorkspaceProps) {
    * left to close or go back to, so the phone can leave the app.
    */
   function phoneBack(): boolean {
+    if (closeTopLayer()) return true;
     const openPop = [...document.querySelectorAll<HTMLElement>("[popover]")].reverse().find(p => { try { return p.matches(":popover-open"); } catch { return false; } });
     if (openPop) { openPop.hidePopover?.(); return true; }
     if (paletteOpen()) { setPaletteOpen(false); return true; }

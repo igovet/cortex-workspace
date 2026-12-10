@@ -155,7 +155,8 @@ cp src-tauri/android/ic_stat_cortex.xml src-tauri/gen/android/app/src/main/res/d
 sed -i 's#<uses-permission android:name="android.permission.INTERNET" />#&\
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />\
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />#' "$manifest"
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\
+    <uses-permission android:name="android.permission.VIBRATE" />#' "$manifest"
 sed -i 's#</application>#    <service android:name="dev.cortex.workspace.notify.NotifyService" android:exported="false" android:foregroundServiceType="specialUse">\
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Keeps the end-to-end encrypted connection to the owner'"'"'s own paired computers open while the owner has turned phone notifications on, so the app itself can tell the owner when a task asks a question, finishes or fails. No push service is used." />\
         </service>\
