@@ -164,13 +164,26 @@ function Unsaved() {
 /** Switching with changes is a choice about those changes, so the cheap path never drops them quietly. */
 function SwitchProfile(props: { d: Of<"switch-profile">; onClose: () => void }) {
   const ws = useWs();
-  const go = (keep: "save" | "discard") => { const machineId = ws.machine().id; ws.ok({ type: "activate_profile", machineId, profileId: props.d.profileId, keep }, () => { ws.settings.clearDrafts(machineId); props.onClose(); }); };
+  const request = createRequestFeedback();
+  const [failed, setFailed] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  /** Each choice waits for the machine's answer. A refusal stays in the dialog in plain words and changes nothing. */
+  const go = (keep: "save" | "discard") => {
+    if (busy()) return;
+    const machineId = ws.machine().id;
+    setFailed(""); setBusy(true);
+    void request.run({ type: "activate_profile", machineId, profileId: props.d.profileId, keep })
+      .then(receipt => { if (receipt.ok) { ws.settings.clearDrafts(machineId); props.onClose(); } else setFailed(receipt.message ?? "The profile could not be switched. Nothing was changed."); })
+      .finally(() => setBusy(false));
+  };
   return <>
     <Head title={`Switch to ${props.d.name}?`} onClose={props.onClose} />
     <div class="dlg-b">
       <Show when={props.d.changes.length > 0}><div>This machine differs from the active profile in: {props.d.changes.join(", ")}.</div></Show>
       <Show when={props.d.drafts > 0}><div class="ws-mt6">{props.d.drafts} unsaved draft{props.d.drafts === 1 ? " is" : "s are"} dropped either way.</div></Show>
       <div class="cap muted ws-mt6">Running tasks keep the configuration they started with.</div>
+      <Show when={failed()}><div class="note-box ws-mt6" role="alert"><I n="alert" s={14} /><span>{failed()}</span></div></Show>
+      <RequestStatus text={request.text()} />
     </div>
     <ActionBar place="dialog">
       <button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Cancel</button>

@@ -179,13 +179,27 @@ export function defaultsProblems(d: UserDefaults): Problem[] {
 export type ProfileState = "none" | "in_sync" | "modified" | "interrupted" | "unavailable";
 export const activeProfile = (c: MachineConfig) => c.profiles.find(p => p.id === c.active) ?? null;
 const sessionsIn = (c: MachineConfig) => activeProfile(c)?.sections.sessions;
+/**
+ * What a profile stores, less the references this machine lacks: MCP servers not configured here, session limits of
+ * connections not here, and an exact default route naming a connection not here. Activation skips them and the stored
+ * profile keeps them, so they are notes (`skippedMcp`), never a difference. The service compares the same way.
+ */
+export function profileHere(p: Profile, now: ProfileSections): Profile["sections"] {
+  const out: Profile["sections"] = { ...p.sections };
+  if (out.mcp) { const here = new Set(now.mcp.map(x => x.name)); out.mcp = out.mcp.filter(x => here.has(x.name)); }
+  if (out.sessions) out.sessions = Object.fromEntries(Object.entries(out.sessions).filter(([id]) => id in now.sessions));
+  const route = out.defaults?.routeDefault;
+  if (out.defaults && route?.connectionId && !(route.connectionId in now.sessions)) out.defaults = { ...out.defaults, routeDefault: now.defaults.routeDefault, coordinator: now.defaults.coordinator };
+  return out;
+}
 export function profileDifferences(c: MachineConfig, sessions?: Record<string, number>): { section: ProfileSection; keys: string[] }[] {
   const p = activeProfile(c);
   if (!p) return [];
   const now = capture(c.surfaces, sessions ?? sessionsIn(c) ?? {});
+  const saved = profileHere(p, now);
   return PROFILE_SECTIONS.flatMap(section => {
-    if (p.sections[section] === undefined) return [];
-    const keys = diffPaths(p.sections[section], now[section]);
+    if (saved[section] === undefined) return [];
+    const keys = diffPaths(saved[section], now[section]);
     return keys.length ? [{ section, keys }] : [];
   });
 }
@@ -197,7 +211,8 @@ export function profileState(c: MachineConfig, sessions?: Record<string, number>
 }
 export function matchesProfile(c: MachineConfig, p: Profile, sessions: Record<string, number>) {
   const now = capture(c.surfaces, sessions);
-  return PROFILE_SECTIONS.every(s => p.sections[s] === undefined || same(p.sections[s], now[s]));
+  const saved = profileHere(p, now);
+  return PROFILE_SECTIONS.every(s => saved[s] === undefined || same(saved[s], now[s]));
 }
 /** The MCP servers a profile names that this machine does not have. Activation skips them and the stored profile keeps them for a machine that does. */
 export const skippedMcp = (c: MachineConfig, p: Profile) => (p.sections.mcp ?? []).map(x => x.name).filter(n => !c.surfaces.mcp_servers.some(s => s.name === n));

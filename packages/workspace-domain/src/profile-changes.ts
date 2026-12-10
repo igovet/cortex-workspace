@@ -1,6 +1,6 @@
 import type { Ceiling, EngineKey, Machine, McpPolicy, ModelPolicy, ProfileSection, RoutingRules, UserDefaults } from "./types";
 import { ACCESS_MODES, effortLabel, engineLabel, ENGINE_KEYS, kindLabel, LANGUAGES, ROLE_CATALOG, TIER_LABELS } from "./catalog";
-import { activeProfile, capture, sessionsOf } from "./config";
+import { activeProfile, capture, profileHere, sessionsOf } from "./config";
 import { modelLabel } from "./routing-rules";
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -66,9 +66,10 @@ export function profileChanges(machine: Machine): { section: ProfileSection; lin
   const c = machine.config, p = activeProfile(c);
   if (!p) return [];
   const now = capture(c.surfaces, sessionsOf(machine)), model = (e: EngineKey, id: string) => modelLabel(c.catalogue, e, id);
+  const saved = profileHere(p, now);
   const connection = (id: string) => machine.connections.find(x => x.id === id)?.label ?? "A removed connection";
   const say = (section: ProfileSection): string[] => {
-    const was = p.sections[section];
+    const was = saved[section];
     if (was === undefined || same(was, now[section])) return [];
     const lines = section === "routing" ? routing(was as RoutingRules, now.routing, model) : section === "defaults" ? defaults(was as UserDefaults, now.defaults, model)
       : section === "mcp" ? servers(was as McpPolicy[], now.mcp) : sessions(was as Record<string, number>, now.sessions, connection);

@@ -292,6 +292,24 @@ const refusalOf = (requestId: string, error: unknown): CommandReceipt => {
   if (text.startsWith(REFUSED)) return { requestId, ok: false, outcome: "refused", message: text.slice(REFUSED.length) };
   return { requestId, ok: false, outcome: "unknown_outcome", message: OUTCOME_WORDS.unknown_outcome };
 };
+/** A profile refusal in plain words with a next step. The service's own text names request fields, which never reach the owner. */
+const STALE_WORDS = "These settings changed since they were read. Close this, review them and try again.";
+const PROFILE_WORDS: Record<string, string> = {
+  profile_modified: "This machine's settings differ from the active profile. Save them to it or discard them, then switch.",
+  stale_version: STALE_WORDS, stale_revision: STALE_WORDS, revision_conflict: STALE_WORDS,
+  profile_exists: "A profile with that name already exists. Choose another name.",
+  too_many_profiles: "At most 32 profiles are supported. Delete one first.",
+  no_active_profile: "No profile is active. Save the settings as a new profile instead.",
+  profile_not_active: "Only the active profile can be saved. Switch to it first, or save as a new profile.",
+  profile_not_found: "That profile no longer exists. Reload the profiles and pick another.",
+  unknown_profile: "That profile no longer exists. Reload the profiles and pick another.",
+};
+export function profileRefusal(error: unknown): unknown {
+  if (!(error instanceof Refusal)) return error;
+  const raw = /discard_modifications|save_modifications|expected_revision|\b[a-z]+_[a-z_]+\b/.test(error.message);
+  const words = PROFILE_WORDS[error.code] ?? (raw ? "The profile could not be changed. Nothing was written. Reload the settings and try again." : undefined);
+  return words ? new Refusal(error.code, words) : error;
+}
 const unsupported = (requestId: string): CommandReceipt => ({ requestId, ok: false, outcome: "unsupported", message: OUTCOME_WORDS.unsupported });
 
 /**
@@ -3241,7 +3259,7 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     return reply;
   };
   const sprintPatch = (projectId: string, sprintId: string, patch: Record<string, unknown> & Pick<Partial<Sprint>, "runMode">) => machine("product.sprint", projectId, { action: "patch", sprintId, patch });
-  const profileCall = (verb: string, fields: Record<string, unknown>) => machine("config.action", undefined, { action: "profile", verb, expected_revision: configTokens.routing_profiles, ...fields });
+  const profileCall = (verb: string, fields: Record<string, unknown>) => machine("config.action", undefined, { action: "profile", verb, expected_revision: configTokens.routing_profiles, ...fields }).catch(error => { throw profileRefusal(error); });
   const connectionCall = (connection_id: string, operation: string, fields: Record<string, unknown> = {}) => machine("config.action", undefined, { action: "connection_update", expected_revision: configTokens.connections, connection_id, operation, ...fields });
 
   /** A command names files by reference only. Bytes still in a command (a file attached by an older path) are uploaded here, once, and replaced. */
@@ -3635,9 +3653,19 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
           await dirty(machine("config.save", undefined, { surface: command.surface, value: command.value, tokens }));
         }
         return ok();
-      case "activate_profile": await dirty(profileCall("activate", { name: command.profileId, expected_revisions: configTokens.profile_sections, discard_modifications: command.keep === "discard" })); return ok();
-      case "save_profile": await dirty(profileCall("save", { name: configRead?.config.active, expected_revisions: configTokens.profile_sections })); return ok();
-      case "revert_profile": await dirty(profileCall("activate", { name: configRead?.config.active, expected_revisions: configTokens.profile_sections, discard_modifications: true })); return ok();
+      case "activate_profile": {
+        try {
+          if (command.keep === "save") {
+            // The active profile takes the machine's current settings first, then the target is activated on fresh revisions.
+            await profileCall("save", { name: configRead?.config.active, expected_revisions: configTokens.profile_sections });
+            await readMachineFacts();
+          }
+          await dirty(profileCall("activate", { name: command.profileId, expected_revisions: configTokens.profile_sections, discard_modifications: command.keep === "discard" }));
+        } catch (error) { configRead = null; throw profileRefusal(error); }
+        return ok();
+      }
+      case "save_profile": try { await dirty(profileCall("save", { name: configRead?.config.active, expected_revisions: configTokens.profile_sections })); } catch (error) { throw profileRefusal(error); } return ok();
+      case "revert_profile": try { await dirty(profileCall("activate", { name: configRead?.config.active, expected_revisions: configTokens.profile_sections, discard_modifications: true })); } catch (error) { throw profileRefusal(error); } return ok();
       case "deactivate_profile": await dirty(profileCall("deactivate", {})); return ok();
       case "create_profile": await dirty(profileCall("create", { name: command.name, description: command.description, expected_revisions: configTokens.profile_sections })); return ok();
       case "rename_profile": await dirty(profileCall("update", { name: command.profileId, rename_to: command.name })); return ok();

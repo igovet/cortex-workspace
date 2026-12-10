@@ -1733,6 +1733,47 @@ describe("real port", () => {
       expect(asked.filter(c => c.op === "product.sprint").map(c => c.params)).toEqual([
         {action:"project_profile",profile:"profile-2"}, {action:"project_profile",profile:null}]);
     });
+    describe("switching profile with modifications", () => {
+      const actions = (asked: { op: string; params?: Record<string, unknown> }[]) => asked.filter(c => c.op === "config.action" || c.op === "config.read").map(c => c.op === "config.read" ? "read" : `${c.params?.verb}:${c.params?.name}:${c.params?.discard_modifications ?? ""}`);
+      it("Save and switch saves the active profile, reads fresh revisions, then activates the target", async () => {
+        const {p,asked,ready} = helper({sprints:[]});
+        await ready();
+        asked.length = 0;
+        expect(await p.command(envelope({type:"activate_profile",machineId:"local",profileId:"economy",keep:"save"}))).toMatchObject({ok:true});
+        expect(actions(asked)).toEqual(["save:default:", "read", "activate:economy:false"]);
+      });
+      it("Discard and switch activates once with the discard flag", async () => {
+        const {p,asked,ready} = helper({sprints:[]});
+        await ready();
+        asked.length = 0;
+        expect(await p.command(envelope({type:"activate_profile",machineId:"local",profileId:"economy",keep:"discard"}))).toMatchObject({ok:true});
+        expect(actions(asked)).toEqual(["activate:economy:true"]);
+      });
+      it("a refused save stops before the activation and says so in plain words", async () => {
+        const {s,p,asked,ready} = helper({sprints:[]});
+        await ready();
+        const answer = s.answers["machine.call"]!;
+        s.answers["machine.call"] = message => {
+          const call = message as { op: string; params?: { verb?: string } };
+          if (call.op === "config.action" && call.params?.verb === "save") { asked.push(call as never); return { ok: false, code: "profile_modified", message: "The selected profile 'a' has unsaved changes; save them, or activate with discard_modifications: true. Nothing was written." }; }
+          return answer(message);
+        };
+        asked.length = 0;
+        const receipt = await p.command(envelope({type:"activate_profile",machineId:"local",profileId:"economy",keep:"save"}));
+        expect(receipt).toMatchObject({ok:false});
+        expect(receipt.message).not.toMatch(/discard_modifications|_/);
+        expect(receipt.message).toMatch(/Save them|discard/i);
+        expect(actions(asked)).toEqual(["save:default:"]);
+      });
+      it("an unknown refusal that names request fields is replaced by a plain sentence", async () => {
+        const {s,p,ready} = helper({sprints:[]});
+        await ready();
+        const answer = s.answers["machine.call"]!;
+        s.answers["machine.call"] = message => (message as { op: string }).op === "config.action" ? { ok: false, code: "weird_code", message: "expected_revisions mismatch for routing_profiles" } : answer(message);
+        const receipt = await p.command(envelope({type:"activate_profile",machineId:"local",profileId:"economy",keep:"discard"}));
+        expect(receipt.message).toBe("The profile could not be changed. Nothing was written. Reload the settings and try again.");
+      });
+    });
     it("sends a sprint's profile choice with its saved settings", async () => {
       const {p,asked,ready} = helper({sprints:[{id:"sp",projectId:"p",planning:"ready",plan:{version:1,items:[]},materializedVersion:null,taskIds:[],conversation:[],history:[],settings:{model:"old",effort:"medium",mode:"guarded",language:"auto"}}]});
       await ready();

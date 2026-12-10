@@ -64,6 +64,17 @@ describe("profile changes in words", () => {
     c.surfaces.mcp_servers[0].enabled = false;
     expect(profileDifferences(c, sessionsOf(machine)).map(x => x.section)).toEqual(["mcp"]);
   });
+  it("reads a profile naming MCP servers, connections and a route this machine lacks as in sync, with those as notes only", () => {
+    const machine = changed(), c = machine.config, p = c.profiles[0];
+    p.sections.mcp = [...(p.sections.mcp ?? []), { ...p.sections.mcp![0], name: "elsewhere" }];
+    p.sections.sessions = { ...p.sections.sessions, cn_000000000000: 3 };
+    p.sections.defaults = { ...p.sections.defaults!, routeDefault: { routeId: "xr_6b08617e228a", connectionId: "cn_000000000000", model: "opus", parameters: {} } };
+    expect(profileDifferences(c, sessionsOf(machine))).toEqual([]);
+    expect(profileState(c, sessionsOf(machine))).toBe("in_sync");
+    expect(profileChanges(machine)).toEqual([]);
+    machine.connections[0].sessions = 4;
+    expect(profileChanges(machine).flatMap(x => x.lines)).toEqual(["Claude: 4 sessions at most, was 2"]);
+  });
   it("names models, settings, servers and connections, and no key or id", () => {
     const machine = changed(), c = machine.config;
     c.surfaces.routing.engines["claude-agent-acp"].enabled = ["opus"];
