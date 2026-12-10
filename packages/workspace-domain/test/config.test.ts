@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { usageFor, addCoordinatorModel, consultationListed, kindLabel, ROLE_CATALOG, WORK_KINDS, setPreferred, capture, configIssues, coordinatorAllowed, coordinatorChoices, coordinatorSeed, removeCoordinatorModel, setCoordinatorTier, startCoordinatorList, coordinatorEfforts, coordinatorResolution, emptyWorkspace, machineDefaults, NEUTRAL_POLICY, orderedEfforts, permitted, policyOf, previewRoute, profileChanges, profileState, profileDifferences, resolveEffort, routingProblems, sessionsOf, setTier, setTierRange, tierEffort, tierFor, tierRange } from "../src";
+import { usageFor, addCoordinatorModel, consultationListed, kindLabel, ROLE_CATALOG, WORK_KINDS, setPreferred, capture, configIssues, coordinatorAllowed, coordinatorChoices, coordinatorSeed, removeCoordinatorModel, setCoordinatorTier, startCoordinatorList, coordinatorEfforts, coordinatorResolution, emptyWorkspace, machineDefaults, NEUTRAL_POLICY, orderedEfforts, permitted, policyOf, previewRoute, profileChanges, profileState, profileDifferences, resolveEffort, routingProblems, cleanUpRules, cleanUpTargets, sessionsOf, setTier, setTierRange, tierEffort, tierFor, tierRange } from "../src";
 
 describe("automatic role tiers", () => {
   it("scales planning, general work and exploration by complexity", () => {
@@ -122,6 +122,26 @@ describe("tier effort ranges and the coordinator profile", () => {
     expect(routingProblems(r, c.catalogue).map(p => p.message)).toEqual(["Choose a lowest and a highest effort."]);
     r.engines[claude].policy.sonnet.tierEfforts = { deep: { min: "xhigh", max: "xhigh" } };
     expect(routingProblems(r, c.catalogue)).toEqual([]);
+  });
+  it("flags preferred work on a model that is not Automatic, and Clean up clears exactly what depends on Automatic", () => {
+    const { c, r } = world();
+    r.providers = [claude];
+    r.engines[claude].auto = ["sonnet"];
+    r.engines[claude].tiers = { sonnet: ["deep"], opus: ["flagship"], haiku: ["light"] };
+    r.engines[claude].policy = {
+      sonnet: { ...NEUTRAL_POLICY, preferredFor: ["review"] },
+      opus: { ...NEUTRAL_POLICY, preferredFor: ["review"], preferredWhen: "hard bugs", maxEffort: "high", tierEfforts: { flagship: { min: "low", max: "high" } } },
+      haiku: { ...NEUTRAL_POLICY, effortFloor: "low" },
+    };
+    expect(routingProblems(r, c.catalogue).map(p => p.path)).toEqual(["models.claude-agent-acp.policy.opus.preferred_for"]);
+    expect(cleanUpTargets(r).sort()).toEqual(["claude-agent-acp/haiku", "claude-agent-acp/opus"]);
+    const clean = cleanUpRules(r);
+    expect(routingProblems(clean, c.catalogue)).toEqual([]);
+    expect(clean.engines[claude].tiers).toEqual({ sonnet: ["deep"] });
+    expect(clean.engines[claude].policy.opus).toEqual({ ...NEUTRAL_POLICY, maxEffort: "high" });
+    expect(clean.engines[claude].policy.sonnet.preferredFor).toEqual(["review"]);
+    expect(cleanUpTargets(clean)).toEqual([]);
+    expect(r.engines[claude].tiers.opus).toEqual(["flagship"]);
   });
   it("permits only the range on a tier that has one, max included, and keeps floor and max elsewhere", () => {
     const ranged = { ...NEUTRAL_POLICY, tierEfforts: { deep: { min: "xhigh", max: "max" } } };
