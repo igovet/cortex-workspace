@@ -450,7 +450,8 @@ fn reports_progress_only_for_an_actual_fenced_relocation() {
     assert!(observations.lock().unwrap().is_empty());
     let pending = checkout.directory().join(".publication_pending.json");
     fs::write(&pending, b"{}").unwrap();
-    assert!(Store::open(watch(&project.0), OpenMode::Initialize).is_err());
+    // A refused relocation opens the store in place (retried at the next activation), but it was still attempted.
+    drop(Store::open(watch(&project.0), OpenMode::Initialize).unwrap());
     assert_eq!(*observations.lock().unwrap(), [true, false]);
     fs::remove_file(pending).unwrap();
     drop(Store::open(watch(&project.0), OpenMode::Initialize).unwrap());
