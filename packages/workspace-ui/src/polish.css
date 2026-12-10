@@ -109,46 +109,19 @@ html:not([data-shell="phone"]) dialog.dlg { box-shadow: var(--elev-3); border-ra
   .typing { animation: ws-fade-in var(--motion-base) var(--ease-out); }
 }
 
-/* A native disclosure outside a feed also opens by height, where the engine can interpolate to `auto`. A feed's disclosures only fade:
-   animating the height of rows inside a long scroller is layout every frame and fights the reading anchor. */
-@media (prefers-reduced-motion: no-preference) {
-  @supports (interpolate-size: allow-keywords) and selector(::details-content) {
-    :root { interpolate-size: allow-keywords; }
-    details:not(:is(.timeline, .stream, .tl-in, .stream-in, .ws-feed) *)::details-content { block-size: 0; overflow: clip; transition: block-size var(--motion-base) var(--ease-out), content-visibility var(--motion-base) allow-discrete; }
-    details[open]:not(:is(.timeline, .stream, .tl-in, .stream-in, .ws-feed) *)::details-content { block-size: auto; }
-  }
-}
-
 /* ---------- Menus, popovers and dialogs ---------- */
-/* Entrance: @starting-style is the open state's start, so the engine runs opacity and transform from it. An engine without it
-   skips the block and opens at once. Exit (leaving after the close) needs `display` and `overlay` transitioned discretely,
-   and is a second, separately tested layer. */
+/* Desktop entrance by a plain keyframe animation, which runs when the element starts to be displayed. No @starting-style, no
+   discrete `display` or `overlay` transitions and no view transitions: WebKitGTK implements these young features unevenly, and a crash in
+   its compositor was seen on a screen change, so a menu or dialog leaves at once and arrives with a short decelerating fade and rise (150-200 ms). */
 @media (prefers-reduced-motion: no-preference) {
-  @supports selector(:popover-open) {
-    html:not([data-shell="phone"]) [popover]:popover-open { opacity: 1; transform: none; transition: opacity var(--motion-fast) var(--ease-out), transform var(--motion-base) var(--ease-out); }
-    @starting-style {
-      html:not([data-shell="phone"]) [popover]:popover-open { opacity: 0; transform: translateY(-4px); }
-      html:not([data-shell="phone"]) [popover]:popover-open[style*="bottom:"] { transform: translateY(4px); }
-    }
-  }
-  @supports (transition-behavior: allow-discrete) and (overlay: auto) {
-    html:not([data-shell="phone"]) [popover]:not(:popover-open) { opacity: 0; transform: translateY(-4px); pointer-events: none;
-      transition: opacity var(--motion-fast) var(--ease-in-out), transform var(--motion-fast) var(--ease-in-out), overlay var(--motion-fast) allow-discrete, display var(--motion-fast) allow-discrete; }
-    html:not([data-shell="phone"]) [popover]:not(:popover-open)[style*="bottom:"] { transform: translateY(4px); }
-  }
-
-  html:not([data-shell="phone"]) dialog.dlg[open] { opacity: 1; transform: none; transition: opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out); }
-  html:not([data-shell="phone"]) dialog.dlg[open]::backdrop { opacity: 1; transition: opacity var(--motion-base) var(--ease-out); }
-  @starting-style {
-    html:not([data-shell="phone"]) dialog.dlg[open] { opacity: 0; transform: translateY(8px) scale(.985); }
-    html:not([data-shell="phone"]) dialog.dlg[open]::backdrop { opacity: 0; }
-  }
-  @supports (transition-behavior: allow-discrete) and (overlay: auto) {
-    html:not([data-shell="phone"]) dialog.dlg:not([open]) { opacity: 0; transform: translateY(4px) scale(.99); pointer-events: none;
-      transition: opacity var(--motion-fast) var(--ease-in-out), transform var(--motion-fast) var(--ease-in-out), overlay var(--motion-fast) allow-discrete, display var(--motion-fast) allow-discrete; }
-    html:not([data-shell="phone"]) dialog.dlg:not([open])::backdrop { opacity: 0; transition: opacity var(--motion-fast) var(--ease-in-out), overlay var(--motion-fast) allow-discrete, display var(--motion-fast) allow-discrete; }
-  }
+  html:not([data-shell="phone"]) [popover]:popover-open { animation: ws-pop-in var(--motion-fast) var(--ease-out) backwards; }
+  html:not([data-shell="phone"]) [popover]:popover-open[style*="bottom:"] { animation-name: ws-pop-in-up; }
+  html:not([data-shell="phone"]) dialog.dlg[open] { animation: ws-dlg-in var(--motion-base) var(--ease-out) backwards; }
+  html:not([data-shell="phone"]) dialog.dlg[open]::backdrop { animation: ws-fade-in var(--motion-base) var(--ease-out) backwards; }
 }
+@keyframes ws-pop-in { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes ws-pop-in-up { from { opacity: 0; transform: translateY(4px); } }
+@keyframes ws-dlg-in { from { opacity: 0; transform: translateY(8px) scale(.985); } }
 
 /* ---------- View transitions (document.startViewTransition, view-transition.ts) ---------- */
 @media (prefers-reduced-motion: no-preference) {
