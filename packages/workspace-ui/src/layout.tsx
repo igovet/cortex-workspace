@@ -12,6 +12,21 @@ const DISABLED = '[aria-disabled="true"][data-why]';
 const reasonOf = (el: Element) => el.getAttribute("data-why") ?? "";
 const PRIMARY = ".btn-primary, .btn-danger, .mc-send";
 const isCut = (el: Element) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+/**
+ * Makes `el` a button a press opens whole (or not). Writes only what changes: setting an attribute to the value it has still
+ * dirties the style, so the next layout read (`isCut` of the next box) re-laid out the page, once per box.
+ */
+function setCut(el: HTMLElement, cut: boolean, whole: boolean) {
+  if (cut) {
+    if (whole && !el.hasAttribute("data-whole")) el.setAttribute("data-whole", "");
+    if (el.getAttribute("tabindex") !== "0") el.tabIndex = 0;
+    if (el.getAttribute("role") !== "button") el.setAttribute("role", "button");
+  } else {
+    if (whole && el.hasAttribute("data-whole")) el.removeAttribute("data-whole");
+    if (el.hasAttribute("tabindex")) el.removeAttribute("tabindex");
+    if (el.hasAttribute("role")) el.removeAttribute("role");
+  }
+}
 /** Enter and Space press a cut box as a click does, as Row's do, so the keyboard opens what a press opens. */
 const pressByKey = (e: KeyboardEvent) => {
   const el = e.target as HTMLElement;
@@ -25,7 +40,7 @@ const pressByKey = (e: KeyboardEvent) => {
  * the whole text beside it (ReasonTip). Desktop hover and delayed focus use Tooltip. `data-whole` holds the whole text, or is empty to use what is shown.
  */
 export function revealWhenCut(el: HTMLElement) {
-  const mark = () => { if (isCut(el)) { el.tabIndex = 0; el.setAttribute("role", "button"); } else { el.removeAttribute("tabindex"); el.removeAttribute("role"); } };
+  const mark = () => setCut(el, isCut(el), false);
   onMount(() => {
     mark();
     el.addEventListener("keydown", pressByKey);
@@ -43,11 +58,18 @@ export function revealWhenCut(el: HTMLElement) {
  */
 export function revealCutIn(box: HTMLElement) {
   const mark = () => {
+    // All the layout reads first, then all the writes: a write between two reads made each read lay the page out again.
+    const boxes: HTMLElement[] = [];
     for (const el of box.querySelectorAll<HTMLElement>(".trunc, .cur, dd")) {
       if (el.parentElement?.closest("a, button, [role='button']") || el.matches("a, button")) continue;
-      if (isCut(el)) { el.setAttribute("data-whole", ""); el.tabIndex = 0; el.setAttribute("role", "button"); }
-      else if (el.hasAttribute("data-whole")) { el.removeAttribute("data-whole"); el.removeAttribute("tabindex"); el.removeAttribute("role"); }
+      boxes.push(el);
     }
+    const cut = boxes.map(isCut), opened = new Set<Element>(boxes.filter((_, i) => cut[i]));
+    boxes.forEach((el, i) => {
+      // A box inside another that is itself opened whole is part of it, as when each box was marked in turn.
+      for (let up = el.parentElement; up && up !== box; up = up.parentElement) if (opened.has(up)) return;
+      if (cut[i] || el.hasAttribute("data-whole")) setCut(el, cut[i], true);
+    });
   };
   onMount(() => {
     mark();
