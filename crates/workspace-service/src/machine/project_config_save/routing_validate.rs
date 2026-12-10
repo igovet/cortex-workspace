@@ -292,11 +292,7 @@ fn models(e: &mut Errors, v: &Value, o: Order) {
                         format!("must be null or map tiers this model is placed in to {{min, max}} efforts from {}, min not above max", EFFORTS[..5].join(", ")),
                     );
                 }
-                // An omitted auto list means no model is automatic: the editor drops an empty list on save.
-                if !c["auto"]
-                    .as_array()
-                    .is_some_and(|a| a.contains(&json!(n)))
-                {
+                if c["auto"].as_array().is_some_and(|a| !a.contains(&json!(n))) {
                     for k in ["preferred_for", "preferred_when"] {
                         if truth(&p[k]) {
                             e.coded(
