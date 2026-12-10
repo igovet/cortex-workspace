@@ -769,7 +769,7 @@ it("stops a scheduled reveal when its pane parks and resumes from the remaining 
 });
 
 /** Model the flow and scroll bounds in JSDOM (which has no layout). Each row is 50 px unless overridden. */
-async function openPage(svc: ReturnType<typeof service>, rowOf = (_row: Element) => 50, firstWindow: (() => number) | undefined = PAGE_SCREEN) {
+async function openPage(svc: ReturnType<typeof service>, rowOf = (_row: Element) => 50, firstWindow: (() => number) | undefined = PAGE_SCREEN, wrap?: (port: ReturnType<typeof createRealPort>) => void) {
   // The reserve above the rows (FollowEdge in follow.ts) is as tall as the follow controller sets it; every other row as given.
   const rowHeight = (row: Element) => row.classList.contains("ws-reserve") ? parseFloat((row as HTMLElement).style.height) || 0 : rowOf(row);
   const observers: { callback: ResizeObserverCallback; targets: Set<Element> }[] = [];
@@ -782,7 +782,9 @@ async function openPage(svc: ReturnType<typeof service>, rowOf = (_row: Element)
   });
   history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/task-1`);
   const root = document.createElement("div"); document.body.append(root);
-  dispose = render(() => <Workspace port={createRealPort({ transport: svc.s.transport, actorId: "owner", registry: true, firstWindow })} />, root);
+  const port = createRealPort({ transport: svc.s.transport, actorId: "owner", registry: true, firstWindow });
+  wrap?.(port);
+  dispose = render(() => <Workspace port={port} />, root);
   await vi.waitFor(() => expect(root.textContent).toContain("Earlier conversation is not shown."), { timeout: 4000 });
   for (let i = 0; i < 12; i++) await flush();
   const box = root.querySelector<HTMLElement>(".task-panel .timeline")!, inner = box.firstElementChild!;
@@ -1026,6 +1028,23 @@ it("does not repeat a failed automatic read at once, asks again after a pause wh
   expect(inner.textContent).toContain("Message 0");
   expect(root.querySelector(".ws-earlier")).toBeNull();
 });
+
+it("asks again for an edge in view when the store did not start the read, and goes on through pages of hidden entries until something shows", async () => {
+  const svc = service({ tail: false });
+  // A short visible tail, then a long stretch of entries no reader shows, then the rest of the conversation.
+  long(svc, 40);
+  for (let i = 0; i < 600; i++) svc.add("system", "Display update: progress");
+  let asks = 0, started = 0;
+  const { root } = await openPage(svc, undefined, PAGE_SCREEN, port => {
+    const read = port.loadEarlierHistory!.bind(port);
+    // The store takes the first two asks for nothing (the pane was not shown yet, or the read was dropped under it).
+    port.loadEarlierHistory = (...args) => { if (++asks > 2) { started++; read(...args); } };
+  });
+  // No scroll and no click: the edge is in view, and the watchdog asks again after its pauses.
+  await vi.waitFor(() => expect(started).toBeGreaterThan(0), { timeout: 8000 });
+  expect(asks).toBeGreaterThan(2);
+  await vi.waitFor(() => expect(root.textContent).not.toContain("Earlier conversation is not shown."), { timeout: 8000 });
+}, 20_000);
 
 it("fails rather than publishing a page whose cursor repeats", async () => {
   const svc = service();

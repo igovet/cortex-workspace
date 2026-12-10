@@ -45,8 +45,8 @@ import { conversationReadOf, createFirstView, orderedConversationOf, type FirstR
 import { EdgeStrip, ReserveSkeleton, FirstViewNotice, LoadingStrip, Skeleton, unreachable } from "./skeleton";
 import { firstCard, revealDecision, revealIntent, revealKey, settleReveal } from "./reveal-intent";
 import { createEdgeApproach, nearEdge, nearEnd } from "./edge-pager";
-/** How long a boundary whose read came back empty or failed waits before it is asked for again (doubling), and how many times in a row. */
-const RETRY_MS = 700, RETRY_MOST = 4;
+/** How long a boundary still unread waits before it is asked for again (doubling up to the cap), and how many times in a row (failed reads, reads that added nothing). */
+const RETRY_MS = 700, RETRY_CAP = 3000, RETRY_MOST = 4, RETRY_IDLE = 40;
 import { createRowSlots, sameItems } from "./row-slots";
 import { createHistoryWindow, historyPosition, saveHistoryPosition, type HistoryPosition } from "./history-window";
 import { SideChat } from "./side-chat";
@@ -1100,40 +1100,46 @@ export function Conversation(props: {
       ws.store.loadLaterHistory(m().view.id, follow.following());
     });
   };
-  /** A read that ends without anything new on screen leaves its boundary as it was, and "one read per boundary and set of rows
-   *  shown" (`requestedAt`, `laterAsked`) then never asks for it again: the read can be dropped without a word when the
-   *  conversation changes under it (a new snapshot, a refreshed history), or fail for a moment. Without this the reader had
-   *  to press Show earlier / Show newer / Retry. A boundary whose read came back with nothing, or failed, is asked for again
-   *  after a pause that grows (`RETRY_MS`), up to `RETRY_MOST` times in a row, and only while the reader is still within reach
-   *  of it; rows arriving (progress) start the count again. */
-  const retries = { earlier: 0, later: 0 };
+  /** "One read per boundary and set of rows shown" (`requestedAt`, `laterAsked`) must not leave a boundary unread for good. A
+   *  boundary is asked for and then stays as it was when the read is dropped without a word (the conversation changed under
+   *  it), when the store did not start it at all (the pane was not shown yet), or when it fails for a moment; the reader then
+   *  had to press Show earlier / Show newer / Retry. A page of only hidden entries (tool calls, with their details off) is not
+   *  a failure: the read goes on to the next page by itself, and an edge still in view after a read that added nothing is read
+   *  again. So while the boundary stands unread (state available) and the reader is within reach of it, a watchdog forgets the
+   *  old ask and asks again after a pause that grows to `RETRY_CAP` (`RETRY_IDLE` times at most, restarting whenever rows
+   *  arrive); a failed read is asked again `RETRY_MOST` times with the same pauses, then waits for the reader's Retry. */
   const timers: ReturnType<typeof setTimeout>[] = [];
-  const retryWhen = (side: "earlier" | "later", state: Accessor<string | undefined>, key: () => string, asked: () => string, forget: () => void, check: () => void, read: () => void, near: () => boolean) => {
-    let was: string | undefined, at = "", timer: ReturnType<typeof setTimeout> | undefined;
+  const watchBoundary = (state: Accessor<string | undefined>, key: () => string, asked: () => string, forget: () => void, check: () => void, read: () => void, near: () => boolean) => {
+    let tried = 0, lastKey = "", timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = (now: string, here: string) => {
+      clearTimeout(timer);
+      if (tried >= (now === "failed" ? RETRY_MOST : RETRY_IDLE)) return;
+      timer = setTimeout(() => {
+        if (disposed || !visibleScreen() || props.hidden || state() !== now || key() !== here) return;
+        // Whatever was asked at this boundary is over: it may be asked for again.
+        if (now === "available" && asked() === here) forget();
+        if (!near()) return;
+        tried++;
+        if (now === "available") check(); else read();
+        // Nothing may change when the ask is ignored: the next pause is set from here, not from a change.
+        arm(now, here);
+      }, Math.min(RETRY_MS * 2 ** tried, RETRY_CAP));
+      timers.push(timer);
+    };
     createEffect(() => {
       const now = state(), here = key();
-      const ended = was === "loading" && (now === "available" || now === "failed");
-      was = now;
-      if (now === undefined) { retries[side] = 0; clearTimeout(timer); return; }
-      // Rows arrived since the last read began: progress.
-      if (at !== "" && here !== at) retries[side] = 0;
-      if (!ended || retries[side] >= RETRY_MOST) return;
-      at = here;
-      const wait = RETRY_MS * 2 ** retries[side]++;
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (disposed || !visibleScreen() || props.hidden || state() !== now || key() !== here || !near()) return;
-        if (now === "available") { if (asked() === here) forget(); check(); } else read();
-      }, wait);
-      timers.push(timer);
+      if (now === undefined) { tried = 0; lastKey = ""; return; }
+      if (here !== lastKey) { tried = 0; lastKey = here; }
+      if (now !== "loading") arm(now, here);
     });
   };
   const earlierState = () => props.model()?.session.historyEarlier?.state, laterState = () => props.model()?.session.historyLater?.state;
   const earlierKey = () => `${historyKey()}|${props.model()?.session.historyEarlier?.since}|${ids().length}`;
   const laterKey = () => `${historyKey()}|${props.model()?.session.historyLater?.until}|${ids().length}`;
-  retryWhen("earlier", earlierState, earlierKey, () => requestedAt, () => { requestedAt = ""; }, () => checkEarlier(), () => ws.store.loadEarlierHistory(m().view.id, ws.panels.showAllTools),
+  watchBoundary(earlierState, earlierKey, () => requestedAt, () => { requestedAt = ""; }, () => checkEarlier(), () => ws.store.loadEarlierHistory(m().view.id, ws.panels.showAllTools),
     () => !!scroller && nearEdge(scroller, scroller.querySelector(".ws-earlier"), reserve));
-  retryWhen("later", laterState, laterKey, () => laterAsked, () => { laterAsked = ""; }, () => checkLater(), () => ws.store.loadLaterHistory(m().view.id, false),
+  watchBoundary(laterState, laterKey, () => laterAsked, () => { laterAsked = ""; }, () => checkLater(), () => ws.store.loadLaterHistory(m().view.id, false),
     () => !!scroller && nearEnd(scroller, scroller.querySelector(".ws-later")));
   onCleanup(() => { disposed = true; for (const t of timers) clearTimeout(t); });
   // The first-read gate applies to the runtime feed, not to the sprint's already available content.
