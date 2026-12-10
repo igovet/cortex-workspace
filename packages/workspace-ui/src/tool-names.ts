@@ -47,7 +47,9 @@ export function isPlumbingStep(text: string): boolean {
  * Edit a.ts"). The row is the call's, so its name and kind come from the title after it. */
 const ROLE = /^(?:orchestrator|worker-[a-z0-9]+(?:-[a-z0-9]+)*):\s+(?=\S)/;
 export const bareTitle = (title: string) => title.replace(ROLE, "");
-export type DisplayStep = { title?: string; callId?: string; kind?: string; status?: string; path?: string; command?: string; query?: string; ref?: string; input?: string; oldText?: string; newText?: string; output?: string; notice?: string; batchNotice?: string; batchResults?: { id: string; tool: string; status: string }[]; failure?: string; commandOutputRef?: CommandOutputRef };
+export type DisplayStep = { title?: string; callId?: string; kind?: string; status?: string; path?: string; command?: string; query?: string; ref?: string; input?: string; oldText?: string; newText?: string; output?: string; notice?: string; batchNotice?: string; batchResults?: { id: string; tool: string; status: string }[]; failure?: string; commandOutputRef?: CommandOutputRef;
+  /** A step read compact: its input, output, edit text and a long command are left out of the conversation read; `rowSeq` (the row's wire sequence) reads them whole on demand (`history.step`). `editAdd`/`editDel` are the changed lines an edit's collapsed row counts. */
+  lazy?: boolean; rowSeq?: number; editAdd?: number; editDel?: number };
 export const STEP_PREFIX = "Workspace step: ";
 /** Only the helper's selected presentation fields, never raw protocol JSON. */
 /**
@@ -86,6 +88,8 @@ function readStep(text: string): DisplayStep | null {
     const out: DisplayStep = {};
     for (const key of ["title","callId","kind","status","path","command","query","ref","input","oldText","newText","output","notice","batchNotice","failure"] as const)
       if (typeof value[key] === "string") out[key] = key === "title" ? bareTitle(value[key]) : value[key];
+    if (value.lazy === true && Number.isSafeInteger(value.rowSeq) && value.rowSeq > 0) { out.lazy = true; out.rowSeq = value.rowSeq; }
+    for (const key of ["editAdd", "editDel"] as const) if (Number.isSafeInteger(value[key]) && value[key] >= 0) out[key] = value[key];
     if (Array.isArray(value.batchResults)) out.batchResults = value.batchResults.slice(0, 8).filter((r: any) => r && typeof r.id === "string" && typeof r.tool === "string" && typeof r.status === "string");
     const ref = value.commandOutputRef;
     if (ref && typeof ref.attemptId === "string" && typeof ref.toolCallRef === "string" && ref.toolCallRef.startsWith("native-command:") &&
@@ -98,7 +102,9 @@ function readStep(text: string): DisplayStep | null {
 }
 /** Whether opening a step shows something its row does not: what was sent, what came back, a diff or why it was refused. A
  *  path or a query alone is already on the row. */
-export const stepHasContent = (d: DisplayStep) => !!(d.command || d.output || editDiff(d) || d.batchNotice || d.failure?.trim());
+export const stepHasContent = (d: DisplayStep) => !!(d.command || d.output || d.lazy || editDiff(d) || d.batchNotice || d.failure?.trim());
+/** The changed-line counts of an edit step: from its text when that is held, else from the counts a compact step carries. */
+export const editCounts = (d: DisplayStep): EditDiff | null => editDiff(d) ?? (d.editAdd !== undefined && d.editDel !== undefined ? { add: d.editAdd, del: d.editDel, lines: [] } : null);
 
 export type EditDiff = { add: number; del: number; lines: string[] };
 const textLines = (text?: string) => text ? text.replace(/\r?\n$/, "").split(/\r?\n/) : [];

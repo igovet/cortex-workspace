@@ -12,7 +12,7 @@ import { dispatchFace, dispatchReason, duration, elapsedOf, transientWait, worke
 import { createPersisting } from "./transient-face";
 import { clock } from "./selectors";
 import { useTaskRoutes } from "./task-place";
-import { editDiff, isHiddenActivity, oneRowPerCall, stepFailed, viewOfActivity } from "./tool-names";
+import { editCounts, isHiddenActivity, oneRowPerCall, stepFailed, viewOfActivity } from "./tool-names";
 
 type Dispatch = Extract<TimelineEntry, { kind: "worker_attempt" }>;
 
@@ -22,7 +22,7 @@ function editOf(item: Activity) {
   if (view.kind !== "edit" && view.detail?.kind !== "edit" && item.kind !== "edit") return null;
   const path = view.detail?.path || item.code;
   if (!path) return null;
-  const diff = (view.detail && editDiff(view.detail)) || item.diff;
+  const diff = (view.detail && editCounts(view.detail)) || item.diff;
   const failed = stepFailed(item);
   const label = failed ? "Edit" : item.kind === "edit" && ["Edited", "Deleted", "Created directory"].includes(item.text) ? item.text
     : view.detail?.status === "completed" ? "Edited" : "Edit";

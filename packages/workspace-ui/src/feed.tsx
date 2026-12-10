@@ -2,7 +2,7 @@ import { batchMembers, isBatch, inputFacts, reportArgument, resultFacts, structu
 import "./tool-feed.css";
 import { exactReportId, ReportContext, ReportLink, reportParts } from "./report-links";
 import { LoadingBar } from "./skeleton";
-import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, useContext, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, createUniqueId, For, mergeProps, on, onCleanup, Show, useContext, type JSX } from "solid-js";
 import type { Activity, Check, EditDiffRef, EditDiffPage, CommandOutput, CommandOutputRead, CommandOutputRef } from "@cortex/workspace-domain";
 import { CopySource } from "./message-copy";
 import { useWs } from "./ctx";
@@ -437,8 +437,47 @@ function HistoricalEdit(props: { taskId: string; path: string; reference?: EditD
   </div>;
 }
 
+/** Whole steps already read, by row, so opening a step again costs nothing: bounded by entries and by characters. */
+const WHOLE_ENTRIES = 64, WHOLE_CHARS = 4_000_000;
+const wholeSteps = new Map<string, { step: Promise<DisplayStep>; chars: number }>();
+let wholeChars = 0;
+function wholeStep(read: (projectId: string, taskId: string, rowSeq: number) => Promise<string>, projectId: string, taskId: string, rowSeq: number): Promise<DisplayStep> {
+  const key = `${projectId}\n${taskId}\n${rowSeq}`, held = wholeSteps.get(key);
+  if (held) { wholeSteps.delete(key); wholeSteps.set(key, held); return held.step; }
+  const entry = { chars: 0, step: read(projectId, taskId, rowSeq).then(text => {
+    const step = displayStep(text);
+    if (!step) throw new Error("The service returned an unreadable step.");
+    entry.chars = text.length; wholeChars += text.length;
+    while (wholeSteps.size > WHOLE_ENTRIES || wholeChars > WHOLE_CHARS) {
+      const [oldest] = wholeSteps.keys();
+      if (oldest === key) break;
+      wholeChars -= wholeSteps.get(oldest)!.chars; wholeSteps.delete(oldest);
+    }
+    return step;
+  }, error => { wholeSteps.delete(key); throw error; }) };
+  wholeSteps.set(key, entry);
+  return entry.step;
+}
+/** Forgets the whole steps read (tests). */
+export function clearWholeSteps() { wholeSteps.clear(); wholeChars = 0; }
+
 /** Edits reveal historical lines and use the path menu for navigation. Other tools reveal their recorded evidence. */
-export function StepRow(props: { view: StepView; taskId: string; outcome?: ToolOutcome; status?: JSX.Element; editLines?: string[]; editRef?: EditDiffRef; content?: () => JSX.Element; extra?: JSX.Element; hasExtra?: boolean; args?: string; output?: string; tail?: string; active?: boolean; pending?: boolean; commandRef?: CommandOutputRef; fallbackCommand?: string; state: OpenState; stateKey: string }) {
+export function StepRow(outer: { view: StepView; taskId: string; outcome?: ToolOutcome; status?: JSX.Element; editLines?: string[]; editRef?: EditDiffRef; content?: () => JSX.Element; extra?: JSX.Element; hasExtra?: boolean; args?: string; output?: string; tail?: string; active?: boolean; pending?: boolean; commandRef?: CommandOutputRef; fallbackCommand?: string; state: OpenState; stateKey: string }) {
+  // A step the conversation read left its input and output out of (compact) is read whole when it is opened, once per row.
+  const store = useWs().store;
+  const stub = () => outer.view.detail?.lazy && outer.view.detail.rowSeq !== undefined ? outer.view.detail : undefined;
+  const [retry, setRetry] = createSignal(0);
+  const [whole] = createResource(
+    () => { const d = stub(), task = store.state().tasks.find(t => t.id === outer.taskId); return d && task && store.readStepText && outer.state.is(outer.stateKey) ? { projectId: task.projectId, taskId: task.id, rowSeq: d.rowSeq!, retry: retry() } : undefined; },
+    ({ projectId, taskId, rowSeq }) => wholeStep(store.readStepText!, projectId, taskId, rowSeq));
+  const loaded = () => whole.state === "ready" || whole.state === "refreshing" ? whole.latest : undefined;
+  const props = mergeProps(outer, { get view(): StepView {
+    const d = stub(), full = loaded();
+    if (!d || !full) return outer.view;
+    const { lazy: _lazy, rowSeq: _rowSeq, ...rest } = d;
+    return { ...outer.view, detail: { ...rest, ...full, lazy: undefined, rowSeq: undefined } };
+  } });
+  const waiting = createMemo(() => !!stub() && !loaded());
   const open = () => props.state.is(props.stateKey);
   const detail = () => props.view.detail;
   const detailId = createUniqueId();
@@ -495,6 +534,9 @@ export function StepRow(props: { view: StepView; taskId: string; outcome?: ToolO
   };
   const body = () => {
     if (props.content) return props.content();
+    if (waiting()) return whole.error
+      ? <div class="ws-step-detail"><div class="cap st-warn" role="alert">This step's output could not be loaded.</div><button type="button" class="lnk" onClick={() => setRetry(n => n + 1)}>Retry</button></div>
+      : <div class="ws-step-detail"><LoadingBar label="Loading this step…" /></div>;
     if (showRecordedEdit()) return <div class="ws-step-detail">
       <Show when={editPath()}>{path => <RecordedText raw full label="Input" text={maskSecrets(paths.path(path()))} missing="" />}</Show>
       <Show when={failureText()}>{reason => <div class="ws-step-failure st-bad"><ToolWords text={reason()} taskId={props.taskId} /></div>}</Show>

@@ -331,6 +331,8 @@ fn detail(update: &Value) -> Value {
 /// Retained updates of one tool call that a display row merges: at most `PRIOR` of
 /// them, newest first; past that bound, the call's first update is merged first.
 const PRIOR: usize = 100;
+/// The text a tool row starts with before its JSON.
+pub const STEP_PREFIX: &str = "Workspace step: ";
 /// The text of a compaction divider row (`kind` "system"); the Workspace draws it as a rule.
 pub const COMPACTION_DIVIDER: &str = "Context compacted";
 fn display(
@@ -446,9 +448,116 @@ fn display_with(
         if u["sessionUpdate"] == "tool_call_update" && u.get("title").is_none() {
             d.as_object_mut().unwrap().remove("title");
         }
-        format!("Workspace step: {}", serde_json::to_string(&d)?)
+        format!("{STEP_PREFIX}{}", serde_json::to_string(&d)?)
     };
     Ok(Some(("tool".into(), text, status)))
+}
+/// A tool step whose input, output and edit text together pass this many bytes is read compact.
+const COMPACT_OVER: usize = 600;
+/// The longest command text a compact step keeps (characters).
+const COMPACT_COMMAND: usize = 400;
+/// Input arguments a collapsed row reads its target from (`toolTarget`, `reportArgument` in the Workspace).
+const TARGET_KEYS: [&str; 16] = [
+    "file_path", "path", "query", "pattern", "report_id", "draft_id", "skill", "source_ref",
+    "large_output_id", "tool_call_ref", "node_key", "task_id", "url", "kind", "name", "report_ref",
+];
+fn text_lines(t: &str) -> Vec<&str> {
+    if t.is_empty() {
+        return Vec::new();
+    }
+    let t = t
+        .strip_suffix('\n')
+        .map(|x| x.strip_suffix('\r').unwrap_or(x))
+        .unwrap_or(t);
+    t.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect()
+}
+/// The lines an edit adds and removes, counted as the Workspace's `editDiff` does.
+fn edit_counts(old: &str, new: &str) -> Option<(usize, usize)> {
+    let (old, new) = (text_lines(old), text_lines(new));
+    let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let tail = old[head..]
+        .iter()
+        .rev()
+        .zip(new[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (removed, added) = (old.len() - head - tail, new.len() - head - tail);
+    (removed + added > 0).then_some((added, removed))
+}
+/// A tool step's text as a collapsed row needs it: the call's name, target, status, failure and notices, a stub of its
+/// input holding only the arguments a row reads its target from, the counts of an edit's changed lines, and the
+/// marks `lazy` and `rowSeq` (the row's wire sequence). Its full input, output and edit text, and a long command, are
+/// left out; `history.step` reads the row whole. A step with little to leave out is returned unchanged.
+fn compact_step(text: String, wire_sequence: i64) -> String {
+    let Some(body) = text.strip_prefix(STEP_PREFIX) else {
+        return text;
+    };
+    let Ok(Value::Object(mut d)) = serde_json::from_str::<Value>(body) else {
+        return text;
+    };
+    let len = |d: &serde_json::Map<String, Value>, k: &str| {
+        d.get(k).and_then(Value::as_str).map_or(0, str::len)
+    };
+    let heavy: usize = ["input", "output", "oldText", "newText"]
+        .iter()
+        .map(|k| len(&d, k))
+        .sum();
+    let long_command = d
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.chars().count() > COMPACT_COMMAND);
+    if heavy <= COMPACT_OVER && !long_command {
+        return text;
+    }
+    let old = d.get("oldText").and_then(Value::as_str);
+    let new = d.get("newText").and_then(Value::as_str);
+    if old.is_some() || new.is_some() {
+        if let Some((add, del)) = edit_counts(old.unwrap_or(""), new.unwrap_or("")) {
+            d.insert("editAdd".into(), add.into());
+            d.insert("editDel".into(), del.into());
+        }
+    }
+    let stub = d
+        .get("input")
+        .and_then(Value::as_str)
+        .and_then(|input| serde_json::from_str::<Value>(input).ok())
+        .and_then(|input| {
+            let args = input.as_object()?;
+            let mut stub = serde_json::Map::new();
+            for key in TARGET_KEYS {
+                if let Some(v) = args
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    stub.insert(key.into(), Value::String(v.chars().take(300).collect()));
+                }
+            }
+            for key in ["calls", "items"] {
+                if let Some(a) = args.get(key).and_then(Value::as_array) {
+                    stub.insert(key.into(), Value::Array(vec![json!({}); a.len().min(9)]));
+                    break;
+                }
+            }
+            (!stub.is_empty()).then(|| serde_json::to_string_pretty(&Value::Object(stub)).ok())?
+        });
+    for key in ["input", "output", "oldText", "newText"] {
+        d.remove(key);
+    }
+    if let Some(stub) = stub {
+        d.insert("input".into(), Value::String(stub));
+    }
+    if let Some(command) = d
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|c| c.chars().count() > COMPACT_COMMAND)
+    {
+        let clipped: String = command.chars().take(COMPACT_COMMAND).collect();
+        d.insert("command".into(), Value::String(clipped + "…"));
+    }
+    d.insert("lazy".into(), true.into());
+    d.insert("rowSeq".into(), wire_sequence.into());
+    format!("{STEP_PREFIX}{}", Value::Object(d))
 }
 /// One tool call of display history exactly as the task timeline presents it: the
 /// call's retained updates up to `seq` merged into one selected "Workspace step"
@@ -525,11 +634,10 @@ fn starts_message(
         return Ok(false);
     };
     let previous: Option<(String, Option<String>)> = db
-        .query_row(
+        .prepare(
             "SELECT kind,message_id FROM host_transcript WHERE session_id=? AND seq<? ORDER BY seq DESC LIMIT 1",
-            rusqlite::params![session, seq],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        )?
+        .query_row(rusqlite::params![session, seq], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     Ok(matches!(previous, Some((kind, Some(id))) if kind == "agent_message" && id != message))
 }
@@ -538,7 +646,14 @@ fn starts_message(
 /// is attributed to a worker. Any other message (no identity, an older identity, the synthesis, an unknown attempt or a store
 /// with no delegation record) stays the coordinator's, so an older history reads as it always did. `task` is the runtime task
 /// the attempts are recorded under (`workspace_executions.runtime_task_id`), never the workspace task identity.
-fn from_worker(db: &Connection, task: &str, message: Option<&str>) -> CoreResult<bool> {
+/// `known` remembers the answer per attempt for the read it belongs to (one SQLite snapshot): a conversation names a few
+/// attempts and thousands of rows, and each row asked the store again.
+fn from_worker(
+    db: &Connection,
+    task: &str,
+    message: Option<&str>,
+    known: &mut HashMap<String, bool>,
+) -> CoreResult<bool> {
     let Some(attempt) = message
         .and_then(|m| m.split_once(':'))
         .map(|(a, _)| a)
@@ -546,17 +661,24 @@ fn from_worker(db: &Connection, task: &str, message: Option<&str>) -> CoreResult
     else {
         return Ok(false);
     };
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_provisioning')", [], |r| r.get(0))?;
-    if !exists {
-        return Ok(false);
+    let key = format!("worker:{attempt}");
+    if let Some(answer) = known.get(&key) {
+        return Ok(*answer);
     }
-    let roles = db
-        .prepare(
-            "SELECT DISTINCT role_id FROM delegation_provisioning WHERE task_id=? AND attempt_id=?",
-        )?
-        .query_map(rusqlite::params![task, attempt], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(!roles.is_empty() && roles.iter().all(|r| r != "orchestrator"))
+    let exists: bool = db.prepare("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='delegation_provisioning')")?.query_row([], |r| r.get(0))?;
+    let answer = if exists {
+        let roles = db
+            .prepare(
+                "SELECT DISTINCT role_id FROM delegation_provisioning WHERE task_id=? AND attempt_id=?",
+            )?
+            .query_map(rusqlite::params![task, attempt], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        !roles.is_empty() && roles.iter().all(|r| r != "orchestrator")
+    } else {
+        false
+    };
+    known.insert(key, answer);
+    Ok(answer)
 }
 /// One source row as `(seq, kind, text, update, recorded at, message identity)`.
 type Source = (
@@ -577,11 +699,34 @@ fn legacy_result_snapshot(
     task: &str,
     text: Option<&str>,
     at: &str,
+    known: &mut HashMap<String, bool>,
 ) -> CoreResult<Option<ResultSnapshot>> {
     let Some(text) = text.filter(|text| !text.is_empty()) else {
         return Ok(None);
     };
     let plain_text = text.strip_prefix(PARAGRAPH).unwrap_or(text);
+    // A conversation has thousands of assistant rows and a task a handful of publications: the texts the runtime published
+    // are read once per read, and a row whose text is none of them cannot match (the query below needs an exact match on
+    // one), so it does not run. This was most of the time a page of a completed task's conversation took.
+    if !known.contains_key("published:loaded") {
+        let texts = db
+            .prepare(
+                "SELECT DISTINCT json_extract(payload_json,'$.text') FROM runtime_events
+                 WHERE task_id=?1 AND type IN ('ANSWER_SUBMITTED','SYNTHESIS_RUNTIME_COMPOSED','SYNTHESIS_SUBMITTED')
+                   AND json_type(payload_json,'$.text')='text'",
+            )?
+            .query_map([task], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for published in texts {
+            known.insert(format!("published:{published}"), true);
+        }
+        known.insert("published:loaded".into(), true);
+    }
+    if !known.contains_key(&format!("published:{text}"))
+        && !known.contains_key(&format!("published:{plain_text}"))
+    {
+        return Ok(None);
+    }
     // Work out the lifecycle interval first. A text match alone is not enough:
     // the same synthesis may be proposed again after reopen, or appear in an
     // ordinary assistant reply. Accept exactly one runtime publication in one
@@ -1113,12 +1258,13 @@ fn display_row(
     source: &Source,
     closed_replies: &mut HashMap<String, bool>,
     legacy_enabled: bool,
+    compact: bool,
 ) -> CoreResult<Option<HistoryRow>> {
     let (seq, kind, text, update, at, message) = source;
     // A worker's or reviewer's narration is not the task's conversation: it is read on that worker's own page. A row
     // left out is consumed like a hidden update, so paging never stalls on it.
     if is_legacy_language_notice(kind, text.as_deref())
-        || (kind == "agent_message" && from_worker(db, runtime, message.as_deref())?)
+        || (kind == "agent_message" && from_worker(db, runtime, message.as_deref(), closed_replies)?)
     {
         return Ok(None);
     }
@@ -1131,7 +1277,7 @@ fn display_row(
         None
     };
     if let Some(update) = &update_value {
-        if from_worker(db, runtime, field(update, "toolCallId"))? {
+        if from_worker(db, runtime, field(update, "toolCallId"), closed_replies)? {
             return Ok(None);
         }
     }
@@ -1240,7 +1386,13 @@ fn display_row(
         else {
             return Ok(None);
         };
-        let text = if kind == "unknown" { None } else { Some(text) };
+        let text = if kind == "unknown" {
+            None
+        } else if compact && kind == "tool" {
+            Some(compact_step(text, seq + 1))
+        } else {
+            Some(text)
+        };
         (kind, text, status)
     } else {
         (
@@ -1275,7 +1427,7 @@ fn display_row(
     {
         None
     } else if legacy_enabled && kind == "assistant" {
-        legacy_result_snapshot(db, runtime, text.as_deref(), at)?
+        legacy_result_snapshot(db, runtime, text.as_deref(), at, closed_replies)?
     } else {
         None
     };
@@ -1358,6 +1510,14 @@ fn bound(db: &Connection, project: &str, p: &Page) -> CoreResult<(String, String
     Ok((session, runtime, binding))
 }
 pub(super) fn page(db: &Connection, project: &str, p: &Page) -> CoreResult<ReadPage<HistoryRow>> {
+    page_with(db, project, p, false)
+}
+pub(super) fn page_with(
+    db: &Connection,
+    project: &str,
+    p: &Page,
+    compact: bool,
+) -> CoreResult<ReadPage<HistoryRow>> {
     let (session, runtime, binding) = bound(db, project, p)?;
     let session = session.as_str();
     let maximum: i64 = db.query_row(MAXIMUM_SQL, [session, session], |r| r.get(0))?;
@@ -1427,6 +1587,7 @@ pub(super) fn page(db: &Connection, project: &str, p: &Page) -> CoreResult<ReadP
                 source,
                 &mut closed_replies,
                 legacy_enabled,
+                compact,
             )? {
                 item.question_context_sequence =
                     question_narration.context(db, session, &runtime, source)?;
@@ -1526,6 +1687,7 @@ pub(super) fn earlier(
                 source,
                 &mut closed_replies,
                 legacy_enabled,
+                false,
             )? {
                 item.question_context_sequence =
                     question_narration.context(db, session, &runtime, source)?;
@@ -1644,6 +1806,15 @@ pub(super) fn tail(
     p: &Page,
     breaks: &[i64],
 ) -> CoreResult<ReadPage<HistoryRow>> {
+    tail_with(db, project, p, breaks, false)
+}
+pub(super) fn tail_with(
+    db: &Connection,
+    project: &str,
+    p: &Page,
+    breaks: &[i64],
+    compact: bool,
+) -> CoreResult<ReadPage<HistoryRow>> {
     let (session, runtime, binding) = bound(db, project, p)?;
     let session = session.as_str();
     let maximum: i64 = db.query_row(MAXIMUM_SQL, [session, session], |r| r.get(0))?;
@@ -1705,6 +1876,7 @@ pub(super) fn tail(
                     source,
                     &mut closed_replies,
                     legacy_enabled,
+                    compact,
                 )? {
                     Some(mut item) => {
                         item.question_context_sequence =
@@ -1810,6 +1982,49 @@ const HEADS_SQL: &str = "
     CROSS JOIN workspace_executions e ON e.execution_id=t.execution_id AND e.task_id=t.task_id
     CROSS JOIN acp_host_sessions s ON s.session_id=e.acp_session_id AND s.task_id=e.runtime_task_id AND s.project_root=?3";
 
+/// One conversation row, whole (`history.step`): the row with the wire `sequence` named, read as a forward page reads
+/// it, with the call's full input, output and edit text, as a page of that one row.
+pub(super) fn step(
+    db: &Connection,
+    project: &str,
+    t: &workspace_protocol::core::StepTarget,
+) -> CoreResult<ReadPage<HistoryRow>> {
+    let p = Page {
+        target: t.target.clone(),
+        cursor: None,
+        limit: 1,
+    };
+    let (session, runtime, _) = bound(db, project, &p)?;
+    let session = session.as_str();
+    let maximum: i64 = db.query_row(MAXIMUM_SQL, [session, session], |r| r.get(0))?;
+    let seq = t.sequence.get() - 1;
+    if seq > maximum {
+        return refuse("not_found");
+    }
+    let source = sources(db, [TRANSCRIPT_SQL, UPDATES_SQL], session, seq - 1, seq, 1, false)?
+        .into_iter()
+        .find(|row| row.0 == seq)
+        .ok_or(CoreError::Refused("not_found"))?;
+    let legacy_enabled = legacy_history_available(db, &runtime)?;
+    let item = display_row(
+        db,
+        session,
+        &runtime,
+        &source,
+        &mut HashMap::new(),
+        legacy_enabled,
+        false,
+    )?
+    .ok_or(CoreError::Refused("not_found"))?;
+    Ok(ReadPage {
+        items: vec![item],
+        next_cursor: None,
+        high_watermark: ver(maximum + 1)?,
+        tail_cursor: None,
+        prev_cursor: None,
+        decision_revision: None,
+    })
+}
 pub(super) fn heads(
     db: &Connection,
     project: &str,
@@ -3169,6 +3384,73 @@ mod tests {
         assert!(cost[1] <= cost[0] + cost[0] / 4, "{cost:?}");
     }
 
+    /// A compact page leaves a tool step's input, output and edit text out, keeps what its collapsed row reads, and
+    /// `history.step` reads the same row whole.
+    #[test]
+    fn a_compact_page_leaves_tool_output_out_and_a_step_read_returns_it_whole() {
+        let db = session();
+        let big = "x".repeat(5000);
+        let updates = [
+            json!({"sessionUpdate":"tool_call","toolCallId":"c1","title":"mcp__cortex__read_report","kind":"other","status":"pending","rawInput":{"report_id":"rep_1","padding":big}}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{"type":"content","content":{"type":"text","text":big}}]}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"c3","title":"Run","kind":"execute","status":"completed","rawInput":{"command":"ls"}}),
+        ];
+        for (seq, update) in updates.iter().enumerate() {
+            db.execute(
+                "INSERT INTO host_updates VALUES ('s',?,?,'now')",
+                rusqlite::params![seq as i64, update.to_string()],
+            )
+            .unwrap();
+        }
+        let request = Page { target: "t".into(), cursor: None, limit: 10 };
+        let full = page(&db, "p", &request).unwrap();
+        let compact = page_with(&db, "p", &request, true).unwrap();
+        assert_eq!(full.items.len(), 3);
+        assert_eq!(full.items.len(), compact.items.len());
+        let step = |row: &HistoryRow| -> Value {
+            serde_json::from_str(row.text.as_deref().unwrap().strip_prefix(STEP_PREFIX).unwrap()).unwrap()
+        };
+        let report = step(&compact.items[1]);
+        assert_eq!(report["lazy"], true);
+        assert_eq!(report["rowSeq"], 2);
+        assert!(report.get("output").is_none());
+        let stub: Value = serde_json::from_str(report["input"].as_str().unwrap()).unwrap();
+        assert_eq!(stub, json!({"report_id":"rep_1"}));
+        assert!(full.items[1].text.as_ref().unwrap().len() > 10_000);
+        assert!(compact.items[1].text.as_ref().unwrap().len() < 600);
+        // A small step and the rest of each row are unchanged.
+        assert_eq!(compact.items[2].text, full.items[2].text);
+        assert_eq!(compact.items[1].tool_status, full.items[1].tool_status);
+        // The row read whole is the full page's row.
+        let whole = super::step(
+            &db,
+            "p",
+            &workspace_protocol::core::StepTarget { target: "t".into(), sequence: compact.items[1].sequence },
+        )
+        .unwrap();
+        assert_eq!(whole.items.len(), 1);
+        assert_eq!(whole.items[0].text, full.items[1].text);
+        assert!(super::step(
+            &db,
+            "p",
+            &workspace_protocol::core::StepTarget { target: "t".into(), sequence: ver(99).unwrap() }
+        )
+        .is_err());
+    }
+    #[test]
+    fn compact_edit_steps_carry_their_changed_line_counts() {
+        let text = format!(
+            "{STEP_PREFIX}{}",
+            json!({"title":"Edit","callId":"c","kind":"edit","path":"a.ts","oldText":"a\nb\nc\n".repeat(200),"newText":"a\nB\nc\nd\n".repeat(200)})
+        );
+        let compact: Value =
+            serde_json::from_str(compact_step(text, 7).strip_prefix(STEP_PREFIX).unwrap()).unwrap();
+        assert!(compact.get("oldText").is_none() && compact.get("newText").is_none());
+        assert_eq!(compact["lazy"], true);
+        assert!(compact["editAdd"].as_u64().unwrap() > 0);
+        assert_eq!(edit_counts("a\nb\nc\n", "a\nB\nc\nd\n"), Some((3, 2)));
+        assert_eq!(edit_counts("same\n", "same\n"), None);
+    }
     /// A worker's rows in the coordinator's session are left out of a forward read, and its position still moves past
     /// them: the next read starts after them, not at them.
     #[test]

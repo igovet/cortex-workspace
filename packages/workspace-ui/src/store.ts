@@ -922,6 +922,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     readCheckoutFileDiff: port.readCheckoutFileDiff?.bind(port),
     readEditDiff: port.readEditDiff?.bind(port),
     readCommandOutput: port.readCommandOutput?.bind(port),
+    readStepText: port.readStepText?.bind(port),
     /** Reads a task's conversation again after a read that did not complete. */
     retryHistory: (taskId: string) => port.retryHistory?.(taskId),
     rememberConversation: (projectId: string, taskId: string, executionId: string, rowId?: string) =>

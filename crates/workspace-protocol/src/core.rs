@@ -163,6 +163,12 @@ impl Page {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StepTarget {
+    pub target: String,
+    pub sequence: Version,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TaskText {
     pub task_id: String,
     pub description: String,
@@ -238,6 +244,17 @@ pub enum CoreQuery {
     /// into one row and rows no reader shows are left out. Cursors are those of `history.earlier`.
     #[serde(rename = "history.tail")]
     HistoryTail(Page),
+    /// `history.page` with each tool row reduced to what its collapsed row shows (see `history.step`).
+    #[serde(rename = "history.pageCompact")]
+    HistoryPageCompact(Page),
+    /// `history.tail` with each tool row reduced to what its collapsed row shows. A reduced row names itself
+    /// (`lazy`, `rowSeq` in its step text); `history.step` reads its full input, output and diff on demand.
+    #[serde(rename = "history.tailCompact")]
+    HistoryTailCompact(Page),
+    /// One conversation row, whole: the row whose wire `sequence` is named, read as `history.page` reads it, in a
+    /// single-row history page.
+    #[serde(rename = "history.step")]
+    HistoryStep(StepTarget),
     #[serde(rename = "reports.page")]
     Reports(Page),
     #[serde(rename = "requests.get")]
@@ -438,9 +455,18 @@ impl NativeBody for CoreQuery {
             | Self::History(p)
             | Self::HistoryEarlier(p)
             | Self::HistoryTail(p)
+            | Self::HistoryPageCompact(p)
+            | Self::HistoryTailCompact(p)
             | Self::Reports(p) => {
                 identity(&p.target)?;
                 p.validate(100)
+            }
+            Self::HistoryStep(t) => {
+                identity(&t.target)?;
+                if t.sequence.get() < 1 {
+                    return Err("invalid_sequence");
+                }
+                Ok(())
             }
             Self::TasksBoard(t)
             | Self::TaskGet(t)

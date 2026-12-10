@@ -87,12 +87,15 @@ export const wireDecision = (patch: Partial<WireDecision> = {}): WireDecision =>
 export const snapshot = (version: string, tasks: WireTask[], projectId = "p"): ProjectSnapshot => ({ projectId, version, highWatermark: version, tasks: { items: tasks, nextCursor: null, highWatermark: version } });
 
 /** The service, as the real port sees it. Every request is recorded; the test supplies each answer. */
-export function scriptedTransport(answers: Partial<Record<string, (message: unknown) => unknown>> = {}) {
+export function scriptedTransport(answers: Partial<Record<string, (message: unknown) => unknown>> = {}, options: { compact?: boolean } = {}) {
   const calls: { operation: string; message: unknown }[] = [];
   const listeners = new Set<(event: TransportEvent) => void>();
   const bodies = new Map<string, string>();
   const transport: RealTransport = {
     async request(operation, message) {
+      // A service that reads tool rows compact (`history.tailCompact`, `history.pageCompact`, `history.step`) is scripted by saying so; any
+      // other is one the port learns about from its first refusal, which is not a read.
+      if (!options.compact && operation === "native.query" && /^history\.(?:tailCompact|pageCompact|step)$/.test((message as { operation?: string }).operation ?? "")) throw new Error("Refused: invalid_request");
       calls.push({ operation, message });
       const answer = answers[operation];
       // Unless a test scripts it, the attachment store behaves like the machine's.

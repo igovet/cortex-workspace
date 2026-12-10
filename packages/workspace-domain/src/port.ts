@@ -119,6 +119,8 @@ export interface WorkspacePort {
   readCheckoutFileDiff?(projectId: string, checkoutId: string, path: string): Promise<import("./types").GitFile[]>;
   readEditDiff?(request: EditDiffRef & { projectId: string; taskId: string; path: string; offset?: number }): Promise<EditDiffPage>;
   readCommandOutput?(request: CommandOutputRead): Promise<CommandOutput>;
+  /** The whole text of one conversation row a compact conversation read left tool output out of (`rowSeq` of its step): its full input, output and edit text. Rejects when the row cannot be read. */
+  readStepText?(projectId: string, taskId: string, rowSeq: number): Promise<string>;
   /** One file of a checkout, read when it is opened. A port with no files has none. */
   /** With a project, a stored environment value is kept from that project's registry instead of the machine's. */
   discoverMcp?(server: McpServer, projectId?: string | null): Promise<ConnectResult>;

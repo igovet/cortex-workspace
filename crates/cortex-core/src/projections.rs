@@ -2068,14 +2068,18 @@ impl ProjectionReader {
                     QueryReply::TaskDescription(TaskDescription { task_id: t.id, version: ver(version)?, description })
                 },
                 CoreQuery::TaskState(t)=>QueryReply::State(task_detail(db,&self.project,self.store.key().checkout_root().to_str().unwrap_or(""),&t.id)?.ok_or(CoreError::Refused("not_found"))?),
-                op @ (CoreQuery::History(_) | CoreQuery::HistoryEarlier(_) | CoreQuery::HistoryTail(_)) => {
+                CoreQuery::HistoryStep(t) => QueryReply::History(history::step(db, &self.project, &t)?),
+                op @ (CoreQuery::History(_) | CoreQuery::HistoryEarlier(_) | CoreQuery::HistoryTail(_) | CoreQuery::HistoryPageCompact(_) | CoreQuery::HistoryTailCompact(_)) => {
                     let root = self.store.key().checkout_root().to_string_lossy().into_owned();
+                    let compact_tail = matches!(op, CoreQuery::HistoryTailCompact(_));
                     let (mut page, target, revision) = match op {
                         CoreQuery::History(p) => (history::page(db, &self.project, &p)?, p.target, None),
+                        CoreQuery::HistoryPageCompact(p) => (history::page_with(db, &self.project, &p, true)?, p.target, None),
                         CoreQuery::HistoryEarlier(p) => (history::earlier(db, &self.project, &p)?, p.target, None),
-                        CoreQuery::HistoryTail(p) => {
+                        CoreQuery::HistoryTail(p) | CoreQuery::HistoryTailCompact(p) => {
+                            let compact = compact_tail;
                             let (revision, breaks) = crate::workspace::control::history_decision_view(db, &root, &self.project, &self.actor, &p.target)?;
-                            (history::tail(db, &self.project, &p, &breaks)?, p.target, Some(revision))
+                            (history::tail_with(db, &self.project, &p, &breaks, compact)?, p.target, Some(revision))
                         }
                         _ => unreachable!(),
                     };
@@ -2400,7 +2404,14 @@ mod latency_diagnostic {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         let limit: u16 = std::env::var("CORTEX_BENCH_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+        // CORTEX_BENCH_COMPACT=1 reads the pages of `history.tailCompact` instead of `history.tail`.
+        let compact = std::env::var("CORTEX_BENCH_COMPACT").is_ok_and(|v| v == "1");
+        // CORTEX_BENCH_TASK=<task id> walks that task only.
+        let only = std::env::var("CORTEX_BENCH_TASK").ok();
         for id in ids {
+            if only.as_ref().is_some_and(|only| *only != id) {
+                continue;
+            }
             let Some(t) = task(&db, &project, &root, &id).unwrap() else { continue };
             if t.execution_id.is_none() {
                 continue;
@@ -2411,11 +2422,12 @@ mod latency_diagnostic {
             let all = std::time::Instant::now();
             loop {
                 let at = std::time::Instant::now();
-                let page = match history::tail(
+                let page = match history::tail_with(
                     &db,
                     &project,
                     &workspace_protocol::core::Page { target: id.clone(), cursor: cursor.clone(), limit },
                     &[],
+                    compact,
                 ) {
                     Ok(page) => page,
                     Err(error) => {
