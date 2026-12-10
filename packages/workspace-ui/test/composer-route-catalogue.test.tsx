@@ -69,7 +69,10 @@ describe("composer switches and inspector of a task draft on a clean first launc
     // The catalogue report says nothing is refreshing: only the engine's automatic setup (still connecting) is under way.
     let ready = false;
     const { root } = await open(() => ready ? read(true, undefined, { running: false, failed: [] }) : read(false, "connecting", { running: false, failed: [] }));
-    expect(root.querySelector(".l-startup")?.textContent).toContain("Loading models…");
+    // The frame is up already; the draft's route says the models are loading and Start waits for them.
+    expect(root.querySelector(".l-startup")).toBeNull();
+    expect(root.querySelector(".titlebar")).toBeTruthy();
+    expect(root.querySelector("[data-route-model]")?.textContent).toBe("Loading…");
     ready = true;
     await vi.advanceTimersByTimeAsync(MODELS_POLL_MS * 2);
     for (let i = 0; i < 4; i++) await vi.advanceTimersByTimeAsync(0);

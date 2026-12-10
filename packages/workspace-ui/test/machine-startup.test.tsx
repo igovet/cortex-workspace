@@ -24,21 +24,30 @@ function mount(machine: (call: number) => Promise<MachineFacts[]>) {
   return s;
 }
 
-it("keeps the startup screen until the machine's models and efforts are in, then shows them filled in", async () => {
+it("shows the interface as soon as the projects are read, with the models loading and sending held, then fills them in without rebuilding the frame", async () => {
   const gate = held<MachineFacts[]>(), s = mount(() => gate.promise);
   const root = document.createElement("div"); document.body.append(root);
-  history.replaceState(null, "", "/");
+  history.replaceState(null, "", "/m/local/new");
   dispose = render(() => <Workspace port={s.port} />, root);
   await flush(); await flush();
-  // The task facts are in; the machine's settings are not. No interface yet.
-  expect(root.querySelector(".l-startup")).toBeTruthy();
-  expect(root.querySelector(FRAME)).toBeNull();
-  gate.open([facts]);
-  await flush(); await flush();
+  // The projects are in; the machine's settings are not. The frame is up, its pickers say so, and no model is guessed.
   expect(root.querySelector(".l-startup")).toBeNull();
   expect(root.querySelector(".titlebar")).toBeTruthy();
+  const nodes = [".titlebar", ".sidebar", ".main"].map(q => root.querySelector(q));
+  const before = [...root.querySelectorAll("button.sel")].map(b => b.getAttribute("aria-label")).join("|");
+  expect(before).not.toMatch(/Unavailable|Sonnet/);
+  expect(root.querySelectorAll(".c-send").length).toBeGreaterThan(0);
+  for (const send of root.querySelectorAll<HTMLElement>(".c-send")) {
+    expect(send.getAttribute("aria-disabled")).toBe("true");
+    expect(send.getAttribute("data-why")).toBe("Loading models…");
+  }
+  gate.open([facts]);
+  await flush(); await flush();
+  expect([".titlebar", ".sidebar", ".main"].map(q => root.querySelector(q))).toEqual(nodes);
+  expect(root.querySelector(".l-startup")).toBeNull();
   const picker = [...root.querySelectorAll("button.sel")].map(b => b.getAttribute("aria-label"));
   expect(picker.join("|")).not.toMatch(/Unavailable|Loading/);
+  for (const send of root.querySelectorAll<HTMLElement>(".c-send")) expect(send.getAttribute("data-why")).not.toBe("Loading models…");
 });
 
 it("retries a slow settings read on its own and waits no longer than the bound, never calling the slowness a failure", async () => {
@@ -117,7 +126,7 @@ it("opens at once on a refused settings read, says why and keeps retrying", asyn
 const empty: MachineFacts = { ...facts, options: { ...facts.options!, models: [], efforts: [] } };
 const fetching = (running: boolean, failed: { connectionId: string; reason: string }[] = []): MachineFacts[] => [{ ...empty, catalogue: { running, failed } }];
 
-it("shows that the models are loading, keeps the interface back, and opens as soon as the machine has fetched them", async () => {
+it("shows the interface at once while the machine is still fetching the model lists, and fills them in when it has", async () => {
   vi.useFakeTimers();
   let fetched = false;
   const s = mount(() => Promise.resolve(fetched ? [{ ...facts, catalogue: { running: false, failed: [] } }] : fetching(true)));
@@ -125,17 +134,17 @@ it("shows that the models are loading, keeps the interface back, and opens as so
   history.replaceState(null, "", "/");
   dispose = render(() => <Workspace port={s.port} />, root);
   await vi.advanceTimersByTimeAsync(0);
-  // The task facts and the settings are in, but the machine is still fetching the model lists.
-  expect(root.querySelector(FRAME)).toBeNull();
-  expect(root.querySelector(".l-startup")?.textContent).toContain("Loading models…");
-  // Past the generic settings bound, the screen keeps waiting for the models: nothing is shown empty.
+  // The projects are in, but the machine is still fetching the model lists: the frame is up and the pickers say they are loading.
+  expect(root.querySelector(".l-startup")).toBeNull();
+  const titlebar = root.querySelector(".titlebar");
+  expect(titlebar).toBeTruthy();
+  expect([...root.querySelectorAll("button.sel")].map(b => b.getAttribute("aria-label")).join("|")).not.toMatch(/Unavailable/);
   await vi.advanceTimersByTimeAsync(MACHINE_WAIT_MS);
-  expect(root.querySelector(FRAME)).toBeNull();
-  expect(root.querySelector(".l-startup")?.textContent).toContain("Loading models…");
+  expect(root.querySelector(".titlebar")).toBe(titlebar);
   fetched = true;
   await vi.advanceTimersByTimeAsync(MODELS_POLL_MS * 2);
   expect(root.querySelector(".l-startup")).toBeNull();
-  expect(root.querySelector(".titlebar")).toBeTruthy();
+  expect(root.querySelector(".titlebar")).toBe(titlebar);
   const picker = [...root.querySelectorAll("button.sel")].map(b => b.getAttribute("aria-label")).join("|");
   expect(picker).not.toMatch(/Unavailable|Loading/);
 });

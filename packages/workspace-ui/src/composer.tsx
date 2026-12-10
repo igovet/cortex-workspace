@@ -586,7 +586,9 @@ export function MessageComposer(props: MessageComposerProps) {
   const offWithDraft = () => !!off() && props.text.length > 0;
   const said = () => off() ? (offWithDraft() ? offId : fieldId) : undefined;
   const append = (spoken: string) => props.onText(props.text.trim() ? `${props.text.trimEnd()} ${spoken}` : spoken);
-  const sendWhy = () => props.send ? (props.send.run ? props.send.why : off() ?? (props.files.blocked(props.text) ? "A large paste could not be attached. Resolve the attachment problem and retry." : undefined) ?? props.send.why) : undefined;
+  // A composer that carries a route never sends before the machine's models are known: the route would be a guess.
+  const routeWhy = () => "route" in props && !ws.store.optionsKnown() ? (ws.store.machineIssue() ? ws.t("modelsUnread") : ws.t("modelsLoading")) : undefined;
+  const sendWhy = () => props.send ? (props.send.run ? props.send.why : off() ?? routeWhy() ?? (props.files.blocked(props.text) ? "A large paste could not be attached. Resolve the attachment problem and retry." : undefined) ?? props.send.why) : undefined;
   const submit = () => { if (props.send && !sendWhy()) props.send.go(); };
   let field: HTMLTextAreaElement | undefined;
   // While an input method composes, the field draws its own text (with the composition's underline) over the Markdown layer.
