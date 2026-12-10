@@ -641,6 +641,8 @@ export type EngineUsageInput = {
   resetAt: string | null; observedAt: string | null;
   /** Claude only: each reported weekly window by itself. A window that is absent was not reported. */
   windows?: UsageWindow[];
+  /** OpenKodo only: why no window is shown (no usable key, a rejected key, an unsupported setup or a failed read). */
+  status?: "sign_in_needed" | "config_unsupported" | "provider_error";
 };
 export type EngineWeeklyUsage = Omit<EngineUsageInput, "engine"> & { engine: "codex" | "claude" | "openkodo"; window: "weekly" | "monthly"; mock?: true };
 /** What the running session offers. A list stays empty until it is reported, and an empty list turns its control off. */

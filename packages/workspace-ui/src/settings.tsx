@@ -12,7 +12,7 @@ import { Page as Frame, revealCutIn } from "./layout";
 import { Orchestration, useReadOnly } from "./orchestration";
 import { orchTo, Shell } from "./orch-shared";
 import type { Route } from "./router";
-import { asOf, clock, dayClock, engineLimits, limitsText, plainVersion, projectsOn } from "./selectors";
+import { asOf, clock, dayClock, engineLimits, limitStatusText, limitsText, plainVersion, projectsOn } from "./selectors";
 import { HELP } from "./orch-help";
 import { Adv, HapticsSetting, Hint, Pick, SaveBar, Seg, SetH, Srow, Stepper, StreamingTextSetting, Sw } from "./settings-kit";
 import { useDraft } from "./settings-state";
@@ -164,7 +164,7 @@ function Connections() {
           return <div class="gr urow">
             <span class="w500">{r.label}</span><span>{w.name}</span>
             <Show when={w.usedPercent !== null} fallback={<span class="muted">Not reported</span>}><span class="u-used"><span class="bar"><i style={{ width: `${w.usedPercent}%` }}></i></span><span class="tnum">{w.usedPercent}% used</span></span></Show>
-            <span class="tnum">{w.resetAt ? dayClock(w.resetAt) : ""}</span><span class={`cap ${seen()?.stale ? "st-warn" : "muted"}`}>{seen()?.text ?? ""}</span>
+            <span class="tnum">{w.resetAt ? dayClock(w.resetAt) : ""}</span><span class={`cap ${seen()?.stale ? "st-warn" : "muted"}`}>{w.usedPercent === null ? (limitStatusText(r) ?? "") : (seen()?.text ?? "")}</span>
           </div>;
         }}</For>
       </div></div>

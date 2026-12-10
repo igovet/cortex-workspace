@@ -194,6 +194,7 @@ fn openkodo_malformed_or_stale_windows_are_unknown_and_429_delays_the_next_attem
     let p = Provider {
         id: "p".into(),
         credential: Credential::new(KEY),
+        missing: "sign_in_needed",
     };
     let id = p.target().unwrap();
     fill(&f.0, &p, AT, 12.0);
@@ -682,4 +683,100 @@ fn a_database_key_never_reaches_the_usage_row_cache_or_target() {
     ] {
         assert!(!text.contains(secret));
     }
+}
+
+fn real_model(variants: Value) -> Value {
+    json!({"capabilities":{"tools":true},"family":"x","limit":{"context":1000,"output":100},"name":"M","variants":variants})
+}
+
+#[test]
+fn native_variants_list_of_request_bodies_is_not_an_endpoint_override() {
+    // OpenCode 2 stores reasoning variants as `[{"id":..,"body":{..}}]`.
+    let list = json!([{"id":"low","body":{"reasoning_effort":"low"}},{"id":"high","body":{}}]);
+    assert!(!has_model_override(&real_model(list)));
+    assert!(!has_model_override(&real_model(json!([]))));
+    for bad in [
+        json!([{"id":"x","headers":{"a":"b"}}]),
+        json!([{"id":"x","baseURL":"https://example.com"}]),
+        json!([{"id":"x","body":"text"}]),
+        json!(["x"]),
+        json!("x"),
+    ] {
+        assert!(has_model_override(&real_model(bad.clone())), "{bad}");
+    }
+    // The legacy object form keeps its stricter rule.
+    assert!(has_model_override(&real_model(json!({"v":{"options":{}}}))));
+    assert!(!has_model_override(&real_model(json!({"v":{"name":"n"}}))));
+}
+
+#[test]
+fn a_native_provider_with_list_variants_and_a_database_key_resolves_a_credential() {
+    let f = Fixture::new();
+    let mut def = definition("https://api.openkodo.ai/v1", KEY);
+    def["settings"].as_object_mut().unwrap().remove("apiKey");
+    def["models"] = json!({"m":real_model(json!([{"id":"low","body":{"reasoning_effort":"low"}}]))});
+    f.config(&json!({"providers":{"openkodo":def}}));
+    database(&f, &[("openkodo", None, Some(1), 1, key_row(KEY))]);
+    let providers = f.providers();
+    assert_eq!(providers.len(), 1);
+    assert!(providers[0].target().is_some());
+}
+
+fn status_cache(f: &Fixture) -> (Provider, PathBuf) {
+    f.config(&json!({"providers":{"openkodo":definition("https://api.openkodo.ai/v1", KEY)}}));
+    let p = f.providers().remove(0);
+    let state = f.0.join("state");
+    private_directory(&state, true).unwrap();
+    (p, state)
+}
+
+#[test]
+fn a_missing_key_a_rejected_key_and_a_failed_fetch_are_specific_states() {
+    let f = Fixture::new();
+    // No key and an unsupported setup are told apart.
+    let mut def = definition("https://api.openkodo.ai/v1", KEY);
+    def["settings"].as_object_mut().unwrap().remove("apiKey");
+    f.config(&json!({"providers":{"openkodo":def.clone()}}));
+    let p = f.providers().remove(0);
+    assert_eq!(p.status(&f.0, AT), Some("sign_in_needed"));
+    assert_eq!(p.usage_record(&f.0, AT)["status"], "sign_in_needed");
+    def["headers"] = json!({"x":"y"});
+    f.config(&json!({"providers":{"openkodo":def}}));
+    assert_eq!(f.providers().remove(0).status(&f.0, AT), Some("config_unsupported"));
+
+    let (p, state) = status_cache(&f);
+    assert_eq!(p.status(&state, AT), None, "before any attempt nothing is claimed");
+    let t = p.target().unwrap();
+    refresh_with(&state, t, || Some(AT), || Observed::SignIn).unwrap();
+    assert_eq!(p.status(&state, AT + 1.0), Some("sign_in_needed"));
+    refresh_with(&state, t, || Some(AT + 100.0), || Observed::Failed).unwrap();
+    assert_eq!(p.status(&state, AT + 101.0), Some("provider_error"));
+    refresh_with(&state, t, || Some(AT + 200.0), || Observed::Windows(json!({"api_version":1}))).unwrap();
+    assert_eq!(p.status(&state, AT + 201.0), Some("provider_error"));
+    // A usable response clears the state and reports windows.
+    refresh_with(&state, t, || Some(AT + 300.0), || Observed::Windows(response(5.0))).unwrap();
+    assert_eq!(p.status(&state, AT + 301.0), None);
+    assert!(p.usage_record(&state, AT + 301.0)["windows"].as_array().is_some_and(|w| w.len() == 3));
+    // A stopped refresh records nothing.
+    refresh_with(&state, t, || Some(AT + 400.0), || Observed::Aborted);
+    assert_eq!(p.status(&state, AT + 401.0), None);
+}
+
+#[tokio::test]
+async fn an_unauthorized_answer_is_a_sign_in_state_not_a_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        while r.read_line(&mut line).unwrap() > 2 {
+            line.clear();
+        }
+        s.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n").unwrap();
+    });
+    let client = client(false).unwrap();
+    let bearer = header::HeaderValue::from_static("Bearer ok_live_fixture_one");
+    let seen = fetch(&client, &format!("http://127.0.0.1:{port}/api/plugin/usage"), &bearer).await;
+    assert!(matches!(seen, Observed::SignIn));
 }
