@@ -5514,7 +5514,7 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
         "/claudeCode/options/strictMcpConfig":true,"/claudeCode/options/managedSettings/disableAllHooks":true,
         "/claudeCode/options/settings/autoMemoryEnabled":false,"/claudeCode/options/settingSources":["project"],
         "disallowed:Bash":true,"disallowed:Edit":true,"disallowed:Write":true,"disallowed:NotebookEdit":true,
-        "disallowed:Agent":true,"disallowed:Read":false,"disallowed:Grep":false,"disallowed:Glob":false,
+        "disallowed:Agent":true,"disallowed:Read":true,"disallowed:Grep":false,"disallowed:Glob":false,
         "disallowed:WebFetch":false});
     for (engine, restricted) in [
         (EngineKind::Claude, "default"),
@@ -6028,9 +6028,38 @@ async fn read_only_channels_start_restricted_in_every_access_mode() {
         );
         call(&d, "project_write", json!({"path":"src/token.rs","content":"pub fn token() {}\n","expected_sha256":"absent","request_key":"gw-source"}),
             json!({"/result/isError":false})).await;
+        // An absolute host path is the gateway's only read outside the project; it
+        // gets the table every native read gets. Inside the project: no decision.
+        // Outside: Guarded asks (no owner client here, so refused), Development
+        // and Auto allow, recorded.
+        let inside_abs = p.0.join("inside-abs.txt");
+        std::fs::write(&inside_abs, "inside\n").unwrap();
+        call(&d, "project_read", json!({"path":inside_abs}), json!({"/result/isError":false})).await;
+        let outside_dir = std::env::temp_dir().join(format!("cortex-host-read-{access}-{}", std::process::id()));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("outside.txt");
+        std::fs::write(&outside_file, "outside\n").unwrap();
+        call(&d, "project_read", json!({"path":outside_file}),
+            if access == "guarded" { refused.clone() } else { json!({"/result/isError":false}) }).await;
+        std::fs::remove_dir_all(&outside_dir).unwrap();
+        let host_reads: Vec<(String, bool, String)> = s.read(|db| {
+            let mut q = db.prepare("SELECT json_extract(payload_json,'$.rule'),json_extract(payload_json,'$.allowed'),json_extract(payload_json,'$.decider')
+                FROM runtime_events WHERE type='NATIVE_PROTECTED_PATH_DECIDED' AND json_extract(payload_json,'$.path') LIKE '/%' ORDER BY id")?;
+            let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }).unwrap();
+        assert_eq!(
+            host_reads,
+            vec![match access {
+                "guarded" => ("outside_read".to_owned(), false, "no_owner_client".to_owned()),
+                "development" => ("outside_read".to_owned(), true, "mode:development".to_owned()),
+                _ => ("auto_outside_read".to_owned(), true, "mode:auto".to_owned()),
+            }],
+            "{access}"
+        );
         let decided: Vec<(String, bool, String)> = s.read(|db| {
             let mut q = db.prepare("SELECT json_extract(payload_json,'$.rule'),json_extract(payload_json,'$.allowed'),json_extract(payload_json,'$.decider')
-                FROM runtime_events WHERE type='NATIVE_PROTECTED_PATH_DECIDED' ORDER BY id")?;
+                FROM runtime_events WHERE type='NATIVE_PROTECTED_PATH_DECIDED' AND json_extract(payload_json,'$.path') NOT LIKE '/%' ORDER BY id")?;
             let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }).unwrap();

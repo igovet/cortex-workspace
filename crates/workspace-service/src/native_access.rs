@@ -1010,6 +1010,128 @@ pub(super) async fn admit_protected(
     }
 }
 
+/// A gateway `project_read` of an absolute host path (the only way the gateway
+/// reads outside the project), decided by the runtime with the same table every
+/// native read gets (`cortex_engine::permission::classify`): inside the project
+/// allowed, outside the project and credential or private state asked in Guarded
+/// (Development allows outside ordinary reads), Auto allows, and every decision is
+/// one `NATIVE_PROTECTED_PATH_DECIDED` event. A batched read never waits for an
+/// owner: it is refused unless the table allows it. `Ok(())` admits exactly this call.
+pub(super) async fn admit_host_read(
+    executor: Arc<StoreExecutor>,
+    credential: Credential,
+    root: PathBuf,
+    permissions: Option<Arc<dyn ClientPermissions>>,
+    name: &str,
+    args: &Value,
+    batched: bool,
+) -> CoreResult<()> {
+    use cortex_engine::permission::{self, Action};
+    let path = args["path"]
+        .as_str()
+        .ok_or(CoreError::Refused("invalid_arguments"))?
+        .to_owned();
+    let key = match args["request_key"].as_str() {
+        Some(key) => format!("hostread:{key}"),
+        None => format!(
+            "hostread:{}",
+            digest(&serde_json::to_vec(&json!([name, args]))?)
+        ),
+    };
+    let c = credential.clone();
+    let (mode, incoming, who, ru, read_only, consultant) = recv(executor.write(move |db| {
+        let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+        let sessions = db.prepare("SELECT session_id FROM acp_host_sessions WHERE task_id=? AND json_extract(client_info,'$.name')='cortex-rust-acp'")?
+            .query_map([&i.task], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        if sessions.len() > 1 {
+            return Err(CoreError::Refused("incoming_session_binding_conflict"));
+        }
+        let ru = lifecycle::domain::task_language_tx(db, &i.task)? == "ru";
+        Ok((access::current(db, &i.task)?, sessions.into_iter().next(),
+            i.profile.clone().unwrap_or_else(|| i.role.clone()), ru,
+            crate::native_engine_policy::read_only(&i),
+            matches!(i.profile.as_deref(), Some("worker-senior-consultant" | "senior-consultant"))))
+    })?).await?;
+    let request = json!({"toolCall":{"toolCallId":key,"title":name,
+        "kind":"read","locations":[{"path":path}],"rawInput":{"path":path}},
+        "options":permission::one_shot_options(ru)});
+    let class = |p: &Path| crate::native_engine_policy::path_class(&root, p);
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute());
+    let verdict = permission::classify(
+        &request,
+        &permission::Facts {
+            access: &mode,
+            read_only,
+            consultant,
+            root: &root,
+            home: home.as_deref(),
+            mcp_servers: &[],
+            class: &class,
+        },
+    );
+    use crate::native_owner_decisions::Owner;
+    let (allowed, decider) = match verdict.action {
+        Action::Allow => (true, format!("mode:{mode}")),
+        Action::Refuse => (false, "runtime".to_owned()),
+        Action::Ask { .. } if batched => (false, "batched".to_owned()),
+        Action::Ask { .. } => {
+            let card = permission::owner_card(&request, &who, verdict.rule, ru);
+            let details =
+                crate::native_owner_decisions::details(&request, &who, verdict.rule, &mode, false);
+            match crate::native_owner_decisions::ask_bounded(
+                &executor,
+                &credential,
+                permissions,
+                incoming,
+                &key,
+                &card,
+                details,
+                cortex_engine::broker::command_cancellation(),
+            )
+            .await
+            {
+                Ok(Owner::Allowed) => (true, "owner".to_owned()),
+                Ok(Owner::Denied) => (false, "owner".to_owned()),
+                Ok(Owner::Withdrawn(reason)) => (false, format!("withdrawn:{reason}")),
+                Ok(Owner::Unavailable) => (false, "no_owner_client".to_owned()),
+                Err(e) => (false, format!("error:{}", e.code())),
+            }
+        }
+    };
+    let rule = verdict.rule;
+    // An ordinary read inside the project is the everyday case and is not recorded.
+    let plain = allowed && matches!(rule, "native_read" | "auto");
+    let c = credential;
+    let operation = name.to_owned();
+    let expected = mode.clone();
+    recv(executor.write(move |db| {
+        let i = channels::authenticate(db, &c.channel_id, c.secret(), true)?;
+        if allowed && access::current(db, &i.task)? != expected {
+            return Err(CoreError::Refused("access_mode_changed"));
+        }
+        if plain {
+            return Ok(());
+        }
+        lifecycle::event_tx(
+            db,
+            &i.task,
+            "NATIVE_PROTECTED_PATH_DECIDED",
+            json!({
+            "channel_id": c.channel_id, "operation": operation, "path": path,
+            "mode": expected, "allowed": allowed, "rule": rule, "decider": decider}),
+        )?;
+        Ok(())
+    })?)
+    .await?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(CoreError::Refused("protected_path_not_confirmed"))
+    }
+}
+
 #[cfg(test)]
 mod deferred_reply_tests {
     use super::*;

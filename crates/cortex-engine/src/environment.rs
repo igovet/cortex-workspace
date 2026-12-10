@@ -72,6 +72,21 @@ pub fn codex_thread_config() -> String {
 }
 /// The one agent a Cortex OpenCode process runs as (OpenCode's `mode` option).
 pub const OPENCODE_AGENT: &str = "cortex";
+/// OpenCode tools a Cortex session is never offered. `read`, `edit`, `write`,
+/// `patch` and `shell` have Cortex replacements the gateway checks and records
+/// (`project_read`, `project_write`/`project_edit`, `command_run`); `patch` is
+/// not offered by OpenCode 2.4.5 and is denied so a later version cannot add it.
+pub const OPENCODE_DENIED_TOOLS: &[&str] = &[
+    "read",
+    "edit",
+    "write",
+    "patch",
+    "shell",
+    "task",
+    "question",
+    "skill",
+    "opencode_*",
+];
 /// The configuration every Cortex-launched OpenCode process runs with, passed in
 /// `OPENCODE_CONFIG_CONTENT` (it layers over the owner's own configuration, which
 /// keeps defining their providers and logins).
@@ -81,10 +96,12 @@ pub const OPENCODE_AGENT: &str = "cortex";
 ///   offers only `cortex`. Without it OpenCode offers `build` and `plan`, the
 ///   runtime's mode check refuses the start (`restricted_mode_unavailable`) and
 ///   every coordinator or worker launch fails before its first turn.
-/// - Permissions are deny-by-default and mirror what a Claude or Codex session has:
-///   the native `read`, `glob`, `grep`, `edit`, `write`, `webfetch` and
-///   `websearch` tools and an `external_directory` access ask
-///   (`session/request_permission`, answered by the runtime's path-aware
+/// - Permissions are deny-by-default. File reads and writes and commands go through
+///   Cortex like every engine: the native `read`, `edit`, `write`, `patch` and
+///   `shell` tools are not offered (`project_read`, `project_write`,
+///   `project_edit`, `command_run`). The native `glob`, `grep`, `webfetch` and
+///   `websearch` tools (no Cortex equivalent) and an `external_directory` access
+///   ask (`session/request_permission`, answered by the runtime's path-aware
 ///   classifier exactly as for the other engines); `execute` (Code Mode, the only
 ///   way to reach MCP tools) is available; every MCP tool of the `cortex` gateway
 ///   and of the attached external servers is allowed because the gateway re-checks
@@ -109,21 +126,12 @@ pub const OPENCODE_MCP_SERVERS: &str = "CORTEX_OPENCODE_MCP_SERVERS";
 pub fn opencode_config_for(servers: &[String]) -> String {
     let mut permission = serde_json::Map::new();
     permission.insert("*".into(), "deny".into());
-    for ask in [
-        "read",
-        "glob",
-        "grep",
-        "edit",
-        "write",
-        "webfetch",
-        "websearch",
-        "external_directory",
-    ] {
+    for ask in ["glob", "grep", "webfetch", "websearch", "external_directory"] {
         permission.insert(ask.into(), "ask".into());
     }
     permission.insert("execute".into(), "allow".into());
-    for deny in ["shell", "task", "question", "skill", "opencode_*"] {
-        permission.insert(deny.into(), "deny".into());
+    for deny in OPENCODE_DENIED_TOOLS {
+        permission.insert((*deny).into(), "deny".into());
     }
     permission.insert("cortex_*".into(), "allow".into());
     for server in servers {
@@ -406,8 +414,13 @@ mod launch_diagnostics {
         assert_eq!(config["permission"]["shell"], "deny");
         assert_eq!(config["permission"]["cortex_*"], "allow");
         assert_eq!(config["permission"]["execute"], "allow");
-        for tool in ["read", "glob", "grep", "edit", "write", "webfetch", "external_directory"] {
+        // Reads, writes and commands go through Cortex; only tools without a
+        // Cortex equivalent stay (and ask).
+        for tool in ["glob", "grep", "webfetch", "websearch", "external_directory"] {
             assert_eq!(config["permission"][tool], "ask", "{tool}");
+        }
+        for tool in ["read", "edit", "write", "patch", "shell"] {
+            assert_eq!(config["permission"][tool], "deny", "{tool}");
         }
         assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
         assert_eq!(env["OPENCODE_DISABLE_AUTOUPDATE"], "1");

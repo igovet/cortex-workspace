@@ -3505,7 +3505,9 @@ Codex's `shell_tool` and `view_image` features off, with subagents, plugins, hoo
 and apps, and verifies that with `codex features list` before App Server starts;
 codex-acp's thread config carries the same switches. Codex then runs commands and
 reads images only through Cortex tools, and has no native read tool. Native
-`apply_patch` stays on (Codex has no supported switch for it). A read-only channel
+`apply_patch` stays on (Codex CLI 0.172.0 has no supported switch for it: no feature
+flag or tool key; only a replacement model catalogue removes it, and that replaces the
+whole model list). A read-only channel
 runs in codex-acp's `read-only` mode (read-only sandbox, approval on request), so
 every `apply_patch` asks and is refused. A writing worker runs in the Cortex
 worker permission profile `permission-profile:cortex-workspace` in every access
@@ -3540,9 +3542,11 @@ broker receipts. Details: [Codex shell tool inventory and
 `unified_exec`](docs/features/codex-engine/index.md#codex-shell-tool-inventory-and-unified_exec).
 
 **OpenCode** sessions run in the `cortex` mode with deny-by-default permissions:
-no native shell, `cortex_*` gateway and attached external MCP tools allowed (each
-call re-checked by its gateway or relay), and the native file, search and web
-tools asking the same table below as Claude and Codex (see [OpenCode
+no native shell, read, edit, write or patch (files and commands go through
+`project_read`, `project_write`/`project_edit` and `command_run`), `cortex_*`
+gateway and attached external MCP tools allowed (each call re-checked by its
+gateway or relay), and the native search and web tools (no Cortex equivalent)
+asking the same table below as Claude and Codex (see [OpenCode
 parity](docs/features/permissions-and-containment/index.md#opencode-parity) and
 [OpenCode](#opencode-optional-engine)).
 
@@ -3718,7 +3722,7 @@ no runtime decision and no receipt:
 
 | Cell | Claude (`default`) | Codex (worker profile) | Codex (`workspace-write`, fallback) | Codex (`read-only`) |
 | --- | --- | --- | --- | --- |
-| Read/search inside the project | reads can run without asking. The broker refuses declared native skill discovery | no native read tool | no native read tool | no native read tool |
+| Read/search inside the project | searches can run without asking (a managed task session has no native `Read`; it reads through `project_read`). The broker refuses declared native skill discovery | no native read tool | no native read tool | no native read tool |
 | Read/search outside the project | asks. The broker refuses declared native skill discovery | no native read tool | no native read tool | no native read tool |
 | Credential read inside the project | asks through the `ask` rules | no native read tool | no native read tool | no native read tool |
 | Cortex private state read inside the project | asks through the four `Read` rules or via classification of a declared private search target | no native read tool | no native read tool | no native read tool |
@@ -4110,7 +4114,8 @@ names are exempt from the credential-name filter; a device node grants hardware
 access, never file writes. Every command shares the host network. Host reads are never a blocker for a linked-worktree task: the read-only worktree profile also
 reads the main checkout (its `.cortex` and `.cortex-dev` stores hidden), `project_read`
 accepts an absolute host path for every role (plain read-only paging, no write coverage, live store files
-refused), and a writing worker's `outside_command` runs as in the main checkout under the same mode
+refused; the runtime decides it by the native read table: outside the project and credential or private paths
+ask the owner in Guarded, Development allows an ordinary outside read, Auto allows, each recorded), and a writing worker's `outside_command` runs as in the main checkout under the same mode
 consent; only `outside_write` and privilege escalation are refused for a linked checkout. File-write rules are
 unchanged: read-only views stay read-only for files. The sparse views do not
 mount the Docker socket.

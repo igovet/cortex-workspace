@@ -1368,7 +1368,11 @@ mod command_card_tests {
     }
 
     /// The same operation from Claude, Codex and OpenCode gets the same decision in
-    /// every access mode, for a writing and a read-only channel.
+    /// every access mode, for a writing and a read-only channel. Claude and OpenCode
+    /// are not offered native reads, edits, writes or shells (their launch
+    /// configuration denies them; Codex's `apply_patch` is the engine's own write
+    /// tool), so a request of that shape is a defence in depth: it must still get
+    /// the decision every engine gets.
     #[test]
     fn the_same_operation_gets_the_same_decision_from_every_engine() {
         let base = std::env::temp_dir().join(format!("permission-parity-{}", std::process::id()));
