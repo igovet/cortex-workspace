@@ -68,9 +68,11 @@ const GOALS: [Goal; 3] = [
         strategy: Strategy::Fast,
         complexity: "normal",
         brief: "Spend as little as the plans allow. Prefer capacity that is already paid for (plans with unused \
-                headroom, unlimited providers) over metered or pay-per-use routes, use the lighter models for \
-                routine roles and keep effort moderate. Quality must stay above average: never put a model that \
-                is weak for its role in charge of coordination, review or verification to save money.",
+                headroom, unlimited providers) over metered or pay-per-use routes, favour the lighter and cheaper \
+                models for routine roles and keep effort moderate. Every selected model is still engaged: a heavy \
+                model gets the tiers and preferred work where it earns its cost (coordination, planning, review, \
+                hard debugging) and few or none of the routine ones. Quality must stay above average: never put a \
+                model that is weak for its role in charge of coordination, review or verification to save money.",
     },
     Goal {
         id: "balanced",
@@ -79,7 +81,8 @@ const GOALS: [Goal; 3] = [
         complexity: "normal",
         brief: "Balance quality and spend. Give each role the model its work needs and no more: strong models \
                 for coordination, planning and review, standard models for most implementation, light models for \
-                small jobs. Spread load across the connected accounts so no plan is exhausted early.",
+                small jobs. Engage every selected model with the tiers and preferred work that fit it, and spread \
+                load across the connected accounts so no plan is exhausted early.",
     },
     Goal {
         id: "quality",
@@ -87,8 +90,9 @@ const GOALS: [Goal; 3] = [
         strategy: Strategy::Quality,
         complexity: "high",
         brief: "Quality first, spend does not matter. Use the strongest available models and the highest sensible \
-                efforts for coordination, planning, implementation and review; keep lighter models only for \
-                trivial jobs. Still respect each plan's hard limits so work is not blocked.",
+                efforts for coordination, planning and review; every other selected model is still engaged, for \
+                implementation, testing and routine work, so the strong ones are not the only ones used. Still \
+                respect each plan's hard limits so work is not blocked.",
     },
 ];
 fn goal(id: &str) -> Option<&'static Goal> {
@@ -104,7 +108,7 @@ fn chat_path(state: &Path) -> PathBuf {
     folder(state).join("chat.json")
 }
 fn empty_chat() -> Value {
-    json!({"strategy":null,"target":{"kind":"active"},"entries":[],"revisions":[]})
+    json!({"strategy":null,"models":null,"target":{"kind":"active"},"entries":[],"revisions":[]})
 }
 /// The replies being written, by entry id, with the state folder of the chat they belong to.
 fn running() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<String, PathBuf>> {
@@ -179,7 +183,7 @@ fn chat_view(chat: &Value) -> Value {
             r
         })
         .collect();
-    json!({"strategy":chat["strategy"],"target":chat["target"],"entries":chat["entries"],
+    json!({"strategy":chat["strategy"],"models":chat["models"],"target":chat["target"],"entries":chat["entries"],
         "revisions":revisions,
         "goals":GOALS.iter().map(|g| json!({"id":g.id,"label":g.label})).collect::<Vec<_>>()})
 }
@@ -459,6 +463,235 @@ fn usable_models(
     (out, none)
 }
 
+// ------------------------------------------------- the owner's selection
+
+/// One model of the owner's selection, as `(engine, model id)`.
+type Pair = (String, String);
+const ENGINE_IDS: [&str; 3] = ["claude-agent-acp", "codex-acp", "opencode"];
+
+fn pairs_json(pairs: &[Pair]) -> Value {
+    json!(pairs
+        .iter()
+        .map(|(e, m)| json!({"engine":e,"id":m}))
+        .collect::<Vec<_>>())
+}
+/// Every switched-on model, in a stable order.
+fn all_switched_on(view: &Value) -> Vec<Pair> {
+    enabled_models(view)
+        .into_iter()
+        .flat_map(|(e, ms)| ms.into_iter().map(move |m| (e.clone(), m)))
+        .collect()
+}
+/// The `models` parameter: `[{engine, id}]` of switched-on models. `None` when absent.
+fn selection_param(view: &Value, p: &Value) -> Result<Option<Vec<Pair>>> {
+    if p["models"].is_null() {
+        return Ok(None);
+    }
+    let list = p["models"]
+        .as_array()
+        .filter(|a| a.len() <= 1000)
+        .ok_or_else(|| {
+            refuse(
+                "invalid_models",
+                "models must be a list of {engine, id} of switched-on models.",
+            )
+        })?;
+    let on = enabled_models(view);
+    let mut out = BTreeSet::new();
+    let mut off = Vec::new();
+    for item in list {
+        let (Some(engine), Some(id)) = (item["engine"].as_str(), item["id"].as_str()) else {
+            return Err(refuse(
+                "invalid_models",
+                "Each selected model names its engine and its id.",
+            ));
+        };
+        if !ENGINE_IDS.contains(&engine) {
+            return Err(refuse(
+                "invalid_models",
+                format!("'{engine}' is not an engine of this machine."),
+            ));
+        }
+        if !on.get(engine).is_some_and(|a| a.contains(id)) {
+            off.push(format!("{engine}/{id}"));
+        }
+        out.insert((engine.to_owned(), id.to_owned()));
+    }
+    if !off.is_empty() {
+        return Err(refuse(
+            "model_not_switched_on",
+            format!("These models are not switched on under Settings, Orchestration, Models, so they cannot be selected: {}.", off.join(", ")),
+        ));
+    }
+    if out.is_empty() {
+        return Err(refuse(
+            "invalid_models",
+            "Select at least one switched-on model for the configuration to use.",
+        ));
+    }
+    Ok(Some(out.into_iter().collect()))
+}
+/// The selection a reply runs on: the one sent, else the chat's remembered one (minus models switched off since),
+/// else every switched-on model.
+fn effective_selection(view: &Value, chat: &Value, p: &Value) -> Result<Vec<Pair>> {
+    if let Some(sent) = selection_param(view, p)? {
+        return Ok(sent);
+    }
+    let on = enabled_models(view);
+    let remembered: Vec<Pair> = chat["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| Some((m["engine"].as_str()?.to_owned(), m["id"].as_str()?.to_owned())))
+        .filter(|(e, m)| on.get(e).is_some_and(|a| a.contains(m)))
+        .collect();
+    let chosen = if remembered.is_empty() {
+        all_switched_on(view)
+    } else {
+        remembered
+    };
+    // With nothing switched on the selection is empty: the assistant says so and engages nothing.
+    Ok(chosen)
+}
+
+/// The runtime coverage rule for a proposed routing value, with the owner's selection `selected`.
+/// Every selected model must be automatic with at least one tier, on an engine that automatic routing
+/// uses and no deny entry refuses; no unselected switched-on model may be engaged (automatic, coordinator or pin).
+/// What is left behind for the models outside automatic routing is normalized (preferred work, tiers and the
+/// efforts that depend on them are cleared) so the saved file has no problem the page would flag.
+/// Returns the normalized value and what was cleared.
+fn selection_rule(
+    view: &Value,
+    selected: &[Pair],
+    value: &Value,
+) -> std::result::Result<(Value, Vec<String>), Denied> {
+    let on = enabled_models(view);
+    let chosen: BTreeSet<&Pair> = selected.iter().collect();
+    let auto_of = |v: &Value, engine: &str| -> BTreeSet<String> {
+        v["engines"][engine]["auto"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    // 1. Nothing the owner left out may be engaged.
+    let mut engaged = Vec::new();
+    let mut check = |engine: &str, model: &str, place: &str| {
+        let pair = (engine.to_owned(), model.to_owned());
+        if on.get(engine).is_some_and(|a| a.contains(model)) && !chosen.contains(&pair) {
+            engaged.push(format!("{engine}/{model} (in {place})"));
+        }
+    };
+    for engine in ENGINE_IDS {
+        for m in auto_of(value, engine) {
+            check(engine, &m, "the auto list");
+        }
+    }
+    for (role, p) in value["pins"].as_object().into_iter().flatten() {
+        if let (Some(e), Some(m)) = (p["engine"].as_str(), p["model"].as_str()) {
+            check(e, m, &format!("the {role} pin"));
+        }
+    }
+    for c in value["coordinatorModels"].as_array().into_iter().flatten() {
+        if let (Some(e), Some(m)) = (c["engine"].as_str(), c["model"].as_str()) {
+            check(e, m, "the coordinator models");
+        }
+    }
+    engaged.sort();
+    engaged.dedup();
+    if !engaged.is_empty() {
+        return Err(denied(
+            "unselected_model_engaged",
+            format!("The owner did not select these models for orchestration, so they must stay out of automatic routing, the coordinator models and the pins: {}. Remove them; the runtime clears their preferred work and tiers.", engaged.join(", ")),
+        ));
+    }
+    // 2. Every selected model is engaged.
+    let providers: Option<BTreeSet<&str>> = value["providers"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect());
+    let deny: Vec<&str> = value["deny"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let mut missing = Vec::new();
+    for (engine, id) in selected {
+        let mut why = Vec::new();
+        if !auto_of(value, engine).contains(id) {
+            why.push(format!("models.{engine}.auto must list it"));
+        }
+        let tiers = &value["engines"][engine]["tiers"][id.as_str()];
+        if !(tiers.is_string() || tiers.as_array().is_some_and(|a| !a.is_empty())) {
+            why.push(format!("models.{engine}.tiers.{id} needs at least one tier"));
+        }
+        if providers.as_ref().is_some_and(|p| !p.contains(engine.as_str())) {
+            why.push(format!("providers must include {engine}"));
+        }
+        if let Some(token) = deny
+            .iter()
+            .find(|t| **t == id || **t == format!("{engine}/{id}") || **t == format!("{engine}/*"))
+        {
+            why.push(format!("the deny entry '{token}' refuses it"));
+        }
+        if !why.is_empty() {
+            missing.push(format!("{engine}/{id} ({})", why.join("; ")));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(denied(
+            "selected_models_not_engaged",
+            format!("The owner selected these models for orchestration, so each must be automatic with at least one tier (and preferred work that fits it): {}.", missing.join("; ")),
+        ));
+    }
+    // 3. Normalize what the models outside automatic routing carry.
+    let mut out = value.clone();
+    let mut cleared = Vec::new();
+    for engine in ENGINE_IDS {
+        let auto = auto_of(value, engine);
+        let names: BTreeSet<String> = ["tiers", "policy"]
+            .iter()
+            .flat_map(|k| {
+                value["engines"][engine][*k]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(m, _)| m.clone())
+            })
+            .collect();
+        for model in names.into_iter().filter(|m| !auto.contains(m)) {
+            let mut did = Vec::new();
+            if let Some(t) = out["engines"][engine]["tiers"].as_object_mut() {
+                if t.remove(&model).is_some() {
+                    did.push("tiers");
+                }
+            }
+            if let Some(policy) = out["engines"][engine]["policy"][model.as_str()].as_object_mut() {
+                for (key, word) in [
+                    ("preferredFor", "preferred work"),
+                    ("preferredWhen", "preferred-when condition"),
+                    ("tierEfforts", "tier efforts"),
+                ] {
+                    if policy.remove(key).is_some_and(|v| !v.is_null()) {
+                        did.push(word);
+                    }
+                }
+                if policy.is_empty() {
+                    if let Some(all) = out["engines"][engine]["policy"].as_object_mut() {
+                        all.remove(&model);
+                    }
+                }
+            }
+            if !did.is_empty() {
+                cleared.push(format!("{engine}/{model}: cleared {}", did.join(", ")));
+            }
+        }
+    }
+    Ok((out, cleared))
+}
+
 /// Every model a proposed surface value names, as `engine/model`, with where it is named.
 /// Tier and policy entries count only when they are new or changed.
 fn named_models(surface: &str, value: &Value, current: &Value) -> Vec<(String, String, String)> {
@@ -663,6 +896,8 @@ pub(super) struct Toolbox {
     entry: String,
     target: Value,
     goal: &'static str,
+    /// The owner's selected models; `None` only for undo, which proposes nothing.
+    selected: Option<Vec<Pair>>,
 }
 impl Toolbox {
     fn view(&self) -> std::result::Result<Value, Denied> {
@@ -695,20 +930,25 @@ impl Toolbox {
         Ok(
             json!({"surfaces":Self::surface_values(&view),"revisions":Self::revisions(&view),
             "activeProfile":view["config"]["active"],"profiles":profiles,
-            "target":self.target,"goal":self.goal}),
+            "target":self.target,"goal":self.goal,
+            "selectedModels":self.selected.as_deref().map(pairs_json)}),
         )
     }
     fn read_models(&self, args: &Value) -> std::result::Result<Value, Denied> {
         let view = self.view()?;
         let only = args["engine"].as_str();
-        let (catalogue, none) = usable_models(
-            &view["config"]["catalogue"],
-            &enabled_models(&view),
-            only,
-        );
+        // Only the owner's selection is listed: it is the set to configure, and the only one that may be engaged.
+        let mut on = enabled_models(&view);
+        if let Some(selected) = &self.selected {
+            for (engine, models) in on.iter_mut() {
+                models.retain(|m| selected.contains(&(engine.clone(), m.clone())));
+            }
+        }
+        let (catalogue, none) = usable_models(&view["config"]["catalogue"], &on, only);
         Ok(json!({"engines":catalogue,
             "enginesWithoutUsableModels":none,
-            "note":"Only the models the owner switched on under Settings, Orchestration, Models are listed, and only these may be used. The assistant cannot switch models on or off.",
+            "selectedModels":self.selected.as_deref().map(pairs_json),
+            "note":"Only the models the owner selected for this configuration (all switched on under Settings, Orchestration, Models) are listed. Every one of them must end up automatic with at least one tier and preferred work that fits it; no other model may be engaged. The assistant cannot switch models on or off.",
             "availabilityProviders":view["config"]["modelAvailability"]["providers"],
             "coordinatorModels":view["config"]["surfaces"]["routing"]["coordinatorModels"]}))
     }
@@ -722,6 +962,18 @@ impl Toolbox {
         }))
     }
 
+    /// The routing value that would be saved: the proposal with the models outside the owner's
+    /// selection normalized, after the coverage rule held. Without a selection, the proposal itself.
+    fn routing_candidate(
+        &self,
+        view: &Value,
+        value: &Value,
+    ) -> std::result::Result<(Value, Vec<String>), Denied> {
+        match &self.selected {
+            Some(selected) => selection_rule(view, selected, value),
+            None => Ok((value.clone(), Vec::new())),
+        }
+    }
     /// One surface against the rules its save applies. `full` checks are the save's own
     /// preparation (nothing written); the others are the structural part of it.
     fn check(&self, view: &Value, surface: &str, value: &Value) -> Value {
@@ -743,6 +995,7 @@ impl Toolbox {
             }
             match surface {
                 "routing" => {
+                    let value = &self.routing_candidate(view, value)?.0;
                     let token = view["tokens"]["routing"].clone();
                     let params = json!({"surface":"routing","value":value,"tokens":{"routing":token}});
                     super::project_config_save::user_routing::PreparedUserRouting::prepare(
@@ -893,6 +1146,13 @@ impl Toolbox {
                 ),
             ));
         }
+        let mut proposal = proposal.clone();
+        let mut normalized = Vec::new();
+        if let Some(routing) = proposal.get("routing").cloned() {
+            let (value, cleared) = self.routing_candidate(&view, &routing)?;
+            proposal.insert("routing".into(), value);
+            normalized = cleared;
+        }
         let current = Self::surface_values(&view);
         let revisions = Self::revisions(&view);
         let stale: Vec<&str> = proposal
@@ -964,7 +1224,7 @@ impl Toolbox {
         .map_err(from_refusal)?;
         Ok(
             json!({"changed":true,"revision":id,"surfaces":ordered,"diff":rows,
-            "truncated":truncated,"profile":profile}),
+            "truncated":truncated,"profile":profile,"normalized":normalized}),
         )
     }
 
@@ -1131,9 +1391,17 @@ fn system(goal: &Goal) -> String {
          and each connected account's plan and usage), then validate_configuration, then apply_configuration. \
          Base every choice on what the tools return, never on assumed plans or models; a model or effort the \
          catalogue does not list cannot be used. Use only the models the owner switched on under Settings, \
-         Orchestration, Models: read_models lists exactly those. You can never switch a model on or off, nor \
+         Orchestration, Models, and of those only the ones the owner selected for this configuration: read_models lists \
+         exactly the selected ones and the owner message names them. You can never switch a model on or off, nor \
          change any engine's enabled list, and any tier, coordinator, pin, auto list, auxiliary model, default \
-         or availability rule naming another model is refused. An engine with no model switched on stays unused. Apply a complete, coherent configuration: which models may do \
+         or availability rule naming another model is refused. Coverage is enforced by the runtime: in the routing \
+         you propose, every selected model must be Automatic (listed in its engine's auto list) with at least one \
+         tier and the preferred work that fits it, on an engine that automatic routing uses and no deny entry \
+         refuses; no model the owner did not select may be automatic, a coordinator model or pinned, and a \
+         proposal that leaves a selected model out or engages an unselected one is refused with the models named. \
+         Give each selected model a sensible tier, effort range and preferred work for the goal; the runtime \
+         clears the leftover preferred work, tiers and efforts of the models outside automatic routing itself. \
+         An engine with no selected model stays unused. Apply a complete, coherent configuration: which models may do \
          which kind of work, which models may coordinate and at which efforts, availability and limits that match \
          each plan, the auxiliary models and the defaults. Change only what the goal or the owner's message calls \
          for, keep every setting you were not asked about, and never touch accounts, credentials or MCP servers \
@@ -1148,8 +1416,12 @@ fn system(goal: &Goal) -> String {
         brief = goal.brief,
     )
 }
-fn prompt(earlier: &[Value], message: &str) -> String {
+fn prompt(earlier: &[Value], message: &str, selected: &[Pair]) -> String {
     let mut out = String::new();
+    out.push_str(&format!(
+        "<selected_models>\n{}\n</selected_models>\n\n",
+        pairs_json(selected)
+    ));
     let past: Vec<String> = earlier
         .iter()
         .filter(|e| e["state"] == "done")
@@ -1203,7 +1475,14 @@ fn finish(state: &Path, id: &str, outcome: std::result::Result<String, &'static 
         }
     });
 }
-fn job(config: crate::Config, id: String, goal: &'static Goal, message: String, chosen: Chosen) {
+fn job(
+    config: crate::Config,
+    id: String,
+    goal: &'static Goal,
+    message: String,
+    selected: Vec<Pair>,
+    chosen: Chosen,
+) {
     let state = config.state_dir.clone();
     let started = std::time::Instant::now();
     let chat = read_chat(&state).unwrap_or_else(|_| empty_chat());
@@ -1219,10 +1498,11 @@ fn job(config: crate::Config, id: String, goal: &'static Goal, message: String, 
         entry: id.clone(),
         target: chat["target"].clone(),
         goal: goal.id,
+        selected: Some(selected.clone()),
     };
     let outcome = (chosen.run)(
         &system(goal),
-        &prompt(&earlier, &message),
+        &prompt(&earlier, &message, &selected),
         Arc::new(Channel_(toolbox)),
         RUN_BUDGET,
     );
@@ -1238,7 +1518,12 @@ fn job(config: crate::Config, id: String, goal: &'static Goal, message: String, 
     finish(&state, &id, outcome);
 }
 
-fn begin(config: &crate::Config, goal: &'static Goal, message: &str) -> Result<Value> {
+fn begin(
+    config: &crate::Config,
+    goal: &'static Goal,
+    message: &str,
+    selected: Vec<Pair>,
+) -> Result<Value> {
     let state = &config.state_dir;
     let chosen = choose(config, goal).map_err(|reason| {
         short_text::log(
@@ -1264,15 +1549,17 @@ fn begin(config: &crate::Config, goal: &'static Goal, message: &str) -> Result<V
         live.insert(id.clone(), state.to_owned());
     }
     let entry = json!({"id":id,"question":message,"at":now_ms(),"state":"running",
-        "strategy":goal.id,"route":chosen.route});
+        "strategy":goal.id,"route":chosen.route,"models":pairs_json(&selected)});
     if let Err(error) = change(state, |chat| {
         chat["strategy"] = json!(goal.id);
+        chat["models"] = pairs_json(&selected);
         chat["entries"].as_array_mut().unwrap().push(entry.clone());
     }) {
         running().remove(&id);
         return Err(error);
     }
     let (job_config, job_id, job_message) = (config.clone(), id.clone(), message.to_owned());
+    let job_selected = selected;
     let spawned = std::thread::Builder::new()
         .name("settings-assistant".into())
         .spawn(move || {
@@ -1285,7 +1572,14 @@ fn begin(config: &crate::Config, goal: &'static Goal, message: &str) -> Result<V
             let _slot = Slot(job_id.clone());
             let state = job_config.state_dir.clone();
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                job(job_config, job_id.clone(), goal, job_message, chosen)
+                job(
+                    job_config,
+                    job_id.clone(),
+                    goal,
+                    job_message,
+                    job_selected,
+                    chosen,
+                )
             }));
             if done.is_err() {
                 finish(&state, &job_id, Err("failed"));
@@ -1328,6 +1622,7 @@ fn undo(config: &crate::Config, revision: &str) -> Result<Value> {
         entry: record["entry"].as_str().unwrap_or("").to_owned(),
         target: json!({"kind":"active"}),
         goal: "",
+        selected: None,
     };
     let view = toolbox
         .view()
@@ -1492,7 +1787,9 @@ pub(super) fn run(config: &crate::Config, p: &Value) -> Result<Value> {
             if let Some(target) = target {
                 change(state, |chat| chat["target"] = target)?;
             }
-            let mut reply = begin(config, goal, &message)?;
+            let view = config_read::read_passive(config)?;
+            let selected = effective_selection(&view, &read_chat(state)?, p)?;
+            let mut reply = begin(config, goal, &message, selected)?;
             reply["chat"] = chat_view(&read_chat(state)?);
             Ok(reply)
         }
