@@ -199,7 +199,7 @@ it("keeps the phone menu on Settings, Board, Inbox and Archive and opens from pa
     await settle();
     expect(button("Menu")?.getAttribute("aria-expanded")).toBe("true");
     const drawer = document.querySelector(".ws-drawer")!;
-    expect(drawer.textContent, path).toContain(title === "Settings" ? "Back to workspace" : "Search");
+    expect(title === "Settings" ? drawer.textContent : drawer.querySelector('[aria-label="Search"]')?.getAttribute("aria-label"), path).toContain(title === "Settings" ? "Back to workspace" : "Search");
     swipe(drawer, 230, 120);
     expect(document.querySelector(".ws-drawer")).toBeNull();
   }
@@ -548,7 +548,8 @@ describe("the desktop shell is unchanged by default", () => {
     expect(document.documentElement.dataset.shell).toBeUndefined();
     expect(document.querySelector("[data-shell]")).toBeNull();
     expect(document.querySelector(".ws-phonebar")).toBeNull();
-    expect(all(".kbd").map(k => k.textContent)).toEqual(expect.arrayContaining(["Ctrl+N", "Ctrl+K"]));
+    expect(all(".kbd").map(k => k.textContent)).toEqual(expect.arrayContaining(["Ctrl+N"]));
+    expect(document.querySelector('[aria-label="Search"]')?.getAttribute("data-tooltip")).toContain("Ctrl+K");
   });
 });
 

@@ -633,9 +633,10 @@ describe("phone sidebar footer", () => {
     await mount(world([]), HOME, { ...phone, openSettings });
     document.querySelector<HTMLButtonElement>('[aria-label="Menu"]')!.click();
     await settle();
-    const foot = document.querySelector<HTMLElement>('.ws-drawer .sb-foot')!;
-    expect(foot.textContent).toContain('Add project');
-    foot.querySelector<HTMLButtonElement>('[aria-label="Settings"]')!.click();
+    const drawer = document.querySelector<HTMLElement>('.ws-drawer')!;
+    const foot = drawer.querySelector<HTMLElement>('.sb-foot')!;
+    expect(drawer.querySelector('.sb-view-head [aria-label="Add project"]')).toBeTruthy();
+    drawer.querySelector<HTMLButtonElement>('.sb-head [aria-label="Settings"]')!.click();
     expect(openSettings).toHaveBeenCalledOnce();
     foot.querySelector<HTMLButtonElement>('[aria-label="Help"]')!.click();
     await settle();

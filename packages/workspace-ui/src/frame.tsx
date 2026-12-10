@@ -214,7 +214,7 @@ function ProjectRow(props: { summary: ProjectSummary; n: number; openByDefault: 
     return props.summary.views.some(v => !ids.has(`t:${v.id}`) && !(v.sprint && ids.has(`s:${v.sprint.id}`)) && unseen.task(v))
       || props.summary.sprints.some(s => !ids.has(`s:${s.id}`) && unseen.sprint(s));
   };
-  return <>
+  return <div class="proj-group">
     <div class="proj-wrap">
       <A class={`proj${cue() ? " unseen" : ""}`} to={project(props.summary.machine.id, id())} aria-current={current() ? "page" : undefined}
         onClick={() => { if (hasLive() && !open()) ws.panels.setExpanded(id(), true); }}>
@@ -235,7 +235,7 @@ function ProjectRow(props: { summary: ProjectSummary; n: number; openByDefault: 
         <Show when={props.total > 1}><A class="task-row all" to={project(props.summary.machine.id, id())}>All {props.total}</A></Show>
       </div>
     </Show>
-  </>;
+  </div>;
 }
 
 /** The mark of a change the owner has not opened yet: beside a stronger title, and said in words to a screen reader. */
@@ -341,22 +341,15 @@ function SidebarUsage() {
     <button class="sb-usage" popovertarget="m-usage" aria-label={label()}><For each={known()}>{r => <For each={r.windows}>{(w, i) => <UsageBar row={r} window={w} first={i() === 0} />}</For>}</For></button>
   </Show>;
 }
+/** The foot is one slim line: the engine limits as micro-bars (the button opens the full list) and the help control. */
 function SidebarFoot() {
   const ws = useWs();
-  const route = () => ws.router.route();
-  // The foot has no room for words: why a project cannot be added stands in a strip right above it.
-  const why = () => ws.gate("add_project");
-  return <>
-  <Show when={why()}><Strip id="sb-why" class="sb-why">{why()}</Strip></Show>
-  <div class="sb-foot">
-    <button class="btn" {...ws.needs("add_project")} aria-describedby={why() ? "sb-why" : undefined} onClick={() => ws.open({ kind: "add-project" })}><I n="plus" />Add project</button>
-    <span class="grow"></span>
-    <Show when={ws.shell.kind === "phone" && ws.shell} fallback={<>
-      <A data-tooltip="Settings · Ctrl+," class="ib" to={{ name: "settings", section: "appearance", machine: null }} aria-label="Settings" aria-current={route().name === "settings" ? "page" : undefined}><I n="settings" /></A>
-      <button data-tooltip="" class="ib" aria-label="Help and shortcuts" onClick={() => ws.openHelp()}><I n="help" /></button>
-    </>}>{phone => <><button class="ib" aria-label="Settings" onClick={() => phone().openSettings()}><I n="settings" /></button><button class="ib" aria-label="Help" onClick={() => ws.openHelp()}><I n="help" /></button></>}</Show>
-  </div>
-  </>;
+  return <div class="sb-foot">
+    <SidebarUsage />
+    <Show when={ws.shell.kind === "phone"} fallback={<button data-tooltip="Help and shortcuts" class="ib" aria-label="Help and shortcuts" onClick={() => ws.openHelp()}><I n="help" /></button>}>
+      <button class="ib" aria-label="Help" onClick={() => ws.openHelp()}><I n="help" /></button>
+    </Show>
+  </div>;
 }
 
 export function Limit(props: { row: EngineLimit }) {
@@ -379,7 +372,6 @@ function SidebarShell(props: { label: string; children: JSX.Element }) {
   const ws = useWs();
   return <nav class="sidebar sidebar-e" aria-label={props.label}>
     {props.children}
-    <SidebarUsage />
     <SidebarFoot />
     <Show when={ws.shell.kind !== "phone"}><PanelWidthGrip side="left" class="ws-resize" label="Sidebar width" width={ws.panels.sidebarWidth()} min={SIDEBAR_MIN} max={SIDEBAR_MAX} initial={SIDEBAR_DEFAULT} save={ws.panels.setSidebarWidth} /></Show>
   </nav>;
@@ -398,19 +390,37 @@ function Sidebar() {
     return list;
   });
   const activeView = () => ws.panels.sidebarView() === "active";
+  // Why a project cannot be added stands in a strip right under the list head, where the control is.
+  const why = () => ws.gate("add_project");
   const shownProjects = createMemo(() => activeView() ? projects().flatMap(p => activeProject(p) ?? []) : projects());
   const firstLive = createMemo(() => shownProjects().find(s => hasSideRows(s, activeView() ? undefined : ws.unseen?.keep))?.project.id);
   const pinned = createMemo(() => ws.panels.pins().flatMap(id => { const v = index().byId.get(id); return v && v.machine.id === m() ? [v] : []; }));
   const settled = createMemo(() => ws.store.mode !== "real" || unreachable(ws) || (ws.store.ready() && projectsOn(index(), m()).every(s => ws.store.projectSettled(s.project))));
   return <SidebarShell label="Workspace">
     <div class="sb-top">
-      <A class="nav" to={{ name: "new", machine: m(), kind: "task", project: null }} aria-current={route().name === "new" ? "page" : undefined}><I n="plus" />New task<Show when={ws.keys("Ctrl+N")}>{k => <span class="kbd">{k()}</span>}</Show></A>
-      <A class="nav" to={{ name: "inbox", machine: m() }} aria-current={route().name === "inbox" ? "page" : undefined}><I n="inbox" />Inbox<Show when={inbox() > 0}><span class="count" data-tooltip={`${inbox()} items need you`}>{inbox()}</span></Show></A>
-      <button class="nav ws-nav-btn" onClick={() => ws.openPalette()}><I n="search" />Search<Show when={ws.keys("Ctrl+K")}>{k => <span class="kbd">{k()}</span>}</Show></button>
-      <A class="nav" to={{ name: "home", machine: m() }} aria-current={route().name === "home" ? "page" : undefined}><I n="home" />Home</A>
-      <A class="nav" to={{ name: "board", machine: m() }} aria-current={route().name === "board" ? "page" : undefined}><I n="board" />Board</A>
-      <A class="nav" to={{ name: "archive", machine: m() }} aria-current={route().name === "archive" ? "page" : undefined}><I n="archive" />Archive<Show when={index().archive.length > 0}><span class="count" data-tooltip={`${index().archive.length} archived tasks`}>{index().archive.length}</span></Show></A>
+      <div class="sb-head">
+        <A class="sb-new" to={{ name: "new", machine: m(), kind: "task", project: null }} aria-current={route().name === "new" ? "page" : undefined}><I n="plus" />New task<Show when={ws.keys("Ctrl+N")}>{k => <span class="kbd">{k()}</span>}</Show></A>
+        <button class="ib" data-tooltip="Search · Ctrl+K" aria-label="Search" onClick={() => ws.openPalette()}><I n="search" /></button>
+        <Show when={ws.shell.kind === "phone" && ws.shell} fallback={<A data-tooltip="Settings · Ctrl+," class="ib" to={{ name: "settings", section: "appearance", machine: null }} aria-label="Settings"><I n="settings" /></A>}>
+          {phone => <button class="ib" aria-label="Settings" onClick={() => phone().openSettings()}><I n="settings" /></button>}
+        </Show>
+      </div>
+      <div class="sb-nav">
+        <A class="nav sb-tab" data-tooltip="Inbox" to={{ name: "inbox", machine: m() }} aria-current={route().name === "inbox" ? "page" : undefined}><span class="sb-tab-i"><I n="inbox" /><Show when={inbox() > 0}><span class="count" data-tooltip={`${inbox()} items need you`}>{inbox()}</span></Show></span>Inbox</A>
+        <A class="nav sb-tab" data-tooltip="Home" to={{ name: "home", machine: m() }} aria-current={route().name === "home" ? "page" : undefined}><span class="sb-tab-i"><I n="home" /></span>Home</A>
+        <A class="nav sb-tab" data-tooltip="Board" to={{ name: "board", machine: m() }} aria-current={route().name === "board" ? "page" : undefined}><span class="sb-tab-i"><I n="board" /></span>Board</A>
+        <A class="nav sb-tab" data-tooltip="Archive" to={{ name: "archive", machine: m() }} aria-current={route().name === "archive" ? "page" : undefined}><span class="sb-tab-i"><I n="archive" /><Show when={index().archive.length > 0}><span class="count" data-tooltip={`${index().archive.length} archived tasks`}>{index().archive.length}</span></Show></span>Archive</A>
+      </div>
     </div>
+    <div class="sb-h sb-view-head">
+      <div class="seg" role="group" aria-label="Sidebar view">
+        <button type="button" aria-pressed={!activeView()} onClick={() => ws.panels.setSidebarView("projects")}>Projects</button>
+        <button type="button" aria-pressed={activeView()} onClick={() => ws.panels.setSidebarView("active")}>Active work</button>
+      </div>
+      <button data-tooltip="Sort projects" class="ib" popovertarget="m-sort" aria-label="Sort projects"><I n="sort" /></button>
+      <button data-tooltip="Add project" class="ib" {...ws.needs("add_project")} aria-describedby={why() ? "sb-why" : undefined} aria-label="Add project" onClick={() => ws.open({ kind: "add-project" })}><I n="plus" /></button>
+    </div>
+    <Show when={why()}><Strip id="sb-why" class="sb-why">{why()}</Strip></Show>
     <div class="sb-scroll">
       {/* Until every project's board and facts have been read, no part of the list shows: rows appearing project by project reshuffled. */}
       <Show when={settled()} fallback={<div class="ws-skel-pane" aria-busy="true"><Skeleton kind="list" label="Loading projects and tasks…" /></div>}>
@@ -424,13 +434,6 @@ function Sidebar() {
           </div>;
         }}</Keyed>
       </Show>
-      <div class="sb-h sb-view-head">
-        <div class="seg" role="group" aria-label="Sidebar view">
-          <button type="button" aria-pressed={!activeView()} onClick={() => ws.panels.setSidebarView("projects")}>Projects</button>
-          <button type="button" aria-pressed={activeView()} onClick={() => ws.panels.setSidebarView("active")}>Active work</button>
-        </div>
-        <button data-tooltip="" class="ib" popovertarget="m-sort" aria-label="Sort projects"><I n="sort" /></button>
-      </div>
       <section classList={{ "sb-work": activeView() }} aria-label={activeView() ? "Active work" : "Projects"}>
         <Show when={shownProjects().length} fallback={<p class="cap faint ws-side-empty">{activeView() ? "No active work on this machine." : ws.store.ready() ? "No projects on this machine." : "Not loaded yet."}</p>}>
           <Keyed each={shownProjects()} by={s => s.project.id}>{(s, i) => <ProjectRow summary={s()} n={i()} active={activeView()}

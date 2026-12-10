@@ -441,9 +441,9 @@ Task header and inspector:
   refresh in the background while the app is open, without a restart; while the window is visible a shown
   value is at most about six minutes old, because the app reads the machine shortly after each five-minute
   snapshot is due ([token and plan usage](../features/token-and-plan-usage/index.md)). The sidebar limits
-  bar gives each window its own line (name, bar, percentage in shared columns), so three or more windows
-  fit the narrowest sidebar without overlapping or cutting a value; a name too long for its column ends in
-  an ellipsis, and the bar's accessible name and its popover say every window in full. OpenCode is not
+  bar is one slim line in the sidebar foot: each window is a micro-bar (name and percentage above a 3 px bar)
+  and the windows share the line equally, so three or more fit the narrowest sidebar without overlapping or
+  cutting a value; a name too long for its share ends in an ellipsis, and the bar's accessible name and its popover say every window in full. OpenCode is not
   shown, because it spans multiple providers ([CW-R36](requirements.md), [CW-U10](backlog/CW-U10.md)).
 
 Machine settings:
@@ -865,7 +865,7 @@ The shared desktop tooltip opens after 500 ms on pointer hover or keyboard focus
 
 | Where | Triggers |
 | --- | --- |
-| Desktop frame and sidebar | Sidebar (Ctrl+B), Back, Forward, Project actions, Terminal (Ctrl+J), Inspector (Ctrl+Alt+B), show/hide a project's tasks, Sort projects, Settings (Ctrl+,), Help and shortcuts, and New shell in this checkout. The connection chip explains Connected or Offline; numeric Inbox and Archive badges say what they count. |
+| Desktop frame and sidebar | Sidebar (Ctrl+B), Back, Forward, Project actions, Terminal (Ctrl+J), Inspector (Ctrl+Alt+B), show/hide a project's tasks, Sort projects, Add project (list head), Search (Ctrl+K) and Settings (Ctrl+,) beside New task, Help and shortcuts (sidebar foot), and New shell in this checkout. The connection chip explains Connected or Offline; numeric Inbox and Archive badges say what they count. |
 | Workspace and editor | New tab (Ctrl+T); Close shell and Hide terminal (Ctrl+J); Refresh files, Collapse all, Match case (Aa), and File actions. |
 | Composer | Attach files, Voice input (Ctrl+D), composer Settings, the send/save/queue or run-action icon, the queue reorder grip and the Queue delivery toggle. The send action shows the writing field's Enter or Ctrl/Cmd+Enter shortcut where it applies; Start, Stop and Resume do not. The Queue tooltip describes the current switch position without changing it. |
 | Git and conflicts | Refresh Git status, Fetch, Pull/Pull…, Push; Stage/Unstage/Revert; commit options and branch action menus; Open the project folder; previous/next conflict. Git letters expand to the status word; the ahead/behind summary explains the counts. |
