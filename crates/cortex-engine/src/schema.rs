@@ -10,6 +10,9 @@ fn snapshot() -> &'static Value {
         serde_json::from_str(include_str!("../schema/tools.json")).expect("embedded schema")
     })
 }
+/// Appended to the `argv` property of `command_run` and `outside_command`: several small
+/// inspections are one call, and an unchanged repeat is answered without its output.
+pub const BATCH_COMMANDS_NOTE: &str = "Several small inspection commands (git status, git log, ls, cat, grep, wc) that are not a result_submit check can be one call, for example [\"sh\",\"-c\",\"git status --short; git log --oneline -5; ls src\"], which returns their combined output in one round trip; plan the inspections you need before running them. A repeated read-only inspection (git status/log/diff/show, ls, cat, grep, wc and similar) in this attempt whose output is unchanged is answered with a short unchanged notice instead of the output (exit_code and tool_call_ref stay).";
 static NESTED_SANDBOX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// Record the host's observed nested-sandbox capability (the status of the service's
 /// `nested_sandbox` preflight fact): `available`, `denied` or `not_installed`; any
@@ -779,6 +782,19 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         ) {
             let description = tool["description"].as_str().unwrap_or_default();
             tool["description"] = json!(format!("{description} On a host command TMPDIR and CORTEX_COMMAND_TMPDIR point to the same invocation-scoped scratch, which is removed when the command ends. For a generate-then-read workflow, write the artifact to an authorized path in the current checkout and give project_read that project-relative path in a later call."));
+            if let Some(argv) = tool["inputSchema"]["properties"].get_mut("argv") {
+                let note = BATCH_COMMANDS_NOTE;
+                let current = argv["description"].as_str().unwrap_or_default();
+                argv["description"] = json!(format!("{current} {note}"));
+            }
+        }
+    }
+    if tools.iter().any(|tool| tool["name"] == "read_batch") {
+        for tool in &mut tools {
+            if tool["name"] == "project_read" {
+                let description = tool["description"].as_str().unwrap_or_default();
+                tool["description"] = json!(format!("{description} When you need several files or ranges, request them together in one read_batch call (up to 8 project_read members) instead of one call per file."));
+            }
         }
     }
     if role == "worker"

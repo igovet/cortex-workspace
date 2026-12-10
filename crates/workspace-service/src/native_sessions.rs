@@ -1376,6 +1376,7 @@ impl NativeHost {
                 crate::native_turn_guard::TurnLimits::default(),
                 assignment.is_some(),
             ),
+            round_trips: Default::default(),
             guidance_changed: self.guidance_changed.clone(),
             dependency_changed: self.dependency_changed.clone(),
             #[cfg(feature = "test-observations")]
@@ -3551,6 +3552,7 @@ impl SessionDriver {
                         ));
                         watch = degenerate::Watch::default();
                         self.policy.turn_guard.begin_turn();
+                        self.policy.round_trips.begin_turn();
                         continue;
                     }
                     originals = held;
@@ -5425,6 +5427,8 @@ struct CorePolicy {
     owner_requests: OwnerRequests,
     /// Per-turn bounds on repeated calls, call volume and silence.
     turn_guard: crate::native_turn_guard::TurnGuard,
+    /// Unchanged-repeat answers and batching tips of this channel.
+    round_trips: crate::native_round_trips::RoundTrips,
     guidance_changed: Arc<tokio::sync::Notify>,
     dependency_changed: Arc<tokio::sync::Notify>,
     #[cfg(feature = "test-observations")]
@@ -6114,11 +6118,26 @@ impl GatewayCore for CorePolicy {
             if result.is_ok() && name == "steer_worker" {
                 self.guidance_changed.notify_waiters();
             }
-            let finished = if name == "result_submit" {
+            let mut finished = if name == "result_submit" {
                 result
             } else {
                 crate::native_tool_errors::finish(result)
             };
+            if let Ok(reply) = &mut finished {
+                let epoch = if crate::native_round_trips::RoundTrips::wants_epoch(name, &arguments)
+                {
+                    self.context_epoch().await
+                } else {
+                    None
+                };
+                self.round_trips.annotate(
+                    name,
+                    &arguments,
+                    reply,
+                    epoch.as_deref(),
+                    &cortex_core::now(),
+                );
+            }
             // A read tells what required reading remains before result_submit.
             if crate::native_required_progress::carries(name) {
                 if let Ok(reply) = &finished {
@@ -6136,6 +6155,28 @@ impl GatewayCore for CorePolicy {
     }
 }
 impl CorePolicy {
+    /// The identity of the model's current context stretch on this channel: attempt, engine
+    /// session and the context generations (compactions) recorded for that session. `None`
+    /// when it cannot be read; nothing is then shortened.
+    async fn context_epoch(&self) -> Option<String> {
+        let i = self.identity(true).await.ok()?;
+        let session = format!("native:{}:{}", i.attempt, i.session.as_deref().unwrap_or(""));
+        let key = session.clone();
+        let generations: i64 = receive(
+            self.executor
+                .read(move |db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM context_generations WHERE engine_session_ref=?",
+                        [&key],
+                        |r| r.get(0),
+                    )?)
+                })
+                .ok()?,
+        )
+        .await
+        .ok()?;
+        Some(format!("{session}#{generations}"))
+    }
     /// The advisory `required_progress` of this attempt; `None` when it owes no required
     /// reading or the counters cannot be computed (the read reply is then unchanged).
     async fn required_progress(&self, expected: &Channel) -> Option<Value> {

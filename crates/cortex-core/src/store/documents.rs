@@ -193,6 +193,9 @@ fn metadata(meta: &Publication<'_>) -> CoreResult<()> {
     }
     Ok(())
 }
+/// Characters in one `read_report` page: the default and the largest a caller may request.
+/// A report longer than this is read through `next_cursor`.
+pub const REPORT_PAGE_CHARS: usize = 12000;
 fn limit(n: usize, max: usize) -> CoreResult<()> {
     if n == 0 || n > max {
         return refuse("invalid_limit");
@@ -864,7 +867,7 @@ impl<'a> Publisher<'a> {
         if self.store.mode == OpenMode::LiveReadOnly {
             return self.committed_report_page(task, id, cursor, None, count);
         }
-        limit(count, 4000)?;
+        limit(count, REPORT_PAGE_CHARS)?;
         let _lock = self.lock(false)?;
         let dir = self.directory(task, false)?;
         self.reconcile_locked(task, &dir)?;
@@ -884,7 +887,7 @@ impl<'a> Publisher<'a> {
         if cursor.is_some() && start.is_some() {
             return refuse("invalid_arguments");
         }
-        limit(count, 4000)?;
+        limit(count, REPORT_PAGE_CHARS)?;
         let dir = self.directory(task, false)?;
         self.published_page(task, id, cursor, count, &dir, false, start)
     }
@@ -897,7 +900,7 @@ impl<'a> Publisher<'a> {
         cursor: Option<&str>,
         count: usize,
     ) -> CoreResult<ContentPage> {
-        limit(count, 4000)?;
+        limit(count, REPORT_PAGE_CHARS)?;
         let dir = self.directory(task, false)?;
         self.published_page(task, id, cursor, count, &dir, true, None)
             .map(|(page, _)| page)
@@ -910,7 +913,7 @@ impl<'a> Publisher<'a> {
         start: u64,
         count: usize,
     ) -> CoreResult<ContentPage> {
-        limit(count, 4000)?;
+        limit(count, REPORT_PAGE_CHARS)?;
         let dir = self.directory(task, false)?;
         self.published_page(task, id, None, count, &dir, true, Some(start))
             .map(|(page, _)| page)

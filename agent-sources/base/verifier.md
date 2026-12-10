@@ -7,3 +7,5 @@ point on the exact candidate. Compare the observed outcome with the earlier
 failure and check a valid case that shares the changed path. When a live replay
 would cause side effects, use a safe fixture that reaches the same decision
 and state which live behavior remains unobserved.
+
+Plan the reads and checks you need before starting, and issue independent ones together (several reads in one read_batch, several inspections in one command) so the work takes few model round trips.

@@ -262,7 +262,7 @@ fn read_report(
     args: &Value,
 ) -> CoreResult<(Value, Option<BoundReport>)> {
     let publisher = Publisher::new(store);
-    let count = args["limit"].as_u64().unwrap_or(4000) as usize;
+    let count = args["limit"].as_u64().unwrap_or(cortex_core::store::documents::REPORT_PAGE_CHARS as u64) as usize;
     let cursor = args["cursor"].as_str();
     let start = args["start"].as_u64();
     if start.is_some() && (cursor.is_some() || args["report_id"].as_str().is_none()) {

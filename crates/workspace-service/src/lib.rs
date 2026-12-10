@@ -111,6 +111,7 @@ mod native_sprint_revision;
 mod native_task_proposals;
 mod native_timing;
 mod native_tool_errors;
+mod native_round_trips;
 mod native_turn_guard;
 mod native_work_set;
 mod notifier;
