@@ -10688,7 +10688,6 @@ fn main() {
             for placement in [
                 AttachmentPlacement::FreshHome,
                 AttachmentPlacement::Migrated,
-                AttachmentPlacement::Returned,
             ] {
                 tokio::time::timeout(
                     Duration::from_secs(60),
@@ -11276,7 +11275,6 @@ fn carries_text(prompt: &Value, needle: &str) -> bool {
 enum AttachmentPlacement {
     FreshHome,
     Migrated,
-    Returned,
 }
 
 async fn attachments_journey(
@@ -11297,23 +11295,10 @@ async fn attachments_journey(
     // The real Dev registration writes its ownership marker before a
     // checkout-local fixture can be considered an existing Dev store.
     let key = placement.map(|(root, placement)| {
-        use cortex_core::store::{administration, migration};
         let key = root.project_key(f.0.join("project")).unwrap();
-        if matches!(
-            placement,
-            AttachmentPlacement::Migrated | AttachmentPlacement::Returned
-        ) {
+        if matches!(placement, AttachmentPlacement::Migrated) {
             let local = cortex_core::ProjectKey::new(key.root(), key.channel()).unwrap();
             drop(Store::open(local, OpenMode::Initialize).unwrap());
-        }
-        if matches!(placement, AttachmentPlacement::Returned) {
-            drop(Store::open(key.clone(), OpenMode::Initialize).unwrap());
-            let entry = administration::list(root)
-                .unwrap()
-                .into_iter()
-                .find(|entry| entry.project_root == key.root())
-                .unwrap();
-            migration::return_to_project(&key, &entry.store_id, true).unwrap();
         }
         key
     });
@@ -11321,11 +11306,7 @@ async fn attachments_journey(
     let runner = tokio::spawn(service.clone().serve());
     let store = match key {
         Some(key) => {
-            let (_, placement) = placement.unwrap();
-            let expected = match placement {
-                AttachmentPlacement::Returned => key.anchor_directory(),
-                _ => key.home_directory().unwrap(),
-            };
+            let expected = key.home_directory().unwrap();
             let store = Store::open(key, OpenMode::RuntimeValidate).unwrap();
             assert_eq!(store.key().directory(), expected);
             store

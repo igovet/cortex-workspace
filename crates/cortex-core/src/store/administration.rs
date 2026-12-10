@@ -1,5 +1,5 @@
 //! Owner-local inspection and confirmed removal of one home store.
-use super::{location, locks, migration, schema, StoreRoot};
+use super::{location, locks, migration, schema, ProjectKey, StoreRoot};
 use crate::{error::refuse, CoreError, CoreResult};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -454,6 +454,43 @@ fn operation(parent: &Path, id: &str) -> CoreResult<locks::AccessLock> {
         true,
         Duration::ZERO,
     )
+}
+
+/// Removes the project-side copy that a verified relocation retains. The state
+/// root holds the only store: once the relocated copy is the verified
+/// authority, nothing of the history stays in the project folder but its
+/// location marker. A missing home store, an unfinished relocation or an
+/// absent original is `Ok(false)`; a busy or conflicting store is an error the
+/// caller may ignore and retry on a later open.
+pub fn discard_relocated_originals(key: &ProjectKey) -> CoreResult<bool> {
+    let Some(home) = key.home_directory() else {
+        return Ok(false);
+    };
+    if !location::exists(&home)? {
+        return Ok(false);
+    }
+    locks::private_directory(&home, false)?;
+    let binding = {
+        let _access = access(&home, false)?;
+        db_binding(&home)?
+    };
+    if binding.source_digest.is_none()
+        || !is_authoritative(&home, &binding)?
+        || !location::exists(&originals(&binding))?
+    {
+        return Ok(false);
+    }
+    let parent = home.parent().ok_or(CoreError::Refused("unsafe_storage"))?;
+    let _operation = operation(parent, &binding.store_id)?;
+    let intent = RemovalIntent {
+        store_id: binding.store_id.clone(),
+        action: Removal::Originals,
+        binding: None,
+        detached: false,
+        target_identity: None,
+    };
+    remove_originals(&home, &binding, &intent)?;
+    Ok(true)
 }
 
 fn remove_originals(

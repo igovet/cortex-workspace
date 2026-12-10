@@ -27,6 +27,12 @@ pub(crate) const COMPLETE: &str = ".relocation-complete";
 const BACKUPS: &str = ".migration-backups";
 const SNAPSHOT: &str = ".relocation-snapshot";
 
+#[cfg(test)]
+thread_local! {
+    /// Free bytes the target filesystem is pretended to have, for one test thread.
+    static FREE_BYTES: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Deserialize, Serialize)]
 struct Intent {
     binding: location::Binding,
@@ -308,6 +314,12 @@ pub(super) fn check_space(
         return Err(std::io::Error::last_os_error().into());
     }
     let stat = unsafe { stat.assume_init() };
+    #[cfg(test)]
+    let available = FREE_BYTES
+        .with(|free| free.get())
+        .unwrap_or(u128::from(stat.f_bavail) * u128::from(stat.f_frsize));
+    #[cfg(not(test))]
+    let available = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
     let mut required: u128 = entries.iter().map(|(_, _, size)| u128::from(*size)).sum();
     for name in [DATABASE, "cortex.sqlite3-wal"] {
         let path = source.join(name);
@@ -316,7 +328,7 @@ pub(super) fn check_space(
             required += u128::from(path.symlink_metadata()?.len());
         }
     }
-    if u128::from(stat.f_bavail) * u128::from(stat.f_frsize) * 10 < required * 11 {
+    if available * 10 < required * 11 {
         return refuse("store_relocation_no_space");
     }
     Ok(())
@@ -615,6 +627,9 @@ fn stage_copy(
         let shape = catalog_shape(&copy)?;
         let tx = copy.transaction()?;
         rewrite_paths(&tx, source, &stage, destination)?;
+        // A store that was once returned to its project carries the binding of
+        // its former home; the new location gets its own.
+        tx.execute_batch("DROP TABLE IF EXISTS store_location;")?;
         location::write_binding(&tx, &binding)?;
         tx.execute(
             "INSERT INTO format_history(action,from_version,to_version,backup_path,backup_digest,at)
@@ -1545,5 +1560,206 @@ mod tests {
             administration::list(&fixture.stores).unwrap()[0].store_id,
             new
         );
+    }
+
+    fn witness(store: &Store) -> (String, i64) {
+        store
+            .read(|db| {
+                Ok((
+                    db.query_row("SELECT value FROM test_witness", [], |r| r.get(0))?,
+                    db.query_row("SELECT count(*) FROM tasks WHERE id='t_moved'", [], |r| {
+                        r.get(0)
+                    })?,
+                ))
+            })
+            .unwrap()
+    }
+
+    fn assert_marker_only(fixture: &Fixture) {
+        let anchor = fixture.key().anchor_directory();
+        assert!(location::read_anchor(&anchor.join(DATABASE))
+            .unwrap()
+            .is_some());
+        for name in [
+            ".source_blocks_staging",
+            "cortex.sqlite3-wal",
+            ".returned-store.json",
+        ] {
+            assert!(!anchor.join(name).exists(), "{name}");
+        }
+        let backups = anchor.join(BACKUPS);
+        assert!(!backups.exists() || fs::read_dir(backups).unwrap().count() == 0);
+        assert!(anchor.join(".gitignore").exists());
+    }
+
+    /// Lays out what the owner command that returned a store to its project left:
+    /// the live database and its documents at the project, the former home gone
+    /// and the marker recording it.
+    fn return_to_project(fixture: &Fixture) {
+        let home = fixture.key().home_directory().unwrap();
+        let anchor = fixture.key().anchor_directory();
+        let id = location::read_anchor(&anchor.join(DATABASE))
+            .unwrap()
+            .unwrap()
+            .store_id;
+        fs::remove_dir_all(&anchor).unwrap();
+        locks::private_directory(&anchor, true).unwrap();
+        let db = sql(&home.join(DATABASE), false).unwrap();
+        let mut copy = sql(&{
+            let path = anchor.join(DATABASE);
+            drop(create(&path).unwrap());
+            path
+        }, false)
+        .unwrap();
+        Backup::new(&db, &mut copy)
+            .unwrap()
+            .run_to_completion(1024, Duration::ZERO, None)
+            .unwrap();
+        drop(copy);
+        drop(db);
+        let mut files = Vec::new();
+        entries(&home, Path::new(""), &mut files).unwrap();
+        copy_tree(&home, &anchor, &files).unwrap();
+        fs::remove_dir_all(&home).unwrap();
+        fs::write(
+            anchor.join(".returned-store.json"),
+            format!("{{\"store_id\":\"{id}\"}}"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_returned_store_is_moved_back_to_the_state_root_and_its_project_copy_removed() {
+        let fixture = Fixture::new(false);
+        drop(fixture.open().unwrap());
+        return_to_project(&fixture);
+        let anchor = fixture.key().anchor_directory();
+        // Reading never moves anything and still sees the project-local store.
+        let local = Store::open(fixture.key(), OpenMode::LiveReadOnly).unwrap();
+        assert_eq!(local.key().directory(), anchor);
+        drop(local);
+        let store = fixture.open().unwrap();
+        assert_eq!(store.key().directory(), fixture.key().home_directory().unwrap());
+        assert_eq!(witness(&store), ("alpha".to_owned(), 1));
+        assert_eq!(
+            fs::read(store.key().directory().join(".source_blocks_staging/uncatalogued")).unwrap(),
+            b"body"
+        );
+        drop(store);
+        assert!(administration::discard_relocated_originals(&fixture.key()).unwrap());
+        assert!(!administration::list(&fixture.stores).unwrap()[0].originals_retained);
+        assert_marker_only(&fixture);
+        // Already relocated: nothing more to do, and the same store opens.
+        assert!(!administration::discard_relocated_originals(&fixture.key()).unwrap());
+        let again = fixture.open().unwrap();
+        assert_eq!(witness(&again), ("alpha".to_owned(), 1));
+        assert_eq!(administration::list(&fixture.stores).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tmp_real_return() {
+        let fixture = Fixture::new(false);
+        drop(fixture.open().unwrap());
+        let id = administration::list(&fixture.stores).unwrap().remove(0).store_id;
+        crate::store::migration::return_to_project(&fixture.key(), &id, true).unwrap();
+        assert!(fixture.key().anchor_directory().join(".returned-store.json").exists());
+        let store = fixture.open().unwrap();
+        assert_eq!(store.key().directory(), fixture.key().home_directory().unwrap());
+        assert_eq!(witness(&store), ("alpha".to_owned(), 1));
+        drop(store);
+        assert!(administration::discard_relocated_originals(&fixture.key()).unwrap());
+        assert_marker_only(&fixture);
+    }
+
+    #[test]
+    fn relocation_stays_in_place_without_space_and_completes_once_space_returns() {
+        let fixture = Fixture::new(false);
+        let anchor = fixture.key().anchor_directory();
+        FREE_BYTES.with(|free| free.set(Some(1024)));
+        let store = fixture.open().unwrap();
+        FREE_BYTES.with(|free| free.set(None));
+        assert_eq!(store.key().directory(), anchor);
+        assert_eq!(witness(&store), ("alpha".to_owned(), 1));
+        assert!(!fixture.key().home_directory().unwrap().exists());
+        assert!(location::read_anchor(&anchor.join(DATABASE))
+            .unwrap()
+            .is_none());
+        assert!(!fixture
+            .key()
+            .home_directory()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(".staging-project-dev")
+            .exists());
+        drop(store);
+        let store = fixture.open().unwrap();
+        assert_eq!(store.key().directory(), fixture.key().home_directory().unwrap());
+        assert_eq!(witness(&store), ("alpha".to_owned(), 1));
+    }
+
+    #[test]
+    fn a_partial_copy_is_redone_and_the_source_is_kept_until_verified() {
+        let fixture = Fixture::new(false);
+        let home = fixture.key().home_directory().unwrap();
+        let parent = home.parent().unwrap();
+        // Debris of a copy that died half way: a stale staging tree.
+        let slot = parent.file_name().unwrap().to_str().unwrap();
+        let staging = parent
+            .parent()
+            .unwrap()
+            .join(format!(".staging-{slot}-{}", fixture.key().channel().directory()));
+        locks::private_directory(&staging, true).unwrap();
+        locks::private_directory(&staging.join("x"), true).unwrap();
+        fs::write(staging.join("x/partial"), b"half").unwrap();
+        fixture.crash_at("relocate_before_install");
+        assert!(!home.exists());
+        assert_eq!(
+            witness(&Store::open(fixture.key(), OpenMode::LiveReadOnly).unwrap()),
+            ("alpha".to_owned(), 1)
+        );
+        let store = fixture.open().unwrap();
+        assert_eq!(store.key().directory(), home);
+        assert_eq!(witness(&store), ("alpha".to_owned(), 1));
+        assert!(!staging.exists());
+        drop(store);
+        assert!(administration::discard_relocated_originals(&fixture.key()).unwrap());
+        assert_marker_only(&fixture);
+    }
+
+    #[test]
+    fn linked_worktrees_share_the_relocated_store() {
+        let fixture = Fixture::new(false);
+        let git = |dir: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git(&fixture.project, &["init", "-q"]);
+        fs::write(fixture.project.join("f"), b"x").unwrap();
+        git(&fixture.project, &["add", "f"]);
+        git(&fixture.project, &["commit", "-q", "-m", "x"]);
+        let linked = fixture.base.join("linked");
+        git(
+            &fixture.project,
+            &["worktree", "add", "-q", linked.to_str().unwrap()],
+        );
+        let through_linked = fixture.stores.project_key(&linked).unwrap();
+        assert_eq!(through_linked.home_directory(), fixture.key().home_directory());
+        let store = Store::open(through_linked.clone(), OpenMode::Initialize).unwrap();
+        assert_eq!(store.key().directory(), fixture.key().home_directory().unwrap());
+        assert_eq!(witness(&store), ("alpha".to_owned(), 1));
+        drop(store);
+        assert!(administration::discard_relocated_originals(&through_linked).unwrap());
+        let main = fixture.open().unwrap();
+        assert_eq!(witness(&main), ("alpha".to_owned(), 1));
+        assert_eq!(administration::list(&fixture.stores).unwrap().len(), 1);
+        assert_marker_only(&fixture);
     }
 }

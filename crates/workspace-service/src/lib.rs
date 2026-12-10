@@ -898,6 +898,29 @@ impl Service {
                 let observe = self.relocation_observer(id.clone());
                 tokio::task::spawn_blocking(move || {
                     let key = native_runtime::key(&root)?.observe_relocation(observe);
+                    // History lives only in the channel's state root: a project-local
+                    // store is moved there by this open, then its verified project-side
+                    // copy is removed. A failed removal is retried by the next activation.
+                    if cortex_core::store::Store::open(
+                        key.clone(),
+                        cortex_core::store::OpenMode::Initialize,
+                    )
+                    .is_ok()
+                    {
+                        match cortex_core::store::administration::discard_relocated_originals(&key)
+                        {
+                            Ok(true) => eprintln!(
+                                "cortex: removed the project-side copy of the history of {}",
+                                root.display()
+                            ),
+                            Ok(false) => {}
+                            Err(error) => eprintln!(
+                                "cortex: kept the project-side copy of the history of {} ({})",
+                                root.display(),
+                                error.code()
+                            ),
+                        }
+                    }
                     native_runtime::Runtime::open_workspace(
                         &root,
                         key,

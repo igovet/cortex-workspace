@@ -28,6 +28,19 @@ pub struct RestoreReceipt {
     pub restored_version: i64,
     pub backup_digest: String,
 }
+/// Marker an earlier build left in a project whose store its owner returned to
+/// the checkout. It has no meaning now: stores live only in the channel's state
+/// root, and the open that follows relocates the returned store there.
+const RETURNED_MARKER: &str = ".returned-store.json";
+pub(crate) fn discard_returned_marker(anchor: &Path) -> CoreResult<()> {
+    let marker = anchor.join(RETURNED_MARKER);
+    if marker.symlink_metadata().is_ok() {
+        locks::regular(&marker)?;
+        fs::remove_file(&marker)?;
+        locks::sync_directory(anchor)?;
+    }
+    Ok(())
+}
 // Crash injection exists only in the unit-test executable, never in the library.
 fn checkpoint(_point: &str) {
     #[cfg(test)]
