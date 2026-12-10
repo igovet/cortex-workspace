@@ -279,6 +279,7 @@ struct State {
 }
 /// How often the service looks for an activated project with no working child.
 const SUPERVISE_EVERY: Duration = Duration::from_secs(1);
+const SUPERVISE_IDLE: Duration = Duration::from_secs(5);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MOST: Duration = Duration::from_secs(60);
 /// Concurrent socket connections the service serves at once; later callers wait to be accepted.
@@ -1002,7 +1003,7 @@ impl Service {
     }
     /// Starts what an earlier activation authorized and the service does not have running: after
     /// a restart or a folder coming back. Never a task, only its runtime.
-    async fn recover(self: &Arc<Self>) {
+    async fn recover(self: &Arc<Self>) -> bool {
         let now = tokio::time::Instant::now();
         let due: Vec<_> = {
             let state = self.state.lock().await;
@@ -1024,20 +1025,23 @@ impl Service {
             }
             due
         };
+        let pending = !due.is_empty();
         for id in due {
             let service = self.clone();
             tokio::spawn(async move {
                 let _ = service.activate(&id).await;
             });
         }
+        pending
     }
     async fn supervise(self: Arc<Self>) {
         let mut shutdown = self.shutdown.subscribe();
         while !*shutdown.borrow_and_update() {
-            self.recover().await;
+            // Nothing waiting to be restarted: look again rarely instead of every second.
+            let every = if self.recover().await { SUPERVISE_EVERY } else { SUPERVISE_IDLE };
             tokio::select! {
                 _ = shutdown.changed() => (),
-                _ = tokio::time::sleep(SUPERVISE_EVERY) => (),
+                _ = tokio::time::sleep(every) => (),
             }
         }
     }

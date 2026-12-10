@@ -2580,3 +2580,24 @@ async fn code_tree_of_a_folder_without_git_lists_its_unwalked_folders_on_demand(
     assert_eq!(listed(&r["folders"][1]), vec![("pkg".into(), json!(true))]);
     f.stop().await;
 }
+
+#[tokio::test]
+async fn owner_reads_leave_no_service_log_line() {
+    let f = Fixture::new().await;
+    let logs = f.ok("logs.folder", json!({})).await["folder"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let count = || {
+        fs::read_to_string(Path::new(&logs).join("service.log"))
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    };
+    let before = count();
+    f.ok("config.read", json!({})).await;
+    f.ok("overview", json!({})).await;
+    assert_eq!(count(), before, "reads must not append to the service log");
+    f.ok("logs.folder", json!({})).await;
+    assert!(count() > before, "other actions are still logged");
+    f.stop().await;
+}
