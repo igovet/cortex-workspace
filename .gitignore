@@ -52,3 +52,4 @@ prototypes/cortex-workspace/node_modules/
 /deploy/relay/.env
 
 .cargo/
+.vitest/
