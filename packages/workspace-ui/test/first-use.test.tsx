@@ -20,13 +20,14 @@ const services: NativeService[] = [];
 // Every test starts the real service and talks to it over its socket.
 vi.setConfig({ testTimeout: 60000 });
 afterEach(async () => { dispose?.(); dispose = undefined; document.body.innerHTML = ""; for (const service of services.splice(0)) await service.stop(); for (const dir of folders.splice(0)) rmSync(dir, { recursive:true, force:true }); });
+// A running step's loader is animated on a shared clock, so its dash offset changes every frame and is not page content.
 // The service answers over a socket, so settling also waits until none of its calls is in flight (and stays idle for a moment).
 let inflight = 0;
 const settle = async () => {
   for (let i=0;i<10;i++) await flush();
   // Settled once no call is in flight and the page has stopped changing for a few consecutive checks.
   let last = "", stable = 0;
-  for (let spent=0; stable<5 && spent<20000; spent+=50) { await new Promise(r=>setTimeout(r,50)); await flush(); const now = document.body.innerHTML; stable = now===last && inflight===0 ? stable+1 : 0; last = now; }
+  for (let spent=0; stable<5 && spent<20000; spent+=50) { await new Promise(r=>setTimeout(r,50)); await flush(); const now = document.body.innerHTML.replace(/stroke-dashoffset: [-\d.]+/g, ""); stable = now===last && inflight===0 ? stable+1 : 0; last = now; }
 };
 const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
 const button = (text: string) => all("button").find(b => b.textContent?.trim().startsWith(text))!;

@@ -24,7 +24,7 @@ export function ExternalWaitCard(props: { wait: ExternalJobWait }) {
   const w = () => props.wait;
   return <div class="xjob" role="group" aria-label="External job" data-kind={face().kind} data-tone={face().tone}>
     <div class="xjob-head">
-      <span class="xjob-ic"><Show when={face().icon === "dot"} fallback={<I n={face().icon} s={14} class={face().icon === "loader" ? "spin" : undefined} />}><span class="xjob-dot shimmer" /></Show></span>
+      <span class="xjob-ic"><Show when={face().icon} fallback={<span class="xjob-dot shimmer" />}>{icon => <I n={icon()} s={14} class={icon() === "loader" ? "spin" : undefined} />}</Show></span>
       <strong class="xjob-title" role="status">{face().title}</strong>
       <code class="xjob-run mono trunc" data-whole={w().runId}>{w().runId}</code>
     </div>

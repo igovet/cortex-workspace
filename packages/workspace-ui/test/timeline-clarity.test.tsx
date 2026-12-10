@@ -51,7 +51,8 @@ it("opens worker rows directly in the full stream and hides result bookkeeping",
   session.timeline=[{id:"workers",kind:"workers",title:"Workers",workerIds:["w"]}];
   state.sessions=[session];
   const port = await mount(`/m/${LOCAL_MACHINE_ID}/t/t`,state);
-  expect(document.querySelector(".ws-working")).not.toBeNull();
+  // The team line names the working worker, so the feed shows no separate Waiting line (faa663f9).
+  expect(document.querySelector(".timeline .ws-working")).toBeNull();
   // The team stands above the composer and opens Work details beside the feed.
   const team=document.querySelector<HTMLButtonElement>(".dock .ws-team-all")!;
   expect(team.textContent).toMatch(/^Workers:/);

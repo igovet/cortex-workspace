@@ -51,7 +51,9 @@ it("says the task waits for the owner, not that it is working, while its questio
   expect(document.querySelector(".timeline [role=status] .spin")).not.toBeNull();
   // Still working once the answer is in, while the worker runs.
   p.emit(projection("3", world({ status: "working" }, [worker({ id: "w2" })], []))); await settle();
-  expect(document.querySelector(".timeline [role=status]")?.textContent).toBe("Waiting for Backend dev…");
+  // With the question answered, the composer's team line names the running worker and the feed no longer repeats it (faa663f9).
+  expect(document.querySelector(".timeline .ws-working")).toBeNull();
+  expect(document.querySelector(".dock .ws-team-lead")?.textContent).toContain("Backend dev");
   p.emit(projection("4", world({ status: "working" }, [], []))); await settle();
   expect(document.querySelector(".timeline [role=status]")?.textContent).toBe("Working…");
 });

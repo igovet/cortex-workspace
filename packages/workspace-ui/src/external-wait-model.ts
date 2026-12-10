@@ -19,7 +19,7 @@ export const short = (at: number, now = Date.now()) => new Date(at).toDateString
   : new Date(at).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
 export type WaitKind = "running" | "checking" | "finished" | "failed" | "overdue" | "ended" | "historical";
-export type WaitFace = { kind: WaitKind; title: string; icon: string; tone: "run" | "ok" | "warn" | "bad" | "idle" };
+export type WaitFace = { kind: WaitKind; title: string; icon: string | null; tone: "run" | "ok" | "warn" | "bad" | "idle" };
 
 const FAILED = /fail|error|cancel|reject|timed?[_ -]?out|expire|abort|denied/i, PASSED = /succe|pass|complete|done|ok|finish|green/i;
 export const stateWord = (state: string | null) => state ? state.charAt(0).toUpperCase() + state.slice(1).replace(/[_-]+/g, " ") : "Not confirmed yet";
@@ -34,7 +34,7 @@ export function faceOf(wait: ExternalJobWait, now: number): WaitFace {
   }
   if (wait.deadline != null && now > wait.deadline) return { kind: "overdue", title: "External job overdue", icon: "alert", tone: "bad" };
   if (wait.nextCheck != null && now >= wait.nextCheck) return { kind: "checking", title: "Checking external job", icon: "loader", tone: "run" };
-  return { kind: "running", title: "Waiting for external job", icon: "dot", tone: "run" };
+  return { kind: "running", title: "Waiting for external job", icon: null, tone: "run" };
 }
 
 /** How far the wait has run toward its deadline (0..1), and whether it is in the last 15%. */

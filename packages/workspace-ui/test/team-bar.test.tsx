@@ -42,7 +42,8 @@ it("shows the service role label in the plan, worker list and live status", asyn
   expect(bar()?.querySelector(".ws-team-role")?.textContent).toBe("Frontend / UX developer");
   await openDetails();
   expect(panel().querySelector(".work-dock-worker strong")?.textContent).toBe("Frontend / UX developer");
-  expect(document.querySelector(".ws-working")?.textContent).toContain("Waiting for Frontend / UX developer");
+  // The composer's team line names the worker; the feed no longer repeats it as "Waiting for ..." (faa663f9).
+  expect(document.querySelector(".ws-working")).toBeNull();
   [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Plan r3: 0 of 2 done"))!.click();
   expect([...document.querySelectorAll(".timeline .node .who")].map(n => n.textContent)).toEqual(["Frontend / UX developer", "Security investigator"]);
   // The plan lives with the conversation now, not in Work details.
