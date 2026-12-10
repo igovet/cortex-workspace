@@ -147,3 +147,32 @@ describe("settings assistant port", () => {
     expect(await port.history()).toBeNull();
   });
 });
+
+describe("Applied changes across refreshes", () => {
+  const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ path: `model_availability.rules[${i}].maxSlots`, before: null, after: "2" }));
+  // Every read of the chat is a new object graph with the same ids, as each poll brings.
+  const fresh = (chat: AssistantChat): AssistantChat => structuredClone(chat);
+  const diffs = () => [...document.querySelectorAll<HTMLDetailsElement>("details.autocfg-diff")];
+  const toggle = async (d: HTMLDetailsElement, open: boolean) => { d.open = open; d.dispatchEvent(new Event("toggle")); await tick(); };
+  async function refreshed(initial: AssistantChat) {
+    const { port } = fake(initial);
+    let chat = initial;
+    port.history = async () => fresh(chat);
+    port.send = async message => { const entry = done(`e${chat.entries.length + 1}`, message, { answer: "Refined." }); chat = { ...chat, entries: [...chat.entries, entry] }; return { ok: true, entry, chat: fresh(chat) }; };
+    mount(port);
+    await tick();
+    return async () => { write("More"); send().click(); await tick(); await tick(); };
+  }
+  it("keeps a list the reader closed closed and one the reader opened open", async () => {
+    const refresh = await refreshed({ ...empty(), strategy: "balanced", entries: [done("e1", "x")],
+      revisions: [revision({ id: "small", diff: rows(2) }), revision({ id: "large", diff: rows(13) })] });
+    const [small, large] = diffs();
+    expect([small.open, large.open]).toEqual([true, false]);
+    await toggle(small, false);
+    await toggle(large, true);
+    await refresh();
+    const after = diffs();
+    expect(after).toHaveLength(2);
+    expect(after.map(d => d.open)).toEqual([false, true]);
+  });
+});

@@ -1,3 +1,4 @@
+import { createKeptOpen } from "./kept-open";
 import { createComputed, createEffect, createMemo, createResource, createSignal, For, Index, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor, type Setter } from "solid-js";
 import { ConversationVerification } from "./conversation-attempt";
 import { createOpenState, DiffBox, Fold, maskSecrets, OutputBox, RecordedEditStep, StepRow, ToolWords, VerificationStep, type OpenState } from "./feed";
@@ -844,9 +845,12 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
     }
     return slots;
   };
+  // Each refresh builds new groups and slots: what the reader unfolded is kept by run and step, not by the rows that show it.
+  const folds = createKeptOpen();
+  const slotKey = (attempts: Activity[]) => JSON.stringify([attempts[0].verificationRun ?? null, attempts[0].verificationIndex ?? attempts[0].sequence]);
   const commandSlot = (attempts: Activity[]) => <>
     {commandRow(attempts[attempts.length - 1])}
-    <Show when={attempts.length > 1}><details><summary>Earlier attempts ({attempts.length - 1})</summary><For each={attempts.slice(0, -1)}>{commandRow}</For></details></Show>
+    <Show when={attempts.length > 1}><details {...folds.bind(`attempts:${slotKey(attempts)}`)}><summary>Earlier attempts ({attempts.length - 1})</summary><For each={attempts.slice(0, -1)}>{commandRow}</For></details></Show>
   </>;
   const body = () => {
     if (props.pick === CORTEX) return <>
@@ -882,7 +886,7 @@ export function WorkerPane(props: { model: Accessor<SessionModel>; pick: string;
           </div>
         </Show>
         <Show when={(session().verificationCommands ?? []).length > 0}><div class="res-sec"><div class="res-h">Verification commands</div>
-          <For each={verificationGroups()}>{(group, i) => <Show when={i() === 0 && group.id !== null} fallback={<details><summary>{group.id === null ? "Earlier runs (unidentified)" : `Earlier run ${group.ordinal}`}</summary><For each={commandSlots(group.commands)}>{commandSlot}</For></details>}>
+          <For each={verificationGroups()}>{(group, i) => <Show when={i() === 0 && group.id !== null} fallback={<details {...folds.bind(`run:${group.id ?? "unidentified"}`)}><summary>{group.id === null ? "Earlier runs (unidentified)" : `Earlier run ${group.ordinal}`}</summary><For each={commandSlots(group.commands)}>{commandSlot}</For></details>}>
             <div class="res-h">Latest run</div><For each={commandSlots(group.commands)}>{commandSlot}</For>
           </Show>}</For></div></Show>
       </div>

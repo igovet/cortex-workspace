@@ -118,16 +118,18 @@ function verificationNotes(result: Result) {
 /** Disclosed limitations remain visible after result acceptance. */
 export function ResultScope(props: { result: Result; machineId: string }) {
   const notes = createMemo(() => verificationNotes(props.result));
+  // A check has no id: its name, numbered when two share one, so a refresh keeps each row (and the text it opened) in place.
+  const openCheckKeys = createMemo(() => { const seen = new Map<string, number>(); return new Map((props.result.openChecks ?? []).map(c => { const n = (seen.get(c.name) ?? 0) + 1; seen.set(c.name, n); return [c, `${c.name}#${n}`] as const; })); });
   const criteria = () => props.result.criteria ?? [];
   const open = () => criteria().filter(item => item.status === "open");
   const closed = () => criteria().filter(item => item.status !== "open");
   const label = { reported_done: "Reported done", open: "Still open or unassessed", owner_closed: "Closed as is by owner, unfinished" } as const;
-  const rows = (items: ReturnType<typeof criteria>) => <For each={items}>{criterion =>
-    <Row title={<ReportText text={criterion.statement} />} detail={criterion.evidence ? <ReportText text={criterion.evidence} /> : undefined} end={<span>{label[criterion.status]}</span>} />
-  }</For>;
+  const rows = (items: ReturnType<typeof criteria>) => <Keyed each={items} by={c => c.id}>{criterion =>
+    <Row title={<ReportText text={criterion().statement} />} detail={criterion().evidence ? <ReportText text={criterion().evidence!} /> : undefined} end={<span>{label[criterion().status]}</span>} />
+  }</Keyed>;
   return <>
     <Show when={props.result.confirmedHandoffs?.length}><section class="rv-checks" aria-label="Checks handed to another task"><SectionHead title="Checks handed to another task" count={props.result.confirmedHandoffs!.length} />
-      <For each={props.result.confirmedHandoffs}>{handoff => <Row title={handoff.argv.join(" ")} detail="The check failed and was handed to another task. Its outcome is not established here." end={<Show when={handoff.recipientTaskId} fallback={<span>Task {handoff.recipientRuntimeTaskId}</span>}>{id => <A class="lnk" to={{ name: "task", machine: props.machineId, task: id() }}>Open receiving task</A>}</Show>} />}</For>
+      <Keyed each={props.result.confirmedHandoffs ?? []} by={h => JSON.stringify([h.recipientRuntimeTaskId, h.argv])}>{handoff => <Row title={handoff().argv.join(" ")} detail="The check failed and was handed to another task. Its outcome is not established here." end={<Show when={handoff().recipientTaskId} fallback={<span>Task {handoff().recipientRuntimeTaskId}</span>}>{id => <A class="lnk" to={{ name: "task", machine: props.machineId, task: id() }}>Open receiving task</A>}</Show>} />}</Keyed>
     </section></Show>
     <Show when={props.result.criteriaPartial}><div class="rcard-note cap muted">Some historical criteria could not be included in this view.</div></Show>
     <Show when={open().length}><section class="rv-checks" aria-label="Open criteria"><SectionHead title="Open criteria" count={open().length} />
@@ -135,7 +137,7 @@ export function ResultScope(props: { result: Result; machineId: string }) {
     </section></Show>
     <Show when={props.result.openChecks?.length || notes().count}><section class="rv-checks" aria-label="Remaining checks and limitations"><SectionHead title="Remaining checks and limitations" count={props.result.openChecks?.length} />
       <Show when={notes().count}><p class="rv-verification-note">Runtime verification passed for this version. {notes().count === 1 ? "One self-reported check falls" : notes().count + " self-reported checks fall"} outside its coverage and {notes().count === 1 ? "does" : "do"} not block acceptance.</p></Show>
-      <For each={props.result.openChecks}>{(check, i) => <Row title={<ReportText text={check.name} />} detail={<><Show when={check.detail}>{d => <ReportText text={d()} />}</Show><For each={notes().attached.get(i())}>{note => <div><ReportText text={note} /></div>}</For></>} />}</For>
+      <Keyed each={props.result.openChecks ?? []} by={check => openCheckKeys().get(check) ?? check.name}>{(check, i) => <Row title={<ReportText text={check().name} />} detail={<><Show when={check().detail}>{d => <ReportText text={d()} />}</Show><For each={notes().attached.get(i())}>{note => <div><ReportText text={note} /></div>}</For></>} />}</Keyed>
       <For each={notes().extra}>{note => <p class="rv-verification-note"><ReportText text={note} /></p>}</For>
     </section></Show>
     <Show when={closed().length}><details class="rv-checks rv-advisory" open={false}><summary class="rv-adv-h">

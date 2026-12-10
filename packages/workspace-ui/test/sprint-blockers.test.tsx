@@ -213,3 +213,30 @@ it.each([["running", "Pause queue", "pause_sprint"], ["paused", "Continue queue"
   action.click(); await settled();
   expect(harness.commands.at(-1)?.payload).toMatchObject({ type: command, sprintId: "sp" });
 });
+
+it("keeps a list of blocked tasks the reader closed closed when a refresh brings new data", async () => {
+  const s = sprint(), harness = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  harness.port.sprintGraph = { async read() { return { kind: "graph", graph: graph(s) }; }, async edit() { throw Error("unexpected edit"); } };
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/p/p/s/sp/board`);
+  const root = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <Workspace port={harness.port} />, root);
+  await settled();
+  harness.emit(projection("1", state(s)));
+  await settled();
+  document.querySelector<HTMLButtonElement>(".sprint-blockers-trigger")!.click();
+  await settled();
+  const lists = () => [...document.querySelectorAll<HTMLDetailsElement>(".sprint-blockers-dialog details")];
+  const first = lists()[0];
+  expect(first.open).toBe(true);
+  const later = lists()[1];
+  expect(later.open).toBe(false);
+  first.open = false; first.dispatchEvent(new Event("toggle"));
+  later.open = true; later.dispatchEvent(new Event("toggle"));
+  await settled();
+  // A background read: every task and sprint is a new object with the same ids.
+  harness.emit(projection("2", state(sprint(), tasks())));
+  await settled();
+  const after = lists();
+  expect(after[0].open).toBe(false);
+  expect(after[1].open).toBe(true);
+});

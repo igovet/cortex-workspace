@@ -1,3 +1,4 @@
+import { createKeptOpen } from "./kept-open";
 import type { Sprint } from "@cortex/workspace-domain";
 import { createMemo, createSignal, For, Show } from "solid-js";
 import type { CopyKey } from "./copy";
@@ -27,6 +28,8 @@ export function SprintBlockers(props: { sprint: Sprint }) {
   const ws = useWs();
   const t = ws.t;
   const [open, setOpen] = createSignal(false);
+  // The ranking moves as the sprint runs: a list the reader opened or closed keeps that choice, whatever place its blocker takes.
+  const folds = createKeptOpen();
   const setClosed = () => setOpen(false);
   const model = createMemo(() => open() ? sprintBlockers(ws.store.index(), props.sprint, ws.store.liveGraph(props.sprint.id)) : null);
   const complete = () => { const m = model(); return m?.kind === "ready" ? m : null; };
@@ -78,7 +81,7 @@ export function SprintBlockers(props: { sprint: Sprint }) {
                 <h3>{link(blocker().view.id)}</h3>
                 <p class="cap st-warn">{m().outputs.get(blocker().view.id) ?? t(status(blocker().view))} · {t("sprintBlockersAffected")} {blocker().immediate.length + blocker().later.length}</p>
                 <Show when={blocker().view.task.status === "paused"}><p class="sprint-blockers-note">{t("sprintBlockersPauseNote")}</p></Show>
-                <Show when={blocker().immediate.length}><details open={at() === 0}>
+                <Show when={blocker().immediate.length}><details {...folds.bind(`${props.sprint.id}:${blocker().view.id}:immediate`, () => at() === 0)}>
                   <summary>{t("sprintBlockersImmediately")} <span class="sprint-blockers-count">{blocker().immediate.length}</span></summary>
                   <ul><For each={blocker().immediate}>{id => <li>{link(id)}</li>}</For></ul>
                 </details></Show>

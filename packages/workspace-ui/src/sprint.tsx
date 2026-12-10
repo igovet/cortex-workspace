@@ -1012,10 +1012,10 @@ function PlanningTab(props: { route: SprintRoute; sprint: Sprint; summary: Proje
       <Match when={section() === "plan"}><div class="work-dock-overview sprint-dock-plan">
         <A class="lnk" to={at("plan")}>Open full plan</A>
         <Show when={s().plan?.items.length} fallback={<p class="muted">No plan yet.</p>}>
-          <ol><For each={s().plan?.items}>{item => <li><details><summary>{itemTitle(item)}</summary>
-            <Show when={item.description !== itemTitle(item)}><p>{item.description}</p></Show>
-            <Show when={item.acceptance}><p>{item.acceptance}</p></Show>
-          </details></li>}</For></ol>
+          <ol><Keyed each={s().plan?.items ?? []} by={item => item.key}>{item => <li><details><summary>{itemTitle(item())}</summary>
+            <Show when={item().description !== itemTitle(item())}><p>{item().description}</p></Show>
+            <Show when={item().acceptance}><p>{item().acceptance}</p></Show>
+          </details></li>}</Keyed></ol>
         </Show>
       </div></Match>
       <Match when={section() === "board"}><div class="sprint-dock-board"><A class="lnk" to={boardRoute()}>Open full board</A>
