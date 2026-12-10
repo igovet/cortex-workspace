@@ -1218,7 +1218,29 @@ fn only_work_that_fell_short_routes_escalated() {
         "WORKER_FAILED",
         json!({"assignment_ref":"r2","result":{"assignment_outcome":"failed","blocker":{"kind":"other_role_work","detail":"d"}}}),
     );
+    // A model's claim alone is not evidence: nothing bound it to another role's work.
+    assert!(esc("qa", 3));
+    // The claim counts once the runtime verified it as a coordinator handoff.
+    event(
+        "HANDOFF_COORDINATOR_REQUIRED",
+        json!({"revision":3,"node":"qa","assignment_ref":"r2"}),
+    );
     assert!(!esc("qa", 3));
+    // A failure the runtime itself derived (the turn ended without finishing) is never
+    // another role's work, whatever blocker kind it was recorded under.
+    event(
+        "ASSIGNMENT_CREATED",
+        json!({"assignment_ref":"r2b","node":"lint","revision":3}),
+    );
+    event(
+        "WORKER_FAILED",
+        json!({"assignment_ref":"r2b","result":{"assignment_outcome":"failed","blocker":{"kind":"other_role_work","derived":"turn_not_finished","detail":"d"}}}),
+    );
+    event(
+        "HANDOFF_COORDINATOR_REQUIRED",
+        json!({"revision":3,"node":"lint","assignment_ref":"r2b"}),
+    );
+    assert!(esc("lint", 3));
     // Its own failure escalates the node and its first review fix, nothing else.
     event(
         "ASSIGNMENT_CREATED",

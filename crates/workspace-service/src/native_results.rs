@@ -2698,7 +2698,7 @@ fn relieve(
                 relieved["remaining"] = json!(["Parts of the objective the worker did not name"]);
             }
             if !lifecycle::review::valid_blocker(&relieved["blocker"]["kind"]) {
-                relieved["blocker"] = json!({"kind":"other_role_work","detail":
+                relieved["blocker"] = json!({"kind":"other_role_work","derived":"turn_not_finished","detail":
                     "The worker reported its objective as partly done without naming a dead end; the runtime recorded the remaining work for the coordinator after repeated identical refusals."});
             }
             "failed_assignment"
@@ -2738,7 +2738,7 @@ fn relieve(
             let detail = relieved["blocker"]["detail"].as_str().filter(|d| !d.trim().is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| "The worker reported the assignment failed without naming a dead end; the runtime recorded the failure after repeated identical refusals.".into());
-            relieved["blocker"] = json!({"kind":"other_role_work","detail":detail});
+            relieved["blocker"] = json!({"kind":"other_role_work","derived":"turn_not_finished","detail":detail});
             "failed_assignment"
         }
         code if FAILED_CHECK_CODES.contains(&code) => {
@@ -2799,7 +2799,7 @@ fn relieve(
                     .as_str()
                     .filter(|d| !d.trim().is_empty())
                     .map(str::to_owned);
-                relieved["blocker"] = json!({"kind":"other_role_work","detail":format!(
+                relieved["blocker"] = json!({"kind":"other_role_work","derived":"checks_unresolved","detail":format!(
                     "The open failed check could not be closed in this attempt after repeated identical refusals: {open}. Its repair belongs to the next plan.{}",
                     own.map(|o| format!(" Worker: {o}")).unwrap_or_default())});
             }
@@ -4081,6 +4081,7 @@ mod refusal_limit_tests {
         assert_eq!(relieved["assignment_outcome"], "failed");
         assert_eq!(relieved["blocker"]["kind"], "other_role_work");
         assert_eq!(relieved["checks"][0]["outcome"], "failed");
+        assert_eq!(relieved["blocker"]["derived"], "checks_unresolved");
         // A failed outcome without a dead end is recorded with one.
         let failed = json!({"report":"r","summary":"s","checks":[],"assignment_outcome":"failed"});
         for _ in 0..2 {
@@ -4092,6 +4093,7 @@ mod refusal_limit_tests {
         assert!(lifecycle::review::valid_blocker(
             &relieved["blocker"]["kind"]
         ));
+        assert_eq!(relieved["blocker"]["derived"], "turn_not_finished");
         // A check without a blocker is recorded unverified with the runtime's disclosure.
         let unblocked =
             json!({"report":"r","summary":"s","checks":[{"name":"live","outcome":"not_run"}]});
