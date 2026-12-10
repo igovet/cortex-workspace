@@ -4385,7 +4385,52 @@ mod restart_tests {
                     [],
                 )?;
                 lifecycle::event_tx(db, "t", "NATIVE_DRIVER_STOPPED", json!({"reason":reason}))?;
-                assert_eq!(domain::stop_tx(db, "t", reason)?, TaskState::WaitingUser);
+                // The sixth series is a technical stop: the runtime first owes a
+                // technical recovery consultation (a54a1b1d); the owner question is the
+                // one that consultation authors when it decides to ask.
+                assert_eq!(domain::stop_tx(db, "t", reason)?, TaskState::Recovering);
+                assert_eq!(domain::stop_tx(db, "t", reason)?, TaskState::Recovering);
+                let owed = automatic::owed(db, "t")?.unwrap();
+                assert_eq!(owed.evidence["strategy"], automatic::TECHNICAL_CONSULTATION);
+                let automatic::ConsultationAdmission::Run(admission) =
+                    automatic::admit_consultation_tx(db, "t", owed.event)?
+                else {
+                    panic!("the sixth series was not eligible for consultation");
+                };
+                let owner = db.query_row(
+                    "SELECT owner_ref,epoch FROM task_owners WHERE task_id='t'",
+                    [],
+                    |r| Ok(OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? }),
+                )?;
+                let request = format!("stop:{}:{admission}", owed.event);
+                let credential = cortex_core::channels::issue_tx(
+                    db,
+                    "t",
+                    &owner,
+                    cortex_core::channels::Principal::TechnicalRecovery { request: &request, action: "retry" },
+                )?;
+                cortex_core::channels::bind_session_tx(db, &credential, "fixture-coordinator")?;
+                let identity = cortex_core::channels::authenticate(
+                    db, &credential.channel_id, credential.secret(), true,
+                )?;
+                let sixth = "Task t: this is the sixth series of identical interruptions without progress. How should it continue?";
+                cortex_core::channels::record_technical_recovery_tx(
+                    db,
+                    &identity,
+                    &credential.channel_id,
+                    &json!({"decision":"ask_owner","reason":"Six series of identical interruptions made no progress.",
+                        "question":{"text":sixth,"description":"The retained evidence requires an owner decision.",
+                            "options":automatic::consultation_question_actions(db, "t", &request)?
+                                .into_iter().map(|action| json!({"action":action,"label":format!("Choose {action}")}))
+                                .collect::<Vec<_>>()}}),
+                )?;
+                cortex_core::channels::revoke_tx(db, &credential.channel_id)?;
+                db.execute(
+                    "UPDATE delegation_provisioning SET status='terminated' WHERE channel_id=?",
+                    [&credential.channel_id],
+                )?;
+                automatic::finish_consultation_tx(db, "t", owed.event, automatic::ConsultationDecision::AskOwner)?;
+                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
                 assert_eq!(domain::stop_tx(db, "t", reason)?, TaskState::WaitingUser);
                 assert!(automatic::owed(db, "t")?.is_none());
                 let (id, text): (String, String) = db.query_row(
@@ -4393,8 +4438,7 @@ mod restart_tests {
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                assert!(text.contains("the coordinator's turn was interrupted"), "{text}");
-                assert!(text.contains("sixth series"), "{text}");
+                assert_eq!(text, sixth);
                 let asked: String = db.query_row(
                     "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'",
                     [],

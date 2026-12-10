@@ -2648,11 +2648,25 @@ async fn prompt_failure_survives_managed_shutdown_and_worker_retry() {
                 ending["prompt_failure"].as_str().map(str::to_owned),
             ));
             assert!(settled.is_none(), "{reply}");
-            assert_eq!(
-                changes["changed_paths_complete"], false,
-                "{reply}: {changes}"
-            );
-            assert_eq!(changes["changed_paths_reason"], "turn_outcome_unknown");
+            if category == "deadline" {
+                // The write deadline ends the engine (signal:15) before the turn's
+                // listing, so the listing after engine exit is the complete change
+                // set (d899480c); the outcome itself stays unknown.
+                assert_eq!(
+                    changes["changed_paths_complete"], true,
+                    "{reply}: {changes}"
+                );
+                assert_eq!(
+                    changes["changed_paths_source"], "listing_after_engine_exit",
+                    "{reply}: {changes}"
+                );
+            } else {
+                assert_eq!(
+                    changes["changed_paths_complete"], false,
+                    "{reply}: {changes}"
+                );
+                assert_eq!(changes["changed_paths_reason"], "turn_outcome_unknown");
+            }
             if category == "protocol" {
                 assert_eq!(
                     changes["changed_paths"],
