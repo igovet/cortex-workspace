@@ -910,8 +910,33 @@ pub(crate) fn retained_identity(
     Ok(read_completed(destination, binding)?.backup_identity)
 }
 
+/// Stores this process is relocating. The fences below are POSIX locks, which every thread of one
+/// process shares, so two threads of the service opening one project would both pass them and each
+/// would discard the other's staging copy. The second one is refused `busy` and opens the store in place.
+static RELOCATING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+struct Relocating(PathBuf);
+
+impl Drop for Relocating {
+    fn drop(&mut self) {
+        if let Ok(mut active) = RELOCATING.lock() {
+            active.retain(|path| path != &self.0);
+        }
+    }
+}
+
+fn claim_relocation(source: &Path) -> CoreResult<Relocating> {
+    let mut active = RELOCATING.lock().map_err(|_| CoreError::Refused("busy"))?;
+    if active.iter().any(|path| path == source) {
+        return Err(CoreError::Refused("busy"));
+    }
+    active.push(source.to_path_buf());
+    Ok(Relocating(source.to_path_buf()))
+}
+
 pub(crate) fn relocate12(key: &ProjectKey, destination: &Path) -> CoreResult<()> {
     let source = key.anchor_directory();
+    let _claim = claim_relocation(&source)?;
     locks::private_directory(&source, false)?;
     let _access = fence(&source, ".access.lock")?;
     let _connections = fence(&source, ".connections.lock")?;
@@ -996,6 +1021,15 @@ pub(crate) fn relocate12(key: &ProjectKey, destination: &Path) -> CoreResult<()>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_thread_relocates_a_store_at_a_time() {
+        let source = std::path::Path::new("/nonexistent/relocation-claim-test");
+        let first = super::claim_relocation(source).unwrap();
+        assert_eq!(super::claim_relocation(source).err().map(|e| e.code()), Some("busy"));
+        drop(first);
+        drop(super::claim_relocation(source).unwrap());
+    }
+
     use super::*;
     use crate::store::{
         administration::{self, Removal, RootStatus},
