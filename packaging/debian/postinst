@@ -1,7 +1,8 @@
 #!/bin/sh
 # Best effort for active user managers only. Never enable linger or change user data.
 # Instances that preinst/prerm stopped for an upgrade are started again (also after an aborted
-# upgrade); still-active instances are restarted onto the new files. Markers are then cleared.
+# upgrade) by a restart, so one a desktop window started again during unpack also moves onto the new files;
+# still-active instances are restarted onto the new files. Markers are then cleared.
 case "$1" in configure|abort-upgrade) ;; *) exit 0;; esac
 marks=/run/@PACKAGE@/upgrade-active
 for directory in /run/user/[0-9]*; do
@@ -16,8 +17,10 @@ for directory in /run/user/[0-9]*; do
             /usr/bin/systemctl --user "$@" >/dev/null 2>&1 || :
     }
     userctl daemon-reload
+    # restart, not start: an open desktop window can start the service again while dpkg unpacks, so
+    # an instance may already be running the replaced binary; restart moves it onto the new files.
     if [ -e "$marks/$uid.@UNIT@" ]; then
-        userctl start @UNIT@
+        userctl restart @UNIT@
     else
         userctl try-restart @UNIT@
     fi
