@@ -7919,11 +7919,10 @@ impl CorePolicy {
                                 let replay:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?)",
                                     (&i.task,&c.channel_id,key),|r|r.get(0))?;
                                 let hints=if !replay {
-                                    let changed = crate::native_project::changed_plan_inputs(
+                                    if let Some(refusal) = crate::native_project::plan_inputs_refusal(
                                         db, &execution_root, &i.task, &c.channel_id, execution_checkout.as_ref(),
-                                    )?;
-                                    if !changed.is_empty() {
-                                        return Ok(crate::native_project::changed_plan_inputs_reply(changed));
+                                    )? {
+                                        return Ok(refusal);
                                     }
                                     let evidence=cortex_core::routing::evidence(db,&i.task,&root)?;
                                     if let Some(routes)=routing {

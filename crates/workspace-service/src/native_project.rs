@@ -910,11 +910,33 @@ fn plan_entry_metadata(root: &Path, path: &str) -> CoreResult<fs::Metadata> {
     Ok(openat(&folder, &name, libc::O_PATH)?.metadata()?)
 }
 
+/// Check the proposal's inputs; a stale set is retained as owed for any
+/// replacement coordinator and answered with the refusal, a fresh one settles it.
+pub(super) fn plan_inputs_refusal(
+    db: &rusqlite::Connection,
+    root: &Path,
+    task: &str,
+    actor: &str,
+    binding: Option<&Value>,
+) -> CoreResult<Option<Value>> {
+    let changed = changed_plan_inputs(db, root, task, actor, binding)?;
+    if changed.is_empty() {
+        cortex_core::recovery_context::clear_owed_plan_inputs(db, task)?;
+        return Ok(None);
+    }
+    let total = changed.len();
+    let listed: Vec<String> = changed.iter().take(16).cloned().collect();
+    cortex_core::recovery_context::record_owed_plan_inputs(db, task, &listed, total)?;
+    Ok(Some(changed_plan_inputs_reply(changed)))
+}
+
 pub(super) fn changed_plan_inputs_reply(mut paths: Vec<String>) -> Value {
     let total = paths.len();
     paths.truncate(16);
+    let batches = cortex_core::recovery_context::plan_input_read_batches(&paths);
     let value = json!({"code":"plan_inputs_changed","recorded":false,"paths":paths,"total":total,
-        "message":"The proposal's previously read files have changed or cannot be observed. Read the current paths with project_read and revise the proposal before submitting it again."});
+        "read_batches":batches,
+        "message":"The proposal's previously read files have changed or cannot be observed. Read every listed path (send each read_batches entry as the arguments of read_batch, or call project_read per path) and revise the proposal before submitting it again; a submission without those reads is refused again."});
     json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":true})
 }
 fn coverage(
@@ -2713,11 +2735,43 @@ mod long_line_tests {
         assert_eq!(refusal["isError"], true);
         assert_eq!(refusal["structuredContent"]["code"], "plan_inputs_changed");
         assert_eq!(refusal["structuredContent"]["recorded"], false);
+        // The refusal carries ready read arguments and the owed paths outlive the
+        // coordinator that received it.
+        let batch = &refusal["structuredContent"]["read_batches"][0]["calls"];
+        assert_eq!(batch[1]["tool"], "project_read");
+        assert_eq!(batch[1]["arguments"]["path"], "missing.txt");
+        let refuse = |c: &Credential| {
+            store
+                .write(|db| plan_inputs_refusal(db, &f.0, "t", &c.channel_id, None))
+                .unwrap()
+        };
+        assert!(refuse(&new).is_some());
+        store
+            .write(|db| channels::revoke_tx(db, &new.channel_id))
+            .unwrap();
+        let new = coordinator();
+        let owed = || {
+            store
+                .read(|db| cortex_core::recovery_context::snapshot(db, "t"))
+                .unwrap()["plan_inputs_owed"]
+                .clone()
+        };
+        assert_eq!(owed()["outstanding"], json!(["input.txt", "missing.txt"]));
+        assert_eq!(owed()["read_batches"][0]["calls"][0]["arguments"]["path"], "input.txt");
         let new_identity = identify(&new);
+        std::thread::sleep(std::time::Duration::from_millis(5));
         page(&store, &new_identity, &new, json!({"path":"input.txt"}));
+        assert_eq!(owed()["outstanding"], json!(["missing.txt"]));
+        assert_eq!(owed()["refreshed_since_refusal"], json!(["input.txt"]));
         assert_eq!(changed(), ["missing.txt"]);
+        assert_eq!(
+            refuse(&new).unwrap()["structuredContent"]["paths"],
+            json!(["missing.txt"])
+        );
         fs::remove_file(f.0.join("missing.txt")).unwrap();
         assert!(changed().is_empty());
+        assert!(refuse(&new).is_none());
+        assert!(owed().is_null());
     }
     #[test]
     fn plan_input_rehash_respects_its_budget_and_refuses_special_entries() {

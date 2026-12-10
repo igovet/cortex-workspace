@@ -608,6 +608,100 @@ fn environment(db: &Connection, task: &str) -> CoreResult<Value> {
         "facts":clipped_value(&facts, ENVIRONMENT_BUDGET),
         "note":"Host facts were observed at task start. If git.status is not_a_repository, choose a filesystem check for file claims. Recheck repository status if the checkout changes. The sudo probe checks only sudo -n true. For passwordless installation use the authorized package installer. For other authorized operations that allow a password, run the actual command with ordinary sudo through outside_command and keep SUDO_ASKPASS. Workspace shows a password field while sudo waits. A failed sudo -n probe cannot open that field. Report missing logins to the owner."}))
 }
+const OWED_PLAN_INPUTS_KEY: &str = "plan-inputs-owed";
+const OWED_PLAN_INPUTS_ACTOR: &str = "runtime";
+/// Most `project_read` members one `read_batch` call accepts.
+const READ_BATCH_MEMBERS: usize = 8;
+
+/// Ready-to-send `read_batch` arguments that read each path once, in batches of at
+/// most the advertised member limit.
+pub fn plan_input_read_batches(paths: &[String]) -> Vec<Value> {
+    paths
+        .chunks(READ_BATCH_MEMBERS)
+        .enumerate()
+        .map(|(batch, chunk)| {
+            let calls: Vec<Value> = chunk
+                .iter()
+                .enumerate()
+                .map(|(n, path)| {
+                    json!({"id":format!("r{}", batch * READ_BATCH_MEMBERS + n + 1),
+                    "tool":"project_read","arguments":{"path":path}})
+                })
+                .collect();
+            json!({"calls":calls})
+        })
+        .collect()
+}
+
+/// Retain the paths a refused proposal still owes a fresh planning read of, so a
+/// replacement coordinator inherits them. Each refusal replaces the list and counts.
+pub fn record_owed_plan_inputs(
+    db: &Connection,
+    task: &str,
+    paths: &[String],
+    total: usize,
+) -> CoreResult<()> {
+    let refusals: i64 = db
+        .query_row(
+            "SELECT coalesce(json_extract(result_json,'$.refusals'),0) FROM runtime_requests
+             WHERE task_id=? AND actor=? AND request_key=?",
+            (task, OWED_PLAN_INPUTS_ACTOR, OWED_PLAN_INPUTS_KEY),
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let value = json!({"paths":paths,"total":total,"refused_at":crate::now(),"refusals":refusals + 1});
+    db.execute(
+        "INSERT INTO runtime_requests(task_id,request_key,actor,operation,digest,result_json)
+         VALUES (?,?,?, 'plan_inputs_owed', 'owed', ?)
+         ON CONFLICT(task_id,actor,request_key) DO UPDATE SET result_json=excluded.result_json",
+        (task, OWED_PLAN_INPUTS_KEY, OWED_PLAN_INPUTS_ACTOR, value.to_string()),
+    )?;
+    Ok(())
+}
+
+/// The owed paths are settled once a proposal passes the freshness check.
+pub fn clear_owed_plan_inputs(db: &Connection, task: &str) -> CoreResult<()> {
+    db.execute(
+        "DELETE FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
+        (task, OWED_PLAN_INPUTS_ACTOR, OWED_PLAN_INPUTS_KEY),
+    )?;
+    Ok(())
+}
+
+/// The refused plan inputs not yet read again since the last refusal, with those
+/// that were. `None` when nothing is owed.
+fn owed_plan_inputs(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT result_json FROM runtime_requests WHERE task_id=? AND actor=? AND request_key=?",
+            (task, OWED_PLAN_INPUTS_ACTOR, OWED_PLAN_INPUTS_KEY),
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else { return Ok(None) };
+    let owed: Value = serde_json::from_str(&raw)?;
+    let refused_at = owed["refused_at"].as_str().unwrap_or_default();
+    let (mut outstanding, mut refreshed) = (Vec::new(), Vec::new());
+    for path in owed["paths"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let read: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_requests WHERE task_id=? AND operation='native_file_read'
+             AND json_extract(result_json,'$.path')=? AND json_extract(result_json,'$.observed_at')>?)",
+            (task, path, refused_at),
+            |r| r.get(0),
+        )?;
+        if read { refreshed.push(path.to_owned()) } else { outstanding.push(path.to_owned()) }
+    }
+    if outstanding.is_empty() {
+        return Ok(None);
+    }
+    let extra = owed["total"].as_u64().unwrap_or(0).saturating_sub(owed["paths"].as_array().map_or(0, |p| p.len() as u64));
+    Ok(Some(json!({
+        "outstanding":outstanding,"read_batches":plan_input_read_batches(&outstanding),
+        "refreshed_since_refusal":refreshed,"more_paths_not_listed":extra,
+        "refusals":owed["refusals"],
+        "note":"A proposal was refused because these previously read paths changed. Read them with the read_batch arguments here before submitting a proposal again; a submission without those reads is refused again. The runtime lists any remaining paths in its next refusal."})))
+}
 pub fn snapshot(db: &Connection, task: &str) -> CoreResult<Value> {
     snapshot_for(db, task, None)
 }
@@ -749,6 +843,9 @@ pub fn snapshot_for(
         "unresolved_commands":unresolved,"command_events_not_restated":command_events.min(COMMAND_EVENT_COUNT_LIMIT),
         "access_mode":crate::access::current(db,task)?,"clipping":notices});
     if own_assignment.is_none() {
+        if let Some(owed) = owed_plan_inputs(db, task)? {
+            context["plan_inputs_owed"] = owed;
+        }
         let retained_checkouts =
             crate::workspace::worktrees::assignments::recovery::planning_summary(db, task)?;
         if !retained_checkouts.is_empty() {

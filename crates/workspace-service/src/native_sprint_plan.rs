@@ -78,15 +78,14 @@ pub(super) async fn execute(
             .as_str()
             .ok_or(CoreError::Refused("invalid_request_key"))?;
         if arguments["final"] != false && !is_replay(db, &i.task, &c.channel_id, key)? {
-            let changed = crate::native_project::changed_plan_inputs(
+            if let Some(refusal) = crate::native_project::plan_inputs_refusal(
                 db,
                 &root,
                 &i.task,
                 &c.channel_id,
                 checkout.as_ref(),
-            )?;
-            if !changed.is_empty() {
-                return Ok(crate::native_project::changed_plan_inputs_reply(changed));
+            )? {
+                return Ok(refusal);
             }
         }
         submit_in_tx(db, &i.task, &c.channel_id, &arguments)
