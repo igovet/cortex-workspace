@@ -245,8 +245,8 @@ pub fn request(
                     if domain::task_language_tx(db, task)? == "ru" {
                         (
                             "Исключить эти результаты из поручения?",
-                            "Подтвердить исключение",
-                            "Сохранить текущий объём",
+                            "Confirm scope reduction",
+                            "Keep the current scope",
                             "Исключаемые проверки",
                         )
                     } else {
@@ -438,16 +438,9 @@ pub fn request(
             }
             let mut asked = asked;
             if owner_action == Some("close_as_is") {
-                let close = if domain::task_language_tx(db, task)? == "ru" {
-                    "Закрыть задачу как есть"
-                } else {
-                    "Close task as is"
-                };
-                let continue_label = if domain::task_language_tx(db, task)? == "ru" {
-                    "Продолжить работу"
-                } else {
-                    "Continue working"
-                };
+                // Fixed option labels are English whatever the task language.
+                let close = "Close task as is";
+                let continue_label = "Continue working";
                 if effective_owner_close {
                     // Preserve every coordinator-supplied option. Add typed
                     // semantics only to the unambiguous close label; all other

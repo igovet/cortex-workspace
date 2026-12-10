@@ -281,11 +281,14 @@ fn question_field(language: &str, form: &Value, prefix: &str) -> Option<String> 
     }
     for (index, option) in form["options"].as_array().into_iter().flatten().enumerate() {
         let field = format!("{prefix}options[{index}]");
-        if mismatches(language, option) {
+        // Fixed option labels are English whatever the task language, so a Russian task
+        // never refuses an English label; its prose (`detail`) is still checked.
+        let label_exempt = language == "ru";
+        if !label_exempt && mismatches(language, option) {
             return Some(field);
         }
         for key in ["label", "detail"] {
-            if mismatches(language, &option[key]) {
+            if !(label_exempt && key == "label") && mismatches(language, &option[key]) {
                 return Some(format!("{field}.{key}"));
             }
         }
@@ -609,11 +612,14 @@ mod tests {
         let documents = |name: &str, args: &Value| {
             crate::native_documents::execute(&store, &credential, &who, name, args)
         };
-        let question = json!({"question":"Как действуем?", "options":["OpenAI Codex", "Please choose the other route."],"request_key":"q"});
+        let question = json!({"question":"Как действуем?", "description":"Please choose the other route.","options":["OpenAI Codex", "Retry now: start a new round of every strategy"],"request_key":"q"});
         assert_eq!(
             mismatch("user_question_request", &question),
-            Some(("ru", "options[1]".into()))
+            Some(("ru", "description".into()))
         );
+        // Fixed option labels are English in a Russian task and are never refused.
+        let english_labels = json!({"question":"Как действуем?", "options":["Retry now: start a new round of every strategy", "Close as is"],"request_key":"q"});
+        assert_eq!(mismatch("user_question_request", &english_labels), None);
         assert_eq!(
             mismatch(
                 "user_question_request",

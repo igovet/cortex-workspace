@@ -134,7 +134,7 @@ fn ask_owner_infrastructure_tx(
     let (text, labels): (String, [&str; 3]) = if ru {
         (
             format!("Задача «{name}»: работа «{}» не продвигается: {what}. Автоматические повторы идут с растущей паузой. Как продолжить?", node_base(node)),
-            ["Повторить сейчас", "Поставить задачу на паузу", "Закрыть как есть"],
+            ["Retry now", "Pause the task", "Close as is"],
         )
     } else {
         (
@@ -981,7 +981,7 @@ pub fn ask_owner_stall_tx(
     let (text, labels): (String, [&str; 4]) = if ru {
         (
             format!("Задача «{name}»: работа{subject} не продвигается: {what}. Как продолжить?"),
-            ["Повторить сейчас", "Перепланировать шаг", "Поставить задачу на паузу", "Закрыть как есть"],
+            ["Retry now (allow it to try again)", "Replan the step", "Pause the task", "Close as is"],
         )
     } else {
         (

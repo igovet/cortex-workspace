@@ -157,3 +157,61 @@ fn a_task_with_no_next_action_is_escalated_by_the_stall_watchdog() {
         })
         .unwrap();
 }
+
+/// The fixed option labels of a runtime question are English whatever the task language
+/// (the body stays in the task's language); a question already open in an owner store with
+/// Russian labels still resolves when answered by one of those labels.
+#[test]
+fn russian_task_gets_english_option_labels_and_old_russian_labels_still_answer() {
+    let (_project, store, owner) = setup();
+    store
+        .write(|db| {
+            event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"ru"}}))?;
+            two_empty_turns(db, &owner)?;
+            assert!(dependency::no_progress_tx(db, "t")?);
+            let (text, options): (String, String) = db.query_row(
+                "SELECT text,options_json FROM pending_questions WHERE task_id='t' AND status='open'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert!(text.contains("не продвигается"), "the body stays Russian: {text}");
+            let options: serde_json::Value = serde_json::from_str(&options).unwrap();
+            let labels: Vec<_> = options
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["label"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                labels,
+                [
+                    "Retry now (allow it to try again)",
+                    "Replan the step",
+                    "Pause the task",
+                    "Close as is"
+                ]
+            );
+            let choice = |db: &Transaction<'_>, id: &str| -> CoreResult<String> {
+                Ok(db.query_row(
+                    "SELECT json_extract(payload_json,'$.choice') FROM runtime_events
+                     WHERE task_id='t' AND type='INFRASTRUCTURE_QUESTION_ANSWERED'
+                       AND json_extract(payload_json,'$.question_id')=?",
+                    [id],
+                    |r| r.get(0),
+                )?)
+            };
+            // A question stored by an earlier version carries Russian labels.
+            let old = |id: &str| {
+                json!({"question_id":id,
+                "options":["Повторить сейчас","Перепланировать шаг","Поставить задачу на паузу","Закрыть как есть"],
+                "option_ids":["retry_now","replan","pause","close_as_is"],
+                "runtime_infra":{"node":"","class":"stall"}})
+            };
+            infrastructure_answer_tx(db, "t", &old("pq_old"), "Закрыть как есть", None)?;
+            assert_eq!(choice(db, "pq_old")?, "close_as_is");
+            infrastructure_answer_tx(db, "t", &old("pq_old2"), "Поставить задачу на паузу", None)?;
+            assert_eq!(choice(db, "pq_old2")?, "pause");
+            Ok(())
+        })
+        .unwrap();
+}

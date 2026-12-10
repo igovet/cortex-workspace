@@ -2719,7 +2719,7 @@
             "type": "string"
           },
           "owner_action": {
-            "description": "Optional runtime-owned administrative proposal. Set only close_as_is when the owner must choose whether to close this task without certification; the runtime replaces the option labels with its fixed localized Close/Continue actions and records the typed action.",
+            "description": "Optional runtime-owned administrative proposal. Set only close_as_is when the owner must choose whether to close this task without certification; the runtime replaces the option labels with its fixed English Close/Continue actions and records the typed action.",
             "enum": ["close_as_is"],
             "type": "string"
           },

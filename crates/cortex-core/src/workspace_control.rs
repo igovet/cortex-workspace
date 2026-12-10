@@ -529,7 +529,8 @@ mod coordinator_card_tests {
                     if ru {
                         assert!(text.starts_with("Задача остановлена: не удалось запустить сессию воркера.\n\nЧто произошло: "), "{text}");
                         assert!(text.contains("Что можно сделать:") && text.ends_with("Что делать дальше?"), "{text}");
-                        assert_eq!(options, json!(domain::STOP_OPTIONS_RU).to_string());
+                        // Fixed option labels are English whatever the task language.
+                        assert_eq!(options, json!(domain::STOP_OPTIONS_EN).to_string());
                     } else {
                         assert!(text.starts_with("The task stopped: a worker session could not start.\n\nWhat happened: "), "{text}");
                         assert!(text.contains("What you can do:") && text.ends_with("What should happen next?"), "{text}");
@@ -539,7 +540,7 @@ mod coordinator_card_tests {
                 })
                 .unwrap();
         }
-        // The Russian finish option, exactly as offered, finishes the task.
+        // The legacy Russian finish label (questions already open in older stores) still finishes the task.
         store
             .write(|db| {
                 let id: String = db.query_row(
