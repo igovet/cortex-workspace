@@ -1,4 +1,4 @@
-import { sessionInState, acceptedVersionSuffix, automaticQueueOf, readableCheckReason, ACCESS_MODES, effortLabel, emptySession, engineLabel, isOpen, LANGUAGES, machineDefaults } from "@cortex/workspace-domain";
+import { sessionInState, acceptedVersionSuffix, automaticQueueOf, readableCheckReason, ACCESS_MODES, effortLabel, emptySession, engineLabel, isAnswered, isOpen, LANGUAGES, machineDefaults } from "@cortex/workspace-domain";
 import type { Check, Decision, EngineKey, Machine, Message, SessionOptions, TaskSession, TaskSettings, TimelineEntry, Worker, WorkerRoute, WorkerStatus } from "@cortex/workspace-domain";
 import { automaticAcceptanceHold, automaticStaleResultHold, staleResult, clock, interruptedTurn, ownerHold, currentModelId, plainChoice, readyLabel, readyStep, replanStopping, sameBranch, type TaskView, type WorkspaceIndex } from "./selectors";
 import { inTask, plainReason, resourceWaitLabel, STATUS_SETTINGS_PAGE } from "./status-text";
@@ -236,6 +236,8 @@ function chipOf(m: SessionModel): Chip {
   if (m.view.ownerIntegration) return { icon: "merge", tone: "st-warn", text: "Needs you", next: "Confirm integration" };
   if (m.view.waitFact) return { ...m.view.waitFact, icon: "hourglass" };
   if (m.view.automaticFact) return { ...m.view.automaticFact, icon: m.view.automaticFact.icon ?? "hourglass" };
+  // The task delivered its answer and stays open: nothing runs, and the owner's next message continues it.
+  if (isAnswered(task)) return { icon: "check-circle", tone: "st-warn", text: "Answered", next: "Waiting for you" };
   if (task.observedPhase === "recovery") {
     // A recovery whose stop or process exit is not confirmed does not wait for the owner: it waits for that evidence.
     const run = resumeState(m.view);
@@ -309,7 +311,7 @@ export const modeLabel = (id: string) => ACCESS_MODES.find(m => m.id === id)?.la
 export const languageLabel = (id: string) => LANGUAGES.find(l => l.id === id)?.label ?? id;
 /** A machine with no way to resume ends the run on Stop, and the button says so. */
 export function stopTaskBlocked(view: TaskView): string | undefined {
-  if (view.task.status !== "working" && view.task.status !== "needs_you") return "This task is not running";
+  if (view.task.status !== "working" && view.task.status !== "needs_you" || isAnswered(view.task)) return "This task is not running";
   if (view.unknown) return "Unavailable until this task's state is confirmed";
   if (view.machine.connection !== "connected") return `${view.machine.name} is offline`;
 }

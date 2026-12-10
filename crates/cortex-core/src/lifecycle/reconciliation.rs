@@ -2887,7 +2887,9 @@ mod tests {
             }
             let ok = submit_answer_tx(db, "t", "coordinator", "ok",
                 &json!({"text":"It is explained","informational":true,"informational_reason":"asks what the module does"}), None)?;
-            assert_eq!(ok["state"], "ANSWER_READY");
+            // A direct answer is delivered and the task stays open for the owner.
+            assert_eq!(ok["state"], "WAITING_USER");
+            assert!(answered(db, "t")?);
             Ok(())
         }).unwrap();
         drop(store);
@@ -2902,7 +2904,9 @@ mod tests {
             .unwrap();
         store.write(|db| {
             db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'", [])?;
-            submit_answer_tx(db, "t", "coordinator", "first", &json!({"text":"Original comparison","informational":true,"informational_reason":"asks only to compare"}), None)?;
+            // An earlier build closed a direct answer; its closed answer is what a rework binds to.
+            db.execute("UPDATE runtime_tasks SET state='ANSWER_READY',synthesis='Original comparison' WHERE task_id='t'", [])?;
+            lifecycle::event_tx(db, "t", "ANSWER_SUBMITTED", json!({"text":"Original comparison","outcomes":null}))?;
             super::super::completion::complete_tx(db, "t", &Default::default())?;
             let reopen = domain::owner_rework_tx(db, "t", json!({}))?;
             domain::state_tx(db, "t", TaskState::Planning, None)?;
@@ -2915,8 +2919,8 @@ mod tests {
                 [reopen])?;
 
             submit_answer_tx(db, "t", "coordinator", "followup", &json!({"text":"Clarified comparison","informational":true,"informational_reason":"asks only to clarify"}), None)?;
-            super::super::completion::complete_tx(db, "t", &Default::default())?;
-            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Completed);
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
+            assert!(answered(db, "t")?);
             assert_eq!(db.query_row("SELECT count(*) FROM runtime_nodes WHERE task_id='t'", [], |r| r.get::<_, i64>(0))?, 0);
             Ok(())
         }).unwrap();

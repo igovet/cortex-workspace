@@ -1,8 +1,11 @@
-import { acceptedVersionSuffix, automaticQueueOf, boardPhaseForTask, deliverableWaitText, dependencyReady, descriptionLabel, isOpen, orderReasonText, plainModel } from "@cortex/workspace-domain";
+import { acceptedVersionSuffix, automaticQueueOf, boardPhaseForTask, deliverableWaitText, dependencyReady, descriptionLabel, isAnswered, isOpen, orderReasonText, plainModel } from "@cortex/workspace-domain";
 import type { Decision as TaskDecision, Check, CheckOutcome, EngineWeeklyUsage, HoldActor, LiveSprintGraph, Machine, OwnerHoldAction, Project, PlanningFailure, Sprint, SprintOrder, SprintOrderPending, SprintRunMode, Task, TaskStatus, Worker, WorkspaceState } from "@cortex/workspace-domain";
 import type { Scope } from "./router";
 import { share } from "./stable";
 import { plainPhase, plainReason, plainStop, resourceWaitLabel } from "./status-text";
+
+/** What the owner reads for a task that delivered its answer and stays open. */
+export const ANSWERED_TEXT = "Answered, waiting for your reply";
 
 export const sprintModeLabel: Record<SprintRunMode, string> = { manual: "Manual", hybrid: "Hybrid", automatic: "Automatic" };
 
@@ -395,6 +398,8 @@ function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target:
   if (filesWait && task.status === "working") {
     return { text: filesWait.text, tone: "st-warn", icon: "hourglass" };
   }
+  // A delivered answer leaves the task open: it waits for the owner's next message and asks nothing.
+  if (isAnswered(task)) return { text: ANSWERED_TEXT, tone: "st-warn", icon: "check-circle" };
   if (task.observedPhase === "recovery" && task.process === "live") return { text: interruptedTurn(task.issue) ? "Turn interrupted; waiting for your message" : "Stopped; waiting for your message", tone: "st-warn", icon: "pause" };
   if (task.observedPhase && task.observedPhase !== "not_started") {
     const text = plainPhase(task.observedPhase);
@@ -726,6 +731,7 @@ export function decisionOf(view: TaskView): Decision {
     return { ...base, kind: "Decision", icon: "alert", tone: "st-warn", ask: humanStatus(hold.reason) };
   if (automaticAcceptanceHold(view)) return { ...base, kind: "Verification", icon: "alert", tone: "st-warn", ask: view.fact.text };
   if (task.conflict !== "none") return { ...base, kind: "Conflict", icon: "alert", tone: "st-bad", ask: `Merge conflict with ${view.target}` };
+  if (isAnswered(task)) return { ...base, kind: "Answered", icon: "check-circle", tone: "st-warn", ask: ANSWERED_TEXT };
   // The domain keeps the waiting reason as text, so the row label follows it rather than a separate kind.
   if (/permission/i.test(issue)) return { ...base, kind: "Permission", icon: "shield", tone: "st-warn", ask: issue };
   if (/question/i.test(issue)) return { ...base, kind: "Question", icon: "question", tone: "st-warn", ask: issue.replace(/^question:\s*/i, "") || issue };
