@@ -17,3 +17,9 @@ if (typeof Range !== "undefined" && typeof Range.prototype.getClientRects !== "f
 // (test/history-slices.test.tsx turns slicing on).
 import { sliceRows } from "./src/row-slicing";
 sliceRows(false);
+
+// Lazy screens (src/lazy-screens.tsx) are loaded before any test runs, so a render in a test is as synchronous as with static imports.
+import { beforeAll } from "vitest";
+import { preloadScreens } from "./src/lazy-screens";
+// After the test file has registered its mocks (a setup-file import would load the real modules first).
+beforeAll(async () => { if (typeof document !== "undefined") await preloadScreens(false); });

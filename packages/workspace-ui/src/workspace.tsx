@@ -9,7 +9,6 @@ import { AttachmentViewer } from "./attachment-viewer";
 import { nativeHistoryKey, shortcutKey } from "./markdown-field";
 import { createBuffers } from "./editor-buffers";
 import { QuestionNotifications } from "./notifications";
-import { NewPage } from "./newtask";
 import { TaskWorkspaceDock } from "./task-workspace";
 import { CODE_LANGUAGE } from "./code-support";
 import { installLinkSelection } from "./link-selection";
@@ -33,12 +32,11 @@ const sprintPlanningTask = (state: WorkspaceState, sprintId: string) => { const 
 /** The sprint a runtime task plans, or null for any other task (and for a legacy hidden planning run). */
 const planningTaskSprint = (state: WorkspaceState, taskId: string) => { const s = planningSprintOf(state, taskId); return s && planningTaskOf(state, s) ? s : null; };
 import { Archive } from "./archive";
-import { MachineDialogs } from "./machine-dialogs";
+import { MachineDialogs, NewPage, SettingsPage, Palette, Help, preloadScreens } from "./lazy-screens";
 import { SudoPrompts } from "./sudo-prompt";
 import { OwnerActions } from "./owner-actions";
 import { Inbox, NotFound } from "./pages";
 import { EmptyUntilRead, projectsPending } from "./skeleton";
-import { Help, Palette } from "./palette";
 import { createPanels, type createStreamingTextPreference } from "./prefs";
 import { createPress } from "./press";
 import { acceptNeedsTick } from "./review-model";
@@ -46,7 +44,6 @@ import { parseRoute, type Route, type Router } from "./router";
 import { TaskPage } from "./session";
 import { hasTaskPanelDestination, isSprintConversation, setDockPeek } from "./work-dock";
 import { reworkBinding, routeLabel, sessionModel, stopTaskBlocked } from "./session-model";
-import { SettingsPage } from "./settings";
 import { createSettingsState } from "./settings-state";
 import { SprintPage } from "./sprint";
 import { createWorkspaceStore, SAVE_ATTACHMENT, type StoreOptions } from "./store";
@@ -269,6 +266,8 @@ function TabPane(props: { id: number; shown: Accessor<boolean>; recent: Accessor
 
 /** The approved Workspace frame, on whatever port it is given. It has no backend of its own and no way to pick one. */
 export function Workspace(props: WorkspaceProps) {
+  // The other screens load as chunks after the first frame (lazy-screens.tsx).
+  requestAnimationFrame(() => requestAnimationFrame(() => void preloadScreens(true)));
   onCleanup(installLinkSelection(document, writeClipboard));
   const press = createPress();
   onCleanup(press.dispose);

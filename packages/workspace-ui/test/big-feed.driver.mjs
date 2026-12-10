@@ -19,10 +19,9 @@ const LIMITS = {stallMs: 50, keyMs: 100, openMs: 1500};
 // What does not meet LIMITS yet, as a ratchet: phase -> {stallMs, keyMs}. Each use is printed and going past it fails the run.
 // Measured 2026-12-10 on a shared host (load average 10-20) in software-drawn WebKitGTK, three runs each: the first frame of the app
 // (bundle, first layout and paint: the same 420-460 ms task whether the big feed is open or not, now one task where ten page reads
-// used to split it), the first keystrokes after the feed has been busy (454-467 ms; 840-911 ms before compact tool rows and
-// row slicing), a worker page's first paint (110-130 ms) and its live updates (62-75 ms once in six runs), and the screen switch.
-// `typing-live` (key max 48-67 ms) and every other phase now meet LIMITS.
-const KNOWN = {"open": {stallMs: 500}, "worker-open": {stallMs: 200}, "worker-live": {stallMs: 70}, "typing-idle": {keyMs: 500}, "switch": {stallMs: 100}, "report": {stallMs: 100}, "report-live": {stallMs: 150}, ...JSON.parse(process.env.BIG_FEED_KNOWN ?? "{}")};
+// used to split it), a worker page's first paint (110-130 ms) and its live updates (62-75 ms once in six runs), and the screen switch.
+// `typing-idle` (first key 440-690 ms before the composer lost its box-shadow transition, now 38-40 ms), `typing-live` (key max 49-82 ms) and every other phase meet LIMITS.
+const KNOWN = {"open": {stallMs: 500}, "worker-open": {stallMs: 200}, "worker-live": {stallMs: 70}, "switch": {stallMs: 100}, "report": {stallMs: 100}, "report-live": {stallMs: 150}, ...JSON.parse(process.env.BIG_FEED_KNOWN ?? "{}")};
 
 await main(async () => {
   const display = await startXvfb(WIDTH > 1900 || HEIGHT > 1150 ? "3840x2400x24" : undefined);
@@ -102,14 +101,27 @@ await main(async () => {
     await sleep(1);
     await phase("live", async () => { await live(quick ? 5 : 12); });
     // 4. Typing in the composer while updates arrive.
+    // `plain-key`: the same first keystrokes into a bare textarea outside the app, to tell the engine's own first-key cost (input method,
+    // text engine) from the app's.
+    if (args.includes("plain-key")) {
+      await js(`const t=document.createElement("textarea"); t.id="plain-key"; t.style.cssText="position:fixed;top:0;left:0;width:300px;height:40px;z-index:99999"; document.body.append(t); return 1`);
+      const [px, py] = await origin("#plain-key");
+      xdotool("mousemove", "--sync", px, py); xdotool("click", "1");
+      await sleep(.3);
+      await phase("plain-key", async () => { xdotool("type", "--delay", "70", "plain textarea"); await sleep(.5); });
+      await js("document.getElementById('plain-key').remove(); return 1");
+    }
     const composer = ".composer textarea, textarea, [contenteditable='true']";
     const [cx, cy] = await origin(composer);
     xdotool("mousemove", "--sync", cx, cy); xdotool("click", "1");
     await sleep(.3);
+    // What the first keys change around the field (diagnosis of the first-key cost): size changes of the feed and the field.
+    await js(`window.__sizes=[]; const t0=performance.now(); const ro=new ResizeObserver(es=>{for(const e of es)window.__sizes.push([e.target.className.split(" ")[0]||e.target.tagName, Math.round(performance.now()-t0), Math.round(e.contentRect.height)]);}); for(const el of [document.querySelector(".timeline"), document.querySelector(".composer textarea, textarea")]) if(el) ro.observe(el); return 1`);
     await phase("typing-idle", async () => {
       xdotool("type", "--delay", "70", "typing in a quiet page, one letter at a time");
       await sleep(.5);
     });
+    console.log(JSON.stringify({typingSizes: await js("return window.__sizes")}));
     await phase("typing-live", async () => {
       await js(`window.__liveTimer=setInterval(()=>bigFeed.live(),400); return 1`);
       xdotool("type", "--delay", "70", "typing while the conversation updates, one letter at a time");

@@ -13,7 +13,8 @@ if(!/^[a-z0-9-]+$/.test(label))throw Error("Use a simple evidence label");
 const out=root+".workspace-build/big-feed/"+label;
 const shots=root+".design-evidence/conversation/big-feed/"+label;
 await mkdir(shots,{recursive:true});
-await build({configFile:root+"packages/workspace-ui/vite.config.ts",root:root+"packages/workspace-ui",logLevel:"error",build:{outDir:out+"/bundle",emptyOutDir:true,...(process.env.BIG_FEED_UNMINIFIED?{minify:false}:{}),rollupOptions:{input:root+"packages/workspace-ui/test/big-feed.html"}}});
+// BIG_FEED_REUSE=1 serves the bundle an earlier run of this label built (to compare two builds back to back on a shared host).
+if(!process.env.BIG_FEED_REUSE)await build({configFile:root+"packages/workspace-ui/vite.config.ts",root:root+"packages/workspace-ui",logLevel:"error",build:{outDir:out+"/bundle",emptyOutDir:true,...(process.env.BIG_FEED_UNMINIFIED?{minify:false}:{}),rollupOptions:{input:root+"packages/workspace-ui/test/big-feed.html"}}});
 const server=createServer(async(req,res)=>{
  try {
   const path=new URL(req.url,"http://localhost").pathname;

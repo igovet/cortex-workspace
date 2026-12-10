@@ -40,6 +40,6 @@
     return { phase, ms: Math.round(performance.now() - started), frames: frames.length, frameP50: q(gaps, .5), frameP95: q(gaps, .95), frameMax: Math.max(0, ...gaps),
       over33: gaps.filter(g => g > 33).length, over50: gaps.filter(g => g > 50).length, timerMaxLate: Math.max(0, ...late), timerOver50: late.filter(l => l > 50).length,
       longtasks: P.longtask ? tasks.length : null, longtaskMax: P.longtask ? Math.max(0, ...tasks.map(t => t.ms)) : null, stalls: stalls.slice(0, 12), slow: slow.sort((a, b) => b.ms - a.ms).slice(0, 8),
-      keys: keys.length, keyP50: q(keys, .5), keyP95: q(keys, .95), keyMax: Math.max(0, ...keys) };
+      slowKeys: keys.map((k, i) => [i, k]).filter(x => x[1] > 100), keys: keys.length, keyP50: q(keys, .5), keyP95: q(keys, .95), keyMax: Math.max(0, ...keys) };
   };
 })();
