@@ -169,8 +169,10 @@ export function placeFocus(el: HTMLElement | null | undefined, options?: FocusOp
 /** A native disclosure whose body exists only while it is open. */
 export function LazyDetails(props: { class?: string; open?: boolean; summary: JSX.Element; children: JSX.Element }) {
   const [opened, setOpened] = createSignal(props.open ?? false);
-  createEffect(on(() => props.open, open => { if (open !== undefined) setOpened(open); }, { defer: true }));
-  return <details class={props.class} open={opened()} on:toggle={event => setOpened(event.currentTarget.open)}>
+  // `open` is a default that a refresh may recompute: once the reader has opened or closed it, their choice stands.
+  let chosen = false;
+  createEffect(on(() => props.open, open => { if (open !== undefined && !chosen) setOpened(open); }, { defer: true }));
+  return <details class={props.class} open={opened()} on:toggle={event => { const open = event.currentTarget.open; if (open !== opened()) chosen = true; setOpened(open); }}>
     {props.summary}<Show when={opened()}>{props.children}</Show>
   </details>;
 }

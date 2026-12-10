@@ -1,6 +1,7 @@
 import { createMemo, createResource, createSignal, For, Show } from "solid-js";
 import { FEATURES, type ReleaseGateId, type ReleaseQualification, type ReleaseGateDiagnostic, type ReleaseLogRef } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
+import { Keyed } from "./kit";
 
 const gates = {
   package_stamp: "releasePackageStamp",
@@ -26,11 +27,12 @@ const digest = (value: string | null | undefined) => typeof value === "string" &
 function FailureDetails(props: { diagnostic: ReleaseGateDiagnostic; projectId: string; taskId: string }) {
   const ws = useWs();
   const [open, setOpen] = createSignal(false);
-  const log = () => {
+  // The same log in a refreshed diagnostic is the same log: it is not read again, and an opened one stays open.
+  const log = createMemo(() => {
     const ref = props.diagnostic.logRef;
     return ref && digest(ref.id) && digest(ref.sha256) && Number.isSafeInteger(ref.sizeBytes)
       && ref.sizeBytes > 0 && ref.sizeBytes <= 32768 && ws.can(FEATURES.releaseLog) && ws.store.readReleaseLog ? ref : undefined;
-  };
+  }, undefined, { equals: (a, b) => a?.id === b?.id && a?.sha256 === b?.sha256 && a?.sizeBytes === b?.sizeBytes });
   const [content] = createResource(() => open() && log(), async (ref: ReleaseLogRef) => {
     try { return { text: await ws.store.readReleaseLog!(props.projectId, props.taskId, ref) }; }
     catch { return { error: true }; }
@@ -63,7 +65,7 @@ export function ReleaseChecks(props: { qualification: ReleaseQualification; proj
   const rows = createMemo(() => Object.entries(gates).map(([id, label]) => {
     const matches = Array.isArray(fact().gates) ? fact().gates.filter(g => g?.id === id) : [];
     const status = matches.length === 1 ? matches[0].status : undefined;
-    return { label, diagnostic: (status === "failed" || status === "incomplete") && fact().diagnostics?.[id as ReleaseGateId], status: status && Object.hasOwn(statusLabels, status) ? status : undefined };
+    return { id, label, diagnostic: (status === "failed" || status === "incomplete") && fact().diagnostics?.[id as ReleaseGateId], status: status && Object.hasOwn(statusLabels, status) ? status : undefined };
   }));
   const qualified = () => fact().profile === "cortex_desktop_deb_v1" && !fact().reason && fact().state === "qualified" && digest(fact().sourceDigest) && fact().sourceDigest === fact().checkoutSourceDigest && digest(fact().archiveSha256)
     && fact().gates?.length === rows().length && rows().every(row => row.status === "passed");
@@ -86,13 +88,14 @@ export function ReleaseChecks(props: { qualification: ReleaseQualification; proj
         <dt>{ws.t("releaseArchiveDigest")}</dt>
         <dd class="mono">{digest(fact().archiveSha256) ? fact().archiveSha256 : ws.t("releaseNotReported")}</dd>
       </dl>
-      <ul class="release-checks__gates"><For each={rows()}>{row => <li>
-        <span>{ws.t(row.label)}</span>
-        <span classList={{ "st-warn": row.status === "failed" || row.status === "incomplete", muted: row.status !== "failed" && row.status !== "incomplete" }}>
-          {ws.t(row.status ? statusLabels[row.status] : "releaseNotReported")}
+      <ul class="release-checks__gates"><Keyed each={rows()} by={r => r.id}>{row => <li>
+        <span>{ws.t(row().label)}</span>
+        <span classList={{ "st-warn": row().status === "failed" || row().status === "incomplete", muted: row().status !== "failed" && row().status !== "incomplete" }}>
+          {ws.t(row().status ? statusLabels[row().status!] : "releaseNotReported")}
         </span>
-        <Show when={row.diagnostic} keyed>{diagnostic => <FailureDetails diagnostic={diagnostic} projectId={props.projectId} taskId={props.taskId} />}</Show>
-      </li>}</For></ul>
+        {/* Not keyed: a refresh brings a new diagnostic object, and the opened log must stay. */}
+        <Show when={row().diagnostic}>{diagnostic => <FailureDetails diagnostic={diagnostic()} projectId={props.projectId} taskId={props.taskId} />}</Show>
+      </li>}</Keyed></ul>
     </div>
   </section>;
 }

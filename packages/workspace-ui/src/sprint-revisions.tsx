@@ -1,6 +1,7 @@
 import { createSignal, For, Show } from "solid-js";
 import type { LiveSprintGraph, Sprint, SprintRevision, SprintRevisionChange } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
+import { Keyed } from "./kit";
 import { editNotice } from "./live-graph";
 import { workspaceCopy } from "./copy";
 
@@ -83,19 +84,19 @@ export function SprintRevisions(props: { sprint: Sprint; graph: LiveSprintGraph 
   return <Show when={shown().length > 0}>
     <section class="sp-revisions" aria-label={props.history ? workspaceCopy("sprintRevisionHistory") : "Sprint changes"}>
       <Show when={props.history}><div class="w500">{workspaceCopy("sprintRevisionHistory")}</div></Show>
-      <For each={[...shown()].reverse()}>{r => <div class="sp-revision" role="group" aria-label={revisionHeading(r, title)}>
-        <div class="sp-rev-head"><span class="w500">{revisionHeading(r, title)}</span><span class="cap muted">{revisionStatus(r)}</span></div>
-        <Show when={r.reason}><p class="sp-rev-reason">{r.reason}</p></Show>
-        <Show when={r.startedAffected?.length}><div>{ws.t("sprintAffectedStarted")}<ul><For each={r.startedAffected}>{id => <li>{ws.store.index().byId.get(id)?.task.title ?? id}</li>}</For></ul></div></Show>
-        <ul class="sp-rev-changes">{<For each={r.changes}>{c => <ChangeDiff change={c} title={title} current={current} />}</For>}</ul>
-        <Show when={!props.history && r.status === "awaiting_owner"}>
+      <Keyed each={[...shown()].reverse()} by={x => x.revisionId}>{r => <div class="sp-revision" role="group" aria-label={revisionHeading(r(), title)}>
+        <div class="sp-rev-head"><span class="w500">{revisionHeading(r(), title)}</span><span class="cap muted">{revisionStatus(r())}</span></div>
+        <Show when={r().reason}><p class="sp-rev-reason">{r().reason}</p></Show>
+        <Show when={r().startedAffected?.length}><div>{ws.t("sprintAffectedStarted")}<ul><For each={r().startedAffected}>{id => <li>{ws.store.index().byId.get(id)?.task.title ?? id}</li>}</For></ul></div></Show>
+        <ul class="sp-rev-changes">{<For each={r().changes}>{c => <ChangeDiff change={c} title={title} current={current} />}</For>}</ul>
+        <Show when={!props.history && r().status === "awaiting_owner"}>
           <div class="row gap sp-rev-actions">
-            <Show when={!r.applied}><button class="btn btn-primary btn-sm" disabled={busy()} onClick={() => void act(r, true)}>Apply</button></Show>
-            <button class="btn btn-line btn-sm" disabled={busy()} onClick={() => void act(r, false)}>{r.applied ? "Dismiss" : "Reject"}</button>
+            <Show when={!r().applied}><button class="btn btn-primary btn-sm" disabled={busy()} onClick={() => void act(r(), true)}>Apply</button></Show>
+            <button class="btn btn-line btn-sm" disabled={busy()} onClick={() => void act(r(), false)}>{r().applied ? "Dismiss" : "Reject"}</button>
           </div>
-          <Show when={r.changes.some(c => c.op === "propose_cancel")}><span class="cap faint">Nothing is cancelled for a proposal; cancel the task yourself if you agree.</span></Show>
+          <Show when={r().changes.some(c => c.op === "propose_cancel")}><span class="cap faint">Nothing is cancelled for a proposal; cancel the task yourself if you agree.</span></Show>
         </Show>
-      </div>}</For>
+      </div>}</Keyed>
       <Show when={notice()}><div class="cap" role="status">{notice()}</div></Show>
     </section>
   </Show>;

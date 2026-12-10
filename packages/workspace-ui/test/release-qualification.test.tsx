@@ -92,3 +92,21 @@ it("opens only the selected failure log and withdraws it when the evidence chang
   expect(panel()?.textContent).toContain("Exit code 101");
   expect(panel()?.querySelector("button, pre")).toBeNull();
 });
+
+it("keeps an opened failure log open across a refresh that brings new evidence objects", async () => {
+  const ref = { id: "a".repeat(64), sha256: "b".repeat(64), sizeBytes: 12 };
+  const read = vi.fn().mockResolvedValue("private text");
+  const { show } = await mount("/m/local/t/t", true, read);
+  const failed = (): ReleaseQualification => ({ ...passed, state: "blocked", gates: [{ id: "no_paid_suite", status: "failed" }],
+    diagnostics: { no_paid_suite: { exitCode: 101, rustFailures: [{ kind: "test", name: "store::rollback" }], logRef: { ...ref } } } });
+  await show(failed());
+  panel()!.querySelector("button")!.click();
+  await settle();
+  expect(panel()?.querySelector("pre")?.textContent).toBe("private text");
+  const row = panel()!.querySelector("li");
+  await show(failed());
+  await show(failed());
+  expect(panel()?.querySelector("pre")?.textContent).toBe("private text");
+  expect(panel()!.querySelector("li")).toBe(row);
+  expect(read).toHaveBeenCalledTimes(1);
+});
