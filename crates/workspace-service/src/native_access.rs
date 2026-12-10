@@ -531,6 +531,9 @@ async fn execute_as(
         if i.read_only && write {
             return Err(CoreError::Refused("read_only_outside_command_refused"));
         }
+        if write && cortex_core::lifecycle::plan::answer_plan(db, &i.task)? {
+            return Err(CoreError::Refused("answer_plan_read_only"));
+        }
         // Assignment scope grants project-relative targets only. No mode or
         // outside consent can widen it for a managed Codex channel.
         if scoped && write {

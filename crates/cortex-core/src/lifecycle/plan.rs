@@ -12,6 +12,46 @@ pub(crate) mod recovery_execution;
 const CONSULTATION: &str = "_consultation";
 const RESERVED_ROLES: [&str; 3] = ["code-reviewer", "build-verification", "senior-consultant"];
 pub const PLANNABLE_ROLES: [&str; 2] = ["explorer", "general"];
+/// A plan's deliverable. An answer plan only investigates: its workers are read-only,
+/// no review, verification or synthesis runs, and the coordinator answers the owner
+/// from the finished workers' reports. Changes (the default) keep every gate.
+pub const ANSWER: &str = "answer";
+pub const CHANGES: &str = "changes";
+pub const MISSING_PIECE_MAX: usize = 1000;
+/// Answer plans one owner message may start: the first, then one more that names
+/// the piece the first could not establish.
+pub const MAX_ANSWER_PLANS: i64 = 2;
+/// Recorded when every worker of an answer plan finished (no review or verification runs).
+pub const ANSWER_PLAN_FINISHED: &str = "ANSWER_PLAN_FINISHED";
+/// The coordinator's continuation reason after an answer plan finished.
+pub const ANSWER_PLAN_RESULTS_READY: &str = "answer_plan_results_ready";
+
+/// The deliverable a plan declares (`changes` when it names none).
+pub fn deliverable_of(plan: &Value) -> CoreResult<&'static str> {
+    match plan.get("deliverable") {
+        None | Some(Value::Null) => Ok(CHANGES),
+        Some(v) if v == ANSWER => Ok(ANSWER),
+        Some(v) if v == CHANGES => Ok(CHANGES),
+        _ => refuse("invalid_plan_deliverable"),
+    }
+}
+
+/// Whether the plan in force of the task is an answer plan.
+pub fn answer_plan(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(plan_in_force(db, task)?.is_some_and(|plan| plan["deliverable"] == ANSWER))
+}
+
+/// Answer plans accepted since the owner last spoke or the task was reopened.
+fn answer_plans_since_owner_input(db: &Connection, task: &str) -> CoreResult<i64> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type='PLAN_ACCEPTED'
+         AND json_extract(payload_json,'$.plan.deliverable')='answer'
+         AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+             AND type IN ('USER_STEERING','TASK_REOPENED','USER_ANSWER_RECEIVED')),0)",
+        [task],
+        |r| r.get(0),
+    )?)
+}
 
 /// Complexity used for a runtime-created review of a submitted sprint plan.
 /// Reviews inherit the most demanding task in the plan; missing or malformed
@@ -1284,12 +1324,33 @@ fn validate_inner(
     let obj = plan
         .as_object()
         .ok_or(CoreError::Refused("invalid_plan_fields"))?;
+    let deliverable = deliverable_of(plan)?;
+    let answer = deliverable == ANSWER;
+    if answer {
+        // An answer plan changes nothing, so the runtime has nothing to verify.
+        if plan["verification"].as_array().is_some_and(|v| !v.is_empty())
+            || plan.get("verification").is_some_and(|v| !v.is_array() && !v.is_null())
+        {
+            return refuse("answer_plan_verification_unexpected");
+        }
+    }
+    if let Some(piece) = obj.get("missing_piece") {
+        if !answer
+            || piece
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty() || s.chars().count() > MISSING_PIECE_MAX)
+        {
+            return refuse("invalid_plan_fields");
+        }
+    }
     if !obj.contains_key("tasks")
-        || !obj.contains_key("verification")
+        || (!obj.contains_key("verification") && !answer)
         || obj.keys().any(|k| {
             ![
                 "tasks",
                 "verification",
+                "deliverable",
+                "missing_piece",
                 "outcomes",
                 "verification_requires_outcomes",
                 super::scope_reduction::CHECK_BINDINGS,
@@ -1304,12 +1365,22 @@ fn validate_inner(
     super::review::private_handoff::validate_plan(plan)?;
     // Preserve the existing refusal precedence (syntax, compound, trivial), while
     // reporting independent failures without exposing any command arguments.
-    let parsed = verification(&plan["verification"]);
+    let no_commands = json!([]);
+    let verification_value = if answer {
+        &no_commands
+    } else {
+        &plan["verification"]
+    };
+    let parsed = if answer {
+        Ok(Vec::new())
+    } else {
+        verification(verification_value)
+    };
     let parse_code = parsed.as_ref().err().map(CoreError::code);
     if parse_code == Some("verification_required") {
         return Err(parsed.unwrap_err());
     }
-    let commands = plan["verification"].as_array().expect("validated array");
+    let commands = verification_value.as_array().expect("validated array");
     let mut entries = Vec::new();
     for (index, command) in commands.iter().enumerate() {
         let single = verification(&json!([command]));
@@ -1345,6 +1416,9 @@ fn validate_inner(
         .filter(|a| !a.is_empty() && a.len() <= MAX_NODES)
         .ok_or(CoreError::Refused("invalid_plan_size"))?;
     let mut normalized = plan.clone();
+    if answer {
+        normalized["verification"] = json!([]);
+    }
     let mut graph = Vec::new();
     for (index, n) in tasks.iter().enumerate() {
         let fields = n
@@ -1559,6 +1633,11 @@ pub fn steerable_plan(stored: &Value) -> CoreResult<Value> {
         tasks.push(node);
     }
     let mut editable = json!({"tasks":tasks,"verification":stored["verification"]});
+    for key in ["deliverable", "missing_piece"] {
+        if let Some(value) = stored.get(key) {
+            editable[key] = value.clone();
+        }
+    }
     if let Some(required) = stored.get("verification_requires_outcomes") {
         editable["verification_requires_outcomes"] = required.clone();
     }
@@ -1802,6 +1881,15 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
             proposal[CARRIED] = json!(entries);
         }
     }
+    // The deliverable belongs to the accepted plan; an amendment never changes it.
+    if proposal.is_object() {
+        match old.get("deliverable") {
+            Some(kind) => proposal["deliverable"] = kind.clone(),
+            None => {
+                proposal.as_object_mut().unwrap().remove("deliverable");
+            }
+        }
+    }
     check_outcome_limit(
         old["outcomes"].as_array().map_or(0, Vec::len),
         proposal["outcomes"].as_array().map_or(0, Vec::len),
@@ -1819,6 +1907,11 @@ pub fn amend_active_tx(db: &Transaction<'_>, task: &str, args: &Value) -> CoreRe
     let mut next = super::sprint_planning::validate_plan(db, task, &carried, |plan| {
         validate_inner(plan, legacy_unchanged, Some(&old))
     })?;
+    if next["deliverable"] == ANSWER {
+        for node in next["tasks"].as_array_mut().into_iter().flatten() {
+            node["read_only"] = json!(true);
+        }
+    }
     if next.get("typed_output_bindings").is_none() {
         if let Some(previous) = old.get("typed_output_bindings") {
             next["typed_output_bindings"] = previous.clone();
@@ -2211,6 +2304,26 @@ pub fn accept_routed_tx(
         if state != TaskState::Planning {
             return refuse("plan_not_expected");
         }
+        // An answer plan is one investigation for the owner's question. Another one is
+        // allowed only for a piece the first could not establish, and only once.
+        let mut canonical = canonical.clone();
+        if canonical["deliverable"] == ANSWER {
+            let earlier = answer_plans_since_owner_input(db, task)?;
+            if earlier >= MAX_ANSWER_PLANS {
+                return refuse("answer_plan_replan_limit");
+            }
+            if earlier >= 1 && canonical.get("missing_piece").is_none() {
+                return refuse("answer_plan_missing_piece_required");
+            }
+            if earlier == 0 {
+                canonical.as_object_mut().unwrap().remove("missing_piece");
+            }
+            // Workers of an answer plan never write the project: the runtime marks every
+            // node read-only, so no write reservation, project write or outside write exists.
+            for node in canonical["tasks"].as_array_mut().unwrap() {
+                node["read_only"] = json!(true);
+            }
+        }
         for node in canonical["tasks"].as_array().unwrap() {
             validate_competency_decision(node)?;
         }
@@ -2243,7 +2356,6 @@ pub fn accept_routed_tx(
         }
         // Required verification commands (failed checks, an approved stage that missed the
         // goal) are runtime-owned: a plan that leaves one out gets it appended, never refused.
-        let mut canonical = canonical.clone();
         // Step size belongs to the runtime: fold tiny same-role steps into coherent
         // deliverables before ownership binding. Nodes of the plan in force stay as
         // submitted so retained work keeps its node.
@@ -2263,7 +2375,10 @@ pub fn accept_routed_tx(
         // multi-node plan cannot publish an ambiguous artifact.
         crate::deliverables::bind_plan_outputs(db, task, &mut canonical)?;
         let scope = super::scope_reduction::current(db, task)?;
-        let previous = plan_in_force(db, task)?;
+        // The outcomes of an answer plan were the reply to the owner, which was (or can be)
+        // delivered without changes: a plan for changes that follows starts from the goal.
+        let previous = plan_in_force(db, task)?
+            .filter(|p| !(p["deliverable"] == ANSWER && canonical["deliverable"] != ANSWER));
         if let (Some(scope), Some(previous)) = (&scope, &previous) {
             super::scope_reduction::apply_replacement(previous, scope, &mut canonical)?;
         }

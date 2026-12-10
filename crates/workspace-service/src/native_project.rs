@@ -134,6 +134,10 @@ pub(super) fn writable_for_command(
     if crate::native_engine_policy::read_only(i) {
         return Err(CoreError::Refused("writing_worker_required"));
     }
+    // An answer plan only investigates: no worker of it writes the project.
+    if cortex_core::lifecycle::plan::answer_plan(db, &i.task)? {
+        return Err(CoreError::Refused("answer_plan_read_only"));
+    }
     // A read-only sprint planning task never writes the project.
     if cortex_core::lifecycle::sprint_planning::enabled(db, &i.task)? {
         return Err(CoreError::Refused("read_only_task_writer_refused"));

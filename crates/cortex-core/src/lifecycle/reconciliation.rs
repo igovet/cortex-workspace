@@ -1820,11 +1820,92 @@ pub(super) fn informational_grounds(
     Ok(exact.then_some("informational_followup"))
 }
 
+/// Marker of a task that delivered an answer and stays open: `WAITING_USER` with this
+/// blocker, nothing scheduled, until the owner writes again.
+pub const ANSWERED: &str = "answer_delivered";
+/// The runtime's record that an answer reached the owner and the task now waits for them.
+pub const TASK_ANSWERED: &str = "TASK_ANSWERED";
+
+/// Whether the task is in its open, idle answered state.
+pub fn answered(db: &Connection, task: &str) -> CoreResult<bool> {
+    Ok(db
+        .query_row(
+            "SELECT state='WAITING_USER' AND blocker=?2 FROM runtime_tasks WHERE task_id=?1",
+            (task, ANSWERED),
+            |r| r.get::<_, Option<bool>>(0),
+        )?
+        .unwrap_or(false))
+}
+
+/// An answer the task delivers without ending: the answer to a question that needed no
+/// plan, the answer composed from an answer plan's findings, or the answer to a follow-up
+/// of either. The task then waits for the owner instead of closing.
+fn holds_open(grounds: Option<&str>) -> bool {
+    matches!(
+        grounds,
+        Some("informational" | "informational_followup" | "answer_plan" | "answered_followup")
+    )
+}
+
+/// The coordinator may answer after an answer plan: every worker finished, nothing runs,
+/// and either the findings just came back or the owner wrote after the last answer.
+fn answer_plan_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'static str>> {
+    if super::sprint_planning::enabled(db, task)? || super::automatic::enabled(db, task)? {
+        return Ok(None);
+    }
+    let (state, revision): (String, i64) = db.query_row(
+        "SELECT state,revision FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if state != "PLANNING" || revision == 0 || !plan::answer_plan(db, task)? {
+        return Ok(None);
+    }
+    let unfinished: bool = db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?1 AND revision=?2 AND stage='execution')
+         OR EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?1 AND revision=?2 AND status!='completed')",
+        (task, revision),
+        |r| r.get(0),
+    )?;
+    if unfinished {
+        return Ok(None);
+    }
+    let boundary: i64 = db.query_row(
+        "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=? AND type='PLAN_ACCEPTED'",
+        [task],
+        |r| r.get(0),
+    )?;
+    let answered: Option<i64> = db.query_row(
+        "SELECT max(id) FROM runtime_events WHERE task_id=? AND type=? AND id>?",
+        (task, TASK_ANSWERED, boundary),
+        |r| r.get(0),
+    )?;
+    Ok(match answered {
+        Some(answered) => db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type='USER_STEERING' AND id>?)",
+                (task, answered),
+                |r| r.get::<_, bool>(0),
+            )?
+            .then_some("answered_followup"),
+        None => db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type=? AND id>?)",
+                (task, plan::ANSWER_PLAN_FINISHED, boundary),
+                |r| r.get::<_, bool>(0),
+            )?
+            .then_some("answer_plan"),
+    })
+}
+
 /// Why a direct answer is allowed. Only a close decision or the runtime's
 /// existing stop-release path allows the answer to leave goal outcomes unfinished.
 pub fn answer_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'static str>> {
     let allowed = |v: bool, why: &'static str| Ok(v.then_some(why));
     if let Some(grounds) = informational_grounds(db, task)? {
+        return Ok(Some(grounds));
+    }
+    if let Some(grounds) = answer_plan_grounds(db, task)? {
         return Ok(Some(grounds));
     }
     if super::automatic::enabled(db, task)? || domain::owner_rework_needs_plan(db, task)? {
@@ -2211,13 +2292,18 @@ pub fn submit_answer_tx(
         // An answer without any plan is allowed only when the coordinator says
         // explicitly that the request is informational. Absence of a plan or of
         // writes is not that signal: a request to change something is planned.
-        if matches!(grounds, Some("informational" | "informational_followup"))
-            && !(args["informational"] == json!(true)
+        if matches!(
+            grounds,
+            Some("informational" | "informational_followup" | "answered_followup")
+        ) && !(args["informational"] == json!(true)
                 && args["informational_reason"]
                     .as_str()
                     .is_some_and(|reason| !reason.trim().is_empty()))
         {
             return refuse("direct_answer_informational_signal_required");
+        }
+        if holds_open(grounds) {
+            return hold_answer_tx(db, task, actor, args, grounds.unwrap(), revision);
         }
         let owner_closed = grounds == Some("owner_closed");
         let owner_finish = if owner_closed {
@@ -2367,6 +2453,72 @@ pub fn submit_answer_tx(
         domain::state_tx(db, task, target, None)?;
         Ok(json!({"recorded":true,"state":target}))
     })
+}
+/// Deliver an answer and keep the task open. Nothing is closed, certified or scheduled:
+/// the answer is recorded and shown in the conversation, and the task waits for the owner
+/// (`WAITING_USER` with [`ANSWERED`]); their next message reopens the same task through
+/// the ordinary steering path. All of it commits in one transaction.
+fn hold_answer_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    actor: &str,
+    args: &Value,
+    grounds: &str,
+    revision: i64,
+) -> CoreResult<Value> {
+    let text = disclosed_with_reviewed_pass(
+        db,
+        task,
+        args["text"]
+            .as_str()
+            .ok_or(CoreError::Refused("synthesis_text_required"))?,
+        &args["not_verified"],
+        true,
+    )?;
+    db.execute(
+        "UPDATE runtime_tasks SET synthesis=? WHERE task_id=?",
+        (&text, task),
+    )?;
+    let deliverable = if revision > 0 { plan::ANSWER } else { "direct" };
+    let submitted = event_tx(
+        db,
+        task,
+        "ANSWER_SUBMITTED",
+        json!({"text":text,"not_verified":args["not_verified"],"actor":actor,"outcomes":Value::Null,
+            "strategy":(revision == 0).then(|| json!({"mode":crate::strategy::Mode::Direct.name(),"ground":grounds})),
+            "held_open":true,"deliverable":deliverable,"revision":revision}),
+    )?;
+    let at = crate::now();
+    let sessions = db
+        .prepare("SELECT session_id FROM acp_host_sessions WHERE task_id=?")?
+        .query_map([task], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for session in sessions {
+        let mut seq: i64 = db.query_row(
+            "SELECT coalesce(max(seq),-1)+1 FROM (
+                SELECT seq FROM host_transcript WHERE session_id=? UNION ALL
+                SELECT seq FROM host_updates WHERE session_id=?)",
+            (&session, &session),
+            |r| r.get(0),
+        )?;
+        let message = format!("answer:{session}:{seq}");
+        let chars: Vec<char> = text.chars().collect();
+        for part in chars.chunks(16_000) {
+            db.execute(
+                "INSERT INTO host_transcript(session_id,seq,kind,text,message_id,created_at) VALUES (?,?,'agent_message',?,?,?)",
+                (&session, seq, part.iter().collect::<String>(), &message, &at),
+            )?;
+            seq += 1;
+        }
+    }
+    event_tx(
+        db,
+        task,
+        TASK_ANSWERED,
+        json!({"revision":revision,"answer_event":submitted,"deliverable":deliverable,"ground":grounds}),
+    )?;
+    domain::state_tx(db, task, TaskState::WaitingUser, Some(ANSWERED))?;
+    Ok(json!({"recorded":true,"state":TaskState::WaitingUser,"answered":true}))
 }
 pub fn submit_verification_tx(
     db: &Transaction<'_>,

@@ -707,6 +707,12 @@ fn task_card(
                 at = field(r, "updated_at").map(str::to_owned);
                 if state != "unknown" {
                     reason = field(t, "wait_reason").map(str::to_owned);
+                    // An answered task is open and idle: it waits for the owner's next message.
+                    if raw == "WAITING_USER"
+                        && field(r, "blocker") == Some(crate::lifecycle::reconciliation::ANSWERED)
+                    {
+                        reason = Some(crate::lifecycle::reconciliation::ANSWERED.to_owned());
+                    }
                     if raw == "WAITING_USER"
                         && field(r, "blocker") == Some("owner_question_authoring_pending")
                         && crate::lifecycle::question_routing::pending(db, runtime)?

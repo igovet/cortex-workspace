@@ -7,13 +7,13 @@
       "3f2fde80256358bc6b166c7a59c65f564691c43fd199a17c9aaed92ce747dd70",
       "ef2f15b31f3afd4678aadf6782913ff9defdf38d25de997e5b3e30680fb7c1e8",
       "171e6d5eb1245ff8829171742e64d19a67ee1ec85ade18da52cbe86fdef64499",
-      "96cf6784ea858208deb9fd3ddb10bfe53cc16f3ea90494ede94bd7424259f795",
+      "1eda22a8b5c665466fea929158172fbe933d406f97969c3e1321dee0ed2f81ee",
       "030a49e79561133d939a4e08259650311d3de586a88c85e0fabc9e8585e2a186",
       "88669a75ea6255ba46bd3d2e46280852fd4e80c77ab6179970826cbf4b8f174b",
       "7eb47a96c6a1e8605565738842393dc2de8439ae059c0435a013424caf0e5976",
       "f20a516a2d42b59b1c4d26c5a79f9a47962746b65bde2386a3c757444fbfee82",
       "d6b133ed9657b577407a4306c4066fa46e4a16caabd1e6426a75437cc7ae4798",
-      "c979bdb16c05efcdc5ee36e6cfad51a1ae05ab3b4ebaec7ee0b71bea2e624c9c",
+      "77b83d042232e837916b62fa9047e0dd1870ef3d1e94ca6a54f88d7b18e7ccd5",
       "d7e66c337a251a7bbc0249db6493c7c44c9b8193eb91fb3cd8f0c62e43ae8922",
       "fc4775d511aaff288a4deed18e1f2328541e628334fadd4bb45af0e8457f573d",
       "040480e7997f898d35c6039b3f55f6d841564b8454b93a921ee2cfbe6b1ac64d",
@@ -3078,7 +3078,7 @@
       "name": "read_skill",
       "title": "Read skill"
     },
-    "c979bdb16c05efcdc5ee36e6cfad51a1ae05ab3b4ebaec7ee0b71bea2e624c9c": {
+    "77b83d042232e837916b62fa9047e0dd1870ef3d1e94ca6a54f88d7b18e7ccd5": {
       "_meta": {
         "anthropic/alwaysLoad": true
       },
@@ -3088,7 +3088,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "For changes or substantial delegated work, submit a dependency plan for runtime validation. Accepted only while the task is planning. The runtime chooses routes, schedules assignments, requires review and runs verification. plan.tasks and plan.verification each need at least one item; [] is rejected for either. plan.outcomes names every required result of the original goal and the owner messages; each is delivered by a task (delivers) or deferred with its reason, and the task completes only when every outcome is done. Keep already authorized work and its local checks independent of a release decision that affects only another branch. A worker blocked on that decision reports it for its own node; the task-wide question is for a decision that blocks the whole plan. Before sending, check that every id in plan.outcomes appears in some task's delivers (or carries deferred), every task states model, competencies, scope and dependencies, and no task carries a field this schema does not list; the call then succeeds on the first attempt.",
+      "description": "For changes or substantial delegated work, submit a dependency plan for runtime validation. Accepted only while the task is planning. The runtime chooses routes, schedules assignments, requires review and runs verification. plan.tasks and plan.verification each need at least one item; [] is rejected for either, except plan.verification [] when plan.deliverable is answer. Set plan.deliverable to answer when the request asks for information (analysis, a reply text, a check of a server) rather than for changes. plan.outcomes names every required result of the original goal and the owner messages; each is delivered by a task (delivers) or deferred with its reason, and the task completes only when every outcome is done. Keep already authorized work and its local checks independent of a release decision that affects only another branch. A worker blocked on that decision reports it for its own node; the task-wide question is for a decision that blocks the whole plan. Before sending, check that every id in plan.outcomes appears in some task's delivers (or carries deferred), every task states model, competencies, scope and dependencies, and no task carries a field this schema does not list; the call then succeeds on the first attempt.",
       "inputSchema": {
         "additionalProperties": false,
         "description": "Structured fields; use the exact advertised properties.",
@@ -3545,7 +3545,7 @@
                 "type": "array"
               },
               "verification": {
-                "description": "Required: 1 to 16 items; [] is rejected, except in a read-only sprint planning task, whose plan the runtime verifies itself (send [] there). Verification commands the runtime runs after the work. Required for every other plan, including an investigation-only or trivial one: verification runs even when nothing changed. The runtime runs these commands once after review, each until it exits; this is where the project's whole documented suite belongs. Copy each command exactly from the project's documented verification (docs/project/verification.md, AGENTS.md, CLAUDE.md, Makefile or package.json scripts), interpreter included, e.g. [[\"python3\",\"-B\",\"-m\",\"pytest\",\"-q\"]]. When the project documents no verification, send the smallest command that exits nonzero if the requested result is wrong, using only the project's files and standard tools, e.g. [[\"node\",\"--check\",\"src/app.js\"]] for a script; for an investigation-only plan, one that checks the investigated files. A command that only prints, reads, lists or searches (echo, cat, ls, find, grep or rg without -q, true, read-only git and the like) is refused, because its exit status does not prove the work; a file test (test -f path) or a quiet search (grep -q pattern path) is accepted. Each command is an argv array of literal strings: no shell operators, pipes, redirection or substitution; environment variables as [\"env\",\"NAME=value\",...]. Availability is probed before accepting the plan. If a tool is missing, arrange project-private installation or another executable approach; if neither is possible, ask the owner immediately through the existing question route. Commands the next plan still owes (unresolved failed checks, a stage approved but short of the goal; task_get_context plan_summary.required_verification lists their argv verbatim) are runtime-owned: a plan that leaves one out is accepted and the runtime appends it itself.",
+                "description": "Required: 1 to 16 items; [] is rejected, except in a read-only sprint planning task, whose plan the runtime verifies itself (send [] there), and in a plan whose deliverable is answer, which changes nothing and runs no verification (send [] there too). Verification commands the runtime runs after the work. Required for every other plan, including an investigation-only or trivial one: verification runs even when nothing changed. The runtime runs these commands once after review, each until it exits; this is where the project's whole documented suite belongs. Copy each command exactly from the project's documented verification (docs/project/verification.md, AGENTS.md, CLAUDE.md, Makefile or package.json scripts), interpreter included, e.g. [[\"python3\",\"-B\",\"-m\",\"pytest\",\"-q\"]]. When the project documents no verification, send the smallest command that exits nonzero if the requested result is wrong, using only the project's files and standard tools, e.g. [[\"node\",\"--check\",\"src/app.js\"]] for a script; for an investigation-only plan, one that checks the investigated files. A command that only prints, reads, lists or searches (echo, cat, ls, find, grep or rg without -q, true, read-only git and the like) is refused, because its exit status does not prove the work; a file test (test -f path) or a quiet search (grep -q pattern path) is accepted. Each command is an argv array of literal strings: no shell operators, pipes, redirection or substitution; environment variables as [\"env\",\"NAME=value\",...]. Availability is probed before accepting the plan. If a tool is missing, arrange project-private installation or another executable approach; if neither is possible, ask the owner immediately through the existing question route. Commands the next plan still owes (unresolved failed checks, a stage approved but short of the goal; task_get_context plan_summary.required_verification lists their argv verbatim) are runtime-owned: a plan that leaves one out is accepted and the runtime appends it itself.",
                 "items": {
                   "description": "Required: 1 to 64 items; [] is rejected. One verification command as argv: literal string arguments, no shell.",
                   "items": {
@@ -3561,6 +3561,20 @@
                 "maxItems": 16,
                 "minItems": 0,
                 "type": "array"
+              },
+              "deliverable": {
+                "description": "What the owner's request asks for as its end product. answer: the request wants information, not changes to the project: an analysis, an investigation, a reply text, a check of a server or of the repository, an explanation. Use it when you cannot establish the answer yourself with your own read tools and need workers to collect observations (for example read-only commands over SSH). The runtime then makes every worker of the plan read-only (no project writes), runs no independent review, verification, synthesis or report, and when all workers finished it returns their reports to you and you answer the owner with answer_submit; the task stays open and waits for the owner's next message. Send verification [] and tasks that only read and report. A second answer plan for the same question is accepted once, only with missing_piece; after that, answer from what is known. changes (the default): the request asks to change code, files or configuration, to build, fix or deploy; the runtime requires independent review and verification and completes the task only after them. A request that asks for an answer and for changes is changes. When unsure whether the request needs changes, use changes.",
+                "enum": [
+                  "answer",
+                  "changes"
+                ],
+                "type": "string"
+              },
+              "missing_piece": {
+                "description": "Only for a second answer plan of the same question: the one piece of information the first investigation could not establish and this plan collects, in one or two sentences. Without it the runtime refuses the second answer plan; a third answer plan is always refused, then answer with answer_submit from what is known and list the gaps in not_verified. Omit it on a first answer plan and on a plan whose deliverable is changes.",
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
               }
             },
             "required": [
@@ -6975,7 +6989,7 @@
       "name": "result_submit",
       "title": "Result submit"
     },
-    "96cf6784ea858208deb9fd3ddb10bfe53cc16f3ea90494ede94bd7424259f795": {
+    "1eda22a8b5c665466fea929158172fbe933d406f97969c3e1321dee0ed2f81ee": {
       "_meta": {
         "anthropic/alwaysLoad": true
       },
@@ -6985,13 +6999,13 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Submit a direct answer to an informational question before any plan or workers exist, a final summary after the user chose to finish when answering a runtime stop question or a question asked after verification, an answer to a follow-up question that reopened a completed task before any new plan, or a final summary when a user message returned reviewed and verified work to planning before any new plan. The runtime records and delivers the answer; this does not certify code changes or tests. For an explicit owner finish choice after independent approval and passing verification, the runtime reuses unchanged evidence. If bound files changed, the runtime runs only the plan's verification commands and discloses that the changes were not independently reviewed. Ordinary answers cannot use this exception. Put gap disclosures only in not_verified; do not repeat them in text or chat. An authored not-verified section (including alternate English/Russian headings) alongside not_verified is refused; preserve other context outside that section. For planned work, outcomes reports every goal outcome of the plan; not_verified is for unfinished checks only.",
+      "description": "Submit a direct answer to an informational question before any plan or workers exist, the answer after an answer plan whose workers all finished (their reports are retained), a final summary after the user chose to finish when answering a runtime stop question or a question asked after verification, an answer to a follow-up question that reopened a completed task before any new plan, or a final summary when a user message returned reviewed and verified work to planning before any new plan. The runtime records and delivers the answer; this does not certify code changes or tests. After a direct answer or an answer plan (plan.deliverable answer) whose workers finished, the task stays open and waits for the owner's next message; it is not closed. For an explicit owner finish choice after independent approval and passing verification, the runtime reuses unchanged evidence. If bound files changed, the runtime runs only the plan's verification commands and discloses that the changes were not independently reviewed. Ordinary answers cannot use this exception. Put gap disclosures only in not_verified; do not repeat them in text or chat. An authored not-verified section (including alternate English/Russian headings) alongside not_verified is refused; preserve other context outside that section. For planned work, outcomes reports every goal outcome of the plan; not_verified is for unfinished checks only.",
       "inputSchema": {
         "additionalProperties": false,
         "description": "Structured fields; use the exact advertised properties.",
         "properties": {
           "informational": {
-            "description": "Required with true for a direct answer given before any plan or worker exists, and for an answer to a follow-up question that reopened a completed task: the request only asks to explain, describe or look something up and needs no change, build, fix or other work. Without it the runtime refuses the answer (direct_answer_informational_signal_required) and the task stays in planning: submit a plan for a request that asks for work. Not used for a final summary of planned work or after an owner finish choice.",
+            "description": "Required with true for a direct answer given before any plan or worker exists, and for an answer to a follow-up question that reopened a completed task: the request only asks to explain, describe or look something up and needs no change, build, fix or other work. Without it the runtime refuses the answer (direct_answer_informational_signal_required) and the task stays in planning: submit a plan for a request that asks for work. Also required for an answer to a question the owner asked after an earlier answer. Not used for a final summary of planned work, after an owner finish choice or for the answer that follows an answer plan.",
             "type": "boolean"
           },
           "informational_reason": {
@@ -7080,7 +7094,7 @@
             "type": "string"
           },
           "text": {
-            "description": "Answer a read-only question directly, in the selected coordinator language, grounded in the project files you inspected. Use for explanations, project overviews and factual questions that need no changes or delegated investigation. Available before any plan or worker exists; after the user answered a runtime stop question or a question asked after verification by choosing to finish; when a new user message reopened a completed task and no work has been planned since; or when a user message returned reviewed and verified work to planning and no work has been planned since (all existing gates still apply). On an explicit owner finish choice after passing review and verification, the runtime reuses unchanged evidence or runs verification only for changed files, and discloses that those changes were not independently reviewed. For planned work, disclose every unresolved not_run or unverified check in not_verified with its blocker, just as for synthesis_submit; omission is refused. Does not certify implementation, review, or tests; use plan_submit when the user requests changes. Shown to the user as rendered Markdown: start with the answer in one or two short sentences, using plain everyday words and no internal jargon unless the user used it. Keep it brief; use a few short bullets only when helpful, and backticks for paths or commands. Never use one unbroken block. Put gap disclosures only in structured not_verified; do not repeat them in text or chat. With not_verified present, authored disclosure sections (including alternate English/Russian headings) are refused, not deleted; preserve other context outside them.",
+            "description": "Answer a read-only question directly, in the selected coordinator language, grounded in the project files you inspected. Use for explanations, project overviews and factual questions that need no changes or delegated investigation. Available before any plan or worker exists; after an answer plan whose workers all finished (retained reports only: do not claim more than they show, and list in not_verified what they could not establish); after the user answered a runtime stop question or a question asked after verification by choosing to finish; when a new user message reopened a completed task and no work has been planned since; or when a user message returned reviewed and verified work to planning and no work has been planned since (all existing gates still apply). On an explicit owner finish choice after passing review and verification, the runtime reuses unchanged evidence or runs verification only for changed files, and discloses that those changes were not independently reviewed. For planned work, disclose every unresolved not_run or unverified check in not_verified with its blocker, just as for synthesis_submit; omission is refused. Does not certify implementation, review, or tests; use plan_submit when the user requests changes. Shown to the user as rendered Markdown: start with the answer in one or two short sentences, using plain everyday words and no internal jargon unless the user used it. Keep it brief; use a few short bullets only when helpful, and backticks for paths or commands. Never use one unbroken block. Put gap disclosures only in structured not_verified; do not repeat them in text or chat. With not_verified present, authored disclosure sections (including alternate English/Russian headings) are refused, not deleted; preserve other context outside them.",
             "maxLength": 32000,
             "minLength": 1,
             "type": "string"
