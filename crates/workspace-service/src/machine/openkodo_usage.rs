@@ -1,6 +1,6 @@
 //! OpenKodo subscription observations, independent of engine token and wallet accounting.
 use super::config_action::opencode_engine::{
-    provider_id, read_native_owner_configuration, substitute, NATIVE_OWNER_FILES,
+    provider_id, read_native_owner_configuration, substitute,
 };
 use crate::{
     config_read_model::{usage_refresh::write_private, usage_windows},
@@ -85,33 +85,77 @@ impl Credential {
 /// ACP disables project config and launches with an allowlisted
 /// environment; do not treat a service-only secret env var as an ACP credential.
 /// The credential database and dynamically authored plugin routes are not read.
+///
+/// Key lookup (owner-approved 2026-12-10), following OpenCode's own connection order
+/// (stored credential, then the provider's `env` names, in the order listed): a plain
+/// `apiKey` in the provider configuration; otherwise the `type: "api"` entry of the
+/// provider id in `$XDG_DATA_HOME/opencode/auth.json`; otherwise the first non-empty
+/// variable of the provider's `env` list in the service's own process environment.
+/// The key is only ever sent to the fixed `ENDPOINT` (https, `api.openkodo.ai`), never to
+/// a configured URL, so a plugin or system config that rewrites OpenCode's route cannot
+/// redirect it; the provider's configured `baseURL` must still be that verified host.
 pub(crate) fn providers(home: &Path) -> Vec<Provider> {
-    let dir = home.join(".config/opencode");
-    let (config, problems) = read_native_owner_configuration(&dir);
-    if !problems.is_empty()
-        || NATIVE_OWNER_FILES.iter().any(|name| {
-            Path::new("/etc/opencode")
-                .join(name)
-                .try_exists()
-                .unwrap_or(true)
-        })
-        || [dir.as_path(), Path::new("/etc/opencode")]
-            .into_iter()
-            .any(|root| {
-                ["plugins", "plugin"].into_iter().any(|name| {
-                    match std::fs::read_dir(root.join(name)) {
-                        Ok(mut entries) => entries.next().is_some(),
-                        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
-                    }
-                })
-            })
-    {
-        return vec![];
-    }
-    extract(&config, home, &dir)
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    providers_with(home, &data, &|name| std::env::var(name).ok())
 }
 
-fn extract(config: &Map<String, Value>, home: &Path, dir: &Path) -> Vec<Provider> {
+fn providers_with(
+    home: &Path,
+    data: &Path,
+    environ: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Provider> {
+    let dir = home.join(".config/opencode");
+    let (config, problems) = read_native_owner_configuration(&dir);
+    if !problems.is_empty() {
+        return vec![];
+    }
+    extract(&config, home, &dir, data, environ)
+}
+
+/// The `type: "api"` key of `id` in OpenCode's credential file; nothing else is read.
+fn stored_key(data: &Path, id: &str) -> Option<String> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    std::fs::File::open(data.join("opencode/auth.json"))
+        .ok()?
+        .take(1024 * 1024)
+        .read_to_end(&mut raw)
+        .ok()?;
+    let entry = serde_json::from_slice::<Value>(&raw).ok()?;
+    let entry = entry.get(id)?;
+    (entry["type"] == "api")
+        .then(|| entry["key"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+fn environment_key(
+    provider: &Value,
+    environ: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    provider["env"]
+        .as_array()?
+        .iter()
+        .take(16)
+        .filter_map(Value::as_str)
+        .filter(|n| {
+            !n.is_empty()
+                && n.len() <= 128
+                && !n.starts_with(|c: char| c.is_ascii_digit())
+                && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .find_map(|name| environ(name).filter(|v| !v.is_empty()))
+}
+
+fn extract(
+    config: &Map<String, Value>,
+    home: &Path,
+    dir: &Path,
+    data: &Path,
+    environ: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Provider> {
     fn list<'a>(config: &'a Map<String, Value>, key: &str) -> Option<Option<&'a Vec<Value>>> {
         match config.get(key) {
             None => Some(None),
@@ -177,14 +221,20 @@ fn extract(config: &Map<String, Value>, home: &Path, dir: &Path) -> Vec<Provider
                         .is_none_or(|models| models.values().any(has_model_override))
                 });
             let credential = if package && !overrides {
-                provider[options]["apiKey"].as_str().and_then(|raw| {
-                    if raw.contains("{env:") {
-                        return None;
+                match provider[options]["apiKey"].as_str() {
+                    Some(raw) => {
+                        if raw.contains("{env:") {
+                            None
+                        } else {
+                            substitute(raw, home, dir, &BTreeMap::new())
+                                .ok()
+                                .and_then(|key| Credential::new(&key))
+                        }
                     }
-                    substitute(raw, home, dir, &BTreeMap::new())
-                        .ok()
-                        .and_then(|key| Credential::new(&key))
-                })
+                    None => stored_key(data, id)
+                        .or_else(|| environment_key(provider, environ))
+                        .and_then(|key| Credential::new(&key)),
+                }
             } else {
                 None
             };

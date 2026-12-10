@@ -25,7 +25,7 @@ impl Fixture {
         std::fs::write(dir.join("opencode.json"), value.to_string()).unwrap();
     }
     fn providers(&self) -> Vec<Provider> {
-        providers(&self.0)
+        providers_with(&self.0, &self.0.join(".local/share"), &|_| None)
     }
 }
 impl Drop for Fixture {
@@ -350,4 +350,143 @@ fn the_observed_plan_name_is_kept_for_the_concurrency_limit() {
     // Odd text is not kept.
     assert_eq!(plan_name(&json!({"api_version":1,"plan":"Go\nrm -rf"})), None);
     assert_eq!(plan_name(&json!({"api_version":2,"plan":"Go"})), None);
+}
+
+fn real_shape() -> Value {
+    // The shape of a real owner config: no apiKey (the key comes from the store or environment).
+    json!({"providers":{"openkodo":{
+        "name":"OpenKodo Pro",
+        "env":["OPENKODO_KEY","OPENKODO_ALT"],
+        "package":"@opencode/ai/providers/openai-compatible",
+        "settings":{"baseURL":"https://api.openkodo.ai/v1"},
+        "models":{"m":{"name":"M"}}
+    }}})
+}
+fn store(f: &Fixture, body: Value) {
+    let dir = f.0.join(".local/share/opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("auth.json"), body.to_string()).unwrap();
+}
+fn target_of(f: &Fixture, env: &[(&str, &str)]) -> Option<String> {
+    let env: BTreeMap<String, String> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let ps = providers_with(&f.0, &f.0.join(".local/share"), &|n| env.get(n).cloned());
+    assert_eq!(ps.len(), 1, "the provider stays listed");
+    ps[0].target().map(str::to_owned)
+}
+fn target(key: &str) -> Option<String> {
+    Some(Credential::new(key).unwrap().target)
+}
+
+#[test]
+fn without_a_key_source_the_provider_is_listed_with_no_target() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    assert_eq!(target_of(&f, &[]), None);
+    // A key in a variable the config does not list is not read.
+    assert_eq!(target_of(&f, &[("OTHER_KEY", KEY)]), None);
+}
+
+#[test]
+fn the_key_comes_from_the_listed_environment_variables_in_order() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", KEY)]), target(KEY));
+    assert_eq!(target_of(&f, &[("OPENKODO_ALT", OTHER)]), target(OTHER));
+    assert_eq!(
+        target_of(&f, &[("OPENKODO_KEY", KEY), ("OPENKODO_ALT", OTHER)]),
+        target(KEY)
+    );
+    // An empty variable is skipped; a value that is not an OpenKodo key is not used.
+    assert_eq!(
+        target_of(&f, &[("OPENKODO_KEY", ""), ("OPENKODO_ALT", OTHER)]),
+        target(OTHER)
+    );
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", "sk-other-provider")]), None);
+}
+
+#[test]
+fn the_key_store_entry_of_the_provider_is_used_and_beats_the_environment() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    store(
+        &f,
+        json!({"openkodo":{"type":"api","key":OTHER},"another":{"type":"api","key":KEY}}),
+    );
+    assert_eq!(target_of(&f, &[]), target(OTHER));
+    // OpenCode lists stored credentials before environment connections.
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", KEY)]), target(OTHER));
+    // Only `type: "api"` entries of this provider id count.
+    store(
+        &f,
+        json!({"openkodo":{"type":"oauth","access":KEY,"refresh":"x","expires":1}}),
+    );
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", KEY)]), target(KEY));
+    store(&f, json!({"openkodo":"not-an-object"}));
+    assert_eq!(target_of(&f, &[]), None);
+    std::fs::write(f.0.join(".local/share/opencode/auth.json"), "{broken").unwrap();
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", KEY)]), target(KEY));
+}
+
+#[test]
+fn a_plain_config_key_beats_the_store_and_the_environment() {
+    let f = Fixture::new();
+    f.config(&json!({"providers":{"openkodo":definition("https://api.openkodo.ai/v1", KEY)}}));
+    store(&f, json!({"openkodo":{"type":"api","key":OTHER}}));
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", OTHER)]), target(KEY));
+}
+
+#[test]
+fn only_the_verified_openkodo_https_host_gets_a_key_from_the_store_or_environment() {
+    for base in [
+        "http://api.openkodo.ai/v1",
+        "https://api.openkodo.ai.evil.test/v1",
+        "https://evil.test/v1",
+        "https://user@api.openkodo.ai/v1",
+        "https://api.openkodo.ai:8443/v1",
+    ] {
+        let f = Fixture::new();
+        let mut config = real_shape();
+        config["providers"]["openkodo"]["settings"]["baseURL"] = json!(base);
+        f.config(&config);
+        store(&f, json!({"openkodo":{"type":"api","key":KEY}}));
+        let env: BTreeMap<String, String> = [("OPENKODO_KEY".to_owned(), KEY.to_owned())].into();
+        let ps = providers_with(&f.0, &f.0.join(".local/share"), &|n| env.get(n).cloned());
+        assert!(ps.is_empty(), "{base} is not a usage provider");
+    }
+    // The request itself always goes to the fixed endpoint.
+    assert!(ENDPOINT.starts_with("https://api.openkodo.ai/"));
+}
+
+#[test]
+fn a_plugin_directory_keeps_the_provider_listed_and_still_uses_the_verified_route() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    let plugins = f.0.join(".config/opencode/plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(plugins.join("limits.js"), "export default {}").unwrap();
+    // The key goes only to the fixed endpoint, which no OpenCode plugin can rewrite.
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", KEY)]), target(KEY));
+    assert_eq!(target_of(&f, &[]), None);
+}
+
+#[test]
+fn a_resolved_key_never_reaches_the_usage_row_cache_or_target() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    store(&f, json!({"openkodo":{"type":"api","key":KEY}}));
+    let ps = providers_with(&f.0, &f.0.join(".local/share"), &|_| None);
+    fill(&f.0, &ps[0], AT, 12.0);
+    let row = ps[0].usage_record(&f.0, AT + 1.0).to_string();
+    let windows = ps[0].windows(&f.0, AT + 1.0).to_string();
+    let target = ps[0].target().unwrap().to_owned();
+    let cache = std::fs::read_to_string(cache_path(&f.0, &target)).unwrap();
+    let secret = KEY.strip_prefix("ok_live_").unwrap();
+    for text in [&row, &windows, &cache, &target] {
+        assert!(!text.contains(secret) && !text.contains(KEY));
+    }
+    assert!(row.contains("openkodo"));
+    assert!(Credential::new(&format!("{KEY} \n")).is_none());
 }

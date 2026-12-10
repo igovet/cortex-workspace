@@ -418,8 +418,8 @@ its configured `baseURL` in the effective OpenCode configuration (`api.openkodo.
 never by the provider's name. Its public documentation lists no usage or billing
 endpoint; the usage shown in the OpenKodo dashboard is read by the OpenKodo Magpie
 plugin from `GET /api/plugin/usage` with `Authorization: Bearer <key>` (the key is
-the `ok_live_...` key already set for the provider in OpenCode, which is the only
-credential used; it is never copied, logged or shown). The read returns percentages
+the provider's `ok_live_...` key, which is the only credential used and is found as
+described below; it is never copied, logged or shown). The read returns percentages
 and reset times for the plan period and the 5-hour and 7-day windows
 (`plan_used_pct`, `window_5h_used_pct`, `window_7d_used_pct`, `period_end`,
 `resets_5h_at`, `resets_7d_at`). The endpoint is not part of a published API
@@ -429,5 +429,9 @@ The read runs only for an explicitly configured, enabled provider (a disabled or
 removed provider shows nothing and keeps no cache), at most once a minute per key,
 without a model turn, and feeds the same plan-window observations that routing and
 Auto use for Codex and Claude. See `crates/workspace-service/src/machine/openkodo_usage.rs`.
+
+An enabled OpenKodo provider always has a row in the sidebar usage line and the limits popover. When no key can be found for it, or the first read has not returned yet, the row shows each window as "Not reported", no request is sent and the provider stays listed.
+
+The key is looked up in this order, following OpenCode's own connection resolution (a stored credential is listed before the provider's environment variables), and the first source that yields an `ok_live_...` key wins: (1) a plain `apiKey` in the provider's configuration (when present it is the only source consulted); (2) the `type: "api"` entry for the provider id in OpenCode's credential file, `$XDG_DATA_HOME/opencode/auth.json` (default `~/.local/share/opencode/auth.json`); (3) the first set, non-empty variable of the provider's `env` list, read from the service's own process environment (the environment passed to the OpenCode engine is a separate allowlist and is not used). OpenCode 2's credential database is not read. The owner approved this read on 2026-12-10. The key goes only to the fixed `https://api.openkodo.ai/api/plugin/usage` endpoint, and only for a provider whose configured `baseURL` is the https `api.openkodo.ai` host without credentials, port, query or fragment; because the destination is fixed rather than taken from configuration, a plugin directory or system configuration file that rewrites OpenCode's route does not stop the read. The key is never placed in a usage row, cache file content, log, error or diagnostic.
 
 The OpenKodo usage reader also keeps the response's `plan` name (short plain text, only from an `api_version` 1 response) in its private cache. It is not shown as usage; the service maps it to the plan's published concurrent-request limit as an automatic session-slot limit (see Automatic limits in routing and fallback).
