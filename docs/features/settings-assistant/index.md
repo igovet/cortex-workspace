@@ -45,10 +45,16 @@ peer-process check; `crates/cortex-engine/src/broker.rs`), advertised with schem
 | Tool | Does |
 | --- | --- |
 | `read_settings` | The routing, model availability, auxiliary model and default surfaces, each surface's revision, the saved profiles and the chat's target. |
-| `read_models` | The catalogue per engine: route ids, labels, efforts, context windows, observed models, and the providers availability rules can name. |
+| `read_models` | The models the owner switched on (Settings, Orchestration, Models) per engine: route ids, labels, efforts, context windows, observed models, and the providers availability rules can name. Models that are switched off are not listed; an engine with none on is reported as having no usable models. |
 | `read_plans` | Each connected account's engine, provider, plan tier where known, usage windows, weekly pace and slot use. |
 | `validate_configuration` | Checks a proposal against the Settings save rules without changing anything; each surface says valid, or the exact reason. |
 | `apply_configuration` | Applies a configuration through the Settings save path, or refuses with the exact reason. |
+
+Only switched-on models are used. The switch is each engine's `enabled` list in the routing surface (the Models page);
+an empty list means no model of that engine is on. Validate and apply refuse a routing value that changes any
+engine's `enabled` list (`enabled_models_are_the_owners`) and any auto list, tier, pin, coordinator model,
+auxiliary model, default coordinator or model availability rule that names a model that is off
+(`model_not_switched_on`, naming the models). Provider availability rules stay allowed.
 
 Editable surfaces are `routing`, `model_availability`, `auxiliary_models` and `user_defaults`. Accounts, connections,
 credentials and MCP servers cannot be changed, and no tool output contains credentials, tokens, launch commands,

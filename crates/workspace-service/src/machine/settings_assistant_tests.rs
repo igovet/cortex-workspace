@@ -319,8 +319,9 @@ fn invalid_proposals_are_refused_with_exact_reasons_and_leave_the_settings_alone
                 "auxiliary_models":{"commit":{"engine":"codex-acp","model":"gpt-6-luna","effort":"low"}}}),
             revisions.clone(),
         );
-        assert_eq!(r["code"], "auxiliary_route_unavailable", "{r}");
-        assert!(r["reason"].as_str().unwrap().contains("Nothing was changed."));
+        // The model is not switched on, so the assistant's own rule refuses it first.
+        assert_eq!(r["code"], "model_not_switched_on", "{r}");
+        assert!(r["reason"].as_str().unwrap().contains("gpt-6-luna"));
         let (_, after) = call(handler, "read_settings", json!({}));
         assert_eq!(after["surfaces"]["model_availability"], s["surfaces"]["model_availability"]);
         // An empty proposal.
@@ -540,4 +541,120 @@ fn plan_and_usage_facts_are_listed_field_by_field_without_secrets() {
     for forbidden in ["endpoint", "launch", "credential", "keyring", "x.example", "/bin/", "secret", "token", "keyKind"] {
         assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
     }
+}
+
+/// The owner switches models on from Settings; the assistant only ever sees the result.
+fn switch_on(f: &Fixture, enabled: Value) {
+    let view = config_read::read_passive(&f.config).unwrap();
+    let mut routing = view["config"]["surfaces"]["routing"].clone();
+    for (engine, models) in enabled.as_object().unwrap() {
+        routing["engines"][engine]["enabled"] = models.clone();
+    }
+    config_save::save(
+        &f.config,
+        &json!({"surface":"routing","value":routing,"tokens":{"routing":view["tokens"]["routing"]}}),
+    )
+    .unwrap();
+}
+
+#[test]
+fn read_models_lists_only_the_models_the_owner_switched_on() {
+    let catalogue = json!({
+        "codex-acp":{"observedAt":null,"models":[{"id":"gpt-on","routeId":"a"},{"id":"gpt-off","routeId":"b"}]},
+        "claude-agent-acp":{"observedAt":null,"models":[{"id":"opus","routeId":"c"}]},
+        "opencode":{"models":[]}});
+    let on = std::collections::BTreeMap::from([
+        ("codex-acp".to_owned(), BTreeSet::from(["gpt-on".to_owned()])),
+        ("claude-agent-acp".to_owned(), BTreeSet::new()),
+    ]);
+    let (shown, none) = usable_models(&catalogue, &on, None);
+    assert_eq!(shown["codex-acp"]["models"], json!([{"id":"gpt-on","routeId":"a"}]));
+    assert_eq!(shown["claude-agent-acp"]["models"], json!([]));
+    assert_eq!(none, vec!["claude-agent-acp".to_owned(), "opencode".to_owned()]);
+    let (one, _) = usable_models(&catalogue, &on, Some("codex-acp"));
+    assert_eq!(one.len(), 1);
+}
+
+#[test]
+fn the_assistant_cannot_change_which_models_are_on_or_use_models_that_are_off() {
+    let f = Fixture::new();
+    switch_on(&f, json!({"codex-acp":["gpt-on"]}));
+    f.model(seen(), |handler| {
+        let (_, s) = call(handler, "read_settings", json!({}));
+        let revisions = s["revisions"].clone();
+        let routing = s["surfaces"]["routing"].clone();
+        assert_eq!(routing["engines"]["codex-acp"]["enabled"], json!(["gpt-on"]));
+        let validate = |surface: &str, value: Value| {
+            call(handler, "validate_configuration", json!({"surfaces":{surface:value}})).1
+        };
+        let refused = |r: &Value, code: &str, needle: &str| {
+            assert_eq!(r["valid"], false, "{r}");
+            assert_eq!(r["surfaces"][0]["code"], code, "{r}");
+            assert!(r["surfaces"][0]["reason"].as_str().unwrap().contains(needle), "{r}");
+        };
+        // Switching a model on (or off) is the owner's.
+        let mut more = routing.clone();
+        more["engines"]["codex-acp"]["enabled"] = json!(["gpt-on", "gpt-off"]);
+        refused(&validate("routing", more.clone()), "enabled_models_are_the_owners", "codex-acp/gpt-off");
+        let mut fewer = routing.clone();
+        fewer["engines"]["codex-acp"]["enabled"] = json!([]);
+        refused(&validate("routing", fewer), "enabled_models_are_the_owners", "codex-acp/gpt-on");
+        // Apply refuses it too, and writes nothing.
+        let (error, r) = call(
+            handler,
+            "apply_configuration",
+            json!({"summary":"Try.","surfaces":{"routing":more},"based_on":revisions}),
+        );
+        assert!(error);
+        assert_eq!(r["code"], "enabled_models_are_the_owners");
+        // References to a model that is off.
+        let mut auto = routing.clone();
+        auto["engines"]["codex-acp"]["auto"] = json!(["gpt-off"]);
+        refused(&validate("routing", auto), "model_not_switched_on", "codex-acp/gpt-off");
+        let mut tiers = routing.clone();
+        tiers["engines"]["codex-acp"]["tiers"] = json!({"gpt-off":["standard"]});
+        refused(&validate("routing", tiers), "model_not_switched_on", "gpt-off");
+        let mut pin = routing.clone();
+        pin["pins"] = json!({"review":{"engine":"claude-agent-acp","model":"opus","effort":null}});
+        refused(&validate("routing", pin), "model_not_switched_on", "claude-agent-acp/opus");
+        let mut coordinator = routing.clone();
+        coordinator["coordinatorModels"] = json!([{"engine":"codex-acp","model":"gpt-off","tiers":{"standard":["low","high"]}}]);
+        refused(&validate("routing", coordinator), "model_not_switched_on", "codex-acp/gpt-off");
+        refused(
+            &validate("auxiliary_models", json!({"commit":{"engine":"codex-acp","model":"gpt-off","effort":"low"}})),
+            "model_not_switched_on",
+            "commit auxiliary",
+        );
+        refused(
+            &validate("user_defaults", json!({"coordinator":{"engine":"codex-acp","model":"gpt-off","parameters":{}}})),
+            "model_not_switched_on",
+            "default coordinator",
+        );
+        refused(
+            &validate("model_availability", json!({"rules":[{"scope":"model","target":"codex-acp/gpt-off","maxSlots":1}]})),
+            "model_not_switched_on",
+            "codex-acp/gpt-off",
+        );
+        // Provider rules, and a configuration using only switched-on models, still apply.
+        let ok = validate("model_availability", rule());
+        assert_eq!(ok["valid"], true, "{ok}");
+        let mut allowed = routing.clone();
+        allowed["engines"]["codex-acp"]["auto"] = json!(["gpt-on"]);
+        allowed["engines"]["codex-acp"]["tiers"] = json!({"gpt-on":["standard"]});
+        let ok = validate("routing", allowed.clone());
+        assert_eq!(ok["valid"], true, "{ok}");
+        let (error, r) = call(
+            handler,
+            "apply_configuration",
+            json!({"summary":"Use gpt-on.","surfaces":{"routing":allowed},"based_on":revisions}),
+        );
+        assert!(!error, "{r}");
+        assert_eq!(r["changed"], true);
+        let (_, after) = call(handler, "read_settings", json!({}));
+        assert_eq!(after["surfaces"]["routing"]["engines"]["codex-acp"]["enabled"], json!(["gpt-on"]));
+        Ok("done".into())
+    });
+    let started = f.act(json!({"action":"start","goal":"balanced"})).unwrap();
+    let polled = f.settled(&started);
+    assert_eq!(polled["entry"]["state"], "done", "{polled}");
 }

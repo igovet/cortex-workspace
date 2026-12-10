@@ -194,7 +194,7 @@ export function AutoConfigPanel(props: AutoConfigProps) {
           <Show when={loaded() && !chat()}><p class="sidechat-why" role="alert">The settings assistant is not available on this machine. Update the Workspace service to use it.</p></Show>
           <Show when={entries().length === 0 && chat()}>
             <div class="autocfg-start">
-              <p class="sidechat-empty">Choose what matters most. A model picked automatically for it reconfigures which models do what, which coordinate and the other model settings, from the plans of your connected accounts. Then tell it anything you want different.</p>
+              <p class="sidechat-empty">Choose what matters most. A model picked automatically for it reconfigures which models do what, which coordinate and the other model settings, from the plans of your connected accounts, using only the models you switched on in Models. Then tell it anything you want different.</p>
               <For each={AUTO_GOALS}>{g => <button type="button" class="autocfg-goal" aria-disabled={sendWhy("goal") ? "true" : undefined} data-why={sendWhy("goal")} onClick={() => choose(g.id)}>
                 <b>{g.label}</b><span class="cap muted">{g.sub}</span>
               </button>}</For>

@@ -397,18 +397,191 @@ pub(super) fn diff(surface: &str, before: &Value, after: &Value) -> Vec<Value> {
     rows
 }
 
+// ------------------------------------------------- switched-on models
+
+/// The models the owner switched on, per engine: the routing surface's `enabled` list
+/// of each engine (Settings, Orchestration, Models). An empty or missing list means no
+/// model of that engine is on; route selection treats it the same way.
+fn enabled_models(view: &Value) -> std::collections::BTreeMap<String, BTreeSet<String>> {
+    let engines = &view["config"]["surfaces"]["routing"]["engines"];
+    ["claude-agent-acp", "codex-acp", "opencode"]
+        .iter()
+        .map(|e| {
+            let on = engines[*e]["enabled"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            ((*e).to_owned(), on)
+        })
+        .collect()
+}
+
+fn enabled_list(routing: &Value, engine: &str) -> BTreeSet<String> {
+    routing["engines"][engine]["enabled"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The catalogue reduced to the switched-on models, and the engines left with none.
+fn usable_models(
+    catalogue: &Value,
+    on: &std::collections::BTreeMap<String, BTreeSet<String>>,
+    only: Option<&str>,
+) -> (Map<String, Value>, Vec<String>) {
+    let mut none = Vec::new();
+    let out = catalogue
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(engine, _)| only.is_none_or(|o| o == engine.as_str()))
+        .map(|(engine, c)| {
+            let mut c = c.clone();
+            if let Some(models) = c["models"].as_array_mut() {
+                models.retain(|m| {
+                    m["id"]
+                        .as_str()
+                        .is_some_and(|id| on.get(engine).is_some_and(|a| a.contains(id)))
+                });
+                if models.is_empty() {
+                    none.push(engine.clone());
+                }
+            }
+            (engine.clone(), c)
+        })
+        .collect();
+    (out, none)
+}
+
+/// Every model a proposed surface value names, as `engine/model`, with where it is named.
+/// Tier and policy entries count only when they are new or changed.
+fn named_models(surface: &str, value: &Value, current: &Value) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut add = |engine: Option<&str>, model: Option<&str>, place: &str| {
+        if let (Some(e), Some(m)) = (engine, model) {
+            out.push((e.to_owned(), m.to_owned(), place.to_owned()));
+        }
+    };
+    match surface {
+        "routing" => {
+            for (engine, c) in value["engines"].as_object().into_iter().flatten() {
+                for m in c["auto"].as_array().into_iter().flatten() {
+                    add(Some(engine), m.as_str(), "the auto list");
+                }
+                for key in ["tiers", "policy"] {
+                    for (m, v) in c[key].as_object().into_iter().flatten() {
+                        // An inert entry already saved for a model that is off may stay.
+                        if current["engines"][engine][key][m] != *v {
+                            add(Some(engine), Some(m), key);
+                        }
+                    }
+                }
+            }
+            for (role, p) in value["pins"].as_object().into_iter().flatten() {
+                add(
+                    p["engine"].as_str(),
+                    p["model"].as_str(),
+                    &format!("the {role} pin"),
+                );
+            }
+            for c in value["coordinatorModels"].as_array().into_iter().flatten() {
+                add(
+                    c["engine"].as_str(),
+                    c["model"].as_str(),
+                    "the coordinator models",
+                );
+            }
+        }
+        "model_availability" => {
+            for r in value["rules"].as_array().into_iter().flatten() {
+                if r["scope"] == "model" {
+                    if let Some((e, m)) = r["target"].as_str().and_then(|t| t.split_once('/')) {
+                        add(Some(e), Some(m), "a model availability rule");
+                    }
+                }
+            }
+        }
+        "auxiliary_models" => {
+            for (job, c) in value.as_object().into_iter().flatten() {
+                add(
+                    c["engine"].as_str(),
+                    c["model"].as_str(),
+                    &format!("the {job} auxiliary model"),
+                );
+            }
+        }
+        "user_defaults" => {
+            let c = &value["coordinator"];
+            add(
+                c["engine"].as_str(),
+                c["model"].as_str(),
+                "the default coordinator",
+            );
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The runtime rule that the assistant works only with the models the owner switched on:
+/// it never changes the `enabled` lists, and never names a model that is off.
+fn off_models(view: &Value, surface: &str, value: &Value) -> Option<Denied> {
+    let on = enabled_models(view);
+    let current = &view["config"]["surfaces"]["routing"];
+    if surface == "routing" && value.is_object() {
+        let mut changed = Vec::new();
+        for engine in on.keys() {
+            let proposed = enabled_list(value, engine);
+            if proposed != on[engine] {
+                let mut names: Vec<String> = proposed
+                    .symmetric_difference(&on[engine])
+                    .map(|m| format!("{engine}/{m}"))
+                    .collect();
+                names.sort();
+                changed.extend(names);
+            }
+        }
+        if !changed.is_empty() {
+            return Some(denied(
+                "enabled_models_are_the_owners",
+                format!("Which models are switched on is the owner's choice under Settings, Orchestration, Models; this assistant cannot change it. Keep every engine's enabled list exactly as read_settings returned it (these differ: {}).", changed.join(", ")),
+            ));
+        }
+    }
+    let mut off: Vec<String> = named_models(surface, value, current)
+        .into_iter()
+        .filter(|(e, m, _)| !on.get(e).is_some_and(|a| a.contains(m)))
+        .map(|(e, m, place)| format!("{e}/{m} (in {place})"))
+        .collect();
+    off.sort();
+    off.dedup();
+    if off.is_empty() {
+        return None;
+    }
+    Some(denied(
+        "model_not_switched_on",
+        format!("These models are not switched on by the owner (Settings, Orchestration, Models) and cannot be used: {}. Use only models read_models lists, and remove these references.", off.join(", ")),
+    ))
+}
+
 // ----------------------------------------------------------------- tools
 
 fn tools() -> Value {
     let read = json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false});
     let write = json!({"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false});
-    let surfaces = json!({"type":"object","description":"Complete new values by surface name, any of: routing (which models may do what at each tier, which models coordinate and at what efforts, providers, pins), model_availability (unlimited providers and models, working-time windows, session and request limits), auxiliary_models (the models for short jobs such as titles and commit texts), user_defaults (the default coordinator or Auto, language, mode, checkout and ceiling). A value replaces the whole surface: start from the value read_settings returned and change only what is needed. Accounts, credentials and MCP servers cannot be changed.",
+    let surfaces = json!({"type":"object","description":"Complete new values by surface name, any of: routing (which models may do what at each tier, which models coordinate and at what efforts, providers, pins), model_availability (unlimited providers and models, working-time windows, session and request limits), auxiliary_models (the models for short jobs such as titles and commit texts), user_defaults (the default coordinator or Auto, language, mode, checkout and ceiling). A value replaces the whole surface: start from the value read_settings returned and change only what is needed. Accounts, credentials and MCP servers cannot be changed. Only models the owner switched on (Settings, Orchestration, Models) may be used: the routing value must keep every engine's enabled list exactly as read, and no tier, auto list, coordinator, pin, auxiliary model, default coordinator or model availability rule may name a model that is switched off.",
         "properties":{"routing":{"type":"object"},"model_availability":{"type":"object"},"auxiliary_models":{"type":"object"},"user_defaults":{"type":"object"}},
         "additionalProperties":false});
     json!([
         {"name":"read_settings","description":"Read the effective model settings of this machine: the routing, model availability, auxiliary model and default surfaces, the revision of each, and the saved profiles.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":read},
-        {"name":"read_models","description":"Read the model catalogue per engine: each model's route id, label, advertised efforts and context window, and whether it was observed on a connected account. Also the providers availability rules can name.",
+        {"name":"read_models","description":"Read the models the owner switched on (Settings, Orchestration, Models) per engine: each model's route id, label, advertised efforts and context window, and whether it was observed on a connected account. Only these models may be used; models that are switched off are not listed and cannot be configured. An engine with nothing switched on has no usable models. Also the providers availability rules can name.",
          "inputSchema":{"type":"object","properties":{
             "engine":{"type":"string","enum":["claude-agent-acp","codex-acp","opencode"],"description":"Only this engine's models; omitted reads every engine."}},
           "additionalProperties":false},"annotations":read},
@@ -416,7 +589,7 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false},"annotations":read},
         {"name":"validate_configuration","description":"Check a proposed configuration against the same rules the Settings screens save with, without changing anything. Each surface answers valid, or the exact reason it is refused. A surface checked structurally only is marked so; apply_configuration still refuses with the exact reason if its save refuses.",
          "inputSchema":{"type":"object","properties":{"surfaces":surfaces},"required":["surfaces"],"additionalProperties":false},"annotations":read},
-        {"name":"apply_configuration","description":"Apply a configuration through the Settings save path and keep the previous values so the owner can undo it. All named surfaces are applied or none is. Returns the before and after difference.",
+        {"name":"apply_configuration","description":"Apply a configuration through the Settings save path and keep the previous values so the owner can undo it. All named surfaces are applied or none is. Refuses a routing value that changes which models are switched on, and any reference to a model that is switched off. Returns the before and after difference.",
          "inputSchema":{"type":"object","properties":{
             "summary":{"type":"string","minLength":1,"maxLength":300,"description":"One sentence naming what this configuration does, shown to the owner above the difference."},
             "surfaces":surfaces,
@@ -528,14 +701,14 @@ impl Toolbox {
     fn read_models(&self, args: &Value) -> std::result::Result<Value, Denied> {
         let view = self.view()?;
         let only = args["engine"].as_str();
-        let catalogue: Map<String, Value> = view["config"]["catalogue"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter(|(engine, _)| only.is_none_or(|o| o == engine.as_str()))
-            .map(|(engine, c)| (engine.clone(), c.clone()))
-            .collect();
+        let (catalogue, none) = usable_models(
+            &view["config"]["catalogue"],
+            &enabled_models(&view),
+            only,
+        );
         Ok(json!({"engines":catalogue,
+            "enginesWithoutUsableModels":none,
+            "note":"Only the models the owner switched on under Settings, Orchestration, Models are listed, and only these may be used. The assistant cannot switch models on or off.",
             "availabilityProviders":view["config"]["modelAvailability"]["providers"],
             "coordinatorModels":view["config"]["surfaces"]["routing"]["coordinatorModels"]}))
     }
@@ -564,6 +737,9 @@ impl Toolbox {
                     "invalid_value",
                     "A surface value must be an object.",
                 ));
+            }
+            if let Some(refusal) = off_models(view, surface, value) {
+                return Err(refusal);
             }
             match surface {
                 "routing" => {
@@ -954,7 +1130,10 @@ fn system(goal: &Goal) -> String {
          Work with your tools: read_settings, read_models and read_plans first (the models available per engine \
          and each connected account's plan and usage), then validate_configuration, then apply_configuration. \
          Base every choice on what the tools return, never on assumed plans or models; a model or effort the \
-         catalogue does not list cannot be used. Apply a complete, coherent configuration: which models may do \
+         catalogue does not list cannot be used. Use only the models the owner switched on under Settings, \
+         Orchestration, Models: read_models lists exactly those. You can never switch a model on or off, nor \
+         change any engine's enabled list, and any tier, coordinator, pin, auto list, auxiliary model, default \
+         or availability rule naming another model is refused. An engine with no model switched on stays unused. Apply a complete, coherent configuration: which models may do \
          which kind of work, which models may coordinate and at which efforts, availability and limits that match \
          each plan, the auxiliary models and the defaults. Change only what the goal or the owner's message calls \
          for, keep every setting you were not asked about, and never touch accounts, credentials or MCP servers \

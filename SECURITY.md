@@ -3425,6 +3425,8 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   project) with exactly one MCP server served in-process over the verified broker (private socket, one-time
   token, caller must descend from the engine process this run started). Its five tools (`read_settings`,
   `read_models`, `read_plans`, `validate_configuration`, `apply_configuration`) are advertised with schemas;
+  `read_models` lists only the models the owner switched on, and validate and apply refuse any change to the
+  `enabled` lists and any reference to a switched-off model;
   a permission request or tool call outside them rejects the reply. Every tool reply passes a scrub that
   removes secret-named fields, credential-like texts, launch commands, environments, endpoints and absolute
   paths; read tools send the models and plan facts of the owner's own settings to the provider of the
