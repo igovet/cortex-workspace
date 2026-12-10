@@ -213,8 +213,18 @@ pub(crate) fn claude_session_meta() -> Value {
 /// Managed sessions can authorize native searches against the bound checkout.
 /// Ask by tool name so a project's allow rule cannot silently approve a broader
 /// search before Cortex sees its declared target.
+///
+/// A managed task session also has the Cortex gateway, so its file reads go
+/// through `project_read` (checked and recorded like writes): the native `Read`
+/// is removed. Auxiliary sessions (side chat, assistant) have no gateway and keep
+/// it. Grep, Glob, WebFetch and WebSearch stay: the catalogue has no search or
+/// fetch tool.
 pub(crate) fn claude_task_session_meta() -> Value {
     let mut meta = claude_session_meta();
+    meta["claudeCode"]["options"]["disallowedTools"]
+        .as_array_mut()
+        .expect("Claude disallowed tools")
+        .push(json!("Read"));
     let settings = &mut meta["claudeCode"]["options"]["settings"]["permissions"]["ask"];
     settings
         .as_array_mut()
@@ -714,5 +724,17 @@ mod tests {
             assert!(managed.iter().any(|rule| rule == tool));
             assert!(!auxiliary.iter().any(|rule| rule == tool));
         }
+        // Reads go through the gateway's project_read in a managed task session
+        // only; an auxiliary session has no gateway and keeps the native Read.
+        let denied = |meta: Value| -> Vec<String> {
+            meta["claudeCode"]["options"]["disallowedTools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert!(denied(claude_task_session_meta()).contains(&"Read".to_owned()));
+        assert!(!denied(claude_session_meta()).contains(&"Read".to_owned()));
     }
 }
