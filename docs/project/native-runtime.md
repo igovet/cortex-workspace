@@ -469,7 +469,7 @@ the no-follow path: new bytes recover that acknowledgement; old bytes return an
 unchanged error without retrying the write. Diverged, aliased, unreadable or legacy
 unbound intents remain unknown. Reconciliation itself grants no read coverage.
 New-file installation uses an atomic no-replace rename, not a temporary hardlink. Text reads have no image-size cap;
-images still refuse above 10 MiB. Delivery remains line-bounded. Text processing
+images still refuse above 5 MiB (`file_too_large`); PDFs return extracted text; `project_search` and `project_glob` search the project through the gateway. Delivery remains line-bounded. Text processing
 still buffers the file, so this is not a bounded-memory large-file guarantee.
 Project file tools read and write a hard-linked regular file inside the project: reads use the descriptor, and writes publish a temporary file by rename, which replaces only the directory entry and leaves the shared inode (and any link outside the project) unchanged. `project_write` accepts `encoding: "base64"` (default `utf8`) for exact bytes, with the same path policy, SHA-256 receipts and request-key retention; reads of non-UTF-8 files return identity only. `project_edit` returns `outcome:"unchanged"` when nothing differs, applies without a prior read when each `old_string` still matches uniquely, and on a failed match returns the current page (`current_read`) which counts as a read.
 

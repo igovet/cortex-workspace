@@ -3470,10 +3470,14 @@ override). `settingSources: ["project"]` keeps the owner's user-level Claude Cod
 settings and memory (`~/.claude/settings.json`, `~/.claude/CLAUDE.md`) and their
 private per-project overrides (`.claude/settings.local.json`, `CLAUDE.local.md`)
 out of every session; the project's shared settings and `CLAUDE.md` still load. The session runs in `default` mode in every access mode. Native
-`Read`, `Grep`, `Glob`, `WebFetch` and `WebSearch` remain. Native reads inside
-the project can run without asking. Managed tasks add bare `Glob` and `Grep` ask
-rules. The broker resolves the declared targets against the bound checkout and
-allows ordinary searches there without an owner question. It refuses native
+`WebFetch` and `WebSearch` remain. A managed task session removes native `Read`,
+`Grep` and `Glob`: its reads and searches are the gateway's `project_read`,
+`project_search` and `project_glob`, decided by the same access-mode table
+(project allowed, outside the project asked in Guarded, recorded). Auxiliary
+sessions (side chat, assistant) keep native `Read`, `Grep` and `Glob`; inside the
+project they can run without asking. The broker resolves the declared targets
+against the bound checkout and allows ordinary searches there without an owner
+question. It refuses native
 skill discovery in every access mode, including declared skill-directory scans
 and filename filters for `SKILL.md` in the checkout. A direct read or text search
 of a named skill file follows the ordinary permission policy. Unrelated outside
