@@ -399,7 +399,7 @@ project with no working child stays registered and the service restarts its cont
 a task); `service.subscribe` announces `project_state` when a child starts or stops (or a merge settles), and
 the desktop rereads that project and its `projects.status`, and everything, capabilities included, only
 when the project's activation changed. `remote_state` (remote access changed) rereads only an open
-remote access page. A change the service makes to a project's owner state in the background, such as a
+remote access page. `owner_state` (a sudo prompt opened or closed, or a recheck settled an owner action) rereads `askpass.list` and `owner_actions.list`; each is also read on connect and every 30 s as a safety net, only while the window is shown. A change the service makes to a project's owner state in the background, such as a
 sprint planner question or plan, a planning failure or a sprint queue change, is announced as
 `invalidation` for that project when it is saved (the hourly storage-retention pass announces the same `invalidation` frame when it changed a project), and the desktop rereads that project; the desktop has no
 facts poll to wait for. `native.pick_folder` is the desktop's own folder chooser. It is answered by the

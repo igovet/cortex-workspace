@@ -175,12 +175,27 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     setReserve(r, seen + box.clientHeight); remember();
     return false;
   };
+  // Every scroll, resize and sync asks for a settle STILL_MS from now. One timer serves them all: a later ask moves the deadline
+  // and the timer, when it fires early, sleeps for what is left, instead of clearing and re-arming a timer per scroll event.
+  let stillDue = 0;
   const settle = () => {
-    clearTimeout(still);
     if (!edge || disposed) return;
+    stillDue = performance.now() + STILL_MS;
+    if (still !== undefined) return;
+    wait(STILL_MS);
+  };
+  const wait = (ms: number) => {
     still = setTimeout(() => {
+      still = undefined;
+      const left = stillDue - performance.now();
+      if (left > 1) { wait(left); return; }
+      settled();
+    }, ms);
+  };
+  const settled = () => {
+    {
       const box = el(), r = reserveOf();
-      if (!box || !r || disposed) return;
+      if (!box || !r || !edge || disposed) return;
       // A reader above the rows has the reserve cut first; growing it back after that moves the position with it, so the rows stay as near.
       if (edge.keep() && !following() && pendingTop === undefined && r.style.height !== "" && outran(box, r)) settle();
       const h = heightOf(r), want = edge.keep() ? target(box) : 0;
@@ -192,7 +207,7 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
         if (disposed || !r.isConnected || box.scrollTop !== at || (at >= 1 && performance.now() - moved < STILL_MS)) { settle(); return; }
         grow(box, r);
       }));
-    }, STILL_MS);
+    }
   };
   /** What a saved offset is measured from: the bottom of the reserve. */
   const below = () => { const r = reserveOf(); return r ? heightOf(r) : 0; };
@@ -388,7 +403,7 @@ export function createFollow(el: () => HTMLElement | undefined, size: Accessor<n
     sync();
     if (pendingTop !== undefined && restore) createEffect(() => { if (restore.ready()) sync(); });
     onCleanup(() => {
-      disposed = true; clearTimeout(still);
+      disposed = true; clearTimeout(still); still = undefined;
       if (restore) restore.position.top = following() ? undefined : pendingTop ?? box.scrollTop - below();
       if (feeds.get(box)?.scrollTo === scrollTo) feeds.delete(box);
       resize?.disconnect(); box.removeEventListener("pointerdown", down); box.removeEventListener("click", disclosure, true);
