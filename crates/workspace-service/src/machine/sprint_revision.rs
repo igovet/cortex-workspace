@@ -851,7 +851,17 @@ pub(crate) fn submit(
     {
         return Ok(refused(refuse(code, match code {
             "sprint_impact_not_expected" => "No sprint impact check is open for this task.".to_owned(),
-            "sprint_impact_trigger_stale" => "A newer owner change requires the check; use the trigger named in the newest prompt.".to_owned(),
+            "sprint_impact_trigger_stale" => {
+                // Name the open check's trigger: the owner event number (not the event that recorded the check).
+                let current = store.read(|db| sprint_impact::pending(db, runtime)).ok().flatten();
+                match current {
+                    Some(current) => format!(
+                        "The open sprint impact check is for owner event {current}{}; pass trigger {current} (the owner event number, not the number of the check-required event). Reread the current sprint context before resubmitting.",
+                        if trigger.is_none() { " and trigger was omitted" } else { "" }
+                    ),
+                    None => "A newer owner change requires the check; use the trigger named in the newest prompt.".to_owned(),
+                }
+            }
             _ => "Submit the verdict from a planning or reconciling turn with no worker running.".to_owned(),
         })));
     }
