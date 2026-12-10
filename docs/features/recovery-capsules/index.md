@@ -83,6 +83,11 @@ bounded by construction and never stops a task for size:
   when none exists): exit-code-only GitHub CLI, native Codex and Claude login
   status, whether `sudo -n true` works (`passwordless`) or a password is needed
   (`password_needed`, answered through the owner's password prompt), Docker,
+  whether nested unprivileged sandbox startup works (`nested_sandbox`: `available`,
+  `denied` or `not_installed`, from one exit-code-only two-level `bwrap` launch; when
+  `denied`, the runtime refuses an explicit `bwrap`/`unshare` worker `command_run`
+  with `nested_sandbox_unavailable`, the plan's runtime verification owns such
+  checks, and `command_run`/`outside_command` descriptions state the fact),
   free space of the project volume and of the system temp directory (observation only; nothing is written there), display/session variables and the
   project's Git branch, upstream and change counts. They are facts for planning,
   never blockers. The preflight (`crates/workspace-service/src/native_preflight.rs`)

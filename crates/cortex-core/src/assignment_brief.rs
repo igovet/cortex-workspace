@@ -1034,6 +1034,10 @@ pub fn extras(
                 v["coordinator_context"] = context;
             }
         }
+        if let Some(steps) = crate::lifecycle::plan_merge::fused_from(db, task, node)? {
+            v["fused_from"] = json!({"plan_nodes":steps,
+                "guidance":"The runtime fused these consecutive plan steps into this one assignment. Do the steps in order, run each step's own check, and report each step's result and checks under its plan node id."});
+        }
         let digest = predecessor_digest(db, task, node)?;
         if !digest.is_empty() {
             v["predecessor_digest"] = json!(digest);

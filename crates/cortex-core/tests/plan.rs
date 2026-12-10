@@ -1229,3 +1229,98 @@ fn node_context_is_accepted_within_bounds_and_refused_with_exact_limits() {
     assert!(refused(json!({"unknown":[]})).is_err());
     assert!(refused(json!({"files":[{"why":"no path"}]})).is_err());
 }
+
+fn chain() -> Value {
+    let mut plan = proposal();
+    let mut pin = plan["tasks"][0].clone();
+    pin["id"] = json!("pin");
+    pin["objective"] = json!("Pin the updated change");
+    let mut bind = pin.clone();
+    bind["id"] = json!("bind");
+    bind["objective"] = json!("Bind the candidate verification");
+    bind["dependencies"] = json!(["pin"]);
+    plan["tasks"] = json!([pin, bind]);
+    plan
+}
+
+fn event_count(s: &cortex_core::Store, kind: &str) -> i64 {
+    s.read(|db| {
+        Ok(db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
+            [kind],
+            |r| r.get::<_, i64>(0),
+        )?)
+    })
+    .unwrap()
+}
+
+fn node_count(s: &cortex_core::Store) -> i64 {
+    s.read(|db| Ok(db.query_row("SELECT count(*) FROM runtime_nodes", [], |r| r.get(0))?))
+        .unwrap()
+}
+
+#[test]
+fn a_small_dependency_chain_is_fused_at_acceptance_and_stays_mapped() {
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    planning(&s);
+    let reply = s
+        .write(|db| plan::accept_tx(db, "t", "c", "k", &chain()))
+        .unwrap();
+    assert_eq!(
+        reply["nodes_fused_by_runtime"][0]["merged_from"],
+        json!(["pin", "bind"])
+    );
+    assert_eq!(event_count(&s, "PLAN_NODES_FUSED"), 1);
+    assert_eq!(node_count(&s), 1);
+    s.read(|db| {
+        let objective: String =
+            db.query_row("SELECT objective FROM runtime_nodes", [], |r| r.get(0))?;
+        assert!(objective.contains("Step 2 (plan node bind)"));
+        // The fused assignment's brief maps back to the original node ids.
+        let brief = cortex_core::assignment_brief::extras(
+            db,
+            "t",
+            "pin",
+            "worker-backend-dev",
+            "execution",
+        )?;
+        assert_eq!(brief["fused_from"]["plan_nodes"], json!(["pin", "bind"]));
+        // Verification and outcomes stay as submitted; review is runtime-owned.
+        let raw: String = db.query_row(
+            "SELECT plan_json FROM runtime_tasks WHERE task_id='t'",
+            [],
+            |r| r.get(0),
+        )?;
+        let plan: Value = serde_json::from_str(&raw)?;
+        assert_eq!(plan["verification"], json!([["cargo", "test"]]));
+        assert_eq!(plan["outcomes"][0]["id"], "work");
+        assert_eq!(plan["tasks"][0]["delivers"], json!(["work"]));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn isolate_and_answer_plans_are_not_fused() {
+    let mut isolated = chain();
+    isolated["tasks"][1]["isolate"] = json!(true);
+    assert!(plan::validate(&isolated).is_ok());
+    let mut bad = chain();
+    bad["tasks"][1]["isolate"] = json!("yes");
+    assert_eq!(plan::validate(&bad).unwrap_err().code(), "invalid_plan_node");
+    let mut answer = chain();
+    answer["deliverable"] = json!("answer");
+    answer["verification"] = json!([]);
+    for plan in [isolated, answer] {
+        let p = Project::new();
+        let s = p.open();
+        TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+        planning(&s);
+        s.write(|db| plan::accept_tx(db, "t", "c", "k", &plan))
+            .unwrap();
+        assert_eq!(event_count(&s, "PLAN_NODES_FUSED"), 0);
+        assert_eq!(node_count(&s), 2);
+    }
+}

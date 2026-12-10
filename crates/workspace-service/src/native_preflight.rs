@@ -36,7 +36,29 @@ enum Kind {
     Login,
     Sudo,
     Docker,
+    /// Two-level unprivileged bubblewrap startup (see [`NESTED_SANDBOX_ARGS`]).
+    NestedSandbox,
 }
+/// Probe argv of the nested-sandbox capability: an unprivileged `bwrap` that starts a
+/// second unprivileged `bwrap`, the launch shape worker command isolation relies on.
+/// Exit 0 means the host allows it; any other exit means a nested user namespace is
+/// denied (the signatures `native_command_handles::nested_sandbox_hint` matches).
+const NESTED_SANDBOX_ARGS: &[&str] = &[
+    "--unshare-user",
+    "--ro-bind",
+    "/",
+    "/",
+    "--dev",
+    "/dev",
+    "--",
+    "bwrap",
+    "--unshare-user",
+    "--ro-bind",
+    "/",
+    "/",
+    "--",
+    "true",
+];
 struct Probe {
     name: &'static str,
     program: &'static str,
@@ -45,7 +67,14 @@ struct Probe {
     /// The engine whose native login files gate this probe, and their folder below `HOME`.
     native: Option<(&'static str, &'static str)>,
 }
-const PROBES: [Probe; 5] = [
+const PROBES: [Probe; 6] = [
+    Probe {
+        name: "nested_sandbox",
+        program: "bwrap",
+        args: NESTED_SANDBOX_ARGS,
+        kind: Kind::NestedSandbox,
+        native: None,
+    },
     Probe {
         name: "gh_auth",
         program: "gh",
@@ -109,6 +138,8 @@ fn fact(kind: Kind, outcome: &Outcome) -> Value {
         (Kind::Sudo, Outcome::Exit(_)) => "password_needed",
         (Kind::Docker, Outcome::Exit(0)) => "available",
         (Kind::Docker, Outcome::Exit(_)) => "daemon_unavailable",
+        (Kind::NestedSandbox, Outcome::Exit(0)) => "available",
+        (Kind::NestedSandbox, Outcome::Exit(_)) => "denied",
     };
     let mut v = json!({ "status": status });
     if let Outcome::Exit(code) = outcome {
@@ -418,11 +449,30 @@ async fn host(
         };
         facts.insert(probe.name.into(), value);
     }
+    publish_capabilities(&fresh);
     *cache = Some(Cached {
         at: Instant::now(),
         facts: fresh,
     });
     facts
+}
+
+/// Hand the observed nested-sandbox capability to the tool catalogue, which describes
+/// it dynamically in `command_run` and `outside_command` once it is known.
+fn publish_capabilities(facts: &Map<String, Value>) {
+    if let Some(status) = facts
+        .get("nested_sandbox")
+        .and_then(|fact| fact["status"].as_str())
+    {
+        cortex_engine::schema::set_nested_sandbox(status);
+    }
+}
+
+/// True when the host cache shows nested unprivileged sandbox startup is denied.
+/// Unobserved, unknown and not-installed all answer false: only an observed denial
+/// routes a check away from a worker command.
+pub(crate) fn nested_sandbox_denied() -> bool {
+    cortex_engine::schema::nested_sandbox() == "denied"
 }
 
 /// One host probe (`gh_auth`, `codex_login`, `claude_login`, `sudo` or `docker`) run
@@ -459,6 +509,7 @@ async fn recheck_with(
         Ok(outcome) => fact(probe.kind, &outcome),
     };
     if value["status"] != "unknown_timeout" {
+        publish_capabilities(&Map::from_iter([(probe.name.to_owned(), value.clone())]));
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         match cache.as_mut() {
             Some(cached) => {
@@ -550,6 +601,31 @@ pub async fn record(executor: &StoreExecutor, task: &str, root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_sandbox_fact_is_an_exit_code_of_the_two_level_launch() {
+        assert_eq!(
+            fact(Kind::NestedSandbox, &Outcome::Exit(0))["status"],
+            "available"
+        );
+        assert_eq!(
+            fact(Kind::NestedSandbox, &Outcome::Exit(1))["status"],
+            "denied"
+        );
+        assert_eq!(
+            fact(Kind::NestedSandbox, &Outcome::Missing)["status"],
+            "not_installed"
+        );
+        assert_eq!(
+            fact(Kind::NestedSandbox, &Outcome::Timeout)["status"],
+            "unknown_timeout"
+        );
+        // The probe is the two-level launch: an outer and an inner bubblewrap.
+        let probe = PROBES.iter().find(|p| p.name == "nested_sandbox").unwrap();
+        assert_eq!(probe.program, "bwrap");
+        assert_eq!(probe.args.iter().filter(|a| **a == "bwrap").count(), 1);
+        assert_eq!(probe.args.iter().filter(|a| **a == "--unshare-user").count(), 2);
+    }
 
     #[test]
     fn exit_codes_become_facts_without_output() {
@@ -647,7 +723,7 @@ u UU N... 1 2 3 4 a b c conflict\n? new.txt\n? other\n";
         let home =
             std::env::temp_dir().join(format!("cortex-preflight-home-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
-        let [_, codex, claude, sudo, _] = &PROBES;
+        let [_, _, codex, claude, sudo, _] = &PROBES;
         assert_eq!(
             gate(claude, Some(&home)),
             Some(json!({"status":"not_logged_in","source":"no_native_login_files"}))

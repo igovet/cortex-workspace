@@ -134,10 +134,16 @@ parallel work or a different role or access class.
 
 At plan acceptance the runtime normalizes the submitted graph
 deterministically, after validation has passed and before typed outputs are
-bound. It merges two nodes into one when all of these hold:
+bound. It fuses two nodes into one assignment when all of these hold:
 
-- they have the same role, read-only flag and routing (`complexity`,
-  `work_kind`, `provider`, `model`);
+- they have the same role, competencies, read-only flag and routing
+  (`complexity`, with omitted and `normal` alike, `work_kind`, `provider`,
+  `model`);
+- neither is marked `isolate` (the optional boolean on a `plan_submit` task: the
+  coordinator wants that task as its own worker session);
+- both are small: their combined objectives stay under 3,500 characters and
+  neither names a long external wait (waiting for CI, a deployment, polling or
+  a soak);
 - they deliver the same outcomes, or one or both deliver none, so outcomes stay
   separable for scope reduction, review and completion;
 - their declared paths overlap on a specific path (the root scope `.` does not
@@ -156,11 +162,39 @@ paths stay parallel, nodes of different roles or access classes never merge,
 and a node id of the plan in force is never merged, so retained work keeps its
 node. Review and verification are runtime-owned and are never merged away.
 
-The merge is recorded: the `PLAN_NODES_MERGED` event and `merged_nodes` in
-`PLAN_ACCEPTED` name each merged node and the submitted ids it replaced, and
-the `plan_submit` reply carries `nodes_merged_by_runtime`. Depth (Fast,
+Fusion never applies to an answer plan, a sprint planning task or a sprint
+member with a declared deliverable contract, and never to review or
+verification stages (they are runtime-owned and not plan nodes). The fused
+objective lists the original steps in order, each under its plan node id, and
+the plan's verification still carries every check, so the fused result's
+checks include both nodes'. Outcomes stay mapped to the original ids: each
+record has `steps` (original node id with its `delivers`), the fused
+assignment's brief carries `fused_from.plan_nodes`, and the worker reports each
+step under its id. Independent review then reviews the fused result like any
+node.
+
+The fusion is recorded: the `PLAN_NODES_FUSED` event and `fused_nodes` in
+`PLAN_ACCEPTED` name each fused node and the submitted ids it replaced, and
+the `plan_submit` reply carries `nodes_fused_by_runtime`. Depth (Fast,
 Collaborative, Deep) is chosen from the plan as submitted, not from the merged
 graph.
+
+## Host capability preflight
+
+At service start the runtime probes once whether nested unprivileged sandbox
+startup works (an unprivileged `bwrap` that launches a second one; exit code
+only) and refreshes it at each task start, caching it with the other host facts
+(`nested_sandbox`: `available`, `denied`, `not_installed`; the owner-action
+recheck can rerun it by name). The fact is in the coordinator's capsule
+(`environment.facts`) and, once observed, `command_run` and `outside_command`
+descriptions state it. When it is `denied`, a worker `command_run` that
+explicitly starts `bwrap`, `bubblewrap` or `unshare` is refused at once with
+`nested_sandbox_unavailable` (no launch, no wasted turn); the `plan_submit`
+`tasks` description tells the planner to leave such checks to `verification`,
+which the runtime runs. A suite that starts bubblewrap internally cannot be
+recognized from its argv; the host fact and the existing `nested_sandbox_denied`
+receipt hint cover it. An unobserved, timed-out or missing probe never routes
+anything.
 
 ## Worker context and predecessor digest
 

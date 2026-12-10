@@ -10,6 +10,37 @@ fn snapshot() -> &'static Value {
         serde_json::from_str(include_str!("../schema/tools.json")).expect("embedded schema")
     })
 }
+static NESTED_SANDBOX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Record the host's observed nested-sandbox capability (the status of the service's
+/// `nested_sandbox` preflight fact): `available`, `denied` or `not_installed`; any
+/// other status leaves it unobserved.
+pub fn set_nested_sandbox(status: &str) {
+    let code = match status {
+        "available" => 1,
+        "denied" => 2,
+        "not_installed" => 3,
+        _ => 0,
+    };
+    NESTED_SANDBOX.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+/// The observed capability (`unobserved`, `available`, `denied` or `not_installed`).
+pub fn nested_sandbox() -> &'static str {
+    match NESTED_SANDBOX.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => "available",
+        2 => "denied",
+        3 => "not_installed",
+        _ => "unobserved",
+    }
+}
+/// Dynamic host-capability sentence of `command_run` and `outside_command`.
+fn nested_sandbox_note(tool: &str) -> Option<&'static str> {
+    match (tool, nested_sandbox()) {
+        ("command_run", "denied") => Some("Host fact: nested unprivileged sandbox startup (bubblewrap inside the command sandbox) is denied on this host. Do not run checks that start bubblewrap or another nested user namespace here (they fail with nested_sandbox_denied); the runtime refuses an explicit bubblewrap or unshare command, and the plan's runtime verification owns those checks. Report such a check as not run with this blocker."),
+        ("outside_command", "denied") => Some("Host fact: nested unprivileged sandbox startup is denied on this host. A check that needs it belongs to runtime verification; use this route only for a host operation, not to retry a nested sandbox."),
+        ("command_run", "available") => Some("Host fact: nested unprivileged sandbox startup works on this host."),
+        _ => None,
+    }
+}
 /// Unknown roles fail closed. Non-review stages share execution contracts.
 pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Result<Vec<Value>> {
     let key = if role == "coordinator" {
@@ -815,6 +846,12 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             t["name"] == conflict::ASSIGN
                 || active_steering_read(t["name"].as_str().unwrap_or_default())
         });
+    }
+    for tool in &mut tools {
+        if let Some(note) = tool["name"].as_str().and_then(nested_sandbox_note) {
+            let description = tool["description"].as_str().unwrap_or_default();
+            tool["description"] = json!(format!("{description} {note}"));
+        }
     }
     Ok(tools)
 }
