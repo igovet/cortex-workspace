@@ -93,3 +93,13 @@ it("presents a legacy adapter notice as session status between replies, preservi
   }
   expect(project([say(1, "Quoted output:" + notice)])).toMatchObject([{ kind: "cortex", text: ("Quoted output:" + notice).trim() }]);
 });
+
+// Seen in a paid live run: an answer-only task showed the coordinator's answer twice, the same text streamed once and recorded
+// again after the answer's tool step.
+it("shows an identical coordinator reply once when only steps lie between the two", () => {
+  const tool = { historyId: "t", revision: "1", kind: "tool", text: "step", recordedAt: at(2) } as FeedRow;
+  const entries = (rows: FeedRow[]) => conversationOf(rows, { description: "", answers: [] }).map(d => d.entry).filter(e => e.kind === "cortex");
+  expect(entries([say(1, "The answer.\n\nNothing changed."), tool, say(3, "The answer. Nothing changed.")])).toHaveLength(1);
+  const owner = { historyId: "u", revision: "1", kind: "user", text: "And now?", recordedAt: at(2) } as FeedRow;
+  expect(entries([say(1, "The answer."), owner, say(3, "The answer.")])).toHaveLength(2);
+});

@@ -131,3 +131,15 @@ it("stops following when the reader opens a block on a worker's page, so the end
   document.querySelector<HTMLButtonElement>(".livepane .stream button.fold")!.click(); await settle();
   expect(following()).toBe(false);
 });
+
+// Seen in a paid live run: an answer-only task showed the "question not available" card with the raw code answer_delivered.
+it("shows no missing-question card and no raw code for an answered task", async () => {
+  const reply = "scripts/test.sh checks one thing.\n\nNothing was changed.";
+  const state = world({ status: "needs_you", issue: "answer_delivered", observedPhase: "waiting", process: "live",
+    result: { version: 1, summary: reply, sourceVersion: "1" } as unknown as Task["result"] }, [], [],
+    [{ id: "c1", kind: "cortex", text: reply, at: 1 } as TimelineEntry, { id: "r1", kind: "result", sourceEventId: "ev", version: "1", text: reply } as TimelineEntry]);
+  await mount(state);
+  expect(document.body.textContent).not.toContain("answer_delivered");
+  expect(document.body.textContent).not.toContain("question for this step is not available");
+  expect(document.querySelector("#decision-issue")).toBeNull();
+});

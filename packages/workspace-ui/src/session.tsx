@@ -21,7 +21,7 @@ import { TaskActions, TaskWorkDetails, taskWhyId, titleBlock } from "./task-chro
 import { inConflict, mergeControls, repoOf, sentence, stale, taskCheckout } from "./review-model";
 import type { Route } from "./router";
 import { ANSWERED_TEXT, age, attemptsSpentOn, automaticFinishTarget, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
-import { inTask } from "./status-text";
+import { inTask, plainReason } from "./status-text";
 import { dispatchFace, dispatchReason, attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, actorWorking, actorLine, type SessionModel } from "./session-model";
 import { externalWaiters, stateChip } from "./session-model";
 import { ComposerStatus, stateWords, type ComposerStatusProps, type StatusTone } from "./composer-status";
@@ -646,7 +646,7 @@ function Waiting(props: { m: SessionModel }) {
   const conflict = (): Route => ({ name: "task", machine: props.m.view.machine.id, task: t().id, tab: "changes", sub: "conflict" });
   return <div class="dc" id="decision-issue">
     <div class="dc-h"><I n={t().conflict !== "none" ? "alert" : "pause"} s={14} />{t().conflict !== "none" ? "Conflict" : "Waiting for you"}</div>
-    <div class="dc-q">{t().conflict !== "none" ? `Merge conflict with ${props.m.view.target}` : t().issue ?? "Waiting for a decision"}</div>
+    <div class="dc-q">{t().conflict !== "none" ? `Merge conflict with ${props.m.view.target}` : plainReason(t().issue, "Waiting for a decision")}</div>
     {/* A card's action bar, so a way out the machine does not offer says why beside it. */}
     <Show when={t().conflict === "none"}><p class="dc-note">{ws.store.can(capabilityOf("clear_issue"))
       ? "Decision details are not available yet. Use Answer in the task header to open the decision; if details are still loading, try again after the conversation refreshes."
@@ -1327,6 +1327,7 @@ export function Conversation(props: {
     return false;
   });
   const waiting = () => runtimeVisible() && factsReady() && stranded() && m().view.task.observedPhase !== "recovery"
+    && !isAnswered(m().view.task)
     && (m().view.task.status === "needs_you" || m().view.task.conflict !== "none");
   const currentResult = () => runtimeVisible() && factsReady() && !!m().view.task.result && !held() && !resultContinued() && !planning();
   const tailResult = () => currentResult() && !resultMarker() && !m().session.historyLater;

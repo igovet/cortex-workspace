@@ -114,6 +114,20 @@ function mergedStep(row: FeedRow, into: string | null | undefined, detail: Retur
   return text;
 }
 
+/**
+ * Whether the coordinator already said exactly this, with only steps between: an answer delivered through the runtime is
+ * recorded after the same text the engine streamed, and the feed shows it once.
+ */
+function repeatsReply(out: Dated[], body: string): boolean {
+  const norm = (v: string) => v.replace(/\s+/g, " ").trim();
+  for (let i = out.length - 1; i >= 0; i--) {
+    const e = out[i].entry;
+    if (e.kind === "fold" || e.kind === "line") continue;
+    return e.kind === "cortex" && norm(e.text) === norm(body);
+  }
+  return false;
+}
+
 export function conversationOf(rows: FeedRow[], known: { description: string; answers: string[]; partial?: boolean; hasQuestion?: boolean; breaks?: readonly string[]; noteCutReply?: boolean }): Dated[] {
   // Split ACP updates have one call id. Merge fields without losing the initial input.
   const calls = new Map<string, FeedRow>(), ordered: FeedRow[] = [], closedTurns = new Set<string>();
@@ -162,7 +176,7 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
       // The decision card already owns the question and its answer.
       const waiting = known.hasQuestion && text.row.kind === "assistant" && body === WAITING_FOR_ANSWER;
       if (echoed(body)) out.push({ ...position(text.row), entry: { id, kind: "line", icon: "archive", text: CAPSULE_ECHO, at: null, rule: false } });
-      else if (body && !waiting && !published) {
+      else if (body && !waiting && !published && !repeatsReply(out, body)) {
         const at = recordedInstant(text.row.recordedAt);
         const streaming = text.replyTurn !== undefined && !closedTurns.has(text.replyTurn);
         out.push({ ...position(text.row), questionContextSequence: text.row.questionContextSequence, entry: { id, kind: "cortex", text: body, ...(at === undefined ? {} : { at }), ...(streaming ? { streaming: true } : {}) } });
