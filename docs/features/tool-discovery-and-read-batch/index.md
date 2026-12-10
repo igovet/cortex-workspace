@@ -295,7 +295,17 @@ monitoring and keep notes in its private report. It takes no checkout write
 reservation, so an independent review can proceed while the run continues.
 Choose a status source outside the review's inputs. A status file whose updates
 change the review's bound snapshot can still invalidate a verdict.
-When a wait window reaches its deadline, the live read-only worker can open another
+`timeout_seconds` is the length of one observation window. While each probe at a window's
+end still reads the job as `running`, the runtime opens the next window itself, without
+waking the worker or creating a new assignment, up to the overall deadline:
+`overall_timeout_seconds` (default 6 hours, at most 24 hours, never below the window),
+counted from the request and reported as `overall_deadline_ms` with the `renewals` count
+in the receipt and the retained wait. The worker resumes only on a terminal record, a
+failed or unconfirmed (pending) probe at a window's end, or the overall deadline.
+Workers do not poll with `sleep`: `command_run` refuses a command that only sleeps or
+sleeps longer than 60 seconds (`long_sleep_command_refused`, directly, past `env`/`timeout`
+wrappers or inside an `sh`/`bash` script) and points to `external_job_wait`.
+When the overall deadline is reached, the live read-only worker can open another
 window for the same status path and run using a new request key. Reusing the
 earlier key returns the earlier receipt. When the source is missing or depends
 on the worker polling it, establish a compatible publication route before
@@ -307,7 +317,7 @@ LF-terminated JSONL records. Each record identifies the run and declares it
 running, successful or failed. Cortex searches for the latest matching record
 within a bounded JSONL tail. Missing, incomplete or unmatched evidence leaves
 the job unconfirmed. Malformed complete evidence ends the wait with an error.
-A timeout ends the wait without establishing the job's result. A producer's declaration is an
+The overall deadline ends the wait without establishing the job's result. A producer's declaration is an
 observation and cannot count as a passed Cortex check.
 
 Workspace Conversation and the worker detail can display the run identifier,

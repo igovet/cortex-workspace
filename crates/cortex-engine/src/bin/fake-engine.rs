@@ -4145,12 +4145,14 @@ pub async fn main() {
                             } else {
                                 "external-job.json"
                             };
-                            let timeout = if scenario == "external-job-wait-deadline" {
+                            let timeout = if matches!(scenario.as_str(), "external-job-wait-deadline" | "external-job-wait-renew") {
                                 3
                             } else {
                                 20
                             };
-                            let args = json!({"path":path,"run_id":"fixture-run","request_key":"watch-existing-job","timeout_seconds":timeout});
+                            // The deadline scenario ends at its first window: no renewal beyond it.
+                            let args = json!({"path":path,"run_id":"fixture-run","request_key":"watch-existing-job","timeout_seconds":timeout,
+                                "overall_timeout_seconds":if scenario == "external-job-wait-deadline" { timeout } else { 3600 }});
                             let waiting = call(
                                 &mut stdin,
                                 &mut stdout,
@@ -4185,7 +4187,7 @@ pub async fn main() {
                         }
                         assert_eq!(*n, 2, "only the original session may receive one delivery");
                         let expected = match scenario.as_str() {
-                            "external-job-wait-success" => "success",
+                            "external-job-wait-success" | "external-job-wait-renew" => "success",
                             "external-job-wait-failure" | "external-job-wait-mismatch" => "failure",
                             "external-job-wait-error" => "error",
                             "external-job-wait-deadline" => "deadline",
