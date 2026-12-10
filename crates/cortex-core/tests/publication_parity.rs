@@ -157,7 +157,7 @@ fn isolation_and_foreign_continuation() {
     for n in [0, 101] {
         assert!(api.list("t", None, n).is_err());
     }
-    assert!(api.read_report("t", &id, None, 4001).is_err());
+    assert!(api.read_report("t", &id, None, 12001).is_err());
 }
 #[test] // Python test_pipeline_draft_rejects_unfilled_server_placeholder
 fn pipeline_draft_rejects_unfilled_server_placeholder() {

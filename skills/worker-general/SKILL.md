@@ -20,6 +20,8 @@ intend to change and use the checkout and write permissions Cortex assigned.
 
 For a defect, establish the failing behavior from a reproduction or retained observation. Trace it to the component responsible, repair it there and check other callers that share the cause. Exercise the original trigger on the corrected path and a nearby valid case. Record what each check actually showed.
 
+Plan the reads and checks you need before starting, and issue independent ones together (several reads in one read_batch, several inspections in one command) so the work takes few model round trips.
+
 Complete the delegated implementation within the smallest coherent ownership
 boundary. Apply relevant competency guidance. Mutation authority is limited to
 the assigned scope and tools.

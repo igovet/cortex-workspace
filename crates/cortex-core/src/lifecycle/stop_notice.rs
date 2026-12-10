@@ -1078,7 +1078,7 @@ mod tests {
                     [json!({"report_ref":"r_aaaaaaaaaaaa","summary":"s","checks":[]}).to_string()])?;
                 db.execute("INSERT INTO runtime_nodes VALUES ('t',1,'_review_1','worker-code-reviewer','Review','[\"ops\"]','[\"**\"]','review','running','rv',NULL)", [])?;
                 db.execute("INSERT INTO reports(id,task_id,kind,filename,created_at) VALUES ('r_aaaaaaaaaaaa','t','report','r.md','0')", [])?;
-                db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES ('r_aaaaaaaaaaaa','T','S','x','0','d',9001)", [])?;
+                db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES ('r_aaaaaaaaaaaa','T','S','x','0','d',25001)", [])?;
                 // The worker's channel was issued while its step ran.
                 db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
                 db.execute("UPDATE runtime_nodes SET status='running',result_json=NULL WHERE node_id='ops'", [])?;
@@ -1108,7 +1108,7 @@ mod tests {
                 assert_eq!(paths, ["a.txt","gone.txt","legacy.txt","new.txt","scripts/check.sh"]);
                 assert_eq!(files["files"][4]["by"],json!(["ops","ops2"]));
                 assert_eq!(files["files"][2]["last_write"]["revision"],1);
-                assert_eq!(p["predecessor_reports"], json!([{"report_id":"r_aaaaaaaaaaaa","node":"ops2","role":"devops-engineer","title":"T","size_bytes":9001,"pages_at_most":3,"page_characters":4000}]));
+                assert_eq!(p["predecessor_reports"], json!([{"report_id":"r_aaaaaaaaaaaa","node":"ops2","role":"devops-engineer","title":"T","size_bytes":25001,"pages_at_most":3,"page_characters":12000}]));
                 assert_eq!((p["read_scope"].clone(), p["read_scope_covers_change"].clone()), (json!(["**"]), json!(true)));
                 assert!(p["change_boundary"]["baseline_event"].is_number());
                 let current_write = &files["files"][4]["last_write"];

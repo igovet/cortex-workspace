@@ -555,7 +555,7 @@ mod tests {
                 &format!(
                     "Cortex draft ID: `{}`\n\n# Round\n\n{}\n",
                     d.draft_id,
-                    "x".repeat(9000)
+                    "x".repeat(30000)
                 ),
             )
             .unwrap();

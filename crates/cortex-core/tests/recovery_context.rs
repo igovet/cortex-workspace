@@ -596,7 +596,7 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
     s.write(|db| {
         db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1,plan_json=? WHERE task_id='t'",
             [json!({"tasks":[],"verification":[["cargo","test"]]}).to_string()])?;
-        for (id, bytes) in [("r_aaaaaaaaaaaa", 9001), ("r_bbbbbbbbbbbb", 10)] {
+        for (id, bytes) in [("r_aaaaaaaaaaaa", 25001), ("r_bbbbbbbbbbbb", 10)] {
             db.execute("INSERT INTO reports(id,task_id,kind,filename,created_at) VALUES (?,'t','report',?,'0')", (id, format!("{id}.md")))?;
             db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES (?,'Explorer findings','S','x','0',?,?)", (id, &digest, bytes))?;
         }
@@ -621,7 +621,7 @@ fn brief_lists_predecessor_reports_constraints_and_acceptance() {
         reports,
         vec![
             json!({"report_id":"r_aaaaaaaaaaaa","node":"scan","role":"explorer",
-        "title":"Explorer findings","sha256":digest,"size_bytes":9001,"pages_at_most":3})
+        "title":"Explorer findings","sha256":digest,"size_bytes":25001,"pages_at_most":3})
         ]
     );
     let consult = s

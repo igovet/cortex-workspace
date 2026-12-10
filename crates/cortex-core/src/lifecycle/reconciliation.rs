@@ -1160,7 +1160,7 @@ pub(crate) fn review_lease_files(
 }
 
 /// `read_report` characters per page.
-const REPORT_PAGE_CHARS: i64 = 4000;
+const REPORT_PAGE_CHARS: i64 = crate::store::documents::REPORT_PAGE_CHARS as i64;
 /// What a reviewer is handed besides its objective: the files the work under review
 /// changed, the predecessor reports with their size, and its read scope.
 ///

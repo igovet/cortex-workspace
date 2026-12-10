@@ -24,7 +24,7 @@ pub const STRUCTURE_INCOMPLETE: &str = "REPORT_STRUCTURE_INCOMPLETE";
 /// The refusal code naming missing required sections.
 pub const SECTIONS_MISSING: &str = "report_sections_missing";
 /// `read_report` page size, in characters.
-pub const PAGE_CHARACTERS: i64 = 4000;
+pub const PAGE_CHARACTERS: i64 = crate::store::documents::REPORT_PAGE_CHARS as i64;
 /// Owner messages carried in a brief, newest kept; each text bounded below.
 const OWNER_MESSAGES: usize = 10;
 /// Newest owner messages delivered whole; older ones are ids with a one-line summary.
@@ -1310,7 +1310,7 @@ mod tests {
                 )?;
                 if done {
                     db.execute("INSERT INTO reports(id,task_id,kind,filename,created_at) VALUES (?,'t','report',?,'0')", (&report, format!("{report}.md")))?;
-                    db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES (?,'T','S','x','0','d',4100)", [&report])?;
+                    db.execute("INSERT INTO editions(report_id,title,summary,author,updated_at,digest,size_bytes) VALUES (?,'T','S','x','0','d',12100)", [&report])?;
                     reports.insert((revision, id.to_owned()), report);
                 }
                 if wrote {
