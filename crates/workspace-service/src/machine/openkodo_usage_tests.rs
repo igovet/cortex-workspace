@@ -780,3 +780,18 @@ async fn an_unauthorized_answer_is_a_sign_in_state_not_a_failure() {
     let seen = fetch(&client, &format!("http://127.0.0.1:{port}/api/plugin/usage"), &bearer).await;
     assert!(matches!(seen, Observed::SignIn));
 }
+
+#[test]
+fn usage_reads_the_credential_store_the_engine_launch_names_whatever_the_service_xdg_is() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    database(&f, &[("openkodo", None, Some(1), 1, key_row(KEY))]);
+    // One function names the owner's OpenCode data for the launch, the connection records and this reader.
+    let dir = crate::machine::config_action::opencode_engine::native_data_dir(&f.0);
+    assert_eq!(dir, f.0.join(".local/share/opencode"));
+    assert!(dir.join("opencode.db").is_file());
+    // The public entry never consults the service's own XDG_DATA_HOME (a Dev service's private root).
+    let ps = providers(&f.0);
+    assert_eq!(ps.len(), 1);
+    assert!(ps[0].target().is_some(), "credential found: false");
+}

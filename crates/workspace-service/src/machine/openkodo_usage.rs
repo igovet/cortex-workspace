@@ -1,6 +1,6 @@
 //! OpenKodo subscription observations, independent of engine token and wallet accounting.
 use super::config_action::opencode_engine::{
-    provider_id, read_native_owner_configuration, substitute,
+    native_data_root, provider_id, read_native_owner_configuration, substitute,
 };
 use crate::{
     config_read_model::{usage_refresh::write_private, usage_windows},
@@ -93,17 +93,14 @@ impl Credential {
 /// (stored credential, then the provider's `env` names, in the order listed): a plain
 /// `apiKey` in the provider configuration; otherwise the provider id's stored API-key
 /// credential in OpenCode 2's SQLite `credential` table
-/// (`$XDG_DATA_HOME/opencode/opencode.db`, read-only); otherwise the `type: "api"` entry in
-/// the legacy `$XDG_DATA_HOME/opencode/auth.json`; otherwise the first non-empty
+/// (`<native data root>/opencode/opencode.db`, read-only); otherwise the `type: "api"` entry in
+/// the legacy `<native data root>/opencode/auth.json`; otherwise the first non-empty
 /// variable of the provider's `env` list in the service's own process environment.
 /// The key is only ever sent to the fixed `ENDPOINT` (https, `api.openkodo.ai`), never to
 /// a configured URL, so a plugin or system config that rewrites OpenCode's route cannot
 /// redirect it; the provider's configured `baseURL` must still be that verified host.
 pub(crate) fn providers(home: &Path) -> Vec<Provider> {
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home.join(".local/share"));
+    let data = native_data_root(home);
     providers_with(home, &data, &|name| std::env::var(name).ok())
 }
 
@@ -122,7 +119,7 @@ fn providers_with(
 
 /// A stored API-key credential of integration `id`, in OpenCode 2's selection order: the
 /// active credential first, otherwise the newest. OpenCode 2 keeps credentials in the
-/// `credential` table of `$XDG_DATA_HOME/opencode/opencode.db` (`value` is JSON
+/// `credential` table of `<native data root>/opencode/opencode.db` (`value` is JSON
 /// `{"type":"key","key":...}`). The database is opened read-only with a short busy timeout and
 /// only that table's `value` of this one integration is read. Any failure yields `None` and is
 /// never reported, so no error can carry a value.

@@ -538,7 +538,7 @@ pub(super) fn onboard_opencode(host: &Host, folder: &Path, p: &Value) -> Result<
         opencode_engine::ACP.to_owned(),
     ];
     let name = p["name"].as_str().unwrap_or("OpenCode");
-    let native = host.route.home.join(".local/share/opencode");
+    let native = super::opencode_engine::native_data_dir(&host.route.home);
     let (id, state) = {
         let _lock = write::owner_lock(folder)?;
         let before = reader::read_plain(&path, true)?;
