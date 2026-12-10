@@ -503,6 +503,11 @@ bound completed read-only execution specialist. Stable file identities avoid
 rereading the contents. Older path-bearing records and replaced files can be
 rehashed within a bounded budget. Changed or unobservable paths refuse the
 proposal with `plan_inputs_changed` so the coordinator can read them again.
+The refusal lists the paths with ready `read_batch` arguments (at most eight
+reads per call). The runtime retains the owed paths with the task, so a
+replacement coordinator's capsule carries `plan_inputs_owed`: the paths not yet
+read again since the refusal, the ones that were, and the same read arguments.
+The record is cleared when a proposal passes the freshness check.
 
 After accepting a plan, `plan_submit` tells the coordinator that its workers
 are starting and to end the turn rather than poll. The runtime does not wait
