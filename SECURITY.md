@@ -4907,7 +4907,10 @@ no authority to pass a check, accept work or launch a job. Continuation requires
 the original live worker session and its current authority. A read-only observer
 holds no checkout write reservation and can use sequential waits on the same
 live channel after deadline delivery starts. Each window
-has its own receipt, and an exact retry reads the original receipt.
+has its own receipt, and an exact retry reads the original receipt. A writing
+worker asking for the next window after a delivered deadline is refused with
+`external_job_wait_requires_read_only_observer`, distinct from
+`external_job_wait_already_requested` for an active or retained duplicate.
 
 The coordinator's chat language comes from the current bound execution setting
 at each prompt. Result clarifications use the same selection from the exact

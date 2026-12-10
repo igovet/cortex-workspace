@@ -187,19 +187,28 @@ pub fn request_external_job_tx(
         "external_job_wait",
         &json!({"path":path,"run_id":run_id,"timeout_seconds":timeout_seconds}),
         || {
-            if projection_tx(db, task)?.iter().any(|old| {
-                old["kind"] == "external_job"
-                    && old["channel_id"] == channel
-                    && old["job"] == wait["job"]
-                    // A deadline ends one observation window. Once delivery
-                    // is claimed, this live channel can open the next window
-                    // for the same job. Replaying the old key still returns
-                    // the earlier receipt.
-                    && !(passive_observer
-                        && old["external_job_outcome"]["state"] == "deadline"
-                        && matches!(old["status"].as_str(), Some("resuming" | "resumed")))
-            }) {
+            let mut writer_needs_observer = false;
+            for old in projection_tx(db, task)? {
+                if old["kind"] != "external_job"
+                    || old["channel_id"] != channel
+                    || old["job"] != wait["job"]
+                {
+                    continue;
+                }
+                // A deadline ends one observation window. Once delivery is
+                // claimed, the next window needs a read-only observer; replaying
+                // the old key still returns the earlier receipt. A writing
+                // worker is told so instead of being reported a duplicate.
+                if old["external_job_outcome"]["state"] == "deadline"
+                    && matches!(old["status"].as_str(), Some("resuming" | "resumed"))
+                {
+                    writer_needs_observer |= !passive_observer;
+                    continue;
+                }
                 return refuse("external_job_wait_already_requested");
+            }
+            if writer_needs_observer {
+                return refuse("external_job_wait_requires_read_only_observer");
             }
             super::check_mutation_tx(db, task, assignment)?;
             record_tx(db, &mut wait)?;
@@ -684,7 +693,7 @@ mod tests {
         );
         assert_eq!(
             writer.unwrap_err().code(),
-            "external_job_wait_already_requested"
+            "external_job_wait_requires_read_only_observer"
         );
         let next = request(&db, "ci/status.jsonl", "run-41", "next-window").unwrap();
         assert_eq!(next["state"], "waiting");
