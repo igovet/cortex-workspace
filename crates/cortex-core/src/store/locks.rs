@@ -86,6 +86,15 @@ impl AccessLock {
         }
         Ok(())
     }
+    /// Convert a held shared lock to exclusive without waiting. Refuses `busy` while any
+    /// other holder (for the connections lock, any other writable connection) exists. A
+    /// failed conversion may release the shared lock; the caller abandons the operation.
+    pub fn upgrade(&self) -> CoreResult<()> {
+        if unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return refuse("busy");
+        }
+        Ok(())
+    }
     pub fn acquire(path: &Path, create: bool, exclusive: bool, wait: Duration) -> CoreResult<Self> {
         let f = open_private(path, create, !create)?;
         let started = Instant::now();
