@@ -2630,21 +2630,13 @@ fn dependency_coordinator_restart_reconciles_exact_attempt_before_repair() {
                       AND json_extract(payload_json,'$.channel_id')=?",
                         [&next.channel_id],
                     )?;
-                    let again = dependency::pending(db, "t")?
-                        .expect("the coordinator owns a settled failed repair");
-                    assert_eq!(again["repair"], true);
-                    let channel = channels::issue_tx(
-                        db,
-                        "t",
-                        &owner,
-                        Principal::DependencyHandoff {
-                            wait: "restart-wait",
-                            snapshot: &snapshot,
-                            repair: true,
-                        },
-                    )?;
-                    assert_ne!(channel.channel_id, next.channel_id);
-                    assert!(dependency::pending(db, "t")?.is_none());
+                    // Two turns ended without a decision on this snapshot: the
+                    // runtime starts no third identical turn and asks the owner.
+                    assert!(
+                        dependency::pending(db, "t")?.is_none(),
+                        "no third identical coordinator turn"
+                    );
+                    assert!(dependency::no_progress_tx(db, "t")?);
                 }
                 event_tx(db, "t", "USER_STEERING", json!({}))?;
                 dependency::unresolved_turn(db, "t", "restart-wait", &snapshot, delivered)?;

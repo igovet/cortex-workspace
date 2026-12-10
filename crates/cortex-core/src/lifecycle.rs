@@ -38,6 +38,7 @@ pub mod skill_proposals;
 pub mod sprint_impact;
 pub mod sprint_planning;
 pub mod steering;
+pub mod stall;
 pub mod stop_notice;
 pub mod waits;
 pub mod worker_checks;

@@ -7055,9 +7055,10 @@ impl CorePolicy {
             let c = self.credential.clone();
             let expected = channel.clone();
             let name = name.to_owned();
-            if self.shared_file_proposal
-                && matches!(name.as_str(), "outside_write" | "outside_command")
-            {
+            // A host command is admitted: the shared file's own writes are what is
+            // proposal-only, so the command runs and `native_commands` reverts and
+            // reports a write to a proposal-scope file after the run.
+            if self.shared_file_proposal && name == "outside_write" {
                 return Err(Error::Refused("shared_file_proposal_only"));
             }
             if self.worktree.is_some() && name == "outside_write" {

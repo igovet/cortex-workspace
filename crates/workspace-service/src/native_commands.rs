@@ -927,6 +927,22 @@ pub(super) async fn outside_capture(
         Ok(lifecycle::worker_checks::work_set_tx(db, &t, Some(&assignment), &scopes)?
             .map(|paths| (assignment, paths)))
     })?).await?;
+    // Shared files of a proposal scope stay proposal-only: capture them so a write by
+    // this command is reverted and reported after the process ended.
+    let shared_capture = match identity.assignment.clone() {
+        Some(assignment) => {
+            let (t, scope_root) = (task.clone(), observation_root.clone());
+            let paths = recv(executor.write(move |db| {
+                Ok(policy::proposal_scope(db, &t, &assignment)?
+                    .into_iter()
+                    .map(|file| file.path)
+                    .collect::<Vec<_>>())
+            })?)
+            .await?;
+            crate::native_shared_guard::Capture::take(&scope_root, &paths)
+        }
+        None => None,
+    };
     let launch = crate::native_change_set::Launch::default();
     let before = {
         let (r, a) = (observation_root.clone(), argv.clone());
@@ -1206,6 +1222,7 @@ pub(super) async fn outside_capture(
             poll = (poll * 2).min(Duration::from_millis(25));
         };
         outside_phases.insert("process_wait_ms".into(), json!(process_started.elapsed().as_millis() as u64));
+        let shared_write = shared_capture.as_ref().and_then(|capture| capture.settle());
         let observed = before.finish().await;
         let listing_started = std::time::Instant::now();
         let (revision, mut changes) = if status["launched"] == true {
@@ -1226,6 +1243,9 @@ pub(super) async fn outside_capture(
             (None, crate::native_change_set::unchanged("not_launched"))
         };
         crate::native_change_set::add(&mut changes, &observed.meta);
+        if let Some(record) = &shared_write {
+            crate::native_change_set::add(&mut changes, record);
+        }
         outside_phases.insert("change_listing_ms".into(), json!(listing_started.elapsed().as_millis() as u64));
         status["phase_ms"] = Value::Object(outside_phases);
         let prompts = askpass

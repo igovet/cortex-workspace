@@ -203,6 +203,22 @@ pub fn infrastructure_answer_tx(
         json!({"question_id":saved["question_id"],"choice":choice,
             "node":saved["runtime_infra"]["node"],"class":saved["runtime_infra"]["class"]}),
     )?;
+    if choice == "replan" {
+        // The owner's replan goes through the ordinary technical stop: the task's
+        // coordinator takes over and submits a fresh plan. A refused stop (the task
+        // is not stoppable now) leaves the answer recorded and changes nothing else.
+        event_tx(
+            db,
+            task,
+            "OWNER_REPLAN_REQUESTED",
+            json!({"question_id":saved["question_id"],"node":saved["runtime_infra"]["node"]}),
+        )?;
+        db.execute_batch("SAVEPOINT owner_replan")?;
+        match domain::stop_tx(db, task, "owner_requested_replan") {
+            Ok(_) => db.execute_batch("RELEASE owner_replan")?,
+            Err(_) => db.execute_batch("ROLLBACK TO owner_replan; RELEASE owner_replan")?,
+        }
+    }
     if choice == "retry_now" {
         event_tx(
             db,
@@ -912,4 +928,89 @@ pub fn infrastructure_pause_tx(db: &Transaction<'_>, task: &str, details: Value)
         Some("automatic_continuation_paused"),
     )?;
     Ok(())
+}
+
+/// The fixed options of the runtime's stall question, in order. `retry_now` lets the
+/// step try again (a fresh decision, and for a policy refusal the owner's explicit
+/// go-ahead), `replan` hands the work to its coordinator through the ordinary technical
+/// stop, `pause` is the owner pause, `close_as_is` the uncertified close.
+pub const STALL_QUESTION_OPTIONS: [&str; 4] = ["retry_now", "replan", "pause", "close_as_is"];
+
+fn stall_words(class: &str, ru: bool) -> &'static str {
+    match (class, ru) {
+        ("dependency_no_progress", false) => {
+            "the step waits on a dependency and the coordinator ended two turns without a decision"
+        }
+        ("dependency_no_progress", true) => {
+            "шаг ждёт зависимость, а координатор дважды завершил ход без решения"
+        }
+        (_, false) => "nothing is scheduled or running for it and no answer is awaited",
+        (_, true) => "для неё ничего не запланировано и не выполняется, и ответа никто не ждёт",
+    }
+}
+
+/// The runtime's own owner question for a task that made no progress and has no next
+/// action (`class` names why: `dependency_no_progress` or `stall`). Fixed options, no
+/// model call; asked once per open stall (the next only after this one was answered
+/// and the stall recurred). The task keeps its state. Returns whether it was opened.
+pub fn ask_owner_stall_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    node: &str,
+    class: &str,
+) -> CoreResult<bool> {
+    let (state, revision) = domain::task_tx(db, task)?;
+    if state.terminal() || matches!(state, TaskState::Paused) {
+        return Ok(false);
+    }
+    let key = loop_key("stall_question", node, class);
+    let prefix = format!("{INFRASTRUCTURE_QUESTION_PREFIX}{key}:");
+    let (open, asked): (bool, i64) = db.query_row(
+        "SELECT coalesce(max(status='open'),0),count(*) FROM pending_questions
+         WHERE task_id=? AND substr(dedup_key,1,length(?))=?",
+        (task, &prefix, &prefix),
+        |r| Ok((r.get::<_, i64>(0)? == 1, r.get(1)?)),
+    )?;
+    if open {
+        return Ok(false);
+    }
+    let ru = domain::task_language_tx(db, task)? == "ru";
+    let name = crate::lifecycle::automatic::task_name(db, task)?;
+    let what = stall_words(class, ru);
+    let subject = if node.is_empty() { String::new() } else { format!(" \"{}\"", node_base(node)) };
+    let (text, labels): (String, [&str; 4]) = if ru {
+        (
+            format!("Задача «{name}»: работа{subject} не продвигается: {what}. Как продолжить?"),
+            ["Повторить сейчас", "Перепланировать шаг", "Поставить задачу на паузу", "Закрыть как есть"],
+        )
+    } else {
+        (
+            format!("Task \"{name}\": the work{subject} is not progressing: {what}. How should it continue?"),
+            ["Retry now (allow it to try again)", "Replan the step", "Pause the task", "Close as is"],
+        )
+    };
+    let options = json!([
+        {"label":labels[0],"recommended":true},
+        {"label":labels[1]},
+        {"label":labels[2],"after":"pause"},
+        {"label":labels[3],"action":"close_as_is"}
+    ]);
+    let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
+    db.execute(
+        "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
+         VALUES (?,?,?,?,?,'open',?)",
+        (&question, task, format!("{prefix}{}", asked + 1), &text, options.to_string(), crate::now()),
+    )?;
+    event_tx(
+        db,
+        task,
+        "USER_QUESTION_REQUESTED",
+        json!({"question_id":question,"question":text,"options":labels,
+            "option_ids":STALL_QUESTION_OPTIONS,"recommended":1,
+            "resume_state":state.as_str(),"revision":revision,"blocker":"task_stalled",
+            "asked_by":"runtime","owner_action":"close_as_is",
+            "option_details":[{"label":labels[3],"action":"close_as_is"}],
+            "runtime_infra":{"key":key,"node":node_base(node),"class":class,"count":0,"attempt":asked+1}}),
+    )?;
+    Ok(true)
 }

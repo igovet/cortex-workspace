@@ -1192,6 +1192,33 @@ gap. A refused stop is recorded and spaced by the same backoff. Sprint planning 
 tasks in `RECOVERING`, `WAITING_USER` or `PAUSED` are not covered because their recorded
 owner (the continuation, the question, the owner) already names who acts next.
 
+### Dead ends always reach the owner
+
+The runtime never repeats an identical turn forever and never waits without someone who
+acts next.
+
+- **Empty dependency decisions.** A parked dependency wait whose coordinator ended two
+  turns (the first and its one repair) on the same decision snapshot without deciding gets
+  no third turn, however long it has been. The runtime records `DEPENDENCY_NO_PROGRESS`
+  once for that snapshot and opens its own owner question with fixed options: Retry now
+  (allow the step to try again), Replan the step, Pause the task and Close as is. Retry
+  now and Replan are new input and allow a fresh decision (Replan also hands the work to
+  the coordinator through the ordinary technical stop `owner_requested_replan` and records
+  `OWNER_REPLAN_REQUESTED`). Pausing and resuming the task never restarts the same loop:
+  the resume asks at once when the decision had already ended without progress.
+- **Stall watchdog.** A task in `PLANNING`, `EXECUTING` or `RECOVERING` whose process holds
+  no driver, that records nothing for 10 minutes (`CORTEX_STALL_SECS` overrides), shows no
+  open question and has no recorded wait records `STALL_DETECTED` and opens the same
+  fixed-option question. The liveness pass checks it with the liveness recovery; the open
+  question is itself the wait, so nothing repeats until the owner answered and the stall
+  recurred.
+- **Host commands and a shared file.** A task whose assignment holds only a proposal scope
+  for a shared file may still run host commands (a build beside a shared ledger). Only a
+  write to the shared file itself is proposal-only: the runtime captures the file before the
+  command, and if it differs afterwards restores it and returns
+  `shared_file_write_reverted` so the worker sends the edit with `shared_file_coordination`.
+  Direct `outside_write` to the shared file stays refused.
+
 Until progress resumes, the task's status shows the reason and who acts next ("No worker
 was running (a ready step had no assignment). The coordinator is taking over.") with the
 warning `task_without_live_attempt`, instead of an unexplained Working.
