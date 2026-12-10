@@ -223,7 +223,8 @@ html[data-shell="phone"] .work-folds :is(.work-fold > summary, .work-fold-link) 
 .dock-worker-detail .d-h { padding: 6px 16px 10px; }
 .dock-worker-detail .d-title { flex-wrap: wrap; gap: 3px 8px; overflow-wrap: anywhere; }
 .dock-worker-detail .d-title > .st { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; align-items: flex-start; }
-.dock-worker-detail .d-title > .st > .i { flex: none; }
+.dock-worker-detail .d-title > .st > .i { flex: none; margin-block-start: max(0px, calc((1lh - 12px) / 2)); }
+/* The state icon sits on the middle of the first line of its words, wrapped or not. */
 .dock-worker-detail .stream-in { padding: 10px 16px 16px; }
 .ws-worker-result .worker-outcome-label { display: flex; align-items: baseline; gap: 8px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 .worker-outcome-label .i, .worker-outcome-report .i { flex: none; align-self: center; }
