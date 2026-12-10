@@ -19,7 +19,7 @@ import { revealCutIn, Strip } from "./layout";
 import { SIDEBAR_DEFAULT, SIDEBAR_MAX, SIDEBAR_MIN } from "./prefs";
 import { APP_SECTIONS, MACHINE_SECTIONS, ORCHESTRATION_LABELS, ORCHESTRATION_SECTIONS, orchestrationSection, type OrchestrationSection, type Route, type SettingsSection } from "./router";
 import { defaultCheckout, repoOf, taskCheckout, unavailableCheckout } from "./review-model";
-import { asOf, awaitsOwner, humanStatus, checkCounts, clock, dayClock, engineLimits, limitsText, newestObserved, usageLines, usedOf, homeView, inboxItems, planningNeedsOwner, projectsOn, rowIcon, sameBranch, hasSideRows, sideRows, sideWord, sprintModeLabel, sprintRoute, sprintTitle, sprintView, activeTasks, type EngineLimit, type LimitWindow, type ProjectSummary, type SideRow, type TaskView } from "./selectors";
+import { asOf, awaitsOwner, humanStatus, checkCounts, clock, dayClock, engineLimits, limitsText, newestObserved, usageLines, usedOf, homeView, inboxItems, planningNeedsOwner, projectsOn, rowIcon, sameBranch, hasSideRows, sideRows, sideWord, sprintModeLabel, sprintRoute, sprintTitle, sprintView, activeTasks, type EngineLimit, type LimitWindow, type ProjectSummary, type SideRow, type TaskView, limitStatusText, activeProject } from "./selectors";
 import { sessionModel, workerLabel, workerState } from "./session-model";
 import { same } from "./stable";
 import { SprintActions, SprintCrumb } from "./sprint";
@@ -380,12 +380,12 @@ export function Limit(props: { row: EngineLimit }) {
   return <div class="u-eng">
     <div class="u-h"><span class="w500">{props.row.label}</span><span class="st st-ok"><I n="check-circle" s={12} />Connected</span></div>
     <For each={props.row.windows}>{w => <div class="u-win"><span>{w.label}</span>
-      <Show when={w.usedPercent !== null} fallback={<span class="na">Not reported</span>}>
+      <Show when={w.usedPercent !== null} fallback={<span class="na">{limitStatusText(props.row) ? "Unavailable" : "Not reported"}</span>}>
         <span class="bar"><i style={{ width: `${w.usedPercent}%` }}></i></span><span class="v">{w.usedPercent}% used</span>
         <span class="rs">{w.resetAt ? `Resets ${dayClock(w.resetAt)}` : ""}</span>
       </Show>
     </div>}</For>
-    <div class={`u-src${seen()?.stale ? " st-warn" : ""}`}>{!reported() ? "Not reported by the provider" : seen() ? `${seen()!.text}, reported by the provider` : "Reported by the provider, time not reported"}</div>
+    <div class={`u-src${seen()?.stale ? " st-warn" : ""}`}>{!reported() ? (limitStatusText(props.row) ?? "Not reported by the provider") : seen() ? `${seen()!.text}, reported by the provider` : "Reported by the provider, time not reported"}</div>
   </div>;
 }
 

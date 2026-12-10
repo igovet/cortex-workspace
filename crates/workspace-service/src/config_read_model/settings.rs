@@ -498,13 +498,17 @@ fn plan_usage(records: &Value) -> (Value, Value) {
                 "resetAt":reset_time(&w["resetsAt"]),"observedAt":reset_time(&w["observedAt"])
             })).collect();
             let monthly = windows.iter().find(|w| w["name"] == "monthly");
-            result.push(json!({
+            let mut entry = json!({
                 "engine":"openkodo","providerId":r["id"],"connected":true,
                 "window":"monthly","windows":windows,
                 "usedPercent":monthly.map(|w| &w["usedPercent"]),
                 "resetAt":monthly.map(|w| &w["resetAt"]),
                 "observedAt":monthly.map(|w| &w["observedAt"])
-            }));
+            });
+            if let Some(status) = r["status"].as_str() {
+                entry["status"] = json!(status);
+            }
+            result.push(entry);
             continue;
         }
         let name = match e {

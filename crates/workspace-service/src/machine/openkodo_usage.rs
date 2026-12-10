@@ -48,6 +48,9 @@ fn trusted_base(s: &str) -> bool {
 pub(crate) struct Provider {
     pub id: String,
     credential: Option<Credential>,
+    /// Why no credential exists: the setup is outside what the reader supports, or no key
+    /// is stored for it. Never carries a value.
+    missing: &'static str,
 }
 struct Credential {
     // No Debug, serde or error forwarding: only the request's sensitive header sees this value.
@@ -296,7 +299,8 @@ fn extract(
                     v.as_object()
                         .is_none_or(|models| models.values().any(has_model_override))
                 });
-            let credential = if package && !overrides {
+            let supported = package && !overrides;
+            let credential = if supported {
                 match options.as_ref().and_then(|o| o.get("apiKey")?.as_str()) {
                     Some(raw) => {
                         if raw.contains("{env:") {
@@ -318,6 +322,11 @@ fn extract(
             matched.push(Provider {
                 id: id.clone(),
                 credential,
+                missing: if supported {
+                    "sign_in_needed"
+                } else {
+                    "config_unsupported"
+                },
             });
         }
     }
@@ -328,9 +337,23 @@ fn extract(
 fn has_model_override(model: &Value) -> bool {
     model.as_object().is_none_or(|m| {
         m.iter().any(|(name, value)| match name.as_str() {
-            "variants" => value
-                .as_object()
-                .is_none_or(|v| v.values().any(has_model_override)),
+            // OpenCode 2 lists variants as `[{"id":..,"body":{..}}]`: a named set of extra
+            // request-body fields, which cannot move the endpoint or add headers. The
+            // legacy table keeps them as an object of model-shaped entries.
+            "variants" => match value {
+                Value::Array(list) => list.iter().any(|v| {
+                    v.as_object().is_none_or(|v| {
+                        v.iter().any(|(k, x)| match k.as_str() {
+                            "id" | "name" | "description" => !x.is_string(),
+                            "body" => !x.is_object(),
+                            _ => true,
+                        })
+                    })
+                }),
+                _ => value
+                    .as_object()
+                    .is_none_or(|v| v.values().any(has_model_override)),
+            },
             "api" | "provider" | "settings" | "options" | "headers" | "apiKey" | "baseURL"
             | "package" | "npm" | "transport" | "endpoint" => true,
             _ => false,
@@ -387,11 +410,36 @@ impl Provider {
                 .collect(),
         )
     }
+    /// Why no window is shown: `sign_in_needed` (no usable key, or the provider rejected
+    /// it), `config_unsupported` (the OpenCode provider setup is not one this reader may
+    /// send a key for) or `provider_error` (the request or its response failed). `None`
+    /// while a window is reported, or before the first attempt has finished.
+    pub(crate) fn status(&self, state: &Path, now: f64) -> Option<&'static str> {
+        let Some(credential) = &self.credential else {
+            return Some(self.missing);
+        };
+        if self
+            .windows(state, now)
+            .as_object()
+            .is_some_and(|w| !w.is_empty())
+        {
+            return None;
+        }
+        match cached(state, &credential.target)?["status"].as_str()? {
+            "sign_in_needed" => Some("sign_in_needed"),
+            "provider_error" => Some("provider_error"),
+            _ => None,
+        }
+    }
     pub(crate) fn usage_record(&self, state: &Path, now: f64) -> Value {
-        json!({
+        let mut record = json!({
             "id":self.id,"engine":"openkodo",
             "windows":usage_windows("openkodo", &self.windows(state, now), now)
-        })
+        });
+        if let Some(status) = self.status(state, now) {
+            record["status"] = json!(status);
+        }
+        record
     }
 }
 
@@ -431,7 +479,7 @@ pub(super) fn refresh(env: &RouteEnvironment, provider: &Provider, stop: &Atomic
     if let Some(credential) = &provider.credential {
         let _ = refresh_with(&env.state, &credential.target, now, || {
             if stop.load(Ordering::SeqCst) {
-                return Observed::Failed;
+                return Observed::Aborted;
             }
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -478,16 +526,21 @@ fn refresh_with(
             if let Some(plan) = plan_name(&windows) {
                 cache["plan"] = json!(plan);
             }
-            let Some(windows) = parse(&windows, received) else {
-                return None;
-            };
-            cache["windows"] = Value::Object(windows);
-            cache["observed_at"] = json!(received);
+            match parse(&windows, received).filter(|w| !w.is_empty()) {
+                Some(windows) => {
+                    cache["windows"] = Value::Object(windows);
+                    cache["observed_at"] = json!(received);
+                    cache.as_object_mut()?.remove("status");
+                }
+                None => cache["status"] = json!("provider_error"),
+            }
         }
         Observed::Backoff(seconds) => {
             cache["next_at"] = json!((received + seconds).max(start + POLL));
         }
-        Observed::Failed => return None,
+        Observed::SignIn => cache["status"] = json!("sign_in_needed"),
+        Observed::Failed => cache["status"] = json!("provider_error"),
+        Observed::Aborted => return None,
     }
     write_private(&path, &cache).ok()
 }
@@ -510,7 +563,11 @@ fn client(https_only: bool) -> Option<Client> {
 enum Observed {
     Windows(Value),
     Backoff(f64),
+    /// The provider answered 401 or 403: the stored key is not accepted.
+    SignIn,
     Failed,
+    /// The service is stopping; nothing was asked and nothing is recorded.
+    Aborted,
 }
 fn retry_seconds(header: &header::HeaderValue, received: SystemTime) -> Option<f64> {
     let text = header.to_str().ok()?;
@@ -543,6 +600,12 @@ async fn fetch(client: &Client, url: &str, bearer: &header::HeaderValue) -> Obse
                 .and_then(|h| retry_seconds(h, SystemTime::now()))
                 .unwrap_or(POLL),
         );
+    }
+    if matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
+        return Observed::SignIn;
     }
     if response.status() != StatusCode::OK
         || response

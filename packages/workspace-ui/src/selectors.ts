@@ -1039,6 +1039,12 @@ export function engineLimits(state: WorkspaceState, machine: Machine): { rows: E
   }
   return { rows, note: rows.length ? null : "No engine is connected on this machine." };
 }
+/** What the provider-side reason a limit is missing says, in words; `null` when no reason is known. */
+export const limitStatusText = (row: EngineLimit): string | null =>
+  row.status === "sign_in_needed" ? "Usage unavailable: sign-in needed"
+  : row.status === "provider_error" ? "Usage unavailable: provider error"
+  : row.status === "config_unsupported" ? "Usage unavailable: provider setup not supported"
+  : null;
 /** A snapshot older than this is marked stale. Limits are read again every few minutes while the app is open. */
 export const LIMIT_STALE_MS = 15 * 60_000;
 /** When a value was observed, and whether that is too long ago to rely on. `null` when no time was reported. */
@@ -1053,7 +1059,7 @@ export const newestObserved = (row: EngineLimit) => row.windows.map(w => w.obser
 /** Who a window belongs to, in words: "Claude all models", "Claude Fable", "Codex". */
 export const windowTitle = (row: EngineLimit, w: LimitWindow) => row.engine === "claude" ? `${row.label} ${w.key === "seven_day" ? "all models" : w.label}` : row.engine === "openkodo" ? `${row.label} ${w.label}` : row.label;
 /** "Claude all models 67%, Claude Fable 2%, Codex 33%": every window, an unknown one said as such. */
-export const limitsText = (rows: EngineLimit[]) => rows.flatMap(r => r.windows.map(w => `${windowTitle(r, w)} ${w.usedPercent === null ? "not reported" : `${w.usedPercent}%`}`)).join(", ");
+export const limitsText = (rows: EngineLimit[]) => rows.flatMap(r => r.windows.map(w => `${windowTitle(r, w)} ${w.usedPercent === null ? (r.status ? "unavailable" : "not reported") : `${w.usedPercent}%`}`)).join(", ");
 
 const two = (n: number) => String(n).padStart(2, "0");
 /** Times are shown on this computer's own clock, in its time zone. */
