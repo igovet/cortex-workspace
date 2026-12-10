@@ -148,7 +148,7 @@ In a task's coordinator control you can choose **Auto** instead of a fixed model
 
 Choose **Auto** for a sprint to use automatic routing for planning and the tasks created from its plan or reviewed revisions. A task's declared complexity selects its strategy. When the planner leaves complexity open, the task uses the sprint's default strategy, shown on the Board and in the task composer. See [Auto for sprints](docs/features/routing-and-fallback/index.md#auto-for-sprints).
 
-In Workspace, you can add a comment to a route choice without changing the selected route. Explicit refusals still apply. See [routing and consent](docs/project/native-incoming-acp.md#native-routing-and-retained-consent).
+In Workspace, you can add a comment to a route choice without changing the selected route. Explicit refusals still apply. See [routing and consent](docs/project/native-runtime.md#native-routing-and-retained-consent).
 
 Required report pages show how much remains and provide the cursor for the next page. If a submission is missing required reading, Cortex names the unread character ranges. A complete [required-report reread](docs/features/publications-and-consistency/index.md) counts even if a continuation was recorded before its linking page. See [required assignment inputs](docs/features/markdown-reports/index.md#required-inputs-for-an-assignment).
 
@@ -222,18 +222,9 @@ sprint after an owner change](docs/cortex-workspace/local-task-execution.md#re-c
 
 Workspace engine limits retain connected engines with an explicit Unavailable state when no provider usage is observed. Coordinator choices exclude switched-off engines. See [desktop engine controls](docs/cortex-workspace/maintenance-and-controls.md).
 
-The incoming Rust ACP-v1 binary in `crates/cortex-acp` is the only entry for
-Zed registration: this checkout's `target/debug/cortex-acp`, built with
-`cargo build --locked --offline -p cortex-acp -p cortex-owner-tools`. An unbuilt
-default refuses with that remedy. The Python entry and runtime were removed on
-2026-11-16 (the product contains no Python); live Zed qualification was not run.
-`--rust-binary` names another binary. Known limits remain; see
-[native launch and limits](docs/project/native-incoming-acp.md#default-launch).
 Native question cards and
 engine permission requests keep their response correlation until an answer or
 cancellation, rather than expiring after 30 seconds; disconnect clears pending waits.
-Sessions accept client MCP entries no engine is handed, such as an HTTP
-server an ACP host injects into every session; an unconfigured stdio server still refuses.
 External MCP servers can be machine-wide or per project: Settings > MCP servers with a project chosen switches machine servers on or off for it and adds servers only it has, kept in an owner-private file outside the project ([configuration](docs/configuration.md#mcp-servers-for-cortex-and-workers)).
 The MCP Marketplace machine API can also add a server from the Official MCP Registry: search, card, a bounded probe that validates the tool list, then an install that records the grants the owner confirmed ([MCP Marketplace](docs/features/mcp-marketplace/index.md)). Search and card are available to paired devices; probe and install are local only. Only pinned npm and PyPI stdio packages can be installed from the Marketplace. Docker (OCI) packages have no install action; eligible alternatives on the same card remain available. This does not change manual MCP settings, host Docker or Cortex package building. Catalog npm launchers keep configuration separate from the writable package cache, so a first install can start with an empty cache. A supported repeatable directory argument (for example the Filesystem server's) requires one existing directory separate from the writable package cache and runs only in the sandbox with a read-only grant for that directory; an installed server is attached to the next session without a restart. In Cortex Workspace the same flow is Settings > MCP servers > Catalog: search, a card with reasons for unavailable items, then a probe-and-grant wizard that preserves multiline environment values without displaying them ([configuration](docs/configuration.md#mcp-marketplace)).
 
@@ -258,68 +249,36 @@ do not count toward coverage. A line longer than 2000 characters is read in
 segments: continue it with the page's `next_offset` and `next_column`, and it
 counts toward coverage once every segment was returned. At a line boundary
 you can pass the returned null column or omit it and follow `next_offset`.
-ACP sends the final answer before `end_turn`. After the task settles, it reads
-any remaining public updates from the last sequence it sent.
-The exact-hash Codex 2.3.0 and 2.6.0 installs' model catalogue is observed natively.
-The binary must be built separately. Startup checks, model-efforts output, preset
-and default-profile seeding, approved-adapter following and Python's request
-error envelopes are available. The background engine download/registration/
-catalogue pass also runs and uses verified packaged bundles; a launch the native verifier still does not admit is not observed and reports `native_catalog_unavailable`, so first-run parity is incomplete (a Codex adapter package whose `@openai/codex` dependency or vendored binary Python cannot resolve is now launched directly and observed like Python's unverified launch).
-The Settings reads (user defaults, routing, profiles, MCP servers, connections and the
-model catalogue) run in the Rust `cortex-owner-tools` binary
-(`cargo build --locked --offline -p cortex-acp -p cortex-owner-tools`), whose output
-is checked against the recorded outcomes of the former Python API on fixture homes
-(`cargo test --locked --offline -p cortex-owner-tools`).
-Every Settings change also runs natively there: user defaults, routing (user and
-project files), routing profiles (create, save, update, delete, activate,
-deactivate), MCP servers, connection rename/session limit/validate/remove, the
-project ceiling and the default preset (read, apply, reset), plus catalogue refresh,
-engine discovery, onboarding and pinned engine download. Each keeps the Python API's
+Settings reads (user defaults, routing, profiles, MCP servers, connections and the
+model catalogue) and every Settings change (user defaults, routing, routing
+profiles, MCP servers, connection rename/session limit/validate/remove, the project
+ceiling and the default preset, plus catalogue refresh, engine discovery,
+onboarding and pinned engine download) are also available from the Rust
+`cortex-owner-tools` binary (`cargo build --locked --offline -p cortex-owner-tools`);
+its output is checked against recorded outcomes on fixture homes
+(`cargo test --locked --offline -p cortex-owner-tools`). Each change keeps the
 revision checks, owner lock, atomic file bytes/modes and refusal payloads (`field`,
-per-item `errors`, `current_revision`), checked against Python on fixture homes.
-Automatic setup runs `cortex-owner-tools setup`, cortex-acp's native first-run
-pass. Build both binaries for the same channel: Settings, setup and the agent share
-compiled-channel roots. Dev uses `cortex-workspace-dev` beneath the launch XDG config
-root and `cortex-workspace-dev/state` beneath its XDG state root, plus `.cortex-dev`
-for project settings; release keeps the ordinary roots and `.cortex`. A runtime
-`CORTEX_WORKSPACE_CHANNEL` value cannot switch these native Settings roots. Only shapes the Python provider alone can answer refuse explicitly with
-`config_api_unavailable` and their reason before any effect: an OS-keyring connection
-validation, an installed or named OpenCode binary (its version probe needs the
-OpenCode namespace jail), a catalogue refresh whose engine has no qualified native
-producer, and settings numbers outside the exact native range. See
-[Settings under the Rust launch](docs/project/native-incoming-acp.md#settings-and-automatic-setup-under-the-rust-launch).
+per-item `errors`, `current_revision`). `cortex-owner-tools setup` runs the native
+first-run pass; Settings, setup and the service share compiled-channel roots. Dev
+uses `cortex-workspace-dev` beneath the launch XDG config root and
+`cortex-workspace-dev/state` beneath its XDG state root, plus `.cortex-dev` for
+project settings; release keeps the ordinary roots and `.cortex`. A runtime
+`CORTEX_WORKSPACE_CHANNEL` value cannot switch these native Settings roots. Shapes the
+native producers cannot answer refuse explicitly with `config_api_unavailable` and
+their reason before any effect: an OS-keyring connection validation, an installed or
+named OpenCode binary (its version probe needs the OpenCode namespace jail), a
+catalogue refresh whose engine has no qualified native producer, and settings
+numbers outside the exact native range. See
+[Settings and automatic setup](docs/project/native-runtime.md#settings-and-automatic-setup).
 Cached first-run catalogue entries must pass evidence and route-identity validation;
 new observations publish under the registry lock after rechecking the connection.
-Startup repairs an existing public configuration root to 0700 and updates the connection registry under the owner lock. A pre-task model or effort choice is saved as the user-default route; a
-model change drops the previous model's effort before the new model is checked,
-while re-sending the current model keeps it, like Python. The provider, model and
-thought-level options now match Python's picker: Zed gets per-account providers
-(labelled with the signed-in account when it can be read) and provider-scoped
-models, and the thought level shows its observed default. Each new session also refreshes
-the catalogue once per connection without a prompt, like Python. Every Python
-`/cortex-*`, `/harvest`, `/harvest-refresh` and `/skill-management` command is
-advertised and replies with Python's text, usage errors and transcript;
-`/cortex-clear` previews retention but refuses a confirmed deletion (Cortex Workspace separately archives and, by default, purges closed old tasks automatically; see [configuration](docs/configuration.md#workspace-storage-retention)), and other
-`/cortex-*` text that Python does not recognize is an ordinary prompt.
-`/cortex-new-task` retains the invoking client's access mode and language; cancelling
-that prompt stops only its separate task, not the invoking session's existing task.
-A missing route, image-capture refusals and refused-prompt transcript rows now match Python's
-error envelopes. Image, embedded-resource and link attachments of a follow-up prompt
-to an admitted native task are retained as its next source revision, listed under
-that prompt's transcript row and sent with later engine prompts; one task's retained
-attachments stay within 10 MiB in total. Internal control retries with the same request
-identity and capture return the settled receipt without duplicating input; changed
-captures conflict and unfinished controls remain unknown. While a turn runs, a typed message answers
-its one open worker question (a number selects that option), `/cortex-answer <n>`
-picks among several; the coordinator's open question is answered through its
-question card. Python-created
-sessions reload with Python's options, read-only. Claude account-label lookup
+Startup repairs an existing public configuration root to 0700 and updates the connection registry under the owner lock.
+Claude account-label lookup
 shares one five-second deadline across execution, pipe reading and cleanup;
 timeouts fall back to the engine name, including when a descendant retains stdout.
-It uses the same native service host and refuses an already-owned project rather
-than starting a competing scheduler. It is not the installed ACP entry point:
-initial image/resource snapshots, worker question batches and read-only legacy
-history loading and owner-configured stdio MCP worker attachment are supported.
+The service refuses an already-owned project rather than starting a competing
+scheduler. Initial image/resource snapshots, worker question batches and
+owner-configured stdio MCP worker attachment are supported.
 An earlier owner answer is reused only for an exact match on the question,
 topic and ordered options. A mixed question batch shows only its unanswered
 members and resumes with all answers in the original order.
@@ -459,7 +418,7 @@ evidence for a comparison.
 Inline shell scripts verify only as `umask`/`export`/`cd`/`set` setup followed by
 one simple check command; other inline-shell status-flow analysis remains
 unfinished.
-For supported sessions, known limits and qualification, see [native incoming ACP](docs/project/native-incoming-acp.md#known-limits). The Rust [Core store](docs/project/storage.md) owns format-12 storage, file-backed reports, newest-first pipeline editions and bounded readers. The runtime publishes each generated pipeline edition directly through a crash-recoverable file intent.
+The Rust [Core store](docs/project/storage.md) owns format-12 storage, file-backed reports, newest-first pipeline editions and bounded readers. The runtime publishes each generated pipeline edition directly through a crash-recoverable file intent.
 The [recovery capsule](docs/features/recovery-capsules/index.md#native-retained-state-capsule-current-rust-runtime) reads unresolved command starts from a derived list and marks its omitted command count as a lower bound after 1,024 events.
 
 An additive [configuration observation library](docs/project/native-config-read.md)
@@ -508,7 +467,7 @@ background with free, model-less reads (Claude Code `/usage`, Codex `account/rat
 Server without plugins or marketplace sync), asked for by the settings, by route loads and, every 60 seconds, by the Workspace service itself
 (so provider-credit coverage is renewed without the Settings screen open; route selection, Settings and every
 projection only read the cache and never wait for a provider, credit evidence older than 900 s counts as not
-covered, and the standalone `cortex-acp` stdio agent renews nothing and fails closed on aged evidence); see
+covered); see
 [token and plan usage](docs/features/token-and-plan-usage/index.md#claude-plan-usage-the-local-usage-cli).
 Cortex-launched Codex sessions start none of the owner's own Codex MCP servers: their relays reach App
 Server as launcher config layers, not ACP `mcpServers`, and codex-acp gets the launcher's disabled
@@ -654,7 +613,7 @@ observed file version before reading individual files.
 Workspace can record an owner's choice to omit a word-for-word audio check for
 an exact private handoff. The final result shows the check as not run.
 The production service now binds the configured native route provider by default.
-Eligible legacy executions are adopted under the [native recovery fences](docs/cortex-workspace/local-task-execution.md#legacy-task-adoption). Older incoming ACP chats remain read-only.
+Eligible legacy executions are adopted under the [native recovery fences](docs/cortex-workspace/local-task-execution.md#legacy-task-adoption).
 Missing, untrusted, ambiguous or unsupported routes fail visibly without a Python
 mutation fallback. A built-binary socket test covers native create/start through
 completion with PATH fake engines and private HOME/XDG state; it does not qualify
@@ -747,8 +706,7 @@ persisted 1-, 2- and 4-second deadlines and receives an automatic grant or denia
 in that same session. These retries never create an owner question or expand
 authority, and a non-conflict denial remains immediate. A worker holding files needed by an earlier queued request can finish its work when all the files it now requests are available.
 
-Cortex is an incoming [ACP](https://agentclientprotocol.com) agent: a client
-such as Zed talks to it over stdio, and Cortex acts as a coordinator. It
+Cortex is a desktop and service runtime that acts as a coordinator. It
 plans your request, has its runtime dispatch independent specialist AI
 workers — on different engines and models — to carry the plan out, sends
 changes through a reviewer who did not write them, verifies the result
@@ -1073,8 +1031,7 @@ An existing Workspace task and its conversation can be continued after installin
 the updated Dev service. Loading a saved session replays its recorded history;
 the next owner message or settled checkpoint uses the new runtime rules. Accepted
 plans and published results are not rewritten retroactively, and a lost engine
-process is not silently reattached. Legacy incoming ACP chats that are read-only
-remain history; they require a new session for new work.
+process is not silently reattached.
 
 In **New task** or **Knowledge and skills**, enter a [task title before saving](docs/cortex-workspace/local-task-execution.md#automatic-task-titles) to skip automatic naming. If you leave it blank, Workspace saves the task from its description and requests a title in the background. Saving a draft does not start the task. Long saved descriptions open in full in the task conversation and in [Edit task](docs/cortex-workspace/local-task-execution.md#editing-saved-tasks-and-closing-sprints); the board only carries a short preview when the full text does not fit.
 
@@ -1241,7 +1198,6 @@ See [checkout scheduling and integration](docs/features/workspaces-and-integrati
 - [Why use orchestration](#why-use-orchestration)
 - [Platform support](#platform-support)
 - [Set up Cortex](#set-up-cortex)
-- [Other ACP clients](#other-acp-clients)
 - [Configuration](#configuration)
 - [Documentation](#documentation)
 - [Development](#development)
@@ -1250,15 +1206,14 @@ See [checkout scheduling and integration](docs/features/workspaces-and-integrati
 
 ## What Cortex is
 
-Cortex is an [ACP v1](https://agentclientprotocol.com) stdio agent (the Rust
-`cortex-acp` binary) — it is not a plugin that runs inside another agent's
-process. Any ACP-speaking client (Zed or others) launches Cortex as a
-subprocess and talks to it over stdio. Internally, Cortex opens its own
+Cortex is the Cortex Workspace: a native desktop and Android app over a local
+service (`cortex-workspace-service`), not a plugin that runs inside another
+agent's process. Internally, Cortex opens its own
 outgoing ACP sessions against other coding agents —
 [Codex](docs/features/codex-engine/index.md),
 [Claude Code](docs/features/claude-engine/index.md), and the optional
 [OpenCode v2](docs/features/opencode-engine/index.md) — and drives them
-itself, inside the exact project your client has open.
+itself, inside the project you open in the Workspace.
 
 OpenCode investigators can discover their Cortex tools, read reports in
 parallel, read a project file and submit their own report in the same session.
@@ -1293,7 +1248,7 @@ A request that asks for an answer (an analysis, a reply text, a check of a serve
 
 ```mermaid
 flowchart LR
-    U["You, in your ACP client"] --> C["Coordinator\n(plans, answers simple questions)"]
+    U["You, in the Workspace"] --> C["Coordinator\n(plans, answers simple questions)"]
     C -- "structured plan" --> S["Runtime scheduler"]
     S --> W1["Specialist worker\n(engine/model A)"]
     S --> W2["Specialist worker\n(engine/model B)"]
@@ -1398,10 +1353,9 @@ expect to find and fix gaps yourself if you try one.
 
 ## Set up Cortex
 
-Cortex is launched by an ACP client such as [Zed](docs/features/zed-agent/index.md).
-Build the agent from a checkout and register it in the client (see
-[Other ACP clients](#other-acp-clients)); the steps below connect an engine and
-check the result. Missing context is explicit (OpenCode reports
+Cortex runs as the Workspace desktop app and its local service. Build the
+service and owner tools from a checkout (or install the Workspace package); the
+steps below connect an engine and check the result. Missing context is explicit (OpenCode reports
 it only at turn end); provider plan percentages are route-selection snapshots,
 not live meters. Claude plan usage uses remaining reported windows such as weekly limits;
 legacy session / 5-hour usage is ignored. Codex's own windows are unchanged.
@@ -1413,9 +1367,8 @@ acknowledgement for the whole task to end.
 ### Prerequisites
 
 - **Ubuntu (Linux)** — see [Platform support](#platform-support).
-- **Rust** (the pinned toolchain in `rust-toolchain.toml`, through `~/.cargo/bin/cargo`) to build the agent from a checkout; the agent itself has no
+- **Rust** (the pinned toolchain in `rust-toolchain.toml`, through `~/.cargo/bin/cargo`) to build from a checkout; the product has no
   interpreter or pip dependency. Run builds and tests under `umask 022`.
-- **An ACP client** such as [Zed](https://zed.dev), installed.
 - **At least one supported engine**, each with its own existing account or
   credential, set up independently of Cortex:
   - [Codex CLI](docs/features/codex-engine/index.md) (native ChatGPT login or
@@ -1430,28 +1383,27 @@ acknowledgement for the whole task to end.
   [Connect an engine](#2-connect-an-engine)); it is never logged or printed.
 - **`git`** — to clone this repository.
 
-### 1. Build the agent
+### 1. Build the service and owner tools
 
 ```bash
 git clone https://github.com/igovet/cortex-workspace.git
 cd cortex-workspace
-cargo build --locked --offline -p cortex-acp -p cortex-owner-tools
+cargo build --locked --offline -p workspace-service -p cortex-owner-tools
 ```
 
-Every Cortex agent start seeds the [default preset](docs/configuration.md#default-preset)
+Every first-run setup (`cortex-owner-tools setup`) seeds the [default preset](docs/configuration.md#default-preset)
 into absent `routing.json`, `defaults.json` and `mcp-servers.json` files and never overwrites
 an existing file. A fresh start also creates one profile named
 `default` in `routing-profiles.json`, selected and shown as **Applied** in Cortex Settings.
 The MCP entries (`codebase-memory-mcp`, `playwright`, `vivaldi`) start **disabled**, with
 `/path/to/...` examples instead of personal paths. Install their executables and edit
 those examples before enabling them; Cortex does not download or launch these MCP servers.
-Then register the built `target/debug/cortex-acp` in your ACP client; see
-[Other ACP clients](#other-acp-clients).
+Then open the project in the Cortex Workspace desktop app.
 
 ### 2. Connect an engine
 
-**Automatic native-account setup (`codex-acp` and `claude-agent-acp`).** On
-agent startup, Cortex seeds missing default-preset files and downloads
+**Automatic native-account setup (`codex-acp` and `claude-agent-acp`).** During
+first-run setup, Cortex seeds missing default-preset files and downloads
 its own qualified adapters from the Workspace package bundle when present. Checkout-only installs can download pinned adapters in the background through npm into
 `$XDG_DATA_HOME/cortex/engines`, or `~/.local/share/cortex/engines`. When an
 engine's native login marker exists, Cortex registers its missing connection
@@ -1529,8 +1481,7 @@ scripts/cortex-owner-tools.sh status
 ```
 
 This only reads and reports current connection/route state — it is always
-safe to run. Then open your ACP client, start a new chat with the Cortex
-agent; you should be talking to the Cortex coordinator.
+safe to run. Then open the Cortex Workspace app and start a task; you should be talking to the Cortex coordinator.
 
 ### Uninstall
 
@@ -1544,8 +1495,8 @@ scripts/cortex-owner-tools.sh uninstall --project /path/to/project \
 User-scope uninstall clears Cortex configuration and non-project state while
 preserving the channel's home project stores. The `--project` form removes a
 legacy project-local store. To remove a home store, list it with
-`cortex-acp project-stores list`, then use
-`cortex-acp project-stores delete STORE_ID --confirm` with the listed ID. See
+`cortex-owner-tools project-stores list`, then use
+`cortex-owner-tools project-stores delete STORE_ID --confirm` with the listed ID. See
 [uninstall](docs/project/packaging.md#uninstall).
 
 ## Cortex Workspace desktop (in development)
@@ -1570,11 +1521,10 @@ other external writers. Local [language tools](docs/cortex-workspace/ide-and-git
 provide Rust and TypeScript/JavaScript diagnostics and go-to-definition. Remote
 and Android Code do not offer leased editing or language tools.
 
-Starting a task is independent of other tasks in the same project, including retained waiting or recovering ACP tasks. Pending, unknown or running Workspace starts also do not block new ordinary ACP tasks. A duplicate start is refused only for that already-started task; a crashed start remains unknown without replay. Sprint queues still select tasks by dependency order and pause for attention. Manual Start does not enforce that order on the server. See [local task execution](docs/cortex-workspace/local-task-execution.md#choices-and-checkout).
+Starting a task is independent of other tasks in the same project, including retained waiting or recovering tasks. Pending, unknown or running Workspace starts also do not block new ordinary tasks. A duplicate start is refused only for that already-started task; a crashed start remains unknown without replay. Sprint queues still select tasks by dependency order and pause for attention. Manual Start does not enforce that order on the server. See [local task execution](docs/cortex-workspace/local-task-execution.md#choices-and-checkout).
 
 Cortex Workspace is a desktop application being built alongside Cortex. Its local slice is built and
-checked, but it is not released. A user-level service owns the Cortex agent process and talks to Cortex
-through the `_cortex/workspace` extension method, in addition to the standard ACP methods. The service
+checked, but it is not released. A user-level service hosts the Cortex runtime and serves the desktop and Android apps over the Workspace protocol. The service
 listens only on a private Unix socket and opens no network port. The Ubuntu package is built in a Docker
 container with `scripts/cortex-xtask.sh build-deb` (wrapped by `./scripts/build-dev-deb.sh` and
 `./scripts/build-prod-deb.sh`); a local build is the dev channel. Releases start manually through GitHub
@@ -1627,7 +1577,7 @@ it does not install or start the ordinary user unit.
 
 The real task conversation reads durable Cortex messages, plans, tool activity, questions and results.
 The current plan stays reachable above the composer, even before a worker starts.
-The [Workspace conversation read contract](docs/project/native-incoming-acp.md#workspace-conversation-order)
+The [Workspace conversation read contract](docs/project/native-runtime.md#workspace-conversation-order)
 orders decision cards with the same sequence as messages and tool activity.
 Visible conversations can start a tail read when the committed history position
 advances. An unchanged position with a confirmed empty question set avoids a
@@ -1692,20 +1642,6 @@ Workspace invalidations use connection-local SQLite hooks on supported Store wri
 Live conversation updates can use a committed history position in the native delta to avoid rereading an unchanged conversation. [Native desktop read API](docs/cortex-workspace/protocol.md#native-desktop-read-api)
 On supported desktop connections, an open conversation can receive its committed updates over a private stream. [Scoped delivery](docs/cortex-workspace/protocol.md#native-desktop-read-api)
 Streamed display fragments are due immediately after an idle gap. During a stream the writer batches fragments for up to 40 ms, with an earlier flush when the batch fills. [Commit durability](docs/project/storage.md#commit-durability)
-
-## Other ACP clients
-
-Any ACP stdio client can register Cortex as an agent. The default entry is the built Rust binary,
-with the public runtime root in its environment:
-
-```text
-CORTEX_ACP_RUNTIME_ROOT=/absolute/path/to/cortex-orch-acp /absolute/path/to/cortex-orch-acp/target/debug/cortex-acp
-```
-
-- **[Zed](docs/features/zed-agent/index.md)** — Custom Agent setup, including
-  the exact `settings.json` snippet.
-- **[codeg](docs/features/codeg-agent/index.md)** — Custom Agent recipe
-  (partly unverified; see that page's status note).
 
 ## Configuration
 
@@ -1783,7 +1719,6 @@ scripts/cortex-xtask.sh package check            # validate the stamp
 scripts/cortex-xtask.sh check-pins               # reviewed dependency pins
 scripts/cortex-xtask.sh test-fast                # bounded no-paid cargo and Vitest suites
 scripts/cortex-xtask.sh test-fast --affected BASE # opt-in: only Rust packages changed since BASE; full suite when unsure
-scripts/cortex-owner-tools.sh acp-smoke          # no-paid startup smoke
 ```
 
 An exact exit-zero rerun of an unproved inline shell can close its original worker-check failure without counting as a pass. Use a direct check command to prove the result. See [check history](docs/features/orchestration/index.md#check-history-and-current-outcome).

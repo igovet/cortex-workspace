@@ -308,7 +308,7 @@ and lets the coordinator propose a scoped plan with fresh verification.
 The additive Rust host now serves coordinator reconciliation, synthesis and
 certified released answers, verification-command repair, and budgeted
 replan/scope/escalation proposals. Its exact supported checks and remaining
-evidence boundaries are in [native incoming ACP](../../project/native-incoming-acp.md#context-rollover-and-reconciliation);
+evidence boundaries are in [native runtime](../../project/native-runtime.md#context-rollover-and-reconciliation);
 the Python-specific check-assessment and runtime-composition details below are
 not a claim that every native domain is complete.
 
@@ -710,8 +710,7 @@ interruptions use the same rung and the waits described below. The runtime
 asks the owner when it cannot disclose a work failure that exhausted every
 strategy, or when a coordinator interruption reaches the sixth series without
 progress. A driver that ends starts a follower for any owed continuation with
-backoff (0.2 s doubling to 30 s), without the Workspace scheduler tick (an
-incoming ACP session has none); the scheduler's safety tick also follows owed
+backoff (0.2 s doubling to 30 s), without the Workspace scheduler tick; the scheduler's safety tick also follows owed
 continuations.
 
 The rung is chosen per stop **fingerprint**: the stop reason, its classification detail, the items that block it (review dead ends by item name), the failed checks (argv and exit code) and the failed workers (node and blocker kind), normalized so that counters, ids, timestamps and absolute paths do not make a repeat look new; the checkout digest and the plan revision are left out. A stop takes the first rung its fingerprint has not used yet (`STRATEGIES` in `crates/cortex-core/src/lifecycle/automatic.rs`), and `escalate_route` is skipped when every worker of the stopped revision already ran escalated or had a single candidate route:

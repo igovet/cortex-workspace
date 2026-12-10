@@ -5,7 +5,7 @@ Linked worktrees share the logical project's [private home store](../../project/
 > Project binding and integration below are grounded in the Rust source. Detailed claims about host behavior still need independent verification where no source or recorded observation is cited.
 
 
-Worker changes normally target the canonical project root for incoming ACP or project-folder execution. The Workspace service can also select an [assignment-level worktree](#assignment-level-worktree-custody) for eligible work. In Workspace's [separate worktree mode](../../cortex-workspace/local-task-execution.md#separate-worktrees), they target the verified linked checkout instead. File and command evidence cannot cross checkout roots, even when the file bytes match.
+Worker changes normally target the canonical project root for project-folder execution. The Workspace service can also select an [assignment-level worktree](#assignment-level-worktree-custody) for eligible work. In Workspace's [separate worktree mode](../../cortex-workspace/local-task-execution.md#separate-worktrees), they target the verified linked checkout instead. File and command evidence cannot cross checkout roots, even when the file bytes match.
 The runtime owns checkout provisioning and integration. An independent Workspace
 writer can start in a linked checkout while another task holds the canonical
 checkout for review or verification. Supported Git projects can isolate writes

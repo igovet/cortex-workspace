@@ -11,7 +11,7 @@ tool-schema content Cortex sends into it.
 The additive Rust host now records attempt-scoped context generations and
 rebuilds retained-state capsules for observed compaction and settled coordinator
 replacement. Its bounded snapshot, unmeasured-token limitation and fake-client
-evidence are documented in [native incoming ACP](../../project/native-incoming-acp.md#context-rollover-and-reconciliation).
+evidence are documented in [native runtime](../../project/native-runtime.md#context-rollover-and-reconciliation).
 After an owner answer or command wake turn reports compaction, the runtime
 settles the wake before sending a fresh capsule to the eligible live worker.
 The Python-specific mechanisms below are not claims of complete Rust parity.
@@ -43,8 +43,8 @@ One tier per (engine, version), from static adapter dist evidence only
   The first completed signal of a compaction also writes one display-only
   `compaction_update` row (`native_activity`), which the history projection reads
   as a `system` row "Context compacted" and the Workspace task conversation draws as
-  a divider. Only the Workspace session keeps that row: it is not an ACP v1 session
-  update, so incoming ACP sessions never replay it. A worker's compaction stays on
+  a divider. The row is Workspace-only (it is not an ACP v1 session
+  update). A worker's compaction stays on
   that worker's page, whose feed does not draw it yet.
 - **controlled_boundary** — no compaction/reset signal is evidenced for
   this adapter+version. Cortex only refreshes context at boundaries it

@@ -10,17 +10,6 @@ const UNAVAILABLE: &str = "Saved route is unavailable — choose a route";
 const UNAVAILABLE_THOUGHT: &str = "Depends on an unavailable route — choose a route";
 const PENDING: &str = "(pending — applies to the next run)";
 const ACTIVE: &str = "(active)";
-/// Russian wording of a route-state note above, for a Russian chat reply such
-/// as `/cortex-status`. The ACP config options themselves keep the English text.
-pub(crate) fn russian_note(english: &str) -> Option<&'static str> {
-    Some(match english {
-        UNAVAILABLE => "Сохранённый маршрут недоступен — выберите маршрут",
-        UNAVAILABLE_THOUGHT => "Зависит от недоступного маршрута — выберите маршрут",
-        PENDING => "(ожидает — применится при следующем запуске)",
-        ACTIVE => "(активен)",
-        _ => return None,
-    })
-}
 const EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const SEPARATOR: &str = " · ";
 

@@ -103,7 +103,7 @@ fn findings(manifest: &Value) -> Vec<String> {
     let mut errors = vec![];
     if manifest["portable_contract_version"] != CONTRACT_VERSION {
         errors.push(format!(
-            "cortex_acp: pinned dependency portable_contract_version mismatch: pinned {} does not match the supported portable contract version {CONTRACT_VERSION}. Repair: The checkout is inconsistent with its own pinned manifest; reinstall/resync this exact revision rather than editing either value by hand.",
+            "cortex-owner-tools: pinned dependency portable_contract_version mismatch: pinned {} does not match the supported portable contract version {CONTRACT_VERSION}. Repair: The checkout is inconsistent with its own pinned manifest; reinstall/resync this exact revision rather than editing either value by hand.",
             repr(&manifest["portable_contract_version"])));
     }
     errors
@@ -111,7 +111,7 @@ fn findings(manifest: &Value) -> Vec<String> {
 /// Only the portable contract version applies to this native entry.
 pub async fn verify_pinned(root: &Path) -> Result<(), Vec<String>> {
     let manifest = load_manifest(&root.join("pinned-dependencies.json"))
-        .map_err(|e| vec![format!("cortex_acp: pinned dependency manifest error: {e}")])?;
+        .map_err(|e| vec![format!("cortex-owner-tools: pinned dependency manifest error: {e}")])?;
     let errors = findings(&manifest);
     if errors.is_empty() {
         Ok(())

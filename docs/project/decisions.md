@@ -55,7 +55,7 @@ engine twice only when the engine received a prompt whose reply the service neve
 
 The former Python runtime queued an owner message (`policy.steer`) and applied it at
 the next planning boundary (`policy.apply_pending_steering`) while workers, review
-and verification kept running. The Rust desktop and incoming ACP path
+and verification kept running. The Rust desktop path
 (`admit_input` in `crates/cortex-core/src/workspace_control.rs`) instead recorded the
 message and then called `domain::interrupt_tx`, which cancelled every running node,
 wait and channel and moved the task to RECOVERING: any message to a working task
@@ -322,12 +322,8 @@ named cases in `tests/native_routes.rs` and `tests/usage_refresh.rs`.
   decision's deadline, its filters and the shared read, while the background pass with
   a ticker gives the same coverage without a decision ever blocking. Known limits:
   after a cold start with aged evidence, a stopped service, a failing provider or a
-  missing CLI, a covered route is excluded until the next successful read; and the
-  standalone `cortex-acp` stdio agent has no renewer (no adapter or Node discovery for
-  it, no thread, no shutdown reaping): it reads what the Workspace service last wrote
-  and fails closed on evidence older than 900 s, so with no Workspace running covering
-  credits lapse after 900 s. The stdio agent is proven never to start a provider probe
-  by `crates/cortex-acp/tests/stdio_cache_only.rs`.
+  missing CLI, a covered route is excluded until the next successful read; and a stopped
+  service lets covering credits lapse after 900 s.
 - **I7 Windows and credits are separate observations; the cost journal gets only new
   windows.** An authenticated response whose windows are all unreadable still carries its
   explicit credit state (and removes and renews no window); the observed-cost journal

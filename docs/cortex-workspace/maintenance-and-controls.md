@@ -149,8 +149,7 @@ Commit, squash and Push drafts use the same [short model text route](local-task-
 
 ## Command-to-control map
 
-Source inventory: the ACP command list in `crates/cortex-acp/src/commands.rs`
-(14 entries when this table was written) and the two owner subcommands of the former `cortex_commands` script (removed). These
+Source inventory: the slash-command list of the former ACP entry (removed; 14 entries) and the two owner subcommands of the former `cortex_commands` script (removed). These
 are intent mappings, not an arbitrary command console.
 
 | ACP command | Desktop control / owning path |
@@ -267,4 +266,4 @@ All Workspace chrome is English: buttons, hints, errors, accessible names, acces
 - Access-card actions wrap onto more rows. At narrow effective widths, long labels wrap inside their buttons so the full text and the action remain visible; other bars keep their fixed-height controls.
 - `interface-rules.test.ts` fails on any Cyrillic in UI sources except the result-question verb recogniser.
 
-Remaining gaps: ACP-client (Zed) permission cards and slash-command replies, and coordinator chat text, still follow the task's reply language by design; they are not Workspace chrome.
+Remaining gaps: coordinator chat text still follows the task's reply language by design; they are not Workspace chrome.

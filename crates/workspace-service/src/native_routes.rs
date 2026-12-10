@@ -26,7 +26,6 @@ pub(crate) use policy::{
     coordinator_models_valid, tier_efforts_valid, CoordinatorAsk, COORDINATOR_MODELS,
 };
 mod presentation;
-pub(crate) use presentation::russian_note;
 pub(crate) mod quota;
 pub mod short_text;
 use cortex_core::{CoreError, CoreResult};

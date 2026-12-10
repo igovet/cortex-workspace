@@ -767,14 +767,9 @@ in the error message as well as its data, since a host may discard data.
 Exception messages, credentials and raw logs are excluded. This identifies the
 observed failure, not the historical cause of a generic error.
 
-The incoming ACP process is connection-owned and may serve multiple sessions.
-It shuts down on host EOF/writer-close/SIGTERM; a prompt return alone does not
-authorize exiting the host connection. Local fake-process tests qualify teardown
-and writer reuse, not paid engine or rendered client behavior.
-
 ## 4. Disconnect
 
-The Rust ACP entry handles stdin closure and process termination through its server shutdown path. The incoming host shuts down the runtime and waits for its owned jobs. Evidence left after abrupt process loss is reconciled by the next writable project owner. A lost engine turn is not replayed. See the [ACP entry](../../../crates/cortex-acp/src/main.rs), [server](../../../crates/cortex-acp/src/lib.rs), [runtime shutdown](../../../crates/workspace-service/src/native_runtime.rs) and [native recovery](../../../crates/workspace-service/src/native_recovery.rs).
+The service shuts down the runtime and waits for its owned jobs. Evidence left after abrupt process loss is reconciled by the next writable project owner. A lost engine turn is not replayed. See [runtime shutdown](../../../crates/workspace-service/src/native_runtime.rs) and [native recovery](../../../crates/workspace-service/src/native_recovery.rs).
 
 Rendered behavior after a plugin reload remains unverified on the current client.
 

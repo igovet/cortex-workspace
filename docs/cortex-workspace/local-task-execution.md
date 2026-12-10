@@ -126,7 +126,7 @@ conversation read. With Workspace wire 1.12 or later, replies, tool groups,
 questions and permissions follow the order recorded by the service. Streaming
 updates keep the last confirmed feed visible while newer reads settle.
 If a read cannot be confirmed, the feed offers a retry instead of displaying
-an unmatched decision card. See the [native ordering contract](../project/native-incoming-acp.md#workspace-conversation-order)
+an unmatched decision card. See the [native ordering contract](../project/native-runtime.md#workspace-conversation-order)
 for ordering limits on older records and peers.
 
 In the Workspace webview, collapsed worker and runtime verification rows show
@@ -665,7 +665,7 @@ concurrent and do not hold the machine-state mutex over recovery.
 After acquiring the exclusive native scheduler lease, activation reconciles retained
 tasks before publishing the project as ready. Fully settled checkpoints continue
 execution, independent review and contained verification through the service-owned
-pump, without an extra Start or an incoming ACP request.
+pump, without an extra Start.
 
 A service death is not a process wait. Unsettled sessions/reservations, interrupted
 controls and unfinished verification intents retain an explicit unknown-outcome

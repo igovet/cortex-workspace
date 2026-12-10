@@ -1,5 +1,5 @@
-//! `cortex-owner-tools config`: the native settings API for the Rust
-//! `cortex-acp` entry. One JSON request on stdin, one JSON response on
+//! `cortex-owner-tools config`: the native settings API for the Workspace
+//! service. One JSON request on stdin, one JSON response on
 //! stdout and exit 0 (`ok`) or 1 (refusal), the same protocol and output
 //! format as `cortex_runtime.configuration.management.main`.
 //!
@@ -103,7 +103,7 @@ pub fn owner_roots(environment: &Environment) -> Option<(PathBuf, PathBuf)> {
     Some((host.config.join("cortex"), host.state.join("cortex")))
 }
 
-/// `cortex-acp`'s own payload rule: the operator-selected root, else this checkout.
+/// The payload rule: the operator-selected root, else this checkout.
 fn runtime_root(environment: &Environment) -> PathBuf {
     environment.runtime_root.as_deref().map_or_else(
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
@@ -160,8 +160,7 @@ fn unavailable(what: &str) -> Stop {
     refused(
         "config_api_unavailable",
         &format!(
-            "{what} is not available while Cortex runs from the Rust cortex-acp \
-             entry: no native implementation exists for it. Nothing was read or changed."
+            "{what} is not available while Cortex runs from the native owner tools: no native implementation exists for it. Nothing was read or changed."
         ),
         None,
     )
@@ -277,7 +276,7 @@ impl Api<'_> {
             routing_override: self.environment.routing.as_deref().map(PathBuf::from),
             home,
         };
-        Ok(cortex_acp::startup::channel_environment(environment))
+        Ok(crate::startup::channel_environment(environment))
     }
 
     fn reader(&self) -> Result<ConfigurationReader, Py> {
@@ -288,7 +287,7 @@ impl Api<'_> {
     fn host(&self) -> Result<settings_api::Host, Stop> {
         Ok(settings_api::Host {
             environment: self.route_environment().map_err(Stop::Refused)?,
-            store: cortex_acp::startup::project_store_name().to_owned(),
+            store: crate::startup::project_store_name().to_owned(),
             runtime_root: runtime_root(self.environment),
         })
     }
@@ -304,7 +303,7 @@ impl Api<'_> {
                 settings_api::view_project(
                     &environment,
                     &Value::String(root.clone()),
-                    cortex_acp::startup::project_store_name(),
+                    crate::startup::project_store_name(),
                 )
                 .map_err(|error| Stop::Refused(from_value(&error)))
             }
@@ -713,7 +712,7 @@ pub fn run(argv: &[String]) -> (String, i32) {
                     serde_json::json!({
                         "config_home": host.config.join("cortex"),
                         "state_home": host.state.join("cortex"),
-                        "store_name": cortex_acp::startup::project_store_name(),
+                        "store_name": crate::startup::project_store_name(),
                         "channel": workspace_protocol::channel::current().name,
                     })
                 ),

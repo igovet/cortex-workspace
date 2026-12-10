@@ -2050,12 +2050,6 @@ fn descriptive_command_hold_tx(db: &rusqlite::Transaction<'_>, task: &str) -> Co
 pub(super) const SYSTEM_PROC: &str = "/proc";
 
 impl Runtime {
-    pub(crate) async fn recover(self: &Arc<Self>) -> CoreResult<()> {
-        self.recover_from(std::path::Path::new(SYSTEM_PROC)).await?;
-        // Continuations this recovery recorded (or found) run without a scheduler tick.
-        self.follow_owed_continuations().await
-    }
-
     /// Called once after acquiring the project scheduler lease, before publication.
     pub(super) async fn recover_from(
         self: &Arc<Self>,

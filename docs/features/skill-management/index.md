@@ -73,7 +73,7 @@ Existing files never start a proposal. The runtime cannot inspect a model's inte
 The additive Rust incoming adapter implements the same proposal consent path
 through `cortex_core::lifecycle::skill_proposals`, including durable decisions
 and the skill-management planning handoff. This is not yet full native authoring
-tool or installed-client parity; see [native incoming ACP](../../project/native-incoming-acp.md#coordinator-questions-and-skill-proposals).
+tool or installed-client parity; see [native runtime](../../project/native-runtime.md#coordinator-questions-and-skill-proposals).
 
 ## Bundled core skills and project extras
 

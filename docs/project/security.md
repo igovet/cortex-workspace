@@ -162,7 +162,7 @@ permission request remains unobservable and therefore cannot be claimed
 prevented.
 
 ### 6. Main ACP route needs no MITM
-The main incoming-ACP/outgoing-delegation path (`server`, `store`,
+The main service/outgoing-delegation path (`server`, `store`,
 `trusted_channel`, `ownership`, `delegation.mcp_tools`, `acp.agent`,
 `acp.orchestrating_runtime`, `acp.runtime`) requires no proxy, MITM, or
 root certificate to operate; none of those modules import the gateway

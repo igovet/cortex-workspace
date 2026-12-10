@@ -1,6 +1,6 @@
 # Project overview
 
-Cortex is an ACP v1 stdio agent. The runtime owns lifecycle, scheduling, routes,
+Cortex is the Cortex Workspace: native desktop and Android apps over a local service. The runtime owns lifecycle, scheduling, routes,
 permissions, independent review, verification and completion. Models propose plans,
 perform bounded assignments and submit reports. The [private home store](storage.md#where-the-database-lives-and-how-it-moves) for each logical project and channel
 retains task metadata, immutable reports and newest-first pipeline editions.
@@ -35,6 +35,6 @@ Task conversations, sprint planning conversations and worker activity follow the
 
 Release readiness is decided by the checks in [verification](verification.md).
 
-Tool contracts live in `crates/cortex-engine/src/schema.rs`; the entry point is
-the Rust binary `cortex-acp` (`crates/cortex-acp`). The product contains no Python. The runtime tool gateway is part of this ACP product.
+Tool contracts live in `crates/cortex-engine/src/schema.rs`; the service binary is
+`cortex-workspace-service` (`crates/workspace-service`). The product contains no Python.
 Historical Codex-plugin, MITM gateway and native-subagent harnesses are removed.

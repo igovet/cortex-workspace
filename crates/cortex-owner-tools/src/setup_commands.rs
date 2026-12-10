@@ -154,7 +154,7 @@ fn no_flags(argv: &[String]) -> Res<()> {
 // ------------------------------------------------------------------- roots
 
 /// This checkout (the compiled-in manifest location), the default payload
-/// root exactly as `cortex-acp` itself resolves it.
+/// root exactly as the owner tools resolve it.
 fn default_source_root() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     root.canonicalize().unwrap_or(root)

@@ -355,10 +355,7 @@ The background pass:
   loser never publishes an observation, and a late response never replaces a cache
   entry observed after its request was sent. Typed provider refusals, managed
   admission and finite-balance policy are untouched.
-- **The standalone stdio agent does not renew.** The `cortex-acp` stdio agent binds no
-  reader, discovers no adapter or Node for renewal, starts no thread and runs no
-  provider read. It reads whatever the Workspace service last wrote for the same user
-  state root and fails closed once that evidence is older than 900 s. With no
+- **Only the Workspace service renews.** The service is the only reader. With no
   Workspace running, covering credits therefore lapse 900 s after the last service
   read; see the decision in [decisions](../../project/decisions.md#credit-observation-model).
   A state root with no reader is never renewed, and `CORTEX_WORKSPACE_USAGE_REFRESH=off`

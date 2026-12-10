@@ -1,8 +1,7 @@
 # Known orchestration issues (open)
 
 Recorded 2026-11-16 from a read-only audit of the native Rust path
-(`crates/cortex-core`, `crates/workspace-service/src/native_*.rs`,
-`crates/workspace-service/src/incoming*.rs`, `crates/cortex-acp`). The Python
+(`crates/cortex-core`, `crates/workspace-service/src/native_*.rs`). The Python
 legacy runtime was not audited. Fixed entries have been removed from this page.
 
 Each entry states how it was established:
@@ -35,7 +34,7 @@ Clients show both. The streamed text reaches the client before the turn's outcom
 
 ### KI-26 A first prompt right after connections are replaced can be refused
 
-Retrying after the refresh succeeds. Connections created through Settings refresh their catalogue when they are created, so this needs an external file swap. The native reason is not in the ACP error (`prompt_error` in `crates/cortex-acp/src/python_protocol.rs`).
+Retrying after the refresh succeeds. Connections created through Settings refresh their catalogue when they are created, so this needs an external file swap.
 
 ## Not audited
 

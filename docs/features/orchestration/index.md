@@ -4,8 +4,7 @@ Workers receive recent question and answer pairs in their assignment constraints
 
 > Runtime ownership, tool admission and synthesis are grounded in the Rust sources linked below. Detailed behavior without a Rust source or versioned observation remains unverified.
 
-Cortex is the incoming ACP agent and the owner of orchestration. Its [native driver](../../../crates/workspace-service/src/native_driver.rs) runs the shared [Core lifecycle](../../../crates/cortex-core/src/lifecycle.rs), and [the tool catalogue](../../../crates/cortex-engine/src/schema.rs) defines the available model operations. ACP transports
-messages and sessions; the models propose plans, solve assignments and synthesize
+Cortex is the owner of orchestration. Its [native driver](../../../crates/workspace-service/src/native_driver.rs) runs the shared [Core lifecycle](../../../crates/cortex-core/src/lifecycle.rs), and [the tool catalogue](../../../crates/cortex-engine/src/schema.rs) defines the available model operations. The models propose plans, solve assignments and synthesize
 results. The runtime chooses what executes and whether the task can complete.
 See [verification status](../../project/verification.md) for retained test evidence
 and its automated evidence limits.
@@ -623,7 +622,7 @@ attempt lookups for result checks are batched.
 The coordinator includes the context for each decision in the question itself,
 with the consequences beside the choices. That text commits with
 `user_question_request` and is available when the owner opens the form, including
-after a restart. Cortex Workspace and incoming ACP can still record separate
+after a restart. Cortex Workspace can still record separate
 planning prose received after the question. The usual coordinator-chat language
 check applies. A standalone acknowledgement that only says the coordinator asked
 how to continue is omitted when it follows a question published in the same turn.

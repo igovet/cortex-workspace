@@ -1,7 +1,7 @@
 //! `cortex-owner-tools setup` writes the Codex launcher naming
 //! `cortex-owner-tools` itself, so this binary must run the native Codex
 //! runtime mode (offline fixture only).
-#[path = "../../cortex-acp/tests/support/codex_runtime.rs"]
+#[path = "support/codex_runtime.rs"]
 mod support;
 
 const EXE: &str = env!("CARGO_BIN_EXE_cortex-owner-tools");

@@ -200,7 +200,7 @@ the end as if just said. A send in progress is matched only against lines after
 the one that was last when it was sent. Rows read above the screen are not
 counted as new by the follow pill and do not pull the feed to the end. A service
 that refuses `history.earlier` (`invalid_request` or `unsupported_operation`)
-is read from the beginning as before. Other readers (the ACP host, the wire-1 `history.page` query and a window without `native.query`)
+is read from the beginning as before. Other readers (the wire-1 `history.page` query and a window without `native.query`)
 read forward as before.
 The display is the same in every execution state (running, paused, recovering,
 waiting or ended) and does not need a live engine session: the service serves it
@@ -276,8 +276,7 @@ project. A commit with outbox changes in the same process wakes that reader;
 the first change after idle is read without a debounce, and a burst leaves one
 pending wake with at least 25 ms between poll starts. A commit during a read can
 still trigger a follow-up. On Linux, a reader opened on a verified home store also
-watches its database directory for WAL activity from separate processes,
-including an independent incoming ACP agent. An empty read after an early WAL
+watches its database directory for WAL activity from separate processes. An empty read after an early WAL
 hint can cause up to two throttled follow-ups. Only committed outbox rows can
 produce updates. Watching the directory keeps WAL replacement visible. Each
 reader retries a lost watch and keeps its 250 ms fallback, including when the

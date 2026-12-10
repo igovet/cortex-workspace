@@ -69,21 +69,21 @@ It refuses relocated databases and location markers with
 
 ### Administering home stores
 
-`cortex-acp project-stores list` reports stores in the binary's compiled
+`cortex-owner-tools project-stores list` reports stores in the tool's compiled
 channel, with each store ID, canonical project path, directory size, last
 successful writable initialization and whether originals remain. A missing
 or unavailable checkout is reported separately from an accessible one.
 
-`cortex-acp project-stores delete STORE_ID --confirm` removes the exact home
+`cortex-owner-tools project-stores delete STORE_ID --confirm` removes the exact home
 store after exclusive checks and clears its matching checkout marker when
 the checkout is accessible. If it is unavailable, the command retains the
 removal intent so the owner can retry the same ID once it returns.
-`cortex-acp project-stores cleanup-original STORE_ID --confirm` removes the
+`cortex-owner-tools project-stores cleanup-original STORE_ID --confirm` removes the
 retained relocation originals from an accessible checkout. Run original
 cleanup first if you want to remove both copies. User-scope
 `cortex-owner-tools uninstall` preserves the home project-store tree.
 
-`cortex-acp project-stores return-to-project PROJECT STORE_ID --confirm`
+`cortex-owner-tools project-stores return-to-project PROJECT STORE_ID --confirm`
 copies the current database and documents back into the absolute, canonical
 project path. Stop the project's runtime before calling it. The command
 fences both locations, verifies the copy, and retains the former home store
@@ -296,7 +296,7 @@ unchanged. Refusals carry a human-readable message and a stable reason
 (`CoreError::storage_diagnostic()`); when the canonical store holds no project
 records, Release reports `legacy_storage_root_detected` if older storage exists
 under `.codex/cortex` (names and metadata only; nothing is moved, and Dev never
-inspects it). See [format migration](format-migration.md#opening-python-era-projects-through-incoming-acp).
+inspects it). See [format migration](format-migration.md#opening-python-era-projects).
 Explicit offline restore requires stopped access, confirmation, the backup's
 expected SHA-256, compatible application/format and integrity validation. It
 checkpoints the current database before replacing it, fences mutable Rust
@@ -467,48 +467,15 @@ A worker streams thousands of `progress` events (`kind=worker_activity`) per att
 
 ## Tasks without a Workspace binding
 
-Runtime tasks that no Workspace task is bound to (`workspace_executions.runtime_task_id`), such as tasks left by earlier hosts, are not covered by archive retention. The owner removes them with the local administration command (no ACP or MCP entry point; stop the service first, the command refuses with `busy` while another process holds the store):
+Runtime tasks that no Workspace task is bound to (`workspace_executions.runtime_task_id`), such as tasks left by earlier hosts, are not covered by archive retention. The owner removes them with the local administration command (no MCP entry point; stop the service first, the command refuses with `busy` while another process holds the store):
 
 ```
-cortex-acp project-stores purge-unbound (--all | PROJECT_ROOT) --dry-run
-cortex-acp project-stores purge-unbound (--all | PROJECT_ROOT) --confirm
+cortex-owner-tools project-stores purge-unbound (--all | PROJECT_ROOT) --dry-run
+cortex-owner-tools project-stores purge-unbound (--all | PROJECT_ROOT) --confirm
 ```
 
 `--dry-run` prints one JSON line per project with candidates by runtime state and the retained tasks with the reason, and changes nothing. `--confirm` deletes each candidate with every dependent row and private file through the same dependency list as the archived-task purge, eight tasks per exclusive-lock acquisition, then rewrites the database once (it refuses with `insufficient_space` when the free disk is smaller than the database). A Workspace-bound task is never selected. A task is kept and reported when it was active within the last hour, has a live process of the current boot, a retained worktree record or unintegrated work (`assignment_worktree_unintegrated`, `assignment_worktree_retained_checkout`, `worktree_retained`). Git worktrees are never removed by this command.
 
 ## Explicit task retention
 
-The explicit `/cortex-clear` command in the native ACP host does not yet delete tasks: a confirmed `/cortex-clear` that would delete something refuses and writes nothing (see [native incoming ACP](native-incoming-acp.md#known-limits)); previews work. This limit covers only the explicit command; the Workspace service's background pass does purge archived closed tasks (see [automatic Workspace retention](#automatic-workspace-retention)). The retention rules below describe the intended contract of the explicit command.
-
-The owner uses `/cortex-clear before YYYY-MM-DD` in an idle project ACP chat
-for a counts-only preview, then the displayed command ending in `confirm` to
-remove old unprotected tasks. The date cutoff is strictly before midnight UTC;
-`N`, `Nd` or `days N` use retention days (0..36500). Invalid/future input never
-deletes. Activity is the maximum of creation and published edition updates.
-By default loaded-session tasks, non-terminal states and live/ambiguous capacity
-or process activity are protected. Append `force` to preview their deletion and
-`force confirm` to authorize it. Force always keeps the invoking session's task
-and explicit kept threads. It assumes stale processes are already dead, releases
-reservations and marks process records terminated without killing OS processes.
-Busy-store access and pending intents conflicting with remaining keeps are refused. An exclusive access lock spans selection and
-cleanup; transactional `pending_deletions`/`finish_deletions` still recover
-committed filesystem deletion after interruption. Preview does not replay those
-intents. Only linked task artifacts/drafts are removed, never unrelated drafts.
-Old unbound/orphan ACP host sessions are removed with their transcript/update
-and session-workspace/access-default rows. Bound-task retention deletes session
-access defaults before their host-session parents; surviving sessions retain their
-stored defaults and explicit mode selections. Orphan-session last activity is the
-maximum of creation,
-close and latest transcript/update timestamps; invoking and (unless forced)
-loaded sessions are excluded. Preview includes `would_delete_orphan_sessions`.
-After anything is deleted and committed, `VACUUM` runs outside a transaction
-while the exclusive lock is still held. Output includes reclaimed bytes and
-before/after DB file sizes; reclamation failure leaves deletion committed and
-is reported separately. Deleted sessions are removed from the agent's cache.
-The manual CLI JSON includes `deleted_tasks`, `retention_days`,
-`skipped_protected`, `cutoff`, `force`, `deleted_orphan_sessions`,
-`vacuum_status` and `reclaimed_bytes`; measured before/after database sizes
-are `db_bytes_before`/`db_bytes_after`, and a vacuum failure adds
-`vacuum_error`. Dry runs instead include `would_delete_tasks` and
-`would_delete_orphan_sessions`. See [retention maintenance](packaging.md#retention-maintenance)
-for its command and explicit thread protection.
+Old non-archived tasks are removed from the Workspace (Settings > Storage and archive > Clear old tasks: days or UTC date, exact preview, then delete) or, for tasks no Workspace task is bound to, with `cortex-owner-tools project-stores purge-unbound` (see [tasks without a Workspace binding](#tasks-without-a-workspace-binding)). The Workspace service also runs [automatic retention](#automatic-workspace-retention).

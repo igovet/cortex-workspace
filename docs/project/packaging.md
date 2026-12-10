@@ -2,22 +2,18 @@
 
 > Status: migrated from the former ACP reference. Statements were not re-verified line by line against source in this pass; claims without a source path are unverified until reviewed.
 
-This page covers how a local checkout becomes a runnable Cortex ACP agent:
-install, pinned versions, first-run setup, diagnostics, uninstall, and
-client registration. See the [Zed agent](../features/zed-agent/index.md) and
-[codeg agent](../features/codeg-agent/index.md) pages for the client-side recipe
-details this page's setup step delegates to.
+This page covers how a local checkout becomes a runnable Cortex Workspace service:
+install, pinned versions, first-run setup, diagnostics and uninstall.
 
 ## Install
 
-There is no separate "install" step. The ACP entry is the Rust `cortex-acp` binary built from this checkout (see [default launch](native-incoming-acp.md#default-launch)); the product contains no Python and needs no interpreter at runtime:
+There is no separate "install" step for a checkout. The service is the Rust `workspace-service` binary built from this checkout; the product contains no Python and needs no interpreter at runtime:
 
 ```
-umask 022 && ~/.cargo/bin/cargo build --locked --offline -p cortex-acp -p cortex-owner-tools
-CORTEX_ACP_RUNTIME_ROOT=/absolute/path/to/checkout /absolute/path/to/checkout/target/debug/cortex-acp
+umask 022 && ~/.cargo/bin/cargo build --locked --offline -p workspace-service -p cortex-owner-tools
 ```
 
-`cortex-acp` writes only JSON-RPC lines to stdout; every log goes to stderr. Startup schedules the owned pinned-adapter download and native-account setup in a background thread, never on the protocol path.
+Startup schedules the owned pinned-adapter download and native-account setup in a background thread.
 
 Worker role instructions are maintained in canonical `skills/worker-*/SKILL.md`
 sources and composed with shared protocol text. The package no longer includes
@@ -354,9 +350,6 @@ settings; these are not remote settings and are not release overrides. See
 `./pinned-dependencies.json` is the single manifest for:
 
 - this package's own portable contract version;
-- the vendored ACP schema fixture's pinned sha256 (the manifest path field still reads
-  `tests/fixtures/acp/schema-1.4.0.json`; the vendored schema used by the Rust tests is
-  `crates/cortex-acp/tests/fixtures/acp/schema-1.4.0.json`);
 - each supported engine adapter's pinned version, the current qualified
   adapter (codex-acp 2.6.0, whose `@openai/codex` dependency is `^0.166.0`;
   claude-agent-acp 0.107.0). Settings' **Download engine** and the background
@@ -365,9 +358,7 @@ settings; these are not remote settings and are not release overrides. See
   [claude-agent-acp-adapter.md](../features/claude-engine/index.md) for the
   verified-digest install-record mechanism and the other qualified versions.
 
-`cortex-acp` reads the manifest at startup (portable contract version and manifest schema) before it
-constructs the runtime, and exits 1 with a concrete stderr message on any mismatch; stdout stays
-empty. No interpreter floor exists. `scripts/cortex-xtask.sh check-pins` verifies the reviewed
+The owner tools read the manifest during first-run setup (portable contract version and manifest schema) and refuse on a mismatch with a concrete stderr message. No interpreter floor exists. `scripts/cortex-xtask.sh check-pins` verifies the reviewed
 Rust/CLI dependency pins without a build or network.
 
 ## First-run setup
@@ -382,7 +373,6 @@ scripts/cortex-owner-tools.sh add-connection --engine codex-acp
 scripts/cortex-owner-tools.sh validate-connection --connection cn_xxxxxxxxxxxx
 scripts/cortex-owner-tools.sh pin-route --connection cn_xxxxxxxxxxxx --model gpt-5-codex
 scripts/cortex-owner-tools.sh refresh-catalog [--workspace /path/to/project]
-scripts/cortex-owner-tools.sh print-client-recipes
 ```
 
 - **`init-storage`** creates/verifies the owner-private
@@ -412,8 +402,6 @@ scripts/cortex-owner-tools.sh print-client-recipes
   (native catalogue only: the route exists once a real engine session observed it, see `refresh-catalog`). A fresh task's
   first prompt then adopts this default automatically, with no further per-task action.
 - **`refresh-catalog [--workspace PROJECT]`** refreshes the model catalogue through the settings API (`route_catalog` `refresh`); it replaces the removed manual `record-observation` step.
-- **`print-client-recipes`** prints the Zed entry and the codeg recipe text; it is a dry run by default and a real
-  write needs `--settings PATH --apply --i-consent-to-write` (see [Zed](../features/zed-agent/index.md)).
 
 ## Diagnostics
 
@@ -424,70 +412,14 @@ scripts/cortex-owner-tools.sh status                  # roots, connections, disc
 scripts/cortex-xtask.sh check-pins                    # reviewed dependency pins, no build, no network
 scripts/cortex-xtask.sh prerequisite-probe            # inventory of native-build prerequisites
 scripts/cortex-xtask.sh package check                 # package identity stamp
-scripts/cortex-owner-tools.sh acp-smoke               # startup smoke in disposable HOME/XDG roots
 ```
 
-The paid probes (`probe-codex`, `probe-claude`) stay entirely separate: they refuse to run at all without both `--i-authorize-paid-call` and `--approval-ref`, and none of the commands above reaches them.
 
 ## Retention maintenance
 
-The packaged Workspace service also runs automatic retention without any command: on project activation and then hourly it archives old Done tasks and, unless `automaticArchivePurge` is switched off in Storage, deletes expired closed archives. It touches no active or unclosed task, dirty or unmerged worktree, migration backup or qualification evidence. Settings and defaults: [configuration](../configuration.md#workspace-storage-retention); rules: [storage](storage.md#automatic-workspace-retention). The `/cortex-clear` text below is the separate ACP chat route.
+The packaged Workspace service also runs automatic retention without any command: on project activation and then hourly it archives old Done tasks and, unless `automaticArchivePurge` is switched off in Storage, deletes expired closed archives. It touches no active or unclosed task, dirty or unmerged worktree, migration backup or qualification evidence. Settings and defaults: [configuration](../configuration.md#workspace-storage-retention); rules: [storage](storage.md#automatic-workspace-retention).
 
-Use `/cortex-clear` in an idle ACP session to preview old task deletion from
-this project. The explicit command in the native host does not yet delete (the Workspace background retention is separate, see [automatic Workspace retention](storage.md#automatic-workspace-retention)): a confirmed `/cortex-clear` that would delete something refuses and writes nothing (see [known limits](native-incoming-acp.md#known-limits)); the confirmed-deletion behavior below is the contract carried from the former implementation. It is advertised in the ACP command picker and handled by the
-runtime without a coordinator turn or engine/model call; `/clear` is not an
-alias because hosts reserve it.
-
-```
-/cortex-clear before 2026-10-01
-/cortex-clear before 2026-10-01 confirm
-```
-
-The date means strictly earlier than 00:00 UTC; a bare `YYYY-MM-DD` also works.
-For retention relative to now, use `7`, `7d` or `days 7` (integer 0..36500).
-Invalid or future dates and malformed arguments return usage with no deletion.
-Without trailing `confirm`, output gives `would_delete_tasks`,
-`would_delete_orphan_sessions`, `skipped_protected`, the UTC cutoff and the
-exact confirm command. With `confirm`, output gives `deleted_tasks`,
-`deleted_orphan_sessions`, `skipped_protected` and the cutoff. Relative days
-are recalculated when confirming; use an absolute date for a fixed boundary.
-Neither output exposes task text or private reports.
-
-Chat cleanup normally protects loaded-session tasks, every non-terminal runtime
-task, unreleased capacity reservations and unterminated process records.
-Unknown states and ambiguous activity remain protected. To delete stale
-protected tasks, explicitly request force (still preview first):
-
-```
-/cortex-clear days 1 force
-/cortex-clear days 1 force confirm
-```
-
-The same suffix works with `before YYYY-MM-DD`, bare dates, `N` and `Nd`.
-Force always keeps the invoking session, its task and kept threads. It releases
-stale reservations and marks process records terminated with an owner-force
-assumption before replaying deletion. **It assumes those processes are already
-dead and does not kill OS processes.** Do not use force on genuinely running work.
-Deleted sessions are evicted from the agent's cache.
-
-Old unbound sessions, or sessions referencing absent tasks, are also cleaned up:
-their last activity is the maximum of session creation, close and latest
-`host_transcript`/`host_updates` timestamps. The invoking session and, without
-force, other loaded sessions are excluded. Transcript/update rows and session
-workspace bindings are deleted before session metadata.
-
-A nonblocking exclusive store lock fences concurrent access through selection,
-committed deletion intents, filesystem cleanup and space reclamation. Busy access
-or a pending intent conflicting with remaining keeps is refused even with force.
-An in-flight prompt cannot consume this command as a question answer or queue it
-as model work.
-
-After a confirmed cleanup removes anything, SQLite `VACUUM` runs outside a
-transaction while the exclusive lock remains held. Output reports vacuum status,
-`reclaimed_bytes` and `db_bytes_before`/`db_bytes_after` when measured.
-VACUUM may need substantial temporary disk space. A reclamation failure is
-reported separately: **deletion remains committed**, not rolled back.
-The manual `cortex_clear` CLI (a Python script that deleted directly with `--days`, `--keep-thread`, `--force` and `--dry-run`, run only by the owner while the project runtime was idle) was removed on 2026-11-16 without replacement. There is no supported out-of-chat retention command today; do not delete task directories or `pending_deletions` rows by hand. Retention semantics (activity is the maximum of task creation and published report/pipeline edition update times; cleanup removes project task directories and unambiguously associated drafts; transactional `pending_deletions` intents remain recoverable after interruption) are those of the chat command above.
+Old non-archived tasks are removed from Settings > Storage and archive > Clear old tasks (days or UTC date, exact preview, then delete), and unbound runtime tasks with `cortex-owner-tools project-stores purge-unbound` (see [storage](storage.md#tasks-without-a-workspace-binding)).
 
 ## Uninstall
 
@@ -509,13 +441,6 @@ the selected channel. It preserves the channel's home project-store tree.
 after checking its location. A relocated store uses the exact-ID
 [owner commands](storage.md#administering-home-stores). These paths are
 independent of engine installation, native engine accounts and Git history.
-
-## Zed and codeg registration
-
-See [zed-custom-agent.md](../features/zed-agent/index.md) and
-[codeg-custom-agent.md](../features/codeg-agent/index.md) for the full
-recipes; `scripts/cortex-owner-tools.sh print-client-recipes` prints both
-without writing anything unless explicitly told to.
 
 ## Model-policy installation and explicit migration
 

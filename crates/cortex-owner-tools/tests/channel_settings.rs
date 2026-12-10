@@ -1,4 +1,4 @@
-//! Real no-account entrypoints; build cortex-acp beside the tools before running.
+//! Real no-account entrypoints of cortex-owner-tools.
 use cortex_core::store::{OpenMode, ProjectKey, Store, StoreChannel};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -88,7 +88,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn setup_settings_and_agent_share_compiled_channel_without_touching_other_channel() {
+fn setup_and_settings_share_compiled_channel_without_touching_other_channel() {
     let f = Fixture::new();
     let dev = workspace_protocol::channel::current().is_dev();
     let own = if dev {
@@ -123,14 +123,8 @@ fn setup_settings_and_agent_share_compiled_channel_without_touching_other_channe
         )
         .unwrap(),
     );
-    let agent = Path::new(TOOL).parent().unwrap().join("cortex-acp");
-    assert!(
-        agent.is_file(),
-        "build cortex-acp beside cortex-owner-tools before this test"
-    );
-
     // Both unset XDG and explicit XDG use the same roots. Opposite/invalid
-    // runtime channel values cannot redirect either entrypoint.
+    // runtime channel values cannot redirect the entrypoint.
     for (xdg, runtime_channel) in [(true, "release"), (false, "dev"), (true, "invalid")] {
         let output = f.run(
             Path::new(TOOL),
@@ -171,20 +165,8 @@ fn setup_settings_and_agent_share_compiled_channel_without_touching_other_channe
         assert!(updated.to_string().contains("ru"));
         let saved = fs::read(f.0.join(own).join("defaults.json")).unwrap();
 
-        // Real ACP launch (no session/new, no accounts or paid model call).
-        // Seed is absent-only: Settings' save must remain byte-for-byte intact.
-        let output = f.run(&agent, &[], &format!("{}\n", json!({
-            "jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}
-        })), xdg, runtime_channel);
-        let answer: Value = serde_json::from_slice(
-            output
-                .stdout
-                .split(|b| *b == b'\n')
-                .find(|line| !line.is_empty())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(answer["result"]["_meta"]["cortexChannel"], host["channel"]);
+        // Setup's seed is absent-only: Settings' save must remain byte-for-byte intact.
+        f.run(Path::new(TOOL), &["setup"], "", xdg, runtime_channel);
         assert_eq!(
             fs::read(f.0.join(own).join("defaults.json")).unwrap(),
             saved

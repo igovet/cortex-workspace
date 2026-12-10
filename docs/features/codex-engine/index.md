@@ -33,7 +33,7 @@ Workspace Debian packages include this adapter (2.6.0), Codex 0.166.0 and its Li
 
 ## Approved installed adapter selection
 
-Incoming ACP startup and approved engine installations advance existing connections
+Service startup and approved engine installations advance existing connections
 to newer approved owned installs (or relocate the same version to the verified Workspace bundle), preserving accounts, routes and model
 settings. Unregistered versions never displace a registered install; launch-time
 digest/private-patch checks remain mandatory. There is no per-connection pin;
@@ -350,7 +350,7 @@ so it does not qualify a real paid model or client UI. See
 [containment](../permissions-and-containment/index.md).
 
 Settings > Connections > Download engine installs the manifest-pinned codex-acp into Cortex's owned engine root and needs no install record (see [engine install records](../../configuration.md#engine-install-records)). The former Python API for recording an install made by another route (for
-example Zed's own npx-based Custom Agent registration, or a manual
+example a manual
 `npm install @agentclientprotocol/codex-acp`) as a `CodexAcpInstall` was removed; the Rust runtime verifies the manifest-pinned or bundled install natively. The record carried:
 
 ```text
@@ -375,8 +375,7 @@ trusts a previously-recorded hash without re-checking it) and refuses:
   `engine_install_untrusted_location`;
 - paths under `$HOME/.local/share/app.codeg` or `$HOME/.config/app.codeg`
   (codeg's own private data directories) —
-  `engine_install_untrusted_location`. A Zed
-  `$HOME/.local/share/zed/external_agents` checkout is allowed when the
+  `engine_install_untrusted_location`. A client-managed registry checkout is allowed when the
   operator deliberately records that exact install: the install record treats the
   client-managed registry as the configured engine source, while
   install verification still requires canonical paths, the pinned package
@@ -454,15 +453,11 @@ to `indeterminate` (the engine may be left in a mixed state; a fresh
 `reconcile()` using real engine evidence is required), never a false
 `failed` that would understate what the engine actually did.
 
-## Client-facing selection surface: provider, model, effort
+## Selection surface: provider, model, effort
 
-For Zed, Cortex offers three independent `SessionConfigOption`s: `provider` (category `provider`, `catalog.labels .build_connection_label`), `model` (category `model`, scoped to the selected provider's own `ExecutionRoute.model` values), and `thought_level` (category `thought_level`, scoped to the selected model — unchanged from the mapping described above). Selecting one updates the concrete provider and model together. Selecting provider+model resolves to one concrete `ExecutionRoute`/`ConfigurationService` revision through the same flow every other selection already used; an unsupported value is refused by `configuration.resolution .validate_dependent_settings` / `engine.codex_adapter_acp ._require_supported_option`, never silently accepted. Changing `provider` necessarily changes engine and so may change the valid model/effort sets: the same model *name* is kept across the switch only if the new provider happens to offer it too, otherwise the new provider's own first model is used explicitly and `thought_level` is always reset — never a silently kept invalid model, never a silently dropped choice. See `build_provider_option`/`build_model_option` and `_apply_config_selection`.
+The Workspace composer offers independent `provider`, `model` and `thought_level` choices; selecting a provider and model resolves to one concrete route through the same configuration flow every other selection uses (see [routing and fallback](../routing-and-fallback/index.md)). An unsupported value is refused, never silently accepted. Changing the provider may change the valid model and effort sets: the same model name is kept across the switch only if the new provider offers it too, otherwise the new provider's first model is used explicitly and the thought level is reset.
 
-Independently of the route, every client also receives the user's access mode: `session/set_mode` sets only that mode. Fresh ACP sessions initialize Development for brokered writing-worker host commands; Guarded and explicit Auto remain selectable. No access mode changes the Codex session mode or native-tool policy; see the permission page for Docker/alias limits.
-
-The `/cortex-model <route label or route id>` slash command still selects
-a whole route (any provider) at once, for a host with no
-`SessionConfigOption` support — see the ACP command module.
+Independently of the route, the owner's access mode applies. Fresh sessions initialize Development for brokered writing-worker host commands; Guarded and explicit Auto remain selectable. No access mode changes the Codex session mode or native-tool policy; see the permission page for Docker/alias limits.
 
 ### Model catalog: real observation, static seed, never invented
 
@@ -480,7 +475,7 @@ observation is captured for that connection (the seed is never itself
 persisted to a snapshot file, so the very next real snapshot simply wins).
 `model_seed`'s own module docstring records exactly which local
 source (the installed `codex` CLI's own `codex debug models`, or this
-machine's `~/.config/zed/settings.json`/the pinned `claude-agent-acp`
+machine's own settings/the pinned `claude-agent-acp`
 build) each seeded value came from — never an invented/recalled vendor
 name. codex's effort levels are genuinely per-model (e.g. `gpt-5.5` lacks
 `max`/`ultra` that other models have); the seed intentionally does not
@@ -665,8 +660,7 @@ extra environment variable. On the verified 0.10.8 registration, `search_graph`,
 `search_code`, `get_code_snippet` and a fresh `trace_path` may overlap after
 initialization and tool discovery when granted as read-only. Cursor-based traces,
 other tools and protocol control remain ordered. `mcpServers` is also accepted as
-the top-level key for compatibility with an
-ACP client payload, but the owner file should use `servers`. The reserved
+the top-level key for compatibility, but the owner file should use `servers`. The reserved
 `cortex` name is never accepted from either source because Cortex owns that
 authenticated channel.
 
@@ -741,23 +735,9 @@ live observation before claiming it worked for a specific Cortex task.
 
 The Rust engine layer never routes through the legacy native Codex `_meta` adapter, the lifecycle hook dispatcher, the host-source or marketplace bootstrap modules, or anything under a `.codex-plugin` path: the whole Codex plugin harness was removed by explicit product decision, and the Python runtime that once guarded this boundary with an import-boundary test was removed as well. A configuration or engine error never falls back to a native path, silently or otherwise. There is no legacy comparison/rollback operation.
 
-## Probe usage (requires explicit approval)
+## Live probes
 
-`scripts/cortex-owner-tools.sh probe-codex` runs exactly one bounded real prompt (a single reply word) through an explicitly named adapter executable. **It is never run with authorization flags in the automated tests**; only the refusal and `--plan` paths are exercised.
-
-```sh
-# Always safe: refuses before any file read, workspace creation or process start.
-scripts/cortex-owner-tools.sh probe-codex
-# exit 2
-
-# Always safe: prints the steps it would take, executes nothing.
-scripts/cortex-owner-tools.sh probe-codex --plan
-
-# NEVER run this without genuine, out-of-band human authorization:
-# scripts/cortex-owner-tools.sh probe-codex \
-#   --i-authorize-paid-call --approval-ref "<real approval reference>" \
-#   --adapter /absolute/path/to/codex-acp [--model <model>] --output /path/to/result.json
-```
+No probe command ships. Live qualification against a real Codex assignment needs an explicit owner request naming the mode and surface.
 
 Live qualification against a real Codex assignment with a verified
 selected model is not covered by the automated suite.

@@ -414,13 +414,6 @@ fn err(e: CoreError) -> io::Error {
 pub(crate) fn key(root: &Path) -> CoreResult<ProjectKey> {
     crate::store_locations::key(root)
 }
-/// On an already opened runtime, is there legacy work for fenced recovery?
-pub(crate) fn has_legacy_tasks(db: &rusqlite::Connection) -> CoreResult<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_tasks t WHERE NOT EXISTS(SELECT 1 FROM runtime_events e
-         WHERE e.task_id=t.task_id AND e.type IN ('TASK_CREATED','NATIVE_TASK_ADOPTED') AND json_extract(e.payload_json,'$.execution_host')='rust'))",
-        [], |r| r.get(0))?)
-}
 impl Runtime {
     /// One in-flight claim per batch. Only a store busy refusal is retryable.
     async fn refill_when_available(
@@ -457,15 +450,6 @@ impl Runtime {
         routes: Arc<dyn NativeRoutes>,
     ) -> CoreResult<Self> {
         Self::open_with(root, key(root)?, project, routes, false, None).map(|(runtime, _)| runtime)
-    }
-    /// Incoming ACP agents may share a project: see `StoreExecutor::open_shared`.
-    /// Return the registered project ID, using the derived ID only for a new root.
-    pub(crate) fn open_shared(
-        root: &Path,
-        derived_project: &str,
-        routes: Arc<dyn NativeRoutes>,
-    ) -> CoreResult<(Self, String)> {
-        Self::open_with(root, key(root)?, derived_project, routes, true, None)
     }
     fn open_with(
         root: &Path,

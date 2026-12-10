@@ -29,7 +29,7 @@ publication does not mean semantic acceptance, and the task decision event and
 stored state give the recorded outcome. A task created before the runtime
 published pipelines gets its first edition at its next boundary; earlier
 history is not back-filled. See
-[native incoming ACP](../../project/native-incoming-acp.md) for the exact rules.
+[native runtime](../../project/native-runtime.md) for the exact rules.
 
 Routine reports open with a decision brief, then record the result, changes,
 checks, limitations and relevant evidence links. The implementation, verification
@@ -84,7 +84,7 @@ The additive Rust native host serves owned draft creation/replacement, immutable
 publication and bounded report/draft reads through authenticated MCP channels.
 Worker results can reference their own published report, not another principal's
 report. Discovery and remaining limits are described in
-[native incoming ACP](../../project/native-incoming-acp.md).
+[native runtime](../../project/native-runtime.md).
 
 ## Required inputs for an assignment
 

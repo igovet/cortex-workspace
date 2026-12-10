@@ -208,7 +208,7 @@ Codex ACP 2.6.0 and Claude ACP 0.107.0 retain the outgoing ACP v1 contract.
 Run the bounded registration, discovery and protocol checks without a model call:
 
 ```bash
-umask 022 && timeout 1500 cargo test --locked --offline -p cortex-engine -p cortex-acp -p workspace-service
+umask 022 && timeout 1500 cargo test --locked --offline -p cortex-engine -p workspace-service
 ```
 
 Installed-package checks skip explicitly when the named local distribution is
@@ -249,7 +249,7 @@ The read-API benchmark and the public-evidence fixture and live-assertion script
 replacement. Real dispatch/stdio tests cover authority loss, schema parity,
 preflight, per-item failure, bounds, deferred retrieval and conservative report
 observations; they do not prove live model usage. Requested live CLI
-qualification follows the Zed route in
+qualification follows the Workspace route in
 [read API scenarios](../features/tool-discovery-and-read-batch/index.md#live-cli-qualification).
 Cancellation interleavings not established by bound events stay unverified.
 Expected literal bytes, current effective schemas, receipt identity and explicit
@@ -309,7 +309,7 @@ same production fail-closed path when Landlock is unavailable.
 Where the shell has Landlock (Ubuntu enables it by default), require it explicitly:
 
 ```sh
-umask 022 && CORTEX_REQUIRE_NAMESPACE_FIXTURES=1 timeout 1500 cargo test --locked --offline -p cortex-acp -p workspace-service -p workspace-protocol -p cortex-core -p cortex-engine
+umask 022 && CORTEX_REQUIRE_NAMESPACE_FIXTURES=1 timeout 1500 cargo test --locked --offline -p workspace-service -p workspace-protocol -p cortex-core -p cortex-engine
 ```
 
 With that variable set, unavailable Landlock is a hard failure, not a skipped
@@ -589,10 +589,10 @@ scripts/cortex-xtask.sh test-fast
 - The runner is the Rust `cortex-xtask test-fast` command. It runs its steps one at
   a time, never in parallel, in the same checkout, each under GNU
   `timeout --kill-after=5`: `build` (900 s: `cargo build --locked --offline -p
-  cortex-acp -p cortex-owner-tools -p workspace-service`), `cargo` (1140 s, about 790 s of
+  cortex-owner-tools -p workspace-service`), `cargo` (1140 s, about 790 s of
   test binaries on an idle host, see [the test matrix](test-matrix.md#the-non-paid-default-command): the
   headless crates `workspace-protocol`, `cortex-core`, `cortex-engine`,
-  `workspace-service`, `cortex-acp`, `cortex-owner-tools` and `cortex-xtask`),
+  `workspace-service`, `cortex-owner-tools` and `cortex-xtask`),
   `desktop` (900 s: `cortex-workspace-desktop --no-default-features`), `remote`
   (900 s: `workspace-remote`, `workspace-client` and `cortex-workspace-android`), `ui`,
   `desktop-ui` and `phone-ui` (Vitest with `--testTimeout=60000`, 600 s each).
@@ -623,10 +623,8 @@ scripts/cortex-xtask.sh test-fast
   `outside_git_scratch` in `scripts/project-tmp.sh`. A direct `cargo test` run needs the
   same: `export TMPDIR=$(. scripts/project-tmp.sh; outside_git_scratch cortex-test)`.
 - Nothing in this suite can reach a paid engine (see
-  `docs/project/test-matrix.md`): the paid probes refuse to run without
-  both `--i-authorize-paid-call` and `--approval-ref`, and the `cortex-acp` tests use
-  a fresh temporary `HOME`/`XDG_CONFIG_HOME`/`XDG_STATE_HOME` with no connections
-  configured.
+  `docs/project/test-matrix.md`): the suites use a fresh temporary
+  `HOME`/`XDG_CONFIG_HOME`/`XDG_STATE_HOME` with no connections configured.
 - Test totals vary with the checkout; retain the exact counts, skips and exit code
   from each run rather than treating a historical count as current. Platform guards
   (user namespaces, `tmux` presence) are not the sole coverage of any mandatory case.
@@ -893,15 +891,10 @@ qualification. Use existing production native accounts, check native login
 status without printing credentials, and do not copy credentials, create test
 accounts or log in.
 
-### Paid probes and the smoke harness
+### Paid checks
 
-The paid probes retain their safety guard and require both flags, with an
-approval reference naming the owner's request:
-
-```
-scripts/cortex-owner-tools.sh probe-codex --i-authorize-paid-call --approval-ref owner-request-<date>-zed
-scripts/cortex-owner-tools.sh probe-claude --i-authorize-paid-call --approval-ref owner-request-<date>-zed
-```
+Paid live checks need an explicit owner request naming the mode and surface, and an
+approval reference naming that request.
 
 The default automated suite remains no-paid. A probe or GUI observation supports
 only the exact surface it exercises.
@@ -912,16 +905,7 @@ case-observer scripts (`cortex_inspect_task`, `cortex_qualification_assert`,
 without replacement on 2026-11-16. A live run records the owner-selected route,
 and an unrun assertion is reported as unrun, never inferred as passed.
 
-`scripts/cortex-owner-tools.sh acp-smoke` is the no-paid startup smoke harness
-(launch/protocol surface only, not GUI evidence).
-Run both documented fixture forms from the checkout root after source/package checks:
 
-```
-scripts/cortex-owner-tools.sh acp-smoke
-scripts/cortex-owner-tools.sh acp-smoke --fixture-connection
-```
-
-The second mode supplies only an isolated fake API-key identity in temporary XDG settings; the harness asserts that it is not routable on the native host (and refuses with the same missing-route reason). It verifies no migration of owner data and no paid execution.
 
 
 ## Question and submission regressions
@@ -932,7 +916,6 @@ focused runtime checks before package/profile checks:
 ```
 umask 022 && timeout 900 cargo test --locked --offline -p cortex-core -p cortex-engine
 umask 022 && timeout 900 cargo test --locked --offline -p workspace-service --test native_sessions
-umask 022 && timeout 900 cargo test --locked --offline -p cortex-acp --test incoming
 ```
 
 Documentation changes have no catalog test: the markdown-link check is

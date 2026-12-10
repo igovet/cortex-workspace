@@ -1300,21 +1300,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cortex-acp"
-version = "1.0.6"
-dependencies = [
- "cortex-core",
- "cortex-engine",
- "libc",
- "regex",
- "rusqlite",
- "serde_json",
- "tokio",
- "workspace-protocol",
- "workspace-service",
-]
-
-[[package]]
 name = "cortex-core"
 version = "1.0.6"
 dependencies = [
@@ -1350,7 +1335,6 @@ dependencies = [
 name = "cortex-owner-tools"
 version = "1.0.6"
 dependencies = [
- "cortex-acp",
  "cortex-core",
  "libc",
  "regex",

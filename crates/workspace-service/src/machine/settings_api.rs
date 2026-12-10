@@ -1,4 +1,4 @@
-//! The settings API under the Rust `cortex-acp` entry
+//! The settings API through the owner tools
 //! (`cortex-owner-tools config`): every management-API operation answered by
 //! the native Settings implementations, never Python. Requests arrive already
 //! shape-checked by the caller; refusals keep the management payload shape.
@@ -30,7 +30,7 @@ pub struct Host {
 fn unavailable(reason: &str) -> Value {
     error(
         "config_api_unavailable",
-        format!("{reason} This shape is not available while Cortex runs from the Rust cortex-acp entry."),
+        format!("{reason} This shape is not available while Cortex runs from the native owner tools."),
         None,
     )
 }

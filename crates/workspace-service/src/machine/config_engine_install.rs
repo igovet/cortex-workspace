@@ -2,7 +2,7 @@
 //! retained `management.install_engine` with `engine_update.install_pinned_engine`
 //! (background=False) and `discover_connections`, within the machine request deadline.
 //!
-//! The pinned-install steps duplicate `crates/cortex-acp/src/automatic.rs`
+//! The pinned-install steps duplicate `crates/cortex-owner-tools/src/automatic.rs`
 //! (`install_pin`): that crate depends on this one, so the code cannot move there
 //! without a dependency cycle. Only Cortex's manifest pin is ever installed.
 use super::opencode_engine;

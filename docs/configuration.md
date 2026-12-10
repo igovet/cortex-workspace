@@ -85,9 +85,9 @@ this file.
 
 ## Where configuration lives
 
-The paths below are the default/release layout. For a Rust launch, build
-`cortex-acp` and `cortex-owner-tools` for the same channel (the checkout build
-default is dev). Settings, automatic setup and the agent resolve raw HOME/XDG
+The paths below are the default/release layout. Build
+`workspace-service` and `cortex-owner-tools` for the same channel (the checkout build
+default is dev). Settings, automatic setup and the service resolve raw HOME/XDG
 roots through the same compiled-channel rule. Dev uses
 `$XDG_CONFIG_HOME/cortex-workspace-dev/cortex/`,
 `$XDG_STATE_HOME/cortex-workspace-dev/state/cortex/`, and project `.cortex-dev`;
@@ -343,7 +343,7 @@ without provider replay. No debug output is retained. The debug command matches
 Python's ambient environment/cwd, not the ACP secret-injection environment.
 
 The generated launcher now uses the absolute path of the compiled binary that
-wrote it (`workspace-service`, `cortex-acp` or `cortex-owner-tools`) as its Linux
+wrote it (`workspace-service` or `cortex-owner-tools`) as its Linux
 shebang interpreter (`--native-codex-runtime`), with an exactly validated JSON
 binary-path payload. Each of those binaries handles that mode first, through the
 same shared implementation, and the artifact is accepted only when its header
@@ -722,17 +722,17 @@ No installed application or engine registration is changed.
 
 ### Manage settings
 
-For the default Rust launch, `cortex-owner-tools config` answers the
+`cortex-owner-tools config` answers the
 complete API described below natively, with no Python fallback: every read, and user
 defaults, routing, profiles, MCP servers, connections, the project ceiling, the
 default preset, model-list refresh, engine discovery, onboarding and download. It
 uses the owner's configuration lock and revision checks, writes the same files as
-the Python launch, and does not write Workspace-specific defaults. `cortex-owner-tools setup`
+the Workspace service, and does not write Workspace-specific defaults. `cortex-owner-tools setup`
 runs its native automatic setup. Some unsupported shapes
 (an OS-keyring connection check, an installed OpenCode binary's version probe, a
 model-list refresh for an engine with no qualified native catalogue producer) refuse
 with `config_api_unavailable` and say why; nothing is changed. See
-[Settings under the Rust launch](project/native-incoming-acp.md#settings-and-automatic-setup-under-the-rust-launch).
+[Settings and automatic setup](project/native-runtime.md#settings-and-automatic-setup).
 
 **Cortex Settings** (in the Workspace app) exposes the supported Cortex configuration.
 
@@ -779,7 +779,7 @@ The supported engines are `codex-acp`, `claude-agent-acp` and the optional `open
 
 ### Approved adapter following and rollback
 
-At incoming ACP startup, before constructing the production runtime, Cortex
+At service startup, before constructing the production runtime, Cortex
 advances existing Codex/Claude connections to the newest **approved installed**
 adapter when its declared version is strictly newer than the recorded package.
 Approved means source-qualified by `discovery.is_qualified` /
@@ -1195,17 +1195,9 @@ The screen's inline help describes each control's effect and scope; this table
 summarizes the underlying settings rather than every repeated row in a dynamic
 list.
 
-In the default Rust ACP entry, `/cortex-new-task` resolves the default route (a
-session's pending route choice applies only to that session's own task) and refuses
-before creating anything when no route resolves. `/harvest` and `/harvest-refresh`
-word their request in the session language; a pre-task language choice is also
-saved as the default language, as in Python. See
-[task commands](project/native-incoming-acp.md#task-commands).
-
-
 ## MCP servers for Cortex and workers
 
-Cortex may pass session MCP entries supplied by the ACP client, and it can load owner-managed stdio servers from `$XDG_CONFIG_HOME/cortex/mcp-servers.json`. A registry inside the project tree is deliberately unsupported: changing project contents must not install a persistent executable capability. Per-project servers live instead in the owner's own configuration (next paragraph). The loader is `load_mcp_servers`; setup and engine sessions validate explicit tool grants and containment.
+Cortex can load owner-managed stdio servers from `$XDG_CONFIG_HOME/cortex/mcp-servers.json`. A registry inside the project tree is deliberately unsupported: changing project contents must not install a persistent executable capability. Per-project servers live instead in the owner's own configuration (next paragraph). The loader is `load_mcp_servers`; setup and engine sessions validate explicit tool grants and containment.
 
 An owner entry whose `command`, or (for a contained entry) any `read_paths`/`write_paths` value, does not exist on the host is not forwarded to engine sessions: the checkout drops it and logs `external_mcp_server_path_missing`. A deployed package that predates this filter forwards it, and the client then sees the server close at once (`CONNECTION_CLOSED`). Correct the path or refresh the deployed package; see [browser and Playwright status](features/design-workflow/index.md#browser-and-playwright-status).
 
@@ -1253,14 +1245,11 @@ Fields:
 - `roles`: optional non-empty unique subset of `coordinator`, `worker`.
 - `engines`: optional non-empty unique subset of `codex-acp`, `claude-agent-acp`.
 
-Cortex-owned entries take precedence over client-supplied MCP entries with the same name; other client entries pass through for that session. MCP server values are loaded into memory for engine sessions, not copied into task reports. External tools still pass the gateway's channel, role, tool, path and network checks. The gateway forwards each external `tools/list` schema unchanged except that it adds a description to an argument the server leaves undescribed when Cortex knows its semantics (currently `codebase-memory-mcp` `search_graph` `file_pattern`, `name_pattern` and `qn_pattern`; see [Codex adapter](features/codex-engine/index.md#mcp-bridge)); it never replaces a description the server supplies. Claude defers MCP tool schemas behind its native `ToolSearch`. Cortex marks every tool of its own `cortex` server channel catalogue as always loaded, and external tools only when listed in `always_load_tools`. Every engine session that receives external servers also gets an "Attached MCP servers" section after its role instructions naming them (see [unified system prompt](features/unified-system-prompt/index.md)). The full `codebase-memory-mcp` procedure appears only when that role is granted `list_projects`, `search_graph`, `trace_path` and `get_code_snippet`; a partial grant yields a limited-capability note instead. For coordinators, include those tools and `index_status`/`check_index_coverage` in `coordinator_tools` if the full lookup procedure is intended; keep `index_repository` worker-only. List read-only index tools in `always_load_tools` so Claude need not discover their schemas through `ToolSearch`. Read [permissions and containment](features/permissions-and-containment/index.md) for the enforcement boundary.
+Cortex-owned entries take precedence over any other MCP entry with the same name. MCP server values are loaded into memory for engine sessions, not copied into task reports. External tools still pass the gateway's channel, role, tool, path and network checks. The gateway forwards each external `tools/list` schema unchanged except that it adds a description to an argument the server leaves undescribed when Cortex knows its semantics (currently `codebase-memory-mcp` `search_graph` `file_pattern`, `name_pattern` and `qn_pattern`; see [Codex adapter](features/codex-engine/index.md#mcp-bridge)); it never replaces a description the server supplies. Claude defers MCP tool schemas behind its native `ToolSearch`. Cortex marks every tool of its own `cortex` server channel catalogue as always loaded, and external tools only when listed in `always_load_tools`. Every engine session that receives external servers also gets an "Attached MCP servers" section after its role instructions naming them (see [unified system prompt](features/unified-system-prompt/index.md)). The full `codebase-memory-mcp` procedure appears only when that role is granted `list_projects`, `search_graph`, `trace_path` and `get_code_snippet`; a partial grant yields a limited-capability note instead. For coordinators, include those tools and `index_status`/`check_index_coverage` in `coordinator_tools` if the full lookup procedure is intended; keep `index_repository` worker-only. List read-only index tools in `always_load_tools` so Claude need not discover their schemas through `ToolSearch`. Read [permissions and containment](features/permissions-and-containment/index.md) for the enforcement boundary.
 
-The additive Rust native host reads the same owner-global registry and grant fields.
-Its incoming client accepts configured names only; unlike the retained adapter's
-session fallback, an unconfigured client entry is refused. Native containment uses
+The native host reads the same owner-global registry and grant fields. An unconfigured stdio entry is refused. Native containment uses
 Landlock (real filesystem readable except secrets and Cortex stores, writes only to
-grants and scopes, shared network), not a namespace launcher. See [native external MCP boundaries](project/native-incoming-acp.md#external-mcp-boundary)
-before selecting that optional entry point; this does not change installed clients.
+grants and scopes, shared network), not a namespace launcher. See [native external MCP boundaries](project/native-runtime.md#external-mcp-boundary).
 
 ### MCP servers that need a sign-in
 
@@ -1539,8 +1528,7 @@ credits apply there only while no authenticated state is known; authenticated st
 than 900 s is unknown and covers nothing; no routing decision or projection waits for or calls a provider, so a
 route whose covering credits aged out stays excluded until the next read; the Workspace service's background
 pass renews the evidence (a request at start and every 60 seconds, once per connection per 5 minutes,
-independently of the Settings screen), while the `cortex-acp` stdio agent renews nothing and fails closed on
-aged evidence; a response with no recognizable rate-limit
+independently of the Settings screen); a response with no recognizable rate-limit
 snapshot is ignored and never removes a window;
 a covered scope's 100% is not a ranking value, while an uncovered percentage of another
 scope still is, and the displayed usage stays the raw maximum):
