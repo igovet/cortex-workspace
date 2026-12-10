@@ -286,6 +286,8 @@ fn undo_never_overwrites_a_change_made_after_the_apply() {
 #[test]
 fn invalid_proposals_are_refused_with_exact_reasons_and_leave_the_settings_alone() {
     let f = Fixture::new();
+    // Switched on by the owner, but no connected account observes it: the save refuses it.
+    switch_on(&f, json!({"codex-acp":["gpt-6-luna"]}));
     f.model(seen(), |handler| {
         let (_, s) = call(handler, "read_settings", json!({}));
         let revisions = s["revisions"].clone();
@@ -319,11 +321,17 @@ fn invalid_proposals_are_refused_with_exact_reasons_and_leave_the_settings_alone
                 "auxiliary_models":{"commit":{"engine":"codex-acp","model":"gpt-6-luna","effort":"low"}}}),
             revisions.clone(),
         );
-        // The model is not switched on, so the assistant's own rule refuses it first.
-        assert_eq!(r["code"], "model_not_switched_on", "{r}");
-        assert!(r["reason"].as_str().unwrap().contains("gpt-6-luna"));
+        assert_eq!(r["code"], "auxiliary_route_unavailable", "{r}");
+        assert!(r["reason"].as_str().unwrap().contains("Nothing was changed."));
         let (_, after) = call(handler, "read_settings", json!({}));
         assert_eq!(after["surfaces"]["model_availability"], s["surfaces"]["model_availability"]);
+        // A model that is not switched on is refused before anything is written.
+        let (_, r) = apply(
+            json!({"auxiliary_models":{"commit":{"engine":"codex-acp","model":"gpt-off","effort":"low"}}}),
+            revisions.clone(),
+        );
+        assert_eq!(r["code"], "model_not_switched_on", "{r}");
+        assert!(r["reason"].as_str().unwrap().contains("gpt-off"));
         // An empty proposal.
         let (_, r) = call(handler, "apply_configuration", json!({"summary":"x","surfaces":{},"based_on":{}}));
         assert_eq!(r["code"], "invalid_request");
