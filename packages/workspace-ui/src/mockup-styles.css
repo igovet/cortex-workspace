@@ -135,6 +135,10 @@ button.chip:hover, a.chip:hover { background: var(--bg-hover); color: var(--fg);
 /* A menu never grows with its content: it keeps a readable width, and a long label or reason wraps or is cut inside it. */
 [popover][role="menu"] { max-width: min(360px, calc(100vw - 16px)); box-sizing: border-box; }
 [popover][role="menu"] .mi .grow { min-width: 0; overflow-wrap: anywhere; }
+/* Every menu row, menu popover or not: the text column shrinks and a long unbroken word (a path, an id) wraps inside it, so a
+   menu never scrolls sideways; a row's description stays within two lines. */
+.mi .grow { min-width: 0; overflow-wrap: anywhere; }
+.mi .sub { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: normal; }
 .mi .mi-why { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .pop-tl { position: fixed; inset: auto; top: 38px; left: 44px; width: 268px; }
 .pop-anchor { position: fixed; inset: auto; position-area: bottom span-right; margin-top: 4px; }
@@ -145,7 +149,7 @@ button.chip:hover, a.chip:hover { background: var(--bg-hover); color: var(--fg);
 .mi .i { color: var(--fg-2); }
 .mi[aria-disabled="true"] { color: var(--fg-3); }
 .mi[aria-disabled="true"]:hover { background: none; }
-.mi .sub { display: block; font-size: var(--t-cap); line-height: 16px; color: var(--fg-3); }
+.mi .sub { font-size: var(--t-cap); line-height: 16px; color: var(--fg-3); }
 .mi-h { padding: 6px 8px 4px; font-size: var(--t-cap); color: var(--fg-3); }
 /* A named group of a menu: its title reads as a heading, so one group does not run into the next. */
 .mi-h-sec { font-weight: 600; color: var(--fg-2); letter-spacing: .02em; padding-top: 8px; }
