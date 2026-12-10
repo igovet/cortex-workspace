@@ -2,23 +2,25 @@
 .sidebar-e .sb-top { padding: 8px 8px 0; border: 0; }
 /* The Workspace head: New task with Search and Settings on one line, then the four places as one row of tabs. */
 .sidebar-e .sb-head { display: flex; align-items: center; gap: 2px; }
-.sidebar-e .sb-new { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border-radius: var(--r-ctl); background: var(--accent); color: var(--on-accent, #fff); font: 600 14px/21px var(--font); text-decoration: none; }
-.sidebar-e .sb-new .i { color: inherit; }
-.sidebar-e .sb-new:hover { filter: brightness(1.08); }
-.sidebar-e .sb-new .kbd { margin-inline-start: auto; color: inherit; opacity: .8; font: 400 12px/18px var(--font); visibility: hidden; }
-.sidebar-e .sb-new:is(:hover, :focus-visible) .kbd { visibility: visible; }
+/* The New task button is a quiet secondary control (sb-new is the unseen-update mark of rows, never this button). */
+.sidebar-e .sb-newtask { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--r-ctl); background: var(--bg-raised); color: var(--fg); font: 500 13.5px/20px var(--font); text-decoration: none; }
+.sidebar-e .sb-newtask .i { color: var(--fg-2); }
+.sidebar-e .sb-newtask:hover { background: var(--bg-hover); }
+.sidebar-e .sb-newtask[aria-current="page"] { background: var(--bg-selected); }
+.sidebar-e .sb-newtask .kbd { margin-inline-start: auto; color: var(--fg-3); font: 400 12px/18px var(--font); visibility: hidden; }
+.sidebar-e .sb-newtask:is(:hover, :focus-visible) .kbd { visibility: visible; }
 .sidebar-e .sb-head > .ib { flex: none; width: 32px; height: 32px; color: var(--fg-3); }
 .sidebar-e .sb-head > .ib:hover { color: var(--fg); }
 .sidebar-e .sb-nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; margin-top: 6px; }
 .sidebar-e .nav.sb-tab { flex-direction: column; justify-content: center; gap: 1px; height: 42px; padding: 0 2px; font-size: 11px; line-height: 14px; text-align: center; }
 .sidebar-e .sb-tab-i { position: relative; display: inline-flex; }
 .sidebar-e .sb-tab-i > .i { width: 16px; height: 16px; }
-.sidebar-e .sb-tab .count { position: absolute; top: -5px; left: calc(100% - 4px); min-width: 14px; padding: 0 4px; border-radius: 7px; background: var(--bg-tab-strip); color: var(--fg-2); font: 600 10px/14px var(--font); text-align: center; font-variant-numeric: tabular-nums; }
+.sidebar-e .sb-tab .count { position: absolute; top: -7px; left: calc(100% + 1px); min-width: 14px; padding: 0 4px; border-radius: 7px; background: var(--bg-tab-strip); color: var(--fg-2); font: 600 10px/14px var(--font); text-align: center; font-variant-numeric: tabular-nums; }
 .sidebar-e .nav.sb-tab[aria-current="page"] .count { background: var(--bg-raised); color: var(--fg); }
 /* The list head: Projects / Active work with sort and Add project, always in view above the scrolling list. */
 .sidebar-e .sb-view-head { flex: none; gap: 2px; height: 36px; margin-top: 4px; padding: 2px 8px; border: 0; border-bottom: 1px solid var(--line); box-sizing: border-box; justify-content: flex-start; }
 .sidebar-e .sb-view-head .seg { flex: 1 1 auto; min-width: 0; gap: 0; padding: 2px; border-radius: 8px; background: var(--bg-tab-strip); }
-.sidebar-e .sb-view-head .seg > button { flex: 1 1 auto; min-height: 24px; padding: 0 8px; font-size: 12px; line-height: 18px; gap: 0; border-radius: 6px; background: none; box-shadow: none; color: var(--fg-3); font-weight: 400; white-space: nowrap; }
+.sidebar-e .sb-view-head .seg > button { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; min-height: 24px; padding: 0 6px; font-size: 12px; line-height: 18px; gap: 0; border-radius: 6px; background: none; box-shadow: none; color: var(--fg-3); font-weight: 400; white-space: nowrap; }
 .sidebar-e .sb-view-head .seg > [aria-pressed="true"] { background: var(--bg-raised); color: var(--fg); }
 .sidebar-e .sb-view-head > .ib { flex: none; width: 28px; height: 28px; color: var(--fg-3); }
 .sidebar-e .sb-view-head > .ib:hover { color: var(--fg); }
@@ -148,7 +150,7 @@ html[data-shell="phone"] .ws-drawer .ws-machine-m-t > :last-child { line-height:
 .sidebar-e .sb-usage .um > .na { grid-column: 2; grid-row: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sidebar-e .sb-usage .um.stale > .bar > i { opacity: .5; }
 html[data-shell="phone"] .sidebar-e .nav.sb-tab { height: 48px; font-size: 12px; }
-html[data-shell="phone"] .sidebar-e .sb-new, html[data-shell="phone"] .sidebar-e .sb-head > .ib { height: 44px; }
+html[data-shell="phone"] .sidebar-e .sb-newtask, html[data-shell="phone"] .sidebar-e .sb-head > .ib { height: 44px; }
 html[data-shell="phone"] .sidebar-e .sb-head > .ib { width: 44px; }
 html[data-shell="phone"] .sidebar-e .sb-view-head { height: 48px; }
 html[data-shell="phone"] .sidebar-e .sb-view-head > .ib { width: 44px; height: 44px; }
@@ -159,3 +161,6 @@ html[data-shell="phone"] .sidebar-e .task-row-actions > .ib { height: 48px; }
 html[data-shell="phone"] .sidebar-e .sb-foot { height: 48px; min-height: 48px; --ctl-h: 44px; }
 html[data-shell="phone"] .sidebar-e .sb-foot > .ib { width: 44px; height: 44px; }
 html[data-shell="phone"] .sidebar-e .sb-foot > .ib > .i, html[data-shell="phone"] .sidebar-e .sb-view-head > .ib > .i, html[data-shell="phone"] .sidebar-e .sb-head > .ib > .i { width: 16px; height: 16px; }
+
+/* The archive's size is in its tooltip and page, not a badge: a three-digit count covered the label. */
+.sidebar-e .nav.sb-tab[data-tooltip="Archive"] .count { display: none; }

@@ -400,7 +400,7 @@ function Sidebar() {
   return <SidebarShell label="Workspace">
     <div class="sb-top">
       <div class="sb-head">
-        <A class="sb-new" to={{ name: "new", machine: m(), kind: "task", project: null }} aria-current={route().name === "new" ? "page" : undefined}><I n="plus" />New task<Show when={ws.keys("Ctrl+N")}>{k => <span class="kbd">{k()}</span>}</Show></A>
+        <A class="sb-newtask" to={{ name: "new", machine: m(), kind: "task", project: null }} aria-current={route().name === "new" ? "page" : undefined}><I n="plus" />New task<Show when={ws.keys("Ctrl+N")}>{k => <span class="kbd">{k()}</span>}</Show></A>
         <button class="ib" data-tooltip="Search · Ctrl+K" aria-label="Search" onClick={() => ws.openPalette()}><I n="search" /></button>
         <Show when={ws.shell.kind === "phone" && ws.shell} fallback={<A data-tooltip="Settings · Ctrl+," class="ib" to={{ name: "settings", section: "appearance", machine: null }} aria-label="Settings"><I n="settings" /></A>}>
           {phone => <button class="ib" aria-label="Settings" onClick={() => phone().openSettings()}><I n="settings" /></button>}
