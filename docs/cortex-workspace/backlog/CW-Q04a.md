@@ -18,7 +18,7 @@ CW-R06 (the machine service survives window closure and reconciles crashes witho
 ## Deliverables
 - Installer run on a clean Ubuntu reference install. It records the installed versions.
 - Service lifecycle checks: service starts at login; closing the UI leaves the service and its ACP child running; `SIGKILL` of the service is followed by a restart and reconciliation with no prompt replay (CW-H04).
-- Machine-service file/RPC checks: attempt traversal, symlink escape, unregistered-project and private-path access through the service API. Record each authorization refusal. These checks do not establish process isolation; the existing runtime's documented host reads, scratch, real `/tmp` and native engine-state access remain outside this claim (see [SECURITY.md](../../../SECURITY.md#current-acp-boundary-106)).
+- Machine-service file/RPC checks: attempt traversal, symlink escape, unregistered-project and private-path access through the service API. Record each authorization refusal. These checks do not establish process isolation; the existing runtime's documented host reads, scratch, real `/tmp` and native engine-state access remain outside this claim (see [SECURITY.md](../../../SECURITY.md#current-workspace-service-boundary-106)).
 - Uninstall check: no orphan ACP child remains.
 - Update-path checks for [CW-U16](CW-U16.md), once a `.deb` exists: install fixture version N, serve a signed fixture N+1, update through the app, then confirm the installed version, the service health and that no prompt was replayed. A tampered package is refused before any privilege prompt appears.
 

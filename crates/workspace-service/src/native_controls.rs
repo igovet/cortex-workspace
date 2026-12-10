@@ -4481,35 +4481,6 @@ impl Runtime {
             .map_err(|_| CoreError::Refused("native_host_closed"))??;
         Ok(())
     }
-    /// Start a follower for each open retry stop or owed continuation.
-    pub(crate) async fn follow_owed_continuations(self: &Arc<Self>) -> CoreResult<()> {
-        let tasks = self
-            .host
-            .executor
-            .read(|db| {
-                let rows = db
-                    .prepare(
-                        "SELECT task_id FROM runtime_tasks WHERE state='RECOVERING' OR blocker=? ORDER BY rowid",
-                    )?
-                    .query_map([lifecycle::automatic::RETRY_LIMIT_WAIT], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut owed = Vec::new();
-                for task in rows {
-                    if lifecycle::automatic::owed(db, &task)?.is_some()
-                        || lifecycle::automatic::retry_limit_waiting(db, &task)?
-                    {
-                        owed.push(task);
-                    }
-                }
-                Ok(owed)
-            })?
-            .await
-            .map_err(|_| CoreError::Refused("native_host_closed"))??;
-        for task in tasks {
-            self.follow_continuation(task).await;
-        }
-        Ok(())
-    }
     /// Follow the retry stop and its continuation until recovery launches or is no
     /// longer owed. The runtime rechecks unsettled sessions, commands and routes on
     /// wake events, with a timed fallback (0.2 s doubling to 30 s). The follower ends

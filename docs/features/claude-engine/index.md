@@ -63,7 +63,7 @@ Behavior changes relevant to Cortex:
 - Blob resources are now converted: text, PNG/JPEG/GIF/WebP images and PDFs are
   decoded, other MIME types are skipped. Cortex sends each retained attachment in
   the form the adapter reads (see
-  [Attachment retention](../../project/native-incoming-acp.md#attachment-retention)).
+  [Attachment retention](../../project/native-runtime.md#attachment-retention)).
 - Authentication status is now reported by the adapter (`auth.status`);
   Cortex continues to use `claude auth status`, which is unchanged.
 
@@ -115,7 +115,7 @@ this adapter, SDK 0.3.310 and native parts; no npm/download is required. See
 Public releases keep native-account login unchanged by owner choice, not recorded
 Anthropic permission; the Agent SDK authentication interpretation remains unresolved.
 Checkout discovery prefers the newest registered installation and retains all earlier registered versions
-for rollback. Incoming ACP startup and approved engine installations now advance
+for rollback. Service startup and approved engine installations now advance
 existing connections to newer approved owned installs, or relocate the same version to the verified Workspace bundle, preserving accounts,
 routes and model settings. The source path is
 `follow_approved_adapters`. There is no per-connection
@@ -282,7 +282,7 @@ one.
 
 Settings > Connections > Download engine installs the manifest-pinned claude-agent-acp into Cortex's owned engine root and needs no install record (see [engine install records](../../configuration.md#engine-install-records)). The record below describes an adapter installed outside Cortex (the former Python API for recording it was removed; the Rust runtime verifies the manifest-pinned or bundled install natively). An operator who has
 already installed claude-agent-acp by some other means (for example
-following Zed's own npx-based Custom Agent registration, or a manual `npm
+through a manual `npm
 install @agentclientprotocol/claude-agent-acp`) would have recorded the resulting
 install as a `ClaudeAcpInstall`:
 
@@ -300,8 +300,7 @@ field: the pinned release bundles no separate spawned binary (the Claude
 Agent SDK is a pure JS/TS library loaded into the same Node process as
 `dist/index.js`). The same untrusted-location list codex-acp's own install
 uses applies verbatim (`$HOME/.local/share/zed/external_agents`,
-`$HOME/.local/share/app.codeg`, `$HOME/.config/app.codeg`) — both engines
-are observed installed under the identical Zed registry layout.
+`$HOME/.local/share/app.codeg`, `$HOME/.config/app.codeg`).
 
 `claude_install.launch_command_for(verified_install)` is always exactly
 `(node_binary, adapter_entry)`.

@@ -47,12 +47,11 @@ fn requires_restart_journeys(step: &str) -> bool {
 }
 
 /// Headless crates; the Tauri crates need GTK and run in the `desktop` step.
-const CARGO_PACKAGES: [&str; 7] = [
+const CARGO_PACKAGES: [&str; 6] = [
     "workspace-protocol",
     "cortex-core",
     "cortex-engine",
     "workspace-service",
-    "cortex-acp",
     "cortex-owner-tools",
     "cortex-xtask",
 ];
@@ -124,8 +123,6 @@ fn steps(_root: &Path) -> Res<Vec<Step>> {
                 "build",
                 "--locked",
                 "--offline",
-                "-p",
-                "cortex-acp",
                 "-p",
                 "cortex-owner-tools",
                 "-p",

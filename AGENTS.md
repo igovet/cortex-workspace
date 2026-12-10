@@ -4,13 +4,16 @@ The product is Rust and contains no Python. Use the pinned Rust toolchain (`rust
 Do not activate orchestration merely because this repository is named Cortex;
 only an explicit user selection activates the bundled orchestrator skill.
 
-Cortex is an incoming ACP v1 stdio agent (the Rust binary `cortex-acp`,
-`crates/cortex-acp`), not a plugin hosted inside another
-agent's process. See `docs/project/architecture.md` for the full section map.
+Cortex is the Cortex Workspace: the native desktop and Android apps over the
+local `workspace-service` runtime (the shipped Release package contains only
+`cortex-workspace` and `cortex-workspace-service`). Cortex is not an ACP agent
+and has no incoming ACP entry; it talks to the engine adapters
+(`claude-agent-acp`, `codex-acp`, OpenCode) over outgoing ACP. See
+`docs/project/architecture.md` for the full section map.
 The Codex-plugin/gateway harness (the MITM gateway, the pinned-dependency
 installer, native Codex profile registration, the lifecycle hook dispatcher, the
 Codex-native `_meta` adapter, and the `.codex-plugin/` manifest) is not part of
-the product. `SECURITY.md`'s "Current ACP boundary" describes the current security model.
+the product. `SECURITY.md`'s "Current Workspace service boundary" describes the current security model.
 Treat `docs/project/index.md`, `docs/features/index.md` and `SECURITY.md` as the current product references.
 Documentation never references tasks, assignments or task reports.
 
@@ -122,7 +125,7 @@ This binds every later task that touches the native app.
 
 ## Qualification evidence discipline
 
-Apply these rules to ACP qualification evidence:
+Apply these rules to qualification evidence:
 
 - Never invent, synthesize, or infer a passing result from an absent signal;
   an unsupported or unobservable signal is reported as such (`not_applicable`
@@ -188,17 +191,13 @@ checks together, and `package check` validates the stamp).
 
 ## Live and model-policy rules
 
-Real-client qualification uses a throwaway Zed profile, isolated Zed
-`HOME`/XDG directories, and a separate disposable project. Do not change the
-user's stable Zed settings or session. Codex and Claude use the user's existing
-production native accounts: the test Zed's Cortex agent entry overrides only
-its child process's `HOME` with the real user home while the Zed process and
-Cortex XDG config/state remain disposable. Do not create test engine accounts,
-copy credentials, or run an isolated engine login. Check native login status
-without printing credentials before relying on either engine.
+Codex and Claude use the user's existing production native accounts. Do not
+create test engine accounts, copy credentials, or run an isolated engine login.
+Check native login status without printing credentials before relying on either
+engine.
 
 Default automated verification is no-paid: targeted `cargo test` runs, the
-workspace package scripts and the no-paid smoke harness. The only standing paid approval is the one
+workspace package scripts and the no-paid desktop smoke. The only standing paid approval is the one
 short light-model standalone Workspace Dev desktop scenario required below
 (`owner-answer-2026-11-29-dev-deb`). For every other paid live check, require an explicit owner request for the current work naming the
 mode and surface, and record its approval reference. Without that request,
@@ -231,7 +230,7 @@ surface.
   projects, settings, registrations or stores during qualification. Observe
   the real window with XTEST input and screenshots or recordings.
 
-On the Zed and standalone routes, preserve the production-account rules above: no copied
+On the standalone route, preserve the production-account rules above: no copied
 credentials, test accounts or engine login; check native login status without
 printing credentials. Use only an explicit owner-selected engine/model route
 supported by current settings and observed host data; do not substitute or
@@ -241,13 +240,9 @@ qualification.
 The no-paid default automated suite
 (`scripts/cortex-xtask.sh test-fast`, see
 `docs/project/test-matrix.md`) cannot reach a paid engine and is not a
-substitute for live qualification. The only paid probes are
-`scripts/cortex-owner-tools.sh probe-codex` and `probe-claude`; both
-continue to require `--i-authorize-paid-call` and `--approval-ref`; run them
-only on an explicit owner request and pass a reference naming that request
-(for example `owner-request-<date>-zed`). `scripts/cortex-owner-tools.sh acp-smoke` is the no-paid
-startup smoke harness (schema-validated launch/protocol surface only, not GUI
-evidence).
+substitute for live qualification. Every paid live check requires an explicit
+owner request naming the mode and surface; pass a reference naming that request
+as its approval reference.
 
 The default runner runs its steps one at a time under GNU `timeout`
 (`--kill-after=5`; 900 s for build, 1140 s for cargo, and 600 s for npm), passes a 60-second per-test deadline to the Vitest suites, points

@@ -108,7 +108,6 @@ const COMMS: &[&str] = &[
     "codex",
     "claude",
     "claude-code-acp",
-    "cortex-acp",
     "cortex-workspac",
     "workspace-servi",
     "cortex-mcp-rela",

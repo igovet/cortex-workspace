@@ -1,28 +1,25 @@
-//! Owner-facing development tools that used to be standalone scripts: the no-paid
-//! ACP startup smoke harness, the two paid engine probes (refusing without explicit
-//! authorization) and the Zed/codeg registration recipes. Each command prints its
-//! own diagnostics.
-use crate::{acp_smoke, client_recipes, owner_tools, paid_probe};
+//! Owner maintenance commands: `uninstall`, `clone-dev-settings` and `project-stores`. Each command
+//! prints its own diagnostics.
+use crate::{owner_tools, project_stores};
 
-pub const COMMANDS: [&str; 7] = [
-    "acp-smoke",
-    "probe-codex",
-    "probe-claude",
-    "print-client-recipes",
-    "client-recipes",
-    "uninstall",
-    "clone-dev-settings",
-];
+pub const COMMANDS: [&str; 3] = ["uninstall", "clone-dev-settings", "project-stores"];
 
-/// Run one development tool: `(stdout, exit code)`, or `None` for another command family.
+/// Run one maintenance tool: `(stdout, exit code)`, or `None` for another command family.
 pub fn run(command: &str, argv: &[String]) -> Option<(String, i32)> {
     Some(match command {
-        "acp-smoke" => acp_smoke::run(argv),
-        "probe-codex" => paid_probe::run("codex", argv),
-        "probe-claude" => paid_probe::run("claude", argv),
-        "print-client-recipes" | "client-recipes" => client_recipes::run(argv),
         "uninstall" => owner_tools::uninstall(argv),
         "clone-dev-settings" => owner_tools::clone_dev_settings(argv),
+        "project-stores" => {
+            let args: Vec<std::ffi::OsString> = argv.iter().map(Into::into).collect();
+            match project_stores::run(&args) {
+                Ok(()) => (String::new(), 0),
+                Err(error) => {
+                    eprintln!("cortex-owner-tools: {}", error.code());
+                    eprintln!("Usage: cortex-owner-tools project-stores list | delete STORE_ID --confirm | cleanup-original STORE_ID --confirm | return-to-project PROJECT STORE_ID --confirm | purge-unbound (--all | PROJECT) (--dry-run | --confirm)");
+                    (String::new(), 1)
+                }
+            }
+        }
         _ => return None,
     })
 }

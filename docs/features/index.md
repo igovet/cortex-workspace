@@ -64,8 +64,6 @@ Engines and client integrations:
 - [Codex ACP adapter](codex-engine/index.md)
 - [Claude ACP adapter](claude-engine/index.md)
 - [OpenCode v2 adapter (optional)](opencode-engine/index.md)
-- [Zed Custom Agent setup](zed-agent/index.md)
-- [codeg Custom Agent recipe](codeg-agent/index.md)
 - [Google Drive and Docs MCP setup](google-drive-mcp/index.md)
 - [Figma MCP setup](figma-mcp/index.md)
 

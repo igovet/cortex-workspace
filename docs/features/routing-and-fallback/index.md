@@ -7,7 +7,7 @@
 The additive Rust host now serves the native route menu and plan model-hint
 previews and performs settings-based worker selection with retained consent.
 Its static legacy consent matrices and preview/dispatch checks are described in
-[native incoming ACP](../../project/native-incoming-acp.md#native-routing-and-retained-consent).
+[native runtime](../../project/native-runtime.md#native-routing-and-retained-consent).
 They cover request/selection grammar, source-bound effort and root instruction
 requirements; they do not qualify live accounts or installed-client cutover.
 
@@ -313,7 +313,7 @@ the categories are the tier names `flagship` (shown as Frontier), `deep`,
 When the list is present, only an enabled, non-denied model listed there may
 be the coordinator: the Settings default, a task's or sprint's own choice, a
 coordinator pinned at task start, the no-stop alternate coordinator, the
-composer's route bar and the incoming ACP model picker all use that set. A
+composer's route bar and the model picker all use that set. A
 model outside it is refused (`portable_coordinator_unavailable` for the
 default, `native_task_route_unavailable` for a task or pinned route), never
 substituted. The worker tiers and their `tier_efforts` do not change the
@@ -782,7 +782,7 @@ replacement.
 
 ### Automatic trigger: `OrchestratingRuntime._attempt_worker_route_fallback`
 
-> Historical implementation. The symbols and algorithm below describe the retired runtime. For the current Rust decision path see [native routing and retained consent](../../project/native-incoming-acp.md#native-routing-and-retained-consent).
+> Historical implementation. The symbols and algorithm below describe the retired runtime. For the current Rust decision path see [native routing and retained consent](../../project/native-runtime.md#native-routing-and-retained-consent).
 
 `OrchestratingRuntime` wires the actual decision
 point: a worker's own `EngineTurnFailed` (the classified
@@ -2092,10 +2092,8 @@ models of that account on one clock, and typed holds are applied before usage is
 Only the Workspace service's background pass renews the evidence: it asks for an
 authenticated read at start and every 60 seconds, reads each connection at most once
 per 5 minutes, and so renews a healthy Workspace's evidence well before the 900 s
-expiry, independently of the Settings screen. The standalone `cortex-acp` stdio agent
-renews nothing: it reads whatever the service last wrote and fails closed on aged
-evidence (a known limit: with no Workspace running, covering credits lapse after
-900 s). See
+expiry, independently of the Settings screen. With no Workspace service running, covering credits lapse after
+900 s. See
 [provider credits](../token-and-plan-usage/index.md#provider-credits-and-plan-usage) and
 [renewal of credit evidence](../token-and-plan-usage/index.md#renewal-of-credit-evidence).
 
@@ -2264,5 +2262,5 @@ A saved profile (Settings > Orchestration > Profiles) stores the routing, defaul
 
 **Where it is shown.** New task and sprint pickers (the profile menu beside Project and Sprint, defaulting to "Same as the project/sprint/global default (name)"), Project settings, the task's Run details (profile, its source, Change, Re-apply profile), the sprint toolbar (Profile, Re-apply; locked once the plan created tasks), and the Profiles page (which projects, sprints and tasks use each profile, and Project defaults).
 
-**Limits.** A task created without a settings object (for example by an external ACP client) is not stamped, so it follows the global default even when its project names a profile. A profile section list that omits routing leaves the machine routing in place for that task.
+**Limits.** A task created without a settings object (for example by an external client) is not stamped, so it follows the global default even when its project names a profile. A profile section list that omits routing leaves the machine routing in place for that task.
 

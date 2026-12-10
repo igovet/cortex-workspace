@@ -13,8 +13,6 @@ mod github_release_evidence;
 #[cfg(test)]
 #[path = "../tests/support/hermetic.rs"]
 mod hermetic;
-pub mod incoming;
-pub mod incoming_history;
 pub mod incoming_prompt;
 pub mod launch;
 mod local;

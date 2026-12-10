@@ -6,13 +6,13 @@ use cortex_core::{
 use std::ffi::OsString;
 use workspace_service::native_routes::RouteEnvironment;
 
-pub(crate) fn run(args: &[OsString]) -> CoreResult<()> {
+pub fn run(args: &[OsString]) -> CoreResult<()> {
     let channel = if workspace_protocol::channel::current().is_dev() {
         StoreChannel::Dev
     } else {
         StoreChannel::Release
     };
-    let environment = cortex_acp::startup::channel_environment(RouteEnvironment::for_user()?);
+    let environment = crate::startup::channel_environment(RouteEnvironment::for_user()?);
     let root = StoreRoot::new(&environment.state, channel)?;
     match args {
         [operation, project, id, confirm]

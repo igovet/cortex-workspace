@@ -473,7 +473,7 @@ pub fn trust_override(cwd: &Path) -> io::Result<String> {
     Ok(format!("projects={{{key}={{trust_level=\"trusted\"}}}}"))
 }
 /// The artifact names the writing process's own executable as interpreter, so
-/// every binary that can write it (`workspace-service`, `cortex-acp`,
+/// every binary that can write it (`workspace-service`,
 /// `cortex-owner-tools`) calls this first in `main`, before any async runtime.
 /// Exits the process in runtime mode; otherwise returns without effects.
 pub fn dispatch() {

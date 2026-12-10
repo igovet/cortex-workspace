@@ -1,6 +1,6 @@
 //! `cortex-owner-tools setup`: the plugin-activation automatic setup for the
-//! Rust `cortex-acp` launch. It runs cortex-acp's own native first-run pass
-//! (`cortex_acp::startup::first_run`: absent-only routing defaults, approved
+//! owner-tools launch. It runs the native first-run pass
+//! (`crate::startup::first_run`: absent-only routing defaults, approved
 //! adapter following, pinned engine installation, native-account connection
 //! registration and one prompt-free model observation) and waits for it. A
 //! concurrent pass already holding `automatic-setup.lock` makes this one skip.
@@ -15,8 +15,8 @@ pub fn run(argv: &[String]) -> (String, i32) {
     let Ok(environment) = RouteEnvironment::for_user() else {
         return (String::new(), 1);
     };
-    let environment = cortex_acp::startup::channel_environment(environment);
-    if let Some(pass) = cortex_acp::startup::first_run(&environment) {
+    let environment = crate::startup::channel_environment(environment);
+    if let Some(pass) = crate::startup::first_run(&environment) {
         if pass.join().is_err() {
             return (String::new(), 1);
         }

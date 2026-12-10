@@ -251,7 +251,7 @@ impl Fixture {
                 .contains(&s["phase"].as_str().unwrap_or(""))
         })
     }
-    /// The launcher's shebang line, e.g. `#!/abs/cortex-acp --native-codex-runtime`.
+    /// The launcher's shebang line, e.g. `#!/abs/cortex-owner-tools --native-codex-runtime`.
     pub fn launcher_header(&self) -> String {
         let launchers = files(&self.0, "codex-acp-runtime");
         assert_eq!(launchers.len(), 1, "exactly one Codex launcher");

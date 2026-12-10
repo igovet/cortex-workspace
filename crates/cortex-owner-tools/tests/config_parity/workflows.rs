@@ -398,7 +398,7 @@ pub fn native_limits(fixture: &mut Fixture, report: &mut Report) {
         let text = String::from_utf8_lossy(&out);
         if code != Some(1)
             || !text.contains("\"code\": \"config_api_unavailable\"")
-            || !text.contains("Rust cortex-acp entry")
+            || !text.contains("native owner tools")
         {
             report
                 .failures

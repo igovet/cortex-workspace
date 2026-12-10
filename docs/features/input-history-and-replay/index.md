@@ -162,8 +162,7 @@ was sent.
 
 None of these adapters advertises direct audio input: an omitted `audio`
 flag defaults to `false` in [ACP v1](https://agentclientprotocol.com/protocol/v1/initialization#prompt-capabilities).
-This is separate from Cortex's incoming ACP agent, which explicitly advertises
-`audio: false`. Workspace keeps recognition on-device: the composer shows
+Workspace keeps recognition on-device: the composer shows
 editable text before anything is sent, and the microphone audio stays on the
 machine.
 

@@ -4,7 +4,7 @@
 //! exactly what it would remove. Real deletion needs a specific `--remove-*` flag
 //! AND `--i-confirm-removal`. User-scope cleanup preserves the channel's live
 //! project store tree. `--project PATH` can remove a legacy project-local store.
-//! Relocated stores use the fenced `cortex-acp project-stores` owner commands.
+//! Relocated stores use the fenced `cortex-owner-tools project-stores` owner commands.
 //!
 //! `clone-dev-settings` copies only non-secret settings files into the Dev channel
 //! config directory. It never reads or copies account or state files, drops every
@@ -12,7 +12,7 @@
 //! field, keeps only native-account connections (references retained as metadata,
 //! authorization required again), disables MCP servers for review, and refuses
 //! symlinks and any overlap between source, target and the production paths.
-use crate::client_recipes::render;
+use crate::pretty_json::render;
 use crate::config::{owner_roots, Environment};
 use crate::py::{self, Py};
 use regex::Regex;
@@ -92,12 +92,12 @@ fn legacy_project_store(project: &Path, environment: &Environment) -> Result<Pat
     let logical = key.root().to_owned();
     let selected = key.resolve_existing().map_err(|e| {
         format!(
-            "store location cannot be verified ({}). Run cortex-acp project-stores list.",
+            "store location cannot be verified ({}). Run cortex-owner-tools project-stores list.",
             e.code()
         )
     })?;
     if selected.directory() != legacy {
-        return Err("use cortex-acp project-stores list and delete STORE_ID --confirm for a relocated store".into());
+        return Err("use cortex-owner-tools project-stores list and delete STORE_ID --confirm for a relocated store".into());
     }
     if logical != project {
         return Err("use the logical project root instead of a linked worktree".into());

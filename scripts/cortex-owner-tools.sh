@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build (if needed) and run the Rust cortex-owner-tools tool: ACP smoke, paid probes, client recipes, owner setup commands, settings API and maintenance.
+# Build (if needed) and run the Rust cortex-owner-tools tool: owner setup commands, settings API, store administration and maintenance.
 # Usage: scripts/cortex-owner-tools.sh <command> [args...]
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)

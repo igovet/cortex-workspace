@@ -1,55 +1,19 @@
-# Native incoming ACP
+# Native runtime
 
-The `cortex-acp` binary in `crates/cortex-acp` is the Rust ACP-v1 NDJSON stdio
-ingress over the window-independent native service host. It is the only Cortex
-agent entry for Zed registration. The former Python entry (`src/cortex_acp.py`) and its
-runtime were removed on 2026-11-16; there is no Python opt-out, no Python
-fallback and no interpreter requirement. Sections below that mention behavior
-"carried from the former implementation" describe how the Rust runtime
-preserves a contract that used to be implemented in Python; they are not claims
-of a live comparison, and the Python oracle can no longer be re-run. Live Zed
-qualification of the Rust entry was not run, and the differences listed under
-[known limits](#known-limits) remain.
+Contracts of the native Rust runtime that `workspace-service` hosts for the
+Cortex Workspace: the owner tools' Settings API and automatic setup, access
+authority, context rollover, the native document, source, project and command
+tools, coordinator questions, routing consent, the brokered command namespace,
+the external MCP boundary, conversation order and attachment retention. The
+runtime talks to the engines (`claude-agent-acp`, `codex-acp`, OpenCode) over
+outgoing ACP; Cortex itself is not an ACP agent and offers no ACP entry for an
+editor to launch. Live behavior is qualified through the Workspace procedures in
+[verification](verification.md).
 
-## Default launch
+## Settings and automatic setup
 
-Build the binaries from this checkout. The entry is this checkout's
-`target/debug/cortex-acp`, which this command produces:
-
-```sh
-timeout 180 cargo build --locked --offline -p cortex-acp
-# Owner tools: Settings API, automatic setup and the no-paid smoke for this launch (same target dir).
-timeout 180 cargo build --locked --offline -p cortex-owner-tools
-# Preview only; no editor settings are read or written:
-scripts/cortex-owner-tools.sh print-client-recipes
-# No-paid protocol smoke in disposable HOME/XDG and project roots:
-timeout 90 scripts/cortex-owner-tools.sh acp-smoke
-timeout 90 scripts/cortex-owner-tools.sh acp-smoke --rust-binary "$PWD/target/debug/cortex-acp"
-```
-
-The binary's channel is compiled in; an environment variable cannot turn a Dev
-binary into Release. Keep its original public runtime payload available.
-The helpers set `CORTEX_ACP_RUNTIME_ROOT` to their checkout/payload root;
-a manual relocated launch must set that variable explicitly. Startup requires
-no interpreter.
-
-### Zed
-
-`scripts/cortex-owner-tools.sh print-client-recipes` emits the Zed entry: the
-command `<checkout>/target/debug/cortex-acp` with no arguments and only the
-public runtime-root variable in `env`. `--rust-binary /absolute/path/to/cortex-acp`
-names another binary. Preview does not execute or require the binary; it prints a
-note when the binary is not an executable file, and `--apply` refuses such an
-entry. Writing still requires an explicit `--settings` path,
-`--apply --i-consent-to-write`, and `--replace` when changing an existing entry.
-`--python` and `--python3` are refused because the Python entry was removed.
-Use only a throwaway Zed profile for qualification; never edit the owner's stable
-settings to test this route. See [Zed setup](../features/zed-agent/index.md).
-
-### Settings and automatic setup under the Rust launch
-
-Build the adjacent agent and tools binaries for the same compiled channel.
-Settings, automatic setup and the agent share a host-channel resolver: dev
+Build the owner tools for the same compiled channel as the service.
+Settings, automatic setup and the service share a host-channel resolver: dev
 appends `cortex-workspace-dev` to raw XDG config roots and
 `cortex-workspace-dev/state` to raw XDG state roots, and uses `.cortex-dev`
 for project configuration. Release retains ordinary XDG roots and `.cortex`.
@@ -59,9 +23,9 @@ HOME/native-account references and explicit `CORTEX_ROUTING` are unchanged.
 displayed binding follows the actual writer; unavailable metadata refuses before
 the operation. No existing files are moved.
 
-The channel regression uses the actual setup, Settings and ACP binaries with
-isolated roots and engine following/updating disabled. Build both binaries before
-`cargo test --locked --offline -p cortex-owner-tools --test channel_settings`.
+The channel regression uses the actual setup and Settings entrypoints with
+isolated roots and engine following/updating disabled
+(`cargo test --locked --offline -p cortex-owner-tools --test channel_settings`).
 
 Each Settings request goes to `cortex-owner-tools config` (stdin/stdout JSON
 protocol; `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `CORTEX_ROUTING`,
@@ -114,8 +78,9 @@ An `onboard_connection` whose engine the native catalogue verifier does not admi
 keeps the connection and reports `catalog_status: catalog_failed`
 (`native_catalog_unavailable` in its first-run status), like the Rust first-run pass.
 `cortex-owner-tools setup` runs, with the full launch environment,
-cortex-acp's own native first-run pass (`cortex_acp::startup::first_run`), waiting
-for it; a concurrent pass makes it skip. Its owner root is cortex-acp's own, so a
+the owner tools' own native first-run pass (`startup::first_run` in
+`crates/cortex-owner-tools`), waiting
+for it; a concurrent pass makes it skip. Its owner root is the owner tools' own, so a
 dev-channel build uses its channel subdirectory while `config` uses
 `XDG_CONFIG_HOME/cortex`.
 
@@ -145,609 +110,12 @@ write opens a format-11 store without migrating it.
 `cortex-owner-tools task-timings` is the one read-only store reader. It opens the
 store only through cortex-core's non-initializing live read-only mode, so a
 format-11 store refuses (`legacy_storage_migration_required`) instead of being
-migrated. Incoming ACP upgrades a format-11 store only on its writable
-initializing open (`session/new`, or `session/load` of an exact session carrying a
-persisted Rust-session marker), with a verified private backup and validation
-before commit; the reader does not upgrade, and loading an old or unknown session
-does not either. The project itself opens, but continuing Python-era tasks or
-sessions through incoming ACP is intentionally not supported (a product
-decision): such a session is refused with reason `legacy_session_read_only` and a
-message telling the owner to open a new chat and create a new task. Native session execution currently selects native-account
+migrated. The Workspace service upgrades a format-11 store only on its writable initializing
+open, with a verified private backup and validation before commit; the reader does
+not upgrade. Continuing Python-era tasks or sessions is intentionally not supported
+(a product decision). Native session execution currently selects native-account
 routes only; API-key catalogue/efforts visibility is not execution support.
 
-### What the smoke check proves
-
-`scripts/cortex-owner-tools.sh acp-smoke` checks initialize, new session,
-status/no task, missing-route refusal and clean EOF exit against the selected
-binary. Reports name the selected argv. It replies to a missing route with
-`-32001 / orchestration_unavailable` and `data.reason`
-`no_configuration_revision`. With `--fixture-connection`, a fake API-key
-connection is seeded; the fixture is asserted to be not routable (native session
-routes require native-account auth) and refuses with the same reason. This is a
-recorded limitation, not a successful native model-selection test. The harness
-has no JSON-schema validator, so its `schema:*` conformance check is reported as
-`skip`, never as a pass. Dev fixture and task counts use the compiled channel's
-isolated roots. No real engines, account files, client GUI or installed package
-are exercised.
-
-## Supported native surface
-
-- Initialize (protocol 1, no authentication methods); `authenticate` refuses as
-  unsupported. Integer requested protocol versions
-  negotiate protocol 1, including negative/unknown integers; non-integers refuse.
-- New native sessions; exact retained native-session load with paged public
-  message/tool-activity replay. Format-12 sessions created by the former Python runtime also load through
-  a separate read-only facade, including message identities and attachment descriptors,
-  and reply with the stored options (the task's latest live configuration revision,
-  its language override and access mode; no inherited default for a task-less one).
-  Load never replays a prompt, adopts a legacy task or starts a scheduler.
-- Initial text, image, embedded-resource and resource-link admission through the native draft/Start transaction,
-  coordinator/worker driver, independent review and contained verification.
-  Parent end-turn messages do not certify task completion.
-- Follow-up prompts to an admitted task with the same attachment kinds (see
-  [follow-up attachments](#follow-up-attachments)).
-- Busy-session answers: a message typed while a turn runs answers its open question (see [busy sessions](#busy-sessions)).
-- Public streaming updates, persisted synthesis, cancellation as native Pause,
-  process settlement and durable text-only steering through
-  `cortex_queued_message`. A message ID reuses its retained control receipt;
-  changed payloads conflict.
-- One-shot engine permission requests with correlated responses. Core checks
-  live channel/session authority both before and after the owner decision;
-  unoffered approvals or replies after cancellation fail closed. Human responses
-  have no 30-second transport deadline: correlation remains until response,
-  card retirement, session cancellation or connection shutdown. Manual standing grants
-  refuse; Auto may use an actually offered standing allow as described below.
-- Native worker question cards and single/batch typed answers through
-  `cortex_question_answer`; batches require every answer in one atomic submission.
-  Question-card responses use the same non-expiring correlation lifecycle.
-  Exact command stops through `cortex_stop_command`.
-- Language and Development/Guarded/Auto access configuration, plus models/effort
-  when the native configured route provider can truthfully offer them. Fresh native
-  sessions start Development; missing or legacy access authority remains Guarded.
-- Owner-configured stdio MCP attachment through the native host. The registry uses
-  the same owner-only `$XDG_CONFIG_HOME/cortex/mcp-servers.json` source and explicit
-  tool/path/network, role and engine filters as the retained runtime. Read-only
-  workers receive only `read_only_tools`; writers receive `allowed_tools`;
-  coordinators receive their read-only lookup subset and consultants receive none.
-  Engines receive secret-free relay entries, never registry commands or environments.
-- `/cortex-status`, `/cortex-setup` and validated `/cortex-model`, `/cortex-effort`,
-  `/cortex-language` without dispatching an engine, recognized and answered with the
-  documented text (see [local commands](#provider-model-and-thought-level-picker)).
-- The task commands, advertised as one complete ordered list (see
-  [task commands](#task-commands)).
-
-### Task commands
-
-Recognition, usage errors, replies and the recorded transcript are fixed. The typed command is recorded first, except `/cortex-kill`,
-which is control input; `/cortex-new-task` usage is sent without being recorded.
-Reply text for these commands is English.
-
-- `/cortex-kill <command-ref> <reason>`: the command reference is the first
-  whitespace-delimited token and the reason is the remainder, with refusals (`command_stop_invalid_ref`, `command_stop_invalid_reason`,
-  `command_stop_no_task`). With a bound task it uses the native owner command-stop
-  control; a native refusal reports its own code as `Command stop refused:`. It is handled even while a turn runs.
-- `/cortex-stop` and `/cortex-finish`: no-task replies and `/cortex-finish`
-  usage are fixed. With a bound task, stop pauses the task and revokes its channels, finish
-  closes it uncertified. While a turn runs, either command first interrupts it,
-  waits up to 30 seconds for it to release, then runs.
-- `/cortex-answer <n> <text>`: fixed usage, no-open-question and unknown-number
-  replies; a valid answer is delivered to that open question and the turn is
-  followed.
-- `/cortex-clear`: grammar `N`, `Nd`, `days N`, `[before] YYYY-MM-DD`,
-  `force`, `confirm`, with its cutoff format and dry-run selection: tasks and task-less
-  sessions of this project older than the cutoff, keeping the invoking session and
-  task, this connection's other sessions and their tasks, and live work unless
-  `force`. A confirmed request that deletes nothing replies with that result; one that
-  would delete refuses without a write (this host does not delete stores yet). While
-  a turn runs it refuses with the idle-session error.
-- `/cortex-new-task <text>`: a missing route refuses with the orchestration-unavailable envelope before
-  anything is created. Otherwise the task is bound to a separate internal session;
-  its coordinator text streams under the command's message id, followed by a
-  `Started a new, separate task (...)` line. The invoking session keeps its existing
-  binding (or stays task-less). The internal session persists the invoking client's
-  access mode and language before admission; route selection still uses the saved
-  default. `session/cancel` cancels only the task executing that prompt, never an
-  unrelated task bound to the invoking session. Idle cancellation has no task
-  effect; `/cortex-stop` and `/cortex-finish` remain explicit bound-task controls.
-- An ordinary prompt and `/cortex-new-task` read the task state before each
-  page of public history. After observing a terminal state, they wait for
-  settlement and send any remaining updates in sequence. An empty page after
-  settlement ends the turn. The command keeps its own message ID.
-- `/harvest`, `/harvest-refresh` and `/skill-management <request>`: fixed goal
-  and instruction text (English or Russian from the session language), run as an
-  ordinary prompt; `/skill-management` without a request replies with its usage.
-
-### Busy sessions
-
-A prompt sent while a turn of the same session runs follows these rules:
-
-- `/cortex-kill` runs as control input; `/cortex-stop` and `/cortex-finish` interrupt
-  the turn first; `/cortex-clear` refuses with the idle-session error.
-- Plain text with exactly one open worker question answers it: the typed text is
-  recorded in the session transcript, a number naming an offered option selects that
-  option (`2` selects the second), other text is the answer itself, and the prompt
-  ends with `end_turn` while the running turn continues. The question's open card is
-  retired; a later selection on it is ignored.
-- Plain text with several open questions refuses with `Multiple questions are
-  open; use /cortex-answer <question-number> <answer text>.`; `/cortex-answer <n> <text>`
-  answers question `n`, and a malformed or out-of-range number refuses with
-  `Use /cortex-answer <question-number> <answer text>.`
-- A coordinator question is not answered by typed text: it is answered through
-  its question card. For it, and for every other command, the prompt refuses with
-  `A prompt is already in flight for this session.`
-- A member of a question batch cannot be answered alone: Rust refuses with
-  `question_batch_requires_complete_answer`. Answer
-  a batch with one complete `cortex_question_answer` submission.
-
-The Rust entry runs no background continuation in the transport (a late card
-answer or queued-message drain): such a prompt is admitted at once as follow-up
-input to the task.
-
-### Follow-up attachments
-
-A follow-up prompt to an admitted task is captured like a first prompt (same
-validation, per-block and per-prompt 10 MiB caps and image refusals). Its
-attachments become the task's next source revision in the same transaction as
-the steering event and the user transcript row, which lists their descriptors (`[attachment: <name> (<availability>) source_ref=<ref>]`). Each
-engine session receives every stored attachment body once, in revision order (see
-[engine-facing attachment blocks](#engine-facing-attachment-blocks)), so their total across
-revisions is also capped at 10 MiB: a follow-up that
-would exceed it refuses with `task_attachment_total_exceeds_10mib_cap` and records
-nothing. Queued messages
-(`cortex_queued_message`) remain text-only.
-
-The internal owner-control request includes the capture fingerprint before replay,
-admission and settlement. Retrying the same request identity and capture returns
-its settled receipt without another source revision, transcript row or steering
-event. Changed capture bytes or metadata (including removing the capture) refuse
-with `payload_conflict`; an admitted but unfinished control remains
-`native_control_outcome_unknown`. This is internal control retry safety, not
-cross-session deduplication: ordinary ACP prompts still receive fresh request IDs.
-
-The facade owns no separate scheduler: it composes the same
-`workspace-service::native_runtime`/NativeHost used by Desktop. It acquires Core's
-project/channel owner fences before writable initialization. If another
-participating service owns the project, session creation refuses with
-`scheduler_owner_busy`; connecting to that daemon is not implemented.
-Several `cortex-acp` processes (one per agent) may share a project: a
-process hands the scheduler lease over once it has been idle for a second with
-no unfinished task, and retakes it on its next write. A new process waits up to
-five seconds for such a release; a process that cannot retake the lease refuses
-with `scheduler_owner_busy`, and one that finds an unfinished task it never
-recovered refuses with `scheduler_recovery_required`. Two schedulers never
-drive one task, and a process with an unfinished (running, waiting or paused)
-task keeps the lease. Concurrent active tasks in separate processes are not
-supported.
-A canonical project with unadopted Python-era tasks opens for writing through the
-shared fenced recovery/adoption (see
-[format-migration.md](format-migration.md#opening-python-era-projects-through-incoming-acp)),
-unless a busy owner or a linked-worktree `cwd` refuses it.
-Workspace's [separate worktrees](../cortex-workspace/local-task-execution.md#separate-worktrees)
-are provisioned by the desktop service. They do not authorize an external ACP
-client to use a linked checkout as its incoming `cwd`.
-Opening the project is separate from continuing its old work: loaded legacy
-sessions remain display-only and reject prompts/configuration with
-`legacy_session_read_only` (see
-[native recovery](../cortex-workspace/local-task-execution.md#legacy-task-adoption)
-for the Workspace-service adoption path).
-A completed task requires a new session. EOF/SIGTERM settles owned native
-processes before releasing the owner.
-
-The service-only `_cortex/workspace` and `_cortex/workspace_control` routes are
-not activated by an external ACP session, just as with standalone legacy ingress.
-They retain explicit workspace-not-activated/project-inactive refusals; no
-incompatible replacement envelope is invented under those method names.
-
-## Startup gates and model-efforts mode
-
-Ordinary Rust stdio startup now reads `pinned-dependencies.json` before
-configuration or protocol output. Portable-contract mismatches exit 1 with stderr findings and repair text;
-stdout stays empty. No interpreter floor exists or is enforced. Manifest schema and portable-contract validation
-remain fail-closed in Rust. The default manifest root is the build
-checkout; an operator relocating this binary must set
-`CORTEX_ACP_RUNTIME_ROOT` to the exact public payload root. That variable is
-host configuration, never an ACP/model argument. Missing or invalid manifests
-refuse; JSON parser/OS diagnostic details are native.
-No install, engine launch or network access occurs in this gate.
-
-First-run startup seeds absent `routing.json`, `defaults.json` and
-`mcp-servers.json` from the bundled public preset, under the compiled channel's
-user configuration root. The root is prepared as follows: missing ancestors are created 0755 (before umask)
-and left alone, the root itself is created or repaired to 0700 (an existing 0755
-root included) and must then be owner-only and owned by the current user, a
-symlink or non-directory component or a project marker in an ancestor other
-than `$HOME` refuses, and `.gitignore` must contain exactly `*`. Core's
-private-file checks and the shared `connections.lock` fence protect publication;
-startup waits for that lock without a bound. Complete fsynced
-temporary files are linked without replacing racing owner files. Existing bytes, malformed
-files and symlinks are not overwritten. Failure is nonfatal and reported on
-stderr. Startup does not rewrite an owner's settings.
-
-Startup also creates an absent format-2 `routing-profiles.json` when the working
-routing/defaults/MCP policies match the bundled preset. It reuses the shared native
-profile capture generator, including existing connection concurrency limits and
-revisions of the exact backing-file bytes. Creation holds the same owner lock and
-uses private no-replacement publication. Custom working settings, an existing
-profile registry (including malformed data) or a symlink are never replaced.
-The generator is pure: it does not install, register, observe or launch engines.
-
-Approved-adapter following is implemented in
-`crates/cortex-acp/src/adapters.rs`. Unless `CORTEX_ENGINE_FOLLOW` is off, an
-existing `codex-acp`/`claude-agent-acp` connection whose recorded launch command
-resolves to a declared package bin advances to the newest exactly registered
-adapter. Discovery: a packaged
-`cortex-workspace[-dev]/runtime` payload's channel-local `engines` bundle is
-preferred when its bundled `node/bin/node` is executable, its declared package
-bin is qualified and it passes the install verification checks
-(nearest `package.json`, canonical paths outside `~/.local/share/app.codeg` and
-`~/.config/app.codeg`, executable node and, for codex, the hoisted
-`@openai/codex` package and vendored platform binary, declared-bin entry).
-Otherwise Cortex's owned root (`$XDG_DATA_HOME/cortex/engines`) is used. A
-qualified version wins over a newer unqualified one; an older version is never
-selected. An equal version moves only onto a different bundled launch, and only
-`launch_command` and `approved_fingerprint` change. No adapter is executed. Planning reads happen first; the commit then repairs the owner root as
-above, waits for the shared `connections.lock` without a bound, refuses if the registry bytes changed, writes the exact
-pre-change bytes to private `connections.adapter-backup.json`, then atomically
-replaces `connections.json` in its canonical sorted compact form.
-An unsafe backup target, a concurrent change or any other failure leaves the
-registry unchanged, prints `cortex: approved adapter selection deferred` and is
-not retried. Each commit prints a `cortex: approved adapter <engine>
-<old> -> <new>` line, in the connections' file order.
-
-Startup reads the registry with a reader that is deliberately compatible with
-registries written by the former Python runtime (`crates/cortex-acp/src/registry.rs`
-over the lenient JSON reader `pyjson.rs`). It accepts `schema_version` values equal
-to 1 (`1`, `true`, `1.0`), duplicate keys (last value at the first position),
-keyring identifiers with one trailing newline, legacy records without
-`max_concurrent_sessions` or `owned`, and any JSON in the opaque
-`override_history`, including floats, `NaN`/`Infinity` and integers beyond 64 bits.
-Those values are rewritten with the former runtime's exact number spelling and
-sorted compact keys. Integers over a 4300-digit conversion limit and extreme
-nesting still refuse. A lone UTF-16 surrogate can be read but not re-encoded:
-such a registry is never rewritten, and the write fails.
-
-The background first-run pass is implemented in
-`crates/cortex-acp/src/automatic.rs`. Unless `CORTEX_ENGINE_UPDATE` is off,
-startup detaches one thread that ends with the process. It takes the private non-blocking
-`automatic-setup.lock`; a busy or unsafe lock skips the whole pass. It reseeds
-absent presets and then handles `codex-acp` and `claude-agent-acp` in order,
-writing allowlisted `first-run-<engine>.json` phases (`downloading`,
-`connecting`, `refreshing_models`, then `ready`, `download_failed`,
-`login_required`, `opted_out`, `catalog_failed` with a fixed reason code, or
-`setup_failed`):
-
-- Pinned install: only the qualified `pinned_package_version` from
-  `pinned-dependencies.json`, never npm latest, and nothing when a verified
-  bundle already has that version. npm comes from beside the resolved node, else
-  `PATH`. It runs under the per-engine `.lock` with stdin closed, output
-  discarded and a 600-second bound, in `.tmp-<version>` staging (the Claude
-  `0.87.0` SDK override included). The staged package must declare the pinned
-  version and a real bin before the rename to `<version>`. Pruning keeps the two
-  newest and every qualified version; a qualified install is followed
-  immediately. An existing install is a no-op. A failed or offline npm keeps the
-  current version and leaves its staging for the next pass's cleanup.
-- Registration: only when no connection of that engine exists, the owner has not
-  opted out (`auto_connect_disabled`) and the native login marker
-  (`~/.codex/auth.json`, `~/.claude/.credentials.json`) exists. All three checks
-  repeat under `connections.lock`, which is awaited without a bound. The existing connection is the first of that
-  engine in file order. The record is a referenced native-account record
-  (`<engine> (discovered)`, unowned native directory, marker-derived state,
-  ISO timestamps that omit a zero microsecond). The registry is rewritten in its
-  canonical form; an unencodable registry fails that engine with `setup_failed`.
-- Observation: a new connection, or an existing one without a genuine cached
-  catalogue, is observed once through the shared native prompt-free producer
-  (`native_routes::observe_first_run_catalog`, 20 seconds, no model prompt).
-  Cached entries use the shared catalogue evidence/field validator and a
-  recomputed route fingerprint; invalid cache data records `setup_failed`, never
-  `ready`, without launching the engine or replacing the cache.
-  Publication rechecks the unchanged observed record under
-  `connections.lock` (30-second wait) and retains that lock until immutable
-  publication finishes. Concurrent cooperative Settings changes/removal serialize
-  with publication; a changed or removed record refuses without replay.
-  A launch shape the native verifier does not admit is not launched: it records
-  `catalog_failed` with `native_catalog_unavailable` and prints `cortex: native
-  first-run catalog observation unavailable`. This is an explicit unavailable
-  observation, not successful qualification; it publishes no catalogue. There is
-  no fallback, including for unqualified Codex package/binary/patch shapes,
-  unverified Claude packages, OS-keyring references, or unsafe native roots. These
-  shapes remain unavailable. Owner-selected engine executables can themselves
-  depend on an interpreter; this does not make an arbitrary configured engine
-  interpreter-free. The producer admits a Codex adapter package whose
-  `@openai/codex` dependency (or, on Linux x86_64, vendored binary) cannot be
-  resolved: such an unverified launch is launched directly, without private
-  artifacts or `CODEX_PATH`/`NO_BROWSER`. Native taskless
-sessions inherit valid `en`/`ru` user defaults; absent/invalid language falls back
-to `auto`, and a retained session choice wins. A pre-task language choice
-(configuration option or `/cortex-language`) is also persisted as the user-wide
-default: `defaults.json` is rewritten under `connections.lock` in
-sorted compact form with its normalized ceiling, after the same registry
-validation. The read happens inside the lock. Preserved integers
-outside the exact native range refuse and change nothing. Task-bound language
-changes stay task settings. The setting controls coordinator-authored prose
-in the coordinator feed and can localize runtime status and consent text.
-Reports, sprint deliverables, plans and worker or consultant communication
-are English regardless of the setting. Incoming ACP clients
-use the same language rules as Workspace. Clearly mismatched streamed
-coordinator prose is withheld. The runtime then sends one correction prompt to
-the same coordinator session, and the restatement in the selected language is
-what appears live and in `session/load` replay. No notice is shown. Prose that
-cannot be corrected is shown as written rather than dropped (see
-[steering and questions](../features/steering-and-questions/index.md)). The automatic setting detects the
-language of the initial task message. Source quotations and requested project
-artifact languages are preserved.
-
-A pre-task coordinator `model` or `thought_level` choice (configuration option or
-`/cortex-model`, `/cortex-effort`) is persisted as follows: the portable `coordinator` default is dropped and
-`route_id`, `route_connection_id`, `route_model` and `parameters` are written. A
-model change resets `parameters` (and the session effort) to empty, and the new
-route is resolved and validated with empty dependent parameters, so a saved
-effort the new model does not support is dropped instead of refused. An effort
-change keeps the current route and its parameters with the new `thought_level`.
-Re-sending the current model is not a write when a saved `route_id` (or a
-portable coordinator) exists, without one, it is written. Later sessions inherit the saved route.
-
-### Provider, model and thought-level picker
-
-The route options are built in
-`workspace-service/src/native_routes/presentation.rs` over
-the enabled, non-denied, launchable owner routes in registry and snapshot order:
-
-- Zed and other clients get `provider`, `model`, `thought_level`, `language`,
-  `access_mode`, in that order. Provider values are connection ids labelled
-  `<engine short name> · <account>` (or the engine alone), disambiguated with an
-  id suffix on collision; model values are the chosen provider's model ids, named
-  from the observed catalogue (`default` aliases and unnamed versioned ids get a
-  derived name), described by the engine short name.
-- `thought_level` lists the selected route's observed efforts in strength
-  order without `default`, current the saved effort when offered, else the first.
-- `_meta._cortex.state` and the description suffix are: `default` for an
-  inherited saved route (falling back to its saved connection/model when the route
-  id changed), `pending_next_use` after a pre-task choice in this session,
-  `default_unavailable`/`selection_unavailable` with a substitute when the saved
-  route is gone, and a portable-coordinator resolution diagnostic. A session first
-  seen by `session/load` has no inherited default.
-- Selecting `provider` keeps the model name when the new account offers it,
-  otherwise its first model; provider/model reset the effort and an effort keeps
-  the route. The choice is an exact route id, so it binds across accounts even
-  when the default is unresolvable. A portable-coordinator refusal carries
-  `{code, remediation}` data; other refusals are followed by the unchanged options.
-
-Claude provider labels are best effort: `claude auth status` has one five-second
-deadline covering execution, stdout collection and cleanup, with a 1 MiB output
-cap. The dedicated process group is killed even if its parent has exited; a
-descendant retaining stdout cannot delay the reply beyond the lookup deadline.
-Timeouts, invalid/oversized output and nonzero exits omit the account identity.
-The no-paid `test_account_status_deadline_bounds_session_creation` regression
-uses disposable executables to cover these failures, successful labels and group
-cleanup through the real Rust `session/new` boundary.
-
-After `session/new`, Rust refreshes each registered connection once without a
-prompt through the shared native producer and sends the options again for every
-published observation. The refresh is not
-awaited at EOF and ends with the process.
-
-Local commands are recognized from one text block whose trimmed
-text is a trigger alone or followed by whitespace. Status lists every option with
-its description, the connection summary and a truthful Rust execution line (no
-engine jail); setup returns state-aware guidance; `/cortex-model` resolves
-an exact route id, one label or one model id across accounts; `/cortex-effort`
-and `/cortex-language` validate and reply with fixed wording. Task-bound replies
-use the session's effective language (English or Russian); unbound sessions keep
-English, and command syntax, output keys, config IDs and diagnostic codes are
-not translated. Typed commands and
-replies are recorded for replay with stable message ids. Other text, including
-unknown `/cortex-*` names, is an ordinary prompt.
-
-Ownership is a safety invariant: a writable open of a project with unadopted
-legacy tasks goes through the shared fenced recovery, never an unfenced path, and
-a busy owner refuses with `scheduler_owner_busy`.
-
-Focused no-paid checks (build the binary first):
-
-```sh
-timeout 180 cargo test --locked --offline -p cortex-acp
-timeout 180 cargo fmt --all --check
-```
-
-The Rust unit and binary tests exercise startup findings, selector values,
-private absent-only seeding and efforts-mode ordering. The binary probe in
-`crates/cortex-acp/tests/acp_binary_schema.rs` validates every frame against the
-ACP schema. The remaining coverage is in `startup.rs` (no-account startup
-boundary), `incoming.rs` (scripted external ACP clients and real no-paid
-engine/relay child processes), `codex_runtime.rs` and `codex_task_trust.rs`.
-Registry-shape behavior (historical `schema_version` spellings, duplicate keys,
-lone surrogates, oversized integers, malformed JSON and a held
-`connections.lock`) and protocol-envelope refusals (parameter validation order,
-unknown-session/cwd/method messages, `-32600` before initialize, the `-32001
-orchestration_unavailable` envelope with `data.reason`
-`no_configuration_revision` for a missing route) are asserted in these Rust
-tests. A refused prompt records its text row, and an image that fails capture
-refuses with `-32602` and `data.reason` before any row, task or source exists.
-HOME/XDG/project roots are disposable and separate; fake engine launch
-sentinels must stay absent. These checks do not qualify paid engines, installed
-Zed clients or packaging. The earlier differential oracle against the
-Python entry can no longer be run; its recorded outcomes survive only as the
-frozen golden files described above.
-
-## Known limits
-
-Audio, attachment-bearing queued messages, unconfigured client-supplied stdio
-MCP servers and confirmed `/cortex-clear`
-deletion are not implemented. Native attachments remain unavailable on the
-native host (a documented limit). The native routing implementation below is
-tested against retained consent cases, but is not an installed-client gate.
-Unsupported content refuses before task admission. Image and embedded-context
-capabilities describe initial prompt admission, not full legacy attachment or
-engine-capability coverage. A schema-valid exchange is not proof of smoke
-capability, rendered client behavior, live accounts or release readiness.
-
-The Rust runtime records best-effort [token usage](../features/token-and-plan-usage/index.md)
-for dispatched task-bound engine prompts. Workspace spend uses reported counts;
-an omitted, invalid or lost final report is unknown, not zero.
-
-### Launch status
-
-The Rust entry is the only launch. The items under **Accepted fail-closed
-limits** refuse explicitly. The items under **Known differences** are open to
-accept or port.
-
-#### Live qualification
-
-- Not run: live Zed qualification (a throwaway Zed profile written by
-  `print-client-recipes`), and the installed
-  package/real-input gate for this entry. The Cortex Workspace desktop app does
-  not launch this binary, so its live results do not qualify this entry.
-
-Resolved (each has a no-paid Rust regression test): malformed, oversized and
-unterminated client lines and duplicate request ids; the lone-surrogate registry
-in the default-profile seed; NFKC label normalization; the per-session refresh's
-`.refresh.lock`; question and
-permission responses that arrive after 30 seconds; client `mcpServers` entries
-no engine is handed, including an HTTP server an ACP host injects into every session
-(see External MCP boundary); the exact-hash Codex 2.3.0 install's model
-catalogue; the native Codex launcher (`codex-acp-runtime`) written by
-`cortex-acp` or `cortex-owner-tools setup`/`config`, which names the writing
-binary as its interpreter and which each of those binaries now runs
-(`--native-codex-runtime`), so its Codex App Server starts and lists models.
-
-#### Known differences
-
-- Client-supplied stdio MCP servers: the former Python runtime forwarded a
-  client stdio entry (`command` set) that `mcp-servers.json` does not configure
-  to worker sessions, with the grants the client declared. Rust refuses
-  `session/new` and `session/load` with `external_mcp_server_unconfigured` for
-  such an entry, so a client that sends one cannot open a session. Forwarding
-  them needs a containment and tool-grant policy for unconfigured executables.
-- Every catalogued Cortex tool has a native handler. `read_diagnostics` is no
-  longer catalogued: the former runtime's diagnostics summary has no native
-  implementation. A worker's batched `ask_question` keeps each member's `topic`
-  in its wait record; the desktop decision and the incoming ACP batch question
-  form carry it. `read_report` and `list_reports` return the attachment
-  descriptors of the document's newest source revision as `source_attachments`,
-  as the former runtime did; only captured user input has a source revision, so
-  for an ordinary report or the pipeline the list is empty (captured attachments
-  are read with `list_sources`/`read_source`).
-- A confirmed `/cortex-clear` that would delete something refuses and writes
-  nothing; dry-run previews work.
-- Native-contract differences that are not host limits and still await an
-  explicit owner decision (accept or port), described below: task-bound
-  `_meta._cortex` revision state; first-prompt refusal without a task;
-  command-stop refusal codes; a stopped task resuming through a later message;
-  no queueing behind background continuations; atomic question batches; the
-  10 MiB per-task attachment total; tool-card shape; Codex per-model effort
-  observation; less strict snapshot-envelope deserialization; replayed option
-  updates.
-
-#### Accepted fail-closed limits
-
-- OS keyring: the Rust entry has no OS-keyring access. API-key and keyring
-  catalogue entries are not offered, and OS-keyring efforts refuse.
-  Native-account routes are unaffected.
-- Launches the native producer cannot verify (verifier-dependent Codex installs,
-  unresolvable Claude packages, other platforms): first-run observation records
-  `native_catalog_unavailable` instead of launching them, and the per-session
-  refresh skips them. The exact-hash Codex 2.3.0 install is observed natively;
-  the bundle digest and every patched call site are checked before launch.
-- No engine namespace jail: the former runtime answered non-deletion engine
-  permission requests itself because its user-namespace engine jail bounded
-  them. Rust does not run engines in that jail, so outside the cases listed
-  under Notifications it forwards the request to the client, which asks the
-  user. The jail also mounted the owner's Codex `config.toml` read-only; without
-  it the native Codex launcher passes App Server
-  `-c projects={"<cwd>"={trust_level="trusted"}}` for its own working directory
-  (the project root, which codex-acp already trusts per session thread), so
-  Codex never persists project trust there. The inline-table form is required:
-  Codex keeps quote characters literally in a `-c` key path and splits it at the
-  first `=`, so a quoted path key never matches. Every session launch
-  (coordinator, workers, review, verification, sprint planning; this entry and
-  the desktop service) pins the launcher as `CODEX_PATH` with `NO_BROWSER=1`
-  through `SelectedRoute::session_launch`. The launcher is prepared only when
-  the engine starts, so route selection and presentation write nothing. The
-  session artifact is content-addressed (`codex-acp-runtime-<hash>` beside the
-  catalogue's `codex-acp-runtime`), so another writer never replaces bytes a
-  session is about to execute, and the binary is located like the catalogue's
-  verified install without re-hashing it per launch. A launch that is not
-  install-shaped (a test double) starts unchanged; an install-shaped one whose
-  bundled Codex cannot be located refuses to start. Other engine state files
-  stay writable.
-- Legacy write ownership is fenced (shared recovery/adoption), while
-  linked-worktree ingress and concurrent daemon ownership refuse at their
-  explicit boundaries (for example `scheduler_owner_busy`); nothing falls back
-  silently.
-
-#### Differences in detail
-
-- Startup: Codex packages the native verifier cannot resolve are admitted only
-  through the native catalogue producer. Cached entry fields, evidence and route
-  identity are checked, but snapshot-envelope deserialization remains less strict
-  than the former runtime's. The default-profile seed reads a registry with lone
-  UTF-16 surrogate escapes (it captures only identifiers and limits; the seed's
-  parse replaces them with U+FFFD and never rewrites the registry).
-- Configuration: Rust offers only routes it can launch. Task-bound native
-  sessions show no `_meta._cortex` revision state (native tasks keep no
-  configuration-revision history). Labels are NFKC-normalized before controls,
-  `Cf` characters and stray combining marks are removed, using ICU4X 2.4 data. The
-  per-session refresh holds `<state>/cortex/catalog/<connection>/.refresh.lock`
-  without waiting and skips when another refresh of that connection holds it. Its
-  Codex observation can record per-model efforts and it ends with the process.
-- Sessions: task-bound sessions created by the former Python runtime reload
-  with options read from their latest live revision. Rust also replays its
-  recorded option updates. Supported: a project that contains Python-era tasks
-  opens through the shared fenced recovery/adoption described in
-  [format-migration.md](format-migration.md#opening-python-era-projects-through-incoming-acp),
-  and their terminal results stay readable. Not supported: continuing a
-  Python-era task or session through incoming ACP (refused with
-  `legacy_session_read_only`; the owner opens a new chat and creates a new task).
-  Linked-worktree ingress and concurrent daemon ownership still refuse at their
-  explicit boundaries, not by fallback.
-- Prompts/tools: unconfigured client stdio MCP and the former
-  runtime's `read_diagnostics` summary are not implemented. As in the former runtime,
-  a steering message (including a
-  `cortex_queued_message`) to a working task interrupts nothing: its workers,
-  review and verification keep running, and the coordinator receives the message
-  once at its next boundary; the prompt that carried it then follows the task
-  like any prompt. A worker's open question does not change that; a message to a task whose
-  coordinator waits for the owner, is held in
-  recovery or is paused still restarts its coordinator. A prompt sent while
-  another prompt of the session runs is handled as before (a typed answer to the
-  open question, else busy). Follow-up attachments are retained, but a task's
-  attachments are capped at 10 MiB in total, and a batch member cannot be
-  answered alone from a busy session. Confirmed `/cortex-clear` deletion
-  refuses. A refused first prompt creates no task, so later commands on that
-  session report no task. A stopped task does not resume through a later
-  message, and there is no queueing behind background continuations. Native
-  command-stop refusal codes are the native ones. Client lines are bounded at
-  15 MiB per line, and a malformed, oversized or unterminated line gets an error
-  (with the recovered request id where one can be found) while the connection
-  continues. Every request id is tracked, but only a resent `session/prompt`
-  refuses with `duplicate_request_id`.
-- Outgoing worker turns: a settled ACP `refusal` for an execution worker holds
-  that step. The pinned Codex ACP v1 adapter can carry a safety warning as
-  text before `end_turn`; Cortex recognizes only enrolled standalone notices
-  correlated to the first prompt of the new session. This is a conservative
-  stop, not authenticated provider metadata or evidence of any effect. See
-  [worker refusals](../features/failures-and-cancellation/index.md#when-an-engine-declines-a-worker-turn).
-- Notifications: Rust journeys pin the native contract. Rust shows each engine
-  tool call as `<attempt>:<toolCallId>` titled `<role>: <title>`, created
-  `in_progress` once and updated to `completed`, without inputs, outputs or
-  content. Rust answers claude-agent-acp requests itself with an offered allow
-  option for MCP tools, subagents, native questions and deletions (deletions are
-  titled `Removal blocked pending confirmation: ...` and accept any offered allow
-  kind), but without an engine jail Guarded approves only in-project reads,
-  searches and unprotected edits and forwards other requests (including a web
-  fetch) to the client. Rust answers codex-acp requests the same way; OpenCode requests outside
-  Auto are forwarded unchanged (session id replaced) and accept only an offered `allow_once`/`reject_once`.
-- Qualification: the no-paid binary tests run without a paid engine, so they do
-  not exercise live active-engine cancellation/settlement, permission cards,
-  busy-session answers, follow-up attachments or full execution/review/completion
-  beyond what the fake engine drives. The local Cargo incoming harness runs only
-  fail-closed command-profile assertions on a namespace-restricted host; its
-  positive journeys (including the busy-session task commands and answers,
-  cancel, permission, question and follow-up attachment journeys) require real
-  namespaces: the documented disposable-container route or a host-direct run
-  with `CORTEX_REQUIRE_NAMESPACE_FIXTURES=1`.
-- Deployment: the binary is built separately from this checkout. Product
-  settings sidecars are the Rust `cortex-owner-tools` commands.
 
 ## Access authority and startup
 
@@ -781,7 +149,7 @@ and deletions (Guarded also for reads outside the project) with an `Owner
 decision: ...` card whose answer is recorded with the owner as decider. Read-only channels
 cannot approve a non-read/search native request; Cortex gateway and attached external MCP tools
 still pass because their own channel checks apply. See the
-[permission contract](../../SECURITY.md#current-acp-boundary-106).
+[permission contract](../../SECURITY.md#current-workspace-service-boundary-106).
 
 Both `outside_command` and `outside_write` are available to eligible writing
 workers in the main checkout in all three modes. Guarded and Development ask
@@ -809,14 +177,13 @@ domains; no engine process is sandboxed. Engine mode confirmation alone is
 not filesystem containment, interception of unrequested native actions, or full
 permission-policy parity.
 
-Native session/load replays the exact saved session with message identities and
-cortexReplay sequence metadata, restores access selection, and does not dispatch
-or recover tasks. A subsequent explicit text prompt or queued owner message can
-resume that paused native task: resumption and source admission commit together,
+Loading a saved Workspace session replays its history and restores its access
+selection, and does not dispatch or recover tasks. A queued owner message can
+resume a paused native task: resumption and source admission commit together,
 before a fresh coordinator starts. An acknowledged queued-message retry does not
-resume again or append duplicate steering. Ordinary Desktop prompt controls still
+resume again or append duplicate steering. Ordinary prompt controls still
 require their separate explicit Resume action. Recovery runs once per newly
-opened host when session/new requests startup. A settled planning checkpoint can start a fresh coordinator
+opened host. A settled planning checkpoint can start a fresh coordinator
 with retained user messages, decisions, plan and current nodes, not a replayed
 original prompt. Explicit context limits refuse rather than silently truncate.
 Unknown processes, verification/control effects, outside effects and claimed
@@ -914,14 +281,14 @@ nothing. Escalation injects the runtime-owned read-only consultant dependency
 into the next plan, with recorded report hashes/edition identities and explicit
 unavailable references. The model cannot plan that reserved role itself.
 
-Disposable fake engines/relays and incoming clients exercise compaction
+Disposable fake engines/relays exercise compaction
 redelivery/deduplication, settled coordinator replacement, gap disclosure/refusal,
 verification repair, reconciliation questions/answers, all three replan routes
 and consultant dispatch. Question-card versions bind their own question/wait
 event rather than unrelated engine activity; current channel, epoch and wait
 status still fence late answers. Core tests cover budgets, stale channels/epochs,
 overflow, disclosure formatting, conflicts and completion failures. These do not
-qualify installed Zed, live model recall, token savings or a release.
+qualify an installed package, live model recall, token savings or a release.
 
 ## Native document tools and selectors
 
@@ -964,7 +331,7 @@ runtime publishes generated Markdown directly with a journaled, hash-checked
 installation and records metadata in the store's `reports` and `editions` rows.
 The newest edition appears first with older editions below a `---` separator.
 The native driver publishes
-it at its boundaries, for desktop and incoming ACP tasks alike: before each
+it at its boundaries, for every Workspace task: before each
 coordinator turn and at each step of the task loop
 (`cortex_core::pipeline::sync`, called from `native_runtime.rs`). The first
 edition is "Initial pipeline", the report template filled with the owner's
@@ -1011,7 +378,7 @@ Synthesis and answer submissions report missing and unrecognized verification
 disclosure names together.
 
 An active review that reaches its tool-call budget can continue after a confirmed
-ACP reply if it advanced coverage of required file versions in the same packet.
+reply if it advanced coverage of required file versions in the same packet.
 The next turn can find arguments for the first required unread line in
 `resume_project_read` on
 outstanding file entries returned by `read_capsule` with `review_coverage=true`.
@@ -1054,11 +421,11 @@ started receipt precedes each effect, and a refused confirmation is retained so
 an identical retry does not ask again.
 
 The model, effort and language slash commands use the same validation and
-configuration serialization as ACP selectors and publish config_option_update.
+configuration serialization as the Workspace selectors.
 Unsupported values leave settings unchanged. Status includes the persisted
 selection. Other command-shaped slash input refuses before engine dispatch rather
 than silently becoming an ordinary work request. Completed sessions still require
-a new session: the retained store contract makes a bound ACP task immutable.
+a new session: the retained store contract makes a bound task immutable.
 
 No-paid fake-engine/relay tests cover all seven document/discovery tools, retry
 conflicts, Unicode pages, principal separation and published-result binding.
@@ -1195,7 +562,7 @@ and validate every ordered replacement before changing the file.
 No-paid fake-engine/relay scenarios cover source Unicode/image/question reads,
 channel-local file preconditions, stale/partial reads, edits and creation,
 Git context, access reservations, read-only commands, restricted writes,
-full-output paging, retries/conflicts and timeouts. Existing incoming-client
+full-output paging, retries/conflicts and timeouts. Existing service
 tests retain outside-route consent/refusal coverage. Full check-assessment,
 legacy read qualification, engine containment and installed-client equivalence
 remain unqualified; this is not a full qualification.
@@ -1337,14 +704,14 @@ remain separate from containment. See
 
 ## External MCP boundary
 
-A configured name in incoming `mcpServers` is accepted, but cannot override its
-owner registry command, environment or grants. Entries no engine is
-ever handed are accepted and ignored: an entry without a stdio `command` (an
-`http` or `sse` server an ACP host injects into agents), an entry named `cortex`, `coordinator` or
-`worker`, and a repeated name. Their URLs, headers and environment are neither
-stored nor forwarded. An unconfigured stdio entry still refuses before session
-admission with `external_mcp_server_unconfigured`. An empty client list still
-attaches eligible configured servers.
+Only owner-registered stdio servers are attached; a project or model argument
+cannot add one or override a registry command, environment or grants. Entries no
+engine is ever handed are ignored: an entry without a stdio `command`, an entry
+named `cortex`, `coordinator` or `worker`, and a repeated name. Their URLs,
+headers and environment are neither stored nor forwarded. An unconfigured
+stdio entry refuses before session admission with
+`external_mcp_server_unconfigured`. An empty list still attaches eligible
+configured servers.
 No registry inside the project tree is read. The owner's private per-project registry
 (`cortex/projects/<digest of the logical root>/mcp-servers.json` in the owner's Cortex
 configuration) is merged over the owner-global one: its `servers` replace or add by
@@ -1501,7 +868,7 @@ and the owner's own words, and is recorded exactly so; the runtime's stop questi
 a skill proposal (`optionsOnly`) refuse added words (`option_comment_unavailable`), and
 a permission takes its option alone. A failed admission can leave private,
 unreferenced files; these are not successful input or permission evidence.
-Incoming client lines are bounded at 15 MiB; engine-side native NDJSON
+Engine-side native NDJSON
 frames keep a 16 MiB budget. Inbound buffering is four frames.
 
 ## No-paid checks
@@ -1509,43 +876,17 @@ frames keep a 16 MiB budget. Inbound buffering is four frames.
 Run sequentially from the repository root:
 
 ```sh
-cargo fmt --check -p cortex-acp -p workspace-service -p cortex-core -p cortex-engine
-cargo test --locked --offline -p cortex-acp -p workspace-service -p workspace-protocol -p cortex-core -p cortex-engine
-cargo build --locked --offline -p cortex-acp
+cargo fmt --check -p workspace-service -p cortex-core -p cortex-engine
+cargo test --locked --offline -p workspace-service -p workspace-protocol -p cortex-core -p cortex-engine
+cargo build --locked --offline -p cortex-owner-tools -p workspace-service
 ```
 
-The Rust integration executable is its own fake ACP engine/relay peer; all
+The Rust integration executables are their own fake engine and relay peers; all
 projects and stores are disposable. Where the shell itself has unprivileged
 namespaces (a host-direct run, not a nested sandbox),
-`CORTEX_REQUIRE_NAMESPACE_FIXTURES=1 cargo test --locked --offline -p cortex-acp --test incoming`
-runs its positive journeys instead of skipping them. Add `-- separate-task` to
-run only separate-task Guarded authority (including an executed worker command
-receipt), cancellation with a running parent, ordinary cancel and explicit-stop
-journeys, or `-- steering` for the tool-activity contract and its replay, permission
-request shape and allow/reject mapping, busy-session answers (worker and batch
-questions) and follow-up attachments. The same argument works with the disposable-container Cargo runner in
-[verification](verification.md#native-command-namespace-checks).
-`cargo test --locked --offline -p cortex-acp --test codex_task_trust` runs a
-task through the real `cortex-acp` binary against a fake codex-acp and App
-Server that persist project trust for any thread without the launcher's layer,
-and asserts the fixture owner's Codex `config.toml` stays byte-identical. Plan
-admission preflights verification in the command sandbox, so its worker phase
-runs only with real namespaces (required under
-`CORTEX_REQUIRE_NAMESPACE_FIXTURES=1`); elsewhere it asserts the coordinator
-sessions. The binary startup probe
-(`acp_binary_schema.rs`) validates replies against the ACP schema, checks status
-without a task and verifies no-route prompt refusal without an engine call.
-It checks the advertised initial content capabilities and read-only history of
-sessions created by the former Python runtime, without treating these as a
-complete qualification. Container staging discovers Cargo members and
-checks this crate with the rest of the workspace.
-
-Paid client checks require a separate explicit owner request for the named mode.
-See [verification](verification.md) and [architecture](architecture.md).
-
-Several `cortex-acp` processes on one project share the scheduler lease: a process
-releases it once idle (every task finished) and the next job retakes it, waiting up
-to five seconds for another holder. A live process never releases the lease while a
-task is unfinished, so a process that retakes it and finds an unfinished task adopts
-that task left by a vanished peer and runs recovery before new work. Each streamed
-engine message keeps one message id per turn; a later turn starts a new message.
+`CORTEX_REQUIRE_NAMESPACE_FIXTURES=1` makes the namespace journeys run instead of
+skipping them; the same variable works with the disposable-container Cargo runner in
+[verification](verification.md#native-command-namespace-checks). These are
+disposable protocol tests, not installed-client or hostile-code-isolation
+evidence. Paid checks require a separate explicit owner request for the named
+mode. See [verification](verification.md) and [architecture](architecture.md).

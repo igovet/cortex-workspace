@@ -4,7 +4,7 @@
 //! insertion order, `str()`/`repr()`, truthiness, `==`, and the `str` methods
 //! the readers call (`strip`, `split`, `isalpha`, `len`, slicing).
 //!
-//! The decoder follows `crates/cortex-acp/src/pyjson.rs` (CPython 3.12 `_json`):
+//! The decoder follows `pyjson.rs` (CPython 3.12 `_json`):
 //! `NaN`/`Infinity`, integers of any size (kept as exact decimal text),
 //! duplicate keys (last value at the first position). Known differences: a
 //! lone UTF-16 surrogate escape decodes to U+FFFD here, where Python keeps the
