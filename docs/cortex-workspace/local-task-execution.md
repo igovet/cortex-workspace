@@ -1643,6 +1643,16 @@ Activation adds the exact Workspace helper paths to local Git excludes, without
 editing tracked ignore rules. File projections and app staging exclude them too;
 a commit refuses helper data already staged by another client. Separate-branch integration enumerates changed/untracked user paths and stages them literally, without adding or pathspec-matching ignored helper folders. Failed staging or commit restores the prior index selection; user file contents remain. Git identity/hook problems show recovery guidance instead of raw Git advice. Project-folder tasks still share their visible user changes; this is not authorship attribution.
 
+### A branch held by a separate worktree
+
+Git refuses to check out a branch that a separate worktree has checked out. When Cortex created that worktree, the
+branch is released, not reported as impossible: the `project_git` kind `release_branch` finds the holder from the store's
+worktree records and detaches it at the same commit (`git switch --detach`, no file changes), recording
+`NATIVE_BRANCH_RELEASED` on each task involved. A holder of another task that is still running is released only when it
+is clean with no command open; otherwise the result is `waiting` and nothing changes. A worktree Cortex did not create is
+reported as `foreign_worktree` and left untouched. A released worktree goes back onto its branch the next time it is
+checked, once the branch is free and still at or ahead of the released commit; otherwise it stays detached.
+
 ## Local settings and Git drafts
 
 Machine configuration is reread after activation and on machine-fact refreshes, including background first-run setup. Dirty settings retain their original revision token even if a newer read arrives. A structured revision conflict keeps the draft and exposes Review changes and explicit Reapply mine against the refreshed revision. Unknown save outcomes remain unknown and are never automatically retried. A refused defaults update does not write Workspace-only mode/checkout values.

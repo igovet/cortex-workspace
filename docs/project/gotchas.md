@@ -733,3 +733,11 @@ The rendered gate (`packages/workspace-ui/test/layout-fit.mjs`, described in
 [verification](verification.md#cortex-workspace-local-slice-checks-no-paid-plus-container))
 catches a control that moves when it becomes enabled, but only on the screens it
 lists.
+
+## WebKitGTK flashes the window black on NVIDIA under Wayland (2026-12-10)
+
+With the NVIDIA driver in a Wayland session, WebKitGTK's DMA-BUF renderer briefly paints the whole desktop window black
+while the page repaints often (typing in a draft). Its older display path keeps GPU compositing and does not flash, so the
+desktop window sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` before GTK starts on exactly that pairing
+(`apps/cortex-workspace-desktop/src-tauri/src/webkit_env.rs`), and leaves an explicit setting of the variable as it is.
+
