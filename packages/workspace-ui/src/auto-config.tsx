@@ -68,6 +68,8 @@ export function AutoConfigPanel(props: AutoConfigProps) {
   const [sent, setSent] = createSignal(0);
   const isOpen = createMemo(() => props.place().open);
   const entries = () => chat()?.entries ?? [];
+  // Each poll replaces the chat, which redraws its revisions: the reader's open or closed choice is kept by revision id.
+  const [diffOpen, setDiffOpen] = createSignal<Record<string, boolean>>({});
   const running = () => entries().some(e => e.state === "running");
   const off = () => props.off?.();
   const rect = () => dragged() ?? clampPlace(props.place(), view());
@@ -208,7 +210,7 @@ export function AutoConfigPanel(props: AutoConfigProps) {
                 <button type="button" class="btn btn-line btn-sm" aria-disabled={rev.undone || off() ? "true" : undefined} data-why={rev.undone ? "Already undone" : off()} onClick={() => { if (!rev.undone && !off()) void undo(rev); }}>Undo</button></div>
               <Show when={rev.profile && rev.profile.kind !== "none"}><p class="cap muted">{rev.profile!.kind === "saved" ? `Saved in the profile ${rev.profile!.name}.` : rev.profile!.kind === "created" ? `Saved as the new profile ${rev.profile!.name}.` : rev.profile!.kind === "removed" ? `The profile ${rev.profile!.name} was removed.` : rev.profile!.reason ?? ""}</p></Show>
               <Show when={rev.profile?.failed}><p class="cap st-warn">The profile was not updated: {rev.profile!.reason}</p></Show>
-              <details class="autocfg-diff" open={!rev.undone && rev.diff.length <= 12}><summary>{rev.diff.length} change{rev.diff.length === 1 ? "" : "s"} in {rev.surfaces.join(", ").replaceAll("_", " ")}</summary>
+              <details class="autocfg-diff" open={diffOpen()[rev.id] ?? (!rev.undone && rev.diff.length <= 12)} onToggle={e => { const open = e.currentTarget.open; if (diffOpen()[rev.id] !== open) setDiffOpen(o => ({ ...o, [rev.id]: open })); }}><summary>{rev.diff.length} change{rev.diff.length === 1 ? "" : "s"} in {rev.surfaces.join(", ").replaceAll("_", " ")}</summary>
                 <div class="autocfg-rows" role="table" aria-label="Before and after">
                   <For each={rev.diff}>{row => <div class="autocfg-row" role="row"><span class="mono trunc" role="cell" data-whole="">{row.path}</span><span class="mono autocfg-old" role="cell">{row.before ?? "none"}</span><span class="mono autocfg-new" role="cell">{row.after ?? "removed"}</span></div>}</For>
                 </div>
