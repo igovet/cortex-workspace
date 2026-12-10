@@ -1371,6 +1371,7 @@ impl NativeHost {
             engine: engine_kind,
             mcp_servers: std::sync::Mutex::new(Vec::new()),
             activity: Default::default(),
+            owner_requests: Default::default(),
             turn_guard: crate::native_turn_guard::TurnGuard::new(
                 crate::native_turn_guard::TurnLimits::default(),
                 assignment.is_some(),
@@ -5398,6 +5399,9 @@ struct CorePolicy {
     /// that launched it before the session is bound.
     mcp_servers: std::sync::Mutex<Vec<String>>,
     activity: Arc<std::sync::atomic::AtomicBool>,
+    /// Owner-asked native requests of this session: which are open and which the
+    /// owner denied.
+    owner_requests: OwnerRequests,
     /// Per-turn bounds on repeated calls, call volume and silence.
     turn_guard: crate::native_turn_guard::TurnGuard,
     guidance_changed: Arc<tokio::sync::Notify>,
@@ -5454,6 +5458,69 @@ impl CorePolicy {
         )
         .await
         .map_err(engine_error)
+    }
+}
+/// The native permission requests of one session that went to the owner. A request
+/// the owner denied is final for the session's attempt: the same request asked
+/// again is refused without a card. A request identical to one still open waits
+/// for that card's answer instead of raising a second one.
+#[derive(Default)]
+struct OwnerRequests {
+    /// (denied, open) request fingerprints.
+    state: std::sync::Mutex<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )>,
+}
+enum Claim<'a> {
+    /// The owner already denied this request.
+    Denied,
+    /// An identical request is open now.
+    Open,
+    /// This request raises the card; the claim is released when dropped.
+    Owned(OpenRequest<'a>),
+}
+struct OpenRequest<'a> {
+    owner: &'a OwnerRequests,
+    fingerprint: String,
+}
+impl Drop for OpenRequest<'_> {
+    fn drop(&mut self) {
+        self.owner.state.lock().unwrap().1.remove(&self.fingerprint);
+    }
+}
+impl OwnerRequests {
+    fn claim(&self, fingerprint: &str) -> Claim<'_> {
+        let mut state = self.state.lock().unwrap();
+        if state.0.contains(fingerprint) {
+            Claim::Denied
+        } else if !state.1.insert(fingerprint.to_owned()) {
+            Claim::Open
+        } else {
+            Claim::Owned(OpenRequest {
+                owner: self,
+                fingerprint: fingerprint.to_owned(),
+            })
+        }
+    }
+    fn denied(&self, fingerprint: &str) {
+        self.state.lock().unwrap().0.insert(fingerprint.to_owned());
+    }
+}
+#[cfg(test)]
+mod owner_request_tests {
+    use super::*;
+    #[test]
+    fn an_open_request_is_not_raised_twice_and_a_denied_one_is_final() {
+        let requests = OwnerRequests::default();
+        let first = requests.claim("a");
+        assert!(matches!(first, Claim::Owned(_)));
+        assert!(matches!(requests.claim("a"), Claim::Open));
+        assert!(matches!(requests.claim("b"), Claim::Owned(_)));
+        requests.denied("a");
+        drop(first);
+        assert!(matches!(requests.claim("a"), Claim::Denied));
+        assert!(matches!(requests.claim("b"), Claim::Owned(_)));
     }
 }
 /// The allow option of a request the access mode allows because it names a
@@ -5697,6 +5764,8 @@ impl PermissionPolicy for CorePolicy {
             // the runtime for a policy refusal or a card nobody could answer.
             let mut decider = "runtime".to_owned();
             let mut owner_outcome: Option<(&str, String, Value)> = None;
+            let mut repeated_denial = false;
+            let fingerprint = permission::fingerprint(request);
             if gateway_writes_only && verdict.rule != "native_project_search" {
                 verdict.action = Action::Refuse;
                 verdict.rule = if self.shared_file_proposal {
@@ -5713,7 +5782,23 @@ impl PermissionPolicy for CorePolicy {
                         .unwrap_or_else(refuse)
                 }
                 Action::Refuse => refuse(),
-                Action::Ask { .. } => {
+                Action::Ask { .. } => 'ask: {
+                    // An identical request open now waits for that card's answer; one
+                    // the owner already denied is refused again without a card.
+                    let open = loop {
+                        match self.owner_requests.claim(&fingerprint) {
+                            Claim::Denied => break None,
+                            Claim::Open => {
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await
+                            }
+                            Claim::Owned(open) => break Some(open),
+                        }
+                    };
+                    let Some(_open) = open else {
+                        repeated_denial = true;
+                        self.turn_guard.permission_auto_denied();
+                        break 'ask refuse();
+                    };
                     // The card names role, operation, path and reason and offers only
                     // Allow once / Deny: on the incoming ACP client, or as an owner
                     // decision of a Workspace task. The engine's request waits for it.
@@ -5754,6 +5839,7 @@ impl PermissionPolicy for CorePolicy {
                         }
                         crate::native_owner_decisions::Owner::Denied => {
                             decider = "owner".to_owned();
+                            self.owner_requests.denied(&fingerprint);
                             owner_outcome = Some(("reject_once", request_ref, card.clone()));
                             refuse()
                         }
@@ -5769,7 +5855,12 @@ impl PermissionPolicy for CorePolicy {
                     }
                 }
             };
-            let rule = verdict.rule;
+            let rule = if repeated_denial {
+                "repeated_after_owner_deny"
+            } else {
+                verdict.rule
+            };
+            let tool = permission::tool_name(request).map(str::to_owned);
 
             // Late responses cannot authorize a revoked/paused/replaced channel.
             let i = self.check(true).await?;
@@ -5786,6 +5877,11 @@ impl PermissionPolicy for CorePolicy {
                 let i=channels::authenticate(db,&c.channel_id,c.secret(),true)?;
                 if i.session.as_deref()!=Some(expected_session.as_str()) {return Err(CoreError::Refused("session_mismatch"));}
                 if cortex_core::access::current(db,&i.task)?!=access {return Err(CoreError::Refused("access_mode_changed"));}
+                if repeated_denial {
+                    lifecycle::event_tx(db,&i.task,"NATIVE_PERMISSION_AUTO_DENIED",
+                        json!({"channel_id":c.channel_id,"session":expected_session,"request_id":decided_id,"turn_generation":generation,
+                            "tool":tool,"reason":"repeated_after_owner_deny","rule":rule,"decider":decider}))?;
+                }
                 lifecycle::event_tx(db,&i.task,if cancelled {"NATIVE_PERMISSION_CANCELLED"}else{"NATIVE_PERMISSION_DECIDED"},
                     json!({"channel_id":c.channel_id,"request_id":decided_id,"outcome":outcome,"turn_generation":generation,"rule":rule,"decider":decider}))?;
                 // An owner-decided request also leaves its permission receipt.

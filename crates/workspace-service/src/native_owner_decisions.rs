@@ -259,7 +259,28 @@ fn command_why(request: &Value, command: Option<&str>, ru: bool) -> Option<Strin
 /// The decision details for an asked native request.
 pub(crate) fn details(request: &Value, role: &str, rule: &str, access: &str, ru: bool) -> Value {
     let command = permission::command_line(request);
-    let why = command_why(request, command.as_deref(), ru);
+    let why = command_why(request, command.as_deref(), ru).or_else(|| {
+        // A run the engine declared with no command text and no path: say so
+        // rather than leave an empty card.
+        (command.is_none()
+            && permission::paths(request).is_empty()
+            && permission::operation(request) == "run")
+            .then(|| {
+                let tool = permission::tool_name(request).unwrap_or("unnamed tool");
+                let title: String = request["toolCall"]["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect();
+                let title = cortex_engine::engine::redact(&title);
+                if ru {
+                    format!("Движок не указал команду или путь (инструмент {tool}, заголовок \"{title}\"). Запрос нельзя проверить заранее.")
+                } else {
+                    format!("The engine sent no command text and no path (tool {tool}, title \"{title}\"), so this request cannot be checked in advance.")
+                }
+            })
+    });
     serde_json::json!({
         "command": command,
         "cwd": permission::cwd(request),

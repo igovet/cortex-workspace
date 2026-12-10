@@ -476,6 +476,11 @@ const decisionBlocked = (m: SessionModel, d: Decision) => d.unavailable ?? (d.su
 /** A permission asks one thing at a time. A settled decision reads as what was asked and what was said. */
 function DecisionCard(props: { m: SessionModel; d: Decision; now: number; responses: ReturnType<typeof decisionResponses<string>> }) {
   const ws = useWs();
+  // The card names the asking worker as the session names it (its role label), not the profile the request came under.
+  const asker = () => {
+    const w = props.d.workerId ? props.m.workers.find(x => x.id === props.d.workerId) : undefined;
+    return w && props.d.from !== "coordinator" && props.d.from !== "runtime" ? workerLabel(w) : props.d.from;
+  };
   const responses = props.responses;
   const key = () => {
     const { id, draftBinding: b, text, options } = props.d;
@@ -512,9 +517,9 @@ function DecisionCard(props: { m: SessionModel; d: Decision; now: number; respon
       <div class="answered"><I n="eye" s={14} /><span class="grow">{p() ? permissionLine(props.d) : props.d.text}</span><span class="faint">Kept on record; no answer needed</span></div>
     </Match>
     <Match when={response()?.phase === "recorded" && response()}>{r => <Answered question={p() ? permissionLine(props.d) : props.d.text} answer={r().action} pending={false} />}</Match>
-    <Match when={p()}>{perm => <div class="dc" id={`decision-${props.d.id}`} role="group" aria-label={`Permission asked by ${props.d.from ? roleDisplay(props.d.from) : "a worker"}`}>
-      <div class="dc-h"><I n="shield" s={14} />Permission<Show when={props.d.from}><span class="muted">Asked by {roleDisplay(props.d.from)}</span></Show><span class="r">{waited()}</span></div>
-      <div class="dc-q">{permissionLine(props.d)}</div>
+    <Match when={p()}>{perm => <div class="dc" id={`decision-${props.d.id}`} role="group" aria-label={`Permission asked by ${asker() ? roleDisplay(asker()!) : "a worker"}`}>
+      <div class="dc-h"><I n="shield" s={14} />Permission<Show when={asker()}><span class="muted">Asked by {roleDisplay(asker()!)}</span></Show><span class="r">{waited()}</span></div>
+      <div class="dc-q">{permissionLine({ ...props.d, from: asker() })}</div>
       <Show when={blocked() && props.m.mode === "paused"}><div class="cap muted ws-dc-note">Preserved while paused. Resume the task to answer.</div></Show>
       <Show when={taskProposal(perm().operation)} fallback={<>
         <dl class="kv ws-dc-kv">

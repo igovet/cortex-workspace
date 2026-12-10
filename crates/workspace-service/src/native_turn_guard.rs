@@ -38,6 +38,9 @@ pub(crate) const WORKER_CALL_CEILING: usize = 2_000;
 pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(20 * 60);
 /// The refusal code of every call after a trip.
 pub(crate) const REFUSED: &str = "turn_tool_loop_limit";
+/// Repeats of an owner-denied request auto-denied in one turn end that turn: the worker
+/// keeps asking for what the owner refused, so the coordinator replans instead.
+pub(crate) const REPEATED_DENIAL_LIMIT: usize = 2;
 pub(crate) const REVIEW_BUDGET: &str = "review_read_budget";
 
 const PATIENT: &[&str] = &[
@@ -83,6 +86,7 @@ struct State {
     last_activity: Instant,
     seen: HashSet<u64>,
     refusals: HashMap<(u64, String), usize>,
+    auto_denials: usize,
     results: HashMap<(u64, u64), usize>,
     trip: Option<Trip>,
     reported: bool,
@@ -99,6 +103,7 @@ impl State {
             last_activity: Instant::now(),
             seen: HashSet::new(),
             refusals: HashMap::new(),
+            auto_denials: 0,
             results: HashMap::new(),
             trip: None,
             reported: false,
@@ -300,6 +305,18 @@ impl TurnGuard {
         }
     }
 
+    /// A request the owner already denied was asked again and auto-denied; the
+    /// [`REPEATED_DENIAL_LIMIT`]th one of a turn ends the turn.
+    pub(crate) fn permission_auto_denied(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        state.auto_denials += 1;
+        let count = state.auto_denials;
+        if count >= REPEATED_DENIAL_LIMIT {
+            self.trip(&mut state, "permission_denied", "permission", count);
+        }
+        count
+    }
+
     /// Whether the turn has been silent (no engine update, no call in flight) for the
     /// silence limit; trips it when so.
     pub(crate) fn check_silence(&self) -> Option<Trip> {
@@ -385,6 +402,21 @@ mod tests {
         );
         assert!(g.take_trip().is_none(), "reported once");
         assert_eq!(g.enter("read_batch").err(), Some(REFUSED));
+    }
+
+    #[test]
+    fn repeated_auto_denials_end_the_turn_and_a_new_turn_starts_again() {
+        let g = guard(true);
+        for n in 1..REPEATED_DENIAL_LIMIT {
+            assert_eq!(g.permission_auto_denied(), n);
+            assert!(g.take_trip().is_none());
+        }
+        g.permission_auto_denied();
+        let trip = g.take_trip().expect("tripped");
+        assert_eq!(trip.rule, "permission_denied");
+        g.begin_turn();
+        g.permission_auto_denied();
+        assert!(g.take_trip().is_none());
     }
 
     #[test]

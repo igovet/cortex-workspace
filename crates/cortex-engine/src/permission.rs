@@ -520,11 +520,27 @@ pub fn command_line(request: &Value) -> Option<String> {
             })
             .collect::<Vec<_>>()
             .join(" "),
-        None if call["kind"] == "execute" => command_text(call),
+        None if call["kind"] == "execute" || operation(request) == "run" => command_text(call),
         None => String::new(),
     };
     let text = text.trim();
     (!text.is_empty()).then(|| crate::engine::redact(text).chars().take(4000).collect())
+}
+/// The identity of an asked request for repeat detection: the operation, tool,
+/// declared command text, directory and exact paths. Two requests with the same
+/// identity are the same request to the owner. Never model prose: the title is
+/// not part of it.
+pub fn fingerprint(request: &Value) -> String {
+    let command = command_line(request).unwrap_or_default();
+    let identity = json!([
+        operation(request),
+        tool_name(request).unwrap_or(""),
+        tool_kind(request).unwrap_or(""),
+        command,
+        cwd(request).unwrap_or_default(),
+        paths(request),
+    ]);
+    identity.to_string()
 }
 /// The working directory a native command request names.
 pub fn cwd(request: &Value) -> Option<String> {
@@ -664,7 +680,7 @@ fn command_text(call: &Value) -> String {
     let raw = &call["rawInput"];
     let mut parts = Vec::new();
     if let Some(object) = raw.as_object() {
-        for key in ["argv", "command", "cmd", "script", "input"] {
+        for key in ["argv", "command", "cmd", "script", "code", "input"] {
             match object.get(key) {
                 Some(Value::String(s)) => parts.push(s.clone()),
                 Some(Value::Array(items)) => parts.push(
@@ -1285,6 +1301,22 @@ mod tests {
 #[cfg(test)]
 mod command_card_tests {
     use super::*;
+    #[test]
+    fn opencode_execute_code_is_the_shown_command_and_requests_have_stable_identity() {
+        let request = json!({"toolCall":{"title":"execute","kind":"other",
+            "rawInput":{"code":"return await tools.bash({command:'ls'});"}}});
+        assert_eq!(operation(&request), "run");
+        assert_eq!(
+            command_line(&request).as_deref(),
+            Some("return await tools.bash({command:'ls'});")
+        );
+        let mut retitled = request.clone();
+        retitled["toolCall"]["title"] = json!("other words");
+        assert_eq!(fingerprint(&request), fingerprint(&retitled));
+        retitled["toolCall"]["rawInput"]["code"] = json!("return 1;");
+        assert_ne!(fingerprint(&request), fingerprint(&retitled));
+    }
+
     #[test]
     fn a_command_card_names_the_command_and_directory() {
         let request = json!({"toolCall":{"title":"Run outside the sandbox","kind":"execute",
