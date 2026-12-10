@@ -574,7 +574,15 @@ fn live_binding_connection(key: &ProjectKey) -> CoreResult<Connection> {
 /// Moves a project-local store to the channel's state root. Too little free space
 /// there is not fatal: nothing has been copied or changed, the store stays where
 /// it is, and the next initializing open tries again.
+/// Stores whose move failed in this process: they are used in place until the next service start, so a
+/// failing move is never repeated (and never re-copies gigabytes) on every activation.
+static FAILED_MOVES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 fn relocate_or_stay(key: &ProjectKey, home: &Path, any_refusal: bool) -> CoreResult<bool> {
+    let root = key.root().to_path_buf();
+    if FAILED_MOVES.lock().map(|failed| failed.contains(&root)).unwrap_or(false) {
+        return Ok(false);
+    }
     eprintln!(
         "cortex: moving project history of {} to {}",
         key.root().display(),
@@ -604,6 +612,19 @@ fn relocate_or_stay(key: &ProjectKey, home: &Path, any_refusal: bool) -> CoreRes
                 key.root().display(),
                 error.code()
             );
+            Ok(false)
+        }
+        // Any other failure in an initializing open also leaves the store in place and is recorded, so the
+        // project still opens; the move is tried once more at the next service start.
+        Err(error) if any_refusal => {
+            eprintln!(
+                "cortex: moving the project history of {} failed ({}); it stays in the project until the next service start",
+                key.root().display(),
+                error.code()
+            );
+            if let Ok(mut failed) = FAILED_MOVES.lock() {
+                failed.push(root);
+            }
             Ok(false)
         }
         Err(error) => Err(error),
