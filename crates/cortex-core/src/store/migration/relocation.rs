@@ -489,7 +489,14 @@ pub(super) fn verify_files(db: &Connection, source: &Path, stage: &Path) -> Core
         let task: String = row.get(0)?;
         let report: String = row.get(1)?;
         let expected: String = row.get(2)?;
-        if digest(&stage.join(leaf(&task)?).join(leaf(&report)?))? != expected {
+        let copied = stage.join(leaf(&task)?).join(leaf(&report)?);
+        // A report the source itself no longer has (its task folder was removed by hand or by an older
+        // build) cannot be copied; the move carries the store as it is instead of failing on it forever.
+        if !present(&copied)? && !present(&source.join(leaf(&task)?).join(leaf(&report)?))? {
+            eprintln!("cortex: report {task}/{report} is missing in the project history; moved without it");
+            continue;
+        }
+        if digest(&copied)? != expected {
             return refuse("migration_integrity_failed");
         }
     }
@@ -505,7 +512,10 @@ pub(super) fn verify_files(db: &Connection, source: &Path, stage: &Path) -> Core
                 return refuse("migration_integrity_failed");
             }
         } else if !present(&path)? {
-            return refuse("migration_integrity_failed");
+            let original = source.join(relative(&row.get::<_, String>(0)?, source)?);
+            if present(&original)? {
+                return refuse("migration_integrity_failed");
+            }
         }
     }
     let mut pending = db.prepare("SELECT path,digest FROM pending_source_deletions")?;
