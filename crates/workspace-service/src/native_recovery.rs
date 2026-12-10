@@ -2356,7 +2356,8 @@ impl Runtime {
                 }
             }
             Err(error) => eprintln!(
-                "workspace-service: worker checkout reconciliation was unavailable ({})",
+                "workspace-service: worker checkout reconciliation was unavailable for project {} ({})",
+                self.host.root.display(),
                 error.code()
             ),
         }

@@ -468,3 +468,24 @@ fn models_and_the_runtime_cannot_choose_discard() {
     assert_eq!(cleanup::reconcile(&store, Some(&trees)).unwrap().removed, 0);
     assert!(plan.path.exists());
 }
+
+#[test]
+fn a_project_folder_without_git_reconciles_without_error() {
+    let fixture = Fixture::new();
+    let (store, trees, _owner) = setup(&fixture);
+    let root = store.key().checkout_root().to_owned();
+    fs::rename(root.join(".git"), root.join(".git-away")).unwrap();
+    let report = cleanup::reconcile(&store, Some(&trees)).unwrap();
+    assert_eq!((report.removed, report.pruned, report.retained.len()), (0, 0, 0));
+}
+
+#[test]
+fn a_failing_checkout_listing_is_reported_and_does_not_abort_the_pass() {
+    let fixture = Fixture::new();
+    let (store, trees, _owner) = setup(&fixture);
+    let root = store.key().checkout_root().to_owned();
+    fs::write(root.join(".git").join("HEAD"), "garbage\n").unwrap();
+    let report = cleanup::reconcile(&store, Some(&trees)).unwrap();
+    assert!(report.retained.iter().any(|kept| kept["intended"] == "unrecorded_scan"
+        && kept["reason"] == "worktree_git_failed"), "{:?}", report.retained);
+}

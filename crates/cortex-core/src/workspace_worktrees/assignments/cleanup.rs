@@ -636,7 +636,17 @@ pub fn plan(
             break;
         }
     }
-    work.extend(store.read(|db| unrecorded(db, &logical, worktree_root))?);
+    // Registered-but-unrecorded copies are only discoverable in a Git checkout. A
+    // project folder that is not one (or whose listing fails) has none to find; that
+    // never hides the recorded candidates above, it is only reported as kept.
+    if logical.join(".git").exists() {
+        match store.read(|db| unrecorded(db, &logical, worktree_root)) {
+            Ok(found) => work.extend(found),
+            Err(error) => retained.push(json!({
+                "path":logical,"reason":error.code(),"intended":"unrecorded_scan"
+            })),
+        }
+    }
     for candidate in &mut work {
         if let (Subject::Recorded { task, .. }, Some(discard)) =
             (&candidate.subject, candidate.discard.as_mut())
