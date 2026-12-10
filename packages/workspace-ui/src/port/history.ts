@@ -97,6 +97,20 @@ function fold(run: Steps): Dated | null {
  */
 export const REPLY_IN_EARLIER_HISTORY = "A reply starts in earlier history. Scroll up or choose Show earlier to read it.";
 
+/**
+ * One call's step text after an update row joined it. The whole conversation is projected again on every change, and writing
+ * the merged step out again (its whole output, up to 18 KB) for each of thousands of calls cost more than all the rest of the
+ * projection. A row's merge is kept against the text it was merged into: the same row onto the same text gives the same string.
+ */
+const merges = new WeakMap<FeedRow, { into: string | null | undefined; text: string }>();
+function mergedStep(row: FeedRow, into: string | null | undefined, detail: ReturnType<typeof displayStep>) {
+  const held = merges.get(row);
+  if (held && held.into === into) return held.text;
+  const text = STEP_PREFIX + JSON.stringify({ ...displayStep(into ?? ""), ...detail });
+  merges.set(row, { into, text });
+  return text;
+}
+
 export function conversationOf(rows: FeedRow[], known: { description: string; answers: string[]; partial?: boolean; hasQuestion?: boolean; breaks?: readonly string[]; noteCutReply?: boolean }): Dated[] {
   // Split ACP updates have one call id. Merge fields without losing the initial input.
   const calls = new Map<string, FeedRow>(), ordered: FeedRow[] = [], closedTurns = new Set<string>();
@@ -121,10 +135,9 @@ export function conversationOf(rows: FeedRow[], known: { description: string; an
     if (detail?.callId) {
       const prior = calls.get(detail.callId);
       if (prior) {
-        const merged = { ...displayStep(prior.text ?? ""), ...detail };
         // Receipt-backed updates already contain the complete allowlisted step.
         // Keep their reference while coalescing the broker's start and finish.
-        const text = detail.callId.startsWith("cortex-broker:") ? row.text : STEP_PREFIX + JSON.stringify(merged);
+        const text = detail.callId.startsWith("cortex-broker:") ? row.text : mergedStep(row, prior.text, detail);
         Object.assign(prior, { text, toolStatus: row.toolStatus });
       } else { const copy = {...row}; calls.set(detail.callId, copy); ordered.push(copy); }
     } else ordered.push(row);

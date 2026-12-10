@@ -2375,6 +2375,79 @@ mod latency_diagnostic {
         eprintln!("copied_store tasks={} bytes={} board_ms={:.3} eager_board_plus_history_ms={:.3} history_pages={} visible_history_rows={}",
             items.len(),bytes,board.as_secs_f64()*1000.,start.elapsed().as_secs_f64()*1000.,pages,rows);
     }
+
+    /// Walks every task's conversation from its end with `history.tail` (the read a conversation view makes), pages of 100
+    /// shown rows, and prints per-task page counts, rows, serialized bytes and the slowest page. Read-only; needs a copy.
+    #[test]
+    #[ignore = "explicit read-only measurement of an authorized database copy"]
+    fn copied_store_tail_walk() {
+        let path = std::env::var("CORTEX_BENCH_COPY").expect("authorized copy path required");
+        let db =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        db.pragma_update(None, "query_only", "ON").unwrap();
+        let (project, root): (String, String) = db
+            .query_row(
+                "SELECT project_id,project_root FROM workspace_projects LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let ids = db
+            .prepare("SELECT task_id FROM workspace_tasks WHERE project_id=? ORDER BY sequence")
+            .unwrap()
+            .query_map([&project], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let limit: u16 = std::env::var("CORTEX_BENCH_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+        for id in ids {
+            let Some(t) = task(&db, &project, &root, &id).unwrap() else { continue };
+            if t.execution_id.is_none() {
+                continue;
+            }
+            let (mut cursor, mut pages, mut rows, mut bytes) = (None, 0usize, 0usize, 0usize);
+            let mut kinds = std::collections::BTreeMap::<String, (usize, usize, usize)>::new();
+            let (mut slowest, mut first) = (0f64, 0f64);
+            let all = std::time::Instant::now();
+            loop {
+                let at = std::time::Instant::now();
+                let page = match history::tail(
+                    &db,
+                    &project,
+                    &workspace_protocol::core::Page { target: id.clone(), cursor: cursor.clone(), limit },
+                    &[],
+                ) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        eprintln!("tail_walk task={id} error={error:?}");
+                        break;
+                    }
+                };
+                let ms = at.elapsed().as_secs_f64() * 1000.;
+                if pages == 0 {
+                    first = ms;
+                }
+                slowest = slowest.max(ms);
+                pages += 1;
+                rows += page.items.len();
+                bytes += serde_json::to_vec(&page.items).unwrap().len();
+                for item in &page.items {
+                    let entry = kinds.entry(item.kind.clone()).or_insert((0usize, 0usize, 0usize));
+                    entry.0 += 1;
+                    let n = item.text.as_deref().map_or(0, str::len);
+                    entry.1 += n;
+                    entry.2 = entry.2.max(n);
+                }
+                cursor = page.prev_cursor.clone();
+                if cursor.is_none() || pages >= 4000 {
+                    break;
+                }
+            }
+            if rows > 300 {
+                eprintln!("tail_walk task={id} pages={pages} rows={rows} bytes={bytes} first_ms={first:.1} slowest_ms={slowest:.1} total_ms={:.0} kinds(count,text_bytes,max_text)={kinds:?}", all.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+    }
 }
 #[cfg(test)]
 mod files_wait_tests {
