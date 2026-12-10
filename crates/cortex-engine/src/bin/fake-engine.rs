@@ -1315,6 +1315,16 @@ pub async fn main() {
                         );
                     }
                 }
+                // A project that holds `usage-update` (`<used> <size>`) gets an ACP
+                // `usage_update` first, as Codex streams its last request's occupancy.
+                if let Ok(figures) = std::fs::read_to_string(logical_root.join("usage-update")) {
+                    let mut figures = figures.split_whitespace().filter_map(|n| n.parse::<u64>().ok());
+                    if let (Some(used), Some(size)) = (figures.next(), figures.next()) {
+                        wire::write_frame(&mut output, &json!({"jsonrpc":"2.0","method":"session/update",
+                            "params":{"sessionId":sid,"update":{"sessionUpdate":"usage_update",
+                            "used":used,"size":size}}})).await.unwrap();
+                    }
+                }
                 let raw = r["params"]["prompt"][0]["text"].as_str().unwrap_or("");
                 if mode == "native-host" {
                     let request = raw.rsplit_once("\n\n").map_or(raw, |(_, tail)| tail);

@@ -65,10 +65,11 @@ fn retried(
     event_tx(db, "t", "ASSIGNMENT_RETRIED", payload)?;
     Ok(())
 }
+/// A turn whose engine reported `used` tokens of context in its last `usage_update`.
 fn usage(db: &Transaction<'_>, session: &str, total: u64) -> CoreResult<()> {
     db.execute("INSERT INTO usage_records(id,task_id,attempt_id,engine_session_ref,call_sequence,basis,tokens_json,created_at)
         VALUES (?,'t','x',?,1,'engine_reported',?,'2026-12-10T00:00:00Z')",
-        (format!("u-{session}-{total}"), format!("native:x:{session}"), json!({"totalTokens":total}).to_string()))?;
+        (format!("u-{session}-{total}"), format!("native:x:{session}"), json!({"contextUsed":total}).to_string()))?;
     Ok(())
 }
 
@@ -583,12 +584,12 @@ fn an_unreported_context_is_sized_from_the_catalogue_window() {
         (unknown.candidate.is_none(), unknown.skipped),
         (true, Some("context_unknown"))
     );
-    // 20_000 bytes / 4 + one 40_000-token turn = 45_000 tokens, in a 200k window.
+    // 20_000 bytes / 4 + the 56_000-token first turn = 61_000 tokens, in a 200k window.
     s.write(|db| route_window(db, "a2", 200_000)).unwrap();
     let c = found(&s, "a2").candidate.expect("sized from the window");
     assert_eq!(
         (c.context_tokens, c.context_basis),
-        (Some(45_000), Some("estimated"))
+        (Some(61_000), Some("estimated"))
     );
     // A window that cannot hold it, the new brief and a fifth free: too large.
     let (_p, s2) = setup();
@@ -605,8 +606,8 @@ fn an_unreported_context_is_sized_from_the_catalogue_window() {
         (big.candidate.is_none(), big.skipped),
         (true, Some("context_too_large"))
     );
-    assert!(session_resume::fits_window(45_000, 200_000));
-    assert!(!session_resume::fits_window(45_000, 64_000));
+    assert!(session_resume::fits_window(61_000, 200_000));
+    assert!(!session_resume::fits_window(61_000, 64_000));
 }
 
 #[test]
@@ -643,6 +644,86 @@ fn a_reported_context_is_also_held_to_the_catalogue_window() {
     assert_eq!(
         (big.candidate.is_none(), big.skipped),
         (true, Some("context_too_large"))
+    );
+}
+
+/// A turn's usage as Codex reports it: totals summed over every model request of the
+/// turn (one context re-read from the cache at each), plus the engine's occupancy.
+fn cumulative_usage(
+    db: &Transaction<'_>,
+    session: &str,
+    occupancy: Option<(u64, u64)>,
+) -> CoreResult<()> {
+    let mut tokens = json!({"cachedReadTokens":30_106_880,"cachedWriteTokens":0,
+        "inputTokens":263_959,"outputTokens":58_795,"totalTokens":30_429_634});
+    if let Some((used, size)) = occupancy {
+        session_resume::record_occupancy(&mut tokens, used, size);
+    }
+    db.execute("INSERT INTO usage_records(id,task_id,attempt_id,engine_session_ref,call_sequence,basis,tokens_json,created_at)
+        VALUES (?,'t','x',?,1,'engine_reported',?,'2026-12-10T00:00:00Z')",
+        (format!("c-{session}"), format!("native:x:{session}"), tokens.to_string()))?;
+    Ok(())
+}
+
+fn continued_with(occupancy: Option<(u64, u64)>, window: Option<u64>) -> session_resume::Lookup {
+    let (_p, s) = setup();
+    s.write(|db| {
+        placed(db, 1, "scan", "worker-explorer", "[]", "a1", "completed", "[\"src\"]", Some("S1"))?;
+        cumulative_usage(db, "S1", occupancy)?;
+        event_tx(db, "t", "NATIVE_ATTEMPT_DELIVERY",
+            json!({"attempt":"x","instructions":{"bytes":8000},"capsule":{"bytes":0},"brief":{"bytes":12000}}))?;
+        placed(db, 1, "fix", "worker-backend-dev", "[\"scan\"]", "a2", "running", "[\"docs\"]", None)?;
+        if let Some(window) = window {
+            route_window(db, "a2", window)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    found(&s, "a2")
+}
+
+#[test]
+fn cumulative_turn_totals_are_never_the_context_size() {
+    // Codex-like turn totals of 30 M tokens with a small last request: continued, sized
+    // by the occupancy and the window the engine reported.
+    let c = continued_with(Some((48_000, 258_000)), None)
+        .candidate
+        .expect("a small occupancy is continued");
+    assert_eq!(
+        (c.context_tokens, c.context_basis),
+        (Some(48_000), Some("reported"))
+    );
+    // The occupancy over the limit starts fresh.
+    let big = continued_with(Some((130_000, 258_000)), None);
+    assert_eq!(
+        (big.candidate.is_none(), big.skipped),
+        (true, Some("context_too_large"))
+    );
+    // The engine's window holds it against the catalogue's: a 64k engine window
+    // cannot carry 60k plus the brief.
+    let tight = continued_with(Some((60_000, 64_000)), Some(1_000_000));
+    assert_eq!(tight.skipped, Some("context_too_large"));
+    // With no occupancy the 30 M totals are ignored and the estimate decides:
+    // 20_000 bytes / 4 + 56_000 = 61_000 tokens.
+    let c = continued_with(None, Some(200_000))
+        .candidate
+        .expect("the estimate path continues a one-turn session");
+    assert_eq!(
+        (c.context_tokens, c.context_basis),
+        (Some(61_000), Some("estimated"))
+    );
+    // And without a window to size it against, it is unknown, never the totals.
+    assert_eq!(continued_with(None, None).skipped, Some("context_unknown"));
+    // The `usage_update` shape that records an occupancy.
+    assert_eq!(
+        session_resume::occupancy_of(
+            &json!({"sessionUpdate":"usage_update","used":48_000,"size":258_000})
+        ),
+        Some((48_000, 258_000))
+    );
+    assert_eq!(
+        session_resume::occupancy_of(&json!({"sessionUpdate":"plan","used":1})),
+        None
     );
 }
 

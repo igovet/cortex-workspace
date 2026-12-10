@@ -49,9 +49,15 @@ pub const CONTEXT_LIMIT_TOKENS: u64 = 120_000;
 /// session when sizing it against the route's window (the brief is composed after the
 /// session opens).
 pub const BRIEF_ALLOWANCE_TOKENS: u64 = 12_000;
-/// A worker turn's tool output is not reported by every engine: when the context is
-/// estimated, each recorded turn counts this much besides the delivered text.
-pub const ESTIMATED_TURN_TOKENS: u64 = 40_000;
+/// When the context is estimated (the engine sent no occupancy), a session's first
+/// turn counts this much besides the delivered text: the engine's own prompt and the
+/// first turn's tool output. Stored usage (7,178 reported turns): the first turn's
+/// uncached input plus output has a median of 69,800 tokens against a median of
+/// 13,700 delivered tokens.
+pub const ESTIMATED_FIRST_TURN_TOKENS: u64 = 56_000;
+/// Each later recorded turn counts this much: the median growth of the later turns of
+/// the same stored usage (uncached input plus output: median 10,900, mean 21,000).
+pub const ESTIMATED_TURN_TOKENS: u64 = 11_000;
 /// The share of a catalogue window kept free (a fifth) when sizing a continued session.
 pub const WINDOW_MARGIN_DIVISOR: u64 = 5;
 
@@ -193,31 +199,59 @@ fn claimed(db: &Connection, task: &str, session: &str, holder: &str) -> CoreResu
     )?)
 }
 
-/// The session's latest reported turn total, from the usage records of its attempts.
-fn reported_context(db: &Connection, task: &str, session: &str) -> CoreResult<Option<u64>> {
+/// The key of `usage_records.tokens_json` that carries the engine's own context
+/// occupancy (the `used` of its last `usage_update`) and the window it reported.
+const OCCUPANCY_USED: &str = "contextUsed";
+const OCCUPANCY_SIZE: &str = "contextSize";
+
+/// The `(used, size)` of an ACP `usage_update`: how many tokens the engine's last
+/// model request held, against the window it reports. `None` for any other update or
+/// a malformed one.
+pub fn occupancy_of(update: &Value) -> Option<(u64, u64)> {
+    if update["sessionUpdate"] != "usage_update" {
+        return None;
+    }
+    let used = update["used"].as_u64()?;
+    let size = update["size"].as_u64().unwrap_or(0);
+    // ACP numbers cross JSON interfaces implemented with JS numbers.
+    (used <= 9_007_199_254_740_991 && size <= 9_007_199_254_740_991).then_some((used, size))
+}
+
+/// Add a turn's occupancy to the `tokens_json` stored with its usage record.
+pub fn record_occupancy(tokens: &mut Value, used: u64, size: u64) {
+    if !tokens.is_object() {
+        *tokens = json!({});
+    }
+    tokens[OCCUPANCY_USED] = json!(used);
+    if size > 0 {
+        tokens[OCCUPANCY_SIZE] = json!(size);
+    }
+}
+
+/// The session's context as its engine last reported it: the `used` tokens held by
+/// the last model request of the newest turn that carried a `usage_update`, and the
+/// engine's `size` window when it gave one. The turn totals of the prompt reply are
+/// never used: they add every model request of the turn, so one context counted at
+/// each request (`cachedReadTokens`) is many times its occupancy.
+fn reported_context(
+    db: &Connection,
+    task: &str,
+    session: &str,
+) -> CoreResult<Option<(u64, Option<u64>)>> {
     let raw: Option<String> = db
         .query_row(
-            "SELECT tokens_json FROM usage_records WHERE task_id=? AND basis='engine_reported'
-             AND engine_session_ref LIKE ? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            "SELECT tokens_json FROM usage_records WHERE task_id=? AND engine_session_ref LIKE ?
+             AND json_extract(tokens_json,'$.contextUsed') IS NOT NULL
+             ORDER BY created_at DESC,rowid DESC LIMIT 1",
             (task, format!("%:{session}")),
             |r| r.get(0),
         )
         .optional()?;
     let Some(raw) = raw else { return Ok(None) };
     let tokens: Value = serde_json::from_str(&raw)?;
-    if let Some(total) = tokens["totalTokens"].as_u64() {
-        return Ok(Some(total));
-    }
-    let parts: Vec<u64> = [
-        "inputTokens",
-        "outputTokens",
-        "cachedReadTokens",
-        "cachedWriteTokens",
-    ]
-    .iter()
-    .filter_map(|f| tokens[*f].as_u64())
-    .collect();
-    Ok((!parts.is_empty()).then(|| parts.iter().sum()))
+    Ok(tokens[OCCUPANCY_USED]
+        .as_u64()
+        .map(|used| (used, tokens[OCCUPANCY_SIZE].as_u64().filter(|s| *s > 0))))
 }
 
 /// The saved session `assignment` (a running execution assignment) may continue, if
@@ -508,7 +542,8 @@ fn estimated_context(db: &Connection, task: &str, session: &str) -> CoreResult<O
     )?;
     Ok(Some(
         u64::try_from(bytes).unwrap_or(0) / 4
-            + u64::try_from(turns).unwrap_or(0) * ESTIMATED_TURN_TOKENS,
+            + ESTIMATED_FIRST_TURN_TOKENS
+            + u64::try_from(turns - 1).unwrap_or(0) * ESTIMATED_TURN_TOKENS,
     ))
 }
 
@@ -520,9 +555,13 @@ fn context_gate(
     session: &str,
     gate: Gate,
 ) -> CoreResult<Result<(u64, &'static str), &'static str>> {
-    let window = gate.window;
+    let mut window = gate.window;
     let (used, basis) = match reported_context(db, task, session)? {
-        Some(total) => (total, "reported"),
+        Some((used, size)) => {
+            // The engine's own window is the one the session runs against.
+            window = size.or(window);
+            (used, "reported")
+        }
         // Without a figure from the engine only the route's own window lets the
         // runtime size the session.
         None if gate.estimate => match estimated_context(db, task, session)? {
