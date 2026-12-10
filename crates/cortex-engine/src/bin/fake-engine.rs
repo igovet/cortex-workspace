@@ -3881,6 +3881,8 @@ pub async fn main() {
                                 "project_write",
                                 "project_edit",
                                 "project_git",
+                                "project_search",
+                                "project_glob",
                                 "command_run",
                                 "command_status",
                                 "command_wait",
