@@ -314,6 +314,9 @@ function SprintSideRow(props: { row: Extract<SideRow, { kind: "sprint" }>; machi
     onClick={e => ws.openSprintMenu(sprint(), e.currentTarget)}><I n="more" s={14} /></button></Show></div>;
 }
 
+/** Height in px of a flat Active work row on desktop: a 21px title line, a 15px caption line and 3px above and below. */
+export const FLAT_ROW_HEIGHT = 42;
+
 function TaskRow(props: { view: TaskView; nested?: boolean; needsYou?: boolean; caption?: string }) {
   const ws = useWs();
   const current = () => { const r = ws.router.route(); return r.name === "task" && r.machine === props.view.machine.id && r.task === props.view.id; };
@@ -326,7 +329,7 @@ function TaskRow(props: { view: TaskView; nested?: boolean; needsYou?: boolean; 
   const branch = () => taskBranch(props.view);
   const label = () => [taskTitle(props.view.task), word(), branch() ? "Branch: " + branch() : "", fresh() ? "new update" : ""].filter(Boolean).join(" — ");
   return <div class="task-row-actions" {...taskContextMenu(() => props.view.id)}><A class={`task-row${props.nested ? " in-sprint" : ""}${props.caption ? " flat" : ""}${fresh() ? " unseen" : ""}`} aria-label={label()} data-tooltip="" to={{ name: "task", machine: props.view.machine.id, task: props.view.id }} aria-current={current() ? "page" : undefined}>
-    <span class="sb-row-state" aria-hidden="true"><I n={icon() === "loader" ? "working" : icon()} s={14} class={working() ? "st-run" : attention() ? "st-warn" : props.view.fact.tone} /></span><span class="sb-row-title"><span class="trunc">{taskTitle(props.view.task)}</span><Show when={props.caption}><span class="sb-row-project trunc">{props.caption}</span></Show><TaskBranch view={props.view} /></span><span class={`sig${attention() ? " st-warn" : ""}`}>{word()}</span>
+    <span class="sb-row-state" aria-hidden="true"><I n={icon() === "loader" ? "working" : icon()} s={14} class={working() ? "st-run" : attention() ? "st-warn" : props.view.fact.tone} /></span><span class="sb-row-title"><span class="trunc">{taskTitle(props.view.task)}</span><Show when={props.caption} fallback={<TaskBranch view={props.view} />}><span class="sb-row-meta"><span class="sb-row-project trunc">{props.caption}</span><TaskBranch view={props.view} /></span></Show></span><span class={`sig${attention() ? " st-warn" : ""}`}>{word()}</span>
     <Show when={fresh()}><span class="sb-new" aria-hidden="true"></span></Show>
   </A><TaskMenuButton view={props.view} /></div>;
 }
