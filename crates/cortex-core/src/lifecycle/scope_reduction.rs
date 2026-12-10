@@ -613,3 +613,55 @@ pub(super) fn retain_bindings(db: &Connection, task: &str, next: &mut Value) -> 
     }
     Ok(())
 }
+
+/// The coordinator cites an owner message of the current revision whose removal or
+/// replacement intent already says the outcomes go: the runtime confirms the scope
+/// reduction itself (`confirmed_by: owner_steering`, with the message id and quoted
+/// text) instead of asking again. A message without that intent, an unknown source,
+/// or any other state returns `None` and the ordinary question path applies.
+pub(super) fn auto_confirm(
+    db: &Transaction<'_>,
+    task: &str,
+    request: &Value,
+) -> CoreResult<Option<Value>> {
+    let Some(source) = request["source_request"].as_str() else {
+        return Ok(None);
+    };
+    let (state, _) = domain::task_tx(db, task)?;
+    if !matches!(
+        state,
+        crate::TaskState::Planning | crate::TaskState::Reconciling
+    ) || current(db, task)?.is_some()
+    {
+        return Ok(None);
+    }
+    let owner: Option<(i64, String)> = db
+        .query_row(
+            "SELECT id,json_extract(payload_json,'$.text') FROM runtime_events
+             WHERE task_id=?1 AND type='USER_STEERING' AND actor='runtime'
+               AND json_extract(payload_json,'$.request')=?2
+               AND json_type(payload_json,'$.text')='text'
+               AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+                   AND type IN ('TASK_CREATED','TASK_REOPENED')),0)
+             ORDER BY id DESC LIMIT 1",
+            (task, source),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((event, text)) = owner.filter(|(_, text)| super::owner_retirement::has_intent(text))
+    else {
+        return Ok(None);
+    };
+    let ids = request["exclude_outcomes"]
+        .as_array()
+        .ok_or(CoreError::Refused("scope_reduction_outcomes_invalid"))?;
+    let mut decision = build_decision(db, task, event, source, ids)?;
+    decision["confirmed_by"] = json!("owner_steering");
+    decision["owner_event"] = json!(event);
+    decision["owner_text"] = json!(text.chars().take(1000).collect::<String>());
+    event_tx(db, task, CONFIRMED, decision.clone())?;
+    Ok(Some(json!({"accepted":true,"scope_reduction":"confirmed_by_owner_steering",
+        "owner_event":event,"excluded_outcomes":ids,
+        "retired_verification":decision["retired_verification"],
+        "next":"Submit the replacement plan without those outcomes and their exclusively bound checks."})))
+}

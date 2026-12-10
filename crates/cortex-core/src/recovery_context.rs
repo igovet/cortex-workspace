@@ -576,6 +576,11 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
         summary["required_verification"] = json!(required);
         summary["required_verification_note"] = json!(REQUIRED_VERIFICATION_NOTE);
     }
+    let retired = crate::lifecycle::plan::retired_verification_view(db, task)?;
+    if !retired.is_empty() {
+        summary["verification_retired_by_owner"] = json!(retired);
+        summary["verification_retired_note"] = json!(RETIRED_VERIFICATION_NOTE);
+    }
     Ok(summary)
 }
 const CARRY_FORWARD_NOTE: &str = "outcomes the latest independent review of the plan in force approved as delivered, each with that review's exact report_ref. A replacement plan may list them in plan.carried_outcomes ([{\"id\":...,\"report_ref\":...}]) instead of a task's delivers; only new work needs a delivering task. A carried outcome stays part of the goal: the new plan's own independent review and the final verification still judge it, and the runtime binds each entry to this list by outcome id (a stale or missing report_ref is corrected); an id not on this list is refused (plan_carry_forward_unbound)";
@@ -583,6 +588,7 @@ const CARRY_FORWARD_NOTE: &str = "outcomes the latest independent review of the 
 const OUTCOME_BUDGET: usize = 40_000;
 const OUTCOMES_NOTE: &str = "the goal outcomes of the plan in force, verbatim. A new plan (replan, continuation or steering amendment) keeps every one with the same id: repeat its exact statement, or send only {\"id\":...} (plus deferred when no task delivers it) and the runtime fills the recorded statement. A changed statement is refused (plan_outcome_dropped); add a new outcome instead. deferred_by \"runtime\" marks an outcome the runtime kept after a plan dropped it: like every outcome it is still owed, and the task completes only when a final result reports it done or the owner closes the task as is";
 pub const REQUIRED_VERIFICATION_NOTE: &str = "verification commands (argv, verbatim) that the next plan owes: unresolved failed checks and the commands of a stage whose review approved it but reported the goal unmet, which never ran. Put them in plan.verification with the same argv; a plan that leaves one out is accepted anyway, and the runtime appends the missing ones itself (event PLAN_VERIFICATION_KEPT, reply verification_kept_by_runtime)";
+const RETIRED_VERIFICATION_NOTE: &str = "verification commands the owner retired by telling the runtime in chat to remove or stop using the path they run (owner_event is that message). They are no longer owed: do not put them in plan.verification; plan the owner's instruction (remove the path, use only the project's own checks) instead";
 const RULE_FILE_NOTE: &str = "project rule files have no default write protection; the runtime approves edits like any other project file. Only an explicit owner deny-write: <path> protects a path; allow-write: <path> lifts that denial. Respect owner_write_denials and do not ask the owner to permit a rule-file edit";
 /// Budget for the host facts recorded at task start.
 const ENVIRONMENT_BUDGET: usize = 2_500;
