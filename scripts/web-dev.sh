@@ -81,6 +81,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror "$root/scripts/owned-test-process.c" -o "$
 mkdir -m 700 "$scratch"/{home,run,config,state,cache,data,projects}
 live_env=() live_project_owned=
 project_root=$scratch/projects/example
+allowed_root=$scratch/projects
 gitq() { env HOME="$scratch/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git "$@"; }
 if ((live)); then
   printf '%s\n' "$approval_ref" >"$scratch/live-approval-ref"
@@ -94,7 +95,7 @@ if ((live)); then
     gitq -C "$live_project" add README.md
     gitq -C "$live_project" -c user.name=webdev -c user.email=webdev@localhost -c commit.gpgsign=false commit -q --no-verify -m 'Initial commit'
   fi
-  project_root=$live_project
+  project_root=$(realpath -e -- "$live_project")
   # Release settings are read-only inputs; the private Dev config root gets a sanitized copy.
   [[ -d $live_config_source ]] || { echo "Release machine settings not found at $live_config_source" >&2; exit 1; }
   mkdir -p -m 700 "$scratch/config/cortex-workspace-dev/cortex"
@@ -109,6 +110,8 @@ if ((live)); then
   [[ -z ${CLAUDE_CONFIG_DIR:-} ]] || live_env+=(CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR")
   live_home=$real_home
   live_env+=(WEBDEV_LIVE=1 WEBDEV_PROJECT_ROOT="$project_root")
+  # The service admits projects only below its one allowed root: the live project itself, wherever it lives.
+  allowed_root=$project_root
 else
   mkdir "$scratch/projects/example"
   gitq -C "$scratch/projects/example" init -q --template=
@@ -118,7 +121,7 @@ export HOME="$live_home" XDG_RUNTIME_DIR="$scratch/run" XDG_CONFIG_HOME="$scratc
 export WEBDEV_SCRATCH="$scratch" WEBDEV_SOCKET="$scratch/run/cortex-workspace-dev/service.sock" TMPDIR="$scratch"
 unset CORTEX_ROUTING CORTEX_WORKSPACE_DEV_EXTRACTED_PREFIX DBUS_SESSION_BUS_ADDRESS
 start_service() {
-  start_owned_test "$service_slot" "$scratch/service.out" "$scratch/service.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" "${live_env[@]}" "$service" "$scratch/projects" "$root" "${service_args[@]}"
+  start_owned_test "$service_slot" "$scratch/service.out" "$scratch/service.err" env -i HOME="$HOME" PATH="$PATH" TMPDIR="$TMPDIR" LANG="${LANG:-C.UTF-8}" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" "${live_env[@]}" "$service" "$allowed_root" "$root" "${service_args[@]}"
   service_pid=${owned_test_pid[$service_slot]}
   for ((i=0;i<600;i++)); do
     [[ -S $WEBDEV_SOCKET ]] && break

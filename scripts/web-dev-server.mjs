@@ -5,27 +5,16 @@ import { writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { createPolicy } from "./web-dev-policy.mjs";
 
 const root = process.cwd(), scratch = process.env.WEBDEV_SCRATCH;
 if (!scratch || !process.env.WEBDEV_SOCKET) throw new Error("private run required");
 const require = createRequire(resolve(root, "packages/workspace-ui/package.json"));
 const { createServer } = await import(require.resolve("vite"));
 const token = randomBytes(32).toString("hex");
-const direct = new Set(["service.status","service.capabilities","projects.list","projects.register","projects.activate","projects.status","projects.rename","projects.remove","native.query","native.board","native.board.snapshot","machine.call","sidebar.read","sidebar.markSeen","directories.search","directories.cancel"]);
-const machineReads = new Set(["overview","workflow.describe","config.read","project.config.read","repo.snapshot","task.diff","repo.file","repo.list","repo.skills","workers","product.read","product.board","product.facts"]);
-const workspaceReads = new Set(["project.snapshot","tasks.list","tasks.get","executions.get","decisions.list","decisions.get","results.get","reports.read","history.page","events.page","requests.get","tasks.create"]);
 // Engine execution is refused unless the launcher's paid live mode (--live) set WEBDEV_LIVE.
 const live = process.env.WEBDEV_LIVE === "1";
-const liveWorkspace = new Set(["tasks.edit","tasks.start","executions.pause","executions.resume","executions.stop","workers.guide","workers.stop","questions.list","questions.resolve","permissions.list","permissions.resolve","results.review","reports.page","history.earlier","history.tail","history.tailCompact","history.pageCompact","history.step","tasks.page","tasks.board","tasks.description","tasks.state","tasks.options","project.status"]);
-const liveMachineActions = new Set(["product.task","product.sprint","settings.assistant"]);
-function allowed(op, message) {
-  if (live && op === "machine.call" && liveMachineActions.has(message?.op)) return true;
-  if (live && op === message?.operation && liveWorkspace.has(op)) return true;
-  if (op === "machine.call") return machineReads.has(message?.op) || (message?.op === "product.task" && ["edit","result_text"].includes(message?.params?.action)) || (message?.op === "product.attachment" && ["upload","read"].includes(message?.params?.action)) || (message?.op === "project.paste_file" && ["stage","save","cancel"].includes(message?.params?.action));
-  if (direct.has(op)) return true;
-  if (op === "tasks.create" && !(typeof message?.payload?.draftTitle === "string" && message.payload.draftTitle.trim())) return false;
-  return workspaceReads.has(message?.operation) && op === message.operation;
-}
+const { allowed, method: socketMethod } = createPolicy(live);
 function frame(value) {
   const b = Buffer.from(JSON.stringify(value));
   if (!b.length || b.length > 8 * 1024 * 1024) throw Error("frame limit");
@@ -103,7 +92,7 @@ const plugin = {name:"private-webdev-bridge", configureServer(server) {
       for await (const chunk of req) { bytes += chunk.length; if (bytes > 8*1024*1024) throw Error("request too large"); chunks.push(chunk); }
       const {operation,message} = JSON.parse(Buffer.concat(chunks).toString());
       if (!allowed(operation,message)) throw Error("web_dev_operation_refused");
-      const method = direct.has(operation) ? operation : "workspace";
+      const method = socketMethod(operation);
       const result = await rpc(method,message);
       res.writeHead(200,{"content-type":"application/json"}); res.end(JSON.stringify({result}));
     } catch (e) { res.writeHead(400,{"content-type":"application/json"}); res.end(JSON.stringify({error:String(e.message || "request failed")})); }

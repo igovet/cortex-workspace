@@ -1011,16 +1011,22 @@ in the run directory as `live-approval-ref`. It cannot be combined with `--seed`
   `$HOME/.cache/cortex-scratch/live-projects/`, removed on exit when the launcher
   created it. A given project must be an absolute Git top level outside the checkout and
   without a `.cortex` or `.cortex-dev` marker; it is never deleted.
-- The bridge (`WEBDEV_LIVE=1`) additionally allows task edit/start, execution and
-  worker control, question and permission resolution, result review, and the
-  `product.task`, `product.sprint` and `settings.assistant` machine operations;
-  the seeded and default modes keep refusing them. It stays on loopback behind
+- The service's one allowed root is the live project itself, so a project outside
+  the private run directory registers and activates.
+- The bridge (`WEBDEV_LIVE=1`) additionally allows task edit/start, answering
+  decision cards (`decisions.answer`), the `executions.prompt`, `executions.control`
+  (Pause, Stop, resume) and `executions.cancel` methods (forwarded as direct socket
+  methods, not wrapped in `workspace`), worker control, question and permission
+  resolution, result review, and the `product.task`, `product.sprint`,
+  `product.message`, `product.comment` and `settings.assistant` machine operations;
+  the seeded and default modes keep refusing them. Its operation policy is
+  `scripts/web-dev-policy.mjs`, tested by `node --test scripts/web-dev-policy.test.mjs`. It stays on loopback behind
   the capability fragment in `<run>/url`.
 
 Choose a light model route yourself; do not escalate. Record rendered outcomes
 and report paid checks that were not run.
 
-Worker messaging and native history-follow are not forwarded by this bridge.
+Native history-follow is not forwarded by this bridge, and worker messaging is forwarded only in paid live mode.
 For a no-paid substitute, use the mocked-machine worker-message test in
 `packages/workspace-ui/test/real-screens.test.tsx` (the “targets a worker safe
 point” case) and the isolated service test
