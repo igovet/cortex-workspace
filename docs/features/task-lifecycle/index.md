@@ -577,6 +577,16 @@ than 1) and any `REVIEW_NOT_REQUIRED`, `VERIFICATION_REVISED`, `VERIFICATION_FAI
 `REVIEW_CHANGES_REQUESTED`, `REPLAN_REQUEST_ACCEPTED`, `RETURNED_TO_COORDINATOR` or
 `TASK_REOPENED` event keep the coordinator too.
 
+A writing turn's change list is complete whenever the engine can no longer write when
+it is taken: after the engine's reply (including its reply to a cancel), after an
+observed engine exit, and after a turn the runtime itself cancelled (a revoked worker,
+a tripped turn guard, owner guidance preemption) whose engine did not answer the
+cancel. In that last case the runtime terminates the engine process, waits for its
+observed exit and then lists the checkout against the turn baseline
+(`changed_paths_source: listing_after_engine_exit`), so the review of that turn
+requires its actual changed files rather than the whole checkout. Only a turn that
+ended without a reply and without a confirmed engine exit stays `turn_outcome_unknown`.
+
 A reviewer's packet lists its changed files from the same two manifests plus the
 writes the task's sessions recorded (including writes under Git-ignored paths), with
 `complete: true` whenever both manifests are trustworthy; changed Git-ignored files only

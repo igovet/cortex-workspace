@@ -2662,7 +2662,11 @@ fn file_coverage(
     // Bytes an earlier completed review of this task already read in full are
     // not read again: a later round reviews only what changed since.
     if let (Some(path), Some(sha)) = (file["path"].as_str(), file["current_sha256"].as_str()) {
-        if !sensitive && reviewed_before(db, task, assignment, path, sha, None)? {
+        // A file the previous review flagged in a finding is read again (`previous_finding`).
+        if !sensitive
+            && file["previous_finding"] != true
+            && reviewed_before(db, task, assignment, path, sha, None)?
+        {
             return Ok(FileCoverage::Covered);
         }
     }
@@ -2740,6 +2744,31 @@ pub(super) fn reviewed_before(
     only_assignment: Option<&str>,
 ) -> CoreResult<bool> {
     let key = format!("file-read:{}", crate::digest(path.as_bytes()));
+    // Reads of a review assignment the runtime replaced after it was lost (a service
+    // restart, a lost worker): its node row now belongs to the replacement, so only
+    // the retry event names it. Only review-stage nodes count; the read is bound to
+    // the exact bytes, like any other.
+    let replaced = if only_assignment.is_none() {
+        db.prepare(
+            "SELECT json_extract(e.payload_json,'$.previous_assignment'), r.result_json
+             FROM runtime_events e
+             JOIN runtime_nodes n ON n.task_id=e.task_id AND n.stage='review'
+               AND n.node_id=json_extract(e.payload_json,'$.node')
+               AND n.revision=json_extract(e.payload_json,'$.revision')
+             JOIN trusted_channels c ON c.task_id=e.task_id
+               AND c.assignment_id=json_extract(e.payload_json,'$.previous_assignment')
+             JOIN runtime_requests r ON r.task_id=e.task_id AND r.actor=c.channel_id
+               AND r.request_key=? AND r.operation='native_file_read'
+             WHERE e.task_id=? AND e.type='ASSIGNMENT_RETRIED'
+               AND json_extract(e.payload_json,'$.previous_assignment')<>?",
+        )?
+        .query_map((&key, task, assignment), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     let reads = db
         .prepare(
             "SELECT n.assignment_ref, r.result_json FROM runtime_nodes n
@@ -2757,7 +2786,7 @@ pub(super) fn reviewed_before(
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    for (earlier, raw) in reads {
+    for (earlier, raw) in reads.into_iter().chain(replaced) {
         let Ok(read) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
@@ -2809,6 +2838,14 @@ pub fn mark_reviewed_before(
         })
         .filter_map(|file| Some((file["path"].as_str()?, file["current_sha256"].as_str()?)))
         .collect();
+    let flagged: BTreeSet<String> = packet["previous_review"]["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|finding| finding["files"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
     let mut invalidated_reads = Vec::new();
     let mut marked = 0usize;
     let mut needs_read = 0usize;
@@ -2829,7 +2866,11 @@ pub fn mark_reviewed_before(
                 }
                 continue;
             };
-            let seen = reviewed_before(db, task, assignment, path, sha, None)?;
+            // The previous review's findings name problems: those files are read
+            // again after the repair even at unchanged bytes.
+            let flagged_by_previous = flagged.contains(path);
+            let seen = !flagged_by_previous
+                && reviewed_before(db, task, assignment, path, sha, None)?;
             let prior_sha = previous_files
                 .get(path)
                 .copied()
@@ -2867,6 +2908,11 @@ pub fn mark_reviewed_before(
                 {
                     needs_read += 1;
                 }
+            }
+            if flagged_by_previous {
+                file["previous_finding"] = json!(true);
+            } else if let Some(entry) = file.as_object_mut() {
+                entry.remove("previous_finding");
             }
         }
     }
