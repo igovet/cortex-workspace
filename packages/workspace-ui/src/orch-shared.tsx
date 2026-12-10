@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createUniqueId, For, onMount, Show, type JSX } from "solid-js";
-import { defaultsProblems, mcpProblems, missingSections, profileChanges, profileDifferences, profileState, PROFILE_SECTION_LABELS, PROFILE_SECTIONS, projectsWithRouting, routingFor, routingProblems, routingSource, sessionsOf, SURFACE_LABELS, type McpServer, type RoutingRules, type UserDefaults } from "@cortex/workspace-domain";
+import { defaultsProblems, isBuiltInMcp, mcpProblems, missingSections, profileChanges, profileDifferences, profileState, PROFILE_SECTION_LABELS, PROFILE_SECTIONS, projectsWithRouting, routingFor, routingProblems, routingSource, sessionsOf, SURFACE_LABELS, type McpServer, type RoutingRules, type UserDefaults } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { A, I, MenuItem, Pop } from "./kit";
 import { Page, revealCutIn, StatusLane, Toolbar, type StripItem } from "./layout";
@@ -68,8 +68,7 @@ export type McpDoc = { servers: McpServer[]; overrides: Record<string, boolean> 
  * project's own registry (its own servers plus its on or off choices for machine servers) instead of the machine's. `value`
  * and `set` are the server list in both, so the pages that edit servers need not know which one they edit.
  */
-export const isBuiltInMcp = (server: McpServer) =>
-  ["codebase-memory-mcp", "playwright"].includes(server.name) && server.unsupportedKeys.includes("@workspace/built-in");
+export { isBuiltInMcp };
 
 export function useMcp() {
   const ws = useWs(), saved = notSaved(), name = useProjectName();

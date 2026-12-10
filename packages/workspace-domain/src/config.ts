@@ -22,9 +22,12 @@ export function diffPaths(a: unknown, b: unknown, at = ""): string[] {
   return [at || "value"];
 }
 
+/** The servers the Workspace itself adds to the machine's list. They are not in mcp-servers.json, so a profile never stores them. */
+export const isBuiltInMcp = (server: McpServer) =>
+  ["codebase-memory-mcp", "playwright"].includes(server.name) && server.unsupportedKeys.includes("@workspace/built-in");
 const mcpPolicy = (s: McpServer): McpPolicy => { const { command: _c, args: _a, env: _e, handTools: _h, unsupportedKeys: _u, problem: _p, containment: _n, ...rest } = s; return structuredClone(rest); };
 export function capture(surfaces: MachineConfig["surfaces"], sessions: Record<string, number>): ProfileSections {
-  return { routing: structuredClone(surfaces.routing), defaults: structuredClone(surfaces.user_defaults), mcp: surfaces.mcp_servers.map(mcpPolicy), sessions: { ...sessions } };
+  return { routing: structuredClone(surfaces.routing), defaults: structuredClone(surfaces.user_defaults), mcp: surfaces.mcp_servers.filter(s => !isBuiltInMcp(s)).map(mcpPolicy), sessions: { ...sessions } };
 }
 export const sessionsOf = (machine: Machine) => Object.fromEntries(machine.connections.map(c => [c.id, c.sessions]));
 export const captureProfile = (machine: Machine) => capture(machine.config.surfaces, sessionsOf(machine));

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { usageFor, addCoordinatorModel, consultationListed, kindLabel, ROLE_CATALOG, WORK_KINDS, setPreferred, capture, configIssues, coordinatorAllowed, coordinatorChoices, coordinatorSeed, removeCoordinatorModel, setCoordinatorTier, startCoordinatorList, coordinatorEfforts, coordinatorResolution, emptyWorkspace, machineDefaults, NEUTRAL_POLICY, orderedEfforts, permitted, policyOf, previewRoute, profileChanges, resolveEffort, routingProblems, sessionsOf, setTier, setTierRange, tierEffort, tierFor, tierRange } from "../src";
+import { usageFor, addCoordinatorModel, consultationListed, kindLabel, ROLE_CATALOG, WORK_KINDS, setPreferred, capture, configIssues, coordinatorAllowed, coordinatorChoices, coordinatorSeed, removeCoordinatorModel, setCoordinatorTier, startCoordinatorList, coordinatorEfforts, coordinatorResolution, emptyWorkspace, machineDefaults, NEUTRAL_POLICY, orderedEfforts, permitted, policyOf, previewRoute, profileChanges, profileState, profileDifferences, resolveEffort, routingProblems, sessionsOf, setTier, setTierRange, tierEffort, tierFor, tierRange } from "../src";
 
 describe("automatic role tiers", () => {
   it("scales planning, general work and exploration by complexity", () => {
@@ -53,6 +53,16 @@ describe("profile changes in words", () => {
     return machine;
   };
   it("has nothing to say when nothing changed", () => expect(profileChanges(changed())).toEqual([]));
+  it("does not count the Workspace's built-in MCP servers, which no profile stores, as a difference", () => {
+    const machine = changed(), c = machine.config;
+    const builtIn = { ...c.surfaces.mcp_servers[0], name: "playwright", enabled: true, unsupportedKeys: ["@workspace/built-in"] };
+    c.surfaces.mcp_servers = [...c.surfaces.mcp_servers, builtIn, { ...builtIn, name: "codebase-memory-mcp" }];
+    expect(profileDifferences(c, sessionsOf(machine))).toEqual([]);
+    expect(profileState(c, sessionsOf(machine))).toBe("in_sync");
+    expect(profileChanges(machine)).toEqual([]);
+    c.surfaces.mcp_servers[0].enabled = false;
+    expect(profileDifferences(c, sessionsOf(machine)).map(x => x.section)).toEqual(["mcp"]);
+  });
   it("names models, settings, servers and connections, and no key or id", () => {
     const machine = changed(), c = machine.config;
     c.surfaces.routing.engines["claude-agent-acp"].enabled = ["opus"];

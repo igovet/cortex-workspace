@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, Show } from "solid-js";
 import { autoOn, consultationListed, autoVerdict, CONNECTION_ENGINE, denyTokens, EFFORT_LEVELS, effortLabel, engineInUse, ENGINES, notOffered, orderedEfforts, orphanTokens, policyOf, setDeny, setEngineUse, setModelAuto, setModelEnabled, setPolicy, setPreferred, setProvider, setStretch, setTier, setTierRange, TIER_LABELS, TIERS, tierRange, WORK_KINDS, type CatalogueModel, type EngineKey, type ModelPolicy, type Problem, type RoutingRules, type Tier } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { A, I } from "./kit";
@@ -178,10 +178,19 @@ export function EnginesModels() {
   const v = () => d.value(), m = () => ws.machine(), cat = () => m().config.catalogue;
   const [open, setOpen] = createSignal<string | null>(null);
   const orphans = createMemo(() => [...orphanTokens(v(), cat()).map(t => ({ t, list: "deny" as const })), ...v().autoAllow.filter(t => !ENGINES.some(e => cat()[e.id].models.some(x => `${e.id}/${x.id}` === t))).map(t => ({ t, list: "auto" as const }))]);
+  /** The model rows whose details hold a field to fix, in the order the page draws them. A closed row would hide it, so the first one opens by itself. */
+  const badRows = createMemo(() => ENGINES.flatMap(e => cat()[e.id].models.filter(x => v().engines[e.id].enabled.includes(x.id) && d.problems().some(q => q.path.startsWith(`models.${e.id}.policy.${x.id}.`))).map(x => `${e.id}:${x.id}`)));
+  createEffect(on(() => badRows()[0], key => { if (key && !badRows().includes(open() ?? "")) setOpen(key); }));
+  /** Problems of the same routing file that this page draws no field for (pins, quota windows, coordinator models), each with the page that does. */
+  const elsewhere = () => d.problems().flatMap((q): { q: Problem; page: "routing" | "coordinator" }[] => /^pin\./.test(q.path) || q.path.startsWith("quota_windows") ? [{ q, page: "routing" }] : q.path.startsWith("coordinator_models") ? [{ q, page: "coordinator" }] : []);
   const dropToken = (x: { t: string; list: "deny" | "auto" }) => d.set(x.list === "deny" ? setDeny(v(), v().deny.filter(t => t !== x.t)) : { ...v(), autoAllow: v().autoAllow.filter(t => t !== x.t) });
   return <Shell section="engines" wide title="Engines and models" lead="How automatic routing uses the models you switched on. Every model stays selectable by hand." bar={<Bar d={d} />}
     head={<A class="btn btn-line btn-sm" to={orchTo(m().id, "effective")}><I n="eye" s={12} />Preview routes</A>}>
     <SourceStrips />
+    <Show when={elsewhere().length > 0}>
+      <div class="note-box" role="alert"><I n="alert" s={14} /><span>Also to fix in this file, on another page:{" "}
+        <For each={elsewhere()}>{x => <><A class="lnk" to={orchTo(m().id, x.page)}>{x.q.message}</A>{" "}</>}</For></span></div>
+    </Show>
     <section class="set-grp" aria-labelledby="set-legend-h">
       <SetH title={<span id="set-legend-h">What these switches change</span>}><Hint text={HELP.switchesLegend} label="engine and model switches" /></SetH>
       <div class="surface ws-pad ws-legend">
@@ -222,7 +231,7 @@ export function EnginesModels() {
                   <span class="trunc"><span class="w500 trunc">{x.label}</span><span class="sub mono trunc">{x.id}</span></span>
                   <span><Sw label={`Pick ${x.label} automatically`} checked={isAuto()} disabled={off() ?? (rules().enabled.includes(x.id) ? undefined : "Switched off under Models")} onChange={on => d.set(setModelAuto(v(), e.id, x.id, on))} /><Show when={tierError()}><span class="ws-err" data-problem="">Choose a tier.</span></Show></span>
                   <span><Tiers label={x.label} on={rules().tiers[x.id] ?? []} disabled={off() ?? (isAuto() ? undefined : "Turn on Automatic first")} onChange={(t, on) => d.set(setTier(v(), e.id, x.id, t, on))} /></span>
-                  <span class="cap muted trunc">{preferredWords(p())}</span>
+                  <span class="cap muted trunc">{preferredWords(p())}<Show when={!isOpen() && badRows().includes(key)}><button class="ws-err" data-problem="" onClick={() => setOpen(key)}>Fix in details</button></Show></span>
                   <button class="ib ws-ib" aria-label={`Details of ${x.label}`} aria-expanded={isOpen()} onClick={() => setOpen(isOpen() ? null : key)}><I n={isOpen() ? "chevron-down" : "chevron-right"} s={14} /></button>
                 </div>
                 <Show when={isOpen()}>

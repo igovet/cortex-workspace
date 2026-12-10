@@ -249,6 +249,22 @@ describe("orchestration settings, organised as the Cortex settings panel", () =>
     expect(value.engines["claude-agent-acp"].tiers.opus).toEqual(["standard"]);
   });
 
+  it("Engines and models: a field to fix inside a model's details opens by itself and Go to the first reaches it", async () => {
+    await open(`${M}/orchestration/engines`, world(c => {
+      const e = c.surfaces.routing.engines["claude-agent-acp"];
+      e.auto = ["opus"]; e.tiers = { opus: ["standard"] };
+      e.policy = { opus: { effortFloor: null, maxEffort: null, effortLadder: null, alsoStandardFor: null, preferredFor: ["code"], preferredWhen: null, requestNames: null, tierEfforts: null } };
+    }));
+    expect($(".ws-mdetail")).toBeNull();
+    $<HTMLInputElement>('input[aria-label="Pick Opus automatically"]')!.click();
+    await settled();
+    expect(button("Save routing rules on This machine")!.dataset.why).toBe("Fix 1 field");
+    expect($(".ws-mdetail .ws-err[data-problem]")?.textContent).toBe("Turn on Auto first.");
+    button("Go to the first")!.click();
+    await settled();
+    expect($(".ws-mdetail .ws-err[data-problem]")).toBeTruthy();
+  });
+
   it("keeps one routing draft across Models, Engines and models and Routing, with no prompt between them", async () => {
     await open(`${M}/orchestration/models`);
     $<HTMLInputElement>('input[aria-label="Opus enabled"]')!.click();
