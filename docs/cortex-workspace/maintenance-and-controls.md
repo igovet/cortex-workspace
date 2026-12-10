@@ -8,7 +8,7 @@ release or privileged installation result.
 
 Settings → Updates is application-local. Dev explicitly says that updates come
 from local builds and cannot query or install the release feed. Release checks
-the stable latest GitHub release of `igovet/cortex-orch-acp` on **Check for
+the stable latest GitHub release of `igovet/cortex-workspace` on **Check for
 updates**. It compares the tag's Debian version with `dpkg-query`, using
 `dpkg --compare-versions`; equal/older versions and prereleases are not offered.
 Release notes are bounded plain text, never rendered HTML.

@@ -1433,8 +1433,8 @@ acknowledgement for the whole task to end.
 ### 1. Build the agent
 
 ```bash
-git clone https://github.com/igovet/cortex-orch-acp.git
-cd cortex-orch-acp
+git clone https://github.com/igovet/cortex-workspace.git
+cd cortex-workspace
 cargo build --locked --offline -p cortex-acp -p cortex-owner-tools
 ```
 

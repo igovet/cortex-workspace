@@ -21,7 +21,12 @@ use tokio::{io::AsyncReadExt, process::Command};
 mod update_wire;
 
 pub const MODE: &str = "--native-maintenance-worker";
-const RELEASES: &str = "https://api.github.com/repos/igovet/cortex-orch-acp/releases/latest";
+const RELEASES: &str = "https://api.github.com/repos/igovet/cortex-workspace/releases/latest";
+/// Release downloads of this repository, under its current name and the name it had before (GitHub redirects the old one).
+const DOWNLOADS: [&str; 2] = [
+    "https://github.com/igovet/cortex-workspace/releases/download/",
+    "https://github.com/igovet/cortex-orch-acp/releases/download/",
+];
 const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
 fn terminal(v: &Value) -> bool {
     matches!(
@@ -132,7 +137,7 @@ fn digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 fn release_url(url: &str, archive: bool) -> Result<()> {
-    if url.starts_with("https://github.com/igovet/cortex-orch-acp/releases/download/")
+    if DOWNLOADS.iter().any(|prefix| url.starts_with(prefix))
         || !archive && url.starts_with("https://api.github.com/")
     {
         Ok(())
@@ -1152,9 +1157,17 @@ mod tests {
         assert!(digest(&path.join("status-link")).is_err());
     }
     #[test]
+    fn release_downloads_are_accepted_under_the_current_and_former_repository_name() {
+        for repo in ["cortex-workspace", "cortex-orch-acp"] {
+            let url = format!("https://github.com/igovet/{repo}/releases/download/v1.0.7/a.deb");
+            assert!(release_url(&url, true).is_ok(), "{repo}");
+        }
+        assert!(release_url("https://github.com/igovet/other/releases/download/v1/a.deb", true).is_err());
+    }
+    #[test]
     fn signed_release_requires_exact_assets_and_identity() {
         let name = "cortex-workspace_1.0.7_amd64.deb";
-        let url = "https://github.com/igovet/cortex-orch-acp/releases/download/v1.0.7/";
+        let url = "https://github.com/igovet/cortex-workspace/releases/download/v1.0.7/";
         let mut release = json!({"tag_name":"v1.0.7","body":"notes","assets":[
             {"name":name,"browser_download_url":format!("{url}{name}")},
             {"name":format!("{name}.sha256"),"browser_download_url":format!("{url}{name}.sha256")},
