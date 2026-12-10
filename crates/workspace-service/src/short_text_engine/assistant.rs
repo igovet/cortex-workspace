@@ -90,7 +90,7 @@ pub async fn run(
     if launch.engine == EngineKind::Codex && launch.codex_launcher.is_none() {
         return Err("codex_hardening_unavailable");
     }
-    // OpenCode asks for every tool call and has no read-only mode to select.
+    // OpenCode has no read-only mode to select.
     if launch.engine == EngineKind::OpenCode {
         return Err("engine_unavailable");
     }

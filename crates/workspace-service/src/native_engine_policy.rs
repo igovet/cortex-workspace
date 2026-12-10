@@ -70,7 +70,7 @@ pub(crate) const CODEX_WORKER_PROFILE_MODE: &str = "permission-profile:cortex-wo
 ///   escalations go to Codex's own automatic reviewer). The profile only narrows
 ///   `workspace-write`: it is `:workspace` with more read-only paths, and the
 ///   launcher pins its approval policy to `on-request` with the user reviewer.
-/// - OpenCode: `cortex`, whose permissions ask for every tool.
+/// - OpenCode: `cortex`, whose permissions are deny-by-default (`opencode_config_for`).
 ///
 /// A mode the engine does not offer refuses the start with
 /// `restricted_mode_unavailable`; no wider mode is substituted.

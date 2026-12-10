@@ -1605,6 +1605,21 @@ impl NativeHost {
                     }
                     None => false,
                 };
+                // OpenCode's permission configuration allows the attached external MCP
+                // servers like the `cortex` gateway (each call is re-checked by its
+                // relay). A consultant works from its packet and gets none.
+                if engine_kind == EngineKind::OpenCode
+                    && !matches!(
+                        identity.profile.as_deref(),
+                        Some("senior-consultant" | "worker-senior-consultant")
+                    )
+                {
+                    let names: Vec<String> = external.iter().filter_map(|a| a.name()).collect();
+                    launch.base_environment.insert(
+                        cortex_engine::environment::OPENCODE_MCP_SERVERS.into(),
+                        serde_json::to_string(&names).unwrap_or_default(),
+                    );
+                }
                 // A confined engine reaches its relays' brokers only through these
                 // directories, shown read-only in its view; nothing else of the store.
                 launch.expose(

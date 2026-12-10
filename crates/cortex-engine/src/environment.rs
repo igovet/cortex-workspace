@@ -81,12 +81,66 @@ pub const OPENCODE_AGENT: &str = "cortex";
 ///   offers only `cortex`. Without it OpenCode offers `build` and `plan`, the
 ///   runtime's mode check refuses the start (`restricted_mode_unavailable`) and
 ///   every coordinator or worker launch fails before its first turn.
-/// - Every tool call asks (`session/request_permission`, answered by the runtime's
-///   permission bridge); `task`, `question` and `skill` are denied.
+/// - Permissions are deny-by-default and mirror what a Claude or Codex session has:
+///   the native `read`, `glob`, `grep`, `edit`, `write`, `webfetch` and
+///   `websearch` tools and an `external_directory` access ask
+///   (`session/request_permission`, answered by the runtime's path-aware
+///   classifier exactly as for the other engines); `execute` (Code Mode, the only
+///   way to reach MCP tools) is available; every MCP tool of the `cortex` gateway
+///   and of the attached external servers is allowed because the gateway re-checks
+///   channel, role, stage and arguments inside each call. The native `shell`
+///   (Claude's `Bash`, Codex's `shell_tool` are off too), OpenCode's own session,
+///   worktree and automation tools, media generation, `task`, `question` and
+///   `skill` are not offered to the model at all, so commands go through
+///   `command_run` and no tool call raises a card for an action the other engines
+///   run silently.
 /// - No update check and no sharing.
 ///
 /// Session launches attach their private role instruction file before spawning.
 pub fn opencode_config_content() -> String {
+    opencode_config_for(&[])
+}
+/// Environment key of [`LaunchSpec::base_environment`] that carries a JSON array
+/// of the external MCP server names attached to an OpenCode session.
+pub const OPENCODE_MCP_SERVERS: &str = "CORTEX_OPENCODE_MCP_SERVERS";
+/// [`opencode_config_content`] with the external MCP servers `servers` allowed
+/// like the `cortex` gateway (OpenCode names an MCP tool `<server>_<tool>`,
+/// every character outside `[A-Za-z0-9_-]` replaced by `_`).
+pub fn opencode_config_for(servers: &[String]) -> String {
+    let mut permission = serde_json::Map::new();
+    permission.insert("*".into(), "deny".into());
+    for ask in [
+        "read",
+        "glob",
+        "grep",
+        "edit",
+        "write",
+        "webfetch",
+        "websearch",
+        "external_directory",
+    ] {
+        permission.insert(ask.into(), "ask".into());
+    }
+    permission.insert("execute".into(), "allow".into());
+    for deny in ["shell", "task", "question", "skill", "opencode_*"] {
+        permission.insert(deny.into(), "deny".into());
+    }
+    permission.insert("cortex_*".into(), "allow".into());
+    for server in servers {
+        let name: String = server
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if !name.is_empty() && name != OPENCODE_AGENT {
+            permission.insert(format!("{name}_*"), "allow".into());
+        }
+    }
     serde_json::json!({
         "autoupdate": false,
         "share": "disabled",
@@ -98,12 +152,7 @@ pub fn opencode_config_content() -> String {
             "plan": {"disable": true},
             "title": {"disable": true},
         },
-        "permission": {
-            "*": "ask",
-            "task": "deny",
-            "question": "deny",
-            "skill": "deny"
-        },
+        "permission": permission,
     })
     .to_string()
 }
@@ -291,7 +340,12 @@ impl LaunchSpec {
     pub fn launch_environment(&self) -> Result<BTreeMap<String, String>> {
         let mut env = self.environment()?;
         if self.engine == EngineKind::OpenCode {
-            env.insert("OPENCODE_CONFIG_CONTENT".into(), opencode_config_content());
+            let servers: Vec<String> = self
+                .base_environment
+                .get(OPENCODE_MCP_SERVERS)
+                .and_then(|json| serde_json::from_str(json).ok())
+                .unwrap_or_default();
+            env.insert("OPENCODE_CONFIG_CONTENT".into(), opencode_config_for(&servers));
             env.insert("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into());
             env.insert("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into());
         }
@@ -347,8 +401,14 @@ mod launch_diagnostics {
             config["plugin"],
             serde_json::json!(["-opencode.agent", "-opencode.plan"])
         );
-        assert_eq!(config["permission"]["*"], "ask");
+        assert_eq!(config["permission"]["*"], "deny");
         assert_eq!(config["permission"]["task"], "deny");
+        assert_eq!(config["permission"]["shell"], "deny");
+        assert_eq!(config["permission"]["cortex_*"], "allow");
+        assert_eq!(config["permission"]["execute"], "allow");
+        for tool in ["read", "glob", "grep", "edit", "write", "webfetch", "external_directory"] {
+            assert_eq!(config["permission"][tool], "ask", "{tool}");
+        }
         assert_eq!(env["OPENCODE_DISABLE_PROJECT_CONFIG"], "1");
         assert_eq!(env["OPENCODE_DISABLE_AUTOUPDATE"], "1");
         // The native data home still selects the owner's own OpenCode login.

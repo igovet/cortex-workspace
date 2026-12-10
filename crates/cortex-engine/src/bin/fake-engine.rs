@@ -5194,6 +5194,19 @@ pub async fn main() {
                     .unwrap();
                     continue;
                 }
+                // `opencode-config`: answers with the `OPENCODE_CONFIG_CONTENT` the
+                // process was launched with (what a real OpenCode would apply).
+                if text == "opencode-config" {
+                    let config = std::env::var("OPENCODE_CONFIG_CONTENT").unwrap_or_default();
+                    wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":config}}}})).await.unwrap();
+                    wire::write_frame(
+                        &mut output,
+                        &json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                    )
+                    .await
+                    .unwrap();
+                    continue;
+                }
                 // `working-folder`: answers with the session's `cwd` and the
                 // process's working directory, `session|process`.
                 // `tool-kind:<kind>`: one completed tool call of that ACP kind
