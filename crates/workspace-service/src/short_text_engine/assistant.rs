@@ -129,16 +129,17 @@ pub async fn run(
         None
     };
     let slot_identity = (launch.engine.name(), model);
+    let slot_home = launch.native_home.clone();
     let _session_slot = tokio::time::timeout(
         budget / 2,
-        crate::native_slots::admit_session(slot_identity.0, slot_identity.1, || None, |_| {}),
+        crate::native_slots::admit_session(&slot_home, slot_identity.0, slot_identity.1, || None, |_| {}),
     )
     .await
     .map_err(|_| "engine_start_busy")?
     .map_err(|_| "resource_admission_unavailable")?;
     tokio::time::timeout(
         budget / 2,
-        crate::native_slots::admit_request(slot_identity.0, slot_identity.1),
+        crate::native_slots::admit_request(&slot_home, slot_identity.0, slot_identity.1),
     )
     .await
     .map_err(|_| "engine_start_busy")?
@@ -233,7 +234,7 @@ pub async fn run(
             }
         }
         if let Err(error) = &reply {
-            crate::native_slots::observe_error(slot_identity.0, slot_identity.1, error);
+            crate::native_slots::observe_error(&slot_home, slot_identity.0, slot_identity.1, error);
         }
         let reply = reply.map_err(|_| "engine_failed")?;
         if asked.load(Ordering::SeqCst) || acted {

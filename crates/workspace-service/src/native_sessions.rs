@@ -865,7 +865,9 @@ impl NativeHost {
         // until one is free. The slot lives as long as the session driver.
         let slot_identity = (engine_kind.name(), route.model.clone());
         let slot_wait_event = std::sync::atomic::AtomicBool::new(false);
+        let slot_home = route.launch.native_home.clone();
         let session_slot = crate::native_slots::admit_session(
+            &slot_home,
             slot_identity.0,
             &slot_identity.1,
             || {
@@ -2198,7 +2200,7 @@ impl NativeHost {
                 &route.model,
                 route.parameters.get("thought_level").map(String::as_str),
             ),
-            session_slot: Some((session_slot, slot_identity.0, slot_identity.1)),
+            session_slot: Some((session_slot, slot_identity.0, slot_identity.1, slot_home)),
             resumed,
         })
     }
@@ -2609,7 +2611,7 @@ pub struct SessionDriver {
     ledger: Option<crate::native_routes::cost::Subject>,
     /// The owner-set provider/model session slot, held until the driver is dropped,
     /// and the engine and model its requests are rate-counted against.
-    session_slot: Option<(crate::native_slots::SessionSlot, &'static str, String)>,
+    session_slot: Option<(crate::native_slots::SessionSlot, &'static str, String, std::path::PathBuf)>,
     /// Set when this attempt continues an earlier engine session (`session/load`).
     resumed: Option<(cortex_core::session_resume::Kind, String)>,
 }
@@ -2829,9 +2831,9 @@ impl SessionDriver {
         if self.worker_refused() {
             return Err(CoreError::Refused("worker_refusal"));
         }
-        if let Some((_, engine, model)) = &self.session_slot {
+        if let Some((_, engine, model, home)) = &self.session_slot {
             // Owner-set requests per minute: a full minute waits, it never fails.
-            crate::native_slots::admit_request(engine, model).await?;
+            crate::native_slots::admit_request(home, engine, model).await?;
         }
         if self.active_steering != steering.is_some() {
             return Err(CoreError::Refused("active_steering_prompt_mismatch"));
@@ -3616,9 +3618,9 @@ impl SessionDriver {
             }
             return Err(CoreError::Refused("native_turn_degenerate"));
         }
-        if let (Some((_, engine, model)), Err(error)) = (&self.session_slot, &result) {
+        if let (Some((_, engine, model, home)), Err(error)) = (&self.session_slot, &result) {
             // A typed rate-limit refusal teaches the limiter this provider's ceiling.
-            crate::native_slots::observe_error(engine, model, error);
+            crate::native_slots::observe_error(home, engine, model, error);
         }
         if let Some(limit) = result
             .as_ref()

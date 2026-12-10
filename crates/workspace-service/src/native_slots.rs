@@ -28,7 +28,8 @@ use cortex_core::{CoreError, CoreResult};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    path::Path,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
@@ -269,17 +270,36 @@ impl Limiter {
     }
 }
 
-static GLOBAL: OnceLock<Arc<Limiter>> = OnceLock::new();
-static ENVIRONMENT: RwLock<Option<RouteEnvironment>> = RwLock::new(None);
+/// One machine's slot state, owned by the environment (its home folder) a session
+/// launched under: its settings, its limiter, what it learned and where each limit
+/// came from. Environments of one process (tests, a second service) never share it.
+#[derive(Default)]
+struct Machine {
+    environment: Option<RouteEnvironment>,
+    limiter: Arc<Limiter>,
+    sources: BTreeMap<String, Sources>,
+}
 
-pub(crate) fn global() -> Arc<Limiter> {
-    GLOBAL.get_or_init(|| Arc::new(Limiter::default())).clone()
+static MACHINES: Mutex<BTreeMap<std::path::PathBuf, Machine>> = Mutex::new(BTreeMap::new());
+
+fn machine<R>(home: &Path, f: impl FnOnce(&mut Machine) -> R) -> R {
+    let mut all = MACHINES.lock().unwrap_or_else(|e| e.into_inner());
+    f(all.entry(home.to_path_buf()).or_default())
+}
+
+/// The limiter of the machine whose sessions launch with `home`.
+pub(crate) fn limiter_of(home: &Path) -> Arc<Limiter> {
+    machine(home, |m| m.limiter.clone())
+}
+
+fn environment_of(home: &Path) -> Option<RouteEnvironment> {
+    machine(home, |m| m.environment.clone())
 }
 
 /// Remember where this machine's settings live. Called when a session route is
-/// resolved; until then (and in tests without it) nothing is limited.
+/// resolved; until then (and for a launch of any other home) nothing is limited.
 pub(crate) fn register(environment: &RouteEnvironment) {
-    *ENVIRONMENT.write().unwrap_or_else(|e| e.into_inner()) = Some(environment.clone());
+    machine(&environment.home, |m| m.environment = Some(environment.clone()));
 }
 
 fn now_epoch() -> f64 {
@@ -295,9 +315,8 @@ struct Sources {
     rpm: Option<String>,
 }
 
-static SOURCES: Mutex<BTreeMap<String, Sources>> = Mutex::new(BTreeMap::new());
 static PLAN_CACHE: Mutex<BTreeMap<String, (f64, Option<String>)>> = Mutex::new(BTreeMap::new());
-static LEARNED: Mutex<Option<(std::path::PathBuf, auto::Learned)>> = Mutex::new(None);
+static LEARNED: Mutex<BTreeMap<std::path::PathBuf, auto::Learned>> = Mutex::new(BTreeMap::new());
 /// A provider's plan name is re-read at most this often (seconds).
 const PLAN_TTL: f64 = 60.0;
 
@@ -319,11 +338,10 @@ fn plan_of(environment: &RouteEnvironment, provider: &str, now: f64) -> Option<S
 fn with_learned<R>(environment: &RouteEnvironment, now: f64, f: impl FnOnce(&mut auto::Learned) -> R) -> R {
     let dir = auto::state_dir(&environment.state);
     let mut guard = LEARNED.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.as_ref().is_none_or(|(path, _)| *path != dir) {
-        let learned = auto::Learned::load(&dir, now);
-        *guard = Some((dir, learned));
-    }
-    f(&mut guard.as_mut().unwrap().1)
+    let learned = guard
+        .entry(dir.clone())
+        .or_insert_with(|| auto::Learned::load(&dir, now));
+    f(learned)
 }
 
 /// The limits of one provider key: the owner's manual value where set, else what
@@ -355,9 +373,8 @@ fn merge(manual: Limits, found: &auto::Auto) -> (Limits, Sources) {
 /// document and what this machine found out. An unreadable document refuses:
 /// ignoring it would exceed a plan limit. The provider's own key is always present,
 /// so its sessions and requests are counted even while it has no limit.
-pub(crate) fn limits_of(engine: &str, model: &str) -> CoreResult<Vec<(String, Limits)>> {
-    let environment = ENVIRONMENT.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let Some(environment) = environment else {
+pub(crate) fn limits_of(home: &Path, engine: &str, model: &str) -> CoreResult<Vec<(String, Limits)>> {
+    let Some(environment) = environment_of(home) else {
         return Ok(Vec::new());
     };
     let mut out = availability::load(&environment)?.limits(engine, model);
@@ -370,21 +387,21 @@ pub(crate) fn limits_of(engine: &str, model: &str) -> CoreResult<Vec<(String, Li
         Some(i) => out[i].1 = limits,
         None => out.insert(0, (key.clone(), limits)),
     }
-    SOURCES.lock().unwrap_or_else(|e| e.into_inner()).insert(key, sources);
+    machine(home, |m| m.sources.insert(key, sources));
     Ok(out)
 }
 
 /// A rate-limit refusal from `engine`/`model`'s provider: lower and persist its
 /// learned ceiling. Other refusals (quota, authentication) are not rate signals.
-pub(crate) fn observe_provider_limit(engine: &str, model: &str, limit: cortex_engine::ProviderLimit) {
+pub(crate) fn observe_provider_limit(home: &Path, engine: &str, model: &str, limit: cortex_engine::ProviderLimit) {
     if limit.kind != cortex_engine::LimitKind::Rate {
         return;
     }
-    let Some(environment) = ENVIRONMENT.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+    let Some(environment) = environment_of(home) else {
         return;
     };
     let provider = provider_key(engine, model);
-    let (in_flight, recent) = global().usage(&format!("provider:{provider}"));
+    let (in_flight, recent) = limiter_of(home).usage(&format!("provider:{provider}"));
     let now = now_epoch();
     let tier = auto::tier_of(plan_of(&environment, &provider, now).as_deref()).map(|(n, _)| n);
     with_learned(&environment, now, |learned| {
@@ -395,35 +412,36 @@ pub(crate) fn observe_provider_limit(engine: &str, model: &str, limit: cortex_en
 }
 
 /// The slot identity of a finished engine error, for callers that hold only the error.
-pub(crate) fn observe_error(engine: &str, model: &str, error: &cortex_engine::Error) {
+pub(crate) fn observe_error(home: &Path, engine: &str, model: &str, error: &cortex_engine::Error) {
     if let Some(limit) = error.provider_limit() {
-        observe_provider_limit(engine, model, limit);
+        observe_provider_limit(home, engine, model, limit);
     }
 }
 
 /// The slot one session of `engine`/`model` holds for its life.
 pub(crate) async fn admit_session(
+    home: &Path,
     engine: &str,
     model: &str,
     watch: impl Fn() -> Option<CoreError>,
     on_wait: impl FnMut(&'static str),
 ) -> CoreResult<SessionSlot> {
-    global()
-        .session(|| limits_of(engine, model), watch, on_wait)
+    limiter_of(home)
+        .session(|| limits_of(home, engine, model), watch, on_wait)
         .await
 }
 
 /// Wait for one model request of `engine`/`model` inside its rate limit.
-pub(crate) async fn admit_request(engine: &str, model: &str) -> CoreResult<()> {
-    global()
-        .request(|| limits_of(engine, model), || None, |_| {})
+pub(crate) async fn admit_request(home: &Path, engine: &str, model: &str) -> CoreResult<()> {
+    limiter_of(home)
+        .request(|| limits_of(home, engine, model), || None, |_| {})
         .await
 }
 
 /// The live counts for Settings, each with where its limits came from.
-pub(crate) fn snapshot() -> Vec<Value> {
-    let sources = SOURCES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    global()
+pub(crate) fn snapshot(home: &Path) -> Vec<Value> {
+    let sources = machine(home, |m| m.sources.clone());
+    limiter_of(home)
         .snapshot()
         .into_iter()
         .map(|mut row| {
@@ -443,7 +461,7 @@ pub(crate) fn snapshot_with(
     availability: &availability::Availability,
     providers: &[String],
 ) -> Vec<Value> {
-    let mut rows = snapshot();
+    let mut rows = snapshot(&environment.home);
     let now = now_epoch();
     for provider in providers {
         let key = format!("provider:{provider}");
