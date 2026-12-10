@@ -43,7 +43,7 @@ function Appearance() {
           <button aria-current={ws.theme.pref() === t.id ? "true" : "false"} aria-pressed={ws.theme.pref() === t.id} onClick={() => ws.theme.setPref(t.id)}><I n={t.icon} s={14} />{t.label}</button>
         }</For></div>
       </Srow>
-      <Srow t="Notifications" d="Notify when something needs you outside the task or sprint on view: a question, a stopped task, a result to review, a failed task, a planning question or a paused sprint. Clicking one opens it. The desktop notification service must be available."><Sw label="Desktop notifications" checked={ws.panels.notifications()} disabled={ws.notify ? undefined : "Desktop notifications require the native app"} onChange={on => ws.panels.setNotifications(on)} /></Srow>
+      <Srow t="Notifications" d="Notify when something outside the task or sprint on view needs you; clicking one opens it."><Sw label="Desktop notifications" checked={ws.panels.notifications()} disabled={ws.notify ? undefined : "Needs the native app with its desktop notification service."} onChange={on => ws.panels.setNotifications(on)} /></Srow>
       <Show when={ws.notify && ws.panels.notifications()}><NotificationKinds /></Show>
       <StreamingTextSetting checked={ws.panels.showStreamingText()} onChange={ws.panels.setShowStreamingText} />
       <HapticsSetting />
