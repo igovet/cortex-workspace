@@ -544,7 +544,9 @@ fn carried_ids(plan: &Value, ids: &BTreeSet<String>) -> CoreResult<BTreeSet<Stri
             return Err(invalid());
         }
         let id = outcome_id(&entry["id"]).ok_or_else(invalid)?;
-        if report_id(&entry["report_ref"]).is_none() || !out.insert(id.to_owned()) {
+        // An absent report_ref is allowed: the runtime binds the id to its own record.
+        let report_ok = entry.get("report_ref").is_none_or(|r| r.is_null() || report_id(r).is_some());
+        if !report_ok || !out.insert(id.to_owned()) {
             return Err(invalid());
         }
         if !ids.contains(id) {
@@ -626,9 +628,11 @@ pub fn carry_forward_candidates(db: &Connection, task: &str) -> CoreResult<Vec<V
         .collect())
 }
 
-/// Replace each submitted carry-forward entry by the runtime's own record of it, or
-/// refuse the plan (`plan_carry_forward_unbound`) when the exact id and report are not
-/// among the approved deliveries of the plan in force. Nothing is carried on trust.
+/// Replace each submitted carry-forward entry by the runtime's own record of it. The
+/// outcome id decides: it is unique among the approved deliveries of the plan in force,
+/// so a stale, foreign or missing `report_ref` is corrected to the approving review's
+/// own report instead of refusing a mechanical copy. An id the latest approving review
+/// did not deliver is refused (`plan_carry_forward_unbound`); nothing is carried on trust.
 fn bind_carried_tx(db: &Connection, task: &str, plan: &mut Value) -> CoreResult<()> {
     let list = plan[CARRIED].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
@@ -642,7 +646,7 @@ fn bind_carried_tx(db: &Connection, task: &str, plan: &mut Value) -> CoreResult<
     for entry in &list {
         let found = candidates
             .iter()
-            .find(|c| c["id"] == entry["id"] && c["report_ref"] == entry["report_ref"])
+            .find(|c| c["id"] == entry["id"])
             .ok_or(CoreError::Refused("plan_carry_forward_unbound"))?;
         bound.push(found.clone());
     }

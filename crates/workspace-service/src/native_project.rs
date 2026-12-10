@@ -928,6 +928,9 @@ pub(super) fn plan_inputs_refusal(
         cortex_core::recovery_context::clear_owed_plan_inputs(db, task)?;
         return Ok(None);
     }
+    if cortex_core::recovery_context::waive_exhausted_owed_plan_inputs(db, task)? {
+        return Ok(None);
+    }
     let total = changed.len();
     let listed: Vec<String> = changed.iter().take(16).cloned().collect();
     cortex_core::recovery_context::record_owed_plan_inputs(db, task, &listed, total)?;
