@@ -20,7 +20,11 @@ const TASK: &str = "pipelined-review";
 
 fn accept_plan(store: &Store, nodes: &[&str]) {
     TaskMachine::new(store)
-        .create(TASK, "Change several files and review them while working", "owner")
+        .create(
+            TASK,
+            "Change several files and review them while working",
+            "owner",
+        )
         .unwrap();
     let tasks: Vec<_> = nodes
         .iter()
@@ -29,11 +33,21 @@ fn accept_plan(store: &Store, nodes: &[&str]) {
                 "dependencies":[],"scope":[format!("{id}.txt")]})
         })
         .collect();
-    let plan = support::with_goal(&json!({"tasks":tasks,"verification":[["/usr/bin/grep","-q","body","a.txt"]]}));
+    let plan = support::with_goal(
+        &json!({"tasks":tasks,"verification":[["/usr/bin/grep","-q","body","a.txt"]]}),
+    );
     store
         .write(|db| {
-            event_tx(db, TASK, "USER_STEERING", json!({"text":"Change files","request":"r"}))?;
-            db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?", [TASK])?;
+            event_tx(
+                db,
+                TASK,
+                "USER_STEERING",
+                json!({"text":"Change files","request":"r"}),
+            )?;
+            db.execute(
+                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+                [TASK],
+            )?;
             plan::accept_routed_tx(db, TASK, "coordinator", "initial-plan", &plan, &json!([]))?;
             Ok(())
         })
@@ -51,7 +65,9 @@ fn observe(root: &Path, nodes: &[&str]) -> (EvidenceSnapshot, BTreeMap<String, S
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         let hash = format!("{:x}", Sha256::digest(&bytes));
         all.update(&bytes);
-        snapshot.task_files.insert(name.clone(), format!("file:{mode:o}:{hash}"));
+        snapshot
+            .task_files
+            .insert(name.clone(), format!("file:{mode:o}:{hash}"));
         hashes.insert(name, hash);
     }
     snapshot.project_digest = Some(format!("{:x}", all.finalize()));
@@ -165,12 +181,9 @@ fn submit_result(
     report.report_id
 }
 
-
 fn start_nodes(store: &Store, root: &Path, nodes: &[&str]) {
     store
-        .write(|db| {
-            completion::execution_baseline_tx(db, TASK, &observe(root, nodes).0)
-        })
+        .write(|db| completion::execution_baseline_tx(db, TASK, &observe(root, nodes).0))
         .unwrap();
     for node in nodes {
         let assignment = format!("exec-{node}");
@@ -219,7 +232,11 @@ fn queued_reviews(store: &Store) -> Vec<String> {
 fn state(store: &Store) -> String {
     store
         .read(|db| {
-            Ok(db.query_row("SELECT state FROM runtime_tasks WHERE task_id=?", [TASK], |r| r.get(0))?)
+            Ok(db.query_row(
+                "SELECT state FROM runtime_tasks WHERE task_id=?",
+                [TASK],
+                |r| r.get(0),
+            )?)
         })
         .unwrap()
 }
@@ -314,7 +331,16 @@ fn begin_final(store: &Store, snapshot: &EvidenceSnapshot) -> String {
 
 fn final_packet(store: &Store, hashes: &BTreeMap<String, String>) -> Value {
     store
-        .read(|db| Ok(reconciliation::review_packet_tx(db, TASK, "_review_1", None, None, hashes)?))
+        .read(|db| {
+            Ok(reconciliation::review_packet_tx(
+                db,
+                TASK,
+                "_review_1",
+                None,
+                None,
+                hashes,
+            )?)
+        })
         .unwrap()
 }
 
@@ -333,21 +359,34 @@ fn two_nodes_get_a_parallel_node_review_and_the_final_review_retains_it() {
     assert_eq!(node_status(&store, "b"), "running");
     // The last node to finish is covered by the final review alone.
     let snapshot = finish(&store, &project.0, &nodes, "b");
-    store.write(|db| outcome_review::queue_tx(db, TASK)).unwrap();
+    store
+        .write(|db| outcome_review::queue_tx(db, TASK))
+        .unwrap();
     assert_eq!(queued_reviews(&store), ["a"]);
     assert_eq!(count(&store, "NODE_REVIEW_SETTLED"), 1);
     let final_review = begin_final(&store, &snapshot);
     assert_eq!(state(&store), "REVIEWING");
     let (_, hashes) = observe(&project.0, &nodes);
     let packet = final_packet(&store, &hashes);
-    assert_eq!(node_review::retained_nodes(&packet), ["a".to_owned()].into());
+    assert_eq!(
+        node_review::retained_nodes(&packet),
+        ["a".to_owned()].into()
+    );
     assert_eq!(packet["node_reviews"]["retained"][0]["review"], review);
-    assert!(packet["node_reviews"]["review_again"].as_array().unwrap().is_empty());
+    assert!(packet["node_reviews"]["review_again"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     let marked: Vec<_> = packet["changed_files"]["files"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|f| (f["path"].as_str().unwrap().to_owned(), f["node_review_approved"].is_string()))
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap().to_owned(),
+                f["node_review_approved"].is_string(),
+            )
+        })
         .collect();
     assert!(marked.contains(&("a.txt".into(), true)));
     assert!(marked.contains(&("b.txt".into(), false)));
@@ -369,7 +408,10 @@ fn two_nodes_get_a_parallel_node_review_and_the_final_review_retains_it() {
     let packet = final_packet(&store, &changed);
     assert!(node_review::retained_nodes(&packet).is_empty());
     assert_eq!(packet["node_reviews"]["review_again"][0]["node"], "a");
-    assert_eq!(packet["node_reviews"]["review_again"][0]["reason"], "files_changed_after_approval");
+    assert_eq!(
+        packet["node_reviews"]["review_again"][0]["reason"],
+        "files_changed_after_approval"
+    );
     assert!(packet["changed_files"]["files"][0]["node_review_approved"].is_null());
     store
         .read(|db| {
@@ -396,7 +438,9 @@ fn rejected(store: &Store, project: &Project, finding: Value) {
         1,
         json!({"summary":"changes needed","verdict":"REQUEST_CHANGES","checks":[],"findings":[finding]}),
     );
-    store.write(|db| outcome_review::queue_tx(db, TASK)).unwrap();
+    store
+        .write(|db| outcome_review::queue_tx(db, TASK))
+        .unwrap();
 }
 
 #[test]
@@ -408,7 +452,15 @@ fn a_node_local_rejection_reexecutes_only_that_node() {
         &project,
         json!({"node":"a","files":["a.txt"],"cross_cutting":false,"fix":"Handle the empty case"}),
     );
-    let why: String = store.read(|db| Ok(db.query_row("SELECT payload_json FROM runtime_events WHERE type='NODE_REVIEW_SETTLED'", [], |r| r.get(0))?)).unwrap();
+    let why: String = store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE type='NODE_REVIEW_SETTLED'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
     assert_eq!(node_status(&store, "a"), "pending", "{why}");
     assert_eq!(node_status(&store, "b"), "running");
     assert_eq!(state(&store), "EXECUTING");
@@ -428,7 +480,9 @@ fn a_node_local_rejection_reexecutes_only_that_node() {
         .unwrap()
         .is_none());
     // Running the queue again changes nothing.
-    store.write(|db| outcome_review::queue_tx(db, TASK)).unwrap();
+    store
+        .write(|db| outcome_review::queue_tx(db, TASK))
+        .unwrap();
     assert_eq!(count(&store, "ASSIGNMENT_RETRIED"), 1);
 }
 
@@ -460,7 +514,10 @@ fn a_cross_cutting_finding_is_left_to_the_final_review() {
     begin_final(&store, &snapshot);
     let packet = final_packet(&store, &observe(&project.0, &nodes).1);
     assert!(node_review::retained_nodes(&packet).is_empty());
-    assert_eq!(packet["node_reviews"]["review_again"][0]["reason"], "not_approved");
+    assert_eq!(
+        packet["node_reviews"]["review_again"][0]["reason"],
+        "not_approved"
+    );
 }
 
 #[test]
@@ -471,7 +528,9 @@ fn a_single_node_plan_has_exactly_one_review() {
     accept_plan(&store, &nodes);
     start_nodes(&store, &project.0, &nodes);
     let snapshot = finish(&store, &project.0, &nodes, "a");
-    store.write(|db| outcome_review::queue_tx(db, TASK)).unwrap();
+    store
+        .write(|db| outcome_review::queue_tx(db, TASK))
+        .unwrap();
     assert!(queued_reviews(&store).is_empty());
     begin_final(&store, &snapshot);
     let packet = final_packet(&store, &observe(&project.0, &nodes).1);
@@ -487,4 +546,3 @@ fn a_single_node_plan_has_exactly_one_review() {
         1
     );
 }
-

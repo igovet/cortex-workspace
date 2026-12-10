@@ -17,8 +17,9 @@ pub const TECHNICAL_CONSULTATION: &str = "technical_consultation";
 mod technical;
 pub(super) use technical::technical_question_tx;
 pub use technical::{
-    admit_consultation_tx, consultation_admitted, consultation_question_actions, owner_decision_required,
-    finish_consultation_tx, mediate_legacy_stop_tx, ConsultationAdmission, ConsultationDecision,
+    admit_consultation_tx, consultation_admitted, consultation_question_actions,
+    finish_consultation_tx, mediate_legacy_stop_tx, owner_decision_required, ConsultationAdmission,
+    ConsultationDecision,
 };
 /// The stop reason of a store error inside a runtime transition (`CoreError::Sql` or
 /// `Io`), and the blocker the task keeps in its own state after the driver retried it.

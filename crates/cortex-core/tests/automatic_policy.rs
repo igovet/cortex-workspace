@@ -249,7 +249,12 @@ fn blocked_review_and_failed_verification_continue_every_task_without_asking() {
             s.write(|db| {
                 // The owner steers between cycles, so the no-progress guard sees a
                 // changed situation and the strategy ladder is what this test follows.
-                lifecycle::event_tx(db, &task, "USER_STEERING", json!({"text":format!("round {i}")}))?;
+                lifecycle::event_tx(
+                    db,
+                    &task,
+                    "USER_STEERING",
+                    json!({"text":format!("round {i}")}),
+                )?;
                 let receipt = format!("check-{i}");
                 completion::retain_check_tx(
                     db,
@@ -543,7 +548,13 @@ fn an_answered_loop_question_survives_live_workers_and_is_never_asked_again() {
             domain::stop_tx(db, &task, "worker_failed")?;
             let owed = automatic::owed(db, &task)?.unwrap();
             automatic::resume_tx(db, &task, owed.event)?.unwrap();
-            plan::accept_tx(db, &task, "coordinator", "p", &support::with_goal(&test_plan()))?;
+            plan::accept_tx(
+                db,
+                &task,
+                "coordinator",
+                "p",
+                &support::with_goal(&test_plan()),
+            )?;
             Ok(())
         })
         .unwrap();
@@ -572,7 +583,10 @@ fn an_answered_loop_question_survives_live_workers_and_is_never_asked_again() {
     let owed = s.read(|db| automatic::owed(db, &task)).unwrap().unwrap();
     // Deferred, not refused for good and not dropped: the answer stays applicable.
     let refused = s.write(|db| automatic::resume_tx(db, &task, owed.event));
-    assert_eq!(refused.unwrap_err().code(), "lost_worker_termination_unconfirmed");
+    assert_eq!(
+        refused.unwrap_err().code(),
+        "lost_worker_termination_unconfirmed"
+    );
     s.read(|db| {
         assert!(automatic::held(db, &task)?);
         let open: i64 = db.query_row(
@@ -580,12 +594,18 @@ fn an_answered_loop_question_survives_live_workers_and_is_never_asked_again() {
             [&task],
             |r| r.get(0),
         )?;
-        assert_eq!(open, 0, "the answered question is never listed as open again");
+        assert_eq!(
+            open, 0,
+            "the answered question is never listed as open again"
+        );
         Ok(())
     })
     .unwrap();
     s.write(|db| {
-        db.execute("UPDATE capacity_reservations SET state='released' WHERE task_id=?", [&task])?;
+        db.execute(
+            "UPDATE capacity_reservations SET state='released' WHERE task_id=?",
+            [&task],
+        )?;
         let again = automatic::owed(db, &task)?.unwrap();
         assert_eq!(again.event, owed.event);
         assert_eq!(again.evidence["owner_choice"], "retry_now");

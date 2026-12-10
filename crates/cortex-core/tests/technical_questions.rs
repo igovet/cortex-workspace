@@ -51,29 +51,49 @@ fn started() -> (Project, Store, String) {
 
 fn events(s: &Store, task: &str, kind: &str) -> Vec<Value> {
     s.read(|db| {
-        let mut q = db.prepare("SELECT payload_json FROM runtime_events WHERE task_id=? AND type=? ORDER BY id")?;
-        let rows = q.query_map((task, kind), |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-        Ok(rows.iter().map(|r| serde_json::from_str(r).unwrap()).collect())
+        let mut q = db.prepare(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type=? ORDER BY id",
+        )?;
+        let rows = q
+            .query_map((task, kind), |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows
+            .iter()
+            .map(|r| serde_json::from_str(r).unwrap())
+            .collect())
     })
     .unwrap()
 }
 
 fn open_questions(s: &Store, task: &str) -> i64 {
     s.read(|db| {
-        Ok(db.query_row("SELECT count(*) FROM pending_questions WHERE task_id=? AND status='open'", [task], |r| r.get(0))?)
+        Ok(db.query_row(
+            "SELECT count(*) FROM pending_questions WHERE task_id=? AND status='open'",
+            [task],
+            |r| r.get(0),
+        )?)
     })
     .unwrap()
 }
 
 fn planning(s: &Store, task: &str) {
     s.write(|db| {
-        db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?", [task])?;
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+            [task],
+        )?;
         Ok(())
     })
     .unwrap();
 }
 
-fn ask(s: &Store, p: &Project, task: &str, key: &str, args: Value) -> cortex_core::CoreResult<Value> {
+fn ask(
+    s: &Store,
+    p: &Project,
+    task: &str,
+    key: &str,
+    args: Value,
+) -> cortex_core::CoreResult<Value> {
     s.write(|db| skill_proposals::request(db, &p.0, task, "coord", key, &args))
 }
 
@@ -102,7 +122,10 @@ fn a_recommended_technical_question_is_decided_and_recorded_not_asked() {
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0]["chosen"], "Skip it");
     assert_eq!(recorded[0]["chosen_position"], 2);
-    assert_eq!(recorded[0]["reason"], "technical_decision_recommended_option");
+    assert_eq!(
+        recorded[0]["reason"],
+        "technical_decision_recommended_option"
+    );
     assert_eq!(recorded[0]["automatic"], false);
     assert!(events(&s, "t", "USER_QUESTION_REQUESTED").is_empty());
 }
@@ -119,7 +142,10 @@ fn an_automatic_task_does_not_stop_for_a_technical_question() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(events(&s, &task, skill_proposals::TECHNICAL_DECIDED)[0]["automatic"], true);
+    assert_eq!(
+        events(&s, &task, skill_proposals::TECHNICAL_DECIDED)[0]["automatic"],
+        true
+    );
 }
 
 #[test]
@@ -158,7 +184,10 @@ fn open_questions_are_grouped_into_one_batch_and_only_technical_members_are_deci
     assert_eq!(reply["state"], "WAITING_USER");
     assert_eq!(reply["question_ids"].as_array().unwrap().len(), 2);
     assert!(reply["batch_id"].is_string());
-    assert_eq!(reply["decided_by_runtime"][0]["answer"], "Run the full suite");
+    assert_eq!(
+        reply["decided_by_runtime"][0]["answer"],
+        "Run the full suite"
+    );
     assert_eq!(open_questions(&s, "t"), 2);
     assert_eq!(events(&s, "t", "QUESTION_BATCH_CREATED").len(), 1);
     assert_eq!(events(&s, "t", skill_proposals::TECHNICAL_DECIDED).len(), 1);

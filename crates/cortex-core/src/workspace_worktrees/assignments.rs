@@ -2808,12 +2808,19 @@ pub fn integrate_ready(store: &Store, task: &str, owner: &ownership::OwnerEpoch)
     // A transferred copy has no later consumer: review and verification read the
     // destination. Removal is best effort and is retried by the reconciler.
     if let Err(error) = cleanup::remove_integrated(store, task) {
-        eprintln!("cortex: integrated worker checkout cleanup deferred ({})", error.code());
+        eprintln!(
+            "cortex: integrated worker checkout cleanup deferred ({})",
+            error.code()
+        );
     }
     result
 }
 
-fn integrate_ready_inner(store: &Store, task: &str, owner: &ownership::OwnerEpoch) -> CoreResult<()> {
+fn integrate_ready_inner(
+    store: &Store,
+    task: &str,
+    owner: &ownership::OwnerEpoch,
+) -> CoreResult<()> {
     let (active, plan_settlement) = store.read(|db| {
         ownership::check_tx(db, task, owner)?;
         let (state, _) = crate::lifecycle::domain::task_tx(db, task)?;
@@ -3475,7 +3482,10 @@ mod tests {
         assert!(!source.exists());
         assert_eq!(fs::read_to_string(&target).unwrap(), worker_version);
         assert_eq!(fs::read_to_string(&preserved).unwrap(), prior_version);
-        assert!(!prior.path().exists(), "the integrated earlier copy is removed");
+        assert!(
+            !prior.path().exists(),
+            "the integrated earlier copy is removed"
+        );
     }
 
     #[test]

@@ -90,7 +90,11 @@ pub fn queue_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         if paths.is_empty() {
             continue;
         }
-        let fingerprint = crate::digest(json!([revision, event, producer, paths]).to_string().as_bytes());
+        let fingerprint = crate::digest(
+            json!([revision, event, producer, paths])
+                .to_string()
+                .as_bytes(),
+        );
         let node = format!("{PREFIX}{}", &fingerprint[..24]);
         let review_objective = format!(
             "Independently review the work of execution node `{producer}` only: its own changed files, its report and its acceptance criteria. Do not review other nodes; report a concern that reaches beyond this node as a cross_cutting finding. End with a structured review verdict."
@@ -278,7 +282,10 @@ fn advance_tx(db: &Transaction<'_>, task: &str, revision: i64) -> CoreResult<()>
         let Some(queued) = queued(db, task, &review)? else {
             continue;
         };
-        let producer = queued["producer_node"].as_str().unwrap_or_default().to_owned();
+        let producer = queued["producer_node"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let settle = |disposition: &str, reason: Option<&str>, extra: Value| -> CoreResult<()> {
             event_tx(
                 db,
@@ -294,7 +301,8 @@ fn advance_tx(db: &Transaction<'_>, task: &str, revision: i64) -> CoreResult<()>
             settle("approved", None, Value::Null)?;
             continue;
         }
-        let paths: Vec<String> = serde_json::from_value(queued["paths"].clone()).unwrap_or_default();
+        let paths: Vec<String> =
+            serde_json::from_value(queued["paths"].clone()).unwrap_or_default();
         let current: Option<(String, Option<String>, String, String)> = db
             .query_row(
                 "SELECT status,assignment_ref,scope_json,coalesce(result_json,'null') FROM runtime_nodes
@@ -307,15 +315,22 @@ fn advance_tx(db: &Transaction<'_>, task: &str, revision: i64) -> CoreResult<()>
             settle("deferred", Some("producer_missing"), Value::Null)?;
             continue;
         };
-        if status != "completed" || assignment.as_deref() != queued["execution_assignment"].as_str() {
+        if status != "completed" || assignment.as_deref() != queued["execution_assignment"].as_str()
+        {
             settle("deferred", Some("producer_changed"), Value::Null)?;
             continue;
         }
         let scope: Vec<String> = serde_json::from_str(&scope).unwrap_or_default();
-        if !matches!(result["verdict"].as_str(), Some("REQUEST_CHANGES" | "BLOCK"))
-            || !node_local(&result, &producer, &paths, &scope)
+        if !matches!(
+            result["verdict"].as_str(),
+            Some("REQUEST_CHANGES" | "BLOCK")
+        ) || !node_local(&result, &producer, &paths, &scope)
         {
-            settle("deferred", Some("cross_cutting_or_inconclusive"), Value::Null)?;
+            settle(
+                "deferred",
+                Some("cross_cutting_or_inconclusive"),
+                Value::Null,
+            )?;
             continue;
         }
         let started_dependents: bool = db.query_row(
@@ -428,7 +443,9 @@ pub fn annotate_packet(
              WHERE task_id=? AND revision=? AND stage='outcome_review' AND status='completed'
                AND substr(node_id,1,13)='_node_review_' AND result_json IS NOT NULL ORDER BY rowid",
         )?
-        .query_map((task, revision), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .query_map((task, revision), |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
         .collect::<Result<_, _>>()?;
     if reviews.is_empty() {
         return Ok(());
@@ -442,7 +459,10 @@ pub fn annotate_packet(
             continue;
         };
         let result: Value = serde_json::from_str(&stored)?;
-        let producer = queued["producer_node"].as_str().unwrap_or_default().to_owned();
+        let producer = queued["producer_node"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         latest.insert(producer, (review, assignment, queued, result));
     }
     for (producer, (review, assignment, queued, result)) in latest {
@@ -454,7 +474,8 @@ pub fn annotate_packet(
                 |row| row.get(0),
             )
             .optional()?;
-        let paths: Vec<String> = serde_json::from_value(queued["paths"].clone()).unwrap_or_default();
+        let paths: Vec<String> =
+            serde_json::from_value(queued["paths"].clone()).unwrap_or_default();
         let entry = |reason: &str| {
             json!({"node":producer,"review":review,"review_report":result["report_ref"],
                 "verdict":result["verdict"],"paths":paths,"reason":reason})

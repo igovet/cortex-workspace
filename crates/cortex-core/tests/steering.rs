@@ -691,7 +691,15 @@ fn targeted_steering_keeps_completed_work_consent_and_pending_qualification() {
     let (_p, s) = setup();
     let (task, execution) = started(&s, 1);
     let checked = |id: &str, deps: &[&str], delivers: &str| {
-        let mut n = node(id, if deps.is_empty() { "general" } else { "explorer" }, deps);
+        let mut n = node(
+            id,
+            if deps.is_empty() {
+                "general"
+            } else {
+                "explorer"
+            },
+            deps,
+        );
         n["delivers"] = json!([delivers]);
         n
     };

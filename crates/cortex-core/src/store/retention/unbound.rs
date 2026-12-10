@@ -104,14 +104,16 @@ impl Store {
         if (metadata.dev(), metadata.ino()) != self.identity {
             return refuse("storage_replaced");
         }
-        let newer_than = (chrono::Utc::now() - chrono::Duration::from_std(idle).unwrap_or_default())
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+        let newer_than = (chrono::Utc::now()
+            - chrono::Duration::from_std(idle).unwrap_or_default())
+        .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
         let mut db = self
             .connection
             .lock()
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
         let mut report = UnboundReport::default();
-        let bound_clause = "NOT EXISTS(SELECT 1 FROM workspace_executions e WHERE e.runtime_task_id=t.id)";
+        let bound_clause =
+            "NOT EXISTS(SELECT 1 FROM workspace_executions e WHERE e.runtime_task_id=t.id)";
         let has_exec = schema::tables(&db)?.contains("workspace_executions");
         let sql = format!(
             "SELECT t.id, coalesce(r.state,'UNKNOWN') FROM tasks t LEFT JOIN runtime_tasks r ON r.task_id=t.id
@@ -155,11 +157,13 @@ impl Store {
             // the archived-task purge does; the intent is the unbound state itself.
             remove_task_files(self, &db, &runtime)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let still_unbound: bool = tx.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM workspace_executions WHERE runtime_task_id=?)",
-                [&runtime],
-                |r| r.get(0),
-            ).or_else(|_| Ok::<_, rusqlite::Error>(true))?;
+            let still_unbound: bool = tx
+                .query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM workspace_executions WHERE runtime_task_id=?)",
+                    [&runtime],
+                    |r| r.get(0),
+                )
+                .or_else(|_| Ok::<_, rusqlite::Error>(true))?;
             if !still_unbound {
                 continue;
             }
@@ -200,7 +204,8 @@ impl Store {
             .map_err(|_| CoreError::Refused("storage_unavailable"))?;
         let _: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         let before = self.key.database().metadata()?.len();
-        let free_pages: u64 = db.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))? as u64;
+        let free_pages: u64 =
+            db.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))? as u64;
         let incremental = db.query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))? == 2;
         if incremental && free_pages == 0 {
             return Ok((before, before));
@@ -244,13 +249,23 @@ fn remove_task_files(store: &Store, db: &Connection, runtime: &str) -> CoreResul
         .collect::<Result<Vec<_>, _>>()?;
     for (path, _, _, _, id, kind) in &sources {
         safe_id(id)?;
-        let leaf = if kind == "pipeline" { "pipeline-drafts" } else { "draft-reports" };
+        let leaf = if kind == "pipeline" {
+            "pipeline-drafts"
+        } else {
+            "draft-reports"
+        };
         if Path::new(path) != store.key.directory().join(leaf).join(format!("{id}.md")) {
             return refuse("unsafe_storage");
         }
     }
     for (path, device, inode, sha, _, _) in sources {
-        remove_source(&store.key.directory(), Path::new(&path), device, inode, sha.as_deref())?;
+        remove_source(
+            &store.key.directory(),
+            Path::new(&path),
+            device,
+            inode,
+            sha.as_deref(),
+        )?;
     }
     let snapshots = db
         .prepare("SELECT root_path,base_path FROM workspace_snapshots WHERE task_id=? AND cleaned_up_at IS NULL")?
@@ -269,7 +284,9 @@ fn remove_task_files(store: &Store, db: &Connection, runtime: &str) -> CoreResul
         Vec::new()
     };
     for path in stages.into_iter().flatten() {
-        let parent = Path::new(&path).parent().ok_or(CoreError::Refused("unsafe_storage"))?;
+        let parent = Path::new(&path)
+            .parent()
+            .ok_or(CoreError::Refused("unsafe_storage"))?;
         remove_tree(store, parent, "candidates")?;
     }
     let dir = store.key.directory().join(runtime);

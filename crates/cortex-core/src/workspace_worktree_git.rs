@@ -572,7 +572,9 @@ impl Worktree {
         if !t.starts_with(logical) {
             release::reattach(t, logical);
         }
-        let attached = line(t, &["symbolic-ref", "--quiet", "HEAD"]).ok().as_deref()
+        let attached = line(t, &["symbolic-ref", "--quiet", "HEAD"])
+            .ok()
+            .as_deref()
             == Some(format!("refs/heads/{}", self.branch).as_str());
         let released = !attached && release::detached_by_release(t, &self.branch);
         let tree = identity(t, true)?;
@@ -830,7 +832,14 @@ pub fn change_summary(root: &Path) -> CoreResult<serde_json::Value> {
     let raw = checked(&mut status)?;
     let mut counts = std::collections::BTreeMap::new();
     let mut numstat = git(root);
-    numstat.args(["diff", "--numstat", "--no-ext-diff", "--no-textconv", "-z", "HEAD"]);
+    numstat.args([
+        "diff",
+        "--numstat",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-z",
+        "HEAD",
+    ]);
     neutralize_filters(root, &mut numstat)?;
     if let Ok(out) = checked(&mut numstat) {
         // `added\tremoved\tpath\0`; renames use an empty path and two following fields.
@@ -1160,9 +1169,11 @@ fn delete_branch_at(logical: &Path, branch: &str, tip: &str) -> CoreResult<bool>
     if check_branch_occupancy(logical, branch, None).is_err() {
         return Ok(false);
     }
-    Ok(run(git(logical).args(["update-ref", "-d", &reference, tip]))?
-        .status
-        .success())
+    Ok(
+        run(git(logical).args(["update-ref", "-d", &reference, tip]))?
+            .status
+            .success(),
+    )
 }
 
 /// Registered linked checkouts of the repository: path, branch (when attached),
@@ -1295,10 +1306,16 @@ impl Worktree {
         let result = (|| -> CoreResult<()> {
             let mut base = git(&self.path);
             neutralize_filters(&self.path, &mut base)?;
-            checked(base.env("GIT_INDEX_FILE", &index).args(["read-tree", &self.base_sha]))?;
+            checked(
+                base.env("GIT_INDEX_FILE", &index)
+                    .args(["read-tree", &self.base_sha]),
+            )?;
             let mut add = git(&self.path);
             neutralize_filters(&self.path, &mut add)?;
-            checked(add.env("GIT_INDEX_FILE", &index).args(["add", "-A", "--", "."]))?;
+            checked(
+                add.env("GIT_INDEX_FILE", &index)
+                    .args(["add", "-A", "--", "."]),
+            )?;
             let mut diff = git(&self.path);
             neutralize_filters(&self.path, &mut diff)?;
             let output = format!("--output={}", staged.display());
@@ -1491,7 +1508,8 @@ pub(crate) fn remove_unrecorded_clean(
     }
     let head = copy.head_commit()?;
     let own = branch.map(|name| format!("refs/heads/{name}"));
-    let held = checked(git(logical).args(["for-each-ref", "--contains", &head, "--format=%(refname)"]))?;
+    let held =
+        checked(git(logical).args(["for-each-ref", "--contains", &head, "--format=%(refname)"]))?;
     let elsewhere = String::from_utf8_lossy(&held)
         .lines()
         .any(|name| Some(name) != own.as_deref());

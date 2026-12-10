@@ -495,7 +495,11 @@ fn read_orchestration_waits(
             None,
             revision,
             "no_live_attempt",
-            if missing["owner"] == true { "owner" } else { "agent" },
+            if missing["owner"] == true {
+                "owner"
+            } else {
+                "agent"
+            },
             if missing["owner"] == true {
                 "owner_review_or_next_recovery"
             } else {

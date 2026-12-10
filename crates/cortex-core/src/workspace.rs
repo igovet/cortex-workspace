@@ -366,7 +366,8 @@ fn sprint_member_defaults(options: &Value) -> CoreResult<Option<&Value>> {
         != 2 + usize::from(route.is_some())
             + usize::from(auto.is_some())
             + usize::from(profile.is_some())
-        || profile.is_some_and(|profile| workspace_protocol::validate("ProfileRef", profile).is_err())
+        || profile
+            .is_some_and(|profile| workspace_protocol::validate("ProfileRef", profile).is_err())
         || route.is_some_and(|route| {
             workspace_protocol::validate("SprintRouteSettings", route).is_err()
         })

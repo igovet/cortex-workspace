@@ -127,9 +127,14 @@ fn scan(dir: &Path, relative: &Path, found: &mut Detected, deep: bool) {
     if is_file(&dir.join("go.mod")) {
         found.go = true;
     }
-    if ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
-        .iter()
-        .any(|f| is_file(&dir.join(f)))
+    if [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ]
+    .iter()
+    .any(|f| is_file(&dir.join(f)))
     {
         found.gradle = true;
     }
@@ -162,14 +167,17 @@ pub fn detect(root: &Path) -> Detected {
 
 /// The per-project cache location: `<project>/.tmp/cache`.
 pub fn cache_root(project: &Path) -> PathBuf {
-    project.join(crate::project_tmp::DIRECTORY).join(CACHE_DIRECTORY)
+    project
+        .join(crate::project_tmp::DIRECTORY)
+        .join(CACHE_DIRECTORY)
 }
 
 fn writable_dir(path: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
-    fs::metadata(path).is_ok_and(|m| m.is_dir()) && unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0
+    fs::metadata(path).is_ok_and(|m| m.is_dir())
+        && unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0
 }
 
 /// Environment for commands run in a copy of `project`. `lookup` reads the inherited
@@ -199,7 +207,11 @@ pub fn environment(
         download("GOMODCACHE", home.map(|h| h.join("go/pkg/mod")), "go-mod");
     }
     if detected.gradle {
-        download("GRADLE_USER_HOME", home.map(|h| h.join(".gradle")), "gradle");
+        download(
+            "GRADLE_USER_HOME",
+            home.map(|h| h.join(".gradle")),
+            "gradle",
+        );
     }
     if !detected.node.is_empty() && lookup("npm_config_prefer_offline").is_none() {
         out.push(("npm_config_prefer_offline".into(), "true".into()));
@@ -214,7 +226,10 @@ pub fn prepare_directories(env: &[(String, OsString)], project: &Path) -> io::Re
     for (_, value) in env {
         let path = Path::new(value);
         if path.starts_with(&root) {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
         }
     }
     Ok(())
@@ -223,14 +238,22 @@ pub fn prepare_directories(env: &[(String, OsString)], project: &Path) -> io::Re
 /// Evict the oldest files below the cache root until it holds at most `cap` bytes.
 /// Returns the bytes removed. Best effort: unremovable entries are skipped.
 pub fn prune(project: &Path, cap: u64) -> u64 {
-    fn collect(dir: &Path, files: &mut Vec<(std::time::SystemTime, u64, PathBuf)>, budget: &mut u64) {
-        let Ok(entries) = fs::read_dir(dir) else { return };
+    fn collect(
+        dir: &Path,
+        files: &mut Vec<(std::time::SystemTime, u64, PathBuf)>,
+        budget: &mut u64,
+    ) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries.flatten() {
             if *budget == 0 {
                 return;
             }
             *budget -= 1;
-            let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
             if meta.is_dir() {
                 collect(&entry.path(), files, budget);
             } else if let Ok(modified) = meta.modified() {
@@ -303,10 +326,10 @@ fn cp(flag: &str, from: &Path, to: &Path) -> bool {
 /// Whether a file of `from` can be cloned copy-on-write into the directory `into`
 /// (the probe copy is removed). Observed with the real filesystems, not assumed.
 pub fn reflink_supported(from: &Path, into: &Path) -> bool {
-    let Some(sample) = fs::read_dir(from)
-        .ok()
-        .and_then(|d| d.flatten().find(|e| e.file_type().is_ok_and(|t| t.is_file())))
-    else {
+    let Some(sample) = fs::read_dir(from).ok().and_then(|d| {
+        d.flatten()
+            .find(|e| e.file_type().is_ok_and(|t| t.is_file()))
+    }) else {
         return false;
     };
     let probe = into.join(format!(".cortex-reflink-probe-{}", std::process::id()));
@@ -321,7 +344,11 @@ fn copy_into_place(source: &Path, destination: &Path) -> bool {
     let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) else {
         return false;
     };
-    let temporary = parent.join(format!(".{}.seeding-{}", name.to_string_lossy(), std::process::id()));
+    let temporary = parent.join(format!(
+        ".{}.seeding-{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&temporary);
     if cp("--reflink=auto", source, &temporary) && fs::rename(&temporary, destination).is_ok() {
         return true;
@@ -361,7 +388,11 @@ fn rustc_matches(target: &Path) -> bool {
     let Ok(info) = fs::read_to_string(target.join(".rustc_info.json")) else {
         return false;
     };
-    let Ok(out) = Command::new("rustc").arg("-vV").stdin(Stdio::null()).output() else {
+    let Ok(out) = Command::new("rustc")
+        .arg("-vV")
+        .stdin(Stdio::null())
+        .output()
+    else {
         return false;
     };
     let text = String::from_utf8_lossy(&out.stdout);
@@ -379,7 +410,9 @@ pub struct Seeded(pub Vec<(String, &'static str)>);
 /// output exists, the compiler is the current one, no build holds its lock and the
 /// copy fits. Returns the outcome label. Blocking.
 pub fn seed_target(from: &Path, to: &Path) -> &'static str {
-    let Some(parent) = to.parent() else { return "no_base_output" };
+    let Some(parent) = to.parent() else {
+        return "no_base_output";
+    };
     if !fs::metadata(from).is_ok_and(|m| m.is_dir()) {
         return "no_base_output";
     }
@@ -393,14 +426,30 @@ pub fn seed_target(from: &Path, to: &Path) -> &'static str {
         return "other_toolchain";
     }
     let clone = reflink_supported(from, parent);
-    let cap = if clone { CLONE_CAP_BYTES } else { COPY_CAP_BYTES };
+    let cap = if clone {
+        CLONE_CAP_BYTES
+    } else {
+        COPY_CAP_BYTES
+    };
     let Some(size) = size_within(from, cap) else {
-        return if clone { "too_large" } else { "too_large_without_reflink" };
+        return if clone {
+            "too_large"
+        } else {
+            "too_large_without_reflink"
+        };
     };
     if !clone && free_bytes(parent).is_none_or(|free| free < size.saturating_mul(2)) {
         return "no_space";
     }
-    if copy_into_place(from, to) { if clone { "cloned" } else { "copied" } } else { "failed" }
+    if copy_into_place(from, to) {
+        if clone {
+            "cloned"
+        } else {
+            "copied"
+        }
+    } else {
+        "failed"
+    }
 }
 
 /// Seed ignored dependency output from the base checkout into `copy`: Cargo `target`
@@ -412,8 +461,19 @@ pub fn seed(base: &Path, copy: &Path, detected: &Detected) -> Seeded {
         return report;
     }
     for relative in &detected.rust {
-        let (from, to) = (base.join(relative).join("target"), copy.join(relative).join("target"));
-        let label = format!("{}target", relative.display().to_string() + if relative.as_os_str().is_empty() { "" } else { "/" });
+        let (from, to) = (
+            base.join(relative).join("target"),
+            copy.join(relative).join("target"),
+        );
+        let label = format!(
+            "{}target",
+            relative.display().to_string()
+                + if relative.as_os_str().is_empty() {
+                    ""
+                } else {
+                    "/"
+                }
+        );
         let outcome = if fs::metadata(copy.join(relative)).is_ok_and(|m| m.is_dir()) {
             seed_target(&from, &to)
         } else {
@@ -422,10 +482,24 @@ pub fn seed(base: &Path, copy: &Path, detected: &Detected) -> Seeded {
         report.0.push((label, outcome));
     }
     for (relative, manager) in &detected.node {
-        let (from, to) = (base.join(relative).join("node_modules"), copy.join(relative).join("node_modules"));
-        let label = format!("{}node_modules", relative.display().to_string() + if relative.as_os_str().is_empty() { "" } else { "/" });
+        let (from, to) = (
+            base.join(relative).join("node_modules"),
+            copy.join(relative).join("node_modules"),
+        );
+        let label = format!(
+            "{}node_modules",
+            relative.display().to_string()
+                + if relative.as_os_str().is_empty() {
+                    ""
+                } else {
+                    "/"
+                }
+        );
         let outcome = (|| {
-            if !fs::metadata(&from).is_ok_and(|m| m.is_dir()) || !fs::metadata(copy.join(relative).join("package.json")).is_ok_and(|m| m.is_file()) {
+            if !fs::metadata(&from).is_ok_and(|m| m.is_dir())
+                || !fs::metadata(copy.join(relative).join("package.json"))
+                    .is_ok_and(|m| m.is_file())
+            {
                 return "no_base_output";
             }
             if !absent(&to) {
@@ -433,19 +507,36 @@ pub fn seed(base: &Path, copy: &Path, detected: &Detected) -> Seeded {
             }
             let lock = manager.lockfile();
             let lock_matches = is_file(&base.join(relative).join(lock))
-                && same_file(&base.join(relative).join(lock), &copy.join(relative).join(lock));
-            if !lock_matches || (*manager == NodeManager::Npm && !is_file(&from.join(".package-lock.json"))) {
+                && same_file(
+                    &base.join(relative).join(lock),
+                    &copy.join(relative).join(lock),
+                );
+            if !lock_matches
+                || (*manager == NodeManager::Npm && !is_file(&from.join(".package-lock.json")))
+            {
                 return "lockfile_differs";
             }
             let clone = reflink_supported(&from, copy.join(relative).as_path());
-            let cap = if clone { CLONE_CAP_BYTES } else { COPY_CAP_BYTES };
+            let cap = if clone {
+                CLONE_CAP_BYTES
+            } else {
+                COPY_CAP_BYTES
+            };
             let Some(size) = size_within(&from, cap) else {
                 return "too_large";
             };
             if !clone && free_bytes(copy).is_none_or(|free| free < size.saturating_mul(2)) {
                 return "no_space";
             }
-            if copy_into_place(&from, &to) { if clone { "cloned" } else { "copied" } } else { "failed" }
+            if copy_into_place(&from, &to) {
+                if clone {
+                    "cloned"
+                } else {
+                    "copied"
+                }
+            } else {
+                "failed"
+            }
         })();
         report.0.push((label, outcome));
     }
@@ -453,14 +544,22 @@ pub fn seed(base: &Path, copy: &Path, detected: &Detected) -> Seeded {
 }
 
 /// The runtime-generated fact for the worker capsule: which caches are configured.
-pub fn summary(project: &Path, copy_root: Option<&Path>, home: Option<&Path>, lookup: &dyn Fn(&str) -> Option<OsString>) -> Value {
+pub fn summary(
+    project: &Path,
+    copy_root: Option<&Path>,
+    home: Option<&Path>,
+    lookup: &dyn Fn(&str) -> Option<OsString>,
+) -> Value {
     let detected = detect(project);
     if detected.is_empty() {
         return json!({"toolchains":[],"configured":false});
     }
     let env = environment(project, home, &detected, lookup);
     let clone = copy_root.is_some_and(|c| {
-        detected.rust.first().is_some_and(|r| reflink_supported(&project.join(r).join("target"), c))
+        detected
+            .rust
+            .first()
+            .is_some_and(|r| reflink_supported(&project.join(r).join("target"), c))
     });
     let mut entry = json!({
         "toolchains": detected.names(),
@@ -522,13 +621,21 @@ mod tests {
         assert_eq!(found.rust, vec![PathBuf::from("")]);
         assert_eq!(
             found.node,
-            vec![(PathBuf::from("api"), NodeManager::Yarn), (PathBuf::from("web"), NodeManager::Pnpm)]
+            vec![
+                (PathBuf::from("api"), NodeManager::Yarn),
+                (PathBuf::from("web"), NodeManager::Pnpm)
+            ]
         );
         assert!(found.python && found.go && found.gradle);
-        assert_eq!(found.names(), ["rust", "pnpm", "yarn", "python", "go", "gradle"]);
+        assert_eq!(
+            found.names(),
+            ["rust", "pnpm", "yarn", "python", "go", "gradle"]
+        );
         touch(&d.0.join("pkg/package.json"), "{}");
         touch(&d.0.join("pkg/package-lock.json"), "{}");
-        assert!(detect(&d.0).node.contains(&(PathBuf::from("pkg"), NodeManager::Npm)));
+        assert!(detect(&d.0)
+            .node
+            .contains(&(PathBuf::from("pkg"), NodeManager::Npm)));
     }
 
     #[test]
@@ -537,21 +644,39 @@ mod tests {
         let home = d.0.join("home");
         fs::create_dir_all(&home).unwrap();
         let project = d.0.join("project");
-        let found = Detected { python: true, go: true, gradle: true, node: vec![(PathBuf::new(), NodeManager::Npm)], ..Default::default() };
-        let env: std::collections::BTreeMap<_, _> = environment(&project, Some(&home), &found, &none).into_iter().collect();
+        let found = Detected {
+            python: true,
+            go: true,
+            gradle: true,
+            node: vec![(PathBuf::new(), NodeManager::Npm)],
+            ..Default::default()
+        };
+        let env: std::collections::BTreeMap<_, _> =
+            environment(&project, Some(&home), &found, &none)
+                .into_iter()
+                .collect();
         let cache = project.join(".tmp/cache");
         assert_eq!(env["PIP_CACHE_DIR"], cache.join("pip").into_os_string());
         assert_eq!(env["GOMODCACHE"], cache.join("go-mod").into_os_string());
-        assert_eq!(env["GRADLE_USER_HOME"], cache.join("gradle").into_os_string());
+        assert_eq!(
+            env["GRADLE_USER_HOME"],
+            cache.join("gradle").into_os_string()
+        );
         assert_eq!(env["npm_config_prefer_offline"], OsString::from("true"));
         // A usable user-level default stays; an inherited variable stays.
         fs::create_dir_all(home.join(".cache/pip")).unwrap();
         let inherited = |name: &str| (name == "GOMODCACHE").then(|| OsString::from("/x"));
-        let env: std::collections::BTreeMap<_, _> = environment(&project, Some(&home), &found, &inherited).into_iter().collect();
+        let env: std::collections::BTreeMap<_, _> =
+            environment(&project, Some(&home), &found, &inherited)
+                .into_iter()
+                .collect();
         assert!(!env.contains_key("PIP_CACHE_DIR") && !env.contains_key("GOMODCACHE"));
         assert!(env.contains_key("GRADLE_USER_HOME"));
         // Rust sets no shared target directory and no CARGO_HOME.
-        let rust = Detected { rust: vec![PathBuf::new()], ..Default::default() };
+        let rust = Detected {
+            rust: vec![PathBuf::new()],
+            ..Default::default()
+        };
         assert!(environment(&project, Some(&home), &rust, &none).is_empty());
         // Every configured directory is below the per-project cache, and is private.
         let env = environment(&project, None, &found, &none);
@@ -577,13 +702,26 @@ mod tests {
         assert!(matches!(report.0[0].1, "cloned" | "copied"), "{report:?}");
         let seeded = copy.join("node_modules");
         assert!(seeded.join("dep/index.js").is_file());
-        assert!(fs::symlink_metadata(seeded.join("link")).unwrap().is_symlink());
+        assert!(fs::symlink_metadata(seeded.join("link"))
+            .unwrap()
+            .is_symlink());
         // Writing in the copy leaves the base untouched, and the files are not hard links.
         fs::write(seeded.join("dep/index.js"), "changed").unwrap();
-        assert_eq!(fs::read_to_string(base.join("node_modules/dep/index.js")).unwrap(), "one");
+        assert_eq!(
+            fs::read_to_string(base.join("node_modules/dep/index.js")).unwrap(),
+            "one"
+        );
         use std::os::unix::fs::MetadataExt;
-        assert_eq!(fs::metadata(base.join("node_modules/dep/index.js")).unwrap().nlink(), 1);
-        assert_ne!(fs::metadata(base.join("node_modules")).unwrap().ino(), fs::metadata(&seeded).unwrap().ino());
+        assert_eq!(
+            fs::metadata(base.join("node_modules/dep/index.js"))
+                .unwrap()
+                .nlink(),
+            1
+        );
+        assert_ne!(
+            fs::metadata(base.join("node_modules")).unwrap().ino(),
+            fs::metadata(&seeded).unwrap().ino()
+        );
         // An existing directory is left alone; a different lockfile seeds nothing.
         assert_eq!(seed(&base, &copy, &found).0[0].1, "present");
         let other = d.0.join("other");
@@ -594,7 +732,10 @@ mod tests {
         // Seeding into the base itself does nothing.
         assert!(seed(&base, &base, &found).0.is_empty());
         // No leftover temporary names.
-        assert!(fs::read_dir(&copy).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("seeding")));
+        assert!(fs::read_dir(&copy)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains("seeding")));
     }
 
     #[test]
@@ -613,7 +754,10 @@ mod tests {
         let rustc = Command::new("rustc").arg("-vV").output();
         let Ok(rustc) = rustc else { return };
         let text = String::from_utf8_lossy(&rustc.stdout).into_owned();
-        let hash = text.lines().find_map(|l| l.strip_prefix("commit-hash: ")).unwrap_or("none");
+        let hash = text
+            .lines()
+            .find_map(|l| l.strip_prefix("commit-hash: "))
+            .unwrap_or("none");
         touch(&base.join("target/.rustc_info.json"), hash);
         // A running build holds the lock: nothing is copied.
         use std::os::fd::AsRawFd;
@@ -624,7 +768,10 @@ mod tests {
         let outcome = seed(&base, &copy, &found).0[0].1;
         assert!(matches!(outcome, "cloned" | "copied"), "{outcome}");
         fs::write(copy.join("target/debug/deps/a.rlib"), "changed").unwrap();
-        assert_eq!(fs::read_to_string(base.join("target/debug/deps/a.rlib")).unwrap(), "a");
+        assert_eq!(
+            fs::read_to_string(base.join("target/debug/deps/a.rlib")).unwrap(),
+            "a"
+        );
         assert_eq!(seed(&base, &copy, &found).0[0].1, "present");
     }
 
@@ -632,7 +779,10 @@ mod tests {
     fn the_cache_lives_below_the_project_tmp_and_is_bounded() {
         let d = Dir::new("cache");
         assert_eq!(cache_root(&d.0), d.0.join(".tmp/cache"));
-        let found = Detected { python: true, ..Default::default() };
+        let found = Detected {
+            python: true,
+            ..Default::default()
+        };
         let env = environment(&d.0, None, &found, &none);
         prepare_directories(&env, &d.0).unwrap();
         let pip = cache_root(&d.0).join("pip");

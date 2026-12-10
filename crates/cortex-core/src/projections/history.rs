@@ -1575,7 +1575,10 @@ const TAIL_JOIN_BYTES: usize = 24_000;
 /// A display-update system row no reader shows (every reader skips it before any other use of the row).
 fn tail_inert(row: &HistoryRow) -> bool {
     row.kind == "system"
-        && row.text.as_deref().is_some_and(|t| t.starts_with("Display update:"))
+        && row
+            .text
+            .as_deref()
+            .is_some_and(|t| t.starts_with("Display update:"))
         && row.text.as_deref() != Some("Display update: Reply closed")
         && row.worker_dispatch.is_none()
         && row.result_snapshot.is_none()
@@ -1587,7 +1590,9 @@ fn tail_inert(row: &HistoryRow) -> bool {
 fn tail_joins(held: &HistoryRow, next: &HistoryRow, breaks: &[i64]) -> bool {
     // A decision card at a position between the two ends the text above it.
     let last = held.through_sequence.unwrap_or(held.sequence).get();
-    !breaks.iter().any(|b| *b >= last && *b < next.sequence.get())
+    !breaks
+        .iter()
+        .any(|b| *b >= last && *b < next.sequence.get())
         && held.kind == "assistant"
         && next.kind == "assistant"
         && held.availability == "available"
@@ -1608,9 +1613,14 @@ fn tail_assemble(rows: Vec<HistoryRow>, breaks: &[i64]) -> CoreResult<Vec<Histor
     for row in rows {
         if let Some(held) = out.last_mut() {
             if tail_joins(held, &row, breaks)
-                && held.text.as_deref().unwrap_or("").len() + row.text.as_deref().unwrap_or("").len() <= TAIL_JOIN_BYTES
+                && held.text.as_deref().unwrap_or("").len()
+                    + row.text.as_deref().unwrap_or("").len()
+                    <= TAIL_JOIN_BYTES
             {
-                held.text.as_mut().unwrap().push_str(row.text.as_deref().unwrap());
+                held.text
+                    .as_mut()
+                    .unwrap()
+                    .push_str(row.text.as_deref().unwrap());
                 held.through_sequence = Some(row.sequence);
                 held.reply_closed = held.reply_closed.or(row.reply_closed);
                 continue;
@@ -1628,7 +1638,12 @@ fn tail_assemble(rows: Vec<HistoryRow>, breaks: &[i64]) -> CoreResult<Vec<Histor
 /// one reply are joined into one row, so a reply stored as hundreds of fragments, or a tail of service updates, is one
 /// short page. A page reads whole replies (it stops inside one only at the byte or scan bound) and never more than
 /// `TAIL_SCAN_ROWS` source rows, through the same indexed seeks as `history.earlier`.
-pub(super) fn tail(db: &Connection, project: &str, p: &Page, breaks: &[i64]) -> CoreResult<ReadPage<HistoryRow>> {
+pub(super) fn tail(
+    db: &Connection,
+    project: &str,
+    p: &Page,
+    breaks: &[i64],
+) -> CoreResult<ReadPage<HistoryRow>> {
     let (session, runtime, binding) = bound(db, project, p)?;
     let session = session.as_str();
     let maximum: i64 = db.query_row(MAXIMUM_SQL, [session, session], |r| r.get(0))?;
@@ -1637,7 +1652,9 @@ pub(super) fn tail(db: &Connection, project: &str, p: &Page, breaks: &[i64]) -> 
         if fields.len() != 4 || !matches!(fields[0], "np1" | "nt1") || fields[1] != binding {
             return refuse("invalid_cursor");
         }
-        let position = fields[2].parse::<i64>().map_err(|_| CoreError::Refused("invalid_cursor"))?;
+        let position = fields[2]
+            .parse::<i64>()
+            .map_err(|_| CoreError::Refused("invalid_cursor"))?;
         let forwards = fields[0] == "nt1";
         if position.to_string() != fields[2] || position < if forwards { -1 } else { 1 } {
             return refuse("invalid_cursor");
@@ -1645,7 +1662,11 @@ pub(super) fn tail(db: &Connection, project: &str, p: &Page, breaks: &[i64]) -> 
         if position > maximum || anchor(db, session, position)? != fields[3] {
             return refuse("history_reset");
         }
-        if forwards { position + 1 } else { position }
+        if forwards {
+            position + 1
+        } else {
+            position
+        }
     } else {
         maximum + 1
     };
@@ -1658,7 +1679,15 @@ pub(super) fn tail(db: &Connection, project: &str, p: &Page, breaks: &[i64]) -> 
     let (mut consumed, mut newest_consumed) = (before, None);
     let limit = p.limit as usize;
     'scan: loop {
-        let rows = sources(db, [TRANSCRIPT_BEFORE_SQL, UPDATES_BEFORE_SQL], session, before, -1, TAIL_CHUNK, true)?;
+        let rows = sources(
+            db,
+            [TRANSCRIPT_BEFORE_SQL, UPDATES_BEFORE_SQL],
+            session,
+            before,
+            -1,
+            TAIL_CHUNK,
+            true,
+        )?;
         if rows.is_empty() {
             break;
         }
@@ -1669,9 +1698,17 @@ pub(super) fn tail(db: &Connection, project: &str, p: &Page, breaks: &[i64]) -> 
             let item = if question_narration.hidden(db, session, &runtime, source)? {
                 None
             } else {
-                match display_row(db, session, &runtime, source, &mut closed_replies, legacy_enabled)? {
+                match display_row(
+                    db,
+                    session,
+                    &runtime,
+                    source,
+                    &mut closed_replies,
+                    legacy_enabled,
+                )? {
                     Some(mut item) => {
-                        item.question_context_sequence = question_narration.context(db, session, &runtime, source)?;
+                        item.question_context_sequence =
+                            question_narration.context(db, session, &runtime, source)?;
                         (!tail_inert(&item)).then_some(item)
                     }
                     None => None,
@@ -1680,14 +1717,17 @@ pub(super) fn tail(db: &Connection, project: &str, p: &Page, breaks: &[i64]) -> 
             if let Some(item) = item {
                 // The page is full once it holds `limit` rows or its bytes, and only a row that starts another reply
                 // (or nothing can be added) ends it.
-                let continues = kept.last().is_some_and(|later| tail_joins(&item, later, breaks));
+                let continues = kept
+                    .last()
+                    .is_some_and(|later| tail_joins(&item, later, breaks));
                 if !continues && (units >= limit || estimate > PAGE_BYTES * 3 / 2) {
                     break 'scan;
                 }
                 if !continues {
                     units += 1;
                 }
-                estimate += item.text.as_deref().map_or(0, str::len) + if continues { 0 } else { 400 };
+                estimate +=
+                    item.text.as_deref().map_or(0, str::len) + if continues { 0 } else { 400 };
                 kept.push(item);
             }
             scanned += 1;
@@ -1719,19 +1759,42 @@ pub(super) fn tail(db: &Connection, project: &str, p: &Page, breaks: &[i64]) -> 
     }
     items.reverse();
     let has_older = |sql: &str| -> CoreResult<bool> {
-        Ok(db.prepare(sql)?.query_map(rusqlite::params![session, consumed, -1i64, 1u16], |r| r.get::<_, i64>(0))?.next().is_some())
+        Ok(db
+            .prepare(sql)?
+            .query_map(rusqlite::params![session, consumed, -1i64, 1u16], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .next()
+            .is_some())
     };
     let prev_cursor = if has_older(TRANSCRIPT_BEFORE_SQL)? || has_older(UPDATES_BEFORE_SQL)? {
-        Some(format!("np1.{binding}.{consumed}.{}", anchor(db, session, consumed)?))
+        Some(format!(
+            "np1.{binding}.{consumed}.{}",
+            anchor(db, session, consumed)?
+        ))
     } else {
         None
     };
-    let tail_position = if p.cursor.is_none() { Some(maximum) } else { newest_consumed };
+    let tail_position = if p.cursor.is_none() {
+        Some(maximum)
+    } else {
+        newest_consumed
+    };
     let tail_cursor = match tail_position {
-        Some(position) => Some(format!("nt1.{binding}.{position}.{}", anchor(db, session, position)?)),
+        Some(position) => Some(format!(
+            "nt1.{binding}.{position}.{}",
+            anchor(db, session, position)?
+        )),
         None => None,
     };
-    Ok(ReadPage { items, next_cursor: None, high_watermark: ver(maximum + 1)?, tail_cursor, prev_cursor, decision_revision: None })
+    Ok(ReadPage {
+        items,
+        next_cursor: None,
+        high_watermark: ver(maximum + 1)?,
+        tail_cursor,
+        prev_cursor,
+        decision_revision: None,
+    })
 }
 /// The newest display position of a session: each table's own maximum through its (session, seq) index.
 const MAXIMUM_SQL: &str = "SELECT max(coalesce((SELECT max(seq) FROM host_transcript WHERE session_id=?1),-1),coalesce((SELECT max(seq) FROM host_updates WHERE session_id=?2),-1))";
@@ -3434,8 +3497,21 @@ mod tests {
         assert!(cost[1] <= cost[0] + cost[0] / 4, "{cost:?}");
     }
 
-    fn tail_page(db: &Connection, limit: u16, cursor: Option<String>) -> CoreResult<ReadPage<HistoryRow>> {
-        tail(db, "p", &Page { target: "t".into(), cursor, limit }, &[])
+    fn tail_page(
+        db: &Connection,
+        limit: u16,
+        cursor: Option<String>,
+    ) -> CoreResult<ReadPage<HistoryRow>> {
+        tail(
+            db,
+            "p",
+            &Page {
+                target: "t".into(),
+                cursor,
+                limit,
+            },
+            &[],
+        )
     }
     /// What a reader that concatenates adjacent text rows of one turn makes of rows: kind, text and status in order.
     fn joined(rows: &[HistoryRow]) -> Vec<String> {
@@ -3453,7 +3529,9 @@ mod tests {
             }
             out.push((row.kind.clone(), text, row.tool_status.clone()));
         }
-        out.into_iter().map(|(k, t, s)| format!("{k}|{t}|{s:?}")).collect()
+        out.into_iter()
+            .map(|(k, t, s)| format!("{k}|{t}|{s:?}"))
+            .collect()
     }
     /// A reply stored as hundreds of fragments, with worker rows and tool steps around it, is one short page, and the
     /// pages read backwards hold exactly what the forward read holds once adjacent fragments are joined.
@@ -3475,7 +3553,16 @@ mod tests {
         for limit in [100u16, 12, 3, 1] {
             let first = tail_page(&db, limit, None).unwrap();
             // The cursor is bound to the page size; its position is the forward read's own.
-            assert_eq!(first.tail_cursor.as_deref().unwrap().split('.').skip(2).collect::<Vec<_>>(), whole_tail.split('.').skip(2).collect::<Vec<_>>());
+            assert_eq!(
+                first
+                    .tail_cursor
+                    .as_deref()
+                    .unwrap()
+                    .split('.')
+                    .skip(2)
+                    .collect::<Vec<_>>(),
+                whole_tail.split('.').skip(2).collect::<Vec<_>>()
+            );
             assert!(first.items.len() <= limit as usize, "limit {limit}");
             let mut pages = vec![first.items.clone()];
             let mut prev = first.prev_cursor.clone();
@@ -3489,15 +3576,25 @@ mod tests {
                 assert!(requests < 400, "limit {limit}");
             }
             let all: Vec<HistoryRow> = pages.concat();
-            assert!(all.windows(2).all(|w| w[0].sequence.get() < w[1].sequence.get()), "limit {limit}");
+            assert!(
+                all.windows(2)
+                    .all(|w| w[0].sequence.get() < w[1].sequence.get()),
+                "limit {limit}"
+            );
             assert_eq!(joined(&all), expected, "limit {limit}");
             if limit == 100 {
                 assert_eq!(requests, 1);
             }
         }
         let page = tail_page(&db, 12, None).unwrap();
-        let reply = page.items.iter().find(|r| r.text.as_deref().is_some_and(|t| t.contains("f80 "))).unwrap();
-        assert!(reply.through_sequence.is_some() && reply.text.as_deref().unwrap().contains("f379 "));
+        let reply = page
+            .items
+            .iter()
+            .find(|r| r.text.as_deref().is_some_and(|t| t.contains("f80 ")))
+            .unwrap();
+        assert!(
+            reply.through_sequence.is_some() && reply.text.as_deref().unwrap().contains("f379 ")
+        );
         assert!(!said(&page.items).iter().any(|t| t.contains("worker")));
         // A cursor read after the page's own forward cursor sees only the rows written after it.
         grow(&db, 393, 6);
@@ -3511,7 +3608,19 @@ mod tests {
         for seq in 0..40 {
             say(&db, seq, "xa_c", 1, &format!("f{seq} "));
         }
-        let page = |breaks: &[i64]| tail(&db, "p", &Page { target: "t".into(), cursor: None, limit: 100 }, breaks).unwrap();
+        let page = |breaks: &[i64]| {
+            tail(
+                &db,
+                "p",
+                &Page {
+                    target: "t".into(),
+                    cursor: None,
+                    limit: 100,
+                },
+                breaks,
+            )
+            .unwrap()
+        };
         assert_eq!(page(&[]).items.len(), 1);
         let split = page(&[20, 21]);
         assert_eq!(split.items.len(), 3);
@@ -3537,9 +3646,25 @@ mod tests {
         say(&db, 4300, "xa_c", 79, "Most recent");
         let started = std::time::Instant::now();
         let page = tail_page(&db, 100, None).unwrap();
-        eprintln!("sparse_tail items={} source_rows_scanned<=4000 ms={:.1}", page.items.len(), started.elapsed().as_secs_f64() * 1000.0);
-        let reply = page.items.iter().find(|r| r.text.as_deref().is_some_and(|t| t.contains("Reply fragment 3000. "))).unwrap();
-        assert!(reply.text.as_deref().unwrap().contains("Reply fragment 3349. "));
+        eprintln!(
+            "sparse_tail items={} source_rows_scanned<=4000 ms={:.1}",
+            page.items.len(),
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        let reply = page
+            .items
+            .iter()
+            .find(|r| {
+                r.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Reply fragment 3000. "))
+            })
+            .unwrap();
+        assert!(reply
+            .text
+            .as_deref()
+            .unwrap()
+            .contains("Reply fragment 3349. "));
         assert!(page.items.len() <= 100 && page.prev_cursor.is_some());
     }
     #[test]
@@ -3550,18 +3675,41 @@ mod tests {
             let plan = db
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap()
-                .query_map(rusqlite::params!["s", 40, -1, 200], |r| r.get::<_, String>(3))
+                .query_map(rusqlite::params!["s", 40, -1, 200], |r| {
+                    r.get::<_, String>(3)
+                })
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap();
-            assert!(plan.iter().any(|s| s.starts_with("SEARCH host_") && s.contains("INDEX")), "{plan:?}");
-            assert!(!plan.iter().any(|s| s.starts_with("SCAN host_") || s.contains("TEMP B-TREE")), "{plan:?}");
+            assert!(
+                plan.iter()
+                    .any(|s| s.starts_with("SEARCH host_") && s.contains("INDEX")),
+                "{plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|s| s.starts_with("SCAN host_") || s.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
         }
         let row = |text: &str| HistoryRow {
-            history_id: "h".into(), sequence: ver(1).unwrap(), revision: ver(1).unwrap(), kind: "system".into(),
-            text: Some(text.into()), tool_status: None, recorded_at: String::new(), availability: "available".into(),
-            reply_turn: None, reply_closed: None, question_context_sequence: None, through_sequence: None,
-            worker_dispatch: None, verification_start: None, result_snapshot: None, reason: None,
+            history_id: "h".into(),
+            sequence: ver(1).unwrap(),
+            revision: ver(1).unwrap(),
+            kind: "system".into(),
+            text: Some(text.into()),
+            tool_status: None,
+            recorded_at: String::new(),
+            availability: "available".into(),
+            reply_turn: None,
+            reply_closed: None,
+            question_context_sequence: None,
+            through_sequence: None,
+            worker_dispatch: None,
+            verification_start: None,
+            result_snapshot: None,
+            reason: None,
         };
         assert!(tail_inert(&row("Display update: tool")));
         assert!(!tail_inert(&row("Display update: Reply closed")));
