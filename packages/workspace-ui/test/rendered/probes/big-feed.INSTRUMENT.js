@@ -20,7 +20,11 @@
   // that started it.
 
   const name = fn => (fn.name || "") + " " + String(fn).replace(/\s+/g, " ").slice(0, 90);
-  const timed = (fn, kind) => { if (typeof fn !== "function" || fn.__timed) return fn; const w = function (...a) { const t = performance.now(); try { return fn.apply(this, a); } finally { const d = performance.now() - t; if (P.on && d > 12) slow.push({ at: Math.round(t - started), ms: Math.round(d), kind, fn: name(fn) }); } }; w.__timed = true; return w; };
+  // A callback's promise continuations run right after it returns, so its own time is only part of the work it started: the
+  // time until the next message task is kept too (`+microtasks`) when the callback and what it queued took over 30 ms.
+  const done = new MessageChannel(), waiting = [];
+  done.port1.onmessage = () => { const w = waiting.shift(); if (!w) return; const d = performance.now() - w.t; if (P.on && d > 30) slow.push({ at: Math.round(w.t - started), ms: Math.round(d), kind: w.kind + "+microtasks", fn: w.fn }); };
+  const timed = (fn, kind) => { if (typeof fn !== "function" || fn.__timed) return fn; const w = function (...a) { const t = performance.now(); try { return fn.apply(this, a); } finally { const d = performance.now() - t; if (P.on && d > 12) slow.push({ at: Math.round(t - started), ms: Math.round(d), kind, fn: name(fn) }); if (P.on) { waiting.push({ t, kind, fn: name(fn) }); done.port2.postMessage(0); } } }; w.__timed = true; return w; };
   const st = window.setTimeout, si = window.setInterval, raf = window.requestAnimationFrame;
   window.setTimeout = (fn, ...a) => st(timed(fn, "timeout"), ...a);
   window.setInterval = (fn, ...a) => si(timed(fn, "interval"), ...a);

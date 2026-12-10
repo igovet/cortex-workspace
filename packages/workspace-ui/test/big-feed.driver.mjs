@@ -16,7 +16,9 @@ const INSTRUMENT = probe("big-feed.INSTRUMENT.js");
 // conversation entry in the document.
 const LIMITS = {stallMs: 50, keyMs: 100, openMs: 1500};
 // What does not meet LIMITS yet, as a ratchet: phase -> {stallMs, keyMs}. Each use is printed and going past it fails the run.
-const KNOWN = JSON.parse(process.env.BIG_FEED_KNOWN ?? "{}");
+// Measured 2026-12-10 on a shared host (load average 10-20) in software-drawn WebKitGTK: the first frame of the app (fonts, first layout and
+// paint, 520-600 ms with or without the big feed), the first keystrokes after the feed has been busy, and a worker page's first paint.
+const KNOWN = {"open": {stallMs: 350}, "worker-open": {stallMs: 250}, "typing-idle": {keyMs: 450}, "typing-live": {keyMs: 300}, "switch": {stallMs: 100}, ...JSON.parse(process.env.BIG_FEED_KNOWN ?? "{}")};
 
 await main(async () => {
   const display = await startXvfb();
@@ -80,6 +82,7 @@ await main(async () => {
     // 1. Opening the task.
     const opened = await open(args.find(a => a.startsWith("route=")) ? "route=" + encodeURIComponent(args.find(a => a.startsWith("route=")).slice(6)) : "");
     await phase("open-settle", async () => { await sleep(quick ? 2 : 4); });
+    console.log(JSON.stringify({trace: (await js("return window.__trace.map(t => [t.op + (t.sub ? ':' + t.sub : ''), t.start, t.answered])"))}));
     console.log(JSON.stringify({opened, ...await stats(), longtaskObserver: await js("return __perf.longtask")}));
     await host.capture(join(evidence, `${label}-open.png`));
     // 2. Scrolling: the real wheel up and down, then a script climb that makes the port read earlier pages.

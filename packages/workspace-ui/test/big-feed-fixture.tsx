@@ -13,6 +13,17 @@ const svc = bigService({ turns: num("turns", 130), workers: num("workers", 165),
 if (query.get("css")) document.head.append(Object.assign(document.createElement("style"), { textContent: query.get("css")! }));
 // `?novt=1` is an experiment: no view transitions, as on an engine without them.
 if (query.get("novt")) (document as unknown as { startViewTransition?: unknown }).startViewTransition = undefined;
+// Every service call with its start and answer times: the gap after an answer is the page's own work on it.
+const trace: { op: string; sub?: string; start: number; answered: number }[] = [];
+const request = svc.s.transport.request.bind(svc.s.transport);
+svc.s.transport.request = (async (operation: string, message: unknown) => {
+  const start = performance.now();
+  // The service answers across a process boundary: the reply is its own task, never a continuation of the asker's.
+  await new Promise(resolve => setTimeout(resolve, 2));
+  try { return await request(operation, message as never); }
+  finally { trace.push({ op: operation, sub: (message as { operation?: string })?.operation, start: Math.round(start), answered: Math.round(performance.now()) }); }
+}) as typeof svc.s.transport.request;
+Object.assign(window, { __trace: trace });
 history.replaceState(null, "", query.get("route") ?? svc.route);
 Object.assign(window, { __load: query.get("load"), bigFeed: { live: () => svc.live(), rows: () => svc.rows.length, stats: () => ({ ...svc.bytes }) } });
 // The open is timed from here (the data above is the service's, not the page's): when the first conversation entry is in the
