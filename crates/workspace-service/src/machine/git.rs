@@ -40,6 +40,7 @@ pub(super) mod listing;
 #[cfg(test)]
 mod pull_tests;
 mod snapshot_reuse;
+mod worktree_delete;
 const MAX_DIFF: usize = 400000;
 const MAX_TREE: usize = 20000;
 const MAX_UNTRACKED: usize = 2000;
@@ -3175,6 +3176,10 @@ impl Git {
             self.checked(root, a).await?;
             return Ok(json!({"done":true}));
         }
+        // Resolved on its own: a worktree whose folder is already gone is still deletable.
+        if action == "delete_worktree" {
+            return self.delete_worktree(root, project, state, p).await;
+        }
         let wanted = p["checkoutId"]
             .as_str()
             .map(str::to_owned)
@@ -3469,25 +3474,6 @@ impl Git {
                 self.checked(
                     &path,
                     args(&["commit", "-m", &format!("Revert commit {sha}")]),
-                )
-                .await?;
-            }
-            "delete_worktree" => {
-                if wanted == format!("{project}:main") || p["confirmed"] != true {
-                    return Err(refuse(
-                        "confirmation_required",
-                        "Only a confirmed separate worktree can be deleted.",
-                    ));
-                }
-                if !self.clean(&path).await? {
-                    return Err(refuse(
-                        "dirty_worktree",
-                        "Commit or move the work yourself first; cleanup never forces deletion.",
-                    ));
-                }
-                self.checked(
-                    root,
-                    args(&["worktree", "remove", "--", &path.to_string_lossy()]),
                 )
                 .await?;
             }

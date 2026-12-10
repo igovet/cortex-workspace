@@ -30,6 +30,7 @@ struct Binding {
 }
 
 struct Retained {
+    logical: std::path::PathBuf,
     binding: Binding,
     path: std::path::PathBuf,
     tree: Worktree,
@@ -113,6 +114,7 @@ fn observed(db: &Connection, task: &str, assignment: &str) -> CoreResult<Option<
         |row| row.get(0),
     )?;
     Ok(Some(Retained {
+        logical: Path::new(&logical).to_path_buf(),
         binding: Binding {
             revision,
             current_revision,
@@ -592,7 +594,85 @@ pub(super) fn ask_tx(
     if pending_on(db, task, Some(assignment))? {
         return Ok(true);
     }
+    if auto_dispose_tx(db, task, assignment)? {
+        // Nothing unique was left in the copy: the runtime retired it itself and there is
+        // no owner question. The cleanup pass removes the folder and branch.
+        return Ok(true);
+    }
     consultation::request(db, task, assignment, reason)
+}
+
+/// True when a process has its working directory inside `path`.
+fn process_inside(path: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            && std::fs::read_link(e.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(path))
+    })
+}
+
+/// Retire a leftover assignment copy without asking the owner when it provably holds no
+/// unique work: every commit's patch is already in the project's HEAD, every changed path has
+/// the same content in that HEAD or in the project checkout, and no process works inside it.
+/// The decision is recorded as the same discard decision the owner would make, bound to the
+/// copy's exact loss digest, so the cleanup pass removes the folder (forced) and its branch.
+pub(super) fn auto_dispose_tx(db: &Connection, task: &str, assignment: &str) -> CoreResult<bool> {
+    let Some(retained) = observed(db, task, assignment)? else {
+        return Ok(false);
+    };
+    if retained.path.exists() && process_inside(&retained.path) {
+        return Ok(false);
+    }
+    if retained.tree.has_ignored_entries().unwrap_or(true) {
+        return Ok(false);
+    }
+    let Ok(unique) = retained.tree.unique_work(&retained.logical) else {
+        return Ok(false);
+    };
+    if !unique.is_empty() {
+        return Ok(false);
+    }
+    let loss = retained.tree.loss()?;
+    let binding = &retained.binding;
+    let why = "no commit or changed file is missing from the project; every content is already present";
+    event_tx(
+        db,
+        task,
+        DISCARD_DECIDED,
+        json!({
+            "revision":binding.revision,"current_revision":binding.current_revision,
+            "assignment_ref":binding.assignment_ref,"checkout_id":binding.checkout_id,
+            "decided_by":"runtime","witness_digest":binding.witness_digest,
+            "source_head":binding.source_head,"retained_path":retained.path,
+            "file_list_digest":loss.digest(),"file_count":loss.files.len(),
+            "bytes":loss.bytes(),"commits":loss.commits,"save_patch":false,
+        }),
+    )?;
+    event_tx(
+        db,
+        task,
+        RETAINED,
+        json!({
+            "revision":binding.revision,"current_revision":binding.current_revision,
+            "assignment_ref":binding.assignment_ref,"checkout_id":binding.checkout_id,
+            "reason":"runtime_discarded_checkout_without_unique_work",
+            "witness_digest":binding.witness_digest,"source_head":binding.source_head,
+            "retained_path":retained.path,
+        }),
+    )?;
+    event_tx(
+        db,
+        task,
+        "ASSIGNMENT_WORKTREE_AUTO_DISPOSED",
+        json!({
+            "assignment_ref":binding.assignment_ref,"checkout_id":binding.checkout_id,
+            "path":retained.path,"branch":retained.tree.branch,"why":why,
+            "files_checked":loss.files.len(),"commits_checked":loss.commits,
+        }),
+    )?;
+    Ok(true)
 }
 
 struct QuestionPolicy {

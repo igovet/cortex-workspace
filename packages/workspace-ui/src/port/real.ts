@@ -3623,7 +3623,13 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
       case "git_push": return git(command.checkoutId, { action: "push", remote: command.remote, branch: command.branch, confirmed: command.confirmed, ...(command.summary !== undefined ? { summary: command.summary } : {}) });
       case "create_branch": await machine("git", command.projectId, { requestId, action: "branch", name: command.name, at: command.at }); return ok();
       case "revert_commit": return git(command.checkoutId, { action: "revert_commit", sha: command.sha, confirmed: command.confirmed });
-      case "delete_worktree": return git(command.checkoutId, { action: "delete_worktree", confirmed: command.confirmed, discard: command.discard });
+      case "delete_worktree": {
+        const reply = await machine<{ discarded?: { files: number; commits: number; branch: string; branchDeleted: boolean; branchKept: string | null } }>("git", projectOfCheckout(command.checkoutId), { requestId, checkoutId: command.checkoutId, action: "delete_worktree", confirmed: command.confirmed, discard: command.discard });
+        const d = reply?.discarded;
+        if (!d) return ok();
+        const kept = d.branchKept ? ` ${d.branchKept}` : d.branchDeleted ? ` Branch ${d.branch} deleted.` : "";
+        return { ...ok(), message: `Worktree deleted. Discarded ${d.files} file${d.files === 1 ? "" : "s"}, ${d.commits} commit${d.commits === 1 ? "" : "s"}.${kept}` };
+      }
       case "rename_machine": {
         const receipt = await local({ name: command.name });
         confirmMachineName(++identitySequence, command.name);

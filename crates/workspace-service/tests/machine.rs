@@ -1082,6 +1082,116 @@ async fn branches_worktree_identity_dirty_deletion_and_revert_commit() {
     assert_eq!(fs::read(f.repo.join("a.txt")).unwrap(), b"one\ntwo\n");
     f.stop().await;
 }
+/// A separate worktree with one unmerged commit and one uncommitted file.
+async fn work_with_unmerged_work(f: &Fixture, name: &str) -> (PathBuf, Value) {
+    f.action(json!({"action":"branch","name":name})).await;
+    let dir = f.base.join(name);
+    f.git(&["worktree", "add", dir.to_str().unwrap(), name]);
+    let run = |a: &[&str]| {
+        assert!(Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(a)
+            .current_dir(&dir)
+            .env("HOME", &f.base)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap()
+            .status
+            .success());
+    };
+    fs::write(dir.join("committed"), b"c").unwrap();
+    run(&["add", "committed"]);
+    run(&["commit", "-m", "unmerged"]);
+    fs::write(dir.join("loose"), b"l").unwrap();
+    let id = f
+        .snapshot()
+        .await["checkouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["branch"] == name)
+        .unwrap()["id"]
+        .clone();
+    (dir, id)
+}
+
+#[tokio::test]
+async fn owner_discard_deletes_a_dirty_unmerged_worktree_and_its_branch_but_plain_delete_still_refuses() {
+    let f = Fixture::new().await;
+    let (dir, id) = work_with_unmerged_work(&f, "keep-me").await;
+    // Without the owner's discard choice nothing is forced.
+    let refused = f
+        .call("git", json!({"action":"delete_worktree","checkoutId":id,"confirmed":true}))
+        .await;
+    assert_eq!(refused["code"], "dirty_worktree");
+    assert!(dir.exists());
+    // Unconfirmed discard is refused too.
+    let refused = f
+        .call("git", json!({"action":"delete_worktree","checkoutId":id,"discard":true}))
+        .await;
+    assert_eq!(refused["code"], "confirmation_required");
+    assert!(dir.exists());
+    let done = f
+        .action(json!({"action":"delete_worktree","checkoutId":id,"confirmed":true,"discard":true}))
+        .await;
+    assert!(!dir.exists());
+    assert_eq!(done["discarded"]["files"], 1);
+    assert_eq!(done["discarded"]["commits"], 1);
+    assert_eq!(done["discarded"]["branch"], "keep-me");
+    assert_eq!(done["discarded"]["branchDeleted"], true);
+    assert!(!f.git(&["branch", "--list", "keep-me"]).contains("keep-me"));
+    assert!(!f.git(&["worktree", "list"]).contains("keep-me"));
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn owner_discard_handles_a_locked_worktree_a_missing_folder_and_refuses_the_main_checkout() {
+    let f = Fixture::new().await;
+    let (dir, id) = work_with_unmerged_work(&f, "locked-one").await;
+    f.git(&["worktree", "lock", dir.to_str().unwrap()]);
+    f.action(json!({"action":"delete_worktree","checkoutId":id,"confirmed":true,"discard":true}))
+        .await;
+    assert!(!dir.exists());
+    assert!(!f.git(&["branch", "--list", "locked-one"]).contains("locked-one"));
+
+    let (gone, id) = work_with_unmerged_work(&f, "gone-one").await;
+    fs::remove_dir_all(&gone).unwrap();
+    let done = f
+        .action(json!({"action":"delete_worktree","checkoutId":id,"confirmed":true,"discard":true}))
+        .await;
+    assert_eq!(done["discarded"]["folderWasMissing"], true);
+    assert!(!f.git(&["branch", "--list", "gone-one"]).contains("gone-one"));
+    assert!(!f.git(&["worktree", "list"]).contains("gone-one"));
+
+    let main = f.snapshot().await["checkouts"][0]["id"].clone();
+    let refused = f
+        .call("git", json!({"action":"delete_worktree","checkoutId":main,"confirmed":true,"discard":true}))
+        .await;
+    assert_eq!(refused["code"], "confirmation_required");
+    assert!(f.repo.exists());
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn owner_discard_names_the_process_running_in_the_worktree_and_removes_nothing() {
+    let f = Fixture::new().await;
+    let (dir, id) = work_with_unmerged_work(&f, "busy-one").await;
+    let mut child = Command::new("sleep").arg("30").current_dir(&dir).spawn().unwrap();
+    let refused = f
+        .call("git", json!({"action":"delete_worktree","checkoutId":id,"confirmed":true,"discard":true}))
+        .await;
+    assert_eq!(refused["code"], "worktree_in_use", "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("sleep"));
+    assert!(dir.join("loose").exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    f.action(json!({"action":"delete_worktree","checkoutId":id,"confirmed":true,"discard":true}))
+        .await;
+    assert!(!dir.exists());
+    f.stop().await;
+}
+
 #[tokio::test]
 async fn inspection_of_required_missing_filters_is_raw_and_writes_keep_policy() {
     let f = Fixture::new().await;

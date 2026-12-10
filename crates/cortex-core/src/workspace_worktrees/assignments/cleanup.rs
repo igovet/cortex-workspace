@@ -355,6 +355,29 @@ fn evaluate(db: &Connection, logical: &Path, row: &Row) -> CoreResult<Option<Can
             if row.owner_kept || row.engine_live {
                 return Ok(None);
             }
+            // The owner removed the folder by hand while the task goes on. When the runtime holds
+            // no accepted result for this assignment's node, nothing is pending integration from
+            // it: close the binding itself instead of leaving the task blocked on a missing copy.
+            if missing && !terminal(row) && !row.paused {
+                let accepted: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_nodes n WHERE n.task_id=?1 AND n.revision=?2
+                       AND (n.assignment_ref=?3 OR n.node_id=(SELECT node_id FROM assignment_worktrees
+                         WHERE task_id=?1 AND revision=?2 AND assignment_ref=?3))
+                       AND n.status='completed' AND n.result_json IS NOT NULL)
+                     OR EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.actor='runtime'
+                       AND e.type='ASSIGNMENT_WORKTREE_INTEGRATING'
+                       AND json_extract(e.payload_json,'$.checkout_id')=?4)",
+                    (&row.task, row.revision, &row.assignment, &plan.id),
+                    |r| r.get(0),
+                )?;
+                if !accepted {
+                    return Ok(Some(candidate(
+                        "bound_worktree_removed_outside_cortex_no_unique_work",
+                        true,
+                        false,
+                    )));
+                }
+            }
             if !(terminal(row) || row.retired_unchanged) {
                 return Ok(None);
             }
