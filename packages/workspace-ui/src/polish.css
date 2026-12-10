@@ -31,6 +31,8 @@ code, .mono, pre, kbd { font-variant-ligatures: none; }
 
 /* A field takes a soft ring and a firmer edge as it takes focus; a text field has always shown its caret, this only marks the box. */
 .inp:focus, .inp:focus-visible { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-ctl)); box-shadow: var(--focus-ring-soft); }
+/* The board filter takes the standard focus line, not the salmon field ring. */
+.inp.ws-filter:focus, .inp.ws-filter:focus-visible { border-color: var(--line-ctl); box-shadow: none; outline: var(--focus-line); outline-offset: 1px; }
 .inp { transition: background-color var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-base) var(--ease-out); }
 
 /* ---------- Press feedback ---------- */

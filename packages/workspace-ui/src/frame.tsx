@@ -731,6 +731,7 @@ export function FrameMenus(props: { compactWeb?: boolean }) {
       <Show when={!!projectId() && ctx.summary()}>{summary => <>
         <Show when={ctx.object()} keyed>{object => <CopyObjectId menu autofocus object={object} />}</Show>
         <ProjectMenuDetails summary={summary()} />
+        <Show when={props.compactWeb}><ProjectCommit menu summary={summary()} /></Show>
         <Show when={summary().project.hasGit !== false && ["git", "worktrees"].includes((ws.router.route() as Extract<Route, { name: "project" }>).view ?? "")}><MenuItem icon="branch" label="New branch" needs="create_branch" onSelect={() => ws.open({ kind: "branch", projectId: summary().project.id })} /></Show>
       </>}</Show>
       <Show when={props.compactWeb}><WorkspaceMenuLink /></Show>
@@ -766,13 +767,15 @@ export function PhoneBar(props: { syncing: boolean; title: string; drawerOpen: b
     const model = taskModel(), pending = decision();
     return pending ? (pending.kind === "question" ? "Waiting for your answer" : "Needs your decision") : model && progressLine(model, false);
   };
+  // The tab text carries the area ("Project: Code"); the bar already shows the area beside the title, so it names the project only.
+  const title = () => { const r = route(), s = ctx.summary(); return r.name === "project" && s && r.scope.kind !== "sprint" ? s.project.name : props.title; };
   const area = () => { const r = route(); return r.name === "project" && ["code", "git", "worktrees"].includes(r.view ?? ""); };
   return <header class="titlebar ws-phonebar" inert={props.drawerOpen}>
     {/* A screen below the top shows Back in the menu's place (the menu is one swipe from the left edge); a top screen shows the menu. */}
     <Show when={back()} fallback={<button class="ib" aria-label="Menu" aria-expanded={props.drawerOpen} onClick={() => props.openDrawer()}><I n="panel-left" /></button>}>
       <button class="ib" aria-label="Back" onClick={() => viewTransition(() => ws.router.back(), "back")}><I n="arrow-left" /></button>
     </Show>
-    <span class="ws-phonebar-t work-phone-title"><span class="trunc">{props.title}</span><Show when={taskProgress()}>{phase => <span class="cap muted trunc" classList={{ "work-phone-attention": !!decision() }}>{phase()}</span>}</Show></span>
+    <span class="ws-phonebar-t work-phone-title"><span class="trunc">{title()}</span><Show when={taskProgress()}>{phase => <span class="cap muted trunc" classList={{ "work-phone-attention": !!decision() }}>{phase()}</span>}</Show></span>
     <span class="ws-phone-sync" role="status"><Show when={props.syncing}><I n="loader" s={14} class="spin" /><span class="ws-sr">Updating confirmed state…</span></Show></span>
     <div class="ws-phonebar-a">
       <SprintWorkToggle /><Show when={taskRoute()}>{r => <TaskWorkToggle route={r()} />}</Show>
@@ -782,7 +785,7 @@ export function PhoneBar(props: { syncing: boolean; title: string; drawerOpen: b
         }}><I n="panel-right" s={14} />Queue</button>
       </Show></Show>
       <Show when={route().name === "project" && ctx.summary()}>{summary => <>
-        <Show when={ws.shell.kind !== "phone"}><ProjectCommit summary={summary()} /></Show>
+        <Show when={ws.shell.kind !== "phone" && !props.webActions}><ProjectCommit summary={summary()} /></Show>
         <Show when={!area()}><button class="btn btn-primary" classList={{ "board-queue-new": !!boardQueue() }} aria-label="New task" onClick={() => ws.newItem("task")}><I n="plus" s={14} /><span>New task</span></button></Show>
       </>}</Show>
       <Show when={ctx.sprint()}>{sprint => <SprintActions sprint={sprint()} summary={ctx.summary() ?? undefined} tab={(route() as Extract<Route, { name: "sprint" }>).tab} compactMenu={props.webActions ? <WorkspaceMenuLink /> : undefined} />}</Show>

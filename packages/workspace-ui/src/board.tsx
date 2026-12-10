@@ -191,8 +191,8 @@ function WorkFilter(props: { value: string; onInput: (value: string) => void }) 
 
 function WorkViewTabs(props: { view: ProjectView; at: (view: "board" | "list") => Route; hidden?: boolean }) {
   return <div class="seg" classList={{ "l-tight-hide": props.hidden }} role="tablist" aria-label="View">
-    <A role="tab" to={props.at("board")} aria-selected={props.view === "board" ? "true" : "false"}><I n="board" s={14} />Board</A>
-    <A role="tab" to={props.at("list")} aria-selected={props.view === "list" ? "true" : "false"}><I n="list" s={14} />List</A>
+    <A role="tab" aria-label="Board" to={props.at("board")} aria-selected={props.view === "board" ? "true" : "false"}><I n="board" s={14} /><span class="seg-t">Board</span></A>
+    <A role="tab" aria-label="List" to={props.at("list")} aria-selected={props.view === "list" ? "true" : "false"}><I n="list" s={14} /><span class="seg-t">List</span></A>
   </div>;
 }
 
