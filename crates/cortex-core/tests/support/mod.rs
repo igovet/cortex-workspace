@@ -75,7 +75,8 @@ pub fn coordinator_asks_for_recovery(
     channels::bind_session_tx(db, &channel, "fixture-coordinator")?;
     let identity = channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
     let actions = automatic::consultation_question_actions(db, task, &request)?;
-    let ru = owed.evidence["technical_stop"]["ru"] == true;
+    // Fixed option labels are English whatever the task language.
+    let ru = false;
     let path = actions.contains(&"git_setup");
     let no_progress = actions.contains(&"pause");
     let retry_only =
@@ -83,25 +84,15 @@ pub fn coordinator_asks_for_recovery(
     let labels = |action| {
         match (action, ru) {
         ("retry_now", false) if path => "Retry now: re-check the current project folder once",
-        ("retry_now", true) if path => "Повторить сейчас: один раз перепроверить текущую папку проекта",
         ("retry_now", false) if retry_only => "Retry now: continue on the current approach",
-        ("retry_now", true) if retry_only => "Повторить сейчас: продолжить с текущим подходом",
         ("retry_now", false) => "Retry now: start a new round of every strategy",
-        ("retry_now", true) => "Повторить сейчас: начать новый круг всех стратегий",
         ("git_setup", false) => "Set up Git: initialize Git here, ignore generated folders, then re-check once",
-        ("git_setup", true) => "Настроить Git: инициализировать Git здесь, игнорировать генерируемые папки и один раз перепроверить",
         ("other_approach", false) => "Another approach: describe in your answer what to do differently",
-        ("other_approach", true) => "Другой подход: опишите в ответе, что сделать иначе",
         ("accept_unverified", false) => "Accept unverified: record this as not verified and finish the task",
-        ("accept_unverified", true) => "Принять без проверки: отметить как непроверенное и завершить задачу",
         ("pause", false) => "Pause until something outside changes",
-        ("pause", true) => "Пауза, пока не изменится что-то снаружи",
         ("retry_once", false) => "Try once more",
-        ("retry_once", true) => "Попробовать ещё раз",
         ("close_as_is", false) => "Close as is",
-        ("close_as_is", true) => "Закрыть как есть",
         ("retry_later", false) => "Retry later: try again automatically in 30 minutes",
-        ("retry_later", true) => "Повторить позже: автоматически через 30 минут",
         _ => panic!("missing fixture label for {action}"),
     }
     };

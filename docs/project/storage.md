@@ -467,14 +467,14 @@ A worker streams thousands of `progress` events (`kind=worker_activity`) per att
 
 ## Tasks without a Workspace binding
 
-Runtime tasks that no Workspace task is bound to (`workspace_executions.runtime_task_id`), such as tasks left by earlier hosts, are not covered by archive retention. The owner removes them with the local administration command (no MCP entry point; stop the service first, the command refuses with `busy` while another process holds the store):
+Runtime tasks that no Workspace task is bound to (`workspace_executions.runtime_task_id`), such as tasks left by earlier hosts, are not covered by archive retention. The owner removes them with the local administration command (no MCP entry point; stop the service first: `--confirm` refuses with `service_running` while another process holds a writable connection to the store):
 
 ```
-cortex-owner-tools project-stores purge-unbound (--all | PROJECT_ROOT) --dry-run
-cortex-owner-tools project-stores purge-unbound (--all | PROJECT_ROOT) --confirm
+cortex-owner-tools project-stores purge-unbound (--all | PROJECT_ROOT) --dry-run [--channel release|dev]
+cortex-owner-tools project-stores purge-unbound (--all | PROJECT_ROOT) --confirm [--channel release|dev]
 ```
 
-`--dry-run` prints one JSON line per project with candidates by runtime state and the retained tasks with the reason, and changes nothing. `--confirm` deletes each candidate with every dependent row and private file through the same dependency list as the archived-task purge, eight tasks per exclusive-lock acquisition, then rewrites the database once (it refuses with `insufficient_space` when the free disk is smaller than the database). A Workspace-bound task is never selected. A task is kept and reported when it was active within the last hour, has a live process of the current boot, a retained worktree record or unintegrated work (`assignment_worktree_unintegrated`, `assignment_worktree_retained_checkout`, `worktree_retained`). Git worktrees are never removed by this command.
+`--dry-run` prints one JSON line per project with candidates by runtime state and the retained tasks with the reason, and changes nothing; it opens each store read-only and works while the service runs. A project's store is resolved as the service resolves it, so a store returned to its checkout (`.returned-store.json`) and a relocated home store are both found; `--all` covers every project in the channel's `projects.json` plus every relocated home store, and a project whose store cannot be opened prints `error` and `detail`. `--channel` selects the stores of the other channel from the same build. `--confirm` deletes each candidate with every dependent row and private file through the same dependency list as the archived-task purge, eight tasks per exclusive-lock acquisition, then rewrites the database once (it refuses with `insufficient_space` when the free disk is smaller than the database). A Workspace-bound task is never selected. A task is kept and reported when it was active within the last hour, has a live process of the current boot, a retained worktree record or unintegrated work (`assignment_worktree_unintegrated`, `assignment_worktree_retained_checkout`, `worktree_retained`). Git worktrees are never removed by this command.
 
 ## Explicit task retention
 

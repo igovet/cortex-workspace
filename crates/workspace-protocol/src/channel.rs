@@ -26,6 +26,9 @@ pub fn current() -> &'static Channel {
 pub fn dev() -> &'static Channel {
     &table()["dev"]
 }
+pub fn release() -> &'static Channel {
+    &table()["release"]
+}
 fn table() -> &'static BTreeMap<String, Channel> {
     static TABLE: OnceLock<BTreeMap<String, Channel>> = OnceLock::new();
     TABLE.get_or_init(|| {

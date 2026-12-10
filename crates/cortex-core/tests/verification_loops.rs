@@ -542,21 +542,13 @@ fn exhaust_environment_waits(s: &Store) -> String {
         );
     }
     assert_eq!(serde_json::from_str::<Value>(&options).unwrap(), {
-        let labels = if ru {
-            json!([
-                "Повторить сейчас: начать новый круг всех стратегий",
-                "Другой подход: опишите в ответе, что сделать иначе",
-                "Принять без проверки: отметить как непроверенное и завершить задачу",
-                "Повторить позже: автоматически через 30 минут",
-            ])
-        } else {
-            json!([
+        // Fixed option labels are English whatever the task language.
+        let labels = json!([
                 "Retry now: start a new round of every strategy",
                 "Another approach: describe in your answer what to do differently",
                 "Accept unverified: record this as not verified and finish the task",
                 "Retry later: try again automatically in 30 minutes",
-            ])
-        };
+            ]);
         let mut expected = labels
             .as_array()
             .unwrap()
@@ -604,7 +596,7 @@ fn russian_verification_environment_question_and_disclosure_use_effective_langua
     let owed = answer(
         &s,
         &question,
-        "Принять без проверки: отметить как непроверенное и завершить задачу",
+        "Accept unverified: record this as not verified and finish the task",
     );
     assert_eq!(owed.evidence["owner_choice"], "accept_unverified");
     let broken = events(&s, "LOOP_BROKEN");

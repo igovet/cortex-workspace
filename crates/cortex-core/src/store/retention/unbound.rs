@@ -73,48 +73,34 @@ fn protected(db: &Connection, task: &str, newer_than: &str) -> CoreResult<Option
 }
 
 impl Store {
-    /// Delete up to `limit` unbound tasks of this project that were last active before
-    /// `idle` ago. `dry_run` only counts. The caller repeats while `more` is set.
-    pub fn purge_unbound_tasks(
+    /// Read-only count of what a purge would do: needs no exclusive lock and works on a
+    /// live read-only open, so it is safe while the service runs.
+    pub fn count_unbound_tasks(&self, idle: Duration) -> CoreResult<UnboundReport> {
+        let db = self
+            .connection
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        Ok(self.select_unbound(&db, idle)?.0)
+    }
+
+    fn select_unbound(
         &self,
-        dry_run: bool,
-        limit: usize,
+        db: &Connection,
         idle: Duration,
-    ) -> CoreResult<UnboundReport> {
-        if matches!(
-            self.mode,
-            OpenMode::LiveReadOnly | OpenMode::InspectImmutable
-        ) {
-            return refuse("inspection_read_only");
-        }
+    ) -> CoreResult<(UnboundReport, Vec<String>, String)> {
         let root = self
             .key
             .root()
             .to_str()
             .ok_or(CoreError::Refused("invalid_project"))?
             .to_owned();
-        let _access = AccessLock::acquire(
-            &self.key.directory().join(".access.lock"),
-            false,
-            true,
-            Duration::ZERO,
-        )?;
-        self.key.validate_sidecars()?;
-        let metadata = self.key.database().symlink_metadata()?;
-        if (metadata.dev(), metadata.ino()) != self.identity {
-            return refuse("storage_replaced");
-        }
         let newer_than = (chrono::Utc::now()
             - chrono::Duration::from_std(idle).unwrap_or_default())
         .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
-        let mut db = self
-            .connection
-            .lock()
-            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
         let mut report = UnboundReport::default();
         let bound_clause =
             "NOT EXISTS(SELECT 1 FROM workspace_executions e WHERE e.runtime_task_id=t.id)";
-        let has_exec = schema::tables(&db)?.contains("workspace_executions");
+        let has_exec = schema::tables(db)?.contains("workspace_executions");
         let sql = format!(
             "SELECT t.id, coalesce(r.state,'UNKNOWN') FROM tasks t LEFT JOIN runtime_tasks r ON r.task_id=t.id
              WHERE t.project_root=?1 AND {} ORDER BY t.created_at, t.id",
@@ -134,7 +120,7 @@ impl Store {
         let mut deletable = Vec::new();
         for (task, state) in tasks {
             safe_id(&task)?;
-            match protected(&db, &task, &newer_than)? {
+            match protected(db, &task, &newer_than)? {
                 Some(code) => report.retained.push((task, code)),
                 None => {
                     *report.by_state.entry(state).or_default() += 1;
@@ -143,9 +129,50 @@ impl Store {
                 }
             }
         }
+        Ok((report, deletable, newer_than))
+    }
+
+    /// Delete up to `limit` unbound tasks of this project that were last active before
+    /// `idle` ago. `dry_run` only counts. The caller repeats while `more` is set. Taking the
+    /// exclusive access lock fails `busy` while the service (or any other holder) has the
+    /// store open; the caller reports that as the service running.
+    pub fn purge_unbound_tasks(
+        &self,
+        dry_run: bool,
+        limit: usize,
+        idle: Duration,
+    ) -> CoreResult<UnboundReport> {
         if dry_run {
-            return Ok(report);
+            return self.count_unbound_tasks(idle);
         }
+        if matches!(
+            self.mode,
+            OpenMode::LiveReadOnly | OpenMode::InspectImmutable
+        ) {
+            return refuse("inspection_read_only");
+        }
+        let _access = AccessLock::acquire(
+            &self.key.directory().join(".access.lock"),
+            false,
+            true,
+            Duration::ZERO,
+        )?;
+        // Every writable connection (the running service's included) holds the shared
+        // connections lock; deleting needs this to be the only one.
+        self._connection_guard
+            .as_ref()
+            .ok_or(CoreError::Refused("inspection_read_only"))?
+            .upgrade()?;
+        self.key.validate_sidecars()?;
+        let metadata = self.key.database().symlink_metadata()?;
+        if (metadata.dev(), metadata.ino()) != self.identity {
+            return refuse("storage_replaced");
+        }
+        let mut db = self
+            .connection
+            .lock()
+            .map_err(|_| CoreError::Refused("storage_unavailable"))?;
+        let (mut report, deletable, newer_than) = self.select_unbound(&db, idle)?;
         report.more = deletable.len() > limit;
         for runtime in deletable.into_iter().take(limit) {
             // Re-check inside the fence right before the deletion transaction.
@@ -192,6 +219,10 @@ impl Store {
     /// rewrites it, so later deletions return pages in bounded steps. Needs free disk space of the
     /// database size; it refuses (and changes nothing) when there is not enough.
     pub fn reclaim_space(&self) -> CoreResult<(u64, u64)> {
+        self._connection_guard
+            .as_ref()
+            .ok_or(CoreError::Refused("inspection_read_only"))?
+            .upgrade()?;
         let _access = AccessLock::acquire(
             &self.key.directory().join(".access.lock"),
             false,

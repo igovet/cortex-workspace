@@ -16,7 +16,13 @@ use std::{
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const MAX_SLOTS: u8 = 8;
-const DEFAULT_AUTO_MAX: u8 = 4;
+/// Ceiling of the automatic heavy command slot count; the slots actually offered follow the
+/// host's available memory, cores and pressure at each admission.
+const DEFAULT_AUTO_MAX: u8 = 6;
+/// What one build or test suite is assumed to need beyond the heavy floor, and the cores it
+/// is assumed to use. Both are budgets for admission, not limits on the command.
+const COMMAND_SLOT_KIB: u64 = 2 * 1024 * 1024;
+const COMMAND_SLOT_CPUS: usize = 2;
 
 fn pressure_avg10(sample: &str, kind: &str) -> Option<f64> {
     let mut fields = sample
@@ -221,6 +227,40 @@ impl Host {
     }
 }
 
+impl Host {
+    /// Heavy command slots from what this host has now: available memory above the heavy
+    /// floor in [`COMMAND_SLOT_KIB`] units, cores in [`COMMAND_SLOT_CPUS`] units, never above
+    /// `ceiling`. A missing measurement leaves one slot. Sustained memory stalls collapse the
+    /// budget to one slot, except that stalls below 5% do not while 20 GiB is available
+    /// (the same relaxation as the launch gates). CPU pressure scales the budget down in
+    /// steps instead of dropping it to one: it halves from 25% and falls to one at 60%.
+    fn command_slots(self, reserve_kib: u64, ceiling: u8) -> u8 {
+        let (Some(available), Some(cpu), Some(stall)) = (
+            self.memory.available_kib,
+            self.cpu_pressure,
+            self.memory.full_avg10,
+        ) else {
+            return 1;
+        };
+        let ample = available >= AMPLE_KIB;
+        if stall >= if ample { 5.0 } else { 1.0 } {
+            return 1;
+        }
+        let ceiling = usize::from(ceiling).max(1);
+        let by_memory = (available.saturating_sub(reserve_kib) / COMMAND_SLOT_KIB) as usize;
+        let by_cpu = self.cpus / COMMAND_SLOT_CPUS;
+        let budget = by_memory.min(by_cpu).clamp(1, ceiling);
+        let scaled = if cpu >= 60.0 {
+            1
+        } else if cpu >= 25.0 {
+            budget.div_ceil(2)
+        } else {
+            budget
+        };
+        scaled.max(1) as u8
+    }
+}
+
 /// Shared by all launch paths and project stores in this service. PSI's avg10
 /// already reports sustained stalls; latch on entry, require a quiet window
 /// before reopening. Concurrent waiters reuse the same sample.
@@ -276,24 +316,171 @@ impl PressureAdmission {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Work {
     Engine,
+    /// Known low-footprint direct executables and read-only Git queries.
     Light,
+    /// Interpreter scripts, shell wrappers and other programs that are not known to be a
+    /// build or a test suite. They keep the heavy memory floor but never take a heavy slot.
+    Standard,
+    /// Compilers, package-manager scripts, build tools and test runners.
     Heavy,
 }
 
+/// Programs that never need more than a few megabytes and finish in moments.
+const LIGHT_PROGRAMS: &[&str] = &[
+    "rg", "grep", "egrep", "fgrep", "cat", "ls", "pwd", "printf", "echo", "true", "false", "test",
+    "[", "stat", "wc", "head", "tail", "sort", "uniq", "cut", "tr", "diff", "cmp", "sha256sum",
+    "sha1sum", "sha512sum", "md5sum", "b3sum", "basename", "dirname", "realpath", "readlink",
+    "which", "whoami", "date", "uname", "id", "env", "file", "jq", "find", "sed", "awk", "xxd",
+    "od", "less", "tree", "du", "df", "ps", "nproc", "free",
+];
+
+/// Compilers, build systems and test runners: the work that really needs memory and cores.
+const HEAVY_PROGRAMS: &[&str] = &[
+    "cargo", "rustc", "rustdoc", "clippy-driver", "cc", "gcc", "g++", "c++", "clang", "clang++",
+    "ld", "make", "gmake", "cmake", "ninja", "meson", "bazel", "gradle", "gradlew", "mvn", "ant",
+    "go", "tsc", "vite", "webpack", "rollup", "esbuild", "turbo", "nx", "next", "jest", "vitest",
+    "mocha", "playwright", "cypress", "pytest", "tox", "nox", "dotnet", "swift", "swiftc",
+    "flutter", "dart", "docker", "podman", "buildah", "blender", "slint-compiler", "tauri",
+    "wasm-pack", "trunk", "xcodebuild", "msbuild", "npm", "pnpm", "yarn", "npx", "bun", "bunx",
+    "deno", "pip", "pip3", "uv", "poetry", "gem", "bundle", "composer", "apt", "apt-get", "dpkg",
+];
+
+/// Git subcommands that only read the repository.
+const GIT_READ_ONLY: &[&str] = &[
+    "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "cat-file", "rev-list",
+    "describe", "blame", "grep", "merge-base", "check-ignore", "diff-tree", "diff-files",
+    "diff-index", "show-ref", "name-rev", "symbolic-ref", "var", "shortlog", "whatchanged",
+    "for-each-ref", "count-objects", "check-attr", "version",
+];
+
+/// npm-family subcommands that only print information.
+const PACKAGE_READ_ONLY: &[&str] = &[
+    "--version", "-v", "version", "help", "ls", "list", "config", "view", "info", "root", "prefix",
+    "bin", "whoami", "ping", "outdated", "audit", "pack", "explain", "why", "docs", "search",
+];
+
+fn program_name(token: &str) -> &str {
+    Path::new(token)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(token)
+}
+
+/// Strips wrappers that only prepare an environment or a limit for the real program.
+fn unwrap_command(argv: &[String]) -> &[String] {
+    let mut rest = argv;
+    for _ in 0..4 {
+        let Some(first) = rest.first() else { break };
+        let skip = match program_name(first) {
+            "env" => rest[1..]
+                .iter()
+                .position(|a| !(a.starts_with('-') || a.contains('=')))
+                .map(|i| i + 1),
+            "time" | "command" | "exec" | "nohup" | "ionice" | "nice" | "stdbuf" => rest[1..]
+                .iter()
+                .position(|a| !a.starts_with('-') && !a.chars().all(|c| c.is_ascii_digit()))
+                .map(|i| i + 1),
+            "timeout" => rest[1..]
+                .iter()
+                .position(|a| {
+                    !a.starts_with('-')
+                        && !a.starts_with(|c: char| c.is_ascii_digit())
+                })
+                .map(|i| i + 1),
+            _ => None,
+        };
+        match skip {
+            Some(index) => rest = &rest[index..],
+            None => break,
+        }
+    }
+    rest
+}
+
+/// The Git subcommand after global options (`-C <dir>`, `-c <k=v>` take a value).
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                args.next();
+            }
+            flag if flag.starts_with('-') => {}
+            name => return Some(name),
+        }
+    }
+    None
+}
+
+fn script_names_heavy_program(script: &str) -> bool {
+    script
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.')))
+        .any(|word| HEAVY_PROGRAMS.contains(&word))
+}
+
 impl Work {
-    /// Only known low-footprint direct executables use the lighter reserve.
-    /// Wrappers and shells are unknown; their arbitrary argument text is not code we parse.
+    /// Only real builds, compilers and test suites are heavy. Known low-footprint programs
+    /// are light and everything else is standard. An environment wrapper (`env`, `time`,
+    /// `timeout`, `nice`) is classified by the program it runs; a shell or interpreter
+    /// command string is heavy only when it names a heavy program. Arguments of other
+    /// programs are not parsed.
     pub(super) fn command(argv: &[String]) -> Self {
-        match argv
-            .first()
-            .and_then(|program| Path::new(program).file_name())
-            .and_then(|p| p.to_str())
-        {
-            Some("rg" | "grep" | "cat" | "ls" | "pwd" | "printf" | "true" | "false") => Self::Light,
-            _ => Self::Heavy,
+        let argv = unwrap_command(argv);
+        let Some(program) = argv.first().map(|p| program_name(p)) else {
+            return Self::Standard;
+        };
+        let sub = || {
+            argv[1..]
+                .iter()
+                .find(|a| !a.starts_with('-'))
+                .map(String::as_str)
+        };
+        match program {
+            "git" => match git_subcommand(&argv[1..]) {
+                Some(name) if GIT_READ_ONLY.contains(&name) => Self::Light,
+                Some("clone" | "gc" | "repack" | "fetch" | "pull" | "submodule" | "worktree"
+                    | "lfs") => Self::Heavy,
+                _ => Self::Standard,
+            },
+            "npm" | "pnpm" | "yarn" | "npx" | "bun" | "bunx" | "deno" | "pip" | "pip3" | "uv"
+            | "poetry" | "gem" | "bundle" | "composer" | "apt" | "apt-get" | "dpkg" => {
+                match sub() {
+                    Some(name) if PACKAGE_READ_ONLY.contains(&name) => Self::Light,
+                    None if argv[1..].iter().any(|a| PACKAGE_READ_ONLY.contains(&a.as_str())) => {
+                        Self::Light
+                    }
+                    _ => Self::Heavy,
+                }
+            }
+            "bash" | "sh" | "zsh" | "dash" => {
+                let script = argv[1..]
+                    .iter()
+                    .position(|a| a == "-c" || a == "-lc" || a == "-ic")
+                    .and_then(|i| argv.get(i + 2));
+                match script {
+                    Some(script) if script_names_heavy_program(script) => Self::Heavy,
+                    Some(_) => Self::Standard,
+                    // A script file is unknown content.
+                    None => Self::Standard,
+                }
+            }
+            "python" | "python3" | "node" | "ruby" | "perl" | "php" => {
+                if program.starts_with("python")
+                    && argv.windows(2).any(|w| {
+                        w[0] == "-m" && matches!(w[1].as_str(), "pytest" | "tox" | "nox" | "build")
+                    })
+                {
+                    Self::Heavy
+                } else {
+                    Self::Standard
+                }
+            }
+            name if LIGHT_PROGRAMS.contains(&name) => Self::Light,
+            name if HEAVY_PROGRAMS.contains(&name) => Self::Heavy,
+            _ => Self::Standard,
         }
     }
 }
@@ -343,8 +530,8 @@ impl Limits {
             return Some("memory_headroom");
         }
         let floor = match work {
-            Work::Engine | Work::Heavy => self.heavy_kib,
-            _ => self.critical_kib,
+            Work::Light => self.critical_kib,
+            Work::Engine | Work::Standard | Work::Heavy => self.heavy_kib,
         };
         sample
             .available_kib
@@ -353,10 +540,8 @@ impl Limits {
     }
 
     fn heavy_slots(self, host: Host) -> u8 {
-        const PER_COMMAND_KIB: u64 = 4 * 1024 * 1024;
-        self.slots.unwrap_or_else(|| {
-            host.parallel_slots(self.heavy_kib, PER_COMMAND_KIB, 4, self.auto_max) as u8
-        })
+        self.slots
+            .unwrap_or_else(|| host.command_slots(self.heavy_kib, self.auto_max))
     }
 }
 
@@ -439,6 +624,39 @@ fn try_admit(
         _slot: slot,
         launch: None,
     }))
+}
+
+/// Heavy slots in use and offered, read under the admission lock. `None` while another
+/// admission decision holds the lock.
+fn slot_usage(namespace: &str, limits: Limits, host: Host) -> Option<(usize, u8)> {
+    let _decision = bind_slot(namespace, "command.admission").ok()??;
+    let mut active = 0;
+    for index in 0..MAX_SLOTS {
+        match bind_slot(namespace, &format!("command.{index}")) {
+            Ok(Some(_)) => {}
+            _ => active += 1,
+        }
+    }
+    Some((active, limits.heavy_slots(host)))
+}
+
+/// A refused heavy admission names how many slots are held and offered, so the owner sees
+/// slot usage in the wait and in the time breakdown.
+fn slot_wait(code: &'static str, namespace: &str, limits: Limits) -> WaitReason {
+    if code != "heavy_command_slot" {
+        return code.into();
+    }
+    match slot_usage(namespace, limits, Host::sample()) {
+        Some((active, offered)) => {
+            let mut reason = WaitReason::new(
+                code,
+                format!("{active} of {offered} heavy command slots in use"),
+            );
+            reason.observations = json!({"slots_in_use":active,"slots_offered":offered});
+            reason
+        }
+        None => code.into(),
+    }
 }
 
 const SAMPLE_CYCLE: Duration = Duration::from_millis(250);
@@ -1073,6 +1291,7 @@ where
             Host::sample
         };
         try_admit(source, limits, work, &namespace)
+            .map(|admitted| admitted.map_err(|code| slot_wait(code, &namespace, limits)))
     })
     .await
 }
@@ -1167,7 +1386,8 @@ where
                 }
                 let interval = if matches!(
                     code,
-                    "command_launch_cycle"
+                    "heavy_command_slot"
+                        | "command_launch_cycle"
                         | "memory_psi"
                         | "memory_reserve"
                         | "memory_hard_limit"
@@ -1725,11 +1945,23 @@ mod tests {
             slots: None,
             auto_max: DEFAULT_AUTO_MAX,
         };
-        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(0.0))), 4);
-        assert_eq!(limits.heavy_slots(sample(16, 0.0, 8, Some(0.0))), 2);
-        assert_eq!(limits.heavy_slots(sample(9, 0.0, 32, Some(0.0))), 1);
-        assert_eq!(limits.heavy_slots(sample(64, 1.0, 32, Some(0.0))), 1);
-        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(25.0))), 1);
+        // Memory above the heavy floor in 2 GiB units, cores in pairs, the auto ceiling.
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(0.0))), 6);
+        assert_eq!(limits.heavy_slots(sample(16, 0.0, 8, Some(0.0))), 4);
+        assert_eq!(limits.heavy_slots(sample(9, 0.0, 32, Some(0.0))), 3);
+        assert_eq!(limits.heavy_slots(sample(2, 0.0, 32, Some(0.0))), 1);
+        // This host: 16 cores, about 18 GiB available.
+        assert_eq!(limits.heavy_slots(sample(18, 0.0, 16, Some(3.0))), 6);
+        // Memory stalls: any sustained stall closes the budget unless 20 GiB is available,
+        // where only a stall of 5% does.
+        assert_eq!(limits.heavy_slots(sample(16, 1.0, 16, Some(0.0))), 1);
+        assert_eq!(limits.heavy_slots(sample(64, 1.0, 32, Some(0.0))), 6);
+        assert_eq!(limits.heavy_slots(sample(64, 5.0, 32, Some(0.0))), 1);
+        // CPU pressure halves the budget from 25% and leaves one from 60%.
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(24.9))), 6);
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(25.0))), 3);
+        assert_eq!(limits.heavy_slots(sample(16, 0.0, 6, Some(30.0))), 2);
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(60.0))), 1);
         assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, None)), 1);
         assert_eq!(limits.heavy_slots(Host::default()), 1);
         assert_eq!(
@@ -1751,9 +1983,9 @@ mod tests {
             auto_max: 8,
         };
         assert_eq!(limits.heavy_slots(sample(64, 0.0, 32, Some(0.0))), 8);
-        assert_eq!(limits.heavy_slots(sample(64, 0.0, 20, Some(0.0))), 5);
-        assert_eq!(limits.heavy_slots(sample(12, 0.0, 32, Some(0.0))), 2);
-        assert_eq!(limits.heavy_slots(sample(64, 1.0, 32, Some(0.0))), 1);
+        assert_eq!(limits.heavy_slots(sample(64, 0.0, 10, Some(0.0))), 5);
+        assert_eq!(limits.heavy_slots(sample(12, 0.0, 32, Some(0.0))), 5);
+        assert_eq!(limits.heavy_slots(sample(64, 5.0, 32, Some(0.0))), 1);
         assert_eq!(sprint_limit(limits, sample(64, 0.0, 32, Some(0.0))), 4);
     }
 
@@ -1816,8 +2048,9 @@ mod tests {
             std::process::id(),
             crate::native_effects::identity().unwrap()
         );
-        let ample = || sample(16, 0.0, 8, Some(0.0));
-        let constrained = || sample(3, 0.0, 8, Some(0.0));
+        // Four cores offer two slots; 3 GiB available above the floor offers one.
+        let ample = || sample(16, 0.0, 4, Some(0.0));
+        let constrained = || sample(3, 0.0, 4, Some(0.0));
         let acquire =
             |sample: fn() -> Host| try_admit(sample, limits, Work::Heavy, &namespace).unwrap();
         let first = acquire(ample).ok().unwrap();
@@ -2246,9 +2479,123 @@ some avg10=24.0
                 "umask 022; timeout 60 ~/.cargo/bin/cargo test -j2".into()
             ]) == Work::Heavy
         );
+        // A shell that names no build tool is not a build.
         assert!(
-            Work::command(&["sh".into(), "-c".into(), "sleep 1; printf ok".into()]) == Work::Heavy
+            Work::command(&["sh".into(), "-c".into(), "sleep 1; printf ok".into()])
+                == Work::Standard
         );
+    }
+
+    fn work(command: &str) -> Work {
+        Work::command(&command.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn only_builds_compilers_and_test_suites_are_heavy() {
+        for light in [
+            "rg -n x src",
+            "grep -q x file",
+            "test -s episodes/readiness.json",
+            "[ -f x ]",
+            "git status --short",
+            "git -C /repo diff --check",
+            "git log -1",
+            "git rev-parse HEAD",
+            "/usr/bin/sha256sum a b",
+            "npm --version",
+            "npm ls --depth=0",
+            "env FOO=1 grep x y",
+            "timeout 30 rg x",
+            "time ls",
+        ] {
+            assert_eq!(work(light), Work::Light, "{light}");
+        }
+        for heavy in [
+            "cargo test -p workspace-service",
+            "/home/u/.cargo/bin/cargo build --release",
+            "rustc main.rs",
+            "npm run verify",
+            "npm test",
+            "pnpm install",
+            "npx vitest run",
+            "make -j4",
+            "pytest -q",
+            "python3 -m pytest tests",
+            "docker build .",
+            "git clone https://example.test/r.git",
+            "env RUST_LOG=1 cargo test",
+            "timeout 600 cargo test --locked",
+            "nice -n 15 cargo build",
+            "blender -b scene.blend",
+        ] {
+            assert_eq!(work(heavy), Work::Heavy, "{heavy}");
+        }
+        for standard in [
+            "python3 -I scripts/check_registry.py docs/x.md",
+            "python3 -B -m unittest discover",
+            "node scripts/writing-check.mjs check episodes",
+            "node --check a.mjs",
+            "bash dist/gate/verify.sh --baseline",
+            "git commit -m x",
+            "ffmpeg -i a b",
+            "some-unknown-tool",
+            "",
+        ] {
+            assert_eq!(work(standard), Work::Standard, "{standard}");
+        }
+        assert_eq!(
+            Work::command(&["bash".into(), "-c".into(), "cd x && npm run build".into()]),
+            Work::Heavy
+        );
+        assert_eq!(
+            Work::command(&[
+                "bash".into(),
+                "-lc".into(),
+                "umask 022; timeout 60 ~/.cargo/bin/cargo test".into()
+            ]),
+            Work::Heavy
+        );
+        assert_eq!(
+            Work::command(&["bash".into(), "-c".into(), "cd x && node a.mjs".into()]),
+            Work::Standard
+        );
+    }
+
+    #[test]
+    fn standard_and_light_commands_never_wait_for_a_full_set_of_heavy_slots() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(1),
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let namespace = format!("test.standard.{}", std::process::id());
+        let quiet = || sample(64, 0.0, 32, Some(0.0));
+        let build = try_admit(quiet, limits, Work::Heavy, &namespace)
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            try_admit(quiet, limits, Work::Heavy, &namespace).unwrap().err(),
+            Some("heavy_command_slot")
+        );
+        for other in [Work::Standard, Work::Light] {
+            assert!(try_admit(quiet, limits, other, &namespace).unwrap().is_ok());
+        }
+        // A standard command keeps the heavy memory floor.
+        let low = || sample(1, 0.0, 32, Some(0.0));
+        assert_eq!(
+            try_admit(low, limits, Work::Standard, &namespace).unwrap().err(),
+            Some("memory_headroom")
+        );
+        assert!(try_admit(low, limits, Work::Light, &namespace).unwrap().is_ok());
+        // The refused heavy admission reports the slots in use and offered.
+        let reason = slot_wait("heavy_command_slot", &namespace, limits);
+        assert_eq!(reason.detail, "1 of 1 heavy command slots in use");
+        assert_eq!(reason.observations["slots_in_use"], 1);
+        // Dropping the permit frees the slot at once.
+        drop(build);
+        assert!(eventually(|| try_admit(quiet, limits, Work::Heavy, &namespace).unwrap().ok()).is_some());
     }
 
     /// A new budgeted slice waits while the host reports memory pressure for heavy work,

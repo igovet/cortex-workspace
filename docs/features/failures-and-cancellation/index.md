@@ -721,7 +721,10 @@ start failure and the start is not retried on the loaded session.
 advertised `loadSession`, and the counts of replayed updates and requests
 (`replay_executed` is always 0). The task's time breakdown (`counts.sessionsResumed`,
 `sessionsFresh` and `freshReasons`, shown as "N of M sessions resumed") counts the
-attempts by path and, for fresh ones, by reason.
+attempts by path and, for fresh ones, by reason. `counts.capacityReasons` totals the
+capacity waits of the runtime's resource admission per recorded reason
+(`heavy_command_slot`, `memory_headroom`, ...) as a count and the time spent, so the
+heavy-command slot share of "Waiting for capacity" is visible.
 
 A service stop records the checkpoint of each running worker after the workers have
 ended and before the store closes (`ASSIGNMENT_CHECKPOINT_RECORDED` with

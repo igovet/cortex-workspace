@@ -273,10 +273,10 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
     assert_eq!(
         asked["options"],
         json!([
-            "Повторить сейчас: начать новый круг всех стратегий",
-            "Другой подход: опишите в ответе, что сделать иначе",
-            "Принять без проверки: отметить как непроверенное и завершить задачу",
-            "Повторить позже: автоматически через 30 минут",
+            "Retry now: start a new round of every strategy",
+            "Another approach: describe in your answer what to do differently",
+            "Accept unverified: record this as not verified and finish the task",
+            "Retry later: try again automatically in 30 minutes",
         ])
     );
     assert!(asked["runtime_stop"].is_null());
@@ -293,7 +293,7 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
         &s,
         &task,
         &question,
-        "Повторить сейчас: начать новый круг всех стратегий",
+        "Retry now: start a new round of every strategy",
     );
     assert_eq!(owed.evidence["owner_choice"], "retry_now");
     assert!(owed.waiting.is_empty());
@@ -739,9 +739,9 @@ fn the_owner_sees_the_coordinator_reason_and_can_delay_or_give_new_direction() {
             assert_eq!(
                 labels,
                 [
-                    "Повторить сейчас: продолжить с текущим подходом",
-                    "Другой подход: опишите в ответе, что сделать иначе",
-                    "Повторить позже: автоматически через 30 минут",
+                    "Retry now: continue on the current approach",
+                    "Another approach: describe in your answer what to do differently",
+                    "Retry later: try again automatically in 30 minutes",
                 ]
             );
         } else {

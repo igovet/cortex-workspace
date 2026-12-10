@@ -608,16 +608,10 @@ pub fn owner_card(request: &Value, role: &str, rule: &str, ru: bool) -> Value {
         card["options"] = json!(options
             .iter()
             .filter_map(|option| {
-                let allow = match option["kind"].as_str()? {
-                    "allow_once" => true,
-                    "reject_once" => false,
-                    _ => return None,
-                };
-                let mut option = option.clone();
-                if ru {
-                    option["name"] = json!(one_shot_label(allow, true));
+                match option["kind"].as_str()? {
+                    "allow_once" | "reject_once" => Some(option.clone()),
+                    _ => None,
                 }
-                Some(option)
             })
             .collect::<Vec<_>>());
     }
@@ -741,13 +735,12 @@ pub fn offered_allow(request: &Value, option: &str) -> bool {
         })
     })
 }
-/// Display text only: option IDs and one-shot semantics are independent of language.
-pub fn one_shot_label(allow: bool, ru: bool) -> &'static str {
-    match (allow, ru) {
-        (true, false) => "Allow once",
-        (false, false) => "Deny",
-        (true, true) => "Разрешить один раз",
-        (false, true) => "Отклонить",
+/// Display text only, English whatever the task language (fixed option labels): option IDs and one-shot semantics are independent of language.
+pub fn one_shot_label(allow: bool, _ru: bool) -> &'static str {
+    if allow {
+        "Allow once"
+    } else {
+        "Deny"
     }
 }
 
@@ -1248,7 +1241,7 @@ mod tests {
         assert_eq!(ru["toolCall"]["locations"], en["toolCall"]["locations"]);
         for (card, labels) in [
             (&en, ["Allow once", "Deny"]),
-            (&ru, ["Разрешить один раз", "Отклонить"]),
+            (&ru, ["Allow once", "Deny"]),
         ] {
             assert_eq!(card["options"].as_array().unwrap().len(), 2);
             assert_eq!(card["options"][0]["name"], labels[0]);

@@ -297,7 +297,9 @@ export type TimeBreakdown = {
   categories: { key: TimeCategoryKey; ms: number; count: number }[];
   counts: { assignments: number; reviewStarts: number; retries: number; refusals: number; verificationFailures: number;
     /** Execution attempts that continued a saved engine session, and those that started a new one (with the reason counts). */
-    sessionsResumed?: number; sessionsFresh?: number; freshReasons?: Record<string, number> };
+    sessionsResumed?: number; sessionsFresh?: number; freshReasons?: Record<string, number>;
+    /** Capacity waits of the runtime's resource admission by reason (e.g. `heavy_command_slot`, `memory_headroom`): how many and how long. */
+    capacityReasons?: Record<string, { count: number; ms: number }> };
 };
 /** The route and access of one task. Machine defaults fill a new task; changing them here never touches other tasks. */
 export type TaskSettings = { model: string; effort: string; mode: "development" | "guarded" | "auto"; language: "auto" | "en" | "ru"; coordinator?: CoordinatorSettings;
