@@ -704,3 +704,42 @@ fn the_next_profile_write_repairs_the_stored_profile_and_a_read_never_writes() {
         json!({"effort_floor":"low"})
     );
 }
+#[test]
+fn activation_skips_references_this_machine_lacks_and_keeps_the_stored_profile() {
+    let c: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/config-activate-skip-missing.json"
+    ))
+    .unwrap();
+    for (name, note) in [
+        ("all-four-absent-missing-mcp", "mcp_server_missing:"),
+        ("mcp-missing-refused", "mcp_server_missing:"),
+        ("bound-route-missing", "route_connection_missing:"),
+    ] {
+        let case = &c["cases"][name];
+        let f = Fixture::new();
+        f.install(&case["initial"]);
+        let before: Value = serde_json::from_str(
+            &fs::read_to_string(f.folder().join("routing-profiles.json")).unwrap(),
+        )
+        .unwrap();
+        let reply = crate::machine::native::envelope(action_with(
+            &f.config,
+            &case["params"],
+            c["now"].as_str().unwrap(),
+            write::replace,
+        ));
+        assert_eq!(reply["ok"], true, "{name}: {reply}");
+        let notes = reply["result"]["notes"].to_string();
+        assert!(notes.contains(note), "{name}: {notes}");
+        assert_eq!(reply["result"]["state"], "in_sync", "{name}: {reply}");
+        // The stored profile still names the skipped reference.
+        let after: Value = serde_json::from_str(
+            &fs::read_to_string(f.folder().join("routing-profiles.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            after["profiles"]["a"]["settings"], before["profiles"]["a"]["settings"],
+            "{name}"
+        );
+    }
+}

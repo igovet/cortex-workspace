@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { skippedMcp, skippedNotice } from "../src/config";
 import { usageFor, addCoordinatorModel, consultationListed, kindLabel, ROLE_CATALOG, WORK_KINDS, setPreferred, capture, configIssues, coordinatorAllowed, coordinatorChoices, coordinatorSeed, removeCoordinatorModel, setCoordinatorTier, startCoordinatorList, coordinatorEfforts, coordinatorResolution, emptyWorkspace, machineDefaults, NEUTRAL_POLICY, orderedEfforts, permitted, policyOf, previewRoute, profileChanges, profileState, profileDifferences, resolveEffort, routingProblems, normalizeRules, normalizeTargets, setModelAuto, sessionsOf, setTier, setTierRange, tierEffort, tierFor, tierRange } from "../src";
 
 describe("automatic role tiers", () => {
@@ -340,4 +341,16 @@ it("applies shared quota even when a model-specific window is absent or lower", 
   machine.config.quotaObserved[engine][1].percent = 100;
   expect(usageFor(machine, engine, "sonnet")).toBe(100);
   expect(usageFor(machine, engine, "opus")).toBe(95);
+});
+
+describe("profile references this machine lacks", () => {
+  const config = { surfaces: { mcp_servers: [{ name: "here" }] } } as never;
+  const profile = (names: string[]) => ({ id: "p", name: "p", description: "", updatedAt: null, sections: { mcp: names.map(name => ({ name })) } }) as never;
+  it("lists the servers a profile names that are not configured here, and says they are skipped", () => {
+    expect(skippedMcp(config, profile(["here", "a", "b"]))).toEqual(["a", "b"]);
+    expect(skippedNotice(["a", "b"])).toBe("2 MCP servers in this profile are not configured here and are skipped.");
+    expect(skippedNotice(["a"])).toBe("1 MCP server in this profile is not configured here and is skipped.");
+    expect(skippedNotice([])).toBe("");
+    expect(skippedMcp(config, { id: "p", name: "p", description: "", updatedAt: null, sections: {} })).toEqual([]);
+  });
 });

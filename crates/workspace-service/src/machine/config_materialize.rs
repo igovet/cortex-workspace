@@ -1,5 +1,11 @@
 //! Pure activation candidates. Definitions stay in their installed backing files.
 use super::*;
+const ROUTE_KEYS: [&str; 4] = [
+    "coordinator",
+    "route_id",
+    "route_connection_id",
+    "route_model",
+];
 pub(super) fn build(
     index: usize,
     saved: &O,
@@ -15,6 +21,37 @@ pub(super) fn build(
         super::super::clear_non_automatic_preferred(&mut routing);
         cleared = routing;
         &cleared
+    } else {
+        saved
+    };
+    // A server the profile names but this machine does not have is skipped here, not refused:
+    // the stored profile keeps it for a machine that has it.
+    let available;
+    let saved = if index == 2 {
+        let present: Vec<String> = items[2]
+            .bytes
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| {
+                v.get("servers")
+                    .or_else(|| v.get("mcpServers"))
+                    .and_then(Value::as_object)
+                    .map(|m| m.keys().cloned().collect())
+            })
+            .unwrap_or_default();
+        let O::Object(policies) = saved else {
+            unreachable!()
+        };
+        let mut kept = vec![];
+        for (n, v) in policies {
+            if present.contains(n) {
+                kept.push((n.clone(), v.clone()));
+            } else {
+                notes.push(format!("mcp_server_missing:{n}"));
+            }
+        }
+        available = O::Object(kept);
+        &available
     } else {
         saved
     };
@@ -136,18 +173,28 @@ pub(super) fn build(
                     )
                 })?;
             let mut merged = old.as_object().unwrap().clone();
-            merged.retain(|k, _| !model::DEFAULT_KEYS.contains(&k.as_str()));
-            merged.extend(settings["defaults"].as_object().unwrap().clone());
-            if let Some(id) = merged.get("route_connection_id").and_then(Value::as_str) {
+            let mut defaults = settings["defaults"].as_object().unwrap().clone();
+            let mut route_skipped = false;
+            if let Some(id) = defaults.get("route_connection_id").and_then(Value::as_str) {
                 let registry = crate::machine::config_action::registry_json::RegistryJson::parse(
                     items[3].bytes.as_deref(),
                 )?;
                 let state = crate::machine::config_action::registry::normalize(&registry.value)?;
                 if state["connections"].get(id).is_none() {
-                    return Err(refuse("profile_reference_missing", "The profile's default route names a connection that is not registered here; nothing was written.")
-                        .with(json!({"field":"settings.user_defaults.defaults.route_connection_id"})));
+                    notes.push(format!("route_connection_missing:{id}"));
+                    route_skipped = true;
                 }
             }
+            if route_skipped {
+                for k in ROUTE_KEYS {
+                    defaults.remove(k);
+                }
+            }
+            merged.retain(|k, _| {
+                !model::DEFAULT_KEYS.contains(&k.as_str())
+                    || (route_skipped && ROUTE_KEYS.contains(&k.as_str()))
+            });
+            merged.extend(defaults);
             if ceiling != settings["ceiling"] {
                 notes.push("owner_ceiling_changed".into());
             }
@@ -187,12 +234,6 @@ pub(super) fn build(
             let O::Object(policies) = saved else {
                 unreachable!()
             };
-            for (n, _) in policies {
-                if !servers.iter().any(|(id, _)| id == n) {
-                    return Err(refuse("profile_mcp_server_missing", "The profile names an MCP server that is not configured here; add it again or save the profile. Nothing was written.")
-                        .with(json!({"field":format!("settings.mcp_servers.{n}")})));
-                }
-            }
             let mut output = vec![];
             for (n, spec) in servers {
                 let mut spec = spec.clone();

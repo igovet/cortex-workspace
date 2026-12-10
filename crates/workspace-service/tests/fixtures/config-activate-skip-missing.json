@@ -1,0 +1,64 @@
+{
+  "now": "2026-11-14T01:02:03.456789+00:00",
+  "cases": {
+    "all-four-absent-missing-mcp": {
+      "initial": {
+        "routing-profiles.json": "{\n  \"format\": 2,\n  \"active\": null,\n  \"applied\": null,\n  \"pending\": null,\n  \"profiles\": {\n    \"a\": {\n      \"description\": \"Full \u03a9\",\n      \"created_at\": \"old\",\n      \"updated_at\": \"old\",\n      \"sections\": [\n        \"routing\",\n        \"user_defaults\",\n        \"mcp_servers\",\n        \"connections\"\n      ],\n      \"settings\": {\n        \"routing\": {\n          \"model_policy_version\": 2,\n          \"deny\": [\n            \"codex-acp/fixture\"\n          ]\n        },\n        \"user_defaults\": {\n          \"defaults\": {\n            \"language\": \"ru\",\n            \"parameters\": {\n              \"mode\": \"safe\"\n            }\n          },\n          \"ceiling\": {\n            \"allowed_connections\": null,\n            \"allowed_data_recipients\": null,\n            \"allowed_routes\": null,\n            \"fallback_policy\": {\n              \"allowed_failure_classes\": null,\n              \"allowed_target_routes\": null,\n              \"budget\": null,\n              \"data_recipient_consent\": false\n            },\n            \"limits\": {},\n            \"permission_level\": null,\n            \"spend_limit\": null,\n            \"spend_limit_enforceable\": false\n          }\n        },\n        \"mcp_servers\": {\n          \"sample\": {\n            \"enabled\": true,\n            \"allowed_tools\": [\n              \"read\"\n            ],\n            \"network\": false\n          }\n        },\n        \"connections\": {\n          \"cn_0123456789ab\": {\n            \"max_concurrent_sessions\": 2\n          },\n          \"cn_000000000000\": {\n            \"max_concurrent_sessions\": 3\n          }\n        }\n      }\n    }\n  }\n}\n"
+      },
+      "params": {
+        "action": "profile",
+        "verb": "activate",
+        "name": "a",
+        "expected_revision": "sha256:f7bbc842e07165ccf9007c027a83f62fd8d25814c9a9891a53f8f9e94f79cb35",
+        "expected_revisions": {
+          "routing": "absent",
+          "user_defaults": "absent",
+          "mcp_servers": "absent",
+          "connections": "absent"
+        }
+      }
+    },
+    "mcp-missing-refused": {
+      "initial": {
+        "routing-profiles.json": "{\n  \"format\": 2,\n  \"active\": null,\n  \"applied\": null,\n  \"pending\": null,\n  \"profiles\": {\n    \"a\": {\n      \"description\": \"Full \u03a9\",\n      \"created_at\": \"old\",\n      \"updated_at\": \"old\",\n      \"sections\": [\n        \"routing\",\n        \"user_defaults\",\n        \"mcp_servers\",\n        \"connections\"\n      ],\n      \"settings\": {\n        \"routing\": {\n          \"model_policy_version\": 2,\n          \"deny\": [\n            \"codex-acp/fixture\"\n          ]\n        },\n        \"user_defaults\": {\n          \"defaults\": {\n            \"language\": \"ru\",\n            \"parameters\": {\n              \"mode\": \"safe\"\n            }\n          },\n          \"ceiling\": {\n            \"allowed_connections\": null,\n            \"allowed_data_recipients\": null,\n            \"allowed_routes\": null,\n            \"fallback_policy\": {\n              \"allowed_failure_classes\": null,\n              \"allowed_target_routes\": null,\n              \"budget\": null,\n              \"data_recipient_consent\": false\n            },\n            \"limits\": {},\n            \"permission_level\": null,\n            \"spend_limit\": null,\n            \"spend_limit_enforceable\": false\n          }\n        },\n        \"mcp_servers\": {\n          \"sample\": {\n            \"enabled\": true,\n            \"allowed_tools\": [\n              \"read\"\n            ],\n            \"network\": false\n          },\n          \"missing\": {\n            \"enabled\": true\n          }\n        },\n        \"connections\": {\n          \"cn_0123456789ab\": {\n            \"max_concurrent_sessions\": 2\n          },\n          \"cn_000000000000\": {\n            \"max_concurrent_sessions\": 3\n          }\n        }\n      }\n    }\n  }\n}\n",
+        "routing.json": "{\n  \"model_policy_version\": 2,\n  \"metadata\": {\n    \"z\": 1.5,\n    \"a\": \"\u03a9\"\n  }\n}\n",
+        "defaults.json": "{\n  \"metadata\": {\n    \"z\": 1,\n    \"a\": 2\n  },\n  \"defaults\": {\n    \"language\": \"en\",\n    \"custom\": \"keep\"\n  }\n}\n",
+        "mcp-servers.json": "{\n  \"metadata\": \"keep\",\n  \"servers\": {\n    \"sample\": {\n      \"command\": \"never-run\",\n      \"args\": [\n        \"--offline\"\n      ],\n      \"env\": {\n        \"SYNTHETIC\": \"not-a-key\"\n      },\n      \"allowed_tools\": [\n        \"old\"\n      ],\n      \"enabled\": false,\n      \"custom\": \"keep\"\n    },\n    \"extra\": {\n      \"command\": \"never-run\",\n      \"allowed_tools\": [\n        \"read\"\n      ],\n      \"env\": {\n        \"SYNTHETIC\": \"also-not-a-key\"\n      }\n    }\n  }\n}\n",
+        "connections.json": "{\n  \"schema_version\": 1,\n  \"connections\": {\n    \"cn_0123456789ab\": {\n      \"id\": \"cn_0123456789ab\",\n      \"name\": \"Synthetic\",\n      \"engine\": \"codex-acp\",\n      \"provider\": \"openai\",\n      \"auth_mode\": \"native_account\",\n      \"key_kind\": null,\n      \"endpoint\": null,\n      \"launch_command\": null,\n      \"credential_ref\": {\n        \"kind\": \"engine_native_dir\",\n        \"path\": \"/synthetic/native\",\n        \"owned\": false\n      },\n      \"approved_fingerprint\": \"synthetic\",\n      \"state\": \"configured\",\n      \"qualified\": true,\n      \"created_at\": \"old\",\n      \"updated_at\": \"old\",\n      \"max_concurrent_sessions\": 4\n    }\n  },\n  \"override_history\": {},\n  \"auto_connect_disabled\": [\n    \"opencode\"\n  ]\n}\n"
+      },
+      "params": {
+        "action": "profile",
+        "verb": "activate",
+        "name": "a",
+        "expected_revision": "sha256:559601741ef4db173998f42370f980f013fe423d8776a2dc9f8847d32f2ed97b",
+        "expected_revisions": {
+          "routing": "sha256:c5683d422ab290b18e64017a9919120554b0efc77ff7f7f3e1962af964bfd7aa",
+          "user_defaults": "sha256:1268bc3fe8ecdc6f554fd3e98baece9ddc0ed045318813854d0a39487646915d",
+          "mcp_servers": "sha256:36e05839db64acdbad14ef5ab34600cb87a1ec4588fb5a4429cddb14d9b63c0c",
+          "connections": "sha256:bf70d582761b8f1a50a9d1d421ef506193a21138a3c2e51fd888673085401385"
+        }
+      }
+    },
+    "bound-route-missing": {
+      "initial": {
+        "routing-profiles.json": "{\n  \"format\": 2,\n  \"active\": null,\n  \"applied\": null,\n  \"pending\": null,\n  \"profiles\": {\n    \"a\": {\n      \"description\": \"Full \u03a9\",\n      \"created_at\": \"old\",\n      \"updated_at\": \"old\",\n      \"sections\": [\n        \"routing\",\n        \"user_defaults\",\n        \"mcp_servers\",\n        \"connections\"\n      ],\n      \"settings\": {\n        \"routing\": {\n          \"model_policy_version\": 2,\n          \"deny\": [\n            \"codex-acp/fixture\"\n          ]\n        },\n        \"user_defaults\": {\n          \"defaults\": {\n            \"route_id\": \"xr_0123456789ab\",\n            \"route_connection_id\": \"cn_0123456789ab\",\n            \"route_model\": \"fixture\"\n          },\n          \"ceiling\": {\n            \"allowed_connections\": null,\n            \"allowed_data_recipients\": null,\n            \"allowed_routes\": null,\n            \"fallback_policy\": {\n              \"allowed_failure_classes\": null,\n              \"allowed_target_routes\": null,\n              \"budget\": null,\n              \"data_recipient_consent\": false\n            },\n            \"limits\": {},\n            \"permission_level\": null,\n            \"spend_limit\": null,\n            \"spend_limit_enforceable\": false\n          }\n        },\n        \"mcp_servers\": {\n          \"sample\": {\n            \"enabled\": true,\n            \"allowed_tools\": [\n              \"read\"\n            ],\n            \"network\": false\n          }\n        },\n        \"connections\": {\n          \"cn_0123456789ab\": {\n            \"max_concurrent_sessions\": 2\n          },\n          \"cn_000000000000\": {\n            \"max_concurrent_sessions\": 3\n          }\n        }\n      }\n    }\n  }\n}\n",
+        "routing.json": "{\n  \"model_policy_version\": 2,\n  \"metadata\": {\n    \"z\": 1.5,\n    \"a\": \"\u03a9\"\n  }\n}\n",
+        "defaults.json": "{\n  \"metadata\": {\n    \"z\": 1,\n    \"a\": 2\n  },\n  \"defaults\": {\n    \"language\": \"en\",\n    \"custom\": \"keep\"\n  }\n}\n",
+        "mcp-servers.json": "{\n  \"metadata\": \"keep\",\n  \"servers\": {\n    \"sample\": {\n      \"command\": \"never-run\",\n      \"args\": [\n        \"--offline\"\n      ],\n      \"env\": {\n        \"SYNTHETIC\": \"not-a-key\"\n      },\n      \"allowed_tools\": [\n        \"old\"\n      ],\n      \"enabled\": false,\n      \"custom\": \"keep\"\n    },\n    \"extra\": {\n      \"command\": \"never-run\",\n      \"allowed_tools\": [\n        \"read\"\n      ],\n      \"env\": {\n        \"SYNTHETIC\": \"also-not-a-key\"\n      }\n    }\n  }\n}\n",
+        "connections.json": "{\"schema_version\": 1, \"connections\": {}, \"override_history\": {}}\n"
+      },
+      "params": {
+        "action": "profile",
+        "verb": "activate",
+        "name": "a",
+        "expected_revision": "sha256:7397f2fbae2596bd1b126e2b6f684c5ddd0b1c0d161bb519fa267a973da77f82",
+        "expected_revisions": {
+          "routing": "sha256:c5683d422ab290b18e64017a9919120554b0efc77ff7f7f3e1962af964bfd7aa",
+          "user_defaults": "sha256:1268bc3fe8ecdc6f554fd3e98baece9ddc0ed045318813854d0a39487646915d",
+          "mcp_servers": "sha256:36e05839db64acdbad14ef5ab34600cb87a1ec4588fb5a4429cddb14d9b63c0c",
+          "connections": "sha256:1e89227585b89d0d1595f0480519c140a7fae261f987791d52560744d12f311a"
+        }
+      }
+    }
+  }
+}

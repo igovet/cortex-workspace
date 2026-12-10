@@ -1,6 +1,6 @@
 import { CopyButton } from "./message-copy";
 import { createMemo, createSignal, For, Show } from "solid-js";
-import { matchesProfile, missingSections, profileDeleteBlocker, profileUsers, PROFILE_SECTION_LABELS, PROFILE_SECTIONS, projectEffectiveProfile, projectsFollowingGlobal, projectsWithRouting, routingSource, sessionsOf, type Profile } from "@cortex/workspace-domain";
+import { matchesProfile, missingSections, skippedMcp, skippedNotice, profileDeleteBlocker, profileUsers, PROFILE_SECTION_LABELS, PROFILE_SECTIONS, projectEffectiveProfile, projectsFollowingGlobal, projectsWithRouting, routingSource, sessionsOf, type Profile } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { NameEdit } from "./field-edit";
 import { A, I, Keyed, MenuItem, Pop } from "./kit";
@@ -37,7 +37,7 @@ export function Profiles() {
         return <div class="gr ofrow">
           <span class="trunc"><NameEdit class="w500 mono" label="Profile name" hint="Lowercase letters, digits and dashes." value={p().name} disabled={off()} onSave={name => ws.run({ type: "rename_profile", machineId: m().id, profileId: p().id, name })} /><Show when={isActive()}><span class="sub st-ok">Active</span></Show></span>
           <span class="cap muted trunc">{p().description}<Show when={usedText(p().id)}><span class="sub">{usedText(p().id)}</span></Show></span>
-          <span class="cap muted ws-wrap">{stored(p())}<Show when={missing().length > 0}><span class="sub st-warn">Stores only {stored(p())}. Save to store every section.</span></Show></span>
+          <span class="cap muted ws-wrap">{stored(p())}<Show when={missing().length > 0}><span class="sub st-warn">Stores only {stored(p())}. Save to store every section.</span></Show><Show when={skippedMcp(c(), p()).length > 0}><span class="sub">{skippedNotice(skippedMcp(c(), p()))}</span></Show></span>
           <span class="cap muted tnum">{dayOf(p().updatedAt)}</span>
           <span class="cap">{matches() ? "Matches" : ""}</span>
           <span class="row ws-gap4">
