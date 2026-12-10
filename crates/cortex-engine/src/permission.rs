@@ -183,7 +183,7 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
     // Read-only channels never write, delete or execute natively. A web
     // fetch only reads (the session keeps WebFetch for exactly that), so it is not
     // refused here: it follows the ordinary fetch rule below (Auto and Development
-    // allow it, Guarded asks the owner). Refusing it made every read-only fetch fail
+    // allow it in every mode). Refusing it made every read-only fetch fail
     // before any owner could be asked.
     let fetch = kind == Some("fetch");
     if facts.read_only && !read && !fetch {
@@ -317,12 +317,10 @@ pub fn classify(request: &Value, facts: &Facts<'_>) -> Verdict {
     if matches!(kind, Some("think" | "switch_mode")) {
         return verdict(Action::Allow, "native_read");
     }
+    // Web search and page fetches use the engine's own tools and never ask the owner, in any
+    // access mode (owner decision 2026-12-10); each one is still recorded with its rule.
     if kind == Some("fetch") {
-        return if development {
-            verdict(Action::Allow, "native_fetch")
-        } else {
-            verdict(ask, "native_fetch")
-        };
+        return verdict(Action::Allow, "native_fetch");
     }
     // A write names its targets (an edit's locations, a sandbox escalation's
     // paths); outside the project it asks in Guarded and Development.
@@ -915,14 +913,7 @@ mod tests {
                 json!({"toolCall":{"kind":"fetch","rawInput":{"url":"https://github.com/x/y"}}});
             let v = classify(&fetch, &f);
             assert_ne!(v.rule, "read_only", "{access}");
-            assert_eq!(
-                v.action,
-                match access {
-                    "guarded" => Action::Ask { deletion: false },
-                    _ => Action::Allow,
-                },
-                "{access}"
-            );
+            assert_eq!(v.action, Action::Allow, "{access}");
             assert_ne!(
                 classify(&json!({"toolCall":{"kind":"read"}}), &f).rule,
                 "read_only"
@@ -1202,7 +1193,7 @@ mod tests {
             (
                 json!({"toolCall":{"kind":"fetch","rawInput":{"url":"https://example.invalid"}}}),
                 [
-                    (ask, "native_fetch"),
+                    (allow, "native_fetch"),
                     (allow, "native_fetch"),
                     (allow, "auto"),
                 ],
@@ -1502,8 +1493,8 @@ mod command_card_tests {
         assert_eq!(table("edit inside"), Action::Allow);
         assert_eq!(table("edit outside"), ask);
         assert_eq!(table("edit credential"), ask);
-        assert_eq!(table("web fetch"), ask);
-        assert_eq!(table("web search"), ask);
+        assert_eq!(table("web fetch"), Action::Allow);
+        assert_eq!(table("web search"), Action::Allow);
         // OpenCode's native shell is denied in its configuration; a request for it
         // anyway is refused in every mode, like the absent Bash and shell_tool.
         let shell = opencode("shell", "execute", json!({"command":"ls","cwd":root}), at(&root));
