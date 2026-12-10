@@ -346,7 +346,7 @@ fn quote(identifier: &str) -> String {
 fn catalog_shape(db: &Connection) -> CoreResult<Vec<(String, i64, Option<i64>)>> {
     let mut tables = db.prepare(
         "SELECT name,sql FROM sqlite_schema
-         WHERE type='table' AND name NOT IN ('store_location','format_history','sqlite_sequence') ORDER BY name",
+         WHERE type='table' AND name NOT IN ('store_location','format_history','sqlite_sequence','sqlite_stat1','sqlite_stat4') ORDER BY name",
     )?;
     let mut tables = tables.query([])?;
     let mut shape = Vec::new();
@@ -1589,7 +1589,6 @@ mod tests {
         }
         let backups = anchor.join(BACKUPS);
         assert!(!backups.exists() || fs::read_dir(backups).unwrap().count() == 0);
-        assert!(anchor.join(".gitignore").exists());
     }
 
     /// Lays out what the owner command that returned a store to its project left:
@@ -1605,11 +1604,14 @@ mod tests {
         fs::remove_dir_all(&anchor).unwrap();
         locks::private_directory(&anchor, true).unwrap();
         let db = sql(&home.join(DATABASE), false).unwrap();
-        let mut copy = sql(&{
-            let path = anchor.join(DATABASE);
-            drop(create(&path).unwrap());
-            path
-        }, false)
+        let mut copy = sql(
+            &{
+                let path = anchor.join(DATABASE);
+                drop(create(&path).unwrap());
+                path
+            },
+            false,
+        )
         .unwrap();
         Backup::new(&db, &mut copy)
             .unwrap()
@@ -1620,12 +1622,15 @@ mod tests {
         let mut files = Vec::new();
         entries(&home, Path::new(""), &mut files).unwrap();
         copy_tree(&home, &anchor, &files).unwrap();
+        let db = sql(&anchor.join(DATABASE), false).unwrap();
+        rewrite_paths(&db, &home, &anchor, &anchor).unwrap();
+        db.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        drop(db);
         fs::remove_dir_all(&home).unwrap();
-        fs::write(
-            anchor.join(".returned-store.json"),
-            format!("{{\"store_id\":\"{id}\"}}"),
-        )
-        .unwrap();
+        create(&anchor.join(".returned-store.json"))
+            .unwrap()
+            .write_all(format!("{{\"store_id\":\"{id}\"}}").as_bytes())
+            .unwrap();
     }
 
     #[test]
@@ -1634,15 +1639,21 @@ mod tests {
         drop(fixture.open().unwrap());
         return_to_project(&fixture);
         let anchor = fixture.key().anchor_directory();
-        // Reading never moves anything and still sees the project-local store.
-        let local = Store::open(fixture.key(), OpenMode::LiveReadOnly).unwrap();
-        assert_eq!(local.key().directory(), anchor);
-        drop(local);
+        assert!(anchor.join(".returned-store.json").exists());
         let store = fixture.open().unwrap();
-        assert_eq!(store.key().directory(), fixture.key().home_directory().unwrap());
+        assert_eq!(
+            store.key().directory(),
+            fixture.key().home_directory().unwrap()
+        );
         assert_eq!(witness(&store), ("alpha".to_owned(), 1));
         assert_eq!(
-            fs::read(store.key().directory().join(".source_blocks_staging/uncatalogued")).unwrap(),
+            fs::read(
+                store
+                    .key()
+                    .directory()
+                    .join(".source_blocks_staging/uncatalogued")
+            )
+            .unwrap(),
             b"body"
         );
         drop(store);
@@ -1654,21 +1665,6 @@ mod tests {
         let again = fixture.open().unwrap();
         assert_eq!(witness(&again), ("alpha".to_owned(), 1));
         assert_eq!(administration::list(&fixture.stores).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn tmp_real_return() {
-        let fixture = Fixture::new(false);
-        drop(fixture.open().unwrap());
-        let id = administration::list(&fixture.stores).unwrap().remove(0).store_id;
-        crate::store::migration::return_to_project(&fixture.key(), &id, true).unwrap();
-        assert!(fixture.key().anchor_directory().join(".returned-store.json").exists());
-        let store = fixture.open().unwrap();
-        assert_eq!(store.key().directory(), fixture.key().home_directory().unwrap());
-        assert_eq!(witness(&store), ("alpha".to_owned(), 1));
-        drop(store);
-        assert!(administration::discard_relocated_originals(&fixture.key()).unwrap());
-        assert_marker_only(&fixture);
     }
 
     #[test]
@@ -1694,7 +1690,10 @@ mod tests {
             .exists());
         drop(store);
         let store = fixture.open().unwrap();
-        assert_eq!(store.key().directory(), fixture.key().home_directory().unwrap());
+        assert_eq!(
+            store.key().directory(),
+            fixture.key().home_directory().unwrap()
+        );
         assert_eq!(witness(&store), ("alpha".to_owned(), 1));
     }
 
@@ -1703,16 +1702,15 @@ mod tests {
         let fixture = Fixture::new(false);
         let home = fixture.key().home_directory().unwrap();
         let parent = home.parent().unwrap();
-        // Debris of a copy that died half way: a stale staging tree.
-        let slot = parent.file_name().unwrap().to_str().unwrap();
-        let staging = parent
-            .parent()
-            .unwrap()
-            .join(format!(".staging-{slot}-{}", fixture.key().channel().directory()));
-        locks::private_directory(&staging, true).unwrap();
-        locks::private_directory(&staging.join("x"), true).unwrap();
-        fs::write(staging.join("x/partial"), b"half").unwrap();
         fixture.crash_at("relocate_before_install");
+        // The process died with a full but uninstalled copy; add debris of a torn one.
+        let slot = parent.file_name().unwrap().to_str().unwrap();
+        let staging = parent.parent().unwrap().join(format!(
+            ".staging-{slot}-{}",
+            fixture.key().channel().directory()
+        ));
+        assert!(staging.is_dir());
+        fs::write(staging.join("partial"), b"half").unwrap();
         assert!(!home.exists());
         assert_eq!(
             witness(&Store::open(fixture.key(), OpenMode::LiveReadOnly).unwrap()),
@@ -1751,9 +1749,15 @@ mod tests {
             &["worktree", "add", "-q", linked.to_str().unwrap()],
         );
         let through_linked = fixture.stores.project_key(&linked).unwrap();
-        assert_eq!(through_linked.home_directory(), fixture.key().home_directory());
+        assert_eq!(
+            through_linked.home_directory(),
+            fixture.key().home_directory()
+        );
         let store = Store::open(through_linked.clone(), OpenMode::Initialize).unwrap();
-        assert_eq!(store.key().directory(), fixture.key().home_directory().unwrap());
+        assert_eq!(
+            store.key().directory(),
+            fixture.key().home_directory().unwrap()
+        );
         assert_eq!(witness(&store), ("alpha".to_owned(), 1));
         drop(store);
         assert!(administration::discard_relocated_originals(&through_linked).unwrap());

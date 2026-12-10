@@ -1,6 +1,6 @@
 //! Local owner administration. These operations have no ACP or MCP entry point.
 use cortex_core::{
-    store::{administration, migration, StoreRoot},
+    store::{administration, StoreRoot},
     CoreError, CoreResult, StoreChannel,
 };
 use std::ffi::OsString;
@@ -48,16 +48,6 @@ pub fn run(args: &[OsString]) -> CoreResult<()> {
     };
     let root = StoreRoot::new(&channel_state(release)?, channel)?;
     match args {
-        [operation, project, id, confirm]
-            if operation == "return-to-project" && confirm == "--confirm" =>
-        {
-            migration::return_to_project(
-                &root.project_key(std::path::Path::new(project))?,
-                id.to_str()
-                    .ok_or(CoreError::Refused("project_store_not_found"))?,
-                true,
-            )
-        }
         [operation, target, mode]
             if operation == "purge-unbound" && (mode == "--dry-run" || mode == "--confirm") =>
         {

@@ -33,9 +33,8 @@ A store file that does not exist yet is created `O_EXCL` with mode 0600; Initial
 Restoring a format-11 backup yields a project-local store that requires the
 upgrade again (`legacy_storage_migration_required` for a non-initializing open).
 The primitive refuses a relocated database or its checkout marker with
-`relocated_store_restore_unsupported`. To return the current format-12
-database and documents to the checkout, use
-[`project-stores return-to-project`](storage.md#administering-home-stores).
+`relocated_store_restore_unsupported`. Stores live only in the channel's state
+root; see [project history lives only in the state root](storage.md#project-history-lives-only-in-the-state-root).
 
 ## Opening Python-era projects
 
