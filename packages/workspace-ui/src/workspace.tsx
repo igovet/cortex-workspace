@@ -647,8 +647,10 @@ export function Workspace(props: WorkspaceProps) {
   };
   const unmountDrawer = () => {
     clearTimeout(drawerTimer);
+    const ms = drawerMs();
     // A drawer with no transition (reduced motion, a plain test DOM) leaves at once; otherwise it leaves when the slide ends.
-    drawerTimer = setTimeout(() => { if (!drawer()) setDrawerShown(false); }, drawerMs() ? drawerMs() + 60 : 0);
+    if (!ms) { setDrawerShown(false); return; }
+    drawerTimer = setTimeout(() => { if (!drawer()) setDrawerShown(false); }, ms + 60);
   };
   createEffect(on(drawer, open => {
     clearTimeout(drawerTimer);
