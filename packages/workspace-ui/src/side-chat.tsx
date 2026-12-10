@@ -241,7 +241,7 @@ export function SideChatPanel(props: SideChatProps) {
   const WorkspaceComposer = () => {
     const files = createAttachments(), mic = createDictation();
     return <MessageComposer group="Side chat composer" label="Side chat question" placeholder="Ask about this task"
-      status={<ComposerStatus label="Side chat status" tone={running() ? "working" : "idle"} who="Side chat" what={running() ? "answering\u2026" : "reads the task, changes nothing"} />}
+      status={<ComposerStatus label="Side chat status" tone={running() ? "working" : "idle"} who="Side chat" what={running() ? "answering\u2026" : "read-only"} />}
       text={text()} onText={writeText} files={files} mic={mic} inputRef={el => { field = el; }}
       attachOff="Side chat accepts text only." route={<RouteBar id="side-chat" combined up compact
         options={{ ...props.options(), models: lists().models, modes: [], languages: [] }}

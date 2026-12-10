@@ -116,6 +116,9 @@
 .task-conversation .conversation-reply .ai .ws-result-copy > p { margin: 0 0 .65em; }
 .task-conversation .conversation-reply .ai .ws-result-copy :is(ul, ol) { margin: .2em 0 .7em; padding-inline-start: 1.3em; }
 .task-conversation .conversation-reply .ai .ws-result-copy li { margin: .15em 0; }
+/* The last block of a message adds no margin of its own below it: the message's spacing belongs to its container. */
+.task-conversation .conversation-reply .ai .ws-result-copy > :last-child { margin-bottom: 0; }
+.ws-result-copy > :last-child { margin-bottom: 0; }
 .task-conversation .conversation-reply .ws-msg-tools:not(.end) .ws-copy-btn { height: 28px; padding: 0; margin: 0 0 0 -6px; line-height: 1.5; }
 
 .task-conversation .ws-copy-btn:focus-visible,
@@ -516,8 +519,10 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
 }
 
 .task-conversation .dock {
-  max-width: calc(var(--conversation-column) + 8px + 2 * var(--conversation-gutter));
-  padding: 0 var(--conversation-gutter) 12px;
+  /* The composer's field is the message column's own width: the feed's thin scrollbar is 8 px, so the dock is that much wider and keeps
+     it as end padding, and both content boxes share one left and one right edge. */
+  max-width: calc(var(--conversation-column) + 8px);
+  padding: 0 calc(var(--conversation-gutter) + 8px) 12px var(--conversation-gutter);
   border-block-start: 1px solid transparent;
 }
 
@@ -852,3 +857,5 @@ html[data-shell="phone"] .attempt-caption .attempt-route { grid-area: route; min
 @media (prefers-reduced-motion: no-preference) {
   .attempt-enter, .ws-status-slot > * { animation: ws-rise 160ms var(--ease-out) backwards; }
 }
+/* A phone's feed has an overlay scrollbar, so its composer keeps equal gutters. */
+html[data-shell="phone"] .task-conversation .dock, .ws-app[data-compact-web] .task-conversation .dock { padding-inline: var(--conversation-gutter); }

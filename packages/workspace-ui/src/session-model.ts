@@ -329,6 +329,8 @@ export const elapsedOf = (w: { elapsedMs: number | null; runningSince?: number |
 export function duration(ms: number | null) {
   if (ms === null || !Number.isFinite(ms)) return "";
   const total = Math.max(0, Math.floor(ms / 1000)), hours = Math.floor(total / 3600), minutes = Math.floor(total / 60) % 60, seconds = total % 60;
+  // Past a day, hours roll into days exactly as the time breakdown writes them (spendDuration): "343 d 16 h", never "8248h 36m".
+  if (hours >= 24) return hours % 24 === 0 ? `${Math.floor(hours / 24)} d` : `${Math.floor(hours / 24)} d ${hours % 24} h`;
   return hours ? `${hours}h ${minutes}m ${seconds}s` : minutes ? `${minutes}m ${seconds}s` : `${seconds}s`;
 }
 /** What the runtime's own verification came to. Only the task's result holds it, so nothing here is read from a worker's claim. */

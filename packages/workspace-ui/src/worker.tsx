@@ -626,6 +626,8 @@ function WorkerOutcome(props: { w: Worker; model: Accessor<SessionModel>; onAsk?
     if (props.w.status === "completed" && r()) return "Result accepted";
     return isFinished(props.w) ? "Attempt ended without an accepted result" : "No accepted result recorded";
   };
+  // A worker that finished with nothing recorded has no outcome to mark: a neutral ring, not a success tick.
+  const nothingRecorded = () => title() === "No result recorded" || title() === "No accepted result recorded";
   const confirmed = () => {
     const { view } = props.model();
     return view.machine.connection === "connected" && !view.unknown && view.task.executionId === props.w.executionId;
@@ -659,8 +661,8 @@ function WorkerOutcome(props: { w: Worker; model: Accessor<SessionModel>; onAsk?
   return <>
     <div class="rcard ws-worker-result">
       <div class="rcard-h">
-        <span class={`worker-outcome-label ${r()?.objectiveStatus === "partial" ? "st-warn" : face().tone}`}>
-          <I n={r()?.objectiveStatus === "partial" ? "alert" : face().icon} s={14} />{title()}
+        <span class={`worker-outcome-label ${r()?.objectiveStatus === "partial" ? "st-warn" : nothingRecorded() ? "faint" : face().tone}`}>
+          <I n={r()?.objectiveStatus === "partial" ? "alert" : nothingRecorded() ? "circle" : face().icon} s={14} />{title()}
         </span>
         <Show when={r()?.summary}>{summary => <CopySource text={summary()} label="Copy the worker result as Markdown" />}</Show>
       </div>
