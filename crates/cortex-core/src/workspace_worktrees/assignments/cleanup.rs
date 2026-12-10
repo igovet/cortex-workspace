@@ -359,17 +359,7 @@ fn evaluate(db: &Connection, logical: &Path, row: &Row) -> CoreResult<Option<Can
             // no accepted result for this assignment's node, nothing is pending integration from
             // it: close the binding itself instead of leaving the task blocked on a missing copy.
             if missing && !terminal(row) && !row.paused {
-                let accepted: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM runtime_nodes n WHERE n.task_id=?1 AND n.revision=?2
-                       AND (n.assignment_ref=?3 OR n.node_id=(SELECT node_id FROM assignment_worktrees
-                         WHERE task_id=?1 AND revision=?2 AND assignment_ref=?3))
-                       AND n.status='completed' AND n.result_json IS NOT NULL)
-                     OR EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.actor='runtime'
-                       AND e.type='ASSIGNMENT_WORKTREE_INTEGRATING'
-                       AND json_extract(e.payload_json,'$.checkout_id')=?4)",
-                    (&row.task, row.revision, &row.assignment, &plan.id),
-                    |r| r.get(0),
-                )?;
+                let accepted = super::missing::accepted_work(db, &row.task, row.revision, &row.assignment, &plan.id)?;
                 if !accepted {
                     return Ok(Some(candidate(
                         "bound_worktree_removed_outside_cortex_no_unique_work",
@@ -706,6 +696,11 @@ pub fn plan(
     worktree_root: Option<&Path>,
 ) -> CoreResult<(Vec<Candidate>, Vec<Value>)> {
     let logical = store.key().checkout_root().to_owned();
+    // Records whose folder is gone and that hold nothing are closed first, so no task waits
+    // on them; a failure here never hides the scan below.
+    if let Err(error) = store.write(|db| super::missing::close_missing_all(db)) {
+        eprintln!("cortex-core: closing missing assignment checkouts failed ({})", error.code());
+    }
     let mut retained = Vec::new();
     let mut cursor: Option<Cursor> = None;
     let mut scanned = 0;
