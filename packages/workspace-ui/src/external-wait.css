@@ -1,0 +1,28 @@
+/* The external-job wait card: the conversation's card language, in a state color. */
+.xjob { --xjob: var(--run); display: flex; flex-direction: column; gap: 6px; margin: 8px 0 8px 24px; padding: 10px 12px; min-width: 0; overflow: hidden;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--bg-raised); }
+.xjob[data-tone="ok"] { --xjob: var(--ok); }
+.xjob[data-tone="warn"] { --xjob: var(--warn); }
+.xjob[data-tone="bad"] { --xjob: var(--danger); border-color: var(--danger-tint); background: var(--danger-tint); }
+.xjob[data-tone="idle"] { --xjob: var(--idle); }
+.xjob-head { display: flex; align-items: center; gap: 8px; min-width: 0; font: 500 13px/20px var(--font); }
+.xjob-ic { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; flex: none; color: var(--xjob); }
+.xjob-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--xjob); }
+.xjob-title { font-weight: 500; flex: none; }
+.xjob-run { margin-left: auto; min-width: 0; max-width: 55%; padding: 1px 7px; border-radius: 6px; background: var(--bg-input); color: var(--fg-2); font-size: 12px; line-height: 18px; }
+.xjob-meta { display: flex; flex-wrap: wrap; gap: 0 6px; color: var(--fg-2); padding-left: 24px; }
+.xjob-state { color: var(--xjob); font-weight: 500; }
+.xjob-sep { color: var(--fg-3); }
+.xjob-at { font-variant-numeric: tabular-nums; cursor: default; }
+.xjob-at:hover, .xjob-at:focus-visible { color: var(--fg); }
+.xjob-bar { height: 3px; margin-left: 24px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.xjob-bar > i { display: block; height: 100%; width: 100%; transform-origin: left center; background: var(--run); transition: transform 1s linear; }
+.xjob-bar[data-late] > i { background: var(--warn); }
+.xjob-bar[data-over] > i { background: var(--danger); }
+@media (prefers-reduced-motion: reduce) { .xjob-bar > i { transition: none; } }
+@media (max-width: 520px) {
+  .xjob { margin-left: 0; padding: 10px; }
+  .xjob-head { flex-wrap: wrap; row-gap: 4px; }
+  .xjob-run { margin-left: 24px; max-width: 100%; flex-basis: 100%; }
+  .xjob-meta, .xjob-bar { padding-left: 0; margin-left: 0; }
+}

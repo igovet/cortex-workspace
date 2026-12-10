@@ -1,10 +1,11 @@
 import { createComputed, createEffect, createMemo, createResource, createSignal, For, Index, Match, on, onCleanup, onMount, Show, Switch, untrack, type Accessor, type Setter } from "solid-js";
 import { ConversationVerification } from "./conversation-attempt";
 import { createOpenState, DiffBox, Fold, maskSecrets, OutputBox, RecordedEditStep, StepRow, ToolWords, VerificationStep, type OpenState } from "./feed";
-import { FEATURES, type Activity, type ExternalJobWait, type Check, type Message, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
+import { FEATURES, type Activity, type Check, type Message, type Worker, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { AttachChips, createAttachments, createDictation, MessageComposer, pasteTargetForTask, stageTaskText } from "./composer";
 import { exceedsTextLimit, MAX_TEXT_CHARACTERS, PASTE_ATTACH_CHARS } from "./attachments";
 import { useWs } from "./ctx";
+import { ExternalWaitCard } from "./external-wait";
 import { createTicker, createUnsent } from "./freshness";
 import { A, Count, createFollow, I, Keyed, MenuItem, Modal, Pop } from "./kit";
 import { ActionBar } from "./layout";
@@ -31,15 +32,7 @@ export type StreamMemory = FollowPosition & { identity?: string; older?: Activit
 
 export const CORTEX = "cortex", VERIFICATION = "verification";
 
-export function ExternalWaitLine(props: { wait: ExternalJobWait }) {
-  const stamp = (ms: number) => <time datetime={new Date(ms).toISOString()}>{new Date(ms).toLocaleString()}</time>;
-  return <div class="res-sec" aria-label="External job">
-    <strong>{props.wait.open ? props.wait.historical ? "Last recorded external wait" : "Waiting for external job" : "External job wait ended"}</strong> · Run <code>{props.wait.runId}</code>
-    <div class="cap">Last confirmed state: {props.wait.state ?? "No observation yet"}<Show when={props.wait.observedAt != null}> · {stamp(props.wait.observedAt!)}</Show></div>
-    <Show when={props.wait.open && !props.wait.historical && props.wait.nextCheck != null}><div class="cap">Next check: {stamp(props.wait.nextCheck!)}</div></Show>
-    <Show when={props.wait.open && !props.wait.historical && props.wait.deadline != null}><div class="cap">Deadline: {stamp(props.wait.deadline!)}</div></Show>
-  </div>;
-}
+export const ExternalWaitLine = ExternalWaitCard;
 
 /** The live line. A worker's page derives it from that worker's `activity`; the Conversation passes the coordinator's own `text`. */
 export function WorkingIndicator(props: { activity?: Activity[]; text?: string; showAllTools?: boolean }) {
