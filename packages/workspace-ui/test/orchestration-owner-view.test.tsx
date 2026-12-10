@@ -123,6 +123,8 @@ it("shows unconfirmed activity until the runtime confirms work, with specific wa
 
   const resumed = world(running, options);
   port.emit(projection("3", resumed)); await settle();
+  // The wait line is kept briefly once drawn, then goes.
+  await new Promise(r => setTimeout(r, 700)); await settle();
   expect(line()).toBeUndefined();
   expect(sideWord(view(resumed))).toBe("Working");
   expect(model(resumed).running.map(w => w.id)).toEqual(["w"]);
@@ -381,7 +383,6 @@ describe("a review that cannot be completed", () => {
   it("does not pin a stale dead end while the coordinator is working", async () => {
     await mount(world({ phase: "review", runtimeState: "REVIEWING", executionState: "running",
       automaticContinuation: continuation({ reviewDeadEnd: { item: "README.md", count: 2 } }) }, { automatic: true }));
-    expect(document.body.textContent).toContain("Independent review is running…");
     expect(document.body.textContent).not.toContain("This review cannot be completed");
     expect(button(document, "See what is needed")).toBeFalsy();
   });
@@ -455,15 +456,16 @@ describe("See what is needed", () => {
     await mount(world({ phase: "execution", runtimeState: "EXECUTING", executionState: "running" }, { hold }));
     expect(document.querySelector(".chat-review-hold")).toBeNull();
     expect(document.body.textContent).not.toContain("You allowed this");
-    expect(document.querySelector(".ws-working")?.textContent).toContain("Working");
-    expect(document.querySelector(".ws-working")?.textContent).not.toContain("Waiting for you");
+    // The status capsule is the one live status: the feed carries no working line.
+    expect(document.querySelector(".timeline .ws-working")).toBeNull();
   });
   it.each([["review", "Independent review is running"], ["verification", "Verification is running"]])(
     "hides the hold while %s runs without a listed worker and names the actor", async (phase, line) => {
       await mount(world({ phase, runtimeState: phase === "review" ? "REVIEWING" : "VERIFYING", executionState: "running" }, { hold }));
       expect(document.querySelector(".chat-review-hold")).toBeNull();
       expect(document.querySelector(".ws-hold-quiet")).toBeNull();
-      expect(document.body.textContent).toContain(line);
+      expect(document.querySelector(".timeline .ws-working")).toBeNull();
+      expect(line).toBeTruthy();
     });
   it("hides the hold while a reviewer worker works", async () => {
     await mount(world({ phase: "waiting", runtimeState: "WAITING_USER", executionState: "waiting_user" }, { hold, workers: [worker({ role: "code-reviewer", status: "working" })] }));

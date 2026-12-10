@@ -26,12 +26,13 @@ import { dispatchFace, dispatchReason, attemptsByNode, closeBlocked, contextOf, 
 import { externalWaiters, stateChip } from "./session-model";
 import { ComposerStatus, stateWords, type ComposerStatusProps, type StatusTone } from "./composer-status";
 import { until } from "./external-wait-model";
-import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, type StreamMemory, WaitingIndicator, WorkingIndicator } from "./worker";
+import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, type StreamMemory } from "./worker";
 import { TaskOwnerActions } from "./owner-actions";
 import { SpendLine } from "./task-spend";
 import { createOpenState, Fold, TextSteps } from "./feed";
 import { ActivityRead, ConversationAttempt, ConversationTeam, ConversationVerification, createActivityRead } from "./conversation-attempt";
 import { groupTeams } from "./team-runs";
+import { createSteady } from "./transient-face";
 import "./conversation.css";
 
 import { ResultText, resultPreview } from "./result-text";
@@ -389,7 +390,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
   const routes = useTaskRoutes(() => ({ machine: props.m.view.machine.id, id: props.m.view.id }));
   const phone = () => ws.shell.kind === "phone";
   // The capsule above the input: the lead worker while one is at work, otherwise the coordinator's own state.
-  const status = (): ComposerStatusProps | undefined => {
+  const liveStatus = (): ComposerStatusProps | undefined => {
     if (props.questionWaiting) return { tone: "waiting", who: planning() ? "Planner" : "Coordinator", what: "waiting for your answer" };
     const w = lead();
     if (w && !isFinished(w)) {
@@ -408,6 +409,8 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
     if (c.tone === "st-warn") return { tone: "waiting", who, what: stateWords(c.next ? `${c.text}, ${c.next.toLowerCase()}` : c.text) };
     if (w) { const f = workerState(w); return { tone: "idle", who: workerLabel(w), what: stateWords(f.label), objective: w.goal, leadLabel: `${workerLabel(w)}, ${f.label}. Open its activity`, onLead: el => pick(w.id, el) }; }
   };
+  // A capsule that would come and go within a moment is not drawn, and one drawn stays; its slot keeps its height meanwhile.
+  const status = createSteady(liveStatus, { showAfter: 250 });
   const counters = () => <>
     <Show when={hasPlan() && !planning()}><PlanMenu m={props.m} /></Show>
     <Show when={hasWorkers() || (planning() && hasPlan())}><button type="button" class="btn btn-sm ws-team-all"
@@ -418,7 +421,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
       <I n={menuIcon()} s={14} /><Show when={hasWorkers()} fallback={<span>Plan</span>}><span class="tnum"><span class="ws-sr">Workers: </span>{teamCount()}<Show when={inProgress()}><span class="ws-sr"> working</span></Show></span></Show><Show when={planning()}><I n="chevron-down" s={12} /></Show>
     </button></Show>
   </>;
-  return <Show when={status() || hasWorkers() || hasPlan()}>
+  return <div class="mc-status-slot" data-active={["done", "closed_unverified", "failed", "cancelled"].includes(props.m.view.task.status) ? undefined : ""}><Show when={status() || hasWorkers() || hasPlan()}>
     <Show when={status()} fallback={<div class="mc-status"><div class="mc-status-pill" role="group" aria-label={hasWorkers() ? "Workers now" : "Plan controls"}><div class="mc-status-counters">{counters()}</div></div></div>}>{st =>
       <ComposerStatus {...st()} phone={phone()} label={hasWorkers() ? "Workers now" : "Plan controls"} counters={counters()} />}</Show>
     <Show when={planning()}><Pop lazy id={menu()} class="pop-up ws-team-pop" align="right" label={menuLabel()}>
@@ -438,7 +441,7 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
       </Show>
     </Pop>
     <StopCommand target={stopping()} onClose={() => setStopping(null)} /></Show>
-  </Show>;
+  </Show></div>;
 }
 
 type DecisionResponse<A> =
@@ -922,27 +925,29 @@ function createTaskFirstView(ws: Ws, model: Accessor<SessionModel | null>, part:
  * sprint's page (PlanningPlace): the sprint's brief and saved history stay visible while the task's first reads settle.
  * The plan stands for approval on the sprint, so neither a result card nor a task decision is offered here.
  */
-/** "Waiting for <worker>…" at the end of the feed says what the composer's team line already says: a running worker shown there. */
-export const waitingLineRepeatsDock = (m: SessionModel, teamShown: boolean) => teamShown && m.running.length > 0;
-
-/** Current wait at the end of the conversation; owner decisions take priority over background waits. */
-function ConversationStatus(props: { m: SessionModel; stranded: boolean; questionInDock?: boolean; teamShown?: boolean }) {
+/**
+ * What the task is waiting on, as facts the status capsule does not carry: an external job, file access, or a named wait. The
+ * live "working" and "waiting for you" lines are not here: the capsule above the input is the one live status. Each line is
+ * drawn only once it has lasted, and kept a moment once drawn (createSteady), and the slot keeps its height while the task is
+ * active, so a wait that comes and goes moves nothing.
+ */
+function ConversationStatus(props: { m: SessionModel; stranded: boolean }) {
   const model = () => props.m;
-  const files = () => model().view.filesWait;
-  const recovery = () => model().view.task.observedPhase === "recovery";
-  const showFiles = () => files() && (!recovery() || model().mode === "automatic");
+  // An open owner decision outranks every system wait.
   const ownerWaiting = () => model().open.length > 0 && !model().running.length && !props.stranded;
-  const external = () => externalWaiters(model());
-  return <>
-    <For each={external()}>{w => <ExternalWaitLine wait={w.externalWait!} />}</For>
-    <Show when={ownerWaiting()} fallback={<Show when={showFiles()} fallback={<Show when={!recovery() && !external().length}>
-      <Show when={model().view.waitFact && !model().running.length} fallback={<Show when={actorWorking(model()) && !waitingLineRepeatsDock(model(), !!props.teamShown)}><WorkingIndicator text={actorLine(model())} /></Show>}>
-        <div class="ws-working ws-waiting" role="status"><I n="hourglass" s={12} class="st-warn" /><span>{model().view.waitFact?.text}</span></div>
-      </Show>
-    </Show>}>
-      <FileWaitStatus m={model()} />
-    </Show>}><Show when={!props.questionInDock}><WaitingIndicator /></Show></Show>
-  </>;
+  const recovery = () => model().view.task.observedPhase === "recovery";
+  const external = createSteady(() => { const w = externalWaiters(model()); return w.length ? w : undefined; });
+  const files = createSteady(() => {
+    const wait = model().view.filesWait;
+    return wait && !ownerWaiting() && (!recovery() || model().mode === "automatic") ? wait : undefined;
+  });
+  const fact = createSteady(() => !recovery() && !ownerWaiting() && !externalWaiters(model()).length && !model().running.length ? model().view.waitFact?.text : undefined);
+  const terminal = () => ["done", "closed_unverified", "failed", "cancelled"].includes(model().view.task.status);
+  return <div class="ws-status-slot" data-active={terminal() ? undefined : ""}>
+    <Keyed each={external() ?? []} by={w => w.id}>{w => <ExternalWaitLine wait={w().externalWait!} />}</Keyed>
+    <Show when={files()}>{wait => <FileWaitStatus m={model()} wait={wait()} />}</Show>
+    <Show when={!files() && fact()}>{text => <div class="ws-working ws-waiting" role="status"><I n="hourglass" s={12} class="st-warn" /><span>{text()}</span></div>}</Show>
+  </div>;
 }
 
 /** Wait paths can also be write scopes. Link only an exact file in the waiting task's checkout. */
@@ -982,8 +987,8 @@ function WaitPath(props: { path: string; m: SessionModel }) {
   }</Show>;
 }
 
-function FileWaitStatus(props: { m: SessionModel }) {
-  const wait = () => props.m.view.filesWait!;
+function FileWaitStatus(props: { m: SessionModel; wait: NonNullable<SessionModel["view"]["filesWait"]> }) {
+  const wait = () => props.wait;
   const paths = () => wait().paths ?? [];
   const checkoutStage = () => props.m.view.task.warnings?.includes("review_checkout_wait") ? "Independent review"
     : props.m.view.task.warnings?.includes("verification_checkout_wait") ? "Verification" : undefined;
@@ -1484,9 +1489,8 @@ export function Conversation(props: {
           <Match when={entry(id).kind === "worker_attempt"}>{(() => {
             const row = () => entry(id) as Extract<TimelineEntry, {kind: "worker_attempt"}>;
             const archived = (r: Extract<TimelineEntry, {kind: "worker_attempt"}>) => m().archivedDispatches.get(r.workerId)?.attemptId === r.attemptId;
-            return <Show when={teams().get(id) as Extract<TimelineEntry, {kind: "worker_attempt"}>[] | undefined} fallback={
-              <ConversationAttempt row={row()} worker={attemptWorker(row())} archived={archived(row())}
-                taskId={m().view.id} machine={m().view.machine.id} now={props.now} state={opened} />}>
+            // One presentation for one worker or many: the same card and row component, so a second worker adds a row.
+            return <Show when={teams().get(id) as Extract<TimelineEntry, {kind: "worker_attempt"}>[] | undefined}>
               {rows => <ConversationTeam rows={rows()} worker={attemptWorker} archived={archived} taskId={m().view.id} machine={m().view.machine.id} now={props.now} state={opened} />}
             </Show>;
           })()}</Match>
@@ -1566,7 +1570,7 @@ export function Conversation(props: {
         </Show>
         <Show when={!loading()}>{saved?.tail}</Show>
         <Show when={runtimeVisible() && factsReady() && (m().mode === "live" || (m().mode === "automatic" && m().view.filesWait))}>
-          <ConversationStatus m={m()} stranded={stranded()} questionInDock={questionInDock()} teamShown={!props.sprintFeed && !questionInDock()} />
+          <ConversationStatus m={m()} stranded={stranded()} />
         </Show>
         {/* Current controls follow all retained rows, including late messages. The feed can still be scrolled
             independently of the composer; tall batches never take space away from the reading viewport. */}

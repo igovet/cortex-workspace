@@ -61,7 +61,8 @@ it("leaves the several-workers wait to the composer's team line, and says Workin
   expect(document.querySelector(".dock .ws-team-all")?.textContent).toMatch(/^Workers: 2 of 2 working/);
   dispose?.(); document.body.innerHTML = "";
   await mount([]);
-  expect(document.querySelector(".task-panel .timeline .ws-working")?.textContent).toBe("Working…");
+  // The capsule is the only live status; the feed has no working line.
+  expect(document.querySelector(".task-panel .timeline .ws-working")).toBeNull();
 });
 
 // A worker's question needs the owner: it comes from the task's decisions, not the worker's stream, so leaving that stream out of

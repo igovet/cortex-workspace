@@ -8,7 +8,10 @@ import { ActivityDisclosure } from "../src/conversation-attempt";
 import { createPersisting, TRANSIENT_MS } from "../src/transient-face";
 import { groupTeams } from "../src/team-runs";
 import { transientWait, workerState } from "../src/session-model";
-import { waitingLineRepeatsDock } from "../src/session";
+import { createSteady } from "../src/transient-face";
+import { ConversationTeam } from "../src/conversation-attempt";
+import { createOpenState } from "../src/feed";
+import { WsContext as Ctx } from "../src/ctx";
 
 beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); document.body.replaceChildren(); });
@@ -57,14 +60,8 @@ it("workers dispatched back to back are one team; anything between ends it", () 
     { id: "d", kind: "worker_attempt" }, { id: "e", kind: "cortex" }, { id: "f", kind: "worker_attempt" }, { id: "g", kind: "worker_attempt" }, { id: "h", kind: "worker_attempt" }];
   const { shown, teams } = groupTeams(rows);
   expect(shown.map(r => r.id)).toEqual(["a", "c", "d", "e", "f"]);
-  expect([...teams].map(([head, list]) => [head, list.map(r => r.id)])).toEqual([["a", ["a", "b"]], ["f", ["f", "g", "h"]]]);
-});
-
-it("the waiting line is dropped only when the composer already names the working worker", () => {
-  const model = (running: number) => ({ running: Array.from({ length: running }, () => ({})) }) as never;
-  expect(waitingLineRepeatsDock(model(1), true)).toBe(true);
-  expect(waitingLineRepeatsDock(model(1), false)).toBe(false);
-  expect(waitingLineRepeatsDock(model(0), true)).toBe(false);
+  // A lone worker is a team of one, so the second worker adds a row instead of changing the presentation.
+  expect([...teams].map(([head, list]) => [head, list.map(r => r.id)])).toEqual([["a", ["a", "b"]], ["d", ["d"]], ["f", ["f", "g", "h"]]]);
 });
 
 it("the worker row is one line that never wraps", () => {
@@ -75,4 +72,49 @@ it("the worker row is one line that never wraps", () => {
   expect(rule(".attempt-caption .attempt-state")).toMatch(/min-width: 9ch[^}]*white-space: nowrap[^}]*text-overflow: ellipsis/);
   expect(rule(".attempt-doing")).toMatch(/height: 18px[^}]*white-space: nowrap/);
   expect(css).not.toMatch(/\.attempt-(caption|state|route)[^{]*\{[^}]*overflow-wrap: anywhere/);
+});
+
+it("a status that flickers under the show delay is never rendered, and one shown stays its minimum", () => {
+  const { set, shown, dispose } = createRoot(dispose => {
+    const [v, set] = createSignal<string | undefined>(undefined);
+    return { set, shown: createSteady(v), dispose };
+  });
+  const seen: (string | undefined)[] = [];
+  set("Waiting"); vi.advanceTimersByTime(399); seen.push(shown());
+  set(undefined); vi.advanceTimersByTime(5000); seen.push(shown());
+  expect(seen).toEqual([undefined, undefined]);
+  set("Waiting"); vi.advanceTimersByTime(400); expect(shown()).toBe("Waiting");
+  vi.advanceTimersByTime(100); set(undefined);
+  expect(shown()).toBe("Waiting");
+  vi.advanceTimersByTime(499); expect(shown()).toBe("Waiting");
+  vi.advanceTimersByTime(1); expect(shown()).toBeUndefined();
+  dispose();
+});
+
+it("a value present at the start is drawn at once and a changed value replaces it at once", () => {
+  const { set, shown, dispose } = createRoot(dispose => {
+    const [v, set] = createSignal<string | undefined>("a");
+    return { set, shown: createSteady(v), dispose };
+  });
+  expect(shown()).toBe("a");
+  set("b"); expect(shown()).toBe("b");
+  dispose();
+});
+
+it("a second worker joins the same card and row component; the card and the first row stay the same elements", () => {
+  const row = (id: string) => ({ id, kind: "worker_attempt", workerId: id, attemptId: id + "1", roleLabel: "Worker " + id, at: 1 }) as never;
+  const [rows, setRows] = createSignal([row("a")]);
+  const el = document.createElement("div"); document.body.append(el);
+  const ws = { route: () => "", store: {}, t: () => "" } as never;
+  render(() => <Ctx.Provider value={ws}><ConversationTeam rows={rows()} worker={() => undefined} archived={() => false} machine="m" taskId="t" now={0} state={createOpenState()} /></Ctx.Provider>, el);
+  const card = el.querySelector(".conversation-team")!, first = el.querySelector(".conversation-attempt")!;
+  expect(card.querySelectorAll(".conversation-attempt").length).toBe(1);
+  setRows([row("a"), row("b")]);
+  expect(el.querySelector(".conversation-team")).toBe(card);
+  const all = card.querySelectorAll(".conversation-attempt");
+  expect(all.length).toBe(2);
+  expect(all[0]).toBe(first);
+  // An equal refresh (new objects, same data) keeps every node.
+  setRows([row("a"), row("b")]);
+  expect([...card.querySelectorAll(".conversation-attempt")]).toEqual([...all]);
 });

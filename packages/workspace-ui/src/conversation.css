@@ -844,3 +844,11 @@ html[data-shell="phone"] .attempt-caption .attempt-route { grid-area: route; min
 
 /* Keep scrolled content clear of the mobile task header at every scroll position. */
 .ws-app:is([data-shell="phone"], [data-compact-web]) .task-conversation .timeline { margin-block-start: 10px; }
+
+/* Steadiness: regions that come and go keep their height, and what arrives rises in with opacity and a short translate only. */
+@keyframes ws-rise { from { opacity: 0; transform: translateY(6px); } }
+.mc-status-slot[data-active] { min-height: 36px; }
+.ws-status-slot[data-active] { min-height: 48px; }
+@media (prefers-reduced-motion: no-preference) {
+  .attempt-enter, .ws-status-slot > * { animation: ws-rise 160ms var(--ease-out) backwards; }
+}

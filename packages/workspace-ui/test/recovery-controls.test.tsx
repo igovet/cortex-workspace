@@ -174,7 +174,7 @@ describe("the file-wait display", () => {
     expect(notice()?.querySelector("a")?.getAttribute("href")).toContain("/t/holder");
     expect(cardFact(buildIndex(s, 0).byId.get("t")!).text).toContain(stage + " is waiting");
     port.emit(projection("2", { ...s, tasks: [world("running").tasks[0], s.tasks[1]] }));
-    await settle();
+    await settle(); await new Promise(r => setTimeout(r, 700)); await settle();
     expect(notice()).toBeNull();
   });
 
@@ -221,7 +221,7 @@ describe("the file-wait display", () => {
     expect(link?.getAttribute("href")).toContain("/t/holder");
 
     const resumed = { ...s, tasks: [world("running").tasks[0], s.tasks[1]] };
-    port.emit(projection("2", resumed)); await settle();
+    port.emit(projection("2", resumed)); await settle(); await new Promise(r => setTimeout(r, 700)); await settle();
     expect(notice()).toBeNull();
   });
 
@@ -238,7 +238,7 @@ describe("the file-wait display", () => {
     expect(notice()?.textContent).toBe(text);
     expect(notice()?.querySelector("a")?.getAttribute("href")).toContain("/t/holder");
     expect(notice()?.querySelector(".ws-file-wait-path")).toBeNull();
-    port.emit(projection("2", { ...s, tasks: [world("running").tasks[0], s.tasks[1]] })); await settle();
+    port.emit(projection("2", { ...s, tasks: [world("running").tasks[0], s.tasks[1]] })); await settle(); await new Promise(r => setTimeout(r, 700)); await settle();
     expect(notice()).toBeNull();
   });
 

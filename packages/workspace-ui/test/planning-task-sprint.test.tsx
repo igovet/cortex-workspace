@@ -198,9 +198,9 @@ describe("a sprint planned by a runtime task", () => {
     expect(answers.every(row => row.textContent?.includes("Home buyers"))).toBe(true);
     expect([...feed.querySelectorAll(".mine .ws-att")].map(chip => chip.textContent)).toEqual(["prices.csv", "revised-prices.csv"]);
     const rows = [...feed.querySelector(".tl-in")!.children];
-    const working = rows.findIndex(row => row.matches(".ws-working"));
+    expect(rows.some(row => row.matches(".ws-working"))).toBe(false);
+    const working = rows.findIndex(row => row.textContent?.includes("Retained planning note"));
     expect(working).toBeGreaterThan(-1);
-    expect(rows.findIndex(row => row.textContent?.includes("Retained planning note"))).toBeLessThan(working);
     const actions = feed.querySelector(".conversation-actions")!;
     expect(rows.indexOf(actions)).toBeGreaterThan(working);
     expect(actions.querySelector(".sp-plan-line button")?.textContent).toBe("Open plan");

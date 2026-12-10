@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, onMount, For, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, onMount, untrack, For, Show, type JSX } from "solid-js";
 import type { Activity, Check, TimelineEntry, VerificationRunSummary, Worker } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { RecordedEditStep, VerificationStep, type OpenState } from "./feed";
@@ -14,6 +14,8 @@ import { clock } from "./selectors";
 import { useTaskRoutes } from "./task-place";
 import { editCounts, isHiddenActivity, oneRowPerCall, stepFailed, viewOfActivity } from "./tool-names";
 
+/** A dispatch younger than this rises into the card when it appears. */
+const ENTER_WINDOW_MS = 10_000;
 type Dispatch = Extract<TimelineEntry, { kind: "worker_attempt" }>;
 
 function editOf(item: Activity) {
@@ -179,15 +181,17 @@ const doingNow = (w: Worker | undefined) => w?.status === "working" && !w.stale 
  */
 export function ConversationTeam(props: { rows: Dispatch[]; worker: (row: Dispatch) => Worker | undefined; archived: (row: Dispatch) => boolean; machine: string; taskId: string; now: number; state: OpenState }) {
   const working = () => props.rows.filter(row => props.worker(row)?.status === "working").length;
-  return <section class="conversation-team" aria-label="Team">
-    <header class="team-head"><span class="team-title">Team</span><span class="team-count tnum">{props.rows.length} workers</span>
+  // A dispatch recorded just now comes in with a short rise; rows already in the history are simply there.
+  const fresh = (row: Dispatch) => row.at != null && Date.now() - Number(new Date(row.at)) < ENTER_WINDOW_MS;
+  return <section class="conversation-team" aria-label="Team" data-enter={props.rows.some(fresh) ? "" : undefined}>
+    <header class="team-head"><span class="team-title">Workers</span><span class="team-count tnum">{props.rows.length} {props.rows.length === 1 ? "worker" : "workers"}</span>
       <span class="team-working tnum">{working() ? working() + " working" : "none working"}</span></header>
     <Keyed each={props.rows} by={row => row.id}>{row => <ConversationAttempt row={row()} worker={props.worker(row())} archived={props.archived(row())} machine={props.machine}
-      taskId={props.taskId} now={props.now} state={props.state} team />}</Keyed>
+      taskId={props.taskId} now={props.now} state={props.state} team enter={fresh(untrack(row))} />}</Keyed>
   </section>;
 }
 
-export function ConversationAttempt(props: AttemptProps & { team?: boolean }) {
+export function ConversationAttempt(props: AttemptProps & { team?: boolean; enter?: boolean }) {
   const ws = useWs();
   const routes = useTaskRoutes(() => ({ machine: props.machine, id: props.taskId }));
   const w = () => props.worker;
@@ -211,7 +215,7 @@ export function ConversationAttempt(props: AttemptProps & { team?: boolean }) {
   };
   const open = () => props.state.is(props.row.id);
   const toggle = () => props.state.toggle(props.row.id);
-  return <ActivityDisclosure class="conversation-attempt" workerId={props.row.workerId} label={name() + " attempt"}
+  return <ActivityDisclosure class={props.enter ? "conversation-attempt attempt-enter" : "conversation-attempt"} workerId={props.row.workerId} label={name() + " attempt"}
     name={name() + suffix()} to={w() || props.archived ? routes.workers(props.row.workerId) : undefined} route={route()} status={face().label} tone={face().tone}
     time={timing()} open={open()} toggle={toggle} doing={props.team ? doingNow(w()) : undefined} reserveDoing={props.team && w()?.status === "working"}>
     <Show when={dispatchReason(props.row)}>{reason => <p class="attempt-empty">{reason()}</p>}</Show>

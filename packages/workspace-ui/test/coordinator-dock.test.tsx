@@ -105,7 +105,7 @@ it("draws the approved composer: attach, voice and the model chip on the left, o
   // The capsule is a pill inside its wrapper, followed directly by the card: no stray element stands between them.
   const wrap = s.parentElement!.querySelector(".mc-status")!;
   expect(wrap.querySelector(":scope > .mc-status-pill")).not.toBeNull();
-  expect(wrap.nextElementSibling).toBe(s);
+  expect(wrap.closest(".mc-status-slot")!.nextElementSibling).toBe(s);
   // A strip that has nothing to show is not drawn at all.
   for (const strip of s.querySelectorAll(".ws-atts, .micbar")) expect(strip.textContent).not.toBe("");
 });

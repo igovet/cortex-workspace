@@ -47,15 +47,15 @@ it("says the task waits for the owner, not that it is working, while its questio
   // A sibling still running is work going on: the line has a spinner again, and speaking for the coordinator it waits for that worker.
   const next = world({ status: "needs_you" }, [stopped, worker({ id: "w2", role: "frontend-dev" })], [question], [{ id: "e-d1", kind: "decision", decisionId: "d1" }]);
   p.emit(projection("2", next)); await settle();
-  expect(document.querySelector(".timeline [role=status]")?.textContent).toBe("Waiting for Frontend dev…");
-  expect(document.querySelector(".timeline [role=status] .spin")).not.toBeNull();
+  expect(document.querySelector(".timeline .ws-working")).toBeNull();
   // Still working once the answer is in, while the worker runs.
   p.emit(projection("3", world({ status: "working" }, [worker({ id: "w2" })], []))); await settle();
   // With the question answered, the composer's team line names the running worker and the feed no longer repeats it (faa663f9).
   expect(document.querySelector(".timeline .ws-working")).toBeNull();
   expect(document.querySelector(".dock .mc-status-lead")?.textContent).toContain("Backend dev");
   p.emit(projection("4", world({ status: "working" }, [], []))); await settle();
-  expect(document.querySelector(".timeline [role=status]")?.textContent).toBe("Working…");
+  expect(document.querySelector(".timeline .ws-working")).toBeNull();
+  expect(document.querySelector(".dock .mc-status-what")?.textContent).toBe("working");
 });
 
 it("does not claim the owner is needed when the coordinator is idle without a pending action", async () => {
