@@ -37,10 +37,19 @@ html[data-shell="phone"] :is(.nt-scopes > .pick, .nt-kind > *, .nt-foot .btn) { 
 .create-in .inp { height: var(--form-h); }
 
 /* The workspace facts read as label over value when the page is narrow, so a long path gets the whole width. */
-@container page (max-width: 560px) {
+.task-workspace { container: tw / inline-size; }
+@container tw (max-width: 460px) {
   .task-workspace__facts { grid-template-columns: minmax(0, 1fr); gap: 0; margin: 8px 0; }
   .task-workspace__facts dt { margin-top: 8px; font-size: var(--t-cap); }
   .task-workspace__facts dd { font-size: var(--t-sec); }
 }
+/* Settings: the profile bar is two aligned rows in a sheet-sized window: the profile picker and its state, then its actions. */
+html[data-sheet-ui] .set-prof { flex-direction: column; align-items: stretch; flex-wrap: nowrap; gap: 10px; padding: 10px 16px; }
+html[data-sheet-ui] .set-prof-r { flex-wrap: wrap; gap: 8px; }
+html[data-sheet-ui] .set-prof-a { margin-left: 0; }
+html[data-sheet-ui] .set-ctx.l-toolbar { padding-inline: 16px; }
+html[data-sheet-ui] .set-prof-r .pick { flex: 1 1 160px; max-width: 100%; }
+html[data-shell="phone"] .set-prof { --prof-h: 40px; }
+html[data-shell="phone"] .set-prof .btn { font-size: 14px; padding-inline: 14px; }
 /* A request that has nothing to report leaves no row, so no empty band stands under the composer. */
 .create-in > .ws-request-status:empty { min-height: 0; height: 0; margin-block: -8px; }
