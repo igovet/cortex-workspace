@@ -195,6 +195,11 @@ impl Store {
                 continue;
             }
             let tables = schema::tables(&tx)?;
+            // The append-only history tables refuse a delete unless the task is marked for deletion,
+            // exactly as the archived-task purge marks it; DELETIONS removes the mark last.
+            if tables.contains("pending_deletions") {
+                tx.execute("INSERT OR IGNORE INTO pending_deletions VALUES (?)", [&runtime])?;
+            }
             for sql in DELETIONS {
                 let table = sql.split_whitespace().nth(2).unwrap();
                 if !tables.contains(table) {

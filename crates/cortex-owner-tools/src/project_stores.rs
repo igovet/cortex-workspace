@@ -65,7 +65,7 @@ pub fn run(args: &[OsString]) -> CoreResult<()> {
                         failed = true;
                         println!(
                             "{}",
-                            serde_json::json!({"project":project,"error":error.code(),"detail":error.to_string()})
+                            serde_json::json!({"project":project,"error":error.code(),"detail":format!("{error:?}")})
                         );
                     }
                 }
