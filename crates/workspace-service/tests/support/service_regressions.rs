@@ -220,6 +220,8 @@ fn events(store: &Store, execution: &str, kind: &str) -> Vec<Value> {
         .unwrap()
 }
 
+/// The task finished its work: completed, or (for a direct answer) answered, which leaves it
+/// open and waiting for the owner instead of closing it.
 async fn completed(store: &Store, execution: &str) {
     until("task completion", || async {
         let (state, blocker) = state(store, execution);
@@ -229,6 +231,8 @@ async fn completed(store: &Store, execution: &str) {
         );
         if state == "COMPLETED" {
             assert_eq!(blocker, None);
+            Some(())
+        } else if state == "WAITING_USER" && blocker.as_deref() == Some("answer_delivered") {
             Some(())
         } else {
             None

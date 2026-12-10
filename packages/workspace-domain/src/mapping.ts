@@ -18,6 +18,11 @@ const STATUS_OF_PHASE: Record<string, TaskStatus> = {
   paused:"paused", waiting: "needs_you", blocked: "needs_you", failed: "failed", stopped: "cancelled", result: "review",
 };
 
+/** The runtime's wait reason for a task that delivered its answer and stays open until the owner writes again. */
+export const ANSWER_DELIVERED = "answer_delivered";
+/** An answered task: open and idle, waiting for the owner's next message. Not a question, not a result to review. */
+export const isAnswered = (task: { status: string; issue: string | null }) => task.status === "needs_you" && task.issue === ANSWER_DELIVERED;
+
 /** A runtime state alone, for a place that has no phase. Without a connection nothing is claimed. */
 export function statusOfRuntime(state: string | null, connection: Connection): TaskStatus | "unknown" {
   if (connection !== "connected" || !state) return "unknown";

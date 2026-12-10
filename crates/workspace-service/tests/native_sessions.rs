@@ -3184,7 +3184,8 @@ async fn coordinator_tools_not_chat_and_lease() {
     );
     assert_eq!(d.prompt(&answer).await.unwrap().stop_reason, "end_turn");
     assert_eq!(d.prompt(&answer).await.unwrap().stop_reason, "end_turn");
-    assert_eq!(h.state("t".into()).await.unwrap(), TaskState::AnswerReady);
+    // The delivered answer leaves the task open, waiting for the owner.
+    assert_eq!(h.state("t".into()).await.unwrap(), TaskState::WaitingUser);
     d.shutdown().await.unwrap();
     let s = p.store();
     s.read(|db| {

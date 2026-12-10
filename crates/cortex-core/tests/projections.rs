@@ -533,6 +533,36 @@ fn native_recovery_states_its_reason_only_with_settled_or_recorded_evidence() {
 /// hold stays `process_exit_pending`; it is named for the owner with the worker's role,
 /// and ends once the cancellation is settled.
 #[test]
+fn an_answered_task_is_open_and_waits_for_the_owner_rather_than_showing_a_result() {
+    let (p, s) = setup();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='WAITING_USER',blocker='answer_delivered',synthesis='The answer.'
+             WHERE task_id='runtime'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let t = get(&reader(&p));
+    assert_eq!(t.phase, "waiting");
+    assert_eq!(t.runtime_state.as_deref(), Some("WAITING_USER"));
+    assert_eq!(t.execution_state, "waiting_user");
+    assert_eq!(t.wait_reason.as_deref(), Some("answer_delivered"));
+    assert!(!t.warnings.iter().any(|w| w.starts_with("task_without_live_attempt")));
+    // An ordinary wait for the owner keeps its own reason.
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET blocker='review_incomplete' WHERE task_id='runtime'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_ne!(get(&reader(&p)).wait_reason.as_deref(), Some("answer_delivered"));
+}
+
+#[test]
 fn a_replan_waiting_for_a_cancelled_worker_names_that_worker() {
     let (p, s) = setup();
     s.write(|db| {

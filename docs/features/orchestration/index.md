@@ -20,10 +20,16 @@ A test-first baseline (a regression that must fail before the fix) is a node mar
 
 ## Adaptive orchestration
 
+A request is either asking for an answer (an analysis, an investigation, a reply
+text, a check of a server) or for changes (code, files, configuration, a deploy).
+The runtime treats the two differently from the plan on; see
+[answer plans](#answer-plans).
+
 A bounded informational answer uses Direct, including a comparison of known
 material the coordinator can inspect under its existing read permissions. A
 reopened Direct answer can be clarified the same way if the runtime matches
-the exact closed answer and finds no plan, worker or attributed write. Rework of
+the exact closed answer and finds no plan, worker or attributed write. A Direct
+answer does not close the task: it stays [answered](#answered-tasks). Rework of
 planned changes requires a fresh plan. A
 validated plan with one routine execution node uses Fast with targeted checks
 (related-check selection and early checks: [task lifecycle](../task-lifecycle/index.md#related-checks-and-early-checks)).
@@ -1693,10 +1699,11 @@ live or unknown worker session. Runtime pipeline editions project the durable st
 the pipeline is one newest-first Markdown file and other reports remain immutable.
 
 For a simple informational question, the coordinator reads relevant files and
-submits an answer without a plan or workers. The runtime transitions through
-ANSWER_READY and validates the exact answer receipt before completion. Any plan
-revision, node or worker provisioning disallows this path. There are three
-exceptions. First, the user answered a runtime stop question, or a question
+submits an answer without a plan or workers. The runtime records the answer and
+leaves the task [answered](#answered-tasks); it does not complete or close it.
+Any plan revision, node or worker provisioning disallows this path unless the
+plan was an [answer plan](#answer-plans). There are three
+exceptions for work that was planned as changes. First, the user answered a runtime stop question, or a question
 asked after verification, by choosing to finish. Second, a new user message
 reopened a task that had reached `COMPLETED` through ordinary steering (not
 Workspace's **Return for rework**), and since that `TASK_REOPENED`
@@ -1717,6 +1724,56 @@ revision again needs its review and verification. The PLANNING prompt offers
 `answer_submit` only when the runtime would accept it. Project mutations stay
 unavailable to the coordinator. A direct informational answer never reaches the
 review stage.
+
+### Answer plans
+
+`plan_submit` carries `plan.deliverable`, `answer` or `changes` (the default). A
+request whose deliverable is information that the coordinator cannot establish
+with its own read tools, for example facts from a stage server over read-only
+SSH, is planned as `answer`. The runtime records the deliverable with the
+accepted plan and owns what follows:
+
+- Every worker of the plan is read-only: the runtime marks each node read-only,
+  so there is no write reservation, no `project_write`, `project_edit`,
+  `project_delete` or `project_mkdir` and no `outside_write`. Reads and the
+  commands the task's access mode already allows (for example read-only
+  `outside_command` over SSH) stay available. `plan.verification` is `[]`.
+- No independent review, verification, synthesis or report runs, because the
+  plan changes nothing. When the last worker finishes, the runtime records
+  `ANSWER_PLAN_FINISHED` and returns the task to the coordinator with the
+  workers' reports.
+- The coordinator then answers with `answer_submit`, which is accepted after an
+  answer plan once every worker finished. The answer must list in
+  `not_verified` what the reports could not establish.
+- One more answer plan for the same question is accepted only with
+  `plan.missing_piece`, which names what the first could not establish. A third
+  is refused (`answer_plan_replan_limit`) and the coordinator is told to answer
+  from what is known. The count restarts when the owner writes again.
+- A plan for `changes` that follows an answer starts from the goal: it carries
+  none of the answer plan's outcomes and has every gate (independent review,
+  verification, synthesis).
+
+A request that asks for an answer and for changes is planned as `changes`.
+
+### Answered tasks
+
+An accepted answer, whether Direct or from an answer plan, leaves the task open
+and idle instead of completing it. The runtime commits, in one transaction, the
+`ANSWER_SUBMITTED` record, the answer in the conversation, a `TASK_ANSWERED`
+record and the state `WAITING_USER` with the blocker `answer_delivered`. This
+reuses the existing owner-wait state rather than adding a lifecycle state: the
+projection already maps it to the `waiting` phase and the runtime schedules
+nothing for it (no coordinator, workers, review or verification, and no
+driver polling). The answer is not certified, so nothing about it is a result to
+accept or a task to close.
+
+Workspace shows an answered task as waiting for the owner (needs attention, wait
+reason `answer_delivered`, "Answered, waiting for your reply"), never as
+completed. The owner's next message continues the same task through the
+ordinary steering path (the state is not a boundary, so the message restarts the
+coordinator with it). A follow-up question may be answered again with
+`answer_submit` and `informational: true`; a follow-up that asks for changes gets
+a fresh plan with `deliverable` `changes` and full review and verification.
 
 ### Closing after verification
 

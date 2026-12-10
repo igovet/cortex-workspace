@@ -425,6 +425,10 @@ descriptors from that task's exact durable source revision, including the origin
 availability/reason, before recording the missing steering event. Already-recorded
 steering remains idempotent: one event and one requirement revision.
 
+An ordinary owner message to an [answered task](../orchestration/index.md#answered-tasks)
+(`WAITING_USER`, blocker `answer_delivered`) continues the same task: the message
+restarts the coordinator, which may answer again or plan. The task was never closed.
+
 An ordinary owner message can reopen a task that reached `COMPLETED` but
 has not been closed by the owner. It returns to planning (`TASK_REOPENED`);
 a follow-up question may use `answer_submit` when the

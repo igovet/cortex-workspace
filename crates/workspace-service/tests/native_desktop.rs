@@ -9824,7 +9824,8 @@ async fn terminal_mcp_journey(scenario: &str, engine: &str) {
                 Ok((id, serde_json::from_str(&payload)?))
             }).collect()
         };
-        assert_eq!(state, "COMPLETED", "{:?} {:?}",
+        // The direct answer is delivered and the task stays open, waiting for the owner.
+        assert_eq!(state, "WAITING_USER", "{:?} {:?}",
             events("NATIVE_EXTERNAL_MCP_WITHHELD")?, events("NATIVE_DRIVER_STOPPED")?);
         let ([(session_id, session)], [(auth_id, auth)], [(result_id, result)], [(answer_id, answer)]) = (
             &events("NATIVE_SESSION_CONFIGURED")?[..], &events("EXTERNAL_TOOL_AUTHORIZED")?[..],
@@ -9842,7 +9843,16 @@ async fn terminal_mcp_journey(scenario: &str, engine: &str) {
         assert_eq!(answer["strategy"], json!({"mode":"direct","ground":"informational"}));
         assert_eq!(answer["text"], "The fixture returned one sample.");
         let complete = events("TASK_STATE_CHANGED")?.pop().unwrap();
-        assert_eq!(complete.1["state"], "COMPLETED");
+        assert_eq!(complete.1["state"], "WAITING_USER");
+        assert_eq!(complete.1["blocker"], "answer_delivered");
+        // The answer reached the conversation and the task never closed.
+        assert_eq!(events("TASK_ANSWERED")?.len(), 1);
+        let published: i64 = db.query_row(
+            "SELECT count(*) FROM host_transcript WHERE kind='agent_message' AND message_id LIKE 'answer:%' AND text=?",
+            [answer["text"].as_str()], |row| row.get(0),
+        )?;
+        assert_eq!(published, 1);
+        assert!(events("TASK_STATE_CHANGED")?.iter().all(|(_, e)| e["state"] != "COMPLETED"));
         assert!(session_id < auth_id && auth_id < result_id && result_id < answer_id && *answer_id < complete.0);
         assert!(events("PLAN_ACCEPTED")?.is_empty());
         let arguments = format!("{:x}", Sha256::digest(b"cortex:mcp-arguments:v1\0{\"sample\":\"one\"}"));

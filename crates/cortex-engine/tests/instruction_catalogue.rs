@@ -194,3 +194,48 @@ fn project_write_offers_binary_content_as_base64() {
         serde_json::json!(["utf8", "base64"])
     );
 }
+
+#[test]
+fn plan_submit_declares_what_the_plan_delivers() {
+    let tools = cortex_engine::schema::catalogue("coordinator", None, None).unwrap();
+    let plan = tools.iter().find(|tool| tool["name"] == "plan_submit").unwrap();
+    let properties = &plan["inputSchema"]["properties"]["plan"]["properties"];
+    assert_eq!(
+        properties["deliverable"]["enum"],
+        serde_json::json!(["answer", "changes"])
+    );
+    let guidance = properties["deliverable"]["description"].as_str().unwrap();
+    assert!(guidance.contains("changes (the default)") && guidance.contains("answer_submit"));
+    assert!(properties["missing_piece"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("second answer plan"));
+    // The required fields stay the same; the new ones are optional and `changes` is the default.
+    let required = plan["inputSchema"]["properties"]["plan"]["required"]
+        .as_array()
+        .unwrap();
+    assert!(!required
+        .iter()
+        .any(|name| name == "deliverable" || name == "missing_piece"));
+    let task = serde_json::json!({"id":"look","role":"explorer","objective":"Read the server state","dependencies":[],
+        "scope":["."],"model":"auto","competencies":["debugging"],"delivers":["reply"]});
+    let args = |plan: Value| serde_json::json!({"plan":plan,"request_key":"k"});
+    let outcomes = serde_json::json!([{"id":"reply","statement":"The owner gets the reply"}]);
+    let answer = serde_json::json!({"deliverable":"answer","tasks":[task.clone()],"verification":[],"outcomes":outcomes.clone()});
+    assert!(cortex_engine::schema::validate(&plan["inputSchema"], &args(answer.clone())).is_ok());
+    let mut second = answer.clone();
+    second["missing_piece"] = serde_json::json!("The deployed build id");
+    assert!(cortex_engine::schema::validate(&plan["inputSchema"], &args(second)).is_ok());
+    let mut unknown = answer.clone();
+    unknown["deliverable"] = serde_json::json!("report");
+    assert!(cortex_engine::schema::validate(&plan["inputSchema"], &args(unknown)).is_err());
+    let changes =
+        serde_json::json!({"tasks":[task],"verification":[["cargo","test"]],"outcomes":outcomes});
+    assert!(cortex_engine::schema::validate(&plan["inputSchema"], &args(changes)).is_ok());
+    let answer_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "answer_submit")
+        .unwrap();
+    let description = answer_tool["description"].as_str().unwrap();
+    assert!(description.contains("answer plan") && description.contains("stays open"));
+}

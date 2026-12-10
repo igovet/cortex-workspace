@@ -1284,15 +1284,24 @@ impl Runtime {
                 self.serve_routed_question(task, owner, cancelled.clone())
                     .await?;
                 let t = task.to_owned();
-                let waiting = self
+                let (waiting, answered) = self
                     .host
                     .executor
                     .write(move |db| {
-                        Ok(cortex_core::lifecycle::domain::task_tx(db, &t)?.0
-                            == cortex_core::TaskState::WaitingUser)
+                        let waiting = cortex_core::lifecycle::domain::task_tx(db, &t)?.0
+                            == cortex_core::TaskState::WaitingUser;
+                        Ok((
+                            waiting,
+                            waiting && cortex_core::lifecycle::reconciliation::answered(db, &t)?,
+                        ))
                     })?
                     .await
                     .map_err(|_| CoreError::Refused("native_host_closed"))??;
+                // An answered task is open and idle: no driver polls for it. The owner's next
+                // message starts the next turn through the ordinary steering path.
+                if answered {
+                    return Ok(());
+                }
                 if !waiting {
                     break;
                 }

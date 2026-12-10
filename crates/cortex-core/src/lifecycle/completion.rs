@@ -1596,6 +1596,21 @@ fn schedule_review_tx(
     if nodes.is_empty() || nodes.iter().any(|n| n.2 != "completed") {
         return refuse("execution_incomplete");
     }
+    // An answer plan changed nothing, so there is nothing to review or verify: the
+    // finished workers' reports go back to the coordinator, who answers the owner.
+    if !after_drift && plan::answer_plan(db, task)? {
+        event_tx(
+            db,
+            task,
+            plan::ANSWER_PLAN_FINISHED,
+            json!({"revision":revision,"nodes":nodes.iter().map(|n| &n.0).collect::<Vec<_>>(),
+                "review":"not_required","verification":"not_required"}),
+        )?;
+        if !domain::return_to_coordinator_tx(db, task, plan::ANSWER_PLAN_RESULTS_READY)? {
+            domain::stop_tx(db, task, plan::ANSWER_PLAN_RESULTS_READY)?;
+        }
+        return Ok(());
+    }
     if !after_drift {
         if let Some(decision) = super::review::outside_plan_decision(db, task)? {
             // Hosts with a live decision channel settle it before replanning.
