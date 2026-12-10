@@ -2,7 +2,7 @@
   "oracle": "machine_tools config.action install_engine",
   "sources": {
     "crates/workspace-service/machine_tools.py": "b8232d24f056283777303170c023dbd2cff760b0dc4d7bc458760ca83b9e6b36",
-    "pinned-dependencies.json": "6e64860aa15edf8d3d58f9fbcabc8362253534ddc394bab4c973eb3a4fe002bc",
+    "pinned-dependencies.json": "2047ce97f08b205a051d2afa7461e358ef66f3d2cccc8453097ef9e835d7b5be",
     "src/cortex_runtime/connections/engine_update.py": "10c111573aed157216fa5231b17571f33a33f025a0e25d9a295ffca97d200bb8",
     "src/cortex_runtime/connections/discovery.py": "a70769b2a1fc667699cd5011baf7a11cea8e9e3f97428771ab73989e51c95360",
     "src/cortex_runtime/configuration/management.py": "f035019940568b7b2881c7548e29f53a8e1ce0433eb5b7b1d2fc12e70f6ae8a2"
