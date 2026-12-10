@@ -5323,8 +5323,8 @@ mod failure_excerpt_tests {
         );
         let excerpt = failure_excerpt(&output);
         assert!(excerpt.starts_with(&format!("{marker}\n{timeout}\nerror: ")));
-        // Two stage records plus twelve 300-character error lines fit in 4,000 characters.
-        assert_eq!(excerpt.lines().count(), 14);
+        // Two stage records plus thirteen 300-character error lines fit in 4,000 characters.
+        assert_eq!(excerpt.lines().count(), 15);
         assert_eq!(excerpt.lines().nth(2).unwrap().chars().count(), 300);
         assert!(excerpt.chars().count() <= DIAGNOSTIC_CHARS);
         assert!(!excerpt.contains("0 failed"));

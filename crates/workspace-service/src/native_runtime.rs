@@ -2624,7 +2624,9 @@ impl Runtime {
                     previous=cortex_core::lifecycle::automatic::escalation_engine(db,&t,&node_id,&assigned_role)?;
                 }
             }
-            if stage=="review"{
+            // A pipelined node review (`outcome_review`) is routed like the final review.
+            let reviewing=stage=="review"||stage=="outcome_review";
+            if reviewing{
                 // Independence: the reviewer should run on a model other than the
                 // reviewed execution nodes' models (and preferably another engine).
                 // Each author carries its node and the number of files its sessions
@@ -2664,7 +2666,7 @@ impl Runtime {
             // tier: another model when one is usable, preferably another engine.
             let lost=lost_models(db,&t,&node_id)?;
             if !lost.is_empty(){
-                let field=if stage=="review"{"previous_reviewers"}else{"avoid_routes"};
+                let field=if reviewing{"previous_reviewers"}else{"avoid_routes"};
                 let mut list=node[field].as_array().cloned().unwrap_or_default();
                 list.extend(lost.iter().cloned());
                 node[field]=json!(list);

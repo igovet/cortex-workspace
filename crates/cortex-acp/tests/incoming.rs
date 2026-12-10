@@ -1328,7 +1328,10 @@ fn tool_activity(frames: &[Value], sid: &str) -> Vec<Value> {
             assert_eq!(update["status"], "in_progress");
         } else {
             assert_eq!(seen.as_slice(), ["in_progress"], "{update}");
-            assert_eq!(keys, ["sessionUpdate", "status", "toolCallId"]);
+            // An update without a title of its own keeps the arguments its card showed
+            // (a54a1b1d), so the owner still sees what the call worked on.
+            assert_eq!(keys, ["rawInput", "sessionUpdate", "status", "toolCallId"]);
+            assert_eq!(update["rawInput"]["path"], "fixture.txt", "{update}");
             assert_eq!(update["status"], "completed");
         }
         seen.push(update["status"].as_str().unwrap().to_owned());

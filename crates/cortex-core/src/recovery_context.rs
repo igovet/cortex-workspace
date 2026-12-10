@@ -919,7 +919,8 @@ pub fn reviewer_snapshot(
              JOIN delegation_provisioning p ON p.task_id=n.task_id AND p.idempotency_key=n.assignment_ref
              JOIN trusted_channels c ON c.channel_id=p.channel_id AND c.task_id=t.task_id
              WHERE t.task_id=?1 AND n.assignment_ref=?2 AND p.attempt_id=?3 AND o.epoch=?4
-               AND t.state='REVIEWING' AND n.stage='review' AND n.status='running' AND n.result_json IS NULL
+               AND ((t.state='REVIEWING' AND n.stage='review') OR (t.state='EXECUTING' AND n.stage='outcome_review'))
+               AND n.status='running' AND n.result_json IS NULL
                AND p.step='ready' AND p.status='ready' AND p.owner_epoch=o.epoch AND p.role_id=n.role
                AND c.attempt_id=p.attempt_id AND c.owner_epoch=o.epoch AND c.assignment_id=n.assignment_ref
                AND c.role='worker' AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at>?5)
