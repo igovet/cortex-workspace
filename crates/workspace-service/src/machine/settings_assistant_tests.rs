@@ -316,11 +316,11 @@ fn invalid_proposals_are_refused_with_exact_reasons_and_leave_the_settings_alone
         assert_eq!(r["code"], "settings_changed_since_read");
         // A part-way failure restores what was already written: the availability rule is
         // saved first, then the auxiliary choice is refused by its own save.
-        let (_, r) = apply(
-            json!({"model_availability":rule(),
-                "auxiliary_models":{"commit":{"engine":"codex-acp","model":"gpt-6-luna","effort":"low"}}}),
-            revisions.clone(),
-        );
+        let mut whole = complete(&s, s["surfaces"]["routing"].clone(), &["gpt-6-luna"]);
+        whole["model_availability"] = rule();
+        let luna = json!({"engine":"codex-acp","model":"gpt-6-luna","effort":"low"});
+        whole["auxiliary_models"] = Value::Object(AUX_JOBS.iter().map(|j| ((*j).to_owned(), luna.clone())).collect());
+        let (_, r) = apply(whole, revisions.clone());
         assert_eq!(r["code"], "auxiliary_route_unavailable", "{r}");
         assert!(r["reason"].as_str().unwrap().contains("Nothing was changed."));
         let (_, after) = call(handler, "read_settings", json!({}));
@@ -587,6 +587,7 @@ fn read_models_lists_only_the_models_the_owner_switched_on() {
 fn the_assistant_cannot_change_which_models_are_on_or_use_models_that_are_off() {
     let f = Fixture::new();
     switch_on(&f, json!({"codex-acp":["gpt-on"]}));
+    seed_aux(&f, "gpt-on");
     f.model(seen(), |handler| {
         let (_, s) = call(handler, "read_settings", json!({}));
         let revisions = s["revisions"].clone();
@@ -649,12 +650,13 @@ fn the_assistant_cannot_change_which_models_are_on_or_use_models_that_are_off() 
         let mut allowed = routing.clone();
         allowed["engines"]["codex-acp"]["auto"] = json!(["gpt-on"]);
         allowed["engines"]["codex-acp"]["tiers"] = json!({"gpt-on":["standard"]});
-        let ok = validate("routing", allowed.clone());
+        let whole = complete(&s, allowed.clone(), &["gpt-on"]);
+        let ok = validate("routing", whole["routing"].clone());
         assert_eq!(ok["valid"], true, "{ok}");
         let (error, r) = call(
             handler,
             "apply_configuration",
-            json!({"summary":"Use gpt-on.","surfaces":{"routing":allowed},"based_on":revisions}),
+            json!({"summary":"Use gpt-on.","surfaces":whole,"based_on":revisions}),
         );
         assert!(!error, "{r}");
         assert_eq!(r["changed"], true);
@@ -667,6 +669,58 @@ fn the_assistant_cannot_change_which_models_are_on_or_use_models_that_are_off() 
     assert_eq!(polled["entry"]["state"], "done", "{polled}");
 }
 
+/// Writes the auxiliary choices straight to the owner's file, as an earlier configuration
+/// would have: the fixture observes no account, so the save path cannot accept them.
+fn seed_aux(f: &Fixture, model: &str) {
+    let choice = json!({"engine":"codex-acp","model":model,"effort":"low"});
+    let body: Map<String, Value> = AUX_JOBS.iter().map(|j| ((*j).to_owned(), choice.clone())).collect();
+    let path = f.root.join("config/cortex/auxiliary-models.json");
+    std::fs::write(&path, serde_json::to_vec(&Value::Object(body)).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+/// Completes a routing value for the selection: automatic, a tier, efforts, preferred work
+/// and a coordinator for each model, keeping whatever the value already says.
+fn fill(routing: &mut Value, models: &[&str]) {
+    let engine = "codex-acp";
+    for m in models {
+        let auto = routing["engines"][engine]["auto"].as_array().cloned().unwrap_or_default();
+        if !auto.iter().any(|a| a == m) {
+            let mut a = auto;
+            a.push(json!(m));
+            routing["engines"][engine]["auto"] = json!(a);
+        }
+        if routing["engines"][engine]["tiers"][m].is_null() {
+            routing["engines"][engine]["tiers"][m] = json!(["standard"]);
+        }
+        let tier = match &routing["engines"][engine]["tiers"][m] {
+            Value::Array(a) => a[0].clone(),
+            other => other.clone(),
+        };
+        let p = &mut routing["engines"][engine]["policy"][m];
+        if !p.is_object() {
+            *p = json!({});
+        }
+        if p["preferredFor"].is_null() {
+            p["preferredFor"] = json!(["review"]);
+        }
+        if p["tierEfforts"].is_null() && p["effortLadder"].is_null() {
+            let tier = tier.as_str().unwrap_or("standard").to_owned();
+            p["tierEfforts"] = json!({tier:{"min":"low","max":"high"}});
+        }
+    }
+    if !routing["coordinatorModels"].as_array().is_some_and(|a| !a.is_empty()) {
+        routing["coordinatorModels"] = json!([{"engine":engine,"model":models[0],"tiers":{"standard":{"min":"low","max":"high"}}}]);
+    }
+}
+/// Every surface of a complete first configuration, built on what read_settings returned.
+fn complete(s: &Value, routing: Value, models: &[&str]) -> Value {
+    let mut routing = routing;
+    fill(&mut routing, models);
+    let mut defaults = s["surfaces"]["user_defaults"].clone();
+    defaults["autoCoordinator"] = json!({"mode":"auto","strategy":"balanced","adaptiveEscalation":true});
+    json!({"routing":routing,"model_availability":s["surfaces"]["model_availability"],
+        "auxiliary_models":s["surfaces"]["auxiliary_models"],"user_defaults":defaults})
+}
 fn engage(routing: &Value, auto: Value, tiers: Value, policy: Value) -> Value {
     let mut r = routing.clone();
     r["engines"]["codex-acp"]["auto"] = auto;
@@ -721,6 +775,7 @@ fn the_selection_is_validated_remembered_shown_and_changeable() {
 fn every_selected_model_must_be_engaged_and_the_rest_is_normalized() {
     let f = Fixture::new();
     switch_on(&f, json!({"codex-acp":["gpt-a","gpt-b","gpt-c"]}));
+    seed_aux(&f, "gpt-a");
     f.model(seen(), |handler| {
         let (_, s) = call(handler, "read_settings", json!({}));
         assert_eq!(
@@ -769,7 +824,7 @@ fn every_selected_model_must_be_engaged_and_the_rest_is_normalized() {
         let (error, applied) = call(
             handler,
             "apply_configuration",
-            json!({"summary":"Use gpt-a and gpt-b.","surfaces":{"routing":proposal},"based_on":s["revisions"]}),
+            json!({"summary":"Use gpt-a and gpt-b.","surfaces":complete(&s, proposal, &["gpt-a","gpt-b"]),"based_on":s["revisions"]}),
         );
         assert!(!error, "{applied}");
         assert_eq!(
@@ -802,6 +857,7 @@ fn the_save_clears_the_owners_shape_and_the_assistant_never_leaves_it_behind() {
     // model that stays out is normalized, never saved as is, and the saved file validates.
     let f = Fixture::new();
     switch_on(&f, json!({"codex-acp":["gpt-a","gpt-b"]}));
+    seed_aux(&f, "gpt-a");
     f.model(seen(), |handler| {
         let (_, s) = call(handler, "read_settings", json!({}));
         let routing = s["surfaces"]["routing"].clone();
@@ -814,7 +870,7 @@ fn the_save_clears_the_owners_shape_and_the_assistant_never_leaves_it_behind() {
         let (error, applied) = call(
             handler,
             "apply_configuration",
-            json!({"summary":"Only gpt-a.","surfaces":{"routing":proposal},"based_on":s["revisions"]}),
+            json!({"summary":"Only gpt-a.","surfaces":complete(&s, proposal, &["gpt-a"]),"based_on":s["revisions"]}),
         );
         assert!(!error, "{applied}");
         Ok("ok".into())
@@ -836,4 +892,111 @@ fn the_save_clears_the_owners_shape_and_the_assistant_never_leaves_it_behind() {
     let after = config_read::read_passive(&f.config).unwrap();
     let policy = &after["config"]["surfaces"]["routing"]["engines"]["codex-acp"]["policy"]["gpt-b"];
     assert!(policy["preferredFor"].is_null(), "{policy}");
+}
+
+#[test]
+fn an_incomplete_proposal_is_refused_with_what_is_missing_and_the_prompt_demands_completeness() {
+    let f = Fixture::new();
+    switch_on(&f, json!({"codex-acp":["gpt-a","gpt-b"]}));
+    seed_aux(&f, "gpt-a");
+    let log = seen();
+    f.model(log.clone(), |handler| {
+        let (_, s) = call(handler, "read_settings", json!({}));
+        // The new surfaces are advertised and read.
+        assert!(s["surfaces"]["mcp_policy"]["servers"].is_object(), "{s}");
+        assert!(s["surfaces"]["connection_limits"]["maxConcurrentSessions"].is_object(), "{s}");
+        // Routing only, models without preferred work or efforts, no coordinator: refused, itemized.
+        let thin = engage(
+            &s["surfaces"]["routing"],
+            json!(["gpt-a", "gpt-b"]),
+            json!({"gpt-a":["deep"],"gpt-b":["light"]}),
+            json!({}),
+        );
+        let (error, r) = call(
+            handler,
+            "apply_configuration",
+            json!({"summary":"Thin.","surfaces":{"routing":thin.clone()},"based_on":s["revisions"]}),
+        );
+        assert!(error);
+        assert_eq!(r["code"], "configuration_incomplete", "{r}");
+        let why = r["reason"].as_str().unwrap();
+        for needle in [
+            "model_availability",
+            "user_defaults",
+            "codex-acp/gpt-a: non-empty policy.gpt-a.preferredFor",
+            "codex-acp/gpt-b: policy.gpt-b.tierEfforts or policy.gpt-b.effortLadder",
+            "routing.coordinatorModels",
+        ] {
+            assert!(why.contains(needle), "{needle}: {why}");
+        }
+        assert!(!why.contains("auxiliary_models:"), "the seeded jobs are complete: {why}");
+        // A complete one (routing, availability, auxiliary jobs, defaults) is accepted and every surface shows.
+        let whole = complete(&s, thin, &["gpt-a", "gpt-b"]);
+        let mut whole = whole;
+        whole["model_availability"] = rule();
+        let (error, r) = call(
+            handler,
+            "apply_configuration",
+            json!({"summary":"Whole.","surfaces":whole,"based_on":s["revisions"]}),
+        );
+        assert!(!error, "{r}");
+        let surfaces: Vec<&str> = r["surfaces"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(surfaces, ["routing", "model_availability", "user_defaults"], "{r}");
+        assert_eq!(r["configured"]["models"].as_array().unwrap().len(), 2);
+        assert_eq!(r["configured"]["models"][0]["preferredFor"], json!(["review"]));
+        // The new surfaces are checked: unknown servers and connections, out-of-range limits.
+        let (_, v) = call(handler, "validate_configuration", json!({"surfaces":{
+            "mcp_policy":{"servers":{"nowhere":{"network":false}}},
+            "connection_limits":{"maxConcurrentSessions":{"cn_000000000001":99}}}}));
+        assert_eq!(v["valid"], false);
+        let code = |name: &str| v["surfaces"].as_array().unwrap().iter().find(|r| r["surface"] == name).unwrap()["code"].clone();
+        assert_eq!(code("mcp_policy"), "invalid_mcp_policy", "{v}");
+        assert_eq!(code("connection_limits"), "invalid_connection_limits", "{v}");
+        Ok("Applied.".into())
+    });
+    let models = json!([{"engine":"codex-acp","id":"gpt-a"},{"engine":"codex-acp","id":"gpt-b"}]);
+    let started = f
+        .act(json!({"action":"start","goal":"balanced","models":models}))
+        .unwrap();
+    let polled = f.settled(&started);
+    assert_eq!(polled["entry"]["state"], "done", "{polled}");
+    assert_eq!(polled["chat"]["revisions"].as_array().unwrap().len(), 1);
+    let system = &log.lock().unwrap()[0].1;
+    for needle in ["COMPLETENESS RULE", "reconsidered, not preserved", "mcp_policy", "connection_limits", "preferredWhen", "auxiliary job"] {
+        assert!(system.contains(needle), "{needle}");
+    }
+    assert!(!system.contains("Change only what the goal"), "the minimal-diff rule is gone");
+}
+
+#[test]
+fn mcp_policy_is_set_through_the_registry_save_and_never_touches_launch_details() {
+    let f = Fixture::new();
+    switch_on(&f, json!({"codex-acp":["gpt-a"]}));
+    let body = r#"{"version":1,"servers":{"tools":{"command":"/never/launch","args":["--x"],"enabled":true,
+        "allowed_tools":["read","write"],"read_only_tools":[],"network":false,"env":{"TOKEN":"secret-value"}}}}"#;
+    let registry = f.root.join("config/cortex/mcp-servers.json");
+    std::fs::write(&registry, body).unwrap();
+    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o600)).unwrap();
+    f.model(seen(), |handler| {
+        let (_, s) = call(handler, "read_settings", json!({}));
+        assert_eq!(s["surfaces"]["mcp_policy"]["servers"]["tools"]["allowedTools"], json!(["read", "write"]));
+        assert!(!s.to_string().contains("secret-value") && !s.to_string().contains("/never/launch"));
+        let check = |policy: Value| call(handler, "validate_configuration", json!({"surfaces":{"mcp_policy":{"servers":{"tools":policy}}}})).1;
+        assert_eq!(check(json!({"enabled":false}))["surfaces"][0]["code"], "mcp_enabled_is_the_owners");
+        assert_eq!(check(json!({"network":true}))["surfaces"][0]["code"], "mcp_network_is_the_owners");
+        assert_eq!(check(json!({"command":"x"}))["surfaces"][0]["code"], "invalid_mcp_policy");
+        let ok = check(json!({"roles":["worker"],"readOnlyTools":["read"]}));
+        assert_eq!(ok["valid"], true, "{ok}");
+        let (error, r) = call(handler, "apply_configuration", json!({"summary":"Review reads.",
+            "surfaces":{"mcp_policy":{"servers":{"tools":{"roles":["worker"],"readOnlyTools":["read"]}}}},
+            "based_on":s["revisions"]}));
+        // Only a first, complete configuration may stand alone; this one is refused as incomplete.
+        assert!(error);
+        assert_eq!(r["code"], "configuration_incomplete");
+        Ok("ok".into())
+    });
+    let started = f.act(json!({"action":"start","goal":"saving"})).unwrap();
+    assert_eq!(f.settled(&started)["entry"]["state"], "done");
+    let saved = std::fs::read_to_string(&registry).unwrap();
+    assert!(saved.contains("secret-value") && saved.contains("/never/launch"), "untouched: {saved}");
 }

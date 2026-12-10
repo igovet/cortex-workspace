@@ -180,7 +180,7 @@ fn entry(
 pub(crate) fn save(config: &crate::Config, params: &Value) -> Result<Value> {
     save_with(config, params, replace)
 }
-pub(super) fn save_with(
+pub(in crate::machine) fn save_with(
     config: &crate::Config,
     params: &Value,
     persist: impl FnOnce(&Path, &[u8]) -> Result<()>,

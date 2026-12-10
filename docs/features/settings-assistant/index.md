@@ -91,8 +91,13 @@ A model outside its engine's `auto` list (an omitted list means none is automati
 activation clear both fields from such models before validating, and the Engines and models page shows the cleared view and
 clears them itself when Automatic is turned off (`normalizeRules`).
 
-Editable surfaces are `routing`, `model_availability`, `auxiliary_models` and `user_defaults`. Accounts, connections,
-credentials and MCP servers cannot be changed, and no tool output contains credentials, tokens, launch commands,
+Editable surfaces are `routing`, `model_availability`, `auxiliary_models`, `user_defaults`, `mcp_policy` (per MCP server:
+`allowedTools`, `readOnlyTools`, `coordinatorTools`, `alwaysLoadTools`, `roles`, `engines`, and `network`, which can
+only be turned off; saved through the registry save, so launch commands, arguments, environment, paths and `enabled`
+stay untouched) and `connection_limits` (`maxConcurrentSessions` per connection, 1 to 64, saved through the connection
+action). Within routing, each selected model's tiers, `tierEfforts`, `effortLadder`, `preferredFor` and `preferredWhen`
+(the per-model instruction text; there is no other free-form prompt field), the coordinator models, pins, quota windows,
+providers and deny entries are set. Accounts, credentials and MCP launch details cannot be changed, and no tool output contains credentials, tokens, launch commands,
 environments, endpoints or absolute paths (a scrub removes secret-named fields and key-like text from every reply; like
 every filter it cannot recognize every secret).
 
@@ -100,6 +105,12 @@ every filter it cannot recognize every secret).
 
 - `apply_configuration` takes the revisions `read_settings` returned (`based_on`). A surface that changed since is
   refused with `settings_changed_since_read`; nothing is overwritten.
+- A run configures everything: previous values are reconsidered, not preserved. The first apply of a chat must name
+  every surface (`mcp_policy` and `connection_limits` when the machine has any). Every apply is also checked for
+  completeness against the owner's selection and refused with `configuration_incomplete` and an itemized list when a
+  selected model lacks a tier, `preferredFor` or an effort setting inside its advertised efforts, no selected model
+  coordinates, an auxiliary job names no selected model, or the default coordinator is neither Auto nor a selected model.
+  The reply carries a `configured` summary per model and per surface.
 - Every surface is checked first (`routing` through the save's own preparation, which writes nothing; the others
   structurally). A refusal names the surface, its code and the reason.
 - Surfaces are written in a fixed order (routing, availability, auxiliary models, defaults) with `config.save`, the very
