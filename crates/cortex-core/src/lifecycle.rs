@@ -20,6 +20,7 @@ pub mod obstacles;
 pub mod outcome_readiness;
 pub mod outcome_review;
 mod peer_verification;
+pub mod owner_retirement;
 pub mod pinned_checks;
 pub mod plan;
 pub mod plan_merge;

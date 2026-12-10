@@ -4331,6 +4331,7 @@ pub fn verification_preflight_tx(
         return refuse("workers_still_live_or_unknown");
     }
     super::pinned_checks::retire_superseded_tx(db, task)?;
+    super::owner_retirement::retire_tx(db, task)?;
     Ok(())
 }
 

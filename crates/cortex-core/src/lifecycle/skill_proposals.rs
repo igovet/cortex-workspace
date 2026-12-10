@@ -228,6 +228,15 @@ pub fn request(
         || {
             check_question_state(db, task)?;
             let (state, revision) = domain::task_tx(db, task)?;
+            if let Some(request) = args.get("scope_reduction").filter(|_| {
+                args.get("skill_proposal").is_none()
+                    && args.get("owner_action").is_none()
+                    && args.get("questions").is_none()
+            }) {
+                if let Some(receipt) = super::scope_reduction::auto_confirm(db, task, request)? {
+                    return Ok(receipt);
+                }
+            }
             let scope = args
                 .get("scope_reduction")
                 .map(|request| {

@@ -508,6 +508,27 @@ Every structural gate passed; none compared the result with the goal.
   16 a coordinator may send), records `PLAN_VERIFICATION_KEPT` and answers with
   `verification_kept_by_runtime`, so no refusal, loop or stall can arise from them.
   `verification_submit` keeps its own check (`automatic_required_check_missing`).
+- **Owner retires owed checks and outcomes.** A model cannot waive an owed command, the
+  owner can. A chat message of the owner (`USER_STEERING`, never a model-authored one)
+  since the task was created or reopened that names a path argument of an owed command
+  (exact path or its directory prefix, on token boundaries, for example
+  `dist/old-gate`) together with a removal, refusal or substitution intent
+  (`удали`, `не используй`, `только те что в проекте`, `remove`, `don't use`, `only
+  the project's tests`; a negation such as `don't delete` cancels it) retires that
+  command: it is not appended to the plan (`PLAN_VERIFICATION_RETIRED_BY_OWNER` with the
+  owner event id, argv and matched token, reason `not_appended`), and a plan already
+  carrying it loses it before verification runs (the same event with reason
+  `unscheduled`, plus `VERIFICATION_REVISED`). The newest owner message that names the
+  path decides, so a later message restoring it restores the obligation. A path the
+  message does not name, a message without the intent, and peer checks are untouched.
+  The coordinator reads the retired commands in
+  `plan_summary.verification_retired_by_owner`. For outcomes, the coordinator files a
+  `scope_reduction` on `user_question_request` citing that owner message
+  (`source_request`); when the message carries the removal or replacement intent the
+  runtime records `OWNER_SCOPE_REDUCTION_CONFIRMED` itself (`confirmed_by:
+  owner_steering`, `owner_event`, quoted `owner_text`) and asks nothing, otherwise the
+  owner is asked as before. The runtime checks the intent, not that the message names
+  the cited outcomes.
 - **Review against the goal.** The review packet's `goal` holds the original goal
   verbatim (up to 12,000 characters, longer goals marked truncated with the
   capsule as source), the owner's messages and answers (newest 12) and the plan

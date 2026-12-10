@@ -1195,6 +1195,14 @@ pub fn required_verification(
     db: &rusqlite::Connection,
     task: &str,
 ) -> CoreResult<Vec<(Value, &'static str)>> {
+    Ok(required_verification_split(db, task)?.0)
+}
+/// The owed commands, and the owed commands the owner retired by naming the path they
+/// run together with a removal intent (`owner_retirement`). Peer checks are never retired.
+pub(super) fn required_verification_split(
+    db: &rusqlite::Connection,
+    task: &str,
+) -> CoreResult<(Vec<(Value, &'static str)>, Vec<super::owner_retirement::Retired>)> {
     let mut out: Vec<(Value, &'static str)> = Vec::new();
     let scope = super::scope_reduction::current(db, task)?;
     let sets = [
@@ -1229,7 +1237,23 @@ pub fn required_verification(
             }
         }
     }
-    Ok(out)
+    let candidates: Vec<Value> = out
+        .iter()
+        .filter(|(_, why)| *why != OWED_PEER_CHECK)
+        .map(|(argv, _)| argv.clone())
+        .collect();
+    let retired = super::owner_retirement::retired_among(db, task, &candidates)?;
+    out.retain(|(argv, _)| !retired.iter().any(|r| r.argv == *argv));
+    Ok((out, retired))
+}
+/// The owed commands the owner retired, as the coordinator reads them in
+/// `plan_summary.verification_retired_by_owner`.
+pub fn retired_verification_view(db: &rusqlite::Connection, task: &str) -> CoreResult<Vec<Value>> {
+    Ok(required_verification_split(db, task)?
+        .1
+        .into_iter()
+        .map(|r| json!({"argv":r.argv,"matched_token":r.token,"owner_event":r.owner_event}))
+        .collect())
 }
 /// The required verification commands as the coordinator reads them in
 /// `plan_summary.required_verification` (argv arrays and reasons).
@@ -1249,7 +1273,12 @@ fn keep_required_verification(
     let mut kept = Vec::new();
     let list = plan["verification"].as_array().cloned().unwrap_or_default();
     let mut list = list;
-    for (argv, why) in required_verification(db, task)? {
+    let (owed, retired) = required_verification_split(db, task)?;
+    // A command the owner retired is never appended (nor kept from the plan's own list
+    // when it is one of those owed commands); the retirement is recorded.
+    super::owner_retirement::record_tx(db, task, &retired, "not_appended")?;
+    list.retain(|argv| !retired.iter().any(|r| r.argv == *argv));
+    for (argv, why) in owed {
         if !list.contains(&argv) {
             list.push(argv.clone());
             kept.push(json!({"argv":argv,"reason":why}));

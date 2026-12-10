@@ -1685,3 +1685,82 @@ fn legacy_active_plan_accepts_only_unchanged_verification_contract_in_targeted_a
         json!(["prepare"])
     );
 }
+
+fn owner_scope_fixture(message: &str) -> (support::Project, cortex_core::Store, String) {
+    let (project, s) = setup();
+    let (task, execution) = started(&s, 303);
+    let mut retained = node("keep", "frontend-dev", &["exclude"]);
+    retained["delivers"] = json!(["keep"]);
+    let mut excluded = node("exclude", "general", &[]);
+    excluded["delivers"] = json!(["exclude"]);
+    let keep_check = json!(["test", "-f", "src/kept"]);
+    let old_check = json!(["test", "-f", "src/excluded"]);
+    begin_plan(
+        &s,
+        &task,
+        &json!({
+            "tasks":[excluded, retained],
+            "outcomes":[{"id":"keep","statement":"Perform and verify the kept action."},
+                        {"id":"exclude","statement":"Perform the excluded action."}],
+            "verification":[keep_check, old_check],
+            "verification_requires_outcomes":["keep","exclude"],
+            "verification_outcomes_by_command":[
+                {"argv":keep_check,"outcomes":["keep"]},
+                {"argv":old_check,"outcomes":["exclude"]}
+            ]
+        }),
+    );
+    say(&s, &execution, "narrow", message).unwrap();
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id=?",
+            [&task],
+        )?;
+        assert!(steering::apply_pending_tx(db, &task)?);
+        Ok(())
+    })
+    .unwrap();
+    (project, s, task)
+}
+
+#[test]
+fn an_owner_message_with_removal_intent_confirms_the_scope_reduction_without_a_question() {
+    use cortex_core::lifecycle::{scope_reduction, skill_proposals};
+    let (project, s, task) = owner_scope_fixture(
+        "Удали excluded action, не используй старые пробы. Perform and verify the kept action.",
+    );
+    let form =
+        json!({"scope_reduction":{"source_request":"narrow","exclude_outcomes":["exclude"]}});
+    let receipt = s
+        .write(|db| skill_proposals::request(db, &project.0, &task, "coordinator", "auto", &form))
+        .unwrap();
+    assert_eq!(receipt["scope_reduction"], "confirmed_by_owner_steering");
+    let summary = s
+        .read(|db| scope_reduction::summary(db, &task))
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary["confirmed_by"], "owner_steering");
+    assert!(summary["owner_text"].as_str().unwrap().contains("Удали"));
+    assert_eq!(
+        summary["retired_verification"],
+        json!([["test", "-f", "src/excluded"]])
+    );
+    assert_eq!(count(&s, "OWNER_SCOPE_REDUCTION_CONFIRMED"), 1);
+}
+
+#[test]
+fn an_owner_message_without_removal_intent_still_asks_the_owner() {
+    use cortex_core::lifecycle::{scope_reduction, skill_proposals};
+    let (project, s, task) = owner_scope_fixture("Also check the kept action again, please.");
+    let form =
+        json!({"scope_reduction":{"source_request":"narrow","exclude_outcomes":["exclude"]}});
+    let q = s
+        .write(|db| skill_proposals::request(db, &project.0, &task, "coordinator", "ask", &form))
+        .unwrap();
+    assert!(q["question_id"].is_string());
+    assert!(s
+        .read(|db| scope_reduction::summary(db, &task))
+        .unwrap()
+        .is_none());
+    assert_eq!(count(&s, "OWNER_SCOPE_REDUCTION_CONFIRMED"), 0);
+}

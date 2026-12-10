@@ -1324,3 +1324,180 @@ fn isolate_and_answer_plans_are_not_fused() {
         assert_eq!(node_count(&s), 2);
     }
 }
+
+fn owed_dist_scenario(
+    message: Option<&str>,
+    model_actor: bool,
+) -> (Project, cortex_core::Store, Vec<Value>) {
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    planning(&s);
+    s.write(|db| plan::accept_tx(db, "t", "c", "k1", &proposal()))
+        .unwrap();
+    let dist: Vec<Value> = vec![
+        json!(["bash", "dist/cortex-pr12-gate-20261210/verify.sh", "--baseline"]),
+        json!(["bash", "dist/cortex-pr12-gate-20261210/verify.sh", "--diagnose-launch"]),
+        json!(["python3", "-I", "dist/cortex-pr12-gate-20261210/selftest.py"]),
+        json!(["python3", "-I", "dist/cortex-pr12-recheck-20261210/verify-candidate.py"]),
+    ];
+    let mut all = dist.clone();
+    all.push(json!(["bash", "test-all.sh"]));
+    s.write(|db| {
+        cortex_core::lifecycle::event_tx(
+            db,
+            "t",
+            "VERIFICATION_FAILED",
+            json!({"revision":1,"commands":all,"unresolved_commands":all,"checks":[]}),
+        )?;
+        if let Some(text) = message {
+            if model_actor {
+                db.execute(
+                    "INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at)
+                     VALUES ('t','USER_STEERING','coordinator',?,'0')",
+                    [json!({"text":text,"request":"m1","delivery":"restart"}).to_string()],
+                )?;
+            } else {
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    "t",
+                    "USER_STEERING",
+                    json!({"text":text,"request":"m1","delivery":"restart"}),
+                )?;
+            }
+        }
+        db.execute(
+            "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    (p, s, dist)
+}
+fn owed(s: &cortex_core::Store) -> Vec<Value> {
+    s.read(|db| plan::required_verification_view(db, "t"))
+        .unwrap()
+        .into_iter()
+        .map(|v| v["argv"].clone())
+        .collect()
+}
+
+#[test]
+fn owner_message_naming_a_removed_path_retires_its_owed_checks() {
+    let text = "А зачем ты используешь dist/cortex-pr12-gate-20261210 - его даже в гите нет, удали его и dist/cortex-pr12-recheck-20261210, тесты делай только те что заложены в проект";
+    let (_p, s, dist) = owed_dist_scenario(Some(text), false);
+    assert_eq!(owed(&s), vec![json!(["bash", "test-all.sh"])]);
+    let capsule = s
+        .read(|db| cortex_core::recovery_context::snapshot(db, "t"))
+        .unwrap();
+    let view = capsule["plan_summary"]["verification_retired_by_owner"]
+        .as_array()
+        .unwrap();
+    assert_eq!(view.len(), 4);
+    assert_eq!(view[0]["argv"], dist[0]);
+    assert_eq!(view[0]["matched_token"], "dist/cortex-pr12-gate-20261210");
+    let accepted = s
+        .write(|db| plan::accept_tx(db, "t", "c", "k2", &proposal()))
+        .unwrap();
+    assert_eq!(
+        accepted["verification_kept_by_runtime"],
+        json!([{"argv":["bash","test-all.sh"],"reason":"failed_check"}])
+    );
+    let events: i64 = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='PLAN_VERIFICATION_RETIRED_BY_OWNER'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(events, 4);
+}
+
+#[test]
+fn only_the_named_path_is_retired() {
+    let text = "А зачем ты используешь dist/cortex-pr12-gate-20261210 - удали его";
+    let (_p, s, dist) = owed_dist_scenario(Some(text), false);
+    assert_eq!(
+        owed(&s),
+        vec![json!(["bash", "test-all.sh"]), dist[3].clone()]
+    );
+    // A prefix that is not on a token boundary names nothing.
+    let (_p, s, _) = owed_dist_scenario(Some("remove dist/cortex-pr12-gate"), false);
+    assert_eq!(owed(&s).len(), 5);
+}
+
+#[test]
+fn english_owner_message_retires_and_keeps_project_checks() {
+    let (_p, s, dist) = owed_dist_scenario(
+        Some("Don't use `dist/cortex-pr12-recheck-20261210/` anymore, only the project's tests."),
+        false,
+    );
+    let left = owed(&s);
+    assert_eq!(left.len(), 4);
+    assert!(!left.contains(&dist[3]));
+}
+
+#[test]
+fn owner_message_without_removal_intent_retires_nothing() {
+    let (_p, s, _) = owed_dist_scenario(
+        Some("Please run dist/cortex-pr12-gate-20261210/verify.sh again, but do not delete dist/cortex-pr12-gate-20261210"),
+        false,
+    );
+    assert_eq!(owed(&s).len(), 5);
+}
+
+#[test]
+fn a_model_message_never_retires() {
+    let (_p, s, _) = owed_dist_scenario(
+        Some("remove dist/cortex-pr12-gate-20261210 and dist/cortex-pr12-recheck-20261210"),
+        true,
+    );
+    assert_eq!(owed(&s).len(), 5);
+}
+
+#[test]
+fn a_later_owner_message_that_restores_the_path_restores_the_obligation() {
+    let (_p, s, _) = owed_dist_scenario(Some("delete dist/cortex-pr12-gate-20261210"), false);
+    assert_eq!(owed(&s).len(), 2);
+    s.write(|db| {
+        cortex_core::lifecycle::event_tx(
+            db,
+            "t",
+            "USER_STEERING",
+            json!({"text":"keep dist/cortex-pr12-gate-20261210 and run it","request":"m2","delivery":"restart"}),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(owed(&s).len(), 5);
+}
+
+#[test]
+fn an_accepted_plan_that_already_carries_a_retired_check_drops_it_before_verification() {
+    let text = "удали dist/cortex-pr12-gate-20261210";
+    let (_p, s, dist) = owed_dist_scenario(Some(text), false);
+    let mut carried = vec![json!(["cargo", "test"])];
+    carried.extend(dist.clone());
+    carried.push(json!(["bash", "test-all.sh"]));
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'",
+            [json!({"tasks":[],"verification":carried}).to_string()],
+        )?;
+        let dropped = cortex_core::lifecycle::owner_retirement::retire_tx(db, "t")?;
+        assert_eq!(dropped.len(), 3);
+        let plan: String = db.query_row("SELECT plan_json FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?;
+        let plan: Value = serde_json::from_str(&plan).unwrap();
+        assert_eq!(
+            plan["verification"],
+            json!([["cargo", "test"], dist[3], ["bash", "test-all.sh"]])
+        );
+        // Idempotent: nothing more to drop.
+        assert!(cortex_core::lifecycle::owner_retirement::retire_tx(db, "t")?.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}

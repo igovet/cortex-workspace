@@ -435,7 +435,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             let schema = &mut question["inputSchema"];
             schema["properties"]["scope_reduction"] = json!({
                 "type":"object","additionalProperties":false,"required":["source_request","exclude_outcomes"],
-                "description":"When the owner explicitly narrowed the task in its latest steering message, name that exact source and which existing outcomes it excludes. Send only this field and request_key. The runtime shows the exact outcomes and exclusively bound checks to the owner, records their selection, and returns to planning. A proposal alone changes no scope.",
+                "description":"When any owner message of this revision told you to remove, delete, stop using or replace what an outcome or an owed check depends on (plan_summary.verification_retired_by_owner lists checks the runtime already retired), cite that message here instead of rebuilding the work: when it carries that removal or replacement intent the runtime confirms the reduction itself and asks nothing. Otherwise, when the owner explicitly narrowed the task in its latest steering message, name that exact source and which existing outcomes it excludes. Send only this field and request_key. The runtime shows the exact outcomes and exclusively bound checks to the owner, records their selection, and returns to planning. A proposal alone changes no scope.",
                 "properties":{
                     "source_request":{"type":"string","minLength":1,"maxLength":128},
                     "exclude_outcomes":{"type":"array","minItems":1,"maxItems":31,"uniqueItems":true,
