@@ -3945,15 +3945,9 @@ async fn access_modes_and_outside_routes() {
             d.prompt(&format!("permission-request:{}", json!({"toolCall":{"toolCallId":"fixture-fetch","title":"Fixture",
                 "kind":"fetch","rawInput":{"url":"https://example.invalid"}},
                 "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}))).await.unwrap();
-            // The fixture's declared fetch request: the runtime answers it for every
-            // engine. Development and Auto allow it; Guarded asks, and with no owner
-            // surface here the request is cancelled. (An undeclared request asks in
-            // every mode: permission.rs `!declared_operation`.)
-            let expected = if mode == "auto" || mode == "development" {
-                    "NATIVE_PERMISSION_DECIDED"
-                } else {
-                    "NATIVE_PERMISSION_CANCELLED"
-                };
+            // The fixture's page fetch: the engine's own fetch is allowed without an
+            // owner card in every access mode (permission.rs `native_fetch`).
+            let expected = "NATIVE_PERMISSION_DECIDED";
             assert_eq!(
                 s.read(|db| Ok(db.query_row(
                     "SELECT count(*) FROM runtime_events WHERE type=?",
