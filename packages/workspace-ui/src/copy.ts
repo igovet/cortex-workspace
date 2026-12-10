@@ -420,6 +420,13 @@ export function draftNotice(text: { source: "model" | "template" | "fallback"; r
   return `${reason} ${hasText ? "You can edit the fallback draft." : "You can enter the text manually."}`;
 }
 
+/**
+ * The workspace's own words are English: it has no interface-language setting, and a device locale must never mix another
+ * language into an English screen. The locale-aware helpers below keep their tables for a future language setting; every
+ * screen passes this until one exists.
+ */
+export const UI_LOCALE = "en";
+
 /** Accessible names for the two recording and attachment controls in an answer follow the device locale. */
 export function answerInputCopy(locale: string) {
   return /^ru(?:-|$)/i.test(locale)

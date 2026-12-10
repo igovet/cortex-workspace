@@ -101,7 +101,7 @@ it.each([1, 2])("binds a delayed transcript to its own answer in a %i-question f
   const index = count - 1, panel = panels[index];
   const keys = [...panel.querySelectorAll<HTMLButtonElement>(".mc-tools > button")];
   expect(keys.map(key => key.getAttribute("aria-label"))).toEqual(["Attach files", "Voice input"]);
-  expect(keys.map(key => key.querySelector("i, .i")?.className)).toEqual([expect.stringContaining("i-plus"), expect.stringContaining("i-mic")]);
+  expect(keys.map(key => key.querySelector("i, .i")?.className)).toEqual([expect.stringContaining("i-clip"), expect.stringContaining("i-mic")]);
   for (const [i, field] of fields.entries()) { field.value = `draft ${i}`; field.dispatchEvent(new Event("input", { bubbles: true })); }
   fields[0].focus();
   if (count > 1) fields[1].focus(); else fields[0].blur();

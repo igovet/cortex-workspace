@@ -1,0 +1,46 @@
+/* Forms and controls: one size scale for every page form (New task, Settings, dialogs) on desktop and phone.
+   Control height 32 px on desktop, 44 px on a phone; radius --r-ctl; fields and pickers share one border and focus ring.
+   Icons: 16 px in dense rows, 18 px in toolbars and the composer, 20 px in phone headers. */
+:root { --form-h: 32px; --form-gap: 16px; }
+html[data-shell="phone"] { --form-h: 44px; --form-gap: 20px; }
+
+/* New task: the kind switch, then the project, sprint and profile pickers. */
+.nt-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
+.nt-scopes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+.nt-top .seg.nt-kind { height: var(--form-h); box-sizing: border-box; flex: none; }
+.nt-top .seg.nt-kind > * { height: 100%; padding: 0 14px; font-size: var(--t-sec); }
+.nt-scopes > .pick { height: var(--form-h); min-width: 0; max-width: 260px; }
+.nt-scopes > .pick > .trunc { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+@container page (max-width: 560px) { .nt-top { flex-direction: column; align-items: stretch; gap: 12px; }
+.nt-top .seg.nt-kind { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
+.nt-top .seg.nt-kind > * { justify-content: center; font-size: 15px; }
+.nt-scopes { flex-direction: column; align-items: stretch; gap: 10px; }
+.nt-scopes > .pick { width: 100%; max-width: none; } }
+
+/* The gap under the composer is only its own status slot, and only when it has something to say. */
+.create-in .ws-slot { margin-top: 0; min-height: 0; }
+.create-in .ws-slot:empty { display: none; }
+
+/* Footer: the hint above the buttons on a phone, beside them on a desktop; Save draft, then Start now. */
+.nt-foot { position: sticky; bottom: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0; border-top: 1px solid var(--line); background: var(--bg-canvas); }
+.nt-foot-hint { margin: 0; flex: 1 1 auto; min-width: 0; text-align: start; font-size: var(--t-sec); line-height: 1.4; color: var(--fg-2); text-wrap: pretty; }
+.nt-foot-actions { display: flex; gap: 8px; flex: none; }
+.nt-foot .btn { height: var(--form-h); }
+@container page (max-width: 560px) { .nt-foot { flex-direction: column; align-items: stretch; gap: 10px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+.nt-foot-hint { font-size: 13px; }
+.nt-foot-actions { display: grid; grid-template-columns: 1fr 1fr; }
+.nt-foot .btn { width: 100%; } }
+html[data-shell="phone"] :is(.nt-scopes > .pick, .nt-kind > *, .nt-foot .btn) { font-size: 15px; }
+
+/* Fields: Inter by default; mono only for code-like values. A branch picker shows its names in Inter, the list in mono. */
+.create-in select.inp, .create-in .fld select { font-family: var(--font); font-size: var(--t-sec); height: var(--form-h); }
+.create-in .inp { height: var(--form-h); }
+
+/* The workspace facts read as label over value when the page is narrow, so a long path gets the whole width. */
+@container page (max-width: 560px) {
+  .task-workspace__facts { grid-template-columns: minmax(0, 1fr); gap: 0; margin: 8px 0; }
+  .task-workspace__facts dt { margin-top: 8px; font-size: var(--t-cap); }
+  .task-workspace__facts dd { font-size: var(--t-sec); }
+}
+/* A request that has nothing to report leaves no row, so no empty band stands under the composer. */
+.create-in > .ws-request-status:empty { min-height: 0; height: 0; margin-block: -8px; }
