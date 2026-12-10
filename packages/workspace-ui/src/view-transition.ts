@@ -37,7 +37,10 @@ type Starter = (update: () => void) => { finished: Promise<unknown> };
 export function viewTransition(update: () => void, direction: Direction = "fade"): void {
   const start = (document as unknown as { startViewTransition?: Starter }).startViewTransition;
   const calm = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (typeof start !== "function" || calm || document.hidden || running) { update(); return; }
+  // Only the phone shell (Android WebView) uses it: WebKitGTK's desktop window crashed in libwebkit2gtk on a view transition
+  // into Settings with GPU compositing (2.52, NVIDIA), so the desktop changes screens at once.
+  const phone = document.documentElement.dataset.shell === "phone";
+  if (!phone || typeof start !== "function" || calm || document.hidden || running) { update(); return; }
   const root = document.documentElement;
   const done = () => { running = false; root.removeAttribute("data-vt"); };
   running = true;
