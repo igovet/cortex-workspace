@@ -189,9 +189,9 @@ recheck can rerun it by name). The fact is in the coordinator's capsule
 (`environment.facts`) and, once observed, `command_run` and `outside_command`
 descriptions state it. When it is `denied`, a worker `command_run` that
 explicitly starts `bwrap`, `bubblewrap` or `unshare` is refused at once with
-`nested_sandbox_unavailable` (no launch, no wasted turn); the `plan_submit`
-`tasks` description tells the planner to leave such checks to `verification`,
-which the runtime runs. A suite that starts bubblewrap internally cannot be
+`nested_sandbox_unavailable` (no launch, no wasted turn); the capsule's
+recovery note tells the planner to leave such checks to `verification`, which
+the runtime runs. A suite that starts bubblewrap internally cannot be
 recognized from its argv; the host fact and the existing `nested_sandbox_denied`
 receipt hint cover it. An unobserved, timed-out or missing probe never routes
 anything.

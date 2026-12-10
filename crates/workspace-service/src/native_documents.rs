@@ -1079,7 +1079,7 @@ mod tests {
                     exact["tool"],
                     *expected.iter().find(|e| e["name"] == t["name"]).unwrap()
                 );
-                assert!(serde_json::to_vec(&exact).unwrap().len() <= 32768);
+                assert!(serde_json::to_vec(&exact).unwrap().len() <= 32768, "{} {}", t["name"], serde_json::to_vec(&exact).unwrap().len());
             }
             let Some(next) = page["next_cursor"].as_str() else {
                 break;

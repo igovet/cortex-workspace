@@ -13,7 +13,7 @@
       "7eb47a96c6a1e8605565738842393dc2de8439ae059c0435a013424caf0e5976",
       "f20a516a2d42b59b1c4d26c5a79f9a47962746b65bde2386a3c757444fbfee82",
       "d6b133ed9657b577407a4306c4066fa46e4a16caabd1e6426a75437cc7ae4798",
-      "1c6c29dfaef7d7cdadfb931ceae1667b7002f23f4f527ef585c8eca3bee2c824",
+      "14f46a2d186596c58cb871bde3130eb1dcfd4ff661dba02df6f152394fb4ada7",
       "d7e66c337a251a7bbc0249db6493c7c44c9b8193eb91fb3cd8f0c62e43ae8922",
       "fc4775d511aaff288a4deed18e1f2328541e628334fadd4bb45af0e8457f573d",
       "040480e7997f898d35c6039b3f55f6d841564b8454b93a921ee2cfbe6b1ac64d",
@@ -3078,7 +3078,7 @@
       "name": "read_skill",
       "title": "Read skill"
     },
-    "1c6c29dfaef7d7cdadfb931ceae1667b7002f23f4f527ef585c8eca3bee2c824": {
+    "14f46a2d186596c58cb871bde3130eb1dcfd4ff661dba02df6f152394fb4ada7": {
       "_meta": {
         "anthropic/alwaysLoad": true
       },
@@ -3175,7 +3175,7 @@
                 "type": "array"
               },
               "tasks": {
-                "description": "Required: 1 to 64 items; [] is rejected. Plan tasks, each a bounded implementation or investigation objective for one specialist role. Each task is a coherent deliverable that one worker session can finish end to end, not a single edit or file. Split only for independent parallel work (disjoint scope that needs no ordering) or a different role or access class. The runtime fuses small consecutive tasks of the same role and competencies, with the same access class and routing, along a direct dependency chain or overlapping scope into one task at acceptance (at most 3 tasks and 8 scope paths per fused task; never across review or verification, an answer plan, or a task marked isolate) and reports it as nodes_fused_by_runtime, so do not plan one task per file or per small step. Each original task id stays mapped to its outcomes. If the capsule's environment.facts.nested_sandbox.status is denied, the host cannot start nested unprivileged sandboxes: do not ask a worker to run checks that start bubblewrap or unshare; put them in verification, which the runtime runs.",
+                "description": "Required: 1 to 64 items; [] is rejected. Plan tasks, each a bounded implementation or investigation objective for one role. Each task is a coherent deliverable one worker session finishes end to end. Split only for independent parallel work (disjoint scope, no ordering) or a different role or access class. At acceptance the runtime fuses small consecutive tasks with the same role, competencies, access class and routing along a dependency chain or overlapping scope (at most 3 tasks and 8 scope paths; never across review, verification, an answer plan or an isolate task) and reports nodes_fused_by_runtime, so plan no task per file or step.",
                 "items": {
                   "additionalProperties": false,
                   "description": "Structured fields; use the exact advertised properties.",
@@ -3386,7 +3386,7 @@
                       "type": "boolean"
                     },
                     "isolate": {
-                      "description": "Optional, default false. Set true to keep this task as its own worker session: the runtime never fuses it with a neighbouring task. Use it for a step that needs a fresh context or an independent session, such as a long-running job, an investigation whose result should not be coloured by the preceding step, or work you want reported on its own. Omit for ordinary tasks; the runtime fuses small consecutive same-role tasks with the same competencies, access class and routing along a direct dependency chain (or overlapping scope) into one assignment. Additive and backward compatible.",
+                      "description": "Optional, default false. Set true to keep this task as its own worker session, never fused with a neighbour.",
                       "type": "boolean"
                     },
                     "test_first_baseline": {

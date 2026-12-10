@@ -3287,6 +3287,11 @@ pub async fn main() {
                                 // live one; the runtime merges chained same-routing nodes.
                                 node["complexity"] = json!("low");
                             }
+                            if coordinator_stop {
+                                // The runtime fuses a small same-role dependency chain at
+                                // acceptance; `isolate` keeps this pending node separate.
+                                node["isolate"] = json!(true);
+                            }
                             tasks.as_array_mut().unwrap().push(node);
                         }
                         if coordinator_stop && context["revision"] == 1 {
