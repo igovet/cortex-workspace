@@ -490,3 +490,196 @@ fn a_resolved_key_never_reaches_the_usage_row_cache_or_target() {
     assert!(row.contains("openkodo"));
     assert!(Credential::new(&format!("{KEY} \n")).is_none());
 }
+
+fn database(f: &Fixture, rows: &[(&str, Option<&str>, Option<i64>, i64, Value)]) {
+    let dir = f.0.join(".local/share/opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = rusqlite::Connection::open(dir.join("opencode.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE `credential` (`id` text PRIMARY KEY, `integration_id` text, \
+         `label` text NOT NULL, `value` text NOT NULL, `connector_id` text, `method_id` text, \
+         `active` integer, `time_created` integer NOT NULL, `time_updated` integer NOT NULL);",
+    )
+    .unwrap();
+    for (n, (integration, connector, active, created, value)) in rows.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO credential (id, integration_id, label, value, connector_id, active, \
+             time_created, time_updated) VALUES (?1, ?2, 'l', ?3, ?4, ?5, ?6, ?6)",
+            rusqlite::params![
+                format!("c{n}"),
+                if integration.is_empty() { None } else { Some(*integration) },
+                value.to_string(),
+                connector,
+                active,
+                created
+            ],
+        )
+        .unwrap();
+    }
+}
+fn key_row(key: &str) -> Value {
+    json!({"type":"key","key":key})
+}
+
+#[test]
+fn the_key_comes_from_opencode_two_credential_database_before_the_environment() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    database(
+        &f,
+        &[
+            ("openkodo", None, Some(1), 10, key_row(KEY)),
+            ("another", None, Some(1), 20, key_row(OTHER)),
+        ],
+    );
+    assert_eq!(target_of(&f, &[]), target(KEY));
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", OTHER)]), target(KEY));
+    // The database beats the legacy file.
+    store(&f, json!({"openkodo":{"type":"api","key":OTHER}}));
+    assert_eq!(target_of(&f, &[]), target(KEY));
+}
+
+#[test]
+fn the_active_then_newest_api_key_credential_is_selected() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    database(
+        &f,
+        &[
+            ("openkodo", None, Some(0), 30, key_row(OTHER)),
+            ("openkodo", None, Some(1), 10, key_row(KEY)),
+            ("openkodo", None, None, 40, json!({"type":"oauth","access":"x"})),
+        ],
+    );
+    assert_eq!(target_of(&f, &[]), target(KEY));
+    let g = Fixture::new();
+    g.config(&real_shape());
+    database(
+        &g,
+        &[
+            ("openkodo", None, None, 10, key_row(KEY)),
+            ("openkodo", None, None, 30, key_row(OTHER)),
+            ("openkodo", None, None, 50, json!({"type":"oauth","access":"x"})),
+        ],
+    );
+    assert_eq!(target_of(&g, &[]), target(OTHER));
+    // A legacy row stored by connector id only.
+    let h = Fixture::new();
+    h.config(&real_shape());
+    database(&h, &[("", Some("openkodo"), Some(1), 10, key_row(KEY))]);
+    assert_eq!(target_of(&h, &[]), target(KEY));
+}
+
+#[test]
+fn an_unusable_database_falls_back_to_the_file_and_environment_without_error() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    // No database, an unrelated provider only, then a corrupt file.
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", KEY)]), target(KEY));
+    database(&f, &[("another", None, Some(1), 1, key_row(OTHER))]);
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", KEY)]), target(KEY));
+    std::fs::write(f.0.join(".local/share/opencode/opencode.db"), "not sqlite").unwrap();
+    assert_eq!(target_of(&f, &[("OPENKODO_KEY", KEY)]), target(KEY));
+    // A key that is not an OpenKodo key is never sent.
+    let g = Fixture::new();
+    g.config(&real_shape());
+    database(&g, &[("openkodo", None, Some(1), 1, key_row("sk-other"))]);
+    assert_eq!(target_of(&g, &[]), None);
+}
+
+#[test]
+fn the_database_is_opened_read_only_and_a_linked_database_is_ignored() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    database(&f, &[("openkodo", None, Some(1), 1, key_row(KEY))]);
+    let path = f.0.join(".local/share/opencode/opencode.db");
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(target_of(&f, &[]), target(KEY));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let link = f.0.join("linked");
+    std::fs::create_dir_all(link.join("opencode")).unwrap();
+    std::os::unix::fs::symlink(&path, link.join("opencode/opencode.db")).unwrap();
+    assert_eq!(database_key(&link, "openkodo"), None);
+}
+
+#[test]
+fn provider_options_shapes_are_accepted_with_strict_host_validation() {
+    let package = "@opencode/ai/providers/openai-compatible";
+    for (config, listed, keyed) in [
+        // OpenCode 2 native `providers.<id>.options`.
+        (
+            json!({"providers":{"openkodo":{"package":package,
+                "options":{"baseURL":"https://api.openkodo.ai/v1"}}}}),
+            true,
+            true,
+        ),
+        // Both tables name the same value.
+        (
+            json!({"providers":{"openkodo":{"package":package,
+                "settings":{"baseURL":"https://api.openkodo.ai/v1"},
+                "options":{"baseURL":"https://api.openkodo.ai/v1","timeout":1000}}}}),
+            true,
+            true,
+        ),
+        // Conflicting values are ambiguous; a foreign host is refused.
+        (
+            json!({"providers":{"openkodo":{"package":package,
+                "settings":{"baseURL":"https://api.openkodo.ai/v1"},
+                "options":{"baseURL":"https://evil.test/v1"}}}}),
+            false,
+            false,
+        ),
+        (
+            json!({"providers":{"openkodo":{"package":package,
+                "options":{"baseURL":"https://evil.test/v1"}}}}),
+            false,
+            false,
+        ),
+        // An unrecognised option is an override: listed, but the key is not used.
+        (
+            json!({"providers":{"openkodo":{"package":package,
+                "options":{"baseURL":"https://api.openkodo.ai/v1","headers":{"x":"y"}}}}}),
+            true,
+            false,
+        ),
+        // Legacy table.
+        (
+            json!({"provider":{"openkodo":{"npm":"@ai-sdk/openai-compatible",
+                "options":{"baseURL":"https://api.openkodo.ai/v1"}}}}),
+            true,
+            true,
+        ),
+    ] {
+        let f = Fixture::new();
+        f.config(&config);
+        database(&f, &[("openkodo", None, Some(1), 1, key_row(KEY))]);
+        let ps = f.providers();
+        assert_eq!(!ps.is_empty(), listed, "{config}");
+        if listed {
+            assert_eq!(ps[0].target().is_some(), keyed, "{config}");
+            if keyed {
+                assert_eq!(ps[0].target(), target(KEY).as_deref());
+            }
+        }
+    }
+}
+
+#[test]
+fn a_database_key_never_reaches_the_usage_row_cache_or_target() {
+    let f = Fixture::new();
+    f.config(&real_shape());
+    database(&f, &[("openkodo", None, Some(1), 1, key_row(KEY))]);
+    let ps = f.providers();
+    fill(&f.0, &ps[0], AT, 12.0);
+    let secret = KEY.strip_prefix("ok_live_").unwrap();
+    let target = ps[0].target().unwrap().to_owned();
+    let cache = std::fs::read_to_string(cache_path(&f.0, &target)).unwrap();
+    for text in [
+        ps[0].usage_record(&f.0, AT + 1.0).to_string(),
+        ps[0].windows(&f.0, AT + 1.0).to_string(),
+        cache,
+        target,
+    ] {
+        assert!(!text.contains(secret));
+    }
+}

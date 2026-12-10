@@ -84,12 +84,14 @@ impl Credential {
 /// Read the native OpenCode 2 global layer using the existing catalogue parser.
 /// ACP disables project config and launches with an allowlisted
 /// environment; do not treat a service-only secret env var as an ACP credential.
-/// The credential database and dynamically authored plugin routes are not read.
+/// Dynamically authored plugin routes are not read.
 ///
 /// Key lookup (owner-approved 2026-12-10), following OpenCode's own connection order
 /// (stored credential, then the provider's `env` names, in the order listed): a plain
-/// `apiKey` in the provider configuration; otherwise the `type: "api"` entry of the
-/// provider id in `$XDG_DATA_HOME/opencode/auth.json`; otherwise the first non-empty
+/// `apiKey` in the provider configuration; otherwise the provider id's stored API-key
+/// credential in OpenCode 2's SQLite `credential` table
+/// (`$XDG_DATA_HOME/opencode/opencode.db`, read-only); otherwise the `type: "api"` entry in
+/// the legacy `$XDG_DATA_HOME/opencode/auth.json`; otherwise the first non-empty
 /// variable of the provider's `env` list in the service's own process environment.
 /// The key is only ever sent to the fixed `ENDPOINT` (https, `api.openkodo.ai`), never to
 /// a configured URL, so a plugin or system config that rewrites OpenCode's route cannot
@@ -115,7 +117,52 @@ fn providers_with(
     extract(&config, home, &dir, data, environ)
 }
 
-/// The `type: "api"` key of `id` in OpenCode's credential file; nothing else is read.
+/// A stored API-key credential of integration `id`, in OpenCode 2's selection order: the
+/// active credential first, otherwise the newest. OpenCode 2 keeps credentials in the
+/// `credential` table of `$XDG_DATA_HOME/opencode/opencode.db` (`value` is JSON
+/// `{"type":"key","key":...}`). The database is opened read-only with a short busy timeout and
+/// only that table's `value` of this one integration is read. Any failure yields `None` and is
+/// never reported, so no error can carry a value.
+fn database_key(data: &Path, id: &str) -> Option<String> {
+    use rusqlite::{Connection, OpenFlags};
+    let path = data.join("opencode/opencode.db");
+    // A regular file only; never follow a link out of the data directory.
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(Duration::from_millis(250)).ok()?;
+    let mut statement = conn
+        .prepare(
+            "SELECT value FROM credential \
+             WHERE (integration_id = ?1 OR (integration_id IS NULL AND connector_id = ?1)) \
+               AND length(value) <= 65536 \
+             ORDER BY COALESCE(active, 0) DESC, time_created DESC, id DESC LIMIT 16",
+        )
+        .ok()?;
+    let mut rows = statement.query([id]).ok()?;
+    while let Ok(Some(row)) = rows.next() {
+        let Ok(raw) = row.get::<_, String>(0) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if matches!(value["type"].as_str(), Some("key" | "api")) {
+            if let Some(key) = value["key"].as_str() {
+                return Some(key.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// The `type: "api"` key of `id` in OpenCode's legacy credential file; nothing else is read.
 fn stored_key(data: &Path, id: &str) -> Option<String> {
     use std::io::Read;
     let mut raw = Vec::new();
@@ -129,6 +176,33 @@ fn stored_key(data: &Path, id: &str) -> Option<String> {
     (entry["type"] == "api")
         .then(|| entry["key"].as_str().map(str::to_owned))
         .flatten()
+}
+
+/// The provider's option object. OpenCode 2's native `providers.<id>` accepts the endpoint
+/// settings under `settings` or `options`; both are merged, and a key present in both with
+/// different values is ambiguous. The legacy `provider.<id>` table uses `options` only.
+fn option_map(table: &str, provider: &Value) -> Option<Map<String, Value>> {
+    let object = |name: &str| match provider.get(name) {
+        None => Some(None),
+        Some(v) => v.as_object().map(Some),
+    };
+    let options = object("options")?;
+    if table == "provider" {
+        return options.cloned();
+    }
+    let settings = object("settings")?;
+    let mut merged = Map::new();
+    for source in [settings, options].into_iter().flatten() {
+        for (k, v) in source {
+            if merged
+                .insert(k.clone(), v.clone())
+                .is_some_and(|old| old != *v)
+            {
+                return None;
+            }
+        }
+    }
+    (!merged.is_empty()).then_some(merged)
 }
 
 fn environment_key(
@@ -172,15 +246,15 @@ fn extract(
     ) else {
         return vec![];
     };
-    let tables = [("providers", "settings"), ("provider", "options")];
+    let tables = ["providers", "provider"];
     if tables
         .iter()
-        .any(|(t, _)| config.get(*t).is_some_and(|v| !v.is_object()))
+        .any(|t| config.get(*t).is_some_and(|v| !v.is_object()))
     {
         return vec![];
     }
     let mut matched = Vec::new();
-    for (table, options) in tables {
+    for table in tables {
         let Some(entries) = config.get(table).and_then(Value::as_object) else {
             continue;
         };
@@ -194,9 +268,11 @@ fn extract(
             {
                 continue;
             }
+            let options = option_map(table, provider);
             if provider.get("enabled") == Some(&Value::Bool(false))
-                || !provider[options]["baseURL"]
-                    .as_str()
+                || !options
+                    .as_ref()
+                    .and_then(|o| o.get("baseURL")?.as_str())
                     .is_some_and(trusted_base)
             {
                 continue;
@@ -213,15 +289,15 @@ fn extract(
             let safe_setting = |key: &str| matches!(key, "apiKey" | "baseURL" | "timeout" | "name");
             let overrides = provider.get("headers").is_some()
                 || provider.get("api").is_some()
-                || provider[options]
-                    .as_object()
+                || options
+                    .as_ref()
                     .is_none_or(|o| o.keys().any(|k| !safe_setting(k)))
                 || provider.get("models").is_some_and(|v| {
                     v.as_object()
                         .is_none_or(|models| models.values().any(has_model_override))
                 });
             let credential = if package && !overrides {
-                match provider[options]["apiKey"].as_str() {
+                match options.as_ref().and_then(|o| o.get("apiKey")?.as_str()) {
                     Some(raw) => {
                         if raw.contains("{env:") {
                             None
@@ -231,7 +307,8 @@ fn extract(
                                 .and_then(|key| Credential::new(&key))
                         }
                     }
-                    None => stored_key(data, id)
+                    None => database_key(data, id)
+                        .or_else(|| stored_key(data, id))
                         .or_else(|| environment_key(provider, environ))
                         .and_then(|key| Credential::new(&key)),
                 }
