@@ -845,9 +845,9 @@ export function Workspace(props: WorkspaceProps) {
     onCleanup(() => clearTimeout(timer));
   });
   const unreachable = () => { const s = store.connection().state; return s === "unavailable" || s === "disconnected"; };
-  // The machine's own settings (the composer's models and efforts) are part of the first screen: the logo stays until they are in, or
-  // until waiting for them has run out, so the interface is never first shown with its pickers still empty.
-  const framed = createMemo<boolean>(was => was || store.loaded() || unreachable(), false);
+  // The frame stands as soon as the projects are read. The machine's settings (the composer's models and efforts) arrive beside it:
+  // their pickers say "Loading…" and a send waits for them, so no screen shows a guessed model, and the frame is never rebuilt.
+  const framed = createMemo<boolean>(was => was || store.ready() || unreachable(), false);
   const syncing = () => store.ready() && store.syncing();
   const savedOnScreen = () => {
     const r = router.route();

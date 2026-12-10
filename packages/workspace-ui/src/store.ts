@@ -34,7 +34,7 @@ const commandKey = (command: WorkspaceCommand) => JSON.stringify({ ...command, n
 const RETRY_MS = 3000;
 /** The longest a read the port answers late keeps "Updating confirmed state" on after the coherent read itself ended. */
 const LATE_CONFIRM_MS = 10_000;
-/** How long the first screen waits for the machine's settings (models, efforts) before it shows the interface and says they are missing. */
+/** How long the machine's settings (models, efforts) may be slow before `loaded()` stops waiting for them. The frame no longer waits: it stands on `ready()`. */
 export const MACHINE_WAIT_MS = 15_000;
 /** How long the first screen waits for the machine to fetch the engines' model lists when it has none saved, and how often it asks. */
 export const MODELS_WAIT_MS = 90_000, MODELS_POLL_MS = 1500;
@@ -133,7 +133,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const [machineSettled, setMachineSettled] = createSignal(!!options.initial);
   const [machineIssue, setMachineIssue] = createSignal<string | null>(null);
   // The machine fetches the model lists no connection has saved yet, on its own. While it does and no model is offered, the composer's
-  // pickers say they are loading and the first screen waits (a bounded time). `modelsIssue` is the honest end of that wait.
+  // pickers say they are loading and a send waits. `modelsIssue` is the honest end of that wait.
   const [modelsPending, setModelsPending] = createSignal(false);
   const [modelsIssue, setModelsIssue] = createSignal<"failed" | "slow" | null>(null);
   // Storage, retention, worktrees, the version and GitHub CLI are read only once a screen that shows them asks (`wantOverview`).
@@ -804,7 +804,7 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     },
     /** Storage, retention, worktrees, the version and GitHub CLI have arrived. Until then a screen that shows them says they are loading. */
     overviewLoaded, overviewIssue, wantOverview,
-    /** The first screen's gate: the machine has answered and its settings are in, or waiting for them has run out. */
+    /** Settings are in (or waiting ran out). Not the frame's gate: the frame stands on `ready()`; composers use `optionsKnown()`. */
     loaded: () => ready() && machineSettled(),
     syncing, now, receipt, acceptanceIssue, connection, rejected, can, reload: () => track(reload()),
     /** Result recovery rereads only its own board and asks for current review facts, not just the prepared board facts. */

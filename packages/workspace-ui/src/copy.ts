@@ -172,6 +172,7 @@ export const COPY = {
   optionUnavailable: "Unavailable",
   optionLoading: "Loading…",
   modelsLoading: "Loading models…",
+  modelsUnread: "The models could not be read yet. Retrying.",
   modelsLoadingNote: "No model list is saved on this machine yet, so each engine is being asked for its models. This can take a minute the first time.",
   modelsSlow: "The engines have not reported their models yet. They are still being fetched; the model lists will fill in by themselves.",
   modelsFailed: "The engines could not report their models. Open Settings and use Refresh models, or check the connection.",
