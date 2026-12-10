@@ -21,7 +21,8 @@
 .sidebar-e .sb-view-head { flex: none; gap: 2px; height: 36px; margin-top: 4px; padding: 2px 8px; border: 0; border-bottom: 1px solid var(--line); box-sizing: border-box; justify-content: flex-start; }
 .sidebar-e .sb-view-head .seg { flex: 1 1 auto; min-width: 0; gap: 0; padding: 2px; border-radius: 8px; background: var(--bg-tab-strip); }
 .sidebar-e .sb-view-head .seg > button { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; min-height: 24px; padding: 0 6px; font-size: 12px; line-height: 18px; gap: 0; border-radius: 6px; background: none; box-shadow: none; color: var(--fg-3); font-weight: 400; white-space: nowrap; }
-.sidebar-e .sb-view-head .seg > [aria-pressed="true"] { background: var(--bg-raised); color: var(--fg); }
+.sidebar-e .sb-view-head .seg > button { justify-content: center; text-align: center; border: 0; }
+.sidebar-e .sb-view-head .seg > [aria-pressed="true"] { background: var(--bg-raised); color: var(--fg); box-shadow: 0 0 0 1px var(--line); }
 .sidebar-e .sb-view-head > .ib { flex: none; width: 28px; height: 28px; color: var(--fg-3); }
 .sidebar-e .sb-view-head > .ib:hover { color: var(--fg); }
 .sidebar-e .sb-why { flex: none; margin-inline: 8px; }
