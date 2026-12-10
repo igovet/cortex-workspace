@@ -1,0 +1,40 @@
+/* The chat input card, shared by every chat composer (task, worker, side chat, Auto configuration, new task, phone).
+   Status capsule above (composer-status.css); one card; the bar below it: Attach, Voice and the model chip on the left, one
+   primary button on the right (Stop while it runs and the field is empty, Send with text, Resume while paused). */
+.composer.mc.mc-chat {
+  position: relative; padding: 12px 12px 8px 16px; border-radius: var(--r-composer); border: 1px solid var(--line-ctl); background: var(--bg-raised);
+  box-shadow: var(--elev-1); transition: border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-base) var(--ease-out);
+}
+.composer.mc.mc-chat:focus-within { border-color: color-mix(in srgb, var(--accent) 50%, var(--line-strong)); box-shadow: var(--focus-ring-soft), var(--elev-1); }
+.composer.mc.mc-chat .mc-field > :is(textarea, .mc-mirror) { font-family: var(--font); font-size: 15px; line-height: 1.5; }
+.composer.mc.mc-chat .mc-field > textarea:not(:disabled) { min-height: 52px; max-height: min(40vh, 280px); }
+/* Attachments sit above the text, inside the card. */
+.composer.mc.mc-chat > .ws-atts { padding: 0 0 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* The bar: quiet tools and chip on the left, the one primary button on the right. */
+.composer.mc.mc-chat .c-bar { --ctl-h: 32px; min-height: 40px; margin-inline-start: -8px; gap: 4px; }
+.composer.mc.mc-chat .mc-tools .ib { color: var(--fg-3); border-radius: 50%; }
+.composer.mc.mc-chat .mc-tools .ib:hover { color: var(--fg); }
+.composer.mc.mc-chat .c-route-combined .sel { border: 0; border-radius: var(--r-pill); background: transparent; color: var(--fg-3); }
+.composer.mc.mc-chat .c-route-combined .sel:hover { background: var(--bg-hover); color: var(--fg); }
+
+/* One primary button; its role follows the state. */
+.composer.mc.mc-chat .mc-send { width: 32px; height: 32px; min-height: 32px; border-radius: 50%; transition: background-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), width var(--motion-base) var(--ease-out); }
+.composer.mc.mc-chat .mc-send.mc-send-text { width: auto; padding: 0 14px 0 10px; gap: 6px; border-radius: var(--r-pill); font: 550 13px/1 var(--font); white-space: nowrap; }
+.composer.mc.mc-chat .mc-send.mc-send-text > .i { flex: none; }
+.composer.mc.mc-chat .mc-send:not([aria-disabled="true"]) .i-stop { transform: scale(.9); }
+
+/* Dropping a file on the card. */
+.mc-drop {
+  position: absolute; inset: 0; z-index: 3; display: flex; align-items: center; justify-content: center; gap: 8px; pointer-events: none;
+  border-radius: inherit; border: 1.5px dashed color-mix(in srgb, var(--accent) 70%, var(--line-strong)); background: color-mix(in srgb, var(--bg-raised) 88%, var(--accent));
+  color: var(--fg); font: 550 14px/1.4 var(--font);
+}
+@media (prefers-reduced-motion: no-preference) { .mc-drop { animation: mc-status-in var(--motion-fast) var(--ease-out); } }
+
+/* Phone: 48 px touch targets; the page already ends at the keyboard (--ws-vh from visualViewport), so the card stays above it. */
+html[data-shell="phone"] .composer.mc.mc-chat .c-bar { --ctl-h: 48px; min-height: 48px; }
+html[data-shell="phone"] .composer.mc.mc-chat .mc-tools > .ib { width: 48px; height: 48px; }
+html[data-shell="phone"] .composer.mc.mc-chat .mc-send { width: 48px; height: 48px; min-height: 48px; }
+html[data-shell="phone"] .composer.mc.mc-chat .mc-send.mc-send-text { width: auto; padding-inline: 16px 18px; }
+html[data-shell="phone"] .composer.mc.mc-chat .mc-send:not(.mc-send-text)::before { width: 40px; height: 40px; inset-inline-end: 4px; }

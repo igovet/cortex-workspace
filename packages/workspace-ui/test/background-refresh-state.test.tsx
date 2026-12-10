@@ -99,15 +99,15 @@ it("Conversation: an opened fold, the typed message and the team bar stay while 
   expect(fold.getAttribute("aria-expanded")).toBe("true");
   const box = document.querySelector<HTMLTextAreaElement>('.dock textarea')!;
   type(box, "Please also check the footer");
-  const team = document.querySelector(".ws-team")!;
+  const team = document.querySelector(".mc-status")!;
   p.emit(projection("2", running(["First.", "Second."], "Editing"))); await settle();
   expect(document.querySelector(".timeline")!.textContent).toContain("Second.");
   expect([...document.querySelectorAll<HTMLButtonElement>(".timeline button.fold")].find(b => b.textContent?.includes("Read 2 files"))).toBe(fold);
   expect(fold.getAttribute("aria-expanded")).toBe("true");
   expect(document.querySelector<HTMLTextAreaElement>('.dock textarea')).toBe(box);
   expect(box.value).toBe("Please also check the footer");
-  expect(document.querySelector(".ws-team")).toBe(team);
-  expect(team.querySelector(".ws-team-now")?.textContent).toBe("Editing");
+  expect(document.querySelector(".mc-status")).toBe(team);
+  expect(team.querySelector(".mc-status-lead")?.getAttribute("data-tooltip")).toContain("Editing");
 });
 
 function archived(titles: string[]) {

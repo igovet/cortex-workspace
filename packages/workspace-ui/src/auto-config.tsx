@@ -1,8 +1,10 @@
 import { createKeptOpen } from "./kept-open";
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, useContext } from "solid-js";
 import type { AssistantChat, AssistantEntry, AssistantGoalId, AssistantRevision, AssistantTarget, SettingsAssistantPort } from "@cortex/workspace-domain";
 import { autoGrow } from "./autogrow";
-import { useWs } from "./ctx";
+import { ComposerStatus } from "./composer-status";
+import { createAttachments, createDictation, MessageComposer } from "./composer";
+import { useWs, WsContext } from "./ctx";
 import { I } from "./kit";
 import { ResultText } from "./result-text";
 import { clock } from "./selectors";
@@ -170,6 +172,15 @@ export function AutoConfigPanel(props: AutoConfigProps) {
   };
   const style = () => props.phone ? {} : { left: `${rect().x}px`, top: `${rect().y}px`, width: `${rect().w}px`, height: `${rect().h}px` };
   const revisionsOf = (entry: AssistantEntry) => (chat()?.revisions ?? []).filter(r => r.entry === entry.id);
+  const AutoComposer = () => {
+    const files = createAttachments(), mic = createDictation();
+    return <MessageComposer group="Auto configuration composer" label="Message to the settings assistant" text={text()} onText={setText} files={files} mic={mic}
+      placeholder={chat()?.strategy ? "Tell it what to change, for example: use Opus only for review" : "Choose a goal above, or write a message after one"}
+      status={<ComposerStatus label="Auto configuration status" tone={running() ? "working" : "idle"} who="Auto configuration" what={running() ? "configuring\u2026" : "changes only model settings"} />}
+      attachOff="Auto configuration accepts text only."
+      send={{ label: "Send", why: sendWhy("text"), go: send }} />;
+  };
+  const ws = useContext(WsContext);
   const goalLabel = (id: string | undefined) => AUTO_GOALS.find(g => g.id === id)?.label;
 
   return <Show when={props.place().open}>
@@ -233,12 +244,14 @@ export function AutoConfigPanel(props: AutoConfigProps) {
           <Show when={entries().length > 0}><div class="autocfg-chips" role="group" aria-label="Start again with a goal">
             <For each={AUTO_GOALS}>{g => <button type="button" class="chip" classList={{ on: chat()?.strategy === g.id }} aria-pressed={chat()?.strategy === g.id} aria-disabled={sendWhy("goal") ? "true" : undefined} data-why={sendWhy("goal")} onClick={() => choose(g.id)}>{g.id === "saving" ? "Spend first" : g.id === "balanced" ? "Balanced" : "Quality first"}</button>}</For>
           </div></Show>
-          <textarea ref={el => autoGrow(el, text)} class="inp" rows={2} aria-label="Message to the settings assistant" placeholder={chat()?.strategy ? "Tell it what to change, for example: use Opus only for review" : "Choose a goal above, or write a message after one"} value={text()}
-            onInput={e => setText(e.currentTarget.value)} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } }} />
+          <Show when={ws} fallback={<textarea ref={el => autoGrow(el, text)} class="inp" rows={2} aria-label="Message to the settings assistant" placeholder={chat()?.strategy ? "Tell it what to change, for example: use Opus only for review" : "Choose a goal above, or write a message after one"} value={text()}
+            onInput={e => setText(e.currentTarget.value)} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } }} />}>
+            <AutoComposer />
+          </Show>
           <Show when={overLimit()}><p class="sidechat-why" role="status">A message holds up to {AUTO_MAX_MESSAGE.toLocaleString("en")} characters.</p></Show>
           <div class="sidechat-actions">
             <button type="button" class="btn btn-sm" aria-disabled={entries().length === 0 || running() ? "true" : undefined} data-why={entries().length === 0 ? "Nothing to clear yet" : running() ? "The assistant is still replying" : undefined} onClick={() => { if (entries().length && !running()) void clear(); }}>Clear</button>
-            <button type="submit" class="btn btn-primary btn-sm" aria-label="Send" aria-disabled={sendWhy("text") ? "true" : undefined} data-why={sendWhy("text")}>Send</button>
+            <Show when={!ws}><button type="submit" class="btn btn-primary btn-sm" aria-label="Send" aria-disabled={sendWhy("text") ? "true" : undefined} data-why={sendWhy("text")}>Send</button></Show>
           </div>
         </form>
         <Show when={!props.phone}><span class="sidechat-grip" aria-hidden="true" onPointerDown={pointer("size")} /></Show>

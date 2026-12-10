@@ -5,6 +5,7 @@ import { createEffect, createMemo, createRenderEffect, createSignal, createUniqu
 import { capabilityOf, effortLabel, FEATURES, machineDefaults, machineEffort, modelLabel, orderedEfforts, resolveEffort, type Attachment, type AttachmentInput, type Message, type SessionOptions, type Sprint, type TaskSettings, type WorkspaceCommand } from "@cortex/workspace-domain";
 import { attachmentBytes, attachmentFile, attachmentName, attachmentPreview, attachmentRef, exceedsTextLimit, keepBytes, PASTE_ATTACH_CHARS, pastedText, pastedTextFile, prepareTextSubmission, readAttachments, sizeLabel, textAttachmentNote, textAtSelection, wireAttachments } from "./attachments";
 import { autoGrow } from "./autogrow";
+import "./composer.css";
 import { answerInputCopy, workspaceCopy } from "./copy";
 import { useWs } from "./ctx";
 import { setDragPreview } from "./drag-preview";
@@ -505,12 +506,14 @@ export function SendButton(props: { label: string; why?: string; needs?: Workspa
   const gated = () => props.needs ? ws.gate(props.needs) : undefined;
   const why = () => gated() || props.why;
   return <button aria-description={props.hint} data-tooltip={props.hint ?? (props.shortcut ? `${props.label} · ${props.shortcut} to send` : "")} type="button" class="ib mc-send c-send" classList={{ "mc-send-text": props.text }} aria-label={props.label} aria-disabled={why() ? "true" : undefined} data-why={why()} aria-describedby={!gated() && why() ? props.describedBy : undefined} onClick={() => { if (!why()) props.onClick(); }}>
-    <Show when={props.text} fallback={<I n={props.icon ?? "send"} class={props.icon === "loader" ? "spin" : undefined} />}>{props.label}</Show>
+    <Show when={props.text} fallback={<I n={props.icon ?? "arrow-up"} class={props.icon === "loader" ? "spin" : undefined} />}><Show when={props.icon}>{icon => <I n={icon()} s={14} />}</Show>{props.label}</Show>
   </button>;
 }
 
 export type MessageComposerProps = {
   questionTools?: boolean;
+  /** The status capsule: one line above the input card (ComposerStatus). */
+  status?: JSX.Element;
   /** The writing area's accessible name. */
   label: string;
   placeholder: string;
@@ -537,7 +540,7 @@ export type MessageComposerProps = {
   send?: { label: string; why?: string; needs?: WorkspaceCommand["type"]; go: () => void; insertAndSend?: (text: string) => void; text?: boolean;
     /** The button runs the task or planning instead of sending (Start, Stop, Resume): its icon, it works while the field is
      *  closed, and Enter never presses it. */
-    run?: { icon: string; hint?: string } };
+    run?: { icon: string; hint?: string; /** Shown as a labelled button (Resume) instead of an icon alone. */ text?: boolean } };
   /** The composer's group name, where tests and assistive technology find its action button. */
   group?: string;
   /** Enter sends, Shift+Enter breaks the line; or, on a long description, Ctrl/Cmd+Enter sends. */
@@ -689,10 +692,19 @@ export function MessageComposer(props: MessageComposerProps) {
   };
   const insertAndSend = () => props.send?.insertAndSend && !off() ? (spoken: string) => props.send!.insertAndSend!(props.text.trim() ? `${props.text.trimEnd()} ${spoken}` : spoken) : undefined;
   const sendControl = () => <Show when={props.send}>{s =>
-    <SendButton label={s().label} why={sendWhy()} needs={s().needs} onClick={submit} describedBy={s().run ? undefined : said()} icon={s().run?.icon} hint={s().run?.hint} text={s().text}
+    <SendButton label={s().label} why={sendWhy()} needs={s().needs} onClick={submit} describedBy={s().run ? undefined : said()} icon={s().run?.icon} hint={s().run?.hint} text={s().text || s().run?.text}
       shortcut={s().run ? undefined : props.sendKey === "mod-enter" ? "Ctrl/Cmd+Enter" : "Enter"} />
   }</Show>;
-  return <div class={`composer mc${!props.questionTools && !props.class?.includes("mc-inline") ? " mc-chat" : ""}${props.class ? ` ${props.class}` : ""}`} style={props.style} role={props.group ? "group" : undefined} aria-label={props.group} {...attachmentEvents(props.files, () => !off() && !props.attachOff, retainPaste)}>
+  const [dragging, setDragging] = createSignal(false);
+  const events = attachmentEvents(props.files, () => !off() && !props.attachOff, retainPaste);
+  const dropsFiles = () => !off() && !props.attachOff && ws.can(FEATURES.attachments);
+  const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.some(t => t === "Files" || t === "text/uri-list");
+  return <>
+    {props.status}
+    <div class={`composer mc${!props.questionTools && !props.class?.includes("mc-inline") ? " mc-chat" : ""}${props.class ? ` ${props.class}` : ""}`} style={props.style} role={props.group ? "group" : undefined} aria-label={props.group} data-dragging={dragging() ? "" : undefined}
+      onDragOver={e => { if (hasFiles(e) && dropsFiles()) setDragging(true); events.onDragOver(e); }}
+      onDragLeave={e => { if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setDragging(false); }}
+      onDrop={e => { setDragging(false); events.onDrop(e); }} onPaste={events.onPaste}>
     {props.leading}
     <Show when={props.effect}><div class="mc-effect">{props.effect}</div></Show>
     <Show when={props.draft?.warning}>{warning => <div class="mc-effect st-warn" role="status">{warning()}</div>}</Show>
@@ -742,7 +754,9 @@ export function MessageComposer(props: MessageComposerProps) {
         <Show when={!props.send?.text}>{sendControl()}</Show>
       </div>
     </CBar>
-  </div>;
+    <Show when={dragging()}><div class="mc-drop" aria-hidden="true"><I n="clip" s={14} /><span>Drop files to attach</span></div></Show>
+  </div>
+  </>;
 }
 
 /**
@@ -832,7 +846,7 @@ function Delivery(props: { value: "send_now" | "queue"; onChange: (value: "send_
  * Stop, Resume and Start stay in the task's "…" menu too. While a question waits, it folds to one line so a general message is
  * never mistaken for an answer. The dock stands below the conversation in the panel's column, never over it.
  */
-export function Composer(props: { registerChanges?: (action?: (suggestion?: string) => boolean) => void; model: Accessor<SessionModel | null>; team?: JSX.Element; folded?: boolean; onUnsent?: (unsent: boolean) => void }) {
+export function Composer(props: { status?: JSX.Element; registerChanges?: (action?: (suggestion?: string) => boolean) => void; model: Accessor<SessionModel | null>; team?: JSX.Element; folded?: boolean; onUnsent?: (unsent: boolean) => void }) {
   const ws = useWs();
   const planning = usePlanningSprint();
   // A sprint owns one draft and editor even before its planner exists or after it is replaced.
@@ -1115,12 +1129,11 @@ export function Composer(props: { registerChanges?: (action?: (suggestion?: stri
   };
   const sendWhy = () => changeDraft() ? changeBlocked() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? undefined : "Say what should change")
     : mode() === "stopping" ? (text().trim() ? undefined : "Write a message first") : planningPending() ?? (files.busy() ? "Attachments are still loading" : text().trim() ? undefined : "Write a message first");
-  const planningEffect = () => control()?.effect ?? (changingRequest() ? (classifiedPlanningFailure(planning()!) ? "Sending your amendment starts planning again." : "Sending your changes resumes planning.") : props.folded ? "To the planner, not an answer to the question."
+  const planningEffect = () => (changingRequest() ? (classifiedPlanningFailure(planning()!) ? "Sending your amendment starts planning again." : "Sending your changes resumes planning.") : props.folded ? "To the planner, not an answer to the question."
     : planning()!.planning === "ready" ? "Sending asks for changes to the plan. Create tasks waits for the revised plan." : undefined);
-  const effect = () => changeDraft() ? `Sending requests changes to v${changeDraft()!.version} and reopens this task. Acceptance of this result is cleared.` : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : control()?.effect ?? (mode() === "review" ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
-    : mode() === "paused" ? "Sending resumes the task."
+  const effect = () => changeDraft() ? `Sending requests changes to v${changeDraft()!.version} and reopens this task. Acceptance of this result is cleared.` : planning() ? planningEffect() : reworking() ? "Sending reopens this task for rework" : (mode() === "review" ? "Sending requests changes and reopens this task. Acceptance of this result is cleared."
     : props.folded ? "To the coordinator, not an answer to the question." : undefined);
-  const placeholder = () => changeDraft() ? "Say what should change. Tag @files or use /skills." : mode() === "stopping" ? "Send instructions to continue after the stop" : planning() ? "Message the planner, tag @files, or use /commands and /skills" : delivery() === "queue" && mode() === "live" ? "Message the coordinator — it will be queued" : SUGGEST_HINT;
+  const placeholder = () => changeDraft() ? "Say what should change. Tag @files or use /skills." : mode() === "paused" && !planning() ? "Write what changed — the task continues" : mode() === "stopping" ? "Send instructions to continue after the stop" : planning() ? "Message the planner, tag @files, or use /commands and /skills" : delivery() === "queue" && mode() === "live" ? "Message the coordinator — it will be queued" : SUGGEST_HINT;
   // `/` runs what this screen already offers: the title band's Stop or Resume, the delivery choice, the task's areas and New task.
   const commands = (): SlashCommand[] => {
     if (!props.model()) return [];
@@ -1208,10 +1221,10 @@ export function Composer(props: { registerChanges?: (action?: (suggestion?: stri
   // rows, longer summaries or larger counts never move the field, its bar or the team actions.
   const head = () => <>{queue()}{props.team}</>;
   return <>
-    <Show when={!folded()} fallback={<div class="dock-surface mc-fold-surface" role="group" aria-label="Task composer">{head()}<div class="mc-fold"><button type="button" class="btn btn-line" onClick={() => { setOpened(true); queueMicrotask(() => input?.focus()); }}>Send a separate message to the {planning() ? "planner" : "coordinator"}</button></div></div>}>
+    <Show when={!folded()} fallback={<div class="dock-surface mc-fold-surface" role="group" aria-label="Task composer">{props.status}{head()}<div class="mc-fold"><button type="button" class="btn btn-line" onClick={() => { setOpened(true); queueMicrotask(() => input?.focus()); }}>Send a separate message to the {planning() ? "planner" : "coordinator"}</button></div></div>}>
       <Show when={!planning() && mode() === "draft"}><RequestStatus text={ws.store.pendingTask("start_task", id()) ? REQUESTING.start_task : undefined} /></Show>
       <Show when={reworkError()}><div class="mc-effect st-bad" role="alert">{reworkError()}</div></Show>
-      <MessageComposer group="Task composer" class="dock-surface" leading={head()} label={changeDraft() ? "What should change" : planning() ? "Message the planner" : "Message"}
+      <MessageComposer group="Task composer" class="dock-surface" status={props.status} leading={head()} label={changeDraft() ? "What should change" : planning() ? "Message the planner" : "Message"}
         pasteTarget={planning() ? undefined : pasteTargetForTask(props.model()?.view)}
         extra={<Show when={changeDraft()}><button type="button" class="btn btn-line btn-sm" disabled={sending()} onClick={() => { setChange(undefined); input?.focus(); }}>Cancel</button></Show>} inputId={planning() ? "ws-plan-input" : undefined} placeholder={placeholder()} text={text()} onText={write} files={files} mic={mic}
         suggest={{ projectId: planning()?.projectId ?? m().view.project.id, taskId: props.model()?.view.id, commands: props.model() ? commands : undefined, skills: true }}
@@ -1224,7 +1237,7 @@ export function Composer(props: { registerChanges?: (action?: (suggestion?: stri
           <RouteBar id="task" up combined auto sprint resolved={autoResolved(planningSettings(s()))} needs="set_sprint_settings" settings={planningSettings(s())} disabled={(props.model() && readOnly()) || mode() === "stopping" ? "Unavailable for planning now" : undefined}
             onChange={settings => ws.run({ type: "set_sprint_settings", sprintId: s().id, settings })} />}</Show>}
         delivery={<Show when={mode() === "live" && !planning() && !changeDraft()}><Delivery value={delivery()} onChange={setDelivery} off={ws.gate("send_message")} /></Show>}
-        send={control() ? { label: control()!.label, needs: control()!.needs, why: control()!.why, go: control()!.go, run: { icon: control()!.icon, hint: control()!.effect } }
+        send={control() ? { label: control()!.label, needs: control()!.needs, why: control()!.why, go: control()!.go, run: { icon: control()!.icon, hint: control()!.effect, text: control()!.label === "Resume" } }
           : { label: plane().label, needs: plane().needs, why: sendWhy(), go: () => send(text()), insertAndSend: planning() || mode() === "live" || mode() === "review" || mode() === "paused" ? send : undefined }} />
     </Show>
   </>;

@@ -46,9 +46,9 @@ it("keeps a running worker's narration and command out of the Conversation and s
   expect(timeline.textContent).not.toContain("git commit");
   // The composer's team line already names the working worker, so the feed does not repeat it as "Waiting for ...".
   expect(timeline.querySelector(".ws-working")).toBeNull();
-  expect(document.querySelector(".dock .ws-team-lead")?.textContent).toContain("Devops engineer");
+  expect(document.querySelector(".dock .mc-status-lead")?.textContent).toContain("Devops engineer");
 
-  const team = document.querySelector<HTMLButtonElement>(".dock .ws-team-lead")!;
+  const team = document.querySelector<HTMLButtonElement>(".dock .mc-status-lead")!;
   team.click(); await settle();
   const pane = document.querySelector(".livepane")!;
   expect(pane.textContent).toContain("All staged correctly");
@@ -58,7 +58,7 @@ it("keeps a running worker's narration and command out of the Conversation and s
 it("leaves the several-workers wait to the composer's team line, and says Working with none", async () => {
   await mount([worker("w1", "devops-engineer"), worker("w2", "qa-engineer")]);
   expect(document.querySelector(".task-panel .timeline .ws-working")).toBeNull();
-  expect(document.querySelector(".dock .ws-team-more")?.textContent).toBe("+1 working");
+  expect(document.querySelector(".dock .ws-team-all")?.textContent).toMatch(/^Workers: 2 of 2 working/);
   dispose?.(); document.body.innerHTML = "";
   await mount([]);
   expect(document.querySelector(".task-panel .timeline .ws-working")?.textContent).toBe("Working…");

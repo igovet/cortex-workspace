@@ -42,12 +42,15 @@ it("puts the queue, the worker status with Plan and team, and the field in one c
   expect(s).not.toBeNull();
   expect(s.matches(".composer.mc-chat")).toBe(true);
   expect(document.querySelectorAll(".task-panel > .dock .dock-surface")).toHaveLength(1);
-  const queue = s.querySelector(".queue")!, team = s.querySelector(".ws-team")!, field = s.querySelector(".mc-field")!, bar = s.querySelector(".c-bar")!;
-  for (const part of [queue, team, field, bar]) expect(part).not.toBeNull();
-  expect(before(queue, team) && before(team, field) && before(field, bar)).toBe(true);
+  const queue = s.querySelector(".queue")!, team = document.querySelector(".task-panel > .dock .mc-status")!, field = s.querySelector(".mc-field")!, bar = s.querySelector(".c-bar")!;
+  for (const part of [queue, field, bar]) expect(part).not.toBeNull();
+  // The capsule stands above the card; inside the card the queue comes first, then the field and the bar.
+  expect(s.contains(team)).toBe(false);
+  expect(team.compareDocumentPosition(s) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(before(queue, field) && before(field, bar)).toBe(true);
   expect(queue.querySelectorAll(".qrow")).toHaveLength(2);
   // No floating duplicate status above the surface and no separate resolved-route line.
-  expect(document.querySelectorAll(".task-panel > .dock > .ws-team")).toHaveLength(0);
+  expect(document.querySelectorAll(".task-panel > .dock .mc-status")).toHaveLength(1);
   expect(document.querySelector(".task-panel > .dock")!.textContent).not.toContain(" is using ");
 });
 
@@ -67,9 +70,10 @@ it("keeps the same field, draft and focus while the worker summary, team count a
   expect(after.value).toBe("my draft");
   expect(document.activeElement).toBe(after);
   expect(after.selectionStart).toBe(3);
-  // The full summary stays in the DOM (shortened only by CSS) and the lead opens the worker's whole activity.
-  expect(surface()!.querySelector(".ws-team-now")?.textContent).toBe(long);
-  expect(surface()!.querySelector(".ws-team-lead")?.getAttribute("aria-label")).toMatch(/Open its activity$/);
+  // The full summary is the lead's tooltip (never a truncated row) and the lead opens the worker's whole activity.
+  const lead = document.querySelector(".task-panel > .dock .mc-status-lead")!;
+  expect(lead.getAttribute("data-tooltip")).toContain("A very long worker summary");
+  expect(lead.getAttribute("aria-label")).toMatch(/Open its activity$/);
   expect(surface()!.querySelectorAll(".queue .qrow")).toHaveLength(12);
 });
 
@@ -81,8 +85,8 @@ it("shows no native hover title anywhere in the dock", async () => {
 it("bounds the queue and keeps the status to one line in the stylesheet", () => {
   const css = readFileSync(join(__dirname, "..", "src", "conversation.css"), "utf8");
   expect(css).toMatch(/\.task-conversation \.dock \.queue \{[^}]*max-height: 148px;[^}]*overflow: hidden auto;/);
-  expect(css).toMatch(/\.task-conversation \.dock \.dock-surface \.ws-team \{[^}]*flex-wrap: nowrap;/);
-  expect(css).toMatch(/\.task-conversation \.dock \.ws-team-now \{[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/);
-  expect(css).toMatch(/\.task-conversation \.dock \.ws-team-role \{[^}]*white-space: nowrap;/);
-  expect(css).toMatch(/\.task-conversation \.dock \.ws-team-lead > \.st \{[^}]*flex: 0 1 auto;[^}]*min-width: 0;[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;/);
+  const status = readFileSync(join(__dirname, "..", "src", "composer-status.css"), "utf8");
+  expect(status).toMatch(/\.mc-status \{[^}]*display: flex;[^}]*align-items: center;/);
+  expect(status).toMatch(/\.mc-status-words \{[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/);
+  expect(status).toMatch(/\.mc-status-lead \{[^}]*flex: 1 1 auto;[^}]*min-width: 0;/);
 });

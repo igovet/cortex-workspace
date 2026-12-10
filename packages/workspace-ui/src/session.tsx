@@ -1,7 +1,7 @@
 import { ProjectCiEvidence } from "./project-release";
 import { ReleaseChecks } from "./release-qualification";
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
-import { capabilityOf, FEATURES, isOpen, type Activity, type CommandReceipt, type Decision, type OwnerHoldAction, type TimelineEntry, type Worker } from "@cortex/workspace-domain";
+import { capabilityOf, FEATURES, isAnswered, isOpen, type Activity, type CommandReceipt, type Decision, type OwnerHoldAction, type TimelineEntry, type Worker } from "@cortex/workspace-domain";
 import { CodeView } from "./code";
 import { archiveRow, daysLeft } from "./archive-model";
 import { ResultChat, type ResultChatTarget } from "./result-questions";
@@ -20,10 +20,12 @@ import { ActionBar, Page, StatusLane, Whole, type StripItem } from "./layout";
 import { TaskActions, TaskWorkDetails, taskWhyId, titleBlock } from "./task-chrome";
 import { inConflict, mergeControls, repoOf, sentence, stale, taskCheckout } from "./review-model";
 import type { Route } from "./router";
-import { age, attemptsSpentOn, automaticFinishTarget, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
+import { ANSWERED_TEXT, age, attemptsSpentOn, automaticFinishTarget, clock, humanStatus, ownerHold, replanStopping, reviewDeadEnd, sprintRoute, stopReason, type OwnerHold } from "./selectors";
 import { inTask } from "./status-text";
 import { dispatchFace, dispatchReason, attemptsByNode, closeBlocked, contextOf, coordinatorLine, duration, elapsedOf, isFinished, messageDelivery, reviewLine, workersOutcome, phases, resumeState, sessionModel, taskSettings, tokens, unconfirmedState, verificationFace, workerLabel, workerState, workingNow, actorWorking, actorLine, type SessionModel } from "./session-model";
-import { externalWaiters } from "./session-model";
+import { externalWaiters, stateChip } from "./session-model";
+import { ComposerStatus, stateWords, type ComposerStatusProps, type StatusTone } from "./composer-status";
+import { until } from "./external-wait-model";
 import { CORTEX, ExternalWaitLine, Pill, StopCommand, VERIFICATION, WorkerPane, type StreamMemory, WaitingIndicator, WorkingIndicator } from "./worker";
 import { TaskOwnerActions } from "./owner-actions";
 import { SpendLine } from "./task-spend";
@@ -385,30 +387,40 @@ function TeamBar(props: { m: SessionModel; questionWaiting: boolean; now: number
   const runningCommand = (w: Worker) => w.status === "working" ? w.activity.find(a => a.command?.state === "running") : undefined;
   const pick = (id: string, el: Element) => { closePop(el); props.onPick(id); };
   const routes = useTaskRoutes(() => ({ machine: props.m.view.machine.id, id: props.m.view.id }));
-  return <Show when={hasWorkers() || hasPlan() || props.questionWaiting}>
-    <div class="ws-team" role="group" aria-label={hasWorkers() ? "Workers now" : "Plan controls"}>
-      <Show when={props.questionWaiting}><span class="ws-waiting ws-team-question" role="status">Waiting for your answer</span></Show>
-      <Show when={!props.questionWaiting && lead()}>{w => {
-        const f = () => workerState(w());
-        const line = () => w().waitsFor ? `Waits for ${w().waitsFor}` : isFinished(w()) ? resultPreview(w().result?.summary ?? w().goal) : w().now ?? w().goal;
-        return <button type="button" class="ws-team-lead" aria-label={`${workerLabel(w())}, ${f().label}. Open its activity`} onClick={e => pick(w().id, e.currentTarget)}>
-          <Show when={f().tone === "st-run"} fallback={<I n={f().icon} s={14} class={`${f().spin ? "spin " : ""}${f().tone === "st-idle" ? "faint" : f().tone}`} />}>
-            <span class="ws-team-live" aria-hidden="true" />
-          </Show>
-          <span class="ws-team-role">{workerLabel(w())}</span><span class={`st ${f().tone}`}>{f().label}</span>
-          <span class="ws-team-now trunc">{line()}</span>
-        </button>;
-      }}</Show>
-      <Show when={!props.questionWaiting && others() > 0}><span class="ws-team-more tnum">+{others()} working</span></Show>
-      <Show when={hasPlan() && !planning()}><PlanMenu m={props.m} /></Show>
-      <Show when={hasWorkers() || (planning() && hasPlan())}><button type="button" class="btn btn-sm ws-team-all"
-        popovertarget={planning() ? menu() : undefined} aria-haspopup={planning() ? "dialog" : undefined}
-        aria-controls={planning() ? undefined : workDockId(props.m.view.id)}
-        aria-expanded={planning() ? undefined : dockOpen()} aria-label={menuLabel()} aria-description={hasWorkers() ? teamSummary() : undefined} data-tooltip={hasWorkers() ? teamSummary() : undefined}
-        onClick={() => { if (!planning()) ws.go(routes.workers()); }}>
-        <I n={menuIcon()} s={14} /><Show when={hasWorkers()} fallback={<span>Plan</span>}><span class="tnum"><span class="ws-sr">Workers: </span>{teamCount()}<Show when={inProgress()}><span class="ws-sr"> working</span></Show></span></Show><Show when={planning()}><I n="chevron-down" s={12} /></Show>
-      </button></Show>
-    </div>
+  const phone = () => ws.shell.kind === "phone";
+  // The capsule above the input: the lead worker while one is at work, otherwise the coordinator's own state.
+  const status = (): ComposerStatusProps | undefined => {
+    if (props.questionWaiting) return { tone: "waiting", who: planning() ? "Planner" : "Coordinator", what: "waiting for your answer" };
+    const w = lead();
+    if (w && !isFinished(w)) {
+      const f = workerState(w);
+      const wait = w.externalWait?.open && !w.externalWait.historical ? w.externalWait : undefined;
+      const tone: StatusTone = wait ? "external" : f.tone === "st-run" ? "working" : f.tone === "st-bad" ? "error" : f.tone === "st-warn" ? "waiting" : w.status === "paused" ? "paused" : f.spin ? "working" : "idle";
+      const next = wait?.nextCheck != null ? `next check ${until(wait.nextCheck, props.now)}` : undefined;
+      const spent = duration(elapsedOf(w, props.now));
+      return { tone, who: workerLabel(w), what: stateWords(f.label), time: next ?? (spent || undefined), objective: [w.waitsFor ? `Waits for ${w.waitsFor}.` : w.now, w.goal].filter((x, i, all) => x && all.indexOf(x) === i).join(" \u2014 "), leadLabel: `${workerLabel(w)}, ${f.label}. Open its activity`, onLead: el => pick(w.id, el) };
+    }
+    const who = planning() ? "Planner" : "Coordinator", c = stateChip(props.m);
+    if (isAnswered(props.m.view.task)) return { tone: "answered", who, what: ANSWERED_TEXT };
+    if (props.m.view.task.status === "paused") return { tone: "paused", who, what: "paused" };
+    if (c.tone === "st-bad") return { tone: "error", who, what: stateWords(c.text) };
+    if (c.tone === "st-run") return { tone: "working", who, what: planning() ? "planning" : "working" };
+    if (c.tone === "st-warn") return { tone: "waiting", who, what: stateWords(c.next ? `${c.text}, ${c.next.toLowerCase()}` : c.text) };
+    if (w) { const f = workerState(w); return { tone: "idle", who: workerLabel(w), what: stateWords(f.label), objective: w.goal, leadLabel: `${workerLabel(w)}, ${f.label}. Open its activity`, onLead: el => pick(w.id, el) }; }
+  };
+  const counters = () => <>
+    <Show when={hasPlan() && !planning()}><PlanMenu m={props.m} /></Show>
+    <Show when={hasWorkers() || (planning() && hasPlan())}><button type="button" class="btn btn-sm ws-team-all"
+      popovertarget={planning() ? menu() : undefined} aria-haspopup={planning() ? "dialog" : undefined}
+      aria-controls={planning() ? undefined : workDockId(props.m.view.id)}
+      aria-expanded={planning() ? undefined : dockOpen()} aria-label={menuLabel()} aria-description={hasWorkers() ? teamSummary() : undefined} data-tooltip={hasWorkers() ? teamSummary() : undefined}
+      onClick={() => { if (!planning()) ws.go(routes.workers()); }}>
+      <I n={menuIcon()} s={14} /><Show when={hasWorkers()} fallback={<span>Plan</span>}><span class="tnum"><span class="ws-sr">Workers: </span>{teamCount()}<Show when={inProgress()}><span class="ws-sr"> working</span></Show></span></Show><Show when={planning()}><I n="chevron-down" s={12} /></Show>
+    </button></Show>
+  </>;
+  return <Show when={status() || hasWorkers() || hasPlan()}>
+    <Show when={status()} fallback={<div class="mc-status" role="group" aria-label={hasWorkers() ? "Workers now" : "Plan controls"}><div class="mc-status-counters">{counters()}</div></div>}>{st =>
+      <ComposerStatus {...st()} phone={phone()} label={hasWorkers() ? "Workers now" : "Plan controls"} counters={counters()} />}</Show>
     <Show when={planning()}><Pop lazy id={menu()} class="pop-up ws-team-pop" align="right" label={menuLabel()}>
       <div class="wt-h"><I n={menuIcon()} s={14} class="faint" />{hasWorkers() ? "Workers" : "Task plan"}<span class="r">{where()}<Show when={props.m.view.task.checkout.branch}>, <span class="mono">{props.m.view.task.checkout.branch}</span></Show></span></div>
       <Show when={hasPlan()}>
@@ -1587,7 +1599,7 @@ export function Conversation(props: {
           capability/read must not replace the owner's message field with only a
           team bar; MessageComposer preserves the draft and reports a real refusal. */}
       <Show when={!props.sprintFeed || ws.can(capabilityOf("plan_message"))} fallback={team()}>
-        <Composer model={props.model} registerChanges={action => { changeDraft = action; props.registerChanges?.(action); }} team={<>{team()}<Show when={!props.sprintFeed}><div class="conversation-result-actions" ref={setResultControls} /></Show></>} folded={props.sprintFeed ? props.model()?.open.some(d => d.kind === "question") : questionInDock()} onUnsent={props.sprintFeed?.onUnsent} />
+        <Composer model={props.model} registerChanges={action => { changeDraft = action; props.registerChanges?.(action); }} status={team()} team={<Show when={!props.sprintFeed}><div class="conversation-result-actions" ref={setResultControls} /></Show>} folded={props.sprintFeed ? props.model()?.open.some(d => d.kind === "question") : questionInDock()} onUnsent={props.sprintFeed?.onUnsent} />
       </Show>
     </div>
   </section>;
