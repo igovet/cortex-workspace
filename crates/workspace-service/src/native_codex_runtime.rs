@@ -393,8 +393,79 @@ async fn verify(binary: &OsString) -> io::Result<Vec<String>> {
     }
     args.extend(permission_layers());
     args.extend(["-c".to_owned(), trust_override(&std::env::current_dir()?)?]);
+    // Codex writes only through Cortex: drop its native `apply_patch` tool. Any
+    // failure launches unchanged (path-classified apply_patch) and never blocks Codex.
+    let mut catalogue_args = args[..BASE.len()].to_vec();
+    catalogue_args.extend(["debug", "models"].map(str::to_owned));
+    match checked(binary, &catalogue_args)
+        .await
+        .map_err(|_| "catalogue_unreadable")
+        .and_then(|text| catalogue_layer(&text, &std::env::temp_dir()))
+    {
+        Ok(layer) => args.extend(["-c".to_owned(), layer]),
+        Err(reason) => eprintln!("cortex codex catalogue override skipped: {reason}"),
+    }
     args.push("app-server".to_owned());
     Ok(args)
+}
+/// The installed Codex's own model catalogue (`codex debug models`, which already
+/// includes the signed-in account's models) with every model's
+/// `apply_patch_tool_type` set to null, which removes the native `apply_patch` tool
+/// (config keys such as `tools.apply_patch` are ignored by Codex). Every other
+/// field and model is kept; only that one field changes.
+pub(crate) fn without_apply_patch(text: &str) -> Result<String, &'static str> {
+    let mut data: Value = serde_json::from_str(text).map_err(|_| "catalogue_not_json")?;
+    let models = data
+        .get_mut("models")
+        .and_then(Value::as_array_mut)
+        .filter(|m| !m.is_empty())
+        .ok_or("catalogue_has_no_models")?;
+    for model in models {
+        model
+            .as_object_mut()
+            .ok_or("catalogue_model_not_object")?
+            .insert("apply_patch_tool_type".to_owned(), Value::Null);
+    }
+    serde_json::to_string(&data).map_err(|_| "catalogue_unserializable")
+}
+/// Writes the transformed catalogue into `dir` as a private file named by the
+/// SHA-256 of its content (so Codex version and source catalogue are both in the
+/// name; an identical existing file is reused) and returns the `-c` layer.
+pub(crate) fn catalogue_layer(text: &str, dir: &Path) -> Result<String, &'static str> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let body = without_apply_patch(text)?;
+    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+    let path = dir.join(format!("cortex-codex-catalogue-{}.json", &digest[..24]));
+    let path_str = path
+        .to_str()
+        .filter(|s| s.starts_with('/'))
+        .ok_or("catalogue_path_invalid")?;
+    let layer = format!("model_catalog_json={}", toml_string(path_str));
+    if fs::read(&path).is_ok_and(|b| b == body.as_bytes()) {
+        return Ok(layer);
+    }
+    let part = dir.join(format!(
+        "cortex-codex-catalogue-{}.{}.part",
+        &digest[..24],
+        std::process::id()
+    ));
+    let written = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&part)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&part, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&part);
+        return Err("catalogue_unwritable");
+    }
+    Ok(layer)
 }
 /// codex-acp (2.6.0) sends a `features` table in every session thread's config, and
 /// App Server lets that table replace the whole `features` layer of its own `-c`
@@ -544,6 +615,53 @@ mod tests {
             serde_json::json!({"features":{"multi_agent":false,"multi_agent_v2":false,"plugins":false,
                 "hooks":false,"apps":false,"shell_tool":false,"view_image":false}})
         );
+    }
+
+    #[test]
+    fn catalogue_keeps_every_model_and_changes_only_apply_patch() {
+        let source = r#"{"models":[{"slug":"a","apply_patch_tool_type":"freeform","x":[1,2]},{"slug":"b","apply_patch_tool_type":"function","y":null},{"slug":"c","z":1}]}"#;
+        let out: serde_json::Value =
+            serde_json::from_str(&super::without_apply_patch(source).unwrap()).unwrap();
+        let mut expected: serde_json::Value = serde_json::from_str(source).unwrap();
+        for m in expected["models"].as_array_mut().unwrap() {
+            m["apply_patch_tool_type"] = serde_json::Value::Null;
+        }
+        assert_eq!(out, expected);
+        assert_eq!(out["models"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn catalogue_failures_are_reported_not_panics() {
+        for bad in ["", "[]", "{}", r#"{"models":[]}"#, r#"{"models":[1]}"#] {
+            assert!(super::without_apply_patch(bad).is_err(), "{bad}");
+        }
+        let dir = std::env::temp_dir().join(format!("cx-cat-missing-{}", std::process::id()));
+        assert_eq!(
+            super::catalogue_layer(r#"{"models":[{"slug":"a"}]}"#, &dir),
+            Err("catalogue_unwritable")
+        );
+        assert!(super::catalogue_layer("nope", &dir).is_err());
+    }
+
+    #[test]
+    fn catalogue_layer_writes_a_private_content_named_file_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cx-cat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = r#"{"models":[{"slug":"a","apply_patch_tool_type":"freeform"}]}"#;
+        let layer = super::catalogue_layer(source, &dir).unwrap();
+        assert_eq!(layer, super::catalogue_layer(source, &dir).unwrap());
+        let path = layer
+            .strip_prefix("model_catalog_json=\"")
+            .and_then(|p| p.strip_suffix('"'))
+            .unwrap();
+        assert!(path.starts_with(dir.to_str().unwrap()));
+        let meta = std::fs::metadata(path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains(r#""apply_patch_tool_type":null"#) && !text.contains("freeform"));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

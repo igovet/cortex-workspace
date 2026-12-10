@@ -26,6 +26,17 @@ fn peer() -> i32 {
         "mcp"
     } else if argv.last().map(String::as_str) == Some("app-server") {
         "app-server"
+    } else if argv.ends_with(&["debug".into(), "models".into()])
+        && std::env::var("CW_FAKE_CODEX").is_ok_and(|c| c.starts_with("catalogue"))
+    {
+        if std::env::var("CW_FAKE_CODEX").unwrap() == "catalogue-broken" {
+            return 9;
+        }
+        println!(
+            "{}",
+            json!({"models":[{"slug":"a","apply_patch_tool_type":"freeform"},{"slug":"b","apply_patch_tool_type":"freeform"}]})
+        );
+        return 0;
     } else {
         return 99;
     };
@@ -371,6 +382,12 @@ fn golden_comparisons(root: &Path, binary: &Path, native: &Path) -> usize {
         let what = format!("{case} {argv:?} {}", entry["locale"]);
         assert_eq!(json!(status), entry["status"], "{what}: exit status");
         assert_eq!(hex(&out), entry["out"].as_str().unwrap(), "{what}: stdout");
+        let err: Vec<u8> = String::from_utf8_lossy(&err)
+            .replace(
+                "cortex codex catalogue override skipped: catalogue_unreadable\n",
+                "",
+            )
+            .into_bytes();
         assert_eq!(hex(&err), entry["err"].as_str().unwrap(), "{what}: stderr");
         assert_eq!(normalized(root, &rows), entry["rows"], "{what}: transcript");
     }
@@ -380,6 +397,54 @@ fn golden_comparisons(root: &Path, binary: &Path, native: &Path) -> usize {
 /// configured servers off: codex-acp then sends no `mcp_servers` table that could replace them.
 /// The hand-over variable never reaches App Server; a malformed, colliding or unhonoured relay
 /// refuses the launch.
+fn catalogue_override(root: &Path, native: &Path) {
+    let tmp = root.join("catalogue-tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let tmp_str = tmp.to_str().unwrap();
+    let launch = |case: &str| {
+        let (status, _, err, rows) = run_with(
+            root,
+            native,
+            case,
+            &[json!("app-server")],
+            &json!({}),
+            &[("TMPDIR", tmp_str)],
+        );
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&err));
+        let peer = rows
+            .iter()
+            .find(|r| r["argv"].as_array().unwrap().last().unwrap() == "app-server")
+            .unwrap();
+        let argv: Vec<String> = peer["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_str().unwrap().to_owned())
+            .collect();
+        (argv, String::from_utf8_lossy(&err).into_owned())
+    };
+    let (argv, _) = launch("catalogue");
+    let layer = argv
+        .windows(2)
+        .find(|w| w[0] == "-c" && w[1].starts_with("model_catalog_json="))
+        .expect("catalogue flag")[1]
+        .clone();
+    let path = layer
+        .strip_prefix("model_catalog_json=\"")
+        .and_then(|p| p.strip_suffix('"'))
+        .unwrap();
+    assert!(path.starts_with(tmp_str));
+    let catalogue: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(
+        catalogue,
+        json!({"models":[{"slug":"a","apply_patch_tool_type":null},{"slug":"b","apply_patch_tool_type":null}]})
+    );
+    assert_eq!(argv.last().unwrap(), "app-server");
+    // A failing catalogue read launches unchanged and records a diagnostic.
+    let (argv, err) = launch("catalogue-broken");
+    assert!(!argv.iter().any(|a| a.starts_with("model_catalog_json=")));
+    assert!(err.contains("catalogue override skipped"), "{err}");
+}
 fn session_relays(root: &Path, native: &Path) {
     const KEY: &str = "CORTEX_CODEX_MCP_SERVERS";
     let relays = json!([
@@ -568,6 +633,7 @@ fn main() {
         let count = golden_comparisons(&root, &binary, &artifact);
         integrity_fences(&root, &binary, &artifact);
         session_relays(&root, &artifact);
+        catalogue_override(&root, &artifact);
         println!("{count} native launcher execution comparisons passed; native PATH contains no interpreter");
     });
     fs::remove_dir_all(&root).unwrap();
