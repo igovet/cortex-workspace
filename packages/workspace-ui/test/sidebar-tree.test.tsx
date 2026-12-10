@@ -305,3 +305,21 @@ it.each([
   expect(badge?.querySelector(".i-" + sample.icon)).toBeTruthy();
   expect(badge?.lastChild?.textContent).toBe(String(sample.count));
 });
+
+it("keeps a flat Active work row two lines tall: the CSS height matches the exported constant and the caption is one line", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { FLAT_ROW_HEIGHT } = await import("../src/frame");
+  const css = readFileSync(`${process.cwd()}/src/sidebar-e.css`, "utf8");
+  expect(css).toContain(`.sidebar-e .task-row-actions > .task-row.flat { height: ${FLAT_ROW_HEIGHT}px; }`);
+  expect(css).toContain(".sidebar-e .task-row.flat { grid-template-rows: 21px 15px; }");
+  expect(FLAT_ROW_HEIGHT).toBeGreaterThanOrEqual(21 + 15);
+  const meta = css.match(/\.sb-row-title > \.sb-row-meta \{[^}]*\}/)![0];
+  expect(meta).toMatch(/white-space: nowrap/); expect(meta).toMatch(/overflow: hidden/); expect(meta).toMatch(/height: 15px/);
+  const s = world();
+  s.tasks = [{ ...s.tasks[0], id: "a", title: "Branchy", status: "working" }];
+  await mount(s, `/m/${LOCAL_MACHINE_ID}`);
+  await showActive();
+  const row = active()!.querySelector<HTMLElement>(".task-row.flat")!;
+  expect(row.querySelector(".sb-row-meta .sb-row-project")?.textContent).toBe(s.projects[0].name);
+  expect(row.querySelectorAll(".sb-row-title > .sb-row-project, .sb-row-title > .task-branch").length).toBe(0);
+});
