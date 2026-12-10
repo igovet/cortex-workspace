@@ -760,7 +760,8 @@ dialog.dlg, dialog.dlg .dlg-b { -webkit-user-select: text; user-select: text; }
 .sb-scroll { overflow-x: hidden; }
 .proj, .task-row { min-width: 0; max-width: 100%; }
 .proj > .trunc { flex: 1 1 0; min-width: 0; }
-.proj .sig { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A project's status mark (icon and count) is never cut: the name gives way instead. */
+.proj .sig { flex: 0 0 auto; white-space: nowrap; }
 /* A change the owner has not opened yet: a stronger title and a small accent mark after the status, never colour alone.
    The row's name says "new update" too. It goes once the row is opened. */
 .task-row.unseen > .trunc, .task-row.unseen .sb-row-title > .trunc:first-child, .proj.unseen > .trunc { font-weight: 600; color: var(--fg); }
