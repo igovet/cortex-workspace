@@ -2682,9 +2682,28 @@ impl Runtime {
             }
             Ok((node,cortex_core::routing::evidence(db,&t,&root)?,escalated,previous,revision))
         })?.await.map_err(|_|CoreError::Refused("native_host_closed"))??;
+        // Only an execution node continues an earlier worker session; the lookup is
+        // best effort (a failed read is a node with no warm route).
+        let warm = if role.starts_with("worker-") {
+            let (t, a) = (
+                task.to_owned(),
+                assignment["assignment_ref"].as_str().unwrap().to_owned(),
+            );
+            match self
+                .host
+                .executor
+                .read(move |db| cortex_core::session_resume::warm_routes_tx(db, &t, &a))
+            {
+                Ok(read) => read.await.ok().and_then(Result::ok).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         let mut context = crate::native_routes::WorkerRouteContext {
             held: self.host.route_holds.active_routes(),
             profile: self.task_profile(task).await?,
+            warm,
             ..Default::default()
         };
         let (route, mut decision) = match self.routes.worker_selection(
@@ -3298,9 +3317,10 @@ impl Runtime {
         // changed so the replacement after the restart continues from it. Bounded: a
         // slow observation never delays the stop; the replacement observes the copy
         // itself when no stop-time record exists.
-        let checkpoint = self.host.executor.write(|db| {
-            cortex_core::worker_checkpoint::record_running_tx(db, "service_stop")
-        });
+        let checkpoint = self
+            .host
+            .executor
+            .write(|db| cortex_core::worker_checkpoint::record_running_tx(db, "service_stop"));
         if let Ok(pending) = checkpoint {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pending).await;
         }

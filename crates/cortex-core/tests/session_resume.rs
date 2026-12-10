@@ -267,3 +267,426 @@ fn two_attempts_never_claim_the_same_session() {
         .write(|db| session_resume::claim_tx(db, "t", "a3", &for_third))
         .unwrap());
 }
+
+/// A finished or running execution node of any revision, role and dependencies.
+#[allow(clippy::too_many_arguments)]
+fn placed(
+    db: &Transaction<'_>,
+    revision: i64,
+    node: &str,
+    role: &str,
+    deps: &str,
+    assignment: &str,
+    status: &str,
+    scope: &str,
+    session: Option<&str>,
+) -> CoreResult<()> {
+    db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status,assignment_ref)
+        VALUES ('t',?,?,?,'work',?,?,'execution',?,?)",(revision,node,role,deps,scope,status,assignment))?;
+    let channel = format!("c-{assignment}");
+    db.execute("INSERT INTO trusted_channels(channel_id,secret_hash,task_id,principal_thread_id,role,assignment_id,attempt_id,owner_epoch,issued_at,revoked_at)
+        VALUES (?,'fixture','t','thread','worker',?,?,1,'now',?)",
+        (&channel, assignment, format!("x-{assignment}"), (status == "completed").then_some("now")))?;
+    if let Some(session) = session {
+        event_tx(
+            db,
+            "t",
+            "NATIVE_SESSION_CONFIGURED",
+            json!({"channel_id":channel,"session":session,
+            "assignment":assignment,"engine":"codex-acp","model":"m","parameters":{},"cwd":"/w","worktree":null,
+            "profile":"backend","read_only":false,"instructions_sha256":"abc"}),
+        )?;
+    }
+    Ok(())
+}
+fn route_window(db: &Transaction<'_>, assignment: &str, window: u64) -> CoreResult<()> {
+    event_tx(
+        db,
+        "t",
+        "NATIVE_ROUTE_SELECTED",
+        json!({"assignment_ref":assignment,"decision":{"context_window_tokens":window}}),
+    )?;
+    Ok(())
+}
+fn found(s: &Store, assignment: &str) -> session_resume::Lookup {
+    s.read(|db| session_resume::find_tx(db, "t", assignment))
+        .unwrap()
+}
+
+#[test]
+fn a_node_continues_the_session_of_the_completed_node_it_depends_on() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        placed(
+            db,
+            1,
+            "scan",
+            "worker-explorer",
+            "[]",
+            "a1",
+            "completed",
+            "[\"src\"]",
+            Some("S1"),
+        )?;
+        usage(db, "S1", 30_000)?;
+        // Disjoint paths: only the dependency edge relates them.
+        placed(
+            db,
+            1,
+            "fix",
+            "worker-backend-dev",
+            "[\"scan\"]",
+            "a2",
+            "running",
+            "[\"docs\"]",
+            None,
+        )?;
+        placed(
+            db,
+            1,
+            "other",
+            "worker-backend-dev",
+            "[]",
+            "a3",
+            "running",
+            "[\"docs\"]",
+            None,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let c = found(&s, "a2").candidate.expect("candidate");
+    assert_eq!(
+        (c.kind, c.session.as_str(), c.holder_assignment.as_str()),
+        (Kind::DependencyNode, "S1", "a1")
+    );
+    assert_eq!(
+        (c.context_tokens, c.context_basis),
+        (Some(30_000), Some("reported"))
+    );
+    // No edge, no overlap, no earlier revision: nothing to continue.
+    assert!(found(&s, "a3").candidate.is_none());
+}
+
+#[test]
+fn a_dependency_finished_in_an_earlier_revision_is_still_offered() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        placed(db, 1, "scan", "worker-explorer", "[]", "a1", "completed", "[\"src\"]", Some("S1"))?;
+        usage(db, "S1", 10_000)?;
+        // The replan retained `scan` (no assignment in revision 2) and added `fix`.
+        db.execute("INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+            VALUES ('t',2,'scan','worker-explorer','work','[]','[\"src\"]','execution','completed')", [])?;
+        placed(db, 2, "fix", "worker-backend-dev", "[\"scan\"]", "a2", "running", "[\"docs\"]", None)?;
+        Ok(())
+    })
+    .unwrap();
+    let c = found(&s, "a2").candidate.expect("candidate");
+    assert_eq!(
+        (c.kind, c.holder_assignment.as_str()),
+        (Kind::DependencyNode, "a1")
+    );
+}
+
+#[test]
+fn the_same_node_or_role_of_the_previous_revision_is_offered() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        placed(
+            db,
+            1,
+            "api",
+            "worker-backend-dev",
+            "[]",
+            "a1",
+            "completed",
+            "[\"src/api\"]",
+            Some("S1"),
+        )?;
+        usage(db, "S1", 20_000)?;
+        placed(
+            db,
+            1,
+            "ui",
+            "worker-frontend-dev",
+            "[]",
+            "a2",
+            "completed",
+            "[\"web\"]",
+            Some("S2"),
+        )?;
+        usage(db, "S2", 20_000)?;
+        // Revision 2 renames the node: the same role, disjoint paths.
+        placed(
+            db,
+            2,
+            "api2",
+            "worker-backend-dev",
+            "[]",
+            "a3",
+            "running",
+            "[\"docs\"]",
+            None,
+        )?;
+        // Same node id, another role than before.
+        placed(
+            db,
+            2,
+            "ui",
+            "worker-backend-dev",
+            "[]",
+            "a4",
+            "running",
+            "[\"docs\"]",
+            None,
+        )?;
+        // A role nothing finished before.
+        placed(
+            db,
+            2,
+            "doc",
+            "worker-technical-writer",
+            "[]",
+            "a5",
+            "running",
+            "[\"docs\"]",
+            None,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let by_role = found(&s, "a3").candidate.expect("same role");
+    assert_eq!(
+        (by_role.kind, by_role.holder_assignment.as_str()),
+        (Kind::PriorRevisionNode, "a1")
+    );
+    let by_id = found(&s, "a4").candidate.expect("same node id");
+    assert_eq!(
+        (by_id.kind, by_id.holder_assignment.as_str()),
+        (Kind::PriorRevisionNode, "a2")
+    );
+    let none = found(&s, "a5");
+    assert_eq!((none.candidate.is_none(), none.skipped), (true, None));
+}
+
+#[test]
+fn the_node_that_produced_a_required_report_is_offered() {
+    let (_p, s) = setup();
+    let sha = "a".repeat(64);
+    s.write(|db| {
+        placed(db, 1, "scan", "worker-explorer", "[]", "a1", "completed", "[\"src\"]", Some("S1"))?;
+        db.execute(
+            "UPDATE runtime_nodes SET result_json='{\"report_ref\":\"r_aaaaaaaaaaaa\"}' WHERE node_id='scan'",
+            [],
+        )?;
+        usage(db, "S1", 10_000)?;
+        placed(db, 1, "write", "worker-technical-writer", "[]", "a2", "running", "[\"docs\"]", None)?;
+        let plan = json!({"tasks":[{"id":"write","required_reports":[{"report_id":"r_aaaaaaaaaaaa","sha256":sha}]}]});
+        db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'", [plan.to_string()])?;
+        Ok(())
+    })
+    .unwrap();
+    let c = found(&s, "a2").candidate.expect("candidate");
+    assert_eq!(
+        (c.kind, c.holder_assignment.as_str()),
+        (Kind::RequiredReportNode, "a1")
+    );
+}
+
+#[test]
+fn the_most_recently_configured_session_wins_and_refusals_are_unchanged() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        placed(
+            db,
+            1,
+            "one",
+            "worker-explorer",
+            "[]",
+            "a1",
+            "completed",
+            "[\"x\"]",
+            Some("S1"),
+        )?;
+        usage(db, "S1", 10_000)?;
+        placed(
+            db,
+            1,
+            "two",
+            "worker-explorer",
+            "[]",
+            "a2",
+            "completed",
+            "[\"y\"]",
+            Some("S2"),
+        )?;
+        usage(db, "S2", 10_000)?;
+        placed(
+            db,
+            1,
+            "three",
+            "worker-explorer",
+            "[\"one\",\"two\"]",
+            "a3",
+            "running",
+            "[\"z\"]",
+            None,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let c = found(&s, "a3").candidate.expect("candidate");
+    assert_eq!(c.session, "S2");
+    // The newest is oversized: the older small one is offered instead.
+    s.write(|db| usage(db, "S2", session_resume::CONTEXT_LIMIT_TOKENS + 1))
+        .unwrap();
+    assert_eq!(found(&s, "a3").candidate.expect("older").session, "S1");
+    // A session already continued is not offered again.
+    let c = found(&s, "a3").candidate.unwrap();
+    assert!(s
+        .write(|db| session_resume::claim_tx(db, "t", "a3", &c))
+        .unwrap());
+    let after = found(&s, "a3");
+    assert_eq!(
+        (after.candidate.is_none(), after.skipped),
+        (true, Some("session_already_continued"))
+    );
+    // A live predecessor channel is refused.
+    s.write(|db| {
+        db.execute(
+            "UPDATE trusted_channels SET revoked_at=NULL WHERE assignment_id='a1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(found(&s, "a3").skipped, Some("predecessor_channel_active"));
+}
+
+#[test]
+fn an_unreported_context_is_sized_from_the_catalogue_window() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        placed(db, 1, "scan", "worker-explorer", "[]", "a1", "completed", "[\"src\"]", Some("S1"))?;
+        // One turn that reported nothing; 20 kB of instructions and brief were delivered.
+        db.execute("INSERT INTO usage_records(id,task_id,attempt_id,engine_session_ref,call_sequence,basis,tokens_json,created_at)
+            VALUES ('u1','t','x-a1','native:x-a1:S1',1,'unknown','{}','2026-12-10T00:00:00Z')", [])?;
+        event_tx(db, "t", "NATIVE_ATTEMPT_DELIVERY",
+            json!({"attempt":"x-a1","instructions":{"bytes":8000},"capsule":{"bytes":0},"brief":{"bytes":12000}}))?;
+        placed(db, 1, "fix", "worker-backend-dev", "[\"scan\"]", "a2", "running", "[\"docs\"]", None)?;
+        Ok(())
+    })
+    .unwrap();
+    // No window anywhere: still unknown, as before.
+    let unknown = found(&s, "a2");
+    assert_eq!(
+        (unknown.candidate.is_none(), unknown.skipped),
+        (true, Some("context_unknown"))
+    );
+    // 20_000 bytes / 4 + one 40_000-token turn = 45_000 tokens, in a 200k window.
+    s.write(|db| route_window(db, "a2", 200_000)).unwrap();
+    let c = found(&s, "a2").candidate.expect("sized from the window");
+    assert_eq!(
+        (c.context_tokens, c.context_basis),
+        (Some(45_000), Some("estimated"))
+    );
+    // A window that cannot hold it, the new brief and a fifth free: too large.
+    let (_p, s2) = setup();
+    s2.write(|db| {
+        placed(db, 1, "scan", "worker-explorer", "[]", "a1", "completed", "[\"src\"]", Some("S1"))?;
+        db.execute("INSERT INTO usage_records(id,task_id,attempt_id,engine_session_ref,call_sequence,basis,tokens_json,created_at)
+            VALUES ('u1','t','x-a1','native:x-a1:S1',1,'unknown','{}','2026-12-10T00:00:00Z')", [])?;
+        placed(db, 1, "fix", "worker-backend-dev", "[\"scan\"]", "a2", "running", "[\"docs\"]", None)?;
+        route_window(db, "a2", 64_000)
+    })
+    .unwrap();
+    let big = found(&s2, "a2");
+    assert_eq!(
+        (big.candidate.is_none(), big.skipped),
+        (true, Some("context_too_large"))
+    );
+    assert!(session_resume::fits_window(45_000, 200_000));
+    assert!(!session_resume::fits_window(45_000, 64_000));
+}
+
+#[test]
+fn a_reported_context_is_also_held_to_the_catalogue_window() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        placed(
+            db,
+            1,
+            "scan",
+            "worker-explorer",
+            "[]",
+            "a1",
+            "completed",
+            "[\"src\"]",
+            Some("S1"),
+        )?;
+        usage(db, "S1", 100_000)?;
+        placed(
+            db,
+            1,
+            "fix",
+            "worker-backend-dev",
+            "[\"scan\"]",
+            "a2",
+            "running",
+            "[\"docs\"]",
+            None,
+        )?;
+        route_window(db, "a2", 128_000)
+    })
+    .unwrap();
+    let big = found(&s, "a2");
+    assert_eq!(
+        (big.candidate.is_none(), big.skipped),
+        (true, Some("context_too_large"))
+    );
+}
+
+#[test]
+fn route_selection_can_ask_which_sessions_are_warm() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        placed(
+            db,
+            1,
+            "scan",
+            "worker-explorer",
+            "[]",
+            "a1",
+            "completed",
+            "[\"src\"]",
+            Some("S1"),
+        )?;
+        usage(db, "S1", 10_000)?;
+        placed(
+            db,
+            1,
+            "fix",
+            "worker-backend-dev",
+            "[\"scan\"]",
+            "a2",
+            "running",
+            "[\"docs\"]",
+            None,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let warm = s
+        .read(|db| session_resume::warm_routes_tx(db, "t", "a2"))
+        .unwrap();
+    assert_eq!(warm.len(), 1);
+    assert_eq!(
+        (warm[0].engine.as_str(), warm[0].model.as_str()),
+        ("codex-acp", "m")
+    );
+    // A node with nothing to continue has no warm route.
+    assert!(s
+        .read(|db| session_resume::warm_routes_tx(db, "t", "a1"))
+        .unwrap()
+        .is_empty());
+}

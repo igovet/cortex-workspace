@@ -122,6 +122,7 @@ const KINDS: &[&str] = &[
     "ATTEMPT_ENDED",
     "NATIVE_TURN_SETTLED",
     "NATIVE_SESSION_CONFIGURED",
+    "NATIVE_SESSION_PATH",
     "NATIVE_DRIVER_STOPPED",
     "NATIVE_RECOVERY_REQUIRED",
     "NATIVE_RECOVERY_RESUMED",
@@ -140,6 +141,11 @@ pub(crate) struct Counts {
     pub retries: u64,
     pub refusals: u64,
     pub verification_failures: u64,
+    /// Execution attempts that continued a saved engine session, and those that started a
+    /// new one with the reason (`NATIVE_SESSION_PATH`).
+    pub sessions_resumed: u64,
+    pub sessions_fresh: u64,
+    pub fresh_reasons: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +183,9 @@ impl Breakdown {
                 "retries": self.counts.retries,
                 "refusals": self.counts.refusals,
                 "verificationFailures": self.counts.verification_failures,
+                "sessionsResumed": self.counts.sessions_resumed,
+                "sessionsFresh": self.counts.sessions_fresh,
+                "freshReasons": self.counts.fresh_reasons,
             },
         })
     }
@@ -406,6 +415,15 @@ pub(crate) fn compute(created: i64, events: &[Event], now: i64, truncated: bool)
             "ASSIGNMENT_RETRIED" => counts.retries += 1,
             "WORKER_RESULT_REFUSED" => counts.refusals += 1,
             "VERIFICATION_FAILED" => counts.verification_failures += 1,
+            "NATIVE_SESSION_PATH" => {
+                if text(p, "path") == Some("resumed") {
+                    counts.sessions_resumed += 1;
+                } else if text(p, "path") == Some("fresh") {
+                    counts.sessions_fresh += 1;
+                    let reason = text(p, "reason").unwrap_or("unknown");
+                    *counts.fresh_reasons.entry(reason.to_owned()).or_default() += 1;
+                }
+            }
             "CHECK_EXECUTION_STARTED" => checks.push(e.at),
             "CHECK_EXECUTION_FINISHED" => {
                 if !checks.is_empty() {
@@ -638,6 +656,9 @@ mod tests {
             ev(4 * M, "WORKER_FAILED", json!({"attempt_id":"w1","assignment_ref":"a1"})),
             ev(4 * M, "ASSIGNMENT_RETRIED", json!({"assignment_ref":"a1"})),
             ev(5 * M, "NATIVE_ATTEMPT_DELIVERY", json!({"attempt":"w2","role":"worker","assignment_ref":"a1","stage":"execution","first":true})),
+            ev(2 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a1","path":"fresh","reason":"no_candidate"})),
+            ev(5 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a1","path":"resumed","reason":"resumed","kind":"retry_checkpoint"})),
+            ev(5 * M, "NATIVE_SESSION_PATH", json!({"assignment":"a2","path":"fresh","reason":"no_candidate"})),
             // 6-7 min the retry waits for an engine slot (outranks running).
             ev(6 * M, "NATIVE_WORKER_CAPACITY_WAITING", json!({"assignment_ref":"a1"})),
             ev(7 * M, "NATIVE_WORKER_CAPACITY_WAIT_ENDED", json!({"assignment_ref":"a1"})),
@@ -694,6 +715,11 @@ mod tests {
             (b.counts.assignments, b.counts.review_starts, b.counts.retries, b.counts.verification_failures),
             (1, 1, 1, 1)
         );
+        assert_eq!(
+            (b.counts.sessions_resumed, b.counts.sessions_fresh, b.counts.fresh_reasons.get("no_candidate")),
+            (1, 2, Some(&2))
+        );
+        assert_eq!(b.json()["counts"]["freshReasons"]["no_candidate"], 2);
         assert_eq!((b.n[Cat::Worker.ix()], b.n[Cat::Redo.ix()], b.n[Cat::Reviewer.ix()]), (1, 1, 1));
         assert_eq!((b.n[Cat::PausedOwner.ix()], b.n[Cat::PausedService.ix()]), (1, 1));
     }

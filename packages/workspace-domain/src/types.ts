@@ -295,7 +295,9 @@ export type TimeCategoryKey = "coordinator" | "worker" | "reviewer" | "verificat
 export type TimeBreakdown = {
   wallMs: number; observedAt: number; openCategory: TimeCategoryKey | null; truncated: boolean;
   categories: { key: TimeCategoryKey; ms: number; count: number }[];
-  counts: { assignments: number; reviewStarts: number; retries: number; refusals: number; verificationFailures: number };
+  counts: { assignments: number; reviewStarts: number; retries: number; refusals: number; verificationFailures: number;
+    /** Execution attempts that continued a saved engine session, and those that started a new one (with the reason counts). */
+    sessionsResumed?: number; sessionsFresh?: number; freshReasons?: Record<string, number> };
 };
 /** The route and access of one task. Machine defaults fill a new task; changing them here never touches other tasks. */
 export type TaskSettings = { model: string; effort: string; mode: "development" | "guarded" | "auto"; language: "auto" | "en" | "ru"; coordinator?: CoordinatorSettings;
