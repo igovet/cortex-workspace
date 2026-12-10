@@ -54,6 +54,8 @@ const ACTIONS: Record<string, { kind: ToolPresentationKind; icon: ToolPresentati
   list_reports: { kind: "read", icon: "FileText", action: "List reports" },
   read_report: { kind: "read", icon: "FileText", action: "Read report" },
   project_read: { kind: "read", icon: "FileText", action: "Read" },
+  project_search: { kind: "read", icon: "FileText", action: "Search" },
+  project_glob: { kind: "read", icon: "FileText", action: "Find files" },
   project_edit: { kind: "edit", icon: "FilePenLine", action: "Edit" },
   project_write: { kind: "edit", icon: "FilePenLine", action: "Edit" },
   project_delete: { kind: "edit", icon: "FilePenLine", action: "Delete" },
