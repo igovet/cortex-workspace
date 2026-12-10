@@ -50,7 +50,31 @@ export const bareTitle = (title: string) => title.replace(ROLE, "");
 export type DisplayStep = { title?: string; callId?: string; kind?: string; status?: string; path?: string; command?: string; query?: string; ref?: string; input?: string; oldText?: string; newText?: string; output?: string; notice?: string; batchNotice?: string; batchResults?: { id: string; tool: string; status: string }[]; failure?: string; commandOutputRef?: CommandOutputRef };
 export const STEP_PREFIX = "Workspace step: ";
 /** Only the helper's selected presentation fields, never raw protocol JSON. */
+/**
+ * What was already read for a step's recorded text. A conversation is projected again from all its held rows on every change,
+ * and each tool row carries its call's whole output (up to 18 KB, 3.4 KB on average on the largest real task): parsing the same
+ * strings again per update was the biggest named cost of a live update on a big task. Bounded by entries and by characters so a
+ * long task cannot grow it without end; a step's text that changes (a status update) is a different key. Results are shared and
+ * read-only: callers copy before they change anything.
+ */
+const STEP_CACHE_ENTRIES = 4096, STEP_CACHE_CHARS = 24_000_000;
+const stepCache = new Map<string, DisplayStep | null>();
+let stepCacheChars = 0;
 export function displayStep(text?: string): DisplayStep | null {
+  if (!text) return null;
+  if (text.length < 256) return readStep(text);
+  if (stepCache.has(text)) { const hit = stepCache.get(text)!; stepCache.delete(text); stepCache.set(text, hit); return hit; }
+  const read = readStep(text);
+  stepCache.set(text, read); stepCacheChars += text.length;
+  while (stepCache.size > STEP_CACHE_ENTRIES || stepCacheChars > STEP_CACHE_CHARS) {
+    const [oldest] = stepCache.keys();
+    stepCache.delete(oldest); stepCacheChars -= oldest.length;
+  }
+  return read;
+}
+/** Empties the cache (tests). */
+export function clearStepCache() { stepCache.clear(); stepCacheChars = 0; }
+function readStep(text: string): DisplayStep | null {
   if (!text) return null;
   const body = text.startsWith(STEP_PREFIX) ? text.slice(STEP_PREFIX.length) : text;
   // Only an object is a step. Anything else would throw in JSON.parse, and a long feed asks this of every row on every
