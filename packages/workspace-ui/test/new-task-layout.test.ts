@@ -27,3 +27,16 @@ it("never lets a device locale put another language into the English interface",
   expect(src("newtask.tsx")).not.toContain("navigator.language");
   expect(src("composer.tsx")).not.toContain("navigator.language");
 });
+
+it("draws no ghost box between the capsule and the card, and keeps the counters' separator when a phone sheet sits between", () => {
+  const css = src("composer-status.css");
+  // A closed objective sheet inside the capsule must not be displayed by its own display rule.
+  expect(css).toMatch(/\.mc-status-pop:not\(:popover-open\) \{ display: none; \}/);
+  expect(css).toMatch(/\.mc-status-lead ~ \.mc-status-counters::before/);
+});
+
+it("lets the New task footer scroll when the keyboard shortens the window, and stacks Merge into on a narrow page", () => {
+  const css = src("forms.css");
+  expect(css).toMatch(/@media \(max-height: 640px\) \{ \.nt-foot \{ position: static; \} \}/);
+  expect(css).toMatch(/\.create-in \.fld\.ws-inline \{ grid-template-columns: minmax\(0, 1fr\)/);
+});

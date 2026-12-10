@@ -104,3 +104,12 @@ html[data-shell="phone"] .task-conversation .dc-answer .mc-tools > .ib { width: 
 html[data-shell="phone"] .task-conversation [data-question-form] .dc-answer .mc-send.mc-send-text { height: var(--ctl-form); min-height: var(--ctl-form); }
 /* The profile bar inside the scrolling page lines up with the page text. */
 html .set-in > .set-prof, html[data-sheet-ui] .set-in > .set-prof { padding-inline: 0; }
+
+/* "Merge into" and its explanation: the label, the picker, then the words, one under another on a narrow page. */
+@container page (max-width: 560px) {
+  .create-in .fld.ws-inline { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 6px; }
+  .create-in .ws-inline > .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }
+  .create-in .ws-inline .hint { flex: 1 1 100%; }
+}
+/* With the on-screen keyboard open the window is too short for a pinned footer: it scrolls with the form instead of covering the composer. */
+@media (max-height: 640px) { .nt-foot { position: static; } }

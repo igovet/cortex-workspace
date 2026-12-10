@@ -28,7 +28,7 @@ button.mc-status-lead:hover { color: var(--fg); }
 /* Counters follow a quiet middle dot: icon and number, no label, no box of their own. */
 .mc-status-counters { display: flex; align-items: center; gap: 10px; flex: none; }
 .mc-status-counters:empty { display: none; }
-.mc-status-lead + .mc-status-counters::before { content: "\00b7"; margin-inline-end: -2px; margin-inline-start: 7px; color: var(--fg-3); }
+.mc-status-lead ~ .mc-status-counters::before { content: "\00b7"; margin-inline-end: -2px; margin-inline-start: 7px; color: var(--fg-3); }
 .mc-status-counters > :is(.ws-plan-fab, .ws-team-all),
 .task-conversation .dock .mc-status .mc-status-counters > :is(.ws-plan-fab, .ws-team-all) {
   position: relative; display: inline-flex; align-items: center; gap: 5px; height: 20px; min-height: 0; max-width: none; margin: 0; padding: 0;
@@ -38,6 +38,7 @@ button.mc-status-lead:hover { color: var(--fg); }
 .mc-status-counters .i { width: 14px; height: 14px; color: var(--fg-3); }
 .mc-status-counters .ws-plan-fab-label { display: none; }
 .mc-status-counters .ws-plan-fab-count { color: inherit; font-variant-numeric: tabular-nums; }
+.mc-status-pop:not(:popover-open) { display: none; }
 .mc-status-pop { width: min(420px, calc(100vw - 24px)); padding: 12px 14px; display: grid; gap: 10px; }
 .mc-status-obj { margin: 0; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; color: var(--fg); }
 .mc-status-pop .btn { justify-self: start; }
