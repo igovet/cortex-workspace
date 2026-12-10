@@ -1351,7 +1351,11 @@ impl crate::Service {
                         return Err(failure("machine_outcome_unknown"));
                     }
                 }
-                let _ = settings::service_log(&state, if reply["ok"]==true {"helper_ok"}else{"helper_refused"});
+                // The log records changes and refusals; a successful owner read (config.read,
+                // repo.snapshot, product.read, ...) leaves no line and takes no log lock.
+                if !(owner_read && reply["ok"] == true) {
+                    let _ = settings::service_log(&state, if reply["ok"]==true {"helper_ok"}else{"helper_refused"});
+                }
                 io::Result::Ok(reply)
             })();
             let _ = send.send(result);
