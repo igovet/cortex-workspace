@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, on, onCleanup, Show, useContext } from "solid-js";
 import { Portal } from "solid-js/web";
-import { capabilityOf, effectiveCeiling, effectiveProfile, FEATURES, machineDefaults, machineEffort, profileForNewWork, resolveEffort, routingFor, type CommandReceipt, type SprintRunMode, type TaskSettings } from "@cortex/workspace-domain";
+import { capabilityOf, effectiveCeiling, effectiveProfile, FEATURES, machineDefaults, machineEffort, profileForNewWork, resolveEffort, routingFor, type CommandReceipt, type Machine, type SprintRunMode, type TaskSettings } from "@cortex/workspace-domain";
 import { UI_LOCALE, workingBranchCopy } from "./copy";
 import { createAttachments, createDictation, MessageComposer, RouteBar } from "./composer";
 import { useWs } from "./ctx";
@@ -11,10 +11,30 @@ import { createUnsent, ScreenActive } from "./freshness";
 import { Tile } from "./frame";
 import { A, I, MenuItem, Pop } from "./kit";
 import { sessionOptions } from "./port/real";
+import { readStored, writeStored } from "./theme";
 import type { Route } from "./router";
 import { describeSprintMode, projectsOn, readyStep, sprintTitle } from "./selectors";
 import { InitialTaskTitle } from "./task-edit";
 import { TaskWorkspaceDock, TaskWorkspacePanel } from "./task-workspace";
+
+/** The route the owner last chose for new work, kept per machine in this browser or app; only an explicit choice is kept. */
+type LastRoute = { model: string; effort: string; auto?: NonNullable<TaskSettings["coordinator"]> };
+const lastRouteKey = (machine: string) => `cw.new.route.${machine}`;
+const isLastRoute = (v: unknown) => typeof v === "object" && v !== null && typeof (v as LastRoute).model === "string" && !!(v as LastRoute).model && typeof (v as LastRoute).effort === "string";
+export const lastRoute = (machine: string): LastRoute | undefined => readStored<LastRoute | null>(lastRouteKey(machine), null, isLastRoute) ?? undefined;
+export const rememberRoute = (machine: string, settings: TaskSettings) => {
+  if (!settings.model) return;
+  writeStored(lastRouteKey(machine), { model: settings.model, effort: settings.effort, ...(settings.coordinator ? { auto: settings.coordinator } : {}) });
+};
+const withoutAuto = (settings: TaskSettings, auto: LastRoute["auto"]): TaskSettings => {
+  const { coordinator: _drop, ...rest } = settings;
+  return auto ? { ...rest, coordinator: auto } : rest;
+};
+/** The route id of the first model in the profile's Coordinator models, when the profile lists any. */
+function profileCoordinator(machine: Machine, project?: string): string | undefined {
+  const first = routingFor(machine, project ?? "").coordinatorModels?.[0];
+  return first ? machine.config.catalogue[first.engine].models.find(m => m.id === first.model)?.routeId ?? first.model : undefined;
+}
 
 /** A branch-safe name, cut at a word so a long title never ends mid-word. */
 function slug(text: string) {
@@ -89,11 +109,17 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
   });
   createEffect(() => {
     const models = options().models.filter(m => !m.unavailable), values = machineDefaults(ws.machine()).settings;
+    const remembered = routePicked ? undefined : lastRoute(ws.machine().id);
+    const rememberedModel = remembered && models.find(m => m.id === remembered.model);
     setSettings(current => {
-      // Keep an explicit choice only while the selected project still offers it.
-      const preferred = routePicked ? current : values;
-      const model = models.find(m => m.id === preferred.model) ?? models[0];
-      return { ...preferred, model: model?.id ?? "", effort: resolveEffort(routePicked ? preferred.effort : "", machineEffort(ws.machine()), model?.efforts) };
+      // Start from the last route this machine's owner used, else the profile's configured coordinator. An explicit choice
+      // is kept only while the selected project still offers it.
+      const preferred: TaskSettings = routePicked ? current : rememberedModel
+        ? withoutAuto({ ...values, model: remembered!.model, effort: remembered!.effort }, remembered!.auto) : values;
+      // A model nobody configured is not the first one in the list (which may be the heaviest): the profile's first coordinator model comes before it.
+      const model = models.find(m => m.id === preferred.model) ?? models.find(m => m.id === profileCoordinator(ws.machine(), summary()?.project.id)) ?? models[0];
+      const explicit = routePicked || !!rememberedModel;
+      return { ...preferred, model: model?.id ?? "", effort: resolveEffort(explicit ? preferred.effort : "", machineEffort(ws.machine()), model?.efforts) };
     });
   });
   const blocked = () => !summary() ? "Add a project to this machine first" : summary()!.offline ? `${summary()!.machine.name} is offline`
@@ -163,6 +189,7 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
     if (empty() || blocked() || !s) return;
     const prepared = files.prepare(text());
     if (!prepared) return;
+    if (routePicked && ws.can(FEATURES.taskRoute)) rememberRoute(ws.machine().id, settings());
     setSaving(true);
     try {
     if (kind() === "sprint") {
@@ -222,17 +249,23 @@ export function NewPage(props: { route: Extract<Route, { name: "new" }> }) {
 
   // A colon is not valid in a Git ref, so it can name the detached checkout.
   const projectCheckoutValue = () => openBranch() || ":";
-  const workingBranch = () => chosenBranch() ?? projectCheckoutValue();
+  /** The first choice never reads blank: the open branch once known, a quiet placeholder while the branches are read. */
+  const projectFolderLabel = () => {
+    if (openBranch()) return `${openBranch()} (${branchCopy.projectFolder})`;
+    if (repositoryRead()?.status === "loaded") return branchCopy.detached;
+    if (summary()?.project.hasGit === true) return repositoryRead()?.status === "error" ? branchCopy.detached : branchCopy.loadingBranches;
+    return ws.t("taskWorkspaceProjectFolder");
+  };
   const WorkingBranch = (p: { panel?: boolean }) => <Show when={!noGit()} fallback={<div class="cap muted">{ws.t("worktreeNeedsGit")}</div>}>
     <div class="fld">
       <label class="fld"><span class="lab">{branchCopy.label}</span>
-        <select class="inp" aria-label={branchCopy.label} disabled={saving()} value={workingBranch()}
+        <select class="inp" aria-label={branchCopy.label} disabled={saving()}
           onChange={event => {
             const value = event.currentTarget.value;
             setChosenBranch(value === projectCheckoutValue() ? null : value);
           }}>
-          <option value={projectCheckoutValue()} selected={checkout() === "main"}>
-            {openBranch() ? `${openBranch()} (${branchCopy.projectFolder})` : repositoryRead()?.status === "loaded" || summary()?.project.hasGit === true ? branchCopy.detached : ws.t("taskWorkspaceProjectFolder")}
+          <option value={projectCheckoutValue()} selected={chosenBranch() === null}>
+            {projectFolderLabel()}
           </option>
           <For each={otherWorkingBranches()}>{name => <option value={name} selected={chosenBranch() === name} disabled={occupiedBranches().has(name) || !localBranches().includes(name)}>
             {name}{occupiedBranches().has(name) ? ` (${branchCopy.checkedOut})` : !localBranches().includes(name) ? ` (${branchCopy.unavailable})` : ""}

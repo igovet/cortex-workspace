@@ -204,7 +204,8 @@ describe("machine overview, read when a screen shows it", () => {
     await go(`/settings/machine/${LOCAL_MACHINE_ID}/overview`);
     await go(`/m/${LOCAL_MACHINE_ID}/archive`);
     expect(root.textContent).toContain("Kept for 12 days after archiving");
-    expect(ops(s).filter(op => op === "overview")).toHaveLength(1);
+    // The Archive page itself shares that read; its right panel (the machine details, as on Home and Inbox) takes one fresh read when it opens.
+    expect(ops(s).filter(op => op === "overview")).toHaveLength(2);
   });
 
   it("saves the background purge and attachment age together with the archive rules", async () => {

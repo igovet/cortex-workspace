@@ -279,3 +279,11 @@ it("keeps historical failures and informational evidence out of the current work
   dock.querySelector<HTMLButtonElement>(".work-dock-roster-open")!.click(); await settle();
   expect(dock.querySelector(".dock-worker-directory")).toBeTruthy();
 });
+
+it("reads waiting for you in the capsule when the lead worker has an open owner decision", async () => {
+  const state = world([worker({ id: "w", role: "qa-engineer", roleLabel: "QA engineer" })]);
+  state.sessions[0].decisions = [{ id: "d1", kind: "permission", from: "QA engineer", workerId: "w", at: 1, text: "Run a command", options: [{ label: "Allow once" }], answer: null, withdrawn: false } as never];
+  await mount(state);
+  expect(bar()?.getAttribute("data-tone")).toBe("waiting");
+  expect(bar()?.querySelector(".mc-status-what")?.textContent).toBe("waiting for you");
+});

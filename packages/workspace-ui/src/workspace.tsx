@@ -382,7 +382,7 @@ export function Workspace(props: WorkspaceProps) {
     return {
       router: tabRouter, machine, go, terminalAvailable,
       toggleTerminal() { if (terminalAvailable()) panels.toggleTerminal(); },
-      inspectable: () => !["task", "sprint", "archive", "settings"].includes(route().name),
+      inspectable: () => !["task", "sprint", "settings"].includes(route().name),
       selected: () => local().selected(),
       select(id) {
         local().select(id);

@@ -71,6 +71,10 @@ it("the worker row is one line that never wraps", () => {
   expect(rule(".attempt-caption")).toMatch(/height: 34px/);
   expect(rule(".attempt-caption .attempt-state")).toMatch(/min-width: 9ch[^}]*white-space: nowrap[^}]*text-overflow: ellipsis/);
   expect(rule(".attempt-doing")).toMatch(/height: 18px[^}]*white-space: nowrap/);
+  // The name never gives way before the route: it does not shrink, and the route shrinks faster than the state.
+  expect(rule(".attempt-worker-link, .attempt-name")).toMatch(/flex: 0 0 auto/);
+  const shrink = (selector: string) => Number(rule(selector).match(/flex: 0 (\d+)/)?.[1]);
+  expect(shrink(".attempt-route")).toBeGreaterThan(shrink(".attempt-caption .attempt-state"));
   expect(css).not.toMatch(/\.attempt-(caption|state|route)[^{]*\{[^}]*overflow-wrap: anywhere/);
 });
 

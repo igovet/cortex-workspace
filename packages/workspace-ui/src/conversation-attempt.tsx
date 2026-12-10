@@ -213,11 +213,14 @@ export function ConversationAttempt(props: AttemptProps & { team?: boolean; ente
     const start = props.row.at == null ? "" : clock(props.row.at);
     return elapsed || start;
   };
+  // A row that has said what it does keeps its line while it works, so it never jumps; one that has nothing to say takes no height.
+  const [hadDoing, setHadDoing] = createSignal(false);
+  createEffect(() => { if (props.team && doingNow(w())) setHadDoing(true); });
   const open = () => props.state.is(props.row.id);
   const toggle = () => props.state.toggle(props.row.id);
   return <ActivityDisclosure class={props.enter ? "conversation-attempt attempt-enter" : "conversation-attempt"} workerId={props.row.workerId} label={name() + " attempt"}
     name={name() + suffix()} to={w() || props.archived ? routes.workers(props.row.workerId) : undefined} route={route()} status={face().label} tone={face().tone}
-    time={timing()} open={open()} toggle={toggle} doing={props.team ? doingNow(w()) : undefined} reserveDoing={props.team && w()?.status === "working"}>
+    time={timing()} open={open()} toggle={toggle} doing={props.team ? doingNow(w()) : undefined} reserveDoing={props.team && w()?.status === "working" && (!!doingNow(w()) || hadDoing())}>
     <Show when={dispatchReason(props.row)}>{reason => <p class="attempt-empty">{reason()}</p>}</Show>
     <Show when={ws.store.readWorkerAttempt && (w()?.activityDeferred || props.archived && !w())} fallback={<Show when={w()} fallback={<p class="attempt-empty">{props.archived ? <A class="lnk" to={routes.workers(props.row.workerId)}>Open worker activity</A> : "This attempt’s details are unavailable in the current worker list."}</p>}>
       {worker => <AttemptEvidence w={worker()} state={props.state} scope={props.row.id} />}
