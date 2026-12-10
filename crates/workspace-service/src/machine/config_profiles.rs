@@ -878,13 +878,33 @@ fn action_with(
     ensure_ignore(&folder)?;
     let _lock = write::owner_lock(&folder)?;
     let mut before = reader::read_plain(&path, true)?;
+    let normalizing = matches!(verb, "create" | "save" | "activate");
+    let original = match parse(before.as_deref()) {
+        Ok(doc) => Some(doc),
+        // A stored legacy selector can make an otherwise valid document fail
+        // validation. Only try to repair it if deletion evidence is present.
+        Err(_) if normalizing && crate::machine::routing_cleanup::has_evidence(&folder) => None,
+        Err(error) => return Err(error),
+    };
     write::check(
         "routing_profiles",
         expected,
         &write::token(before.as_deref()),
     )?;
+    let n = if matches!(verb, "create" | "deactivate") {
+        ""
+    } else {
+        name(&p["name"])?
+    };
+    if !n.is_empty()
+        && original
+            .as_ref()
+            .is_some_and(|(doc, _)| !get(get(doc, "profiles"), n).is_object())
+    {
+        return Err(refuse("profile_not_found", "No profile has that name."));
+    }
     let mut items = snapshot(&folder);
-    let cleanup = if matches!(verb, "create" | "save" | "activate") {
+    let cleanup = if normalizing {
         for (s, item) in SECTIONS.iter().zip(&items) {
             if let Some(e) = &item.read_error {
                 return Err(refuse(&e.code, &e.message));
@@ -904,17 +924,14 @@ fn action_with(
     } else {
         None
     };
-    let (mut doc, parsed) = parse(before.as_deref())?;
-    let dv = value(&doc);
-    let n = if matches!(verb, "create" | "deactivate") {
-        ""
-    } else {
-        let n = name(&p["name"])?;
-        if dv["profiles"].get(n).is_none() {
-            return Err(refuse("profile_not_found", "No profile has that name."));
-        }
-        n
+    let (mut doc, parsed) = match original {
+        Some(doc) if cleanup.is_none() => doc,
+        _ => parse(before.as_deref())?,
     };
+    let dv = value(&doc);
+    if !n.is_empty() && dv["profiles"].get(n).is_none() {
+        return Err(refuse("profile_not_found", "No profile has that name."));
+    }
     let pending = dv["pending"]["profile"].as_str();
     match verb {
         "activate" => {

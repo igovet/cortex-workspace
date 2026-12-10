@@ -263,7 +263,50 @@ pub(super) async fn check(f: &Fixture) {
         }
         let (files, binding) = normalize(files, f, case, &c);
         let mut expected_files = case["after"].clone();
-        // The only intentional artifact change: validate the exact old Python
+        // These captures started with the enabled Codex model "exact" and then
+        // published a complete catalogue containing only "model-a" and "model-b".
+        // The new cleanup contract intentionally changes two files and adds one
+        // reply field in those cases. Keep comparing the rest of the capture.
+        let cleanup = if matches!(
+            case["name"].as_str(),
+            Some("cached-success" | "codex-pinned-cached")
+        ) {
+            let id = actual["result"]["modelCleanup"]["id"].as_str().unwrap();
+            assert!(regex::Regex::new(r"^\d+-\d+-\d+$").unwrap().is_match(id));
+            let notice = json!({"id":id,"models":[{"engine":"codex-acp","model":"exact",
+                "count":3,"active":true,"profiles":[]}]});
+            let routing_file = &mut expected_files["config/cortex/routing.json"];
+            let mut routing: Value =
+                serde_json::from_str(routing_file["content"].as_str().unwrap()).unwrap();
+            assert_eq!(routing["enabled"]["codex-acp"], json!(["exact"]));
+            assert_eq!(
+                routing["models"]["codex-acp"],
+                json!({"auto":["exact"],"tiers":{"exact":"standard"}})
+            );
+            routing["enabled"]["codex-acp"] = json!([]);
+            routing["models"]["codex-acp"] = json!({"auto":[],"tiers":{}});
+            routing_file["content"] = json!(format!(
+                "{}\n",
+                serde_json::to_string_pretty(&routing).unwrap()
+            ));
+
+            let registry = case["initial"]["config/cortex/connections.json"]["content"]
+                .as_str()
+                .unwrap()
+                .replace("@ROOT@/config", f.config().to_str().unwrap())
+                .replace("@ROOT@/state", f.credentials_state().to_str().unwrap())
+                .replace("@ROOT@", f.root.to_str().unwrap());
+            let revision = format!("sha256:{:x}", Sha256::digest(registry));
+            let content = format!(
+                r#"{{"disabled":{{}},"inventory":{{"codex-acp":["model-a","model-b"]}},"registry_revision":"{revision}","notice":{notice},"previous_notices":[]}}"#
+            );
+            expected_files["config/cortex/model-cleanup.json"] =
+                json!({"content":content,"mode":0o600});
+            Some(notice)
+        } else {
+            None
+        };
+        // Validate the exact old Python
         // source, then compare the complete new native artifact and original mode.
         let key = "state/cortex/connections/cn_000000000001/codex-home/codex-acp-runtime";
         if let Some(old) = expected_files[key]["content"].as_str() {
@@ -317,6 +360,9 @@ pub(super) async fn check(f: &Fixture) {
         }
         actual = actual.replace(f.root.to_str().unwrap(), "@ROOT@");
         let mut expected = case["reply"].clone();
+        if let Some(notice) = cleanup {
+            expected["result"]["modelCleanup"] = notice;
+        }
         // Native policy denials now apply to selector flags as well as dispatch.
         if let Some(routes) = expected
             .get_mut("result")

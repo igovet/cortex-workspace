@@ -98,6 +98,11 @@ impl PreparedUserRouting {
             params["tokens"] = json!({"routing":token(before.as_deref())});
         }
         let expected = expected(&params, "routing")?;
+        if let Err(error) = routing::validate_rules(&document) {
+            if !routing_cleanup::may_normalize_editor(&folder, before.as_deref(), &document) {
+                return Err(error);
+            }
+        }
         let lock = owner_lock(&folder)?;
         user_defaults::ignore(&folder)?;
         let current = reader::read_plain(&path, false)?;

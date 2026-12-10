@@ -759,6 +759,9 @@ async fn routing_cleanup_socket_persists_notices_and_reconciles_on_restart() {
 
     // Model references from an older writer must be reconciled before the
     // restarted service accepts settings or routes, with the original notice retained.
+    // The stopped fixture leaves its socket in place. Drop it so the fixture's
+    // readiness check waits for the new listener instead of finding the old inode.
+    fs::remove_file(f.socket()).unwrap();
     fs::write(&routing_path, &routing).unwrap();
     f.start().await;
     let read = f

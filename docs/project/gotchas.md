@@ -737,7 +737,8 @@ lists.
 ## WebKitGTK flashes the window black on NVIDIA under Wayland (2026-12-10)
 
 With the NVIDIA driver in a Wayland session, WebKitGTK's DMA-BUF renderer briefly paints the whole desktop window black
-while the page repaints often (typing in a draft). Its older display path keeps GPU compositing and does not flash, so the
-desktop window sets `WEBKIT_DISABLE_DMABUF_RENDERER=1` before GTK starts on exactly that pairing
-(`apps/cortex-workspace-desktop/src-tauri/src/webkit_env.rs`), and leaves an explicit setting of the variable as it is.
+while the page repaints often (typing in a draft). Turning the renderer off (`WEBKIT_DISABLE_DMABUF_RENDERER=1`) stops
+the flash but paints everything on the CPU, which made the pointer and every animation lag. By owner decision the window
+keeps GPU painting by default; `CORTEX_WEBKIT_NO_DMABUF=1` applies the CPU path on exactly that pairing
+(`apps/cortex-workspace-desktop/src-tauri/src/webkit_env.rs`), and an explicit setting of the WebKit variable is left as it is.
 
