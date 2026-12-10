@@ -16,7 +16,7 @@
 
 /* The bar: attach, voice and the model chip on the left, one primary button on the right. */
 .composer.mc.mc-chat .c-bar { --ctl-h: 32px; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; min-height: 32px; margin: 10px 0 0; padding: 0; font: 400 13px/1.3 var(--font); color: var(--fg-2); }
-.composer.mc.mc-chat .mc-tools { display: flex; align-items: center; gap: 2px; flex: none; margin-inline-start: -6px; }
+.composer.mc.mc-chat .mc-tools { display: flex; align-items: center; gap: 2px; flex: none; }
 .composer.mc.mc-chat .mc-tools .ib { position: relative; width: 32px; height: 32px; padding: 0; border-radius: 50%; color: var(--fg-3); }
 .composer.mc.mc-chat .mc-tools .ib:hover { color: var(--fg); }
 .composer.mc.mc-chat .c-bar .ib .i:not(.s12):not(.s14), .composer.mc.mc-chat .mc-tools .i { width: 18px; height: 18px; }

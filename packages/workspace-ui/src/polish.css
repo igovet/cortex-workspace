@@ -114,8 +114,8 @@ html:not([data-shell="phone"]) dialog.dlg { box-shadow: var(--elev-3); border-ra
    discrete `display` or `overlay` transitions and no view transitions: WebKitGTK implements these young features unevenly, and a crash in
    its compositor was seen on a screen change, so a menu or dialog leaves at once and arrives with a short decelerating fade and rise (150-200 ms). */
 @media (prefers-reduced-motion: no-preference) {
-  html:not([data-shell="phone"]) [popover]:popover-open { animation: ws-pop-in var(--motion-fast) var(--ease-out) backwards; }
-  html:not([data-shell="phone"]) [popover]:popover-open[style*="bottom:"] { animation-name: ws-pop-in-up; }
+  html:not([data-shell="phone"]) [popover]:not(.l-why-tip):popover-open { animation: ws-pop-in var(--motion-fast) var(--ease-out) backwards; }
+  html:not([data-shell="phone"]) [popover]:not(.l-why-tip):popover-open[style*="bottom:"] { animation-name: ws-pop-in-up; }
   html:not([data-shell="phone"]) dialog.dlg[open] { animation: ws-dlg-in var(--motion-base) var(--ease-out) backwards; }
   html:not([data-shell="phone"]) dialog.dlg[open]::backdrop { animation: ws-fade-in var(--motion-base) var(--ease-out) backwards; }
 }

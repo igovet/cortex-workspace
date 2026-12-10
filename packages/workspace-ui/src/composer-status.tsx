@@ -50,7 +50,7 @@ export function ComposerStatus(props: ComposerStatusProps) {
   const lead = () => <>
     <Show when={props.tone === "paused"} fallback={<span class="mc-status-dot" data-tone={props.tone} aria-hidden="true" />}><I n="pause" s={14} class="mc-status-pause" /></Show>
     {/* Remounted on a change of words, so the new ones fade in. */}
-    <Show when={`${props.who}\u0000${props.what}`} keyed>{_key => <span class="mc-status-words">
+    <Show when={`${props.who}\u0000${props.what}`} keyed>{_key => <span class="mc-status-words" data-tooltip-cut="">
       <span class="mc-status-who">{props.who}</span><span class="mc-status-sep" aria-hidden="true"> · </span><span class="mc-status-what">{props.what}</span>
     </span>}</Show>
     <Show when={props.time}><span class="mc-status-time tnum">{props.time}</span></Show>
