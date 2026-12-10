@@ -417,3 +417,45 @@ it("shows the recorded review requirement when Finish opens again and follows th
   expect(active()?.querySelector('[role="alert"]')).toBeNull();
   expect(button("Review changes and checks")).toBeUndefined();
 });
+
+const deleteDialog = () => {
+  const h = mount(true, "origin", [], undefined, false, { available: true, default: true });
+  const wt = h.state.repos[0].checkouts[1];
+  wt.taskId = "t"; wt.ahead = 2;
+  wt.files = [{ path: "a.ts", status: "M", add: 1, del: 0, hunks: [], stage: "unstaged" }];
+  return h;
+};
+const choose = (label: string) => { const r = [...active()!.querySelectorAll<HTMLInputElement>('input[type="radio"]')][label === "discard" ? 1 : 0]; r.checked = true; r.dispatchEvent(new Event("change", { bubbles: true })); };
+
+it("sends the owner's discard choice and shows a refusal inside the dialog", async () => {
+  const h = deleteDialog();
+  h.open({ kind: "delete", checkoutId: "p:wt:task" });
+  expect(button("Delete and discard 1 file, 2 commits")).toBeUndefined();
+  choose("discard");
+  await settle();
+  button("Delete and discard 1 file, 2 commits").click();
+  expect(h.script.commands.at(-1)?.payload).toMatchObject({ type: "delete_worktree", checkoutId: "p:wt:task", confirmed: true, discard: true });
+  h.script.receipt(false, undefined, "worktree_in_use", "sleep (process 7) is still running in this worktree.");
+  await settle();
+  expect(active()?.querySelector('[role="alert"]')?.textContent).toContain("still running in this worktree");
+  button("Delete and discard 1 file, 2 commits").click();
+  h.script.receipt(true);
+  await settle();
+  expect(active()).toBeNull();
+});
+
+it("offers no delete button for a live task or the main checkout, and says why", async () => {
+  const live = deleteDialog();
+  live.state.tasks[0].process = "live";
+  live.open({ kind: "delete", checkoutId: "p:wt:task" });
+  await settle();
+  expect(active()?.textContent).toContain("is still running in this worktree");
+  expect(button("Delete worktree")).toBeUndefined();
+  expect(button("Delete and discard 1 file, 2 commits")).toBeUndefined();
+  dispose?.(); dispose = undefined; document.body.innerHTML = "";
+  const main = deleteDialog();
+  main.open({ kind: "delete", checkoutId: "p:main" });
+  await settle();
+  expect(active()?.textContent).toContain("not a separate worktree");
+  expect(button("Delete worktree")).toBeUndefined();
+});

@@ -683,6 +683,24 @@ pub fn close_cleanup_retry_ready_on(
 }
 
 /// Called within the same owner action that persists close, before any Git.
+/// The owner's explicit, confirmed discard of a task's worktree (folder, uncommitted files, branch and
+/// unmerged commits). Appends one owner event naming what was thrown away to the bound runtime task.
+/// Returns false when no runtime task owns the checkout: an unattached worktree has no event stream.
+pub fn record_owner_discard(
+    store: &Store,
+    project: &str,
+    draft: &str,
+    facts: &Value,
+) -> CoreResult<bool> {
+    store.write(|db| {
+        let Some(task) = runtime(db, project, draft)? else {
+            return Ok(false);
+        };
+        crate::lifecycle::event_tx(db, &task, "OWNER_WORKTREE_DISCARDED", facts.clone())?;
+        Ok(true)
+    })
+}
+
 pub fn queue_close_tx(db: &Connection, project: &str, draft: &str) -> CoreResult<()> {
     queue_checkout_cleanup_tx(db, project, draft, false)
 }

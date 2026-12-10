@@ -389,9 +389,24 @@ function DeleteWorktree(props: { d: Of<"delete">; onClose: () => void }) {
   const work = () => worktreeWork(ws.store.state(), c());
   const [discard, setDiscard] = createSignal(false);
   const unmerged = () => work().files + work().commits > 0;
-  const blocked = () => { const t = work().task; return t && !(t.status === "done" && t.process === "stopped") ? `Close “${t.title}” before deleting its worktree.` : null; };
+  /** A reason the service would refuse for sure. The button is not offered then. */
+  const blocked = () => {
+    if (c().kind === "main") return "This is the project's own checkout, not a separate worktree. It cannot be deleted here.";
+    const t = work().task;
+    return t && t.process === "live" ? `“${t.title}” is still running in this worktree. Stop it first, then delete the worktree.` : null;
+  };
   const counts = () => `${work().files} file${work().files === 1 ? "" : "s"}, ${work().commits} commit${work().commits === 1 ? "" : "s"}`;
-  const go = () => { ws.ok({ type: "delete_worktree", checkoutId: c().id, confirmed: true, discard: discard(), now: ws.store.clock() }, () => { props.onClose(); }); };
+  const [busy, setBusy] = createSignal(false);
+  const [problem, setProblem] = createSignal<string | null>(null);
+  /** Only the owner's explicit choice to discard sends `discard`; the service refuses unsaved work otherwise. */
+  const go = () => {
+    if (busy()) return;
+    setBusy(true); setProblem(null);
+    void ws.store.dispatch({ type: "delete_worktree", checkoutId: c().id, confirmed: true, discard: discard(), now: ws.store.clock() })
+      .then(receipt => { if (receipt.ok) props.onClose(); else setProblem(receipt.message || "The worktree was not deleted."); })
+      .catch(error => setProblem(error instanceof Error && error.message ? error.message : "The worktree was not deleted."))
+      .finally(() => setBusy(false));
+  };
   return <Show when={found()}>
     <Head title="Delete this worktree?" close="Keep it" onClose={props.onClose} />
     <div class="dlg-b">
@@ -401,6 +416,7 @@ function DeleteWorktree(props: { d: Of<"delete">; onClose: () => void }) {
         <li><I n="file" s={14} /><span>{work().files} uncommitted file{work().files === 1 ? "" : "s"}.</span></li>
       </ul>
       <Show when={blocked()}>{why => <div class="note-box"><I n="alert" s={14} /><span>{why()}</span></div>}</Show>
+      <Show when={problem()}>{why => <div class="note-box" role="alert"><I n="alert" s={14} /><span>{why()}</span></div>}</Show>
       <Show when={unmerged() && !blocked()}><div class="ws-fields">
         <label class="rc"><input type="radio" name="wt-keep" checked={!discard()} onChange={() => setDiscard(false)} /><span><span class="t">Keep the work</span><span class="d">Nothing is deleted, and its task is not archived.</span></span></label>
         <label class="rc danger"><input type="radio" name="wt-keep" checked={discard()} onChange={() => setDiscard(true)} /><span><span class="t">Delete and discard {counts()}</span><span class="d">This cannot be undone.</span></span></label>
@@ -408,7 +424,7 @@ function DeleteWorktree(props: { d: Of<"delete">; onClose: () => void }) {
     </div>
     <ActionBar place="dialog">
       <button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Keep it</button>
-      <Show when={!blocked() && (!unmerged() || discard())}><button class={`btn ${unmerged() ? "btn-danger" : "btn-primary"} btn-lg`} {...ws.needs("delete_worktree")} onClick={go}>{unmerged() ? `Delete and discard ${counts()}` : "Delete worktree"}</button></Show>
+      <Show when={!blocked() && (!unmerged() || discard())}><button class={`btn ${unmerged() ? "btn-danger" : "btn-primary"} btn-lg`} aria-busy={busy() ? "true" : undefined} {...ws.needs("delete_worktree")} onClick={go}>{unmerged() ? `Delete and discard ${counts()}` : "Delete worktree"}</button></Show>
     </ActionBar>
   </Show>;
 }
