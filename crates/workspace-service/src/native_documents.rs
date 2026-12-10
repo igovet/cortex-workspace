@@ -1448,6 +1448,47 @@ mod required_read_tests {
                 &[],
             )
         };
+        // The read tools tell what remains before the submission, and a check_only
+        // call names the same refusal the real submission gives, recording nothing.
+        let progress = crate::native_required_progress::compute(&store, &whole, &whole_identity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(progress["required_reports"]["required"], 2, "{progress}");
+        assert_eq!(progress["required_reports"]["unread"], 1, "{progress}");
+        assert_eq!(
+            progress["required_reports"]["next"][0]["report_id"],
+            report.report_id
+        );
+        let mut reply = json!({"content":[{"type":"text","text":"{\"report_id\":\"x\"}"}],
+            "structuredContent":{"report_id":"x"},"isError":false});
+        crate::native_required_progress::attach(&mut reply, progress.clone());
+        assert_eq!(reply["structuredContent"]["required_progress"], progress);
+        let refusals = |store: &Store| -> i64 {
+            store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM runtime_events WHERE type='WORKER_RESULT_REFUSED'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        let before = refusals(&store);
+        let checked = crate::native_results::check_only(
+            &store,
+            &whole,
+            &whole_identity,
+            &whole_submission,
+            completion::EvidenceSnapshot::default(),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(checked["would_accept"], false, "{checked}");
+        assert_eq!(checked["code"], "required_reports_unread");
+        assert!(checked["missing"].to_string().contains(&report.report_id));
+        assert_eq!(refusals(&store), before);
         assert_eq!(
             submit_whole().unwrap_err().code(),
             "required_reports_unread"

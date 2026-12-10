@@ -5957,12 +5957,44 @@ impl GatewayCore for CorePolicy {
             if result.is_ok() && name == "steer_worker" {
                 self.guidance_changed.notify_waiters();
             }
-            if name == "result_submit" {
+            let finished = if name == "result_submit" {
                 result
             } else {
                 crate::native_tool_errors::finish(result)
+            };
+            // A read tells what required reading remains before result_submit.
+            if crate::native_required_progress::carries(name) {
+                if let Ok(reply) = &finished {
+                    if reply["isError"] != true {
+                        let mut reply = reply.clone();
+                        if let Some(progress) = self.required_progress(channel).await {
+                            crate::native_required_progress::attach(&mut reply, progress);
+                        }
+                        return Ok(reply);
+                    }
+                }
             }
+            finished
         })
+    }
+}
+impl CorePolicy {
+    /// The advisory `required_progress` of this attempt; `None` when it owes no required
+    /// reading or the counters cannot be computed (the read reply is then unchanged).
+    async fn required_progress(&self, expected: &Channel) -> Option<Value> {
+        let (c, expected) = (self.credential.clone(), expected.clone());
+        let computed = self
+            .executor
+            .publication(move |store| {
+                let i = store
+                    .read(|db| channels::authenticate(db, &c.channel_id, c.secret(), true))?;
+                if !same(&i, &expected) {
+                    return Ok(None);
+                }
+                crate::native_required_progress::compute(store, &c, &i)
+            })
+            .ok()?;
+        receive(computed).await.ok().flatten()
     }
 }
 impl CorePolicy {
@@ -7665,6 +7697,45 @@ impl CorePolicy {
                     })
                     .map(|(reference, _)| reference.clone())
                     .collect::<Vec<_>>();
+                // A check-only call answers with what the real submission would refuse
+                // and changes nothing: no record, no cleanup of uncited commands.
+                if arguments["check_only"] == true {
+                    let checked = self
+                        .executor
+                        .publication(move |store| {
+                            let i = store.read(|db| {
+                                channels::authenticate(db, &c.channel_id, c.secret(), true)
+                            })?;
+                            if !same(&i, &expected) {
+                                return Err(CoreError::Refused("channel_identity_changed"));
+                            }
+                            let tools = cortex_engine::schema::catalogue(
+                                &i.role,
+                                i.profile.as_deref(),
+                                i.stage.as_deref(),
+                            )
+                            .map_err(engine_error_to_core)?;
+                            let tool = tools
+                                .iter()
+                                .find(|t| t["name"] == name)
+                                .ok_or(CoreError::Refused("tool_refused"))?;
+                            cortex_engine::schema::validate(&tool["inputSchema"], &arguments)
+                                .map_err(|_| CoreError::Refused("invalid_arguments"))?;
+                            crate::native_results::check_only(
+                                store,
+                                &c,
+                                &i,
+                                &arguments,
+                                evidence,
+                                &superseded_commands,
+                                submitting_reviewer,
+                            )
+                        })
+                        .map_err(tool_error)?;
+                    let value = receive(checked).await.map_err(tool_error)?;
+                    return Ok(json!({"content":[{"type":"text","text":value.to_string()}],
+                        "structuredContent":value,"isError":false}));
+                }
                 let outcome = self
                     .executor
                     .publication(move |store| {

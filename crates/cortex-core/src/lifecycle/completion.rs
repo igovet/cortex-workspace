@@ -1850,6 +1850,52 @@ pub fn review_coverage_missing_tx(
         .collect())
 }
 
+/// The progress of a review's required changed-file reading, for the reply of every
+/// read tool: `{required_files, read, unread, next, more_unread}`. `unread` is what an
+/// approval submitted now would be refused for (`review_file_coverage_required`), so
+/// the reviewer sees what remains before it submits. `None` when the review has no
+/// packet or lists no required file.
+pub fn review_coverage_progress_tx(
+    db: &rusqlite::Connection,
+    task: &str,
+    assignment: &str,
+) -> CoreResult<Option<Value>> {
+    let Some(packet) = review_packet_of(db, task, assignment)? else {
+        return Ok(None);
+    };
+    let listed = packet["changed_files"]["files"]
+        .as_array()
+        .map(|files| {
+            files
+                .iter()
+                .take(super::reconciliation::REVIEW_PACKET_FILES)
+                .filter(|file| file["required"] != false)
+                .count()
+        })
+        .unwrap_or(0);
+    let missing = review_coverage_missing_tx(db, task, assignment, &json!({"verdict":"APPROVE"}))?;
+    let unread = missing.len();
+    let required = listed.max(unread);
+    if required == 0 {
+        return Ok(None);
+    }
+    const NEXT: usize = 5;
+    let next: Vec<String> = missing
+        .iter()
+        .take(NEXT)
+        .map(|m| match m["path"].as_str() {
+            Some(path) => format!("{path} ({})", m["reason"].as_str().unwrap_or("")),
+            None => format!(
+                "{} ({})",
+                m["kind"].as_str().unwrap_or("change"),
+                m["reason"].as_str().unwrap_or("")
+            ),
+        })
+        .collect();
+    Ok(Some(json!({"required_files":required,"read":required - unread,"unread":unread,
+        "next":next,"more_unread":unread.saturating_sub(NEXT)})))
+}
+
 fn settled_unread_for_review(
     db: &rusqlite::Connection,
     task: &str,
@@ -2415,6 +2461,47 @@ mod review_coverage_status_tests {
             status(Some(first_cursor)).unwrap_err().code(),
             "invalid_review_coverage_cursor"
         );
+    }
+
+    /// The read tools show a review how much of its required reading is done: the
+    /// counters are the missing items an approval would be refused for.
+    #[test]
+    fn review_progress_counts_required_files_read_and_names_the_next_unread() {
+        let db = coverage_db();
+        let sha = "a".repeat(64);
+        let files: Vec<Value> = (0..7)
+            .map(|n| json!({"path":format!("f{n}.rs"),"current_sha256":sha,"required":true}))
+            .chain([json!({"path":"context.rs","current_sha256":sha,"required":false})])
+            .collect();
+        let packet = json!({"read_scope_covers_change":true,"changed_files":{
+            "complete":true,"attribution_complete":true,"files":files}});
+        db.execute(
+            "INSERT INTO runtime_events(task_id,type,payload_json) VALUES('t','REVIEW_PACKET',?)",
+            [json!({"assignment_ref":"a","packet":packet}).to_string()],
+        )
+        .unwrap();
+        let progress = || review_coverage_progress_tx(&db, "t", "a").unwrap().unwrap();
+        let first = progress();
+        assert_eq!(first["required_files"], 7);
+        assert_eq!(first["read"], 0);
+        assert_eq!(first["unread"], 7);
+        assert_eq!(first["next"].as_array().unwrap().len(), 5);
+        assert_eq!(first["more_unread"], 2);
+        for n in 0..3 {
+            db.execute(
+                "INSERT INTO runtime_requests VALUES('t','native_file_read','channel',?,?)",
+                (
+                    format!("file-read:{}", crate::digest(format!("f{n}.rs").as_bytes())),
+                    json!({"sha256":sha,"complete":true}).to_string(),
+                ),
+            )
+            .unwrap();
+        }
+        let later = progress();
+        assert_eq!((later["read"].as_u64(), later["unread"].as_u64()), (Some(3), Some(4)));
+        assert!(later["next"][0].as_str().unwrap().starts_with("f3.rs"));
+        assert_eq!(later["more_unread"], 0);
+        assert!(review_coverage_progress_tx(&db, "t", "no-such-assignment").unwrap().is_none());
     }
 
     #[test]
