@@ -49,10 +49,15 @@ button.mc-status-lead:hover { color: var(--fg); }
 .mc-status-dot { transition: background-color var(--motion-base) var(--ease-out); }
 
 /* A narrow capsule gives up its elapsed time first, then the state words' lead. */
-@container mcs (max-width: 360px) { .mc-status-time { display: none; } }
-@container mcs (max-width: 280px) { .mc-status-who, .mc-status-sep { display: none; } }
+@container mcs (max-width: 440px) { .mc-status-time { display: none; } }
+@container mcs (max-width: 300px) { .mc-status-who, .mc-status-sep { display: none; } }
 
 /* Phone: the capsule keeps its look; touch targets grow by an invisible pad, not by the visuals. */
 html[data-shell="phone"] .mc-status { margin-bottom: 8px; }
 html[data-shell="phone"] .mc-status-lead::after,
 html[data-shell="phone"] .mc-status-counters > :is(.ws-plan-fab, .ws-team-all)::after { content: ""; position: absolute; inset: -12px -6px; }
+
+/* The pill never runs past its row: the words give way, the counters stay whole. */
+.mc-status-pill { overflow: hidden; }
+.mc-status-counters { flex: none; }
+html[data-shell="phone"] .mc-status { padding-inline: 4px; }

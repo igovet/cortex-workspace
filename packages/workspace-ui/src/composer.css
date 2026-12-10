@@ -59,3 +59,9 @@ html[data-shell="phone"] .composer.mc.mc-chat .c-route-combined > .sel::before {
 /* Settings popovers carry mode descriptions that state security consequences: they get a wider column and up to four lines, never a cut sentence. */
 .pop-wide { max-width: min(360px, calc(100vw - 16px)); }
 .pop-wide .mi .sub { -webkit-line-clamp: 4; line-clamp: 4; }
+
+/* The model chip is the part of the bar that gives way: its words end in an ellipsis, and the buttons on the right keep
+   their size and their place inside the card at any width. */
+.composer.mc.mc-chat .c-route-combined > .sel { overflow: hidden; }
+.composer.mc.mc-chat .c-route-combined .sel-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer.mc.mc-chat .c-bar > :not(.c-route) { flex-shrink: 0; }
