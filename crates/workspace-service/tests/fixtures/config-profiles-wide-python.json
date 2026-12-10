@@ -7344,64 +7344,6 @@
         }
       },
       "dirs": {}
-    },
-    {
-      "name": "bound-route-missing",
-      "initial": {
-        "routing-profiles.json": "{\n  \"format\": 2,\n  \"active\": null,\n  \"applied\": null,\n  \"pending\": null,\n  \"profiles\": {\n    \"a\": {\n      \"description\": \"Full Ω\",\n      \"created_at\": \"old\",\n      \"updated_at\": \"old\",\n      \"sections\": [\n        \"routing\",\n        \"user_defaults\",\n        \"mcp_servers\",\n        \"connections\"\n      ],\n      \"settings\": {\n        \"routing\": {\n          \"model_policy_version\": 2,\n          \"deny\": [\n            \"codex-acp/fixture\"\n          ]\n        },\n        \"user_defaults\": {\n          \"defaults\": {\n            \"route_id\": \"xr_0123456789ab\",\n            \"route_connection_id\": \"cn_0123456789ab\",\n            \"route_model\": \"fixture\"\n          },\n          \"ceiling\": {\n            \"allowed_connections\": null,\n            \"allowed_data_recipients\": null,\n            \"allowed_routes\": null,\n            \"fallback_policy\": {\n              \"allowed_failure_classes\": null,\n              \"allowed_target_routes\": null,\n              \"budget\": null,\n              \"data_recipient_consent\": false\n            },\n            \"limits\": {},\n            \"permission_level\": null,\n            \"spend_limit\": null,\n            \"spend_limit_enforceable\": false\n          }\n        },\n        \"mcp_servers\": {\n          \"sample\": {\n            \"enabled\": true,\n            \"allowed_tools\": [\n              \"read\"\n            ],\n            \"network\": false\n          }\n        },\n        \"connections\": {\n          \"cn_0123456789ab\": {\n            \"max_concurrent_sessions\": 2\n          },\n          \"cn_000000000000\": {\n            \"max_concurrent_sessions\": 3\n          }\n        }\n      }\n    }\n  }\n}\n",
-        "routing.json": "{\n  \"model_policy_version\": 2,\n  \"metadata\": {\n    \"z\": 1.5,\n    \"a\": \"Ω\"\n  }\n}\n",
-        "defaults.json": "{\n  \"metadata\": {\n    \"z\": 1,\n    \"a\": 2\n  },\n  \"defaults\": {\n    \"language\": \"en\",\n    \"custom\": \"keep\"\n  }\n}\n",
-        "mcp-servers.json": "{\n  \"metadata\": \"keep\",\n  \"servers\": {\n    \"sample\": {\n      \"command\": \"never-run\",\n      \"args\": [\n        \"--offline\"\n      ],\n      \"env\": {\n        \"SYNTHETIC\": \"not-a-key\"\n      },\n      \"allowed_tools\": [\n        \"old\"\n      ],\n      \"enabled\": false,\n      \"custom\": \"keep\"\n    },\n    \"extra\": {\n      \"command\": \"never-run\",\n      \"allowed_tools\": [\n        \"read\"\n      ],\n      \"env\": {\n        \"SYNTHETIC\": \"also-not-a-key\"\n      }\n    }\n  }\n}\n",
-        "connections.json": "{\"schema_version\": 1, \"connections\": {}, \"override_history\": {}}\n"
-      },
-      "params": {
-        "action": "profile",
-        "verb": "activate",
-        "name": "a",
-        "expected_revision": "sha256:7397f2fbae2596bd1b126e2b6f684c5ddd0b1c0d161bb519fa267a973da77f82",
-        "expected_revisions": {
-          "routing": "sha256:c5683d422ab290b18e64017a9919120554b0efc77ff7f7f3e1962af964bfd7aa",
-          "user_defaults": "sha256:1268bc3fe8ecdc6f554fd3e98baece9ddc0ed045318813854d0a39487646915d",
-          "mcp_servers": "sha256:36e05839db64acdbad14ef5ab34600cb87a1ec4588fb5a4429cddb14d9b63c0c",
-          "connections": "sha256:1e89227585b89d0d1595f0480519c140a7fae261f987791d52560744d12f311a"
-        }
-      },
-      "reply": {
-        "ok": false,
-        "code": "profile_reference_missing",
-        "message": "The profile's default route names a connection that is not registered here; nothing was written."
-      },
-      "files": {
-        "connections.lock": {
-          "content": "",
-          "mode": 384
-        },
-        ".gitignore": {
-          "content": "*\n",
-          "mode": 384
-        },
-        "connections.json": {
-          "content": "{\"schema_version\": 1, \"connections\": {}, \"override_history\": {}}\n",
-          "mode": 384
-        },
-        "mcp-servers.json": {
-          "content": "{\n  \"metadata\": \"keep\",\n  \"servers\": {\n    \"sample\": {\n      \"command\": \"never-run\",\n      \"args\": [\n        \"--offline\"\n      ],\n      \"env\": {\n        \"SYNTHETIC\": \"not-a-key\"\n      },\n      \"allowed_tools\": [\n        \"old\"\n      ],\n      \"enabled\": false,\n      \"custom\": \"keep\"\n    },\n    \"extra\": {\n      \"command\": \"never-run\",\n      \"allowed_tools\": [\n        \"read\"\n      ],\n      \"env\": {\n        \"SYNTHETIC\": \"also-not-a-key\"\n      }\n    }\n  }\n}\n",
-          "mode": 384
-        },
-        "defaults.json": {
-          "content": "{\n  \"metadata\": {\n    \"z\": 1,\n    \"a\": 2\n  },\n  \"defaults\": {\n    \"language\": \"en\",\n    \"custom\": \"keep\"\n  }\n}\n",
-          "mode": 384
-        },
-        "routing.json": {
-          "content": "{\n  \"model_policy_version\": 2,\n  \"metadata\": {\n    \"z\": 1.5,\n    \"a\": \"Ω\"\n  }\n}\n",
-          "mode": 384
-        },
-        "routing-profiles.json": {
-          "content": "{\n  \"format\": 2,\n  \"active\": null,\n  \"applied\": null,\n  \"pending\": null,\n  \"profiles\": {\n    \"a\": {\n      \"description\": \"Full Ω\",\n      \"created_at\": \"old\",\n      \"updated_at\": \"old\",\n      \"sections\": [\n        \"routing\",\n        \"user_defaults\",\n        \"mcp_servers\",\n        \"connections\"\n      ],\n      \"settings\": {\n        \"routing\": {\n          \"model_policy_version\": 2,\n          \"deny\": [\n            \"codex-acp/fixture\"\n          ]\n        },\n        \"user_defaults\": {\n          \"defaults\": {\n            \"route_id\": \"xr_0123456789ab\",\n            \"route_connection_id\": \"cn_0123456789ab\",\n            \"route_model\": \"fixture\"\n          },\n          \"ceiling\": {\n            \"allowed_connections\": null,\n            \"allowed_data_recipients\": null,\n            \"allowed_routes\": null,\n            \"fallback_policy\": {\n              \"allowed_failure_classes\": null,\n              \"allowed_target_routes\": null,\n              \"budget\": null,\n              \"data_recipient_consent\": false\n            },\n            \"limits\": {},\n            \"permission_level\": null,\n            \"spend_limit\": null,\n            \"spend_limit_enforceable\": false\n          }\n        },\n        \"mcp_servers\": {\n          \"sample\": {\n            \"enabled\": true,\n            \"allowed_tools\": [\n              \"read\"\n            ],\n            \"network\": false\n          }\n        },\n        \"connections\": {\n          \"cn_0123456789ab\": {\n            \"max_concurrent_sessions\": 2\n          },\n          \"cn_000000000000\": {\n            \"max_concurrent_sessions\": 3\n          }\n        }\n      }\n    }\n  }\n}\n",
-          "mode": 384
-        }
-      },
-      "dirs": {}
     }
   ]
 }

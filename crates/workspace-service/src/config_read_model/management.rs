@@ -212,7 +212,12 @@ fn snapshot(reader: &ConfigurationReader, routing: Option<&[u8]>) -> Vec<Snapsho
         })
         .collect()
 }
-fn compare(section: &str, saved: &Value, current: &Value) -> (Vec<String>, Vec<String>) {
+fn compare(
+    section: &str,
+    saved: &Value,
+    current: &Value,
+    connections: &Value,
+) -> (Vec<String>, Vec<String>) {
     let mut keys = vec![];
     let mut notes = vec![];
     match section {
@@ -230,6 +235,18 @@ fn compare(section: &str, saved: &Value, current: &Value) -> (Vec<String>, Vec<S
                 ("parameters", &["parameters"][..]),
                 ("language", &["language"][..]),
             ] {
+                // A route naming a connection this machine lacks is skipped, not a difference.
+                if group == "route" {
+                    if let (Some(id), Some(known)) = (
+                        saved["defaults"]["route_connection_id"].as_str(),
+                        connections.as_object(),
+                    ) {
+                        if !known.contains_key(id) {
+                            notes.push(format!("route_connection_missing:{id}"));
+                            continue;
+                        }
+                    }
+                }
                 if members
                     .iter()
                     .any(|k| saved["defaults"][*k] != current["defaults"][*k])
@@ -258,6 +275,14 @@ fn compare(section: &str, saved: &Value, current: &Value) -> (Vec<String>, Vec<S
                 .chain(current.as_object().unwrap().keys())
                 .collect();
             for name in names {
+                // A server the profile names but this machine lacks is skipped, not a difference.
+                if section == "mcp_servers"
+                    && saved.get(name).is_some()
+                    && current.get(name).is_none()
+                {
+                    notes.push(format!("mcp_server_missing:{name}"));
+                    continue;
+                }
                 if saved[name] != current[name]
                     && (section != "mcp_servers"
                         || saved.get(name).is_some()
@@ -459,6 +484,11 @@ pub(crate) fn profile_view(
             problems.push(json!({"section":section,"code":e["code"],"message":e["message"]}));
         }
     }
+    let connections = current
+        .get(3)
+        .and_then(|i| i.capture.as_ref().ok())
+        .cloned()
+        .unwrap_or(Value::Null);
     let mut modified = vec![];
     let mut differences = vec![];
     let mut notes = vec![];
@@ -470,8 +500,12 @@ pub(crate) fn profile_view(
             match &current[i].capture {
                 Err(_) => unavailable = true,
                 Ok(c) => {
-                    let (keys, n) =
-                        compare(section, &doc["profiles"][active]["settings"][section], c);
+                    let (keys, n) = compare(
+                        section,
+                        &doc["profiles"][active]["settings"][section],
+                        c,
+                        &connections,
+                    );
                     notes.extend(n);
                     if !keys.is_empty() {
                         modified.push(section);
@@ -500,10 +534,11 @@ pub(crate) fn profile_view(
         if entry["sections"].as_array().unwrap().iter().all(|section| {
             let s = section.as_str().unwrap();
             let i = SECTIONS.iter().position(|k| *k == s).unwrap();
-            current[i]
-                .capture
-                .as_ref()
-                .is_ok_and(|c| compare(s, &entry["settings"][s], c).0.is_empty())
+            current[i].capture.as_ref().is_ok_and(|c| {
+                compare(s, &entry["settings"][s], c, &connections)
+                    .0
+                    .is_empty()
+            })
         }) {
             matches.push(name);
         }

@@ -8,9 +8,14 @@ const liveWorkspace = new Set(["tasks.edit","tasks.start","decisions.answer","ex
 const liveDirect = new Set(["executions.prompt","executions.control","executions.cancel"]);
 const liveMachineActions = new Set(["product.task","product.sprint","settings.assistant","product.message","product.comment"]);
 
+// Paid live mode only. `config.action` kinds the Settings UI sends to switch, save and apply profiles and presets. Connection edits,
+// engine installs, OpenCode onboarding and anything that handles a token or an allow-list stay refused.
+const liveConfigActions = new Set(["profile","project_profile","apply_default_preset","apply_preset_differences","dismiss_preset_review","reset_default_preset","refresh"]);
+
 export function createPolicy(live) {
   function allowed(op, message) {
     if (live && op === "machine.call" && liveMachineActions.has(message?.op)) return true;
+    if (live && op === "machine.call" && message?.op === "config.action" && liveConfigActions.has(message?.params?.action)) return true;
     if (live && liveDirect.has(op)) return true;
     if (live && op === message?.operation && liveWorkspace.has(op)) return true;
     if (op === "machine.call") return machineReads.has(message?.op) || (message?.op === "product.task" && ["edit","result_text"].includes(message?.params?.action)) || (message?.op === "product.attachment" && ["upload","read"].includes(message?.params?.action)) || (message?.op === "project.paste_file" && ["stage","save","cancel"].includes(message?.params?.action));

@@ -449,7 +449,13 @@ project routing/ceilings, MCP `command`/`args`/`env` installation definitions,
 and connection credentials. Saves are explicit: save to the selected profile
 or create a new one; ordinary settings writes do not automatically update a
 profile. Activation materializes the snapshot into the existing user backing
-files, with journaled recovery. States are `none`, `in_sync`, `modified`,
+files, with journaled recovery. Activation always succeeds on a machine that
+lacks something the profile names: an MCP server that is not configured, or a
+default route naming a connection that is not registered, is skipped for this
+machine with a quiet notice (`mcp_server_missing:<name>`,
+`route_connection_missing:<id>`) while the stored profile keeps the reference
+for a machine that has it, and a skipped reference never counts as a
+modification. States are `none`, `in_sync`, `modified`,
 `interrupted` and `unavailable`; modified activation requires an explicit
 discard choice or saving first. Format-1 routing-only profiles migrate on
 first mutation with a private verified backup and remain partial until saved

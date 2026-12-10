@@ -138,6 +138,16 @@ export function AutoConfigPanel(props: AutoConfigProps) {
       for (const e of read?.entries ?? []) if (e.state === "running") follow(e.id);
     });
   }));
+  // A profile the assistant saved is stored: the save-as row starts over instead of keeping a name that now exists.
+  createEffect(() => {
+    if (!asNew()) return;
+    const name = profile().trim();
+    if ((chat()?.revisions ?? []).some(r => !r.undone && r.profile?.kind === "created" && r.profile.name === name)) { setAsNew(false); setProfile(""); }
+  });
+  // The run ends as its result lands: a new applied change reads the entry again now, not at the next poll, so the status goes idle at once.
+  createEffect(on(() => chat()?.revisions.length ?? 0, () => {
+    for (const e of entries()) if (e.state === "running") void props.port.poll(e.id).then(read => { if (alive && read) setChat(read.chat); }).catch(() => undefined);
+  }, { defer: true }));
   const onResize = () => setView(viewport());
   createEffect(() => {
     if (!isOpen()) return;

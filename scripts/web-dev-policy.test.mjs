@@ -32,3 +32,14 @@ test("dangerous or unknown operations stay refused in live mode", () => {
   assert.equal(live.allowed("decisions.answer", wire("tasks.start")), false);
   assert.equal(live.method("service.stop"), "workspace");
 });
+test("live mode allows the profile and preset config actions the Settings UI sends, never secrets, connections or installs", () => {
+  for (const action of ["profile", "project_profile", "apply_default_preset", "apply_preset_differences", "reset_default_preset", "refresh"]) {
+    assert.equal(live.allowed("machine.call", { op: "config.action", params: { action } }), true, action);
+    assert.equal(idle.allowed("machine.call", { op: "config.action", params: { action } }), false, action);
+  }
+  for (const action of ["token", "allow", "connection_update", "install_engine", "onboard_opencode", "materialize", undefined]) {
+    assert.equal(live.allowed("machine.call", { op: "config.action", params: { action } }), false, String(action));
+  }
+  assert.equal(live.allowed("machine.call", { op: "config.save", params: {} }), false);
+  assert.equal(live.allowed("machine.call", { op: "settings.assistant", params: {} }), true);
+});

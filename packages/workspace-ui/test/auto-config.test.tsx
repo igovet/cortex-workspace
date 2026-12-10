@@ -40,10 +40,10 @@ function fake(initial: AssistantChat = empty()) {
 let dispose: (() => void) | undefined;
 afterEach(() => { dispose?.(); dispose = undefined; document.body.innerHTML = ""; vi.useRealTimers(); });
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
-function mount(port: SettingsAssistantPort, opts: { off?: string; place?: Partial<SideChatPlace>; models?: AutoModelGroup[]; phone?: boolean } = {}) {
+function mount(port: SettingsAssistantPort, opts: { off?: string; place?: Partial<SideChatPlace>; models?: AutoModelGroup[]; phone?: boolean; names?: () => string[] } = {}) {
   const [place, setPlace] = createSignal<SideChatPlace>({ ...SIDE_CHAT_PLACE, open: true, ...opts.place });
   const holder = document.body.appendChild(document.createElement("div"));
-  dispose = render(() => <AutoConfigPanel port={port} place={place} setPlace={setPlace} off={() => opts.off} viewport={() => ({ w: 1200, h: 800 })} profileNames={() => ["fast"]} phone={opts.phone} models={opts.models ? () => opts.models! : undefined} />, holder);
+  dispose = render(() => <AutoConfigPanel port={port} place={place} setPlace={setPlace} off={() => opts.off} viewport={() => ({ w: 1200, h: 800 })} profileNames={opts.names ?? (() => ["fast"])} phone={opts.phone} models={opts.models ? () => opts.models! : undefined} />, holder);
   return { place };
 }
 const text = () => document.body.textContent ?? "";
@@ -245,5 +245,42 @@ describe("Applied changes across refreshes", () => {
     const after = diffs();
     expect(after).toHaveLength(2);
     expect(after.map(d => d.open)).toEqual([false, true]);
+  });
+});
+
+describe("Auto configuration: after a run ends", () => {
+  const running = (): AssistantEntry => ({ id: "e1", question: "Balance", at: 1, state: "running" });
+  it("starts the save-as row over once the new profile is saved", async () => {
+    const [names, setNames] = createSignal<string[]>(["fast"]);
+    const saved = revision({ profile: { kind: "created", name: "light-trio" } });
+    const chat: AssistantChat = { ...empty(), strategy: "balanced", entries: [done("e1", "Balance")], revisions: [saved] };
+    const { port } = fake(empty());
+    port.start = async () => { setNames(["fast", "light-trio"]); return { ok: true, entry: chat.entries[0]!, chat }; };
+    mount(port, { names });
+    await tick();
+    document.querySelector<HTMLInputElement>(".autocfg-target input[type='checkbox']")!.click();
+    await tick();
+    const name = document.querySelector<HTMLInputElement>("input[aria-label='New profile name']")!;
+    name.value = "light-trio"; name.dispatchEvent(new Event("input", { bubbles: true }));
+    await tick();
+    document.querySelectorAll<HTMLButtonElement>(".autocfg-goal")[1]!.click();
+    await tick(); await tick();
+    expect(text()).toContain("Saved as the new profile light-trio.");
+    expect(document.querySelector("input[aria-label='New profile name']")).toBeNull();
+    expect(text()).not.toContain("A profile with that name exists");
+  });
+  it("shows idle as soon as the result lands, without waiting for the next poll", async () => {
+    const saved = revision({ profile: { kind: "created", name: "light-trio" } });
+    const live: AssistantChat = { ...empty(), strategy: "balanced", entries: [running()], revisions: [saved] };
+    const finished: AssistantChat = { ...live, entries: [done("e1", "Balance")] };
+    const { port } = fake(empty());
+    port.start = async () => ({ ok: true, entry: running(), chat: live });
+    port.poll = async () => ({ entry: finished.entries[0]!, chat: finished });
+    mount(port);
+    await tick();
+    document.querySelectorAll<HTMLButtonElement>(".autocfg-goal")[1]!.click();
+    await tick(); await tick();
+    expect(document.querySelector(".sidechat-wait")).toBeNull();
+    expect(text()).toContain("Configured.");
   });
 });

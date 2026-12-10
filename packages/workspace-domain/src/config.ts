@@ -199,6 +199,9 @@ export function matchesProfile(c: MachineConfig, p: Profile, sessions: Record<st
   const now = capture(c.surfaces, sessions);
   return PROFILE_SECTIONS.every(s => p.sections[s] === undefined || same(p.sections[s], now[s]));
 }
+/** The MCP servers a profile names that this machine does not have. Activation skips them and the stored profile keeps them for a machine that does. */
+export const skippedMcp = (c: MachineConfig, p: Profile) => (p.sections.mcp ?? []).map(x => x.name).filter(n => !c.surfaces.mcp_servers.some(s => s.name === n));
+export const skippedNotice = (names: string[]) => names.length === 0 ? "" : `${names.length} MCP server${names.length === 1 ? "" : "s"} in this profile ${names.length === 1 ? "is" : "are"} not configured here and ${names.length === 1 ? "is" : "are"} skipped.`;
 export const missingSections = (p: Profile) => PROFILE_SECTIONS.filter(s => p.sections[s] === undefined);
 
 export type ConfigIssue = { id: string; text: string; page: "defaults" | "models" | "tools" | "profiles" | "files"; server?: string };
