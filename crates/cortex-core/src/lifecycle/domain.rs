@@ -378,8 +378,9 @@ pub fn stop_headline(blocker: &str, ru: bool) -> String {
         )
     }
 }
-/// The runtime stop question's options, in the task's language. Answers are matched against
-/// both languages (see `waits::answer_tx`).
+/// The runtime stop question's fixed option labels: always English, whatever the task
+/// language. `STOP_OPTIONS_RU` is the legacy wording of questions already open in older
+/// stores; answers are matched against both (see `waits::answer_tx`).
 pub const STOP_OPTIONS_EN: [&str; 2] = [
     "Continue: let the coordinator decide how to proceed",
     "Finish: close the task as is, without certifying unfinished work",
@@ -520,7 +521,7 @@ pub(crate) fn legacy_stop_question_tx(
     db.execute("UPDATE pending_questions SET status='superseded',answered_at=? WHERE task_id=? AND status='open'",
         (crate::now(),task))?;
     let id = format!("pq_{}", uuid::Uuid::new_v4().simple());
-    let options = json!(if ru { STOP_OPTIONS_RU } else { STOP_OPTIONS_EN });
+    let options = json!(STOP_OPTIONS_EN);
     db.execute(
         "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
         VALUES (?,?,?,?,?,'open',?)",

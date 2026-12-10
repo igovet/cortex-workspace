@@ -702,11 +702,7 @@ pub fn explain_tx(db: &Transaction<'_>, task: &str, blocker: &str, ru: bool) -> 
             )
         }
     };
-    let options = if ru {
-        domain::STOP_OPTIONS_RU
-    } else {
-        domain::STOP_OPTIONS_EN
-    };
+    let options = domain::STOP_OPTIONS_EN;
     let answers = vec![
         Answer {
             label: options[0],
