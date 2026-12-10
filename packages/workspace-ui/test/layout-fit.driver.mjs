@@ -183,7 +183,7 @@ SCREENS.push(["sprint-planning-task", "world=conversation&planningSprint=1&route
 const UNKNOWN_AT = review_at("unk") + "&dark=1";
 const UNKNOWN_READY = "document.querySelector('.l-task .l-strip .l-strip-a button') && document.querySelector('.composer textarea:disabled')";
 SCREENS.push(["task-unknown-state", UNKNOWN_AT, UNKNOWN_READY, FULL]);
-const OPEN_STEPS = "for(const b of document.querySelectorAll('button.fold[aria-expanded=false]'))b.click();for(const b of document.querySelectorAll('button.step-row[aria-expanded=false]'))b.click()";
+const OPEN_STEPS = "for(const b of document.querySelectorAll('button.attempt-toggle[aria-expanded=false]'))b.click();for(const b of document.querySelectorAll('button.fold[aria-expanded=false]'))b.click();for(const b of document.querySelectorAll('button.step-row[aria-expanded=false]'))b.click()";
 const TITLE_BAND = PAGES.map(([name, query, ready]) => [name, query + "&chrome=1", ready]);
 
 // Screens not moved to the primitives yet: name, route, ready, the bars that must keep their height. The row and reason rules apply.
@@ -843,19 +843,24 @@ return {problems,names,card:[r.left,r.top,r.right,r.bottom],text:card.innerText}
   // Each opened output box: wider content than its box, which scrolls sideways when moved, takes keyboard focus, keeps a name, and
   // stays inside its column, which itself never scrolls sideways; nor does the page.
   const OUTPUT_BOX = probe("layout-fit.OUTPUT_BOX.js");
+  const OUTPUT_COLUMN = probe("layout-fit.OUTPUT_COLUMN.js");
   async function output_gate(results, failures, narrow = sizes => sizes) {
     for (const [name, query, ready] of OUTPUT_SCREENS) {
       for (const [width, height] of narrow(FULL)) {
         const key = `${name}-scroll-${width}x${height}`;
         await open_page(query, width, height, ready);
         await js(OPEN_STEPS + ";return 1");
-        await wait("document.querySelector('.ws-out')");
+        await wait("document.querySelector('.ws-out') && document.querySelector('.ws-out.diff')");
         await sleep(.3);
         results[key] = await js(OUTPUT_BOX);
         failures[key] = results[key].problems;
         // The capture shows the first box moved sideways, so the end of its long lines is on screen.
         await js("const b=document.querySelector('.ws-out');b.scrollIntoView({block:'nearest'});b.scrollLeft=b.scrollWidth;return 1");
         await capture(key);
+        // The opened edit's long diff line and path: only the diff box scrolls sideways, never the conversation, panel or window.
+        const column = `${name}-column-${width}x${height}`;
+        results[column] = await js(OUTPUT_COLUMN);
+        failures[column] = results[column].problems;
       }
     }
   }

@@ -7,7 +7,7 @@ import { createRealPort } from "../src/port/real";
 import type { TerminalPort } from "../src/terminal-client";
 import { capabilitiesWire, projection, scriptedPort, scriptedTransport, snapshot, wireTask } from "./support";
 import { Primitives } from "./layout-fit-primitives";
-import { reviewWorld } from "./layout-fit-review";
+import { reviewWorld, HISTORICAL_DIFF } from "./layout-fit-review";
 import { conversationWorld } from "./conversation-world";
 import { sprintAnswerOrder } from "./sprint-answer-order";
 import { pagesWorld, settingsWorld } from "./pages-world";
@@ -175,6 +175,8 @@ const s = scriptedTransport({
 if (query.get("world") === "review") {
   // Results, Changes, Ready to merge and their dialogs, from one projection: what the real port would hand the screens.
   const port = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  // An edit recorded without inline lines reads its changed lines from here, as the real port does (the historical diff wrapper).
+  port.port.readEditDiff = async () => ({ kind: "patch", lines: HISTORICAL_DIFF, nextOffset: null, partial: false });
   const command = port.port.command;
   port.port.command = envelope => {
     const reply = command(envelope);

@@ -878,8 +878,8 @@ input.chk { margin-top: 1px; }
 .ev-dh { padding: 6px 10px 0; font-size: var(--t-cap); color: var(--fg-3); }
 
 .ev-detail .args { max-height: 280px; overflow: auto; }
-.ws-step-detail { display: grid; gap: 8px; min-width: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--r-ctl); overflow-wrap: anywhere; }
-.ws-step-detail > section { min-width: 0; }
+.ws-step-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--r-ctl); overflow-wrap: anywhere; }
+.ws-step-detail > section, .ws-step-detail > .ws-history-edit { min-width: 0; }
 .ws-step-detail > section .ev-dh { padding: 0 0 4px; color: var(--fg-2); }
 .ws-step-detail > section .ws-step-acts { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 8px; }
 .ws-step-detail > section .ws-copy-btn { opacity: 1; margin: 0; color: var(--fg-2); }
@@ -891,8 +891,9 @@ input.chk { margin-top: 1px; }
 /* Recorded output keeps its lines as written: a long line scrolls sideways inside its own box, which never grows past its column.
    The box is a named tab stop, so the arrow keys scroll it too; its focus line is drawn inside, where no parent cuts it. */
 .step-sub .ws-out { display: block; min-width: 0; max-width: 100%; max-height: 280px; overflow-x: auto; overflow-y: auto; white-space: pre; overflow-wrap: normal; word-break: normal; overscroll-behavior-x: contain; }
-.step-sub .ws-out.diff { display: grid; grid-template-columns: minmax(100%, max-content); align-content: start; max-height: 320px; }
-.step-sub .ws-out.diff > div { overflow: visible; text-overflow: clip; }
+.step-sub .ws-out.diff { max-height: 320px; }
+/* Each line is as wide as the longest and at least the box, so a changed line's colour spans the whole scroll width. */
+.step-sub .ws-out.diff > div { width: max-content; min-width: 100%; overflow: visible; text-overflow: clip; }
 .ws-out:focus-visible { outline-offset: -1px; }
 .ws-working { display: flex; align-items: center; gap: 8px; min-height: 24px; margin: 12px 0; color: var(--fg-2); font-size: var(--t-sec); }
 /* A worker's long goal shows its first four lines, so its activity keeps the page; opened, it scrolls inside a bounded box. */
@@ -1136,7 +1137,7 @@ button.step-row:hover { background: var(--bg-hover); color: var(--fg); }
 .step-t { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 button.step-t { text-align: left; font: inherit; }
 .step-r { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 8px; font-size: var(--t-cap); }
-.step-sub { display: grid; gap: 6px; padding: 2px 6px 8px 28px; min-width: 0; }
+.step-sub { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 2px 6px 8px 28px; min-width: 0; }
 .ws-step-acts { display: flex; justify-content: flex-end; }
 /* Reverse flex changes the scroll origin as streamed content grows in WebKitGTK. */
 .timeline, .stream { display: block; overflow-anchor: none; }
@@ -1697,9 +1698,9 @@ button.step-t { text-align: left; font: inherit; }
 .conversation-actions > .owner-in-task { padding: 0; }
 
 .ws-object-id { display: inline-flex; flex: none; }
-.ws-object-id [aria-live] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 /* In a menu the wrapper adds no box: the item spans the menu and highlights like every other item. */
 .ws-object-id-menu { display: contents; }
+.ws-object-id [aria-live] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .ws-object-id-manual { position: fixed; top: 54px; left: 50%; transform: translateX(-50%); z-index: 45; width: min(340px, calc(100vw - 32px)); padding: 12px; display: grid; gap: 8px; border: 1px solid var(--line); border-radius: var(--r-menu); background: var(--bg-raised); color: var(--fg); }
 .ws-revision-request { padding: 10px 12px; }
 .ws-revision-request summary { cursor: pointer; }

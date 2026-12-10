@@ -206,18 +206,26 @@ export function reviewWorld(): WorkspaceState {
   // A working task whose steps recorded grep output far wider than any column, as the owner saw it clipped on the right.
   s.tasks.push(task("out", "nogit", { status: "working", process: "live" }));
   s.workers = [outputWorker()];
-  s.sessions.push({ ...emptySession("out"), timeline: [{ id: "history:out:1", kind: "fold", text: "Worked 49s, ran 1 command", steps: [STEP_PREFIX + JSON.stringify({ callId: "c1", title: "Bash", kind: "execute", command: GREP, status: "completed", output: GREP_OUTPUT })] }] });
+  s.sessions.push({ ...emptySession("out"), timeline: [{ id: "out-said", kind: "said", text: CODE_REPLY }, { id: "out-reply", kind: "cortex", text: CODE_REPLY }, { id: "worker-attempt:a-out", kind: "worker_attempt", workerId: "w-out", attemptId: "a-out", at: Date.parse("2026-01-01T10:00:00Z") }, { id: "history:out:1", kind: "fold", text: "Worked 49s, ran 1 command", steps: [STEP_PREFIX + JSON.stringify({ callId: "c1", title: "Bash", kind: "execute", command: GREP, status: "completed", output: GREP_OUTPUT })] }] });
   return s;
 }
 
 const GREP = "bash -c 'grep -rn \"plan: {\\|plan: plan\\|version: [0-9]\" packages/workspace-ui/test/*.ts* | head -40'";
 const GREP_OUTPUT = Array.from({ length: 24 }, (_, i) => `packages/workspace-ui/test/lifecycle-next-action-and-owner-review-flow-${i}.test.tsx:${i * 7 + 29}:    s.emit(projection("${i + 1}", world({ plan: { version: ${i + 1}, items: [{ key: "a", title: "Write the brief", dependsOn: [] }] }, result: { version: 1, digest: "d" } })));`).join("\n");
+// A fenced code block with a very long line, from the owner and from the coordinator: it wraps inside its own block, never widens the conversation.
+const CODE_REPLY = "Run this:\n\n```sh\ncurl -X POST https://example.test/api/" + "very-long-segment-".repeat(40) + "?token=" + "0123456789abcdef".repeat(30) + "\n```";
+const EDIT_PATH = "dist/workspace-ui/packages/workspace-ui/test/rendered/probes/very-long-directory-name/probe_paste_parity_with_a_long_name.py";
+/** The changed lines of the opened edit: long lines, with and without spaces, many of them so the box also scrolls down. */
+export const HISTORICAL_DIFF: string[] = (() => {
+  const line = GREP_OUTPUT.split("\n")[0] + " // " + "a very long recorded line ".repeat(16);
+  return ["@@ -61 +61 @@", "-" + line, "+" + line.replace("version", "revision"), "+" + "0123456789abcdef".repeat(30),
+    ...Array.from({ length: 90 }, (_, i) => "+    row_" + i + " = " + (i % 9 === 0 ? "x".repeat(300) : "value"))];
+})();
 function outputWorker(): Worker {
-  const line = GREP_OUTPUT.split("\n")[0];
   const activity: Activity[] = [
     { sequence: 1, kind: "command", text: "grep", at: null, args: JSON.stringify({ kind: "execute", title: "Bash", command: GREP, output: GREP_OUTPUT, status: "completed" }), command: { state: "native", exit: 0, took: null, tail: GREP_OUTPUT, reason: null } },
     { sequence: 2, kind: "command", text: "grep again", at: null, command: { state: "passed", exit: 0, took: "1s", tail: GREP_OUTPUT.split("\n").slice(0, 6).join("\n"), reason: null } },
-    { sequence: 3, kind: "edit", text: "Edited sprint-model.ts", at: null, diff: { add: 1, del: 1, lines: ["@@ -61 +61 @@", "-" + line, "+" + line.replace("version", "revision")] } },
+    { sequence: 3, kind: "edit", text: "Edited", code: EDIT_PATH, at: null, diff: { add: 111, del: 0, lines: [] } },
   ];
-  return { id: "w-out", taskId: "out", executionId: "e-out", role: "frontend-dev", status: "working", lane: "execution", goal: "Implement the pure, framework-free model for the large sprint dependency graph", now: null, waitsFor: null, scope: [], route: { model: "Opus 5.5", effort: "High" }, attempt: { n: 1, of: 1 }, elapsedMs: 337000, runningSince: null, context: null, usage: null, result: null, activity };
+  return { id: "w-out", taskId: "out", executionId: "e-out", runtimeAttemptId: "a-out", role: "frontend-dev", status: "working", lane: "execution", goal: "Implement the pure, framework-free model for the large sprint dependency graph", now: null, waitsFor: null, scope: [], route: { model: "Opus 5.5", effort: "High" }, attempt: { n: 1, of: 1 }, elapsedMs: 337000, runningSince: null, context: null, usage: null, result: null, activity };
 }
