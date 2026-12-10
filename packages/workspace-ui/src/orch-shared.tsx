@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createUniqueId, For, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { defaultsProblems, isBuiltInMcp, mcpProblems, missingSections, profileChanges, profileDifferences, profileState, PROFILE_SECTION_LABELS, PROFILE_SECTIONS, projectsWithRouting, routingFor, routingProblems, routingSource, sessionsOf, SURFACE_LABELS, type McpServer, type RoutingRules, type UserDefaults } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { A, I, MenuItem, Pop } from "./kit";
@@ -232,6 +232,12 @@ export const Shell = (props: { section?: OrchestrationSection; wide?: boolean; t
   const section = () => props.section ?? orchestrationSection(ws.router.route(), ws.settings.scope()) ?? "defaults";
   const scoped = () => SCOPED_SECTIONS.includes(section());
   let title: HTMLHeadingElement | undefined;
+  // In a sheet-sized window the pinned head is one row: the profile bar scrolls with the page instead of taking a third of the screen.
+  const narrow = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 819.98px)") : undefined;
+  const [compact, setCompact] = createSignal(ws.shell.kind === "phone" || !!narrow?.matches);
+  const onNarrow = () => setCompact(ws.shell.kind === "phone" || !!narrow?.matches);
+  narrow?.addEventListener("change", onNarrow);
+  onCleanup(() => narrow?.removeEventListener("change", onNarrow));
   // A section chosen in the sidebar puts the keyboard on its title, so reading starts at the top of the new section.
   onMount(() => { if (document.activeElement?.closest?.('nav[aria-label="Settings"]')) title?.focus(); });
   // Each strip is one item for the life of the page, so a change of words redraws only the words.
@@ -243,8 +249,9 @@ export const Shell = (props: { section?: OrchestrationSection; wide?: boolean; t
     ...(!readOnly() && ws.machine().kind === "remote" && ws.t("remoteWrites") ? [remote] : []),
     ...(scoped() && projectsOn(ws.store.index(), ws.machine().id).length === 0 ? [noProjects] : []),
   ]);
-  return <><Page class="l-work set-page" scroll="none" head={<><Context section={section()} scopeId={scopeId} /><ProfileBar offId={offId} /></>} status={<StatusLane items={status()} />} foot={props.bar}>
+  return <><Page class="l-work set-page" scroll="none" head={<><Context section={section()} scopeId={scopeId} /><Show when={!compact()}><ProfileBar offId={offId} /></Show></>} status={<StatusLane items={status()} />} foot={props.bar}>
     <div class="set-main" ref={revealCutIn}><div class={`set-in${props.wide ? " wide" : ""}`}>
+      <Show when={compact()}><ProfileBar offId={offId} /></Show>
       <Show when={props.back}>{b => <Back to={b().to} label={b().label} />}</Show>
       <div class="page-h ws-title-row"><div><h1 class="set-title" tabIndex={-1} ref={title}>{props.title}</h1><p class="set-lead">{props.lead}</p></div>{props.head}</div>
       {props.children}

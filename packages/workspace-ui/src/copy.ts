@@ -421,35 +421,19 @@ export function draftNotice(text: { source: "model" | "template" | "fallback"; r
 }
 
 /**
- * The workspace's own words are English: it has no interface-language setting, and a device locale must never mix another
- * language into an English screen. The locale-aware helpers below keep their tables for a future language setting; every
- * screen passes this until one exists.
+ * The workspace's own words are English on every screen and every device: it has no interface-language setting, and a
+ * device locale (navigator.language) never changes interface copy. What people and models wrote is shown as written.
  */
 export const UI_LOCALE = "en";
 
-/** Accessible names for the two recording and attachment controls in an answer follow the device locale. */
-export function answerInputCopy(locale: string) {
-  return /^ru(?:-|$)/i.test(locale)
-    ? { attach: "Прикрепить файлы", voice: "Голосовой ввод" }
-    : { attach: "Attach files", voice: "Voice input" };
+/** Accessible names for the attachment and recording controls. */
+export function answerInputCopy(_locale?: string) {
+  return { attach: "Attach files", voice: "Voice input" };
 }
 
-/** The working-branch selector follows the device locale independently of model language. */
-export function workingBranchCopy(locale: string) {
-  return /^ru(?:-|$)/i.test(locale) ? {
-    label: "Рабочая ветка",
-    projectFolder: "папка проекта",
-    detached: "Папка проекта (HEAD без ветки)",
-    checkedOut: "открыта в другой папке",
-    unavailable: "недоступна",
-    newBranch: "Новая ветка задачи",
-    loading: "Читаем локальные ветки…",
-    readFailed: "Не удалось обновить список локальных веток.",
-    retry: "Повторить",
-    separate: "При запуске эта ветка откроется в отдельной рабочей папке.",
-    branchUnavailable: "Выбранная локальная ветка недоступна.",
-    branchOccupied: "Выбранная ветка уже открыта. Выберите свободную ветку или создайте новую.",
-  } : {
+/** The working-branch selector's words. */
+export function workingBranchCopy(_locale?: string) {
+  return {
     label: "Working branch",
     projectFolder: "project folder",
     detached: "Project folder (detached HEAD)",
