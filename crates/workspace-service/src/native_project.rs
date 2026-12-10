@@ -2284,8 +2284,14 @@ mod effective_scope_tests {
                 "revision":1,"assignment_ref":"a","node":"n",
                 "files":[{"path":"src/a.rs","holder_assignment":"writer"}],
             }))?;
-            assert_eq!(policy::request_access_tx(db, "t", &c.channel_id, "take-shared", &["src".into()])
+            assert_eq!(policy::request_access_tx(db, "t", &c.channel_id, "take-shared", &["src/a.rs".into()])
                 .unwrap_err().code(), "shared_file_proposal_only");
+            // A directory that merely contains the shared file is not a write target of it.
+            assert_ne!(
+                policy::request_access_tx(db, "t", &c.channel_id, "take-dir", &["src".into()])
+                    .err().map(|e| e.code().to_owned()).as_deref(),
+                Some("shared_file_proposal_only")
+            );
             Ok(())
         }).unwrap();
         assert_eq!(check("src/a.rs"), Some("shared_file_proposal_only"));
@@ -2294,6 +2300,9 @@ mod effective_scope_tests {
             Some("shared_file_proposal_only")
         );
         assert_eq!(check("src/b.rs"), None);
+        // A host command names no write target (its working directory is not one):
+        // admitted while the shared file is proposal-only.
+        assert!(store.write(|db| writable(db, &i, None)).is_ok());
         store
             .write(|db| {
                 db.execute("UPDATE runtime_tasks SET revision=2", [])?;

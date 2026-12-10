@@ -270,3 +270,64 @@ fn a_plan_after_the_consultation_is_not_a_dead_end() {
         })
         .unwrap();
 }
+
+fn parked_blocker(db: &Transaction<'_>, id: &str, blocker: &str) -> CoreResult<()> {
+    node(db, "pin_pilot_visuals")?;
+    let mut wait = json!({"wait_id":id,"task_id":"t","revision":1,
+        "node_id":"pin_pilot_visuals","kind":"dependency","status":"parked",
+        "checkpoint":{"blocker_evidence":blocker}});
+    lifecycle::waits::change_tx(db, &mut wait)
+}
+
+#[test]
+fn a_blocker_the_runtime_repaired_is_released_without_coordinator_or_owner_question() {
+    let (_project, store, _owner) = setup();
+    store
+        .write(|db| {
+            parked_blocker(
+                db,
+                "ww_fixed",
+                "outside_command npm run build:node returned shared_file_proposal_only before execution",
+            )?;
+            assert!(!dependency::no_progress_tx(db, "t")?, "no owner question");
+            assert!(dependency::pending(db, "t")?.is_none(), "no coordinator turn");
+            let open: i64 = db.query_row(
+                "SELECT count(*) FROM pending_questions WHERE task_id='t' AND status='open'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(open, 0);
+            assert!(
+                dependency::awaiting_decision(db, "t", 1)?.is_empty(),
+                "the pending node is no longer held back"
+            );
+            let released: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type=?",
+                [dependency::RUNTIME_RELEASED_EVENT],
+                |r| r.get(0),
+            )?;
+            assert_eq!(released, 1);
+            // Only once per node: the same blocker again takes the normal route.
+            let mut again = json!({"wait_id":"ww_again","task_id":"t","revision":1,
+                "node_id":"pin_pilot_visuals","kind":"dependency","status":"parked",
+                "checkpoint":{"blocker_evidence":"outside_command shared_file_proposal_only"}});
+            lifecycle::waits::change_tx(db, &mut again)?;
+            assert!(!dependency::release_runtime_fixed_tx(db, "t")?);
+            assert!(dependency::pending(db, "t")?.is_some());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn an_unrelated_blocker_is_not_released_by_the_runtime() {
+    let (_project, store, _owner) = setup();
+    store
+        .write(|db| {
+            parked_blocker(db, "ww_other", "needs the producer's design report")?;
+            assert!(!dependency::release_runtime_fixed_tx(db, "t")?);
+            assert!(dependency::pending(db, "t")?.is_some());
+            Ok(())
+        })
+        .unwrap();
+}
