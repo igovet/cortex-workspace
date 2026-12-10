@@ -86,13 +86,27 @@ fn path_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '+' | '~')))
         .map(|t| t.trim_matches(|c| matches!(c, '.' | '-' | '/')))
         .map(|t| t.strip_prefix("./").unwrap_or(t))
-        .filter(|t| t.contains('/') && t.len() >= 3)
+        .filter(|t| t.len() >= 3 && (t.contains('/') || !GENERIC.contains(&t.to_lowercase().as_str())))
         .map(str::to_owned)
         .collect()
 }
 
+/// Bare words that name a whole class of paths; alone they never retire a command.
+const GENERIC: &[&str] = &[
+    "test", "tests", "src", "scripts", "script", "bin", "lib", "build", "check", "checks",
+    "run", "docs", "doc", "packages", "crates", "spec", "specs", "tmp", "temp", "the", "and",
+    "sh", "cargo", "npm", "node", "make", "all", "any", "not", "use",
+];
+
 fn names(arg: &str, token: &str) -> bool {
     let arg = arg.strip_prefix("./").unwrap_or(arg);
+    if !token.contains('/') {
+        // A bare name matches the leading directory or the file name of the argument.
+        let mut parts = arg.split('/');
+        let first = parts.next();
+        let last = arg.rsplit('/').next();
+        return first == Some(token) && arg.contains('/') || last == Some(token);
+    }
     arg == token
         || arg
             .strip_prefix(token)
@@ -226,4 +240,30 @@ pub fn retire_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Vec<Value>> {
         json!({"verification":kept,"dropped_failed":[],"superseded":superseded}),
     )?;
     Ok(superseded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(text: &str, arg: &str) -> bool {
+        path_tokens(text).iter().any(|t| names(arg, t))
+    }
+
+    #[test]
+    fn bare_directory_name_matches_leading_component() {
+        assert!(hit("Удали tmp-gate и тесты", "tmp-gate/check.sh"));
+        assert!(hit("remove ./tmp-gate", "tmp-gate/check.sh"));
+        assert!(hit("delete check.sh", "tmp-gate/check.sh"));
+        assert!(!hit("remove tmp-gat", "tmp-gate/check.sh"));
+        assert!(!hit("remove gate", "tmp-gate/check.sh"));
+    }
+
+    #[test]
+    fn generic_words_alone_retire_nothing() {
+        assert!(!hit("remove the tests", "scripts/test.sh"));
+        assert!(!hit("remove scripts", "scripts/test.sh"));
+        assert!(!hit("delete src and tests", "tests/run.sh"));
+        assert!(!hit("rm ab", "ab/x.sh"));
+    }
 }
