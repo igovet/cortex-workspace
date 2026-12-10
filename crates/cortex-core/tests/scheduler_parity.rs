@@ -1163,6 +1163,15 @@ fn conservative_wildcards_do_not_justify_parallel_writers() {
         assert_eq!(overlaps(b, a), expected);
     }
 }
+#[test]
+fn a_directory_above_a_shared_file_does_not_name_it() {
+    use cortex_core::scheduler::policy::names_shared_file;
+    assert!(names_shared_file("src/a.rs", "src/a.rs"));
+    assert!(names_shared_file("src/a.rs/inner", "src/a.rs"));
+    assert!(!names_shared_file("src", "src/a.rs"));
+    assert!(!names_shared_file(".", "src/a.rs"));
+    assert!(!names_shared_file("src/b.rs", "src/a.rs"));
+}
 /// A worker left running by a killed service kept its node holding its files for the
 /// whole project, after its task was cancelled or deleted, so a later task touching
 /// those files never got a worker. A finished or deleted task holds nothing, nor does

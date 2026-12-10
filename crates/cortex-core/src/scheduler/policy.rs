@@ -112,6 +112,21 @@ fn prefix_overlaps((a, aw): &(String, bool), (b, bw): &(String, bool)) -> bool {
         || *aw && b.starts_with(a)
         || *bw && a.starts_with(b)
 }
+/// A requested path that is the shared file or lies inside it. A directory that
+/// merely contains the file (the project root a command runs in) is not a write
+/// target of the shared file: writes to the file itself stay refused by
+/// `project_*` and reverted after a host command.
+pub fn names_shared_file(path: &str, shared: &str) -> bool {
+    if !overlaps(path, shared) {
+        return false;
+    }
+    let (path, shared) = (canonical(path), canonical(shared));
+    let strictly_above = path == "."
+        || shared
+            .strip_prefix(path.as_str())
+            .is_some_and(|rest| rest.starts_with('/'));
+    !strictly_above
+}
 pub fn overlaps(left: &str, right: &str) -> bool {
     prefix_overlaps(&scope_prefix(left), &scope_prefix(right))
 }
@@ -2079,7 +2094,7 @@ pub fn request_access_tx(
             waits::check_mutation_tx(db, task, &assignment)?;
             if proposal_scope(db, task, &assignment)?
                 .iter()
-                .any(|file| paths.iter().any(|path| overlaps(path, &file.path)))
+                .any(|file| paths.iter().any(|path| names_shared_file(path, &file.path)))
             {
                 return refuse("shared_file_proposal_only");
             }
