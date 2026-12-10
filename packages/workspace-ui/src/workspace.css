@@ -1934,3 +1934,10 @@ section:first-child > .ws-keys-h { margin-top: 0; }
 .set-wrap .srow .ctl > :is(.btn-sm, .btn.btn-line) { min-width: 76px; justify-content: center; }
 /* A path that does not fit ends in an ellipsis; the whole path is in the tooltip. */
 .set-wrap .ws-path { width: 100%; max-width: 420px; flex: 1 1 220px; min-width: 0; text-overflow: ellipsis; }
+
+/* The desktop webview paints without the GPU (dmabuf off on this stack), so a 60 fps loader costs a whole core and
+   drags the pointer. On desktop every endless loader steps about five times a second, and all of them rest while
+   the window has no focus. The phone keeps its smooth curves. */
+html:not([data-shell="phone"]) :is(.spin, .shimmer, .mc-status-dot[data-tone="working"]) { animation-timing-function: steps(4, end) !important; }
+html:not([data-shell="phone"]) :is([data-busy], .btn[aria-busy="true"])::after { animation-timing-function: linear, steps(4, end) !important; }
+html[data-blurred] *, html[data-blurred] *::after, html[data-blurred] *::before { animation-play-state: paused !important; }

@@ -7,6 +7,11 @@ pub(super) mod unicode;
 pub(super) struct Observation {
     options: Vec<Value>,
     pub(super) models: Vec<Value>,
+    /// A complete inventory can establish absence; a displayable partial list cannot.
+    pub(super) complete_inventory: bool,
+    /// Names a provider declared by the source but with no qualified model rows.
+    /// Its absence cannot be inferred (for example it may need authentication).
+    pub(super) unobserved_providers: BTreeSet<String>,
     pairs: Vec<(String, String)>,
     pub(super) levels: BTreeMap<String, Vec<String>>,
     /// Each model's context window in tokens, for engines that report it
@@ -107,12 +112,21 @@ pub(super) fn parse(raw: &Value) -> std::result::Result<Observation, String> {
         .iter()
         .map(|m| (m["value"].as_str().unwrap().into(), levels.clone()))
         .collect();
+    let complete_inventory = options.iter().filter(|v| v["category"] == "model").count() == 1
+        && models
+            .iter()
+            .filter_map(|m| m["value"].as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+            == models.len();
     Ok(Observation {
         options,
         models,
         pairs,
         levels,
         contexts: BTreeMap::new(),
+        complete_inventory,
+        unobserved_providers: BTreeSet::new(),
     })
 }
 /// An observation made without a session: the OpenCode v2 catalogue. `models` are
@@ -141,6 +155,8 @@ pub(super) fn from_catalog(
         pairs: vec![("mode".into(), mode.into())],
         levels,
         contexts,
+        complete_inventory: false,
+        unobserved_providers: BTreeSet::new(),
     }
 }
 pub(super) async fn model_efforts(

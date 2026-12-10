@@ -68,7 +68,7 @@ fn unknown() -> Refused {
 }
 pub(super) fn owner_lock(folder: &Path) -> Result<cortex_core::store::locks::AccessLock> {
     crate::local::private_tree(folder)?;
-    cortex_core::store::locks::AccessLock::acquire(
+    let lock = cortex_core::store::locks::AccessLock::acquire(
         &folder.join("connections.lock"),
         true,
         true,
@@ -83,7 +83,9 @@ pub(super) fn owner_lock(folder: &Path) -> Result<cortex_core::store::locks::Acc
             },
             "The owner configuration lock is busy or unsafe; nothing was written.",
         )
-    })
+    })?;
+    super::routing_cleanup::recover(folder)?;
+    Ok(lock)
 }
 fn safe_target(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {

@@ -357,7 +357,36 @@ pub(super) async fn read(
     for _ in 0..5 {
         let models = server.get(&model_target).await?;
         if previous.as_ref() == Some(&models) {
-            return from_api(&models, &providers);
+            let mut observed = from_api(&models, &providers)?;
+            observed.complete_inventory = [&models, &providers].iter().all(|v| {
+                v.get("next").is_none_or(Value::is_null)
+                    && v.get("cursor").is_none_or(Value::is_null)
+                    && v["partial"] != true
+                    && v["hasMore"] != true
+            }) && providers["data"].as_array().is_some_and(|rows| {
+                !rows.is_empty()
+                    && rows
+                        .iter()
+                        .all(|r| r["id"].as_str().is_some_and(|id| !id.is_empty()))
+            });
+            if observed.complete_inventory {
+                observed.unobserved_providers = providers["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|row| row["id"].as_str())
+                    .filter(|provider| {
+                        !observed.models.iter().any(|m| {
+                            m["value"]
+                                .as_str()
+                                .and_then(|id| id.split_once('/'))
+                                .is_some_and(|(p, _)| p == *provider)
+                        })
+                    })
+                    .map(str::to_owned)
+                    .collect();
+            }
+            return Ok(observed);
         }
         previous = Some(models);
         tokio::time::sleep(POLL).await;

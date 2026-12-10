@@ -54,6 +54,11 @@ export function createPress(): Press {
   const markHidden = () => document.documentElement.toggleAttribute("data-hidden", document.hidden);
   markHidden();
   document.addEventListener("visibilitychange", markHidden);
+  /** A window without focus is not being watched either: loaders rest until it is focused again, so another app stays smooth. */
+  const markBlurred = () => document.documentElement.toggleAttribute("data-blurred", !document.hasFocus());
+  markBlurred();
+  window.addEventListener("blur", markBlurred);
+  window.addEventListener("focus", markBlurred);
 
   const hold = (el: HTMLElement) => {
     const n = held.get(el) ?? 0;
@@ -86,7 +91,10 @@ export function createPress(): Press {
       window.removeEventListener("click", onClick, true);
       window.removeEventListener("keydown", onKey, true);
       document.removeEventListener("visibilitychange", markHidden);
+      window.removeEventListener("blur", markBlurred);
+      window.removeEventListener("focus", markBlurred);
       document.documentElement.removeAttribute("data-hidden");
+      document.documentElement.removeAttribute("data-blurred");
     },
   };
 }

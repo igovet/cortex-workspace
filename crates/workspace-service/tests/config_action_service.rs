@@ -703,6 +703,76 @@ async fn connection_action_oracles(f: &Fixture) {
 }
 
 #[tokio::test]
+async fn routing_cleanup_socket_persists_notices_and_reconciles_on_restart() {
+    let mut f = Fixture::named("rc");
+    let folder = f.config().join("cortex");
+    fs::create_dir_all(&folder).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    let routing = serde_json::to_vec(&json!({
+        "model_policy_version":2,
+        "providers":["claude-agent-acp"],
+        "enabled":{"claude-agent-acp":["fable","opus"]},
+        "models":{"claude-agent-acp":{"auto":["fable","opus"],
+            "tiers":{"fable":"flagship","opus":"flagship"}}}
+    }))
+    .unwrap();
+    let routing_path = folder.join("routing.json");
+    fs::write(&routing_path, &routing).unwrap();
+    fs::set_permissions(&routing_path, fs::Permissions::from_mode(0o600)).unwrap();
+    f.start().await;
+    let profile = f.action(json!({"action":"profile","verb":"read"})).await;
+    let revisions = &profile["result"]["current_revisions"];
+    let created = f
+        .action(json!({"action":"profile","verb":"create",
+            "name":"infinity","expected_revision":profile["result"]["revision"],
+            "expected_revisions":revisions
+        }))
+        .await;
+    assert_eq!(created["ok"], true, "{created}");
+
+    let saved = f
+        .rpc(
+            "machine.call",
+            json!({"op":"config.save","params":{
+                "surface":"routing","tokens":{"routing":revisions["routing"]},
+                "value":{"version":2,"providers":["claude-agent-acp"],
+                    "engines":{"claude-agent-acp":{"enabled":["opus"],"auto":["fable","opus"],
+                        "tiers":{"fable":["flagship"],"opus":["flagship"]}}}}
+            }}),
+        )
+        .await;
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(saved["result"]["profile"]["state"], "in_sync");
+    let notice = &saved["result"]["modelCleanup"];
+    assert_eq!(notice["models"][0]["profiles"], json!(["infinity"]));
+    assert_eq!(notice["models"][0]["model"], "fable");
+
+    let read = f
+        .rpc("machine.call", json!({"op":"config.read","params":{}}))
+        .await;
+    assert_eq!(
+        read["result"]["modelCleanupHistory"],
+        json!([notice]),
+        "{read}"
+    );
+    f.stop().await;
+
+    // Model references from an older writer must be reconciled before the
+    // restarted service accepts settings or routes, with the original notice retained.
+    fs::write(&routing_path, &routing).unwrap();
+    f.start().await;
+    let read = f
+        .rpc("machine.call", json!({"op":"config.read","params":{}}))
+        .await;
+    assert!(!fs::read_to_string(&routing_path).unwrap().contains("fable"));
+    let history = read["result"]["modelCleanupHistory"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1], *notice);
+    assert_eq!(history[0]["models"][0]["model"], "fable");
+    f.stop().await;
+}
+
+#[tokio::test]
 async fn provider_less_keyring_refresh_refuses_without_import_failure_effects() {
     let mut f = Fixture::named("cas-keyring");
     f.start().await;

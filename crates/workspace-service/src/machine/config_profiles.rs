@@ -58,6 +58,52 @@ fn clear_non_automatic_preferred(routing: &mut O) {
         }
     }
 }
+/// Keep unknown and wide metadata plus the source key order when removing
+/// references from a stored profile without migrating its format.
+pub(in crate::machine) fn edit_cleanup_document(
+    bytes: &[u8],
+    edit: impl FnOnce(&mut Value),
+) -> Result<Option<Vec<u8>>> {
+    fn patch(ordered: &mut O, before: &Value, after: &Value) {
+        if before == after {
+            return;
+        }
+        if let (O::Object(entries), Some(old), Some(new)) =
+            (&mut *ordered, before.as_object(), after.as_object())
+        {
+            entries.retain_mut(|(k, v)| {
+                if let Some(replacement) = new.get(k) {
+                    patch(v, &old[k], replacement);
+                    true
+                } else {
+                    false
+                }
+            });
+            for (k, v) in new {
+                if !old.contains_key(k) {
+                    entries.push((k.clone(), O::from_value(v)));
+                }
+            }
+        } else {
+            *ordered = O::from_value(after);
+        }
+    }
+    let mut raw = profile_json::parse(bytes)?;
+    let before = value(&raw);
+    if !matches!(before["format"].as_u64(), Some(1 | 2)) || !before["profiles"].is_object() {
+        return Err(invalid(
+            "Model cleanup cannot interpret this profile document.",
+        ));
+    }
+    let mut after = before.clone();
+    edit(&mut after);
+    if after == before {
+        return Ok(None);
+    }
+    patch(&mut raw, &before, &after);
+    Ok(Some(pretty(&raw)))
+}
+
 fn value(o: &O) -> Value {
     serde_json::to_value(o).unwrap()
 }
@@ -831,25 +877,14 @@ fn action_with(
     crate::local::private_tree(&folder)?;
     ensure_ignore(&folder)?;
     let _lock = write::owner_lock(&folder)?;
-    let before = reader::read_plain(&path, true)?;
-    let (mut doc, parsed) = parse(before.as_deref())?;
+    let mut before = reader::read_plain(&path, true)?;
     write::check(
         "routing_profiles",
         expected,
         &write::token(before.as_deref()),
     )?;
-    let dv = value(&doc);
-    let n = if matches!(verb, "create" | "deactivate") {
-        ""
-    } else {
-        let n = name(&p["name"])?;
-        if dv["profiles"].get(n).is_none() {
-            return Err(refuse("profile_not_found", "No profile has that name."));
-        }
-        n
-    };
-    let items = snapshot(&folder);
-    if matches!(verb, "create" | "save" | "activate") {
+    let mut items = snapshot(&folder);
+    let cleanup = if matches!(verb, "create" | "save" | "activate") {
         for (s, item) in SECTIONS.iter().zip(&items) {
             if let Some(e) = &item.read_error {
                 return Err(refuse(&e.code, &e.message));
@@ -860,11 +895,30 @@ fn action_with(
                 item.observation.revision.as_str().unwrap(),
             )?;
         }
-    }
+        let cleanup = crate::machine::routing_cleanup::reconcile(&folder)?;
+        if cleanup.is_some() {
+            before = reader::read_plain(&path, true)?;
+            items = snapshot(&folder);
+        }
+        cleanup
+    } else {
+        None
+    };
+    let (mut doc, parsed) = parse(before.as_deref())?;
+    let dv = value(&doc);
+    let n = if matches!(verb, "create" | "deactivate") {
+        ""
+    } else {
+        let n = name(&p["name"])?;
+        if dv["profiles"].get(n).is_none() {
+            return Err(refuse("profile_not_found", "No profile has that name."));
+        }
+        n
+    };
     let pending = dv["pending"]["profile"].as_str();
     match verb {
         "activate" => {
-            return activate::activate(
+            let mut reply = activate::activate(
                 &folder,
                 &path,
                 before.as_deref(),
@@ -874,7 +928,11 @@ fn action_with(
                 p,
                 now,
                 &mut persist,
-            )
+            )?;
+            if let Some(notice) = cleanup {
+                reply["modelCleanup"] = notice;
+            }
+            return Ok(reply);
         }
         "create" | "save" => {
             let n = if verb == "create" {
@@ -1015,6 +1073,9 @@ fn action_with(
     let (_, after_parsed) = parse(Some(&body))?;
     let mut reply = view(&path, Some(&body), &after_parsed, items);
     reply["changed"] = json!(true);
+    if let Some(notice) = cleanup {
+        reply["modelCleanup"] = notice;
+    }
     if parsed["migrated_from"] == 1 {
         let mut notes = vec![json!("migrated_from_format_1")];
         notes.extend(reply["notes"].as_array().unwrap().iter().cloned());

@@ -174,19 +174,31 @@ fn engine_home(env: &RouteEnvironment, r: &Value) -> PathBuf {
         })
 }
 
-pub(super) fn run(
-    env: &RouteEnvironment,
-    r: &Value,
-    fence: impl FnOnce() -> Result<()>,
-) -> Result<Value> {
+pub(super) struct Inventory {
+    pub snapshot: String,
+    pub models: BTreeSet<String>,
+}
+
+#[cfg(test)]
+fn run(env: &RouteEnvironment, r: &Value, fence: impl FnOnce() -> Result<()>) -> Result<Value> {
     run_guarded(env, r, fence)
 }
 
-/// Retain a publication fence's guard until the immutable snapshot is durable.
-pub(super) fn run_guarded<G>(
+/// Fault tests exercise the guard held through immutable publication.
+#[cfg(test)]
+fn run_guarded<G>(
     env: &RouteEnvironment,
     r: &Value,
     fence: impl FnOnce() -> Result<G>,
+) -> Result<Value> {
+    run_observation(env, r, fence, |_| {})
+}
+
+pub(super) fn run_observation<G>(
+    env: &RouteEnvironment,
+    r: &Value,
+    fence: impl FnOnce() -> Result<G>,
+    inventory: impl FnOnce(Inventory),
 ) -> Result<Value> {
     // The machine lane already enters a Tokio runtime. Own and join a separate
     // observation thread rather than nesting block_on or detaching an engine.
@@ -216,6 +228,8 @@ pub(super) fn run_guarded<G>(
                 return Ok(json!({"connection_id":r["id"],"success":false,
                     "reason":"invalid_catalog:unsafe_connection_label"}));
             }
+            let complete = parsed.complete_inventory && r["state"] == "configured";
+            let unavailable = parsed.unobserved_providers.clone();
             let snapshot = match observation::snapshot(r, parsed) {
                 Ok(snapshot) => snapshot,
                 Err(error) if error.code.starts_with("invalid_catalog:") =>
@@ -224,6 +238,15 @@ pub(super) fn run_guarded<G>(
             };
             let _guard = fence()?;
             publish(env, r["id"].as_str().unwrap(), &snapshot)?;
+            if complete {
+                inventory(Inventory {
+                    snapshot: snapshot["snapshot_id"].as_str().unwrap().into(),
+                    models: snapshot["entries"].as_array().unwrap().iter()
+                        .filter_map(|entry| entry["route"]["model"].as_str().map(str::to_owned))
+                        .chain(unavailable.into_iter().map(|provider| format!("{provider}/*")))
+                        .collect(),
+                });
+            }
             Ok(json!({"connection_id":r["id"],"success":true,"reason":null}))
         }
     }
@@ -726,7 +749,7 @@ async fn observe_opencode(
     let server = v2::Server::start(c, logs, &password, budget).await?;
     let result = v2::read(&server, &workspace).await;
     server.close().await?;
-    let parsed = result.map_err(|reason| {
+    let mut parsed = result.map_err(|reason| {
         if reason.starts_with("engine_unreachable:") && super::home_read_only(env, r) {
             "engine_home_read_only".to_owned()
         } else {
@@ -737,6 +760,15 @@ async fn observe_opencode(
     if !parsed.models.is_empty() && !parsed.offers("mode", oc::AGENT) {
         return Err("opencode_cortex_mode_not_advertised".into());
     }
+    parsed.complete_inventory &= launch.skipped.is_empty()
+        && launch.imported.iter().all(|provider| {
+            parsed.models.iter().any(|m| {
+                m["value"]
+                    .as_str()
+                    .and_then(|id| id.split_once('/'))
+                    .is_some_and(|(p, _)| p == provider)
+            })
+        });
     Ok(parsed)
 }
 
@@ -1029,6 +1061,32 @@ mod tests {
             2
         );
     }
+    #[test]
+    fn routing_cleanup_catalog_publisher_only_marks_configured_complete_inventory() {
+        let f = Fixture::new();
+        f.peer();
+        let mut record = f.record();
+        record["state"] = json!("configured");
+        let mut evidence = None;
+        let reply =
+            run_observation(&f.env, &record, || Ok(()), |value| evidence = Some(value)).unwrap();
+        assert_eq!(reply["success"], true);
+        let evidence = evidence.unwrap();
+        assert!(!evidence.models.is_empty());
+        assert_eq!(
+            crate::config_read_model::latest_snapshot(&f.env, record["id"].as_str().unwrap())
+                .unwrap()
+                .unwrap()["snapshot_id"],
+            evidence.snapshot
+        );
+
+        record["state"] = json!("authorization_required");
+        let reply = run_observation(&f.env, &record, || Ok(()), |_| {
+            panic!("a displayable catalogue from an unconfigured connection is not deletion evidence");
+        }).unwrap();
+        assert_eq!(reply["success"], true);
+    }
+
     #[test]
     fn producer_known_secret_echo_is_not_retained_even_across_truncation() {
         let f = Fixture::new();

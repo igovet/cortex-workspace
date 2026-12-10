@@ -1,6 +1,7 @@
 //! Native machine-routing save. Cached observations never authorize a route.
 //! Compose and budget the complete candidate reply before committing; never replay.
 use super::*;
+use crate::machine::routing_cleanup;
 use std::path::PathBuf;
 
 /// Trusted host environment only; JSON parameters cannot choose roots or refresh.
@@ -42,7 +43,11 @@ pub(crate) fn save(
     } else {
         reply["effective_source"].clone()
     };
-    reply["profile"] = reader.selection_with_routing(prepared.body());
+    reply["profile"] = reader.selection_with_candidates(
+        prepared.body(),
+        prepared.cleanup.candidate_defaults(),
+        prepared.cleanup.candidate_profiles(),
+    );
     if serde_json::to_vec(&reply).unwrap().len() > FRAME_BUDGET {
         return Err(refuse(
             "machine_reply_too_large",
@@ -65,6 +70,7 @@ pub(crate) struct PreparedUserRouting {
     previous_revision: String,
     changed: bool,
     _lock: cortex_core::store::locks::AccessLock,
+    cleanup: routing_cleanup::Transaction,
 }
 impl PreparedUserRouting {
     pub(crate) fn prepare(config: &crate::Config, params: &Value) -> Result<Self> {
@@ -92,13 +98,16 @@ impl PreparedUserRouting {
             params["tokens"] = json!({"routing":token(before.as_deref())});
         }
         let expected = expected(&params, "routing")?;
-        routing::validate_rules(&document)?;
         let lock = owner_lock(&folder)?;
         user_defaults::ignore(&folder)?;
         let current = reader::read_plain(&path, false)?;
         let revision = token(current.as_deref());
         check("routing (user)", &expected, &revision)?;
+        let mut cleanup =
+            routing_cleanup::prepare_editor(&folder, current.as_deref(), &mut document)?;
+        routing::validate_rules(&document)?;
         let body = routing::pretty(&path, &document, current.as_deref())?;
+        cleanup.add_editor_routing(current.as_deref(), &body);
         if body.len() > FRAME_BUDGET {
             return Err(refuse(
                 "machine_reply_too_large",
@@ -111,6 +120,7 @@ impl PreparedUserRouting {
             body,
             previous_revision: revision,
             _lock: lock,
+            cleanup,
         })
     }
 
@@ -119,7 +129,11 @@ impl PreparedUserRouting {
     }
 
     pub(crate) fn outcome(&self) -> Value {
-        json!({"changed":self.changed, "written_revision":token(Some(&self.body)), "target":"user"})
+        let mut result = json!({"changed":self.changed, "written_revision":token(Some(&self.body)), "target":"user"});
+        if let Some(notice) = &self.cleanup.notice {
+            result["modelCleanup"] = notice.clone();
+        }
+        result
     }
 
     pub(crate) fn commit(self) -> Result<Value> {
@@ -135,7 +149,12 @@ impl PreparedUserRouting {
             &self.previous_revision,
             &token(current.as_deref()),
         )?;
-        write(&self.path, &self.body)?;
-        Ok(self.outcome())
+        let outcome = self.outcome();
+        if self.cleanup.is_empty() {
+            write(&self.path, &self.body)?;
+        } else {
+            self.cleanup.commit(self.path.parent().unwrap())?;
+        }
+        Ok(outcome)
     }
 }

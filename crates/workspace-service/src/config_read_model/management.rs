@@ -181,7 +181,11 @@ pub(crate) struct Snapshot {
     pub(crate) revision: Value,
     pub(crate) capture: Result<Value, Value>,
 }
-fn snapshot(reader: &ConfigurationReader, routing: Option<&[u8]>) -> Vec<Snapshot> {
+fn snapshot(
+    reader: &ConfigurationReader,
+    routing: Option<&[u8]>,
+    defaults: Option<&[u8]>,
+) -> Vec<Snapshot> {
     SECTIONS
         .iter()
         .zip([
@@ -193,6 +197,8 @@ fn snapshot(reader: &ConfigurationReader, routing: Option<&[u8]>) -> Vec<Snapsho
         .map(|(section, file)| {
             match if *section == "routing" && routing.is_some() {
                 Ok(routing.map(<[u8]>::to_vec))
+            } else if *section == "user_defaults" && defaults.is_some() {
+                Ok(defaults.map(<[u8]>::to_vec))
             } else {
                 read_bytes(&reader.environment.config.join("cortex").join(file), true)
             } {
@@ -424,15 +430,21 @@ impl ConfigurationReader {
         &self,
         project: Option<(&Path, &Path)>,
     ) -> CoreResult<Value> {
-        self.profiles_with_routing(project, None)
+        self.profiles_with_candidates(project, None, None, None)
     }
-    fn profiles_with_routing(
+    fn profiles_with_candidates(
         &self,
         project: Option<(&Path, &Path)>,
         routing: Option<&[u8]>,
+        defaults: Option<&[u8]>,
+        profiles: Option<&[u8]>,
     ) -> CoreResult<Value> {
         let path = self.environment.config.join("cortex/routing-profiles.json");
-        let bytes = read_bytes(&path, true)?;
+        let bytes = if let Some(profiles) = profiles {
+            Some(profiles.to_vec())
+        } else {
+            read_bytes(&path, true)?
+        };
         let input = match json_object(
             bytes.as_deref(),
             "routing-profiles.json",
@@ -456,7 +468,7 @@ impl ConfigurationReader {
                 )))
             }
         };
-        let current = snapshot(self, routing);
+        let current = snapshot(self, routing, defaults);
         let shadow = self.profile_shadow(project)?;
         Ok(profile_view(
             &path,
@@ -552,10 +564,19 @@ pub(crate) fn profile_view(
             "matches_profile":matches,"notes":notes}})
 }
 impl ConfigurationReader {
+    pub(crate) fn selection_with_routing(&self, routing: &[u8]) -> Value {
+        self.selection_with_candidates(routing, None, None)
+    }
+
     /// Best-effort post-save selection status, computed before persistence against
     /// candidate routing bytes. A damaged/newer profile never prevents a save.
-    pub(crate) fn selection_with_routing(&self, routing: &[u8]) -> Value {
-        let view = match self.profiles_with_routing(None, Some(routing)) {
+    pub(crate) fn selection_with_candidates(
+        &self,
+        routing: &[u8],
+        defaults: Option<&[u8]>,
+        profiles: Option<&[u8]>,
+    ) -> Value {
+        let view = match self.profiles_with_candidates(None, Some(routing), defaults, profiles) {
             Ok(v) if v["ok"] == true => v["result"].clone(),
             Ok(v) => return json!({"state":"unavailable","code":v["error"]["code"]}),
             Err(e) => return json!({"state":"unavailable","code":e.code()}),

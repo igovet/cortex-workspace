@@ -303,6 +303,7 @@ async fn the_catalogue_waits_for_the_cortex_agent_then_reads_models_once_stable(
         .await
         .unwrap();
     let observed = read(&server, Path::new("/w")).await.unwrap();
+    assert!(observed.complete_inventory);
     assert_eq!(observed.models.len(), 2);
     assert!(observed.offers("mode", "cortex"));
     server.close().await.unwrap();

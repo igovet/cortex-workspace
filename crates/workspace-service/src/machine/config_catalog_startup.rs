@@ -11,9 +11,9 @@
 //! screen can wait for it honestly instead of showing a list that is merely absent.
 use super::*;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Instant, SystemTime},
 };
 
@@ -128,10 +128,69 @@ pub(crate) fn status(config: &crate::Config) -> Value {
 /// `status`. Planning is synchronous, so the reply that triggers a refresh already
 /// says it is running. Never fails a read.
 pub(crate) fn ensure(config: &crate::Config) -> Value {
+    ensure_with(config, false)
+}
+
+pub(crate) fn bootstrap(config: &crate::Config) {
+    ensure_with(config, true);
+}
+
+struct InventoryBatch {
+    folder: PathBuf,
+    registry_revision: String,
+    engine: String,
+    expected: usize,
+    results: Mutex<BTreeMap<String, Option<producer::Inventory>>>,
+}
+
+impl InventoryBatch {
+    fn complete(
+        &self,
+        env: &RouteEnvironment,
+        id: &str,
+        observed: Option<producer::Inventory>,
+    ) -> Result<()> {
+        let answers = {
+            let mut rows = self.results.lock().unwrap_or_else(|e| e.into_inner());
+            rows.insert(id.into(), observed);
+            if rows.len() != self.expected {
+                return Ok(());
+            }
+            std::mem::take(&mut *rows)
+        };
+        let _lock = write::owner_lock(&self.folder)?;
+        let current = reader::read_plain(&self.folder.join("connections.json"), true)?;
+        if write::token(current.as_deref()) != self.registry_revision {
+            return Ok(());
+        }
+        let mut complete = true;
+        let mut models = BTreeSet::new();
+        for (id, answer) in answers {
+            let latest = crate::config_read_model::latest_snapshot(env, &id);
+            if let Some(answer) = answer {
+                if !latest.is_ok_and(|s| s.is_some_and(|s| s["snapshot_id"] == answer.snapshot)) {
+                    // A concurrent refresh superseded this wave. It owns its result.
+                    return Ok(());
+                }
+                models.extend(answer.models);
+            } else {
+                complete = false;
+            }
+        }
+        crate::machine::routing_cleanup::finish_background(
+            &self.folder,
+            &self.registry_revision,
+            &self.engine,
+            complete.then_some(models),
+        )
+    }
+}
+
+fn ensure_with(config: &crate::Config, initial_cleanup: bool) -> Value {
     if std::env::var(OFF).is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false" | "no")) {
         return json!({"running": false, "failed": []});
     }
-    if let Ok((_, env, _, records)) = state(config) {
+    if let Ok((folder, env, registry_bytes, records)) = state(config) {
         // The channel's own state root may not exist before anything was ever saved; admission needs it.
         if !env.state.exists() {
             use std::os::unix::fs::DirBuilderExt;
@@ -155,10 +214,11 @@ pub(crate) fn ensure(config: &crate::Config) -> Value {
                 if r["state"] != "configured" || !producer::admitted(&env, r) {
                     continue;
                 }
-                let needed = match newest(&env, id) {
-                    None => true,
-                    Some(at) => now.duration_since(at).is_ok_and(|age| age > STALE_AFTER),
-                };
+                let needed = initial_cleanup
+                    || match newest(&env, id) {
+                        None => true,
+                        Some(at) => now.duration_since(at).is_ok_and(|age| age > STALE_AFTER),
+                    };
                 let key = (env.state.clone(), id.to_owned());
                 let slot = table.get(&key);
                 let busy = slot.is_some_and(|s| match s.phase {
@@ -175,21 +235,54 @@ pub(crate) fn ensure(config: &crate::Config) -> Value {
                             failures,
                         },
                     );
-                    planned.push(id.to_owned());
+                    planned.push((id.to_owned(), r["engine"].as_str().unwrap().to_owned()));
                 }
             }
         }
         // One thread per connection: engines start side by side, and one slow or
         // failing connection never delays another's list. Publication of each
         // snapshot is still serialized by the registry fence.
-        for id in planned {
+        let mut sizes = BTreeMap::<String, usize>::new();
+        for (_, engine) in &planned {
+            *sizes.entry(engine.clone()).or_default() += 1;
+        }
+        let batches: BTreeMap<_, _> = sizes
+            .into_iter()
+            .filter(|(engine, size)| {
+                credential_collision(&env, &records).is_none()
+                    && records["connections"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .filter(|r| r["engine"] == *engine)
+                        .count()
+                        == *size
+            })
+            .map(|(engine, expected)| {
+                (
+                    engine.clone(),
+                    Arc::new(InventoryBatch {
+                        folder: folder.clone(),
+                        registry_revision: write::token(registry_bytes.as_deref()),
+                        engine,
+                        expected,
+                        results: Mutex::default(),
+                    }),
+                )
+            })
+            .collect();
+        for (id, engine) in planned {
+            let batch = batches.get(&engine).cloned();
             let spawned = std::thread::Builder::new()
                 .name("catalogue-refresh".into())
                 .spawn({
-                    let (env, id) = (env.clone(), id.clone());
-                    move || attempt(&env, &env.state.clone(), &id)
+                    let (env, id, batch) = (env.clone(), id.clone(), batch.clone());
+                    move || attempt(&env, &env.state.clone(), &id, batch.as_deref())
                 });
             if spawned.is_err() {
+                if let Some(batch) = batch {
+                    let _ = batch.complete(&env, &id, None);
+                }
                 set(
                     &(env.state.clone(), id),
                     Phase::Failed("refresh_unavailable".into()),
@@ -199,12 +292,18 @@ pub(crate) fn ensure(config: &crate::Config) -> Value {
     }
     status(config)
 }
-fn attempt(env: &RouteEnvironment, root: &std::path::Path, id: &str) {
+fn attempt(
+    env: &RouteEnvironment,
+    root: &std::path::Path,
+    id: &str,
+    batch: Option<&InventoryBatch>,
+) {
     let key = (root.to_path_buf(), id.to_owned());
     set(&key, Phase::Running);
     let started = Instant::now();
+    let mut observation = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
-        match observe_session_refresh(env, id) {
+        match observe_session_inventory(env, id, |complete| observation = Some(complete)) {
             Err("refresh_in_progress") if started.elapsed() < ATTEMPT => {
                 // Another process is observing this connection now: its list is what is wanted.
                 if newest(env, id).is_some() && started.elapsed() > Duration::from_secs(1) {
@@ -221,6 +320,14 @@ fn attempt(env: &RouteEnvironment, root: &std::path::Path, id: &str) {
         }
     }))
     .unwrap_or_else(|_| Phase::Failed("refresh_failed".into()));
+    if let Some(batch) = batch {
+        if let Err(error) = batch.complete(env, id, observation) {
+            eprintln!(
+                "workspace-service: catalogue model cleanup refused ({})",
+                error.code
+            );
+        }
+    }
     set(&key, outcome);
 }
 #[cfg(test)]

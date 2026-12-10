@@ -85,6 +85,11 @@ fn read_with(config: &crate::Config, refreshing: bool) -> Result<Value> {
     .read(ConfigReadAction::Display, &json!({"surfaces":{}}), now)
     .map_err(|e| refuse(e.code(), "Native settings read refused."))?;
     let mut view = result.settings.view;
+    let cleanup = super::routing_cleanup::notices(&environment.config.join("cortex"))?;
+    if let Some(latest) = cleanup.first() {
+        view["modelCleanup"] = latest.clone();
+        view["modelCleanupHistory"] = json!(cleanup);
+    }
     view["diagnostics"] = json!(result.settings.diagnostics);
     view["catalogueRefresh"] = refresh;
     super::project_config_save::auxiliary_models::project(&environment, &mut view);

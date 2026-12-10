@@ -159,7 +159,7 @@ fn private_directory(path: &Path) -> CoreResult<bool> {
         _ => Err(CoreError::Refused("unsafe_storage")),
     }
 }
-pub(super) fn latest_snapshot(
+pub(crate) fn latest_snapshot(
     environment: &RouteEnvironment,
     id: &str,
 ) -> CoreResult<Option<Value>> {

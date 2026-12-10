@@ -26,7 +26,7 @@ mod preset;
 #[path = "config_preset_review.rs"]
 mod preset_review;
 #[path = "config_profiles.rs"]
-mod profiles;
+pub(super) mod profiles;
 
 #[cfg(test)]
 #[path = "config_action_tests.rs"]

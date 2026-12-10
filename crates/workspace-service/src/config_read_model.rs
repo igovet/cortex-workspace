@@ -17,7 +17,7 @@ mod workspace;
 use crate::native_routes::{read, RouteEnvironment};
 pub use connections::{parse_connections, route_fingerprint};
 use cortex_core::{CoreError, CoreResult};
-pub(crate) use defaults::{defaults_document, DEFAULT_KEYS};
+pub(crate) use defaults::{defaults_document, latest_snapshot, DEFAULT_KEYS};
 pub(crate) use management::canonical as python_json;
 pub use profiles::parse_profiles;
 pub(crate) use readers::management_view as connection_management_view;

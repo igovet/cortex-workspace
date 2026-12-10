@@ -41,6 +41,7 @@ pub(crate) use product::{
 };
 mod project_config;
 mod project_config_save;
+pub(crate) mod routing_cleanup;
 pub use project_config_save::user_defaults::update_management as update_user_defaults;
 pub(crate) use project_config_save::{routing_observation, valid_cached_entry};
 mod project_registry;

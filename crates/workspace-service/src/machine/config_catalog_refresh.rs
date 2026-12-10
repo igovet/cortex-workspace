@@ -114,6 +114,14 @@ pub(crate) fn observe_session_refresh(
     env: &RouteEnvironment,
     id: &str,
 ) -> std::result::Result<Option<Value>, &'static str> {
+    observe_session_inventory(env, id, |_| {})
+}
+
+fn observe_session_inventory(
+    env: &RouteEnvironment,
+    id: &str,
+    inventory: impl FnOnce(producer::Inventory),
+) -> std::result::Result<Option<Value>, &'static str> {
     let suffix = id.strip_prefix("cn_").unwrap_or_default();
     if suffix.len() != 12
         || !suffix
@@ -132,7 +140,7 @@ pub(crate) fn observe_session_refresh(
         cortex_core::CoreError::Refused("busy") => "refresh_in_progress",
         _ => "refresh_lock_unavailable",
     })?;
-    observe_first_run(env, id)
+    observe_first_run_with(env, id, inventory)
 }
 /// Startup first-run observation of one connection (Python
 /// `connections.automatic.refresh_connection` -> `perform_refresh`, 20 seconds).
@@ -143,6 +151,14 @@ pub(crate) fn observe_session_refresh(
 pub(crate) fn observe_first_run(
     env: &RouteEnvironment,
     id: &str,
+) -> std::result::Result<Option<Value>, &'static str> {
+    observe_first_run_with(env, id, |_| {})
+}
+
+fn observe_first_run_with(
+    env: &RouteEnvironment,
+    id: &str,
+    inventory: impl FnOnce(producer::Inventory),
 ) -> std::result::Result<Option<Value>, &'static str> {
     let path = env.config.join("cortex/connections.json");
     let load = || -> Result<Value> {
@@ -156,7 +172,7 @@ pub(crate) fn observe_first_run(
         .cloned()
         .ok_or("connection_not_found")?;
     if producer::admitted(env, &r) {
-        return producer::run_guarded(env, &r, || first_run_fence(env, id, &r))
+        return producer::run_observation(env, &r, || first_run_fence(env, id, &r), inventory)
             .map(Some)
             .map_err(|e| e.code);
     }
@@ -174,6 +190,7 @@ fn first_run_fence(env: &RouteEnvironment, id: &str, observed: &Value) -> Result
         Duration::from_secs(30),
     )
     .map_err(|e| refuse(e.code(), "The registry publication lock is busy or unsafe."))?;
+    crate::machine::routing_cleanup::recover(&folder)?;
     let bytes = reader::read_plain(&folder.join("connections.json"), true)?;
     let input = registry_json::RegistryJson::parse(bytes.as_deref())?;
     let current = registry::normalize(&input.value)?;
@@ -242,6 +259,10 @@ pub(super) fn refresh_with(
     if let Some(id) = credential_collision(&env, &records) {
         return Err(collision_refusal(&id));
     }
+    crate::machine::routing_cleanup::recover(&folder)?;
+    let mut inventory =
+        std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+    let mut incomplete = std::collections::BTreeSet::<String>::new();
     let mut rows: Vec<_> = records["connections"]
         .as_object()
         .unwrap()
@@ -251,17 +272,26 @@ pub(super) fn refresh_with(
     let outcomes: Vec<_> = rows
         .into_iter()
         .map(|r| -> Result<Value> {
-            if producer::admitted(&env, r) {
-                return producer::run(&env, r, || {
+            let engine = r["engine"].as_str().unwrap();
+            let mut observed = None;
+            let result = if producer::admitted(&env, r) {
+                producer::run_observation(&env, r, || {
                     let bytes = reader::read_plain(&folder.join("connections.json"), true)?;
                     if bytes != current {
                         return Err(refuse("machine_outcome_unknown",
                             "The registry changed during catalog observation. Re-read Settings; no automatic replay is safe."));
                     }
                     Ok(())
-                });
+                }, |models| observed = Some(models))
+            } else {
+                Ok(unlaunched(&env, r))
+            };
+            if let Some(models) = observed {
+                inventory.entry(engine.into()).or_default().extend(models.models);
+            } else {
+                incomplete.insert(engine.into());
             }
-            Ok(unlaunched(&env, r))
+            result
         })
         .collect::<Result<_>>()?;
     let launched = records["connections"]
@@ -291,5 +321,7 @@ pub(super) fn refresh_with(
         &write::token(current.as_deref()),
         &write::token(after.as_deref()),
     )?;
+    inventory.retain(|engine, _| !incomplete.contains(engine));
+    crate::machine::routing_cleanup::finish_refresh(&folder, inventory, &mut reply)?;
     Ok(reply)
 }

@@ -1255,6 +1255,18 @@ impl Service {
         self: Arc<Self>,
         wall_clock: impl Fn() -> SystemTime + Send + 'static,
     ) -> io::Result<()> {
+        if !self.seeded_native {
+            if let Err(error) = machine::routing_cleanup::startup(&self.config) {
+                eprintln!(
+                    "workspace-service: model cleanup startup refused ({})",
+                    error.code
+                );
+                if error.code == "machine_outcome_unknown" {
+                    // Do not dispatch using a possibly half-installed cleanup.
+                    return Err(io::Error::other(error.code));
+                }
+            }
+        }
         let mut shutdown = self.shutdown.subscribe();
         let mut connections = JoinSet::new();
         let supervisor = tokio::spawn(self.clone().supervise());
