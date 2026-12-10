@@ -263,6 +263,12 @@ fn board_deltas_follow_worker_activity_during_an_owner_checkout_wait() {
                 "revision":1,"reason":"heavy_command_slot"
             }),
         )?;
+        // Only a wait that has lasted two seconds shows; this one has lasted longer.
+        db.execute(
+            "UPDATE runtime_events SET created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-10 seconds')
+             WHERE type='NATIVE_RESOURCE_WAITING'",
+            [],
+        )?;
         Ok(())
     })
     .unwrap();

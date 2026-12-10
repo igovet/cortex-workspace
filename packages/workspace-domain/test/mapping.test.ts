@@ -283,6 +283,10 @@ describe("decision mapping", () => {
     expect(mapDecision(wireDecision({ askedBy: "devops-engineer" })).from).toBe("devops-engineer");
     expect(mapDecision(wireDecision()).from).toBe("");
   });
+  it("keeps the runtime's blocker code for its own question", () => {
+    expect(mapDecision(wireDecision({ askedBy: "runtime", blocker: "task_stalled" })).blocker).toBe("task_stalled");
+    expect("blocker" in mapDecision(wireDecision())).toBe(false);
+  });
   it("keeps a batch member's topic label, and adds none when the asker gave none", () => {
     expect(mapDecision(wireDecision({ topic: "Paid checks" })).topic).toBe("Paid checks");
     expect("topic" in mapDecision(wireDecision())).toBe(false);

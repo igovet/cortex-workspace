@@ -368,6 +368,17 @@ pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     if release_runtime_fixed_tx(db, task)? {
         return Ok(false);
     }
+    // Independent work is still running: the task is progressing, and the parked step resumes when that work
+    // settles (its completion changes the decision snapshot). Asking now would withdraw the question moments later.
+    let running: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=? AND revision=? AND status='running'
+         AND assignment_ref IS NOT NULL)",
+        (task, revision),
+        |r| r.get(0),
+    )?;
+    if running {
+        return Ok(false);
+    }
     let mut opened = false;
     for wait in waits(db, task, revision)? {
         if !(wait["decision"].is_null() && decision_open(db, &wait)?) {

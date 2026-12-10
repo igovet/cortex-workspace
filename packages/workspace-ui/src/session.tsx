@@ -511,6 +511,7 @@ function DecisionCard(props: { m: SessionModel; d: Decision; now: number; respon
   const planning = usePlanningSprint();
   return <Switch>
     {/* A withdrawn question reads as its one-line reason; one the runtime replaced says so, so two stops never read as two different reasons. */}
+    <Match when={props.d.withdrawn && quietWithdrawn(props.d)}><div class="answered faint"><I n="x" s={14} /><span class="grow">{quietWithdrawn(props.d)}</span></div></Match>
     <Match when={props.d.withdrawn}><div class="answered"><I n="x" s={14} /><span class="grow">{withdrawnLine(props.d)}</span></div></Match>
     <Match when={props.d.answer}>{a => <Answered question={p() ? permissionLine(props.d) : props.d.text} description={props.d.description} headline={props.d.headline} topic={props.d.topic} options={props.d.kind === "question" ? props.d.options : undefined} answer={a().text} at={a().at} files={a().attachments} />}</Match>
     <Match when={props.m.view.task.closedAs === "unconfirmed"}>
@@ -633,6 +634,11 @@ function Questions(props: { m: SessionModel; asks: Decision[]; now: number; onSu
 
 /** The first line of a question: a runtime stop question's text starts with its reason. */
 const firstLine = (text: string) => text.split("\n").map(l => l.trim()).find(Boolean) ?? text;
+/** A runtime question the owner never answered and the runtime withdrew itself keeps only a quiet line, not its full text. */
+export const quietWithdrawn = (d: Decision): string | null =>
+  d.withdrawn && !d.answer && !d.replacedBy && d.from === "runtime"
+    ? d.blocker === "task_stalled" ? "A question about a stalled step was withdrawn when work resumed" : "A question from the runtime was withdrawn"
+    : null;
 export const withdrawnLine = (d: Decision) => d.replacedBy ? `Replaced by the question below: ${d.headline ?? firstLine(d.text)}` : `Withdrawn: ${d.headline ?? firstLine(d.text)}`;
 
 /** What the runtime's stop question names, as places to open: the task holding the files, the review report, the denied path. */

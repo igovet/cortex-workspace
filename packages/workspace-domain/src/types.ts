@@ -552,6 +552,8 @@ export type Decision = {
   headline?: string; targets?: DecisionTarget[];
   /** A withdrawn question the runtime replaced with a later one names that one. */
   replacedBy?: string;
+  /** The runtime's own question names why it asked (for example `task_stalled`). */
+  blocker?: string;
   /** A native engine permission request waiting for the owner: what it does, where, why it needs the owner, under which access mode. */
   permission?: { operation: string; paths: string[]; reason: string; reasonText: string; access: string; /** A command request: its redacted command line, working directory and concrete reason. */ command?: string; cwd?: string; why?: string };
 };

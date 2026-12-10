@@ -1040,6 +1040,10 @@ pub fn owner_closed_scoped(
 /// stopped tasks even if a process died before recording the end of its wait.
 type ResourceWait = (Option<String>, Option<String>, String, Option<String>);
 
+/// A resource wait is shown only once it has lasted this long and is still open: a launch that waits for a fresh
+/// sample for a fraction of a second never flashes a "waiting" state, and an ended wait is never shown.
+const RESOURCE_WAIT_MIN_SECS: f64 = 2.0;
+
 fn resource_waits(db: &Connection, task: &str) -> CoreResult<Vec<ResourceWait>> {
     let mut statement = db.prepare(
         "SELECT n.node_id, n.assignment_ref, json_extract(e.payload_json,'$.reason') AS reason,
@@ -1052,11 +1056,12 @@ fn resource_waits(db: &Connection, task: &str) -> CoreResult<Vec<ResourceWait>> 
          JOIN task_owners o ON o.task_id=t.task_id AND o.epoch=json_extract(e.payload_json,'$.owner_epoch')
          LEFT JOIN runtime_nodes n ON n.task_id=e.task_id AND n.revision=t.revision
            AND n.assignment_ref=json_extract(e.payload_json,'$.assignment_ref') AND n.status='running'
-         WHERE e.task_id=? AND e.type='NATIVE_RESOURCE_WAITING'
+         WHERE e.task_id=?1 AND e.type='NATIVE_RESOURCE_WAITING'
            AND t.revision=json_extract(e.payload_json,'$.revision')
            AND t.state IN ('PLANNING','EXECUTING','REVIEWING','VERIFYING','RECONCILING')
            AND (json_extract(e.payload_json,'$.assignment_ref') IS NULL OR n.assignment_ref IS NOT NULL)
            AND NOT EXISTS(SELECT 1 FROM task_stopped s WHERE s.task_id=e.task_id)
+           AND (julianday('now')-julianday(e.created_at))*86400.0>=?2
            AND NOT EXISTS(SELECT 1 FROM runtime_events x WHERE x.task_id=e.task_id AND x.id>e.id
                AND x.type='NATIVE_RESOURCE_WAIT_ENDED'
                AND json_extract(x.payload_json,'$.wait_id')=json_extract(e.payload_json,'$.wait_id'))
@@ -1064,7 +1069,7 @@ fn resource_waits(db: &Connection, task: &str) -> CoreResult<Vec<ResourceWait>> 
                'memory_reserve','memory_psi','memory_hard_limit','memory_recovering','command_launch_cycle')
          ORDER BY reason LIKE 'memory_%' DESC, e.id DESC LIMIT 32",
     )?;
-    let rows = statement.query_map([task], |row| {
+    let rows = statement.query_map((task, RESOURCE_WAIT_MIN_SECS), |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -2937,7 +2942,7 @@ mod orchestration_wait_tests {
     fn assignment_waits_keep_node_scope_and_external_recheck_after_restart() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT);
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT,created_at TEXT DEFAULT '2000-01-01T00:00:00+00:00');
              CREATE TABLE assignment_worktrees(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,owner_epoch INTEGER,state TEXT,plan_json TEXT);
              CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,channel_id TEXT);
              CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,stage TEXT,scope_json TEXT,result_json TEXT,dependencies_json TEXT DEFAULT '[]');
@@ -2970,7 +2975,7 @@ mod orchestration_wait_tests {
     fn host_memory_admission_waits_match_the_current_owner_and_assignment() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT);
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT,created_at TEXT DEFAULT '2000-01-01T00:00:00+00:00');
              CREATE TABLE assignment_worktrees(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,owner_epoch INTEGER,state TEXT,plan_json TEXT);
              CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,channel_id TEXT);
              CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,stage TEXT,scope_json TEXT,result_json TEXT);
@@ -3019,6 +3024,21 @@ mod orchestration_wait_tests {
             .unwrap();
         db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_RESOURCE_WAIT_ENDED','{\"wait_id\":\"w\"}')", []).unwrap();
         assert!(resource_waits(&db, "t").unwrap().is_empty());
+        // A wait that opened a moment ago is not shown yet; once it has lasted two seconds and is still open, it is.
+        let fresh = serde_json::json!({"wait_id":"fresh","revision":2,"owner_epoch":7,
+            "assignment_ref":"a","reason":"command_launch_cycle"});
+        db.execute(
+            "INSERT INTO runtime_events(task_id,type,payload_json,created_at) VALUES ('t','NATIVE_RESOURCE_WAITING',?,strftime('%Y-%m-%dT%H:%M:%f+00:00','now'))",
+            [fresh.to_string()],
+        ).unwrap();
+        assert!(resource_waits(&db, "t").unwrap().is_empty());
+        db.execute(
+            "UPDATE runtime_events SET created_at=strftime('%Y-%m-%dT%H:%M:%f+00:00','now','-3 seconds') WHERE json_extract(payload_json,'$.wait_id')='fresh'",
+            [],
+        ).unwrap();
+        assert_eq!(resource_waits(&db, "t").unwrap()[0].2, "command_launch_cycle");
+        db.execute("INSERT INTO runtime_events(task_id,type,payload_json) VALUES ('t','NATIVE_RESOURCE_WAIT_ENDED','{\"wait_id\":\"fresh\"}')", []).unwrap();
+        assert!(resource_waits(&db, "t").unwrap().is_empty());
     }
 
     /// The board and the task pages now carry the waits of every listed task. A task still planning (plan
@@ -3028,7 +3048,7 @@ mod orchestration_wait_tests {
     fn a_task_before_its_first_plan_revision_lists_no_waits() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT);
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT,created_at TEXT DEFAULT '2000-01-01T00:00:00+00:00');
              CREATE TABLE assignment_worktrees(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,owner_epoch INTEGER,state TEXT,plan_json TEXT);
              CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,channel_id TEXT);
              CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,stage TEXT,scope_json TEXT,result_json TEXT,dependencies_json TEXT DEFAULT '[]');
@@ -3056,7 +3076,7 @@ mod orchestration_wait_tests {
     fn unscheduled_waits_have_no_recheck_time_and_disappear_when_resolved() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT);
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT,created_at TEXT DEFAULT '2000-01-01T00:00:00+00:00');
              CREATE TABLE assignment_worktrees(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,owner_epoch INTEGER,state TEXT,plan_json TEXT);
              CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,channel_id TEXT);
              CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,stage TEXT,scope_json TEXT,result_json TEXT,dependencies_json TEXT DEFAULT '[]');
@@ -3228,7 +3248,7 @@ mod orchestration_wait_tests {
     fn dependency_and_handoff_waits_name_blocked_branches_but_omit_ready_sibling() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
-            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT);
+            "CREATE TABLE runtime_events(id INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT,type TEXT,payload_json TEXT,actor TEXT,created_at TEXT DEFAULT '2000-01-01T00:00:00+00:00');
              CREATE TABLE assignment_worktrees(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,owner_epoch INTEGER,state TEXT,plan_json TEXT);
              CREATE TABLE delegation_provisioning(task_id TEXT,idempotency_key TEXT,channel_id TEXT);
              CREATE TABLE runtime_nodes(task_id TEXT,revision INTEGER,node_id TEXT,assignment_ref TEXT,status TEXT,stage TEXT,scope_json TEXT,result_json TEXT,dependencies_json TEXT);
