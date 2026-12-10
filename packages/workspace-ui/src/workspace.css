@@ -1216,13 +1216,20 @@ button.step-t { text-align: left; font: inherit; }
   .tr { grid-template-columns: minmax(160px, 2fr) 72px 84px 64px minmax(96px, 1.1fr) 104px 32px; }
   .tr > :nth-child(6) { display: none; }
 }
-/* On a phone-width pane it keeps the project and what waits in it: working, needs you and review, then the way in. */
+/* On a phone-width pane each project is a stacked card: the name on its own full-width line, its counts and last activity below. */
 @container ptable (max-width: 560px) {
-  .table > .tr { min-width: 0; grid-template-columns: minmax(0, 1fr) 52px 64px 44px 44px; column-gap: 4px; }
-  .table > .tr > .row { min-width: 0; }
-  .table > .ws-tr { height: auto; min-height: 44px; }
-  .tr > :is(:nth-child(5), :nth-child(6), :nth-child(7)) { display: none; }
-  .tr.th > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .table > .tr.th { display: none; }
+  .table > .ws-tr { position: relative; height: auto; min-height: 44px; min-width: 0; padding: 8px 44px 8px 12px; row-gap: 4px; column-gap: 14px; grid-template-columns: repeat(3, auto) minmax(0, 1fr); }
+  .table > .ws-tr > .row { grid-column: 1 / -1; min-width: 0; }
+  .table > .ws-tr > :is(:nth-child(2), :nth-child(3), :nth-child(4)) { display: inline-flex; gap: 5px; align-items: baseline; font-size: var(--t-cap); }
+  .table > .ws-tr > :is(:nth-child(2), :nth-child(3), :nth-child(4))::before { color: var(--fg-3); }
+  .table > .ws-tr > :nth-child(2)::before { content: "Working"; }
+  .table > .ws-tr > :nth-child(3)::before { content: "Needs you"; }
+  .table > .ws-tr > :nth-child(4)::before { content: "Review"; }
+  .table > .ws-tr > .none:is(:nth-child(2), :nth-child(3), :nth-child(4))::after { content: "0"; color: var(--fg-3); }
+  .table > .ws-tr > :is(:nth-child(5), :nth-child(6)) { display: none; }
+  .table > .ws-tr > :nth-child(7) { grid-column: 4; justify-self: end; font-size: var(--t-cap); }
+  .table > .ws-tr > :nth-child(8) { position: absolute; top: 6px; right: 4px; }
 }
 /* The Archive's rows give up the project, machine and size columns on a compact pane, and on a phone-width one keep the
    task, its cleanup and its menu (which still holds Restore). Its filters then scroll in their own strip, never off the page. */

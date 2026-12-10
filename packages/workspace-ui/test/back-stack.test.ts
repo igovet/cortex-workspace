@@ -52,3 +52,46 @@ it("adds no history entries in the phone app, where Tauri's back-button event ow
   pushLayer(() => undefined);
   expect(push).not.toHaveBeenCalled();
 });
+
+/** The app only ever replaces the address (workspace-tabs), so a navigation is a replaceState on the layer's entry. */
+function navigate(to: string) { history.replaceState(history.state, "", to); }
+
+it("keeps the new route when the owner navigates from an open drawer or sheet", () => {
+  stop = useHistoryBack(true);
+  history.replaceState(null, "", "/m/local/new");
+  const go = vi.spyOn(history, "go").mockImplementation(() => undefined);
+  const retire = pushLayer(() => undefined);
+  navigate("/m/local/board");
+  retire();
+  expect(go).not.toHaveBeenCalled();
+  expect(location.pathname).toBe("/m/local/board");
+  // A later layer still gets its own entry and walks it back when closed without navigating.
+  const again = pushLayer(() => undefined);
+  again();
+  expect(go).toHaveBeenCalledWith(-1);
+});
+
+it("Back closes an open layer without navigating, and the route stays", () => {
+  stop = useHistoryBack(true);
+  history.replaceState(null, "", "/m/local/new");
+  const go = vi.spyOn(history, "go").mockImplementation(() => undefined);
+  let open = true;
+  const retire = pushLayer(() => { open = false; });
+  window.dispatchEvent(new PopStateEvent("popstate"));
+  retire();
+  expect(open).toBe(false);
+  expect(go).not.toHaveBeenCalled();
+  expect(location.pathname).toBe("/m/local/new");
+});
+
+it("keeps the route when a sheet above a drawer is left by navigating", () => {
+  stop = useHistoryBack(true);
+  history.replaceState(null, "", "/m/local/new");
+  const go = vi.spyOn(history, "go").mockImplementation(() => undefined);
+  const drawer = pushLayer(() => undefined);
+  const sheet = pushLayer(() => undefined);
+  navigate("/m/local/inbox");
+  sheet(); drawer();
+  expect(go).not.toHaveBeenCalled();
+  expect(location.pathname).toBe("/m/local/inbox");
+});
