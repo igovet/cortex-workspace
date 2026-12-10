@@ -161,7 +161,7 @@ The writing area shows its Markdown as it is typed, read by the same parser as t
 
 Attach and Voice keep their positions in every mode. A control that cannot be used stays visible and disabled; no words sit beside the plane, and each control says why in its own box, opened by a press or keyboard focus. Model and effort appear wherever an engine route applies. They are omitted only where no engine call exists, such as a saved comment or a stop reason, and are never shown as a fake choice. A worker's recorded model and effort are read-only.
 
-The send control is a paper-plane icon named for its real consequence: "Send message", "Send answer", "Send to <role>", "Send and reopen", "Save comment", "Save draft" or "Start planning". No generic "Send" may hide starting work or clearing an acceptance. The plane is the standard control in the row, not a round exception.
+The send control is an arrow-up icon named for its real consequence: "Send message", "Send answer", "Send to <role>", "Send and reopen", "Save comment", "Save draft" or "Start planning". No generic "Send" may hide starting work or clearing an acceptance. The plane is the standard control in the row, not a round exception.
 
 Start, Resume and Stop are the task composer's one action button while its field is empty, and entries of the task menu; with text or files the button is the plane. They are not in the title band, which shows no state chip. Enter never presses them. A running worker's composer follows the same rule: with its field empty its action button is Stop (named "Stop worker…"), which opens the worker's stop dialog; the worker's header has no Stop of its own.
 
