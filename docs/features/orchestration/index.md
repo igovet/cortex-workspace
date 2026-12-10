@@ -1754,6 +1754,13 @@ accepted plan and owns what follows:
   `plan.missing_piece`, which names what the first could not establish. A third
   is refused (`answer_plan_replan_limit`) and the coordinator is told to answer
   from what is known. The count restarts when the owner writes again.
+- When a read-only worker of the last allowed answer plan failed (every node
+  ended and at least one failed), `answer_submit` is accepted on the grounds
+  `answer_plan_partial` instead of leaving the coordinator in a dead end. The
+  answer must list each failed node id in `not_verified` (an unlisted one is
+  refused `synthesis_gaps_undisclosed`) and the runtime appends the usual "Not
+  verified" section. A failure in the first answer plan keeps the ordinary route
+  (a second answer plan) and the direct answer stays refused.
 - A plan for `changes` that follows an answer starts from the goal: it carries
   none of the answer plan's outcomes and has every gate (independent review,
   verification, synthesis).

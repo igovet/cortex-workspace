@@ -42,7 +42,7 @@ pub fn answer_plan(db: &Connection, task: &str) -> CoreResult<bool> {
 }
 
 /// Answer plans accepted since the owner last spoke or the task was reopened.
-fn answer_plans_since_owner_input(db: &Connection, task: &str) -> CoreResult<i64> {
+pub(crate) fn answer_plans_since_owner_input(db: &Connection, task: &str) -> CoreResult<i64> {
     Ok(db.query_row(
         "SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type='PLAN_ACCEPTED'
          AND json_extract(payload_json,'$.plan.deliverable')='answer'

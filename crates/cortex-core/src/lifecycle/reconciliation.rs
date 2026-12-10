@@ -495,6 +495,19 @@ fn disclosed_with_reviewed_pass(
     entries: &Value,
     use_pass: bool,
 ) -> CoreResult<String> {
+    disclosed_with_gaps(db, task, text, entries, use_pass, BTreeMap::new())
+}
+
+/// [`disclosed_with_reviewed_pass`] with `extra` gaps the result must also list (the
+/// failed nodes of the last answer plan): each is required and accepted as a name.
+fn disclosed_with_gaps(
+    db: &Connection,
+    task: &str,
+    text: &str,
+    entries: &Value,
+    use_pass: bool,
+    extra: BTreeMap<String, String>,
+) -> CoreResult<String> {
     if text.trim().is_empty() {
         return refuse("synthesis_text_required");
     }
@@ -535,7 +548,8 @@ fn disclosed_with_reviewed_pass(
     } else {
         None
     };
-    let required = gaps_with_verification(db, task, verified.as_ref())?;
+    let mut required = gaps_with_verification(db, task, verified.as_ref())?;
+    required.extend(extra);
     let missing: Vec<_> = required
         .iter()
         .filter(|(key, _)| !listed.contains_key(*key))
@@ -1843,8 +1857,27 @@ pub fn answered(db: &Connection, task: &str) -> CoreResult<bool> {
 fn holds_open(grounds: Option<&str>) -> bool {
     matches!(
         grounds,
-        Some("informational" | "informational_followup" | "answer_plan" | "answered_followup")
+        Some(
+            "informational"
+                | "informational_followup"
+                | "answer_plan"
+                | "answer_plan_partial"
+                | "answered_followup"
+        )
     )
+}
+
+/// The read-only nodes of the answer plan in force that failed, keyed like `not_verified`
+/// items (the node id) with the objective as their description.
+fn answer_plan_failed_nodes(db: &Connection, task: &str) -> CoreResult<BTreeMap<String, String>> {
+    let rows = db
+        .prepare(
+            "SELECT node_id,objective FROM runtime_nodes WHERE task_id=?1 AND status='failed'
+             AND stage='execution' AND revision=(SELECT revision FROM runtime_tasks WHERE task_id=?1)",
+        )?
+        .query_map([task], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.into_iter().map(|(id, _)| (normalized(&id), id)).collect())
 }
 
 /// The coordinator may answer after an answer plan: every worker finished, nothing runs,
@@ -1868,7 +1901,29 @@ fn answer_plan_grounds(db: &Connection, task: &str) -> CoreResult<Option<&'stati
         |r| r.get(0),
     )?;
     if unfinished {
-        return Ok(None);
+        // Dead end of the last allowed answer plan: every read-only node ended and at
+        // least one failed, while no further answer plan may start. The coordinator
+        // may then answer from the finished reports, listing the failed parts as not
+        // verified (`answer_plan_failed_nodes`).
+        let settled_with_failure: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?1 AND revision=?2 AND stage='execution' AND status='failed')
+             AND NOT EXISTS(SELECT 1 FROM runtime_nodes WHERE task_id=?1 AND revision=?2
+                 AND status NOT IN ('completed','failed'))",
+            (task, revision),
+            |r| r.get(0),
+        )?;
+        if !settled_with_failure
+            || plan::answer_plans_since_owner_input(db, task)? < plan::MAX_ANSWER_PLANS
+        {
+            return Ok(None);
+        }
+        let answered: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2
+             AND id>(SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?1 AND type='PLAN_ACCEPTED'))",
+            (task, TASK_ANSWERED),
+            |r| r.get(0),
+        )?;
+        return Ok((!answered).then_some("answer_plan_partial"));
     }
     let boundary: i64 = db.query_row(
         "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=? AND type='PLAN_ACCEPTED'",
@@ -2466,7 +2521,12 @@ fn hold_answer_tx(
     grounds: &str,
     revision: i64,
 ) -> CoreResult<Value> {
-    let text = disclosed_with_reviewed_pass(
+    let failed = if grounds == "answer_plan_partial" {
+        answer_plan_failed_nodes(db, task)?
+    } else {
+        BTreeMap::new()
+    };
+    let text = disclosed_with_gaps(
         db,
         task,
         args["text"]
@@ -2474,6 +2534,7 @@ fn hold_answer_tx(
             .ok_or(CoreError::Refused("synthesis_text_required"))?,
         &args["not_verified"],
         true,
+        failed,
     )?;
     db.execute(
         "UPDATE runtime_tasks SET synthesis=? WHERE task_id=?",
