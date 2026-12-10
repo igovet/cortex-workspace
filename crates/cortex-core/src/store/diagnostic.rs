@@ -52,13 +52,10 @@ impl CoreError {
                 "Cortex found conflicting copies during store relocation. Keep both copies and retry a writable open to reconcile them."
             }
             "store_return_pending" => {
-                "An offline return to the project was interrupted. Keep both copies and repeat the same confirmed project-store command."
-            }
-            "store_return_conflict" => {
-                "Cortex could not verify the identity of the database or files being returned to the project. Keep all copies for recovery."
+                "An older build left an interrupted return of this store to its project. Keep both copies and ask for recovery help; Cortex no longer completes that return."
             }
             "store_relocation_no_space" => {
-                "Cortex found too little free space to relocate this project store. Free space on the state filesystem and retry."
+                "Cortex found too little free space to relocate this project store. Free space on the state filesystem; the project keeps working in place and the move retries on the next activation."
             }
             "store_relocation_pending_publication" => {
                 "A publication needs reconciliation before Cortex can move this project store. Reopen the original project store and resolve the pending publication first."

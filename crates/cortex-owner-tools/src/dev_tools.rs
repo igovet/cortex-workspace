@@ -15,7 +15,7 @@ pub fn run(command: &str, argv: &[String]) -> Option<(String, i32)> {
                 Ok(()) => (String::new(), 0),
                 Err(error) => {
                     eprintln!("cortex-owner-tools: {}", error.code());
-                    eprintln!("Usage: cortex-owner-tools project-stores list | delete STORE_ID --confirm | cleanup-original STORE_ID --confirm | return-to-project PROJECT STORE_ID --confirm | purge-unbound (--all | PROJECT) (--dry-run | --confirm) [--channel release|dev]");
+                    eprintln!("Usage: cortex-owner-tools project-stores list | delete STORE_ID --confirm | cleanup-original STORE_ID --confirm | purge-unbound (--all | PROJECT) (--dry-run | --confirm) [--channel release|dev]");
                     (String::new(), 1)
                 }
             }

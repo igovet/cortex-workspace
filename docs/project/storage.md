@@ -54,7 +54,7 @@ before the format-12 move. The runtime copies SQLite and its document tree into
 a private home staging directory, checks the source snapshot and copied files,
 and rewrites store-owned paths. It installs the verified destination before the
 atomic project-side marker replacement. The private copy of the original store
-is retained under the project-side `.migration-backups/relocated-<store-id>/`.
+is first retained under the project-side `.migration-backups/relocated-<store-id>/`; the service then removes it (see below).
 An interrupted switch resumes only with matching retained evidence. An
 occupied or stale destination is validated or refused, and stale staging can
 be quarantined in the state tree. The runtime also refuses a relocation with
@@ -83,15 +83,44 @@ retained relocation originals from an accessible checkout. Run original
 cleanup first if you want to remove both copies. User-scope
 `cortex-owner-tools uninstall` preserves the home project-store tree.
 
-`cortex-owner-tools project-stores return-to-project PROJECT STORE_ID --confirm`
-copies the current database and documents back into the absolute, canonical
-project path. Stop the project's runtime before calling it. The command
-fences both locations, verifies the copy, and retains the former home store
-under `cortex/projects/.migration-backups/returned-<store-id>/` within the
-channel state root. A successful return keeps that store project-local on
-subsequent opens. If a switch was interrupted, retry the same confirmed
-command for `store_return_pending`. `store_return_conflict` preserves the
-conflicting locations for inspection.
+### Project history lives only in the state root
+
+Every project database lives only in the channel's state root, on the system
+disk. Whenever the Workspace service activates a project (at service start for a
+project that was active, otherwise on first open) it opens the store for writing
+and, when it finds a project-local store (`<project>/.cortex/cortex.sqlite3`, or
+`.cortex-dev`, including a format-12 store that an earlier build returned to its
+project and marked with `.returned-store.json`), moves it itself. The open runs
+in a blocking task off the service's request path, so the UI stays responsive and
+shows “Moving project history…”; the service also logs `moving project history of
+<project> to <home>` and `moved project history` lines on stderr.
+
+The move is the fenced relocation described above: the database is copied with
+SQLite's backup API under the exclusive access lock, the published Markdown tree
+and report folders are copied beside it, and both copies are verified (integrity
+check, every catalogued table's contents and every file's digest) before the home
+copy is installed and the project keeps only its location marker. The marker of
+a returned store is discarded and the copy gets a fresh binding. After the
+verified switch the service removes the retained project-side originals
+(`.migration-backups/relocated-<store-id>/`), also those that relocations made by
+earlier builds left. A crash at any point leaves either the untouched source or a
+verified destination: stale or partial staging is deleted and redone, and the
+source is never removed before the destination is verified. If removing the
+originals fails (for example a busy store) they stay and the next activation
+retries.
+
+The relocation first checks free space on the state filesystem (the source size
+plus 10%). With too little space it refuses with `store_relocation_no_space`
+without copying anything, logs the reason, and the project keeps working in
+place; the next activation tries again. Linked worktrees share their main
+checkout's store, so opening any of them moves the same store once. Read-only
+opens never move a store. No owner command returns a store to its project:
+`project-stores return-to-project` was removed, and a store returned by an older
+build is moved back to the state root the next time its project is activated.
+The copy that return left under
+`cortex/projects/.migration-backups/returned-<store-id>/` is retained history
+the owner may delete by hand.
+
 
 The writable format-12 installer maintains `native_worktree_starts` for Start
 intent, provision evidence and cleanup disposition. `task_workspaces` retains
@@ -474,7 +503,7 @@ cortex-owner-tools project-stores purge-unbound (--all | PROJECT_ROOT) --dry-run
 cortex-owner-tools project-stores purge-unbound (--all | PROJECT_ROOT) --confirm [--channel release|dev]
 ```
 
-`--dry-run` prints one JSON line per project with candidates by runtime state and the retained tasks with the reason, and changes nothing; it opens each store read-only and works while the service runs. A project's store is resolved as the service resolves it, so a store returned to its checkout (`.returned-store.json`) and a relocated home store are both found; `--all` covers every project in the channel's `projects.json` plus every relocated home store, and a project whose store cannot be opened prints `error` and `detail`. `--channel` selects the stores of the other channel from the same build. `--confirm` deletes each candidate with every dependent row and private file through the same dependency list as the archived-task purge, eight tasks per exclusive-lock acquisition, then rewrites the database once (it refuses with `insufficient_space` when the free disk is smaller than the database). A Workspace-bound task is never selected. A task is kept and reported when it was active within the last hour, has a live process of the current boot, a retained worktree record or unintegrated work (`assignment_worktree_unintegrated`, `assignment_worktree_retained_checkout`, `worktree_retained`). Git worktrees are never removed by this command.
+`--dry-run` prints one JSON line per project with candidates by runtime state and the retained tasks with the reason, and changes nothing; it opens each store read-only and works while the service runs. A project's store is resolved as the service resolves it, so a store still in its checkout (before the activation that moves it) and a relocated home store are both found; `--all` covers every project in the channel's `projects.json` plus every relocated home store, and a project whose store cannot be opened prints `error` and `detail`. `--channel` selects the stores of the other channel from the same build. `--confirm` deletes each candidate with every dependent row and private file through the same dependency list as the archived-task purge, eight tasks per exclusive-lock acquisition, then rewrites the database once (it refuses with `insufficient_space` when the free disk is smaller than the database). A Workspace-bound task is never selected. A task is kept and reported when it was active within the last hour, has a live process of the current boot, a retained worktree record or unintegrated work (`assignment_worktree_unintegrated`, `assignment_worktree_retained_checkout`, `worktree_retained`). Git worktrees are never removed by this command.
 
 ## Explicit task retention
 

@@ -2,7 +2,6 @@
 //! Mirrors migrate.py:141-275 and rollback:278-377. Maintenance holds the
 //! exclusive access fence; restore also excludes live reusable Rust connections.
 mod relocation;
-mod return_to_project;
 use super::{
     locks::{self, AccessLock},
     schema, ProjectKey,
@@ -11,8 +10,8 @@ use crate::{error::refuse, CoreError, CoreResult};
 pub(crate) use relocation::{
     relocate12, retained_identity, verify_retained_original, COMPLETE, INTENT,
 };
-pub use return_to_project::return_to_project;
-pub(crate) use return_to_project::{returned_locally, PENDING as RETURN_PENDING};
+/// Journal of an interrupted return of a store to its project by an earlier build.
+pub(crate) const RETURN_PENDING: &str = ".return-intent.json";
 use rusqlite::{backup::Backup, config::DbConfig, Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,6 +26,19 @@ use std::{
 pub struct RestoreReceipt {
     pub restored_version: i64,
     pub backup_digest: String,
+}
+/// Marker an earlier build left in a project whose store its owner returned to
+/// the checkout. It has no meaning now: stores live only in the channel's state
+/// root, and the open that follows relocates the returned store there.
+const RETURNED_MARKER: &str = ".returned-store.json";
+pub(crate) fn discard_returned_marker(anchor: &Path) -> CoreResult<()> {
+    let marker = anchor.join(RETURNED_MARKER);
+    if marker.symlink_metadata().is_ok() {
+        locks::regular(&marker)?;
+        fs::remove_file(&marker)?;
+        locks::sync_directory(anchor)?;
+    }
+    Ok(())
 }
 // Crash injection exists only in the unit-test executable, never in the library.
 fn checkpoint(_point: &str) {

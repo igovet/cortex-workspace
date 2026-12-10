@@ -571,6 +571,40 @@ fn live_binding_connection(key: &ProjectKey) -> CoreResult<Connection> {
     )?)
 }
 
+/// Moves a project-local store to the channel's state root. Too little free space
+/// there is not fatal: nothing has been copied or changed, the store stays where
+/// it is, and the next initializing open tries again.
+fn relocate_or_stay(key: &ProjectKey, home: &Path) -> CoreResult<bool> {
+    eprintln!(
+        "cortex: moving project history of {} to {}",
+        key.root().display(),
+        home.display()
+    );
+    match super::migration::relocate12(key, home) {
+        Ok(()) => {
+            eprintln!("cortex: moved project history of {}", key.root().display());
+            Ok(true)
+        }
+        Err(error) if error.code() == "store_relocation_no_space" => {
+            eprintln!(
+                "cortex: not enough free space to move project history of {}; it stays in the project until space is freed (store_relocation_no_space)",
+                key.root().display()
+            );
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn stay_local(key: ProjectKey, anchor: &Path) -> CoreResult<Resolution> {
+    let guard =
+        locks::AccessLock::acquire(&anchor.join(".access.lock"), true, true, Duration::ZERO)?;
+    Ok(Resolution::local(
+        key.at_directory(anchor.to_path_buf()),
+        Some(guard),
+    ))
+}
+
 pub(super) fn resolve_open(
     key: ProjectKey,
     mode: OpenMode,
@@ -610,8 +644,10 @@ pub(super) fn resolve_open(
     if exists(&anchor.join(super::migration::RETURN_PENDING))? {
         return refuse("store_return_pending");
     }
-    if super::migration::returned_locally(&key, &home)? {
-        return Ok(Resolution::local(key.at_directory(anchor), Some(guard)));
+    if initialize {
+        // Stores live only in the channel's state root. A store that an earlier
+        // build returned to its project is relocated like any project-local one.
+        super::migration::discard_returned_marker(&anchor)?;
     }
     let anchor_exists = exists(&anchor_db)?;
     let home_exists = exists(&home_db)?;
@@ -628,7 +664,9 @@ pub(super) fn resolve_open(
         root.validate(home.parent().unwrap())?;
         require_local(&home)?;
         drop(guard);
-        super::migration::relocate12(&key, &home)?;
+        if !relocate_or_stay(&key, &home)? {
+            return stay_local(key, &anchor);
+        }
         return resolve_open(key, mode, wait);
     }
     if anchor_exists && !empty_placeholder {
@@ -650,7 +688,9 @@ pub(super) fn resolve_open(
                 require_local(&home)?;
             }
             drop(guard);
-            super::migration::relocate12(&key, &home)?;
+            if !relocate_or_stay(&key, &home)? {
+                return stay_local(key, &anchor);
+            }
             return resolve_open(key, mode, wait);
         }
         return Ok(Resolution::local(key.at_directory(anchor), Some(guard)));

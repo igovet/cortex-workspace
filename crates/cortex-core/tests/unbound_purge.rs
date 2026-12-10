@@ -127,29 +127,37 @@ fn dry_run_counts_while_another_handle_holds_the_store_but_deletion_is_refused()
 }
 
 #[test]
-fn a_store_returned_to_its_checkout_is_found_through_the_home_project_key() {
-    use cortex_core::store::{administration, migration, StoreRoot};
+fn a_project_local_store_is_found_in_place_and_after_its_relocation_through_the_home_project_key() {
+    use cortex_core::{
+        store::{administration, StoreRoot},
+        ProjectKey,
+    };
     let project = Project::new();
     let state = Project::new();
     let root = StoreRoot::new(&state.0, StoreChannel::Release).unwrap();
     let key = root.project_key(&project.0).unwrap();
-    let store = Store::open(key.clone(), OpenMode::Initialize).unwrap();
-    task(&store, "old-unbound", "COMPLETED", OLD);
-    task(&store, "old-bound", "COMPLETED", OLD);
-    bind(&store, "old-bound");
-    drop(store);
-    let listed = administration::list(&root).unwrap();
-    assert_eq!(listed.len(), 1);
-    migration::return_to_project(&key, &listed[0].store_id, true).unwrap();
-    // Returned: it no longer appears in the home listing but the same key still resolves it.
-    assert!(administration::list(&root).unwrap().is_empty());
-    assert!(project.0.join(".cortex/.returned-store.json").is_file());
-    let reader = Store::read_for_workspace_retention(root.project_key(&project.0).unwrap()).unwrap();
+    let local = Store::open(
+        ProjectKey::new(key.root(), key.channel()).unwrap(),
+        OpenMode::Initialize,
+    )
+    .unwrap();
+    task(&local, "old-unbound", "COMPLETED", OLD);
+    task(&local, "old-bound", "COMPLETED", OLD);
+    bind(&local, "old-bound");
+    drop(local);
+    // Still project-local: read-only retention resolves it in place.
+    let reader = Store::read_for_workspace_retention(key.clone()).unwrap();
     assert_eq!(reader.key().directory(), project.0.join(".cortex"));
+    drop(reader);
+    // The next initializing open moves it to the state root.
+    drop(Store::open(key.clone(), OpenMode::Initialize).unwrap());
+    assert_eq!(administration::list(&root).unwrap().len(), 1);
+    let reader = Store::read_for_workspace_retention(key.clone()).unwrap();
+    assert_eq!(reader.key().directory(), key.home_directory().unwrap());
     let report = reader.count_unbound_tasks(IDLE).unwrap();
     assert_eq!((report.candidates, report.bound_untouched), (1, 1));
     drop(reader);
-    let writer = Store::open_for_workspace_retention(root.project_key(&project.0).unwrap()).unwrap();
+    let writer = Store::open_for_workspace_retention(key).unwrap();
     assert_eq!(writer.purge_unbound_tasks(false, 8, IDLE).unwrap().deleted, 1);
     assert!(exists(&writer, "old-bound"));
     assert!(!exists(&writer, "old-unbound"));

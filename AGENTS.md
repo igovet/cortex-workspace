@@ -160,9 +160,9 @@ storage with a verified location marker. For a format-11 input,
 `OpenMode::InspectImmutable` and `LiveReadOnly` leave the store untouched and
 report `legacy_storage_migration_required`. Format 10 and unknown formats
 remain fail-closed (`unsupported_storage`). The format upgrade runs automatically
-and format backup restore remains a library operation. The owner's
-`project-stores return-to-project` command returns a relocated format-12 store
-to its checkout. Read-path indexes and planner statistics are in-format additions, not a
+and format backup restore remains a library operation. The service moves any
+project-local store, a format-12 one included, to the channel state root on
+activation and removes the project-side copy (no owner command returns a store to its checkout). Read-path indexes and planner statistics are in-format additions, not a
 format change: every `OpenMode::Initialize` open of a format-12 store creates a
 missing additive index inside its `BEGIN IMMEDIATE` install transaction and runs
 SQLite's bounded `PRAGMA optimize` under the exclusive access lock; read-only and
