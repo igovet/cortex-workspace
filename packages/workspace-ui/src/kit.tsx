@@ -189,6 +189,11 @@ export function Pop(props: { id: string; manual?: boolean; lazy?: boolean; class
   let frame = 0;
   const position = () => {
     frame = 0;
+    if (trigger && !trigger.isConnected) {
+      // The trigger remounted while the popup stayed open: find its replacement, else leave the popup where it is.
+      trigger = [...document.querySelectorAll<HTMLElement>("[popovertarget]")].find(button => button.getAttribute("popovertarget") === props.id && button.getBoundingClientRect().width > 0) ?? null;
+      if (!trigger) { keepInside(el); return; }
+    }
     if (!trigger || !align) { keepInside(el); return; }
     if (document.documentElement.dataset.shell === "phone" || document.documentElement.dataset.sheetUi !== undefined) return;
     const box = trigger.getBoundingClientRect();

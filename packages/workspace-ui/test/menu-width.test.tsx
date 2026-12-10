@@ -49,6 +49,22 @@ it("anchors a right-aligned menu under its trigger and keeps it in the window", 
   expect(pop.style.translate).toBe("-354px 0px");
 });
 
+it("follows a trigger that remounted while its menu stayed open instead of falling to the window corner", () => {
+  Object.defineProperties(window, { innerWidth: { value: 1000, configurable: true }, innerHeight: { value: 800, configurable: true } });
+  dispose = render(() => <WsContext.Provider value={ws}><button popovertarget="m-re" id="t1">more</button><Pop id="m-re" align="right"><MenuItem label="One" /></Pop></WsContext.Provider>, document.body);
+  const first = document.getElementById("t1")!, pop = document.getElementById("m-re")!;
+  first.getBoundingClientRect = () => new DOMRect(900, 40, 28, 28);
+  pop.getBoundingClientRect = () => new DOMRect(572, 72, 356, 60);
+  pop.dispatchEvent(Object.assign(new Event("beforetoggle"), { newState: "open" }));
+  expect(pop.style.top).toBe("72px");
+  const second = document.createElement("button");
+  second.setAttribute("popovertarget", "m-re");
+  second.getBoundingClientRect = () => new DOMRect(900, 140, 28, 28);
+  first.replaceWith(second);
+  pop.dispatchEvent(Object.assign(new Event("toggle"), { newState: "open" }));
+  expect(pop.style.top).toBe("172px");
+});
+
 it("uses the actual opener for a programmatic menu even when another control targets it", () => {
   dispose = render(() => <><button popovertarget="m-program">default</button><button id="invoker">More</button><Pop id="m-program" align="right">Presets</Pop></>, document.body);
   const pop = document.getElementById("m-program")!, trigger = document.getElementById("invoker")!;

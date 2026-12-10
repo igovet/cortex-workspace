@@ -182,8 +182,8 @@
 .work-fold > summary .i, .work-fold-link .i { flex: none; color: var(--fg-3); }
 .work-folds :is(.work-fold > summary, .work-fold-link):is(:hover, :focus-visible) { background: transparent; }
 .work-folds :is(.work-fold > summary, .work-fold-link):is(:hover, :focus-visible) .work-fold-label { text-decoration: underline; text-underline-offset: 3px; }
-.work-fold-label { font-weight: 550; }
-.work-fold-value { margin-inline-start: auto; font-size: var(--t-cap); color: var(--fg-2); overflow-wrap: anywhere; text-align: end; }
+.work-fold-label { font-weight: 550; flex: none; white-space: nowrap; }
+.work-fold-value { margin-inline-start: auto; font-size: var(--t-cap); color: var(--fg-2); min-width: 0; overflow-wrap: anywhere; text-align: end; }
 .work-fold-value.st-bad { color: var(--danger); }
 .work-fold-chevron { margin-inline-start: auto; transition: transform 120ms ease; }
 .work-fold-value + .work-fold-chevron { margin-inline-start: 0; }
@@ -224,7 +224,7 @@ html[data-shell="phone"] .work-folds :is(.work-fold > summary, .work-fold-link) 
 .dock-worker-detail .d-title { flex-wrap: wrap; gap: 3px 8px; overflow-wrap: anywhere; }
 .dock-worker-detail .d-title > .st { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; align-items: flex-start; }
 .dock-worker-detail .d-title > .st > .i { flex: none; }
-.dock-worker-detail .stream-in { padding: 10px 12px 16px; }
+.dock-worker-detail .stream-in { padding: 10px 16px 16px; }
 .ws-worker-result .worker-outcome-label { display: flex; align-items: baseline; gap: 8px; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 .worker-outcome-label .i, .worker-outcome-report .i { flex: none; align-self: center; }
 .worker-outcome-report { display: flex; align-items: baseline; gap: 8px; padding: 10px 12px 0; color: var(--fg-2); }
@@ -293,15 +293,15 @@ html[data-shell="phone"] .work-dock-head .work-dock-tab > .i { width: 15px; heig
 /* The right panel on a phone is a drawer like the menu: a drag (drawer-gesture.ts) writes --dp on the layout, 0 shut and 1 open, and the
    panel and the backdrop both follow it. Shut, the panel waits off to the right; `display` is transitioned discretely so it leaves
    the layout only after it has slid out. */
-.ws-app[data-shell="phone"] .ws-right-backdrop { opacity: 0; visibility: hidden; pointer-events: none; }
-.ws-app[data-shell="phone"] .ws-right-backdrop[data-open] { opacity: 1; visibility: visible; pointer-events: auto; }
-.ws-app[data-shell="phone"] [data-dock-dragging] > .ws-right-backdrop { opacity: var(--dp); visibility: visible; }
+.ws-app:is([data-shell="phone"], [data-compact-web]) .ws-right-backdrop { opacity: 0; visibility: hidden; pointer-events: none; }
+.ws-app:is([data-shell="phone"], [data-compact-web]) .ws-right-backdrop[data-open] { opacity: 1; visibility: visible; pointer-events: auto; }
+.ws-app:is([data-shell="phone"], [data-compact-web]) [data-dock-dragging] > .ws-right-backdrop { opacity: var(--dp); visibility: visible; }
 .ws-app[data-shell="phone"] aside.work-dock.work-dock.work-dock { box-shadow: var(--elev-3); border-start-start-radius: 16px; border-end-start-radius: 16px; }
 .ws-app[data-shell="phone"] .work-dock[hidden] { display: none; transform: translateX(100%); box-shadow: none; }
 .ws-app[data-shell="phone"] [data-dock-dragging] > .work-dock { display: flex; transform: translateX(calc((1 - var(--dp)) * 100%)); }
 @media (prefers-reduced-motion: no-preference) {
-  .ws-app[data-shell="phone"] .ws-right-backdrop { transition: opacity var(--motion-slow) var(--ease-out), visibility 0s linear var(--motion-slow); }
-  .ws-app[data-shell="phone"] .ws-right-backdrop[data-open] { transition-delay: 0s; }
+  .ws-app:is([data-shell="phone"], [data-compact-web]) .ws-right-backdrop { transition: opacity var(--motion-slow) var(--ease-out), visibility 0s linear var(--motion-slow); }
+  .ws-app:is([data-shell="phone"], [data-compact-web]) .ws-right-backdrop[data-open] { transition-delay: 0s; }
   .ws-app[data-shell="phone"] .work-dock { transition: transform var(--motion-slow) var(--ease-out), box-shadow var(--motion-slow) var(--ease-out), display var(--motion-slow) allow-discrete; }
   .ws-app[data-shell="phone"] .work-dock[hidden] { transition-duration: var(--motion-base); transition-timing-function: cubic-bezier(.4, 0, 1, 1); }
   @starting-style { .ws-app[data-shell="phone"] .work-dock { transform: translateX(100%); } }

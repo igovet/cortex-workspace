@@ -41,3 +41,5 @@
   box-shadow: none;
 }
 .sidechat-docked .sidechat-head { cursor: auto; }
+/* Clear is a borderless text button: its words, not its padding, end on the composer's right edge above it. */
+.sidechat-actions > .btn:not(.btn-line, .btn-primary):last-child { margin-inline-end: -8px; }

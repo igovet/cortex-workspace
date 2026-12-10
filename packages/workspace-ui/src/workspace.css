@@ -1866,3 +1866,20 @@ html:has(.ws-pane:not([data-parked]) .mobile-sprint-bar) { overscroll-behavior-x
 .l-page:has(.mobile-sprint-bar) .ws-list .lrow > :is(:nth-child(3), :nth-child(5)) { display: none; }
 .dc-discard { display: grid; gap: 4px; padding: 8px 12px; }
 .dc-discard-files { margin: 0; padding-left: 18px; max-height: 8em; overflow: auto; font-family: var(--ws-mono, monospace); }
+/* The Git split's main half never shortens its label: the band gives it room and the narrow container rule above swaps it for an icon. */
+.tb-actions .split.hs > .hs-a { max-width: none; overflow: visible; }
+.tb-actions .split.hs > .hs-a > .hs-t { max-width: none; overflow: visible; text-overflow: clip; }
+/* The editor's tab strip and file bar wrap instead of ellipsizing: a lone open tab and the diff stat keep their whole text, and the
+   view switch, save state and buttons drop to a row of their own when the pane is narrow. */
+.etabs { flex-wrap: wrap; height: auto; min-height: 38px; overflow: visible; row-gap: 4px; padding-bottom: 4px; }
+.etab-list { min-width: min(100%, max-content); }
+.etab-list > .etab:only-child { flex: none; max-width: none; }
+.etab-list > .etab:only-child > .trunc { overflow: visible; text-overflow: clip; }
+.ecrumb.l-toolbar { height: auto; min-height: var(--toolbar-h-sm); flex-wrap: wrap; row-gap: 4px; padding-block: 3px; }
+.ecrumb .l-z-mid { flex: 1 1 8ch; }
+.ecrumb .l-z-end { max-width: 100%; margin-inline-start: auto; flex-wrap: wrap; gap: 4px; }
+.ws-crumb { flex-wrap: wrap; row-gap: 2px; }
+.ws-crumb > .trunc { min-width: min(100%, max-content); }
+.ws-crumb > .ws-against { flex: 0 0 auto; min-width: max-content; max-width: none; margin-left: 0; padding-left: 0; overflow: visible; text-overflow: clip; white-space: nowrap; }
+/* Latest hangs above the status capsule, never over it: the capsule is the first line of the composer surface (28 px and its 8 px margin). */
+.dock:has(.mc-status) > .pill-band { bottom: calc(100% + 36px); }

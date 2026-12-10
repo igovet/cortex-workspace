@@ -795,7 +795,7 @@ export function CompactWebActions(props: { tabs: JSX.Element }) {
   const target = () => ctx.sprint() ? "m-sprint-menu" : route().name === "project" && ctx.summary() ? "m-project" : menu;
   return <>
     {/* On a task, the dots are the task's own menu; the tabs and workspace commands have their own button beside them. */}
-    <Show when={ctx.view()}>{v => <button class="ib" type="button" aria-label="Task actions" onClick={e => ws.openTaskMenu(v().id, e.currentTarget)}><I n="more" /></button>}</Show>
+    <Show when={ctx.view()?.id}>{id => <button class="ib" type="button" aria-label="Task actions" onClick={e => ws.openTaskMenu(id(), e.currentTarget)}><I n="more" /></button>}</Show>
     <button class="ib" type="button" aria-label={ctx.view() ? "Tabs and workspace" : "More actions"} aria-haspopup={target() === menu ? "dialog" : "menu"} popovertarget={target()}><I n={ctx.view() ? "layers" : "more"} /></button>
     <Pop id={menu} class="compact-web-actions" align="right" role="dialog" label="More actions">
       {props.tabs}
@@ -806,7 +806,7 @@ export function CompactWebActions(props: { tabs: JSX.Element }) {
         <Show when={ws.inspectable()}><button type="button" class="btn btn-line" aria-pressed={ws.panels.inspectorVisible()} onClick={e => { closePop(e.currentTarget); ws.panels.toggleInspector(); }}><I n="panel-right" s={14} />Inspector</button></Show>
         <button type="button" class="btn btn-line" popovertarget="m-machine"><I n="laptop" s={14} />Machine</button>
         <button type="button" class="btn btn-line" popovertarget="m-new"><I n="plus" s={14} />New task or sprint</button>
-        <Show when={ctx.object()} keyed>{object => <CopyObjectId object={object} />}</Show>
+        <Show when={ctx.object()} keyed>{object => <CopyObjectId labeled object={object} />}</Show>
       </div>
       <Show when={ctx.view()}>{view => <div class="compact-web-commands">
         <TaskTitle view={view()} />
