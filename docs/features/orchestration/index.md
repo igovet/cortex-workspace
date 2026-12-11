@@ -1160,11 +1160,14 @@ the previous structured findings with their original node and revision, the
 repairs already scheduled, and the current plan nodes that can receive the
 finding. The current nodes are resolved again against the new scopes after a
 plan revision.
-`TaskMachine.add_fix()` confines fixes to the named
-tasks only when every finding names a task of the accepted plan, is
-`cross_cutting: false`, and lists only files the runtime itself finds inside that
-task's scope (the same path rules and scope matcher as the gateway). Each such
-fix receives its own findings and the review's `report_ref`. The worker repairs
+`TaskMachine.add_fix()` confines fixes to the tasks that own the findings'
+files at plan time (the same path rules and scope matcher as the gateway). Each
+file of a finding goes to the named task when its scope covers the file,
+otherwise to the current sibling task whose scope does; a cross-cutting finding
+goes to every task whose scope covers one of its files. A task's fix lists only
+the files assigned to it and names the sibling fixes that repair the finding's
+other files, so no fix is sent to edit a file another task holds. Each such fix
+receives its own findings and the review's `report_ref`. The worker repairs
 the cause, checks nearby uses of the same mechanism within the assigned scope,
 and reports changed paths, sibling locations checked, verification and findings
 that remain open. The next independent review starts with the repair reports,
@@ -1182,8 +1185,8 @@ findings to the coordinator (`RETURNED_TO_COORDINATOR`, `review_findings_unowned
 `finding_routes`), so the coordinator plans the repair by the role that owns the
 file instead of every task receiving findings about files it does not own.
 Otherwise, absent findings or unconfinable findings (a cross-cutting finding with
-one affected task, a file outside the named task's scope that another task owns,
-an unknown reference, or findings too long for one objective) produce the
+one affected task, an unknown reference, or findings too long for one objective)
+produce the
 conservative fix of every original plan task
 with the review summary. These broad fallback fixes
 retain the original plan's direct dependency edges: each fix depends on the

@@ -2423,6 +2423,72 @@ fn cross_cutting_review_finding_schedules_only_the_affected_branches() {
     assert_eq!(state(&s), "EXECUTING");
 }
 
+#[test]
+fn a_finding_naming_a_sibling_file_is_split_to_the_branch_that_owns_each_file() {
+    for cross_cutting in [true, false] {
+        let (_p, s, _) = setup();
+        let mut e = evidence('b');
+        finish_execution(&s, &mut e);
+        s.write(|db| {
+            db.execute(
+                "INSERT INTO runtime_nodes VALUES ('t',1,'b','worker-backend-dev','Docs branch','[]','[\"docs\"]','execution','completed',NULL,'{}')",
+                [],
+            )?;
+            add_review_tx(db, "t", &e)?;
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed',result_json=? WHERE node_id='_review_1'",
+                [json!({"verdict":"REQUEST_CHANGES","summary":"shared contract","report_ref":"review","findings":[
+                    {"node":"n","cross_cutting":cross_cutting,"files":["src/lib.rs","docs/api.md"],
+                        "fix":"Keep the preset and its documentation aligned"}
+                ]}).to_string()],
+            )?;
+            cortex_core::lifecycle::review::advance_tx(db, "t")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(state(&s), "EXECUTING", "{cross_cutting}");
+        let objective = |node: &str| -> String {
+            s.read(|db| {
+                Ok(db.query_row(
+                    "SELECT objective FROM runtime_nodes WHERE task_id='t' AND node_id=?",
+                    [node],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+        };
+        // Each repair edits only the file its branch owns and names the sibling repair
+        // for the other one, so neither needs access to a file the other holds.
+        let own = objective("_fix_1_n");
+        assert!(own.contains("- Files: src/lib.rs\n"), "{own}");
+        assert!(own.contains("docs/api.md (repair _fix_1_b)"), "{own}");
+        let sibling = objective("_fix_1_b");
+        assert!(sibling.contains("- Files: docs/api.md\n"), "{sibling}");
+        assert!(
+            sibling.contains("src/lib.rs (repair _fix_1_n)"),
+            "{sibling}"
+        );
+        let requested = latest_payload(&s, "REVIEW_CHANGES_REQUESTED");
+        assert_eq!(requested["targeted"], true, "{cross_cutting}");
+        let mut fixes = requested["fixes"].as_array().unwrap().clone();
+        fixes.sort_by_key(|fix| fix.to_string());
+        assert_eq!(fixes, vec![json!("_fix_1_b"), json!("_fix_1_n")]);
+        let routes = requested["finding_routes"].as_array().unwrap();
+        assert_eq!(routes[0]["current_plan_nodes"], json!(["b", "n"]));
+        assert_eq!(routes[0]["repair_nodes"], json!(["_fix_1_b", "_fix_1_n"]));
+        let returned: i64 = s
+            .read(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='RETURNED_TO_COORDINATOR'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(returned, 0, "{cross_cutting}");
+    }
+}
+
 /// Review findings at plan revision 1 against a node replanned away in revision 0
 /// whose file no current branch owns. Returns the scheduled `_fix_` nodes.
 fn review_with_orphaned_finding(cross_cutting: bool) -> (Project, Store, Vec<String>) {

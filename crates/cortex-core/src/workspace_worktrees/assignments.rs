@@ -2586,9 +2586,20 @@ fn integrate_ordinary(
         let mut before = ordinary::Baseline::new();
         let mut original = ordinary::Baseline::new();
         let resolver_plan = disposition::resolver_plan(db, task, assignment)?;
+        // Paths whose destination already holds exactly the copy's version (an
+        // earlier copy of the same output, or the same edit made elsewhere) need
+        // no transfer and are no conflict. They stay in the recorded before/after
+        // evidence, unchanged, so recovery and readback still cover them.
+        let mut present = std::collections::BTreeSet::new();
         for path in &paths {
             let current = ordinary::version(target, path)?;
             let expected = ordinary_original(db, task, target, source, baseline, path)?;
+            if current == delta[path] {
+                present.insert(path.clone());
+                before.insert(path.clone(), current);
+                original.insert(path.clone(), expected);
+                continue;
+            }
             if current != expected {
                 // A runtime-recorded write or a commit on the destination branch
                 // explains the change; the three-way merge below combines it.
@@ -2654,11 +2665,18 @@ fn integrate_ordinary(
                 return refuse("assignment_worktree_conflict_changed");
             }
         }
-        let merge = ordinary::effect(target, &source.path, &before, &delta, &original,
+        let transferred = delta.iter().filter(|(path, _)| !present.contains(*path))
+            .map(|(path, version)| (path.clone(), version.clone())).collect::<ordinary::Baseline>();
+        let merge = ordinary::effect(target, &source.path, &before, &transferred, &original,
             |path, base| ordinary_baseline_text(db, task, source, baseline, path, &base.1),
             resolution.and_then(|(_, resolved)| resolved.as_object()))?;
         let (effect, after, merged) = match merge {
-            Ok(merge) => merge,
+            Ok((effect, mut after, merged)) => {
+                for path in &present {
+                    after.insert(path.clone(), before[path].clone());
+                }
+                (effect, after, merged)
+            }
             Err(files) => {
                 if resolution.is_some() {
                     return refuse("assignment_worktree_conflict_changed");
@@ -2712,11 +2730,12 @@ fn integrate_ordinary(
             "ignored_copies_root":custody.as_ref().map(|_| crate::digest(target.as_os_str().as_encoded_bytes())),
             "removed_paths":delta.iter().filter(|(_, fingerprint)| fingerprint.is_none())
                 .map(|(path, _)| path).collect::<Vec<_>>(),
+            "already_present":present,
             "conflict_id":resolution.map(|(conflict, _)| &conflict["conflict_id"])
         }))?;
-        Ok(Some((before, index, effect, after, merged, head)))
+        Ok(Some((before, index, effect, after, merged, head, present)))
     })?;
-    let Some((before, index, effect, after, merged, head)) = prepared else {
+    let Some((before, index, effect, after, merged, head, present)) = prepared else {
         return refuse("assignment_worktree_conflict");
     };
     let applied = store.write(|db| {
@@ -2814,7 +2833,7 @@ fn integrate_ordinary(
         let event = event_tx(db, task, "ASSIGNMENT_WORKTREE_INTEGRATED", json!({
             "revision":revision,"assignment_ref":assignment,"checkout_id":source.id,"base":source.base_sha,
             "target_after":target_after,"paths":paths,"path_hashes":changed,"target_fingerprints":after,
-            "removed_paths":removed,
+            "removed_paths":removed,"already_present":present,
             "ordinary_target":root_digest,"sprint_dirty_batch":source.ordinary_batch_id,
             "target_head":head,"three_way":merged,"elapsed_ms":started.elapsed().as_millis().max(1) as u64,
             "conflict_id":resolution.map(|(conflict, _)| &conflict["conflict_id"])
@@ -3244,6 +3263,7 @@ fn integrate_ready_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("assignments/already_present_tests.rs");
     include!("assignments/android_recovery_tests.rs");
     include!("assignments/busy_transfer_tests.rs");
     include!("assignments/cleanup_tests.rs");

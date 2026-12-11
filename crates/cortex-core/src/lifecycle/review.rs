@@ -1142,6 +1142,45 @@ fn repair_target<'a, 'path>(
     candidates.next().is_none().then_some(id)
 }
 
+/// Assign every file of a finding to the current branches that own it at plan time.
+/// A local finding gives each file to one branch: the preferred branch (the
+/// finding's own) when its scope covers the file, otherwise the first branch whose
+/// scope does. A cross-cutting finding gives each file to every branch whose scope
+/// covers it. None when a file has no owner.
+fn file_owners<'a>(
+    preferred: Option<&str>,
+    scopes: &'a BTreeMap<String, Vec<String>>,
+    files: &[&str],
+    cross_cutting: bool,
+) -> Option<BTreeMap<&'a str, Vec<String>>> {
+    let mut owners: BTreeMap<&'a str, Vec<String>> = BTreeMap::new();
+    for file in files {
+        let covers = |scope: &[String]| scope.iter().any(|allowed| matches(file, allowed));
+        let selected: Vec<&'a str> = if cross_cutting {
+            scopes
+                .iter()
+                .filter(|(_, scope)| covers(scope))
+                .map(|(id, _)| id.as_str())
+                .collect()
+        } else {
+            preferred
+                .and_then(|id| scopes.get_key_value(id))
+                .filter(|(_, scope)| covers(scope))
+                .or_else(|| scopes.iter().find(|(_, scope)| covers(scope)))
+                .map(|(id, _)| id.as_str())
+                .into_iter()
+                .collect()
+        };
+        if selected.is_empty() {
+            return None;
+        }
+        for owner in selected {
+            owners.entry(owner).or_default().push((*file).to_owned());
+        }
+    }
+    Some(owners)
+}
+
 /// Keep the submitted source bound to its original revision while projecting
 /// the branches whose current scope could receive a repair.
 pub(super) fn finding_routes(
@@ -1180,33 +1219,11 @@ pub(super) fn finding_routes(
         let mut current = Vec::new();
         if origin.is_some() && !paths.is_empty() && paths.iter().all(|path| safe_finding_path(path))
         {
-            if finding["cross_cutting"] == true {
-                let covers = |path| {
-                    scopes
-                        .values()
-                        .any(|scope| scope.iter().any(|s| matches(path, s)))
-                };
-                if paths.iter().all(|path| covers(path)) {
-                    current.extend(
-                        scopes
-                            .iter()
-                            .filter(|(_, scope)| {
-                                paths
-                                    .iter()
-                                    .any(|path| scope.iter().any(|s| matches(path, s)))
-                            })
-                            .map(|(node, _)| node.as_str()),
-                    );
-                }
-            } else if let Some(target) =
-                repair_target(base_node(node), &scopes, paths.iter().copied())
-            {
-                if paths
-                    .iter()
-                    .all(|path| scopes[target].iter().any(|scope| matches(path, scope)))
-                {
-                    current.push(target);
-                }
+            // The same per-file plan-time owners the repair routing uses.
+            let preferred = repair_target(base_node(node), &scopes, paths.iter().copied());
+            let cross_cutting = finding["cross_cutting"] == true;
+            if let Some(owners) = file_owners(preferred, &scopes, &paths, cross_cutting) {
+                current.extend(owners.into_keys());
             }
         }
         routes.push(
@@ -3077,7 +3094,9 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
         );
         parents.insert(id.clone(), strings(&serde_json::from_str::<Value>(deps)?)?);
     }
-    let mut grouped: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    // Each routed finding with the files assigned to that branch and a note naming
+    // the sibling repairs that own its other files.
+    let mut grouped: BTreeMap<String, Vec<(&Value, Vec<String>, String)>> = BTreeMap::new();
     let mut fallback = if findings.is_none_or(Vec::is_empty) {
         Some("no_findings")
     } else {
@@ -3102,50 +3121,55 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
             let files = strings(&f["files"])?;
             let cross_cutting = f["cross_cutting"] == true;
             let node = repair_target(base, &scopes, files.iter().map(String::as_str));
-            if files.is_empty()
-                || files.iter().any(|p| {
-                    !safe_finding_path(p)
-                        || (!cross_cutting
-                            && node.is_none_or(|node| !scopes[node].iter().any(|s| matches(p, s))))
-                })
-            {
+            if files.is_empty() || files.iter().any(|p| !safe_finding_path(p)) {
                 fallback = Some("files_outside_scope");
                 break;
             }
-            if cross_cutting {
-                // A systemic finding is routed only to branches whose verified
-                // scopes contain one of its files. A file that belongs to no
-                // branch remains an ambiguous contract and uses the existing
-                // conservative fallback. Keep the legacy one-branch fallback
-                // stable while enabling precise A+B repairs in larger plans.
-                let affected: Vec<String> = scopes
+            let paths = files.iter().map(String::as_str).collect::<Vec<_>>();
+            // Every file goes to the current branch that owns it at plan time, a
+            // sibling's file included, so no repair is sent to edit a file another
+            // branch holds. Only a file no branch owns leaves the finding unrouted.
+            let Some(owners) = file_owners(node, &scopes, &paths, cross_cutting) else {
+                fallback = Some(if cross_cutting {
+                    "cross_cutting_unassigned"
+                } else {
+                    "files_outside_scope"
+                });
+                break;
+            };
+            if cross_cutting && owners.len() == 1 {
+                // A systemic finding that touches one branch keeps the legacy
+                // one-branch fallback stable.
+                fallback = Some("cross_cutting");
+                break;
+            }
+            for (owner, assigned) in &owners {
+                let siblings = owners
                     .iter()
-                    .filter(|(_, candidate)| {
-                        files
+                    .filter(|(other, _)| other != &owner)
+                    .filter_map(|(other, files)| {
+                        let foreign = files
                             .iter()
-                            .any(|file| candidate.iter().any(|allowed| matches(file, allowed)))
+                            .filter(|file| !assigned.contains(file))
+                            .map(String::as_str)
+                            .collect::<Vec<_>>();
+                        (!foreign.is_empty()).then(|| {
+                            format!("{} (repair _fix_{cycle}_{other})", foreign.join(", "))
+                        })
                     })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                if affected.is_empty()
-                    || files.iter().any(|file| {
-                        !scopes
-                            .values()
-                            .any(|candidate| candidate.iter().any(|allowed| matches(file, allowed)))
-                    })
-                {
-                    fallback = Some("cross_cutting_unassigned");
-                    break;
-                }
-                if affected.len() == 1 {
-                    fallback = Some("cross_cutting");
-                    break;
-                }
-                for id in affected {
-                    grouped.entry(id).or_default().push(f);
-                }
-            } else if let Some(node) = node {
-                grouped.entry(node.into()).or_default().push(f);
+                    .collect::<Vec<_>>();
+                let note = if siblings.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "  Other files of this finding belong to sibling branches and are repaired there; do not edit them: {}\n",
+                        siblings.join("; ")
+                    )
+                };
+                grouped
+                    .entry((*owner).to_owned())
+                    .or_default()
+                    .push((f, assigned.clone(), note));
             }
         }
     }
@@ -3195,10 +3219,10 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
                 "Address these review findings within the assigned scope (review report: {}):\n",
                 result["report_ref"].as_str().unwrap_or("")
             );
-            for item in items {
+            for (item, assigned, note) in items {
                 objective += &format!(
-                    "- Files: {}\n  Fix: {}\n",
-                    strings(&item["files"])?.join(", "),
+                    "- Files: {}\n  Fix: {}\n{note}",
+                    assigned.join(", "),
                     item["fix"].as_str().unwrap_or("")
                 );
             }
@@ -3230,12 +3254,14 @@ pub fn advance_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
     // The files the findings for one fix name: its own findings, or every finding
     // when the fix is not targeted.
     let named = |id: &str| -> CoreResult<Vec<String>> {
-        let items: Vec<&Value> = match grouped.get(id) {
-            Some(items) if fallback.is_none() => items.clone(),
-            _ => findings.into_iter().flatten().collect(),
-        };
+        if let Some(items) = grouped.get(id).filter(|_| fallback.is_none()) {
+            return Ok(items
+                .iter()
+                .flat_map(|(_, assigned, _)| assigned.iter().cloned())
+                .collect());
+        }
         let mut files = Vec::new();
-        for item in &items {
+        for item in findings.into_iter().flatten() {
             files.extend(
                 strings(&item["files"])?
                     .into_iter()

@@ -227,7 +227,9 @@ Typed plan outputs are bound to exactly one execution node before dispatch. A
 single-node legacy plan can be read with inferred ownership, while ambiguous or
 unknown ownership is refused. Review findings are similarly scope-checked: a
 finding names existing plan nodes and non-empty paths within their declared scope;
-cross-cutting findings are assigned to all affected branches, and an unassignable
+cross-cutting findings are assigned to all affected branches, a file a sibling
+branch owns is repaired by that branch's fix (each fix lists only its own files
+and names the sibling fixes for the rest), and an unassignable
 finding remains a coordinator recovery item: on a plan with several branches, a
 finding whose file no current branch owns (for example after a replan removed its
 branch) returns the review's findings to the coordinator (`review_findings_unowned`)

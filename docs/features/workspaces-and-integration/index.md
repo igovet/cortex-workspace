@@ -366,6 +366,14 @@ Cortex leaves the destination and the isolated checkout intact and records the
 conflict. After applying the patch, it checks the index entries, removed paths,
 and the bytes and Git executable flag of resulting files.
 
+A path whose destination already holds exactly the copy's version (the same
+bytes and executable flag, or already absent for a removal), tracked or a
+declared ignored output, for example evidence copied there earlier, is no
+conflict and is not transferred again. The other paths transfer normally. When
+every path is already present the transfer changes nothing and the copy is
+recorded as integrated and retired like any other; `ASSIGNMENT_WORKTREE_INTEGRATING`
+and `ASSIGNMENT_WORKTREE_INTEGRATED` list such paths as `already_present`.
+
 The destination branch may advance while a copy works, for example when the
 owner or another task commits to it. The copy still transfers when the
 destination has the same branch checked out and its tip descends from the
