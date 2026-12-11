@@ -748,7 +748,27 @@ On the same pairing with GPU painting, WebKitGTK 2.52 sometimes misses the damag
 DOM is right, but the old tile stays on screen, so a coordinator message shows its frame and copy button without text, or
 a Workers row is empty. Selecting the area repaints it and the text appears at once.
 
-The desktop shell repaints changed elements once more (`packages/workspace-ui/src/repaint-nudge.ts`, installed by
+The desktop window turns off WebKit's runtime feature `PropagateDamagingInformation` (on by default in 2.52), so WebKit
+repaints the whole surface on every frame instead of only the regions it believes changed
+(`apps/cortex-workspace-desktop/src-tauri/src/webkit_damage.rs`). The feature API (`webkit_settings_get_all_features`,
+`webkit_feature_get_identifier`, `webkit_settings_set_feature_enabled`) exists since WebKitGTK 2.42, but the `webkit2gtk`
+2.0.2 crate binds only up to 2.40, so the shell looks the functions up in the running process with `dlsym` and finds the
+feature by its identifier. A WebKitGTK without the API or without the feature keeps damage tracking and logs one line
+(`webkit_feature_api_missing` or `webkit_damage_feature_missing`). WebKit hands a page its preferences when the first load
+starts, and wry starts that load inside `WebviewWindowBuilder::build`. The setting is therefore applied from an emission
+hook on `GtkWidget::parent-set`, which wry triggers by adding the view to the window just before it loads the page; the hook
+lives only for that `build` call, and `with_webview` applies it again and reads it back. `CORTEX_WEBKIT_DAMAGE_TRACKING=1`
+keeps WebKit's default. It is also kept on the CPU path (`WEBKIT_DISABLE_DMABUF_RENDERER` set to anything but `0`), where a
+whole-surface repaint per frame would cost a core.
+
+A full repaint makes every animation frame cost the whole window, so endless indicators are kept cheap (see
+[busy indicators in the desktop window](#busy-indicators-in-the-desktop-window-2026-12-11)).
+
+When the feature went off, the shell sets `window.__CW_FULL_REPAINT__ = true` in its initialization script and the page
+leaves out the repaint nudge described next: with the whole surface repainted it has nothing left to repair. With the opt-out,
+on the CPU path, or on a WebKitGTK without the feature, the nudge runs as before.
+
+The repaint nudge repaints changed elements once more (`packages/workspace-ui/src/repaint-nudge.ts`, installed by
 `Workspace`). It runs only in the Linux Tauri shell (`isWebKitGtkShell`, the same check the drag preview uses), never in a
 browser or the Android app. One `MutationObserver` on the page body collects the elements whose children or text changed,
 skipping CodeMirror and other editable areas. A frame after the change was laid out, the outermost of them flip
@@ -760,13 +780,30 @@ changed elements in a frame nudge the body once instead. While the window is blu
 `data-hidden` from `press.ts`) nothing is nudged and no frame is requested; what changed meanwhile is nudged once when the
 window is focused or shown again. A focused element keeps its own focus outline.
 
-WebKitGTK 2.52 also has the runtime feature `PropagateDamagingInformation` (on by default; switchable through
-`webkit_settings_set_feature_enabled`, available since 2.42). Turning it off would make every frame repaint the whole
-surface on the GPU. It is not used: the `webkit2gtk` 2.0.2 crate binds the API only up to 2.40, and the nudge costs less.
+To check the fix on the owner machine (NVIDIA, Wayland, installed desktop app): start the app from a terminal and confirm
+that no `webkit_…` line appears on stderr. In the developer tools console, `window.__CW_FULL_REPAINT__` is `true`. Open a
+task whose coordinator is writing, keep the window focused, and watch new coordinator messages and the Workers table as
+they update. Every message block shows its text as soon as it appears, and no row stays empty; no text needs to be selected
+to appear. Then switch to another window while the task runs and come back. The pointer stays as smooth as before, and
+`top` shows no lasting rise of the WebKit web process while a task runs. To compare with the earlier behaviour, start the app
+with `CORTEX_WEBKIT_DAMAGE_TRACKING=1`: damage tracking stays on, the console shows `false` and the repaint nudge runs again.
 
-To check the fix on the owner machine (NVIDIA, Wayland, installed desktop app): open a task whose coordinator is writing,
-keep the window focused, and watch new coordinator messages and the Workers table as they update. Every message block
-shows its text as soon as it appears, and no row stays empty; no text needs to be selected to appear. Then switch to
-another window while the task runs and come back: anything that changed meanwhile is drawn on focus. The pointer and
-animations stay as smooth as before.
+### Busy indicators in the desktop window (2026-12-11)
+
+While agents work, a view shows several indicators of ongoing work at once: the status capsule's dot, Running rows, a
+message being sent, and a pressed button's bar. With damage tracking off, every animation frame repaints the whole window,
+so the number of frames per second matters more than the number of indicators. The rules:
+
+- Endless indicators animate only opacity or transform on small elements, with pulses of at least 1.2 s
+  (`.spin` 1.6 s, a wait for a reply 1.2 s, `.shimmer` 1.6 s, the working status dot 1.6 s, the busy bar sweep 1.2 s). In the
+  desktop window they step four times per pulse (`steps(4)`), about 2.5 to 3.3 frames a second. No gradient or
+  `background-clip: text` shimmer remains.
+- One dot per view pulses (`packages/workspace-ui/src/loader-clock.ts`). A view is the open tab's `.ws-pane`, or the page
+  outside any pane. The task's working status dot leads; otherwise the dot that appeared first pulses. The others carry
+  `data-still` and stand still at full strength, so they still say "working". When the pulsing dot goes, the next one takes
+  over in the shared phase.
+- Reduced motion shows still dots (a busy button's bar breathes slowly). A blurred or hidden window and a parked tab pause
+  every animation (`data-blurred`, `data-hidden`, `data-parked`).
+
+`packages/workspace-ui/test/interface-rules.test.ts` and `test/loader-clock.test.ts` hold these rules.
 

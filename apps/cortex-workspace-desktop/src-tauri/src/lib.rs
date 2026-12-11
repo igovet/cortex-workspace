@@ -17,4 +17,6 @@ mod notification;
 #[cfg(feature = "desktop")]
 mod rendering;
 #[cfg(feature = "desktop")]
+mod webkit_damage;
+#[cfg(feature = "desktop")]
 pub use desktop::run;

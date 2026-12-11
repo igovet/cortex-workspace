@@ -463,10 +463,15 @@ pub fn run() {
             let double_click_ms = gtk::Settings::default().map_or(400, |settings| {
                 settings.property::<i32>("gtk-double-click-time")
             });
+            // Damage tracking goes off before wry starts the first load (see webkit_damage); the page is told so that
+            // it can leave out the repaint nudge, which a full-surface repaint makes redundant.
+            let full_repaint =
+                crate::webkit_damage::plan() == crate::webkit_env::Damage::Disabled;
+            let damage_hook = crate::webkit_damage::hook();
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .initialization_script(format!(
-                        "window.__CW_DOUBLE_CLICK_MS__ = {double_click_ms};"
+                        "window.__CW_DOUBLE_CLICK_MS__ = {double_click_ms}; window.__CW_FULL_REPAINT__ = {full_repaint};"
                     ))
                     .title(&workspace_protocol::channel::current().title)
                     .inner_size(1440.0, 900.0)
@@ -485,11 +490,19 @@ pub fn run() {
                     })
                     .on_new_window(|_, _| NewWindowResponse::Deny)
                     .build()?;
+            drop(damage_hook);
             let dropped = app.state::<Native>().drop.clone();
             let edit_keys = app.state::<Native>().edit_keys.clone();
             window.with_webview(move |webview| {
                 use gtk::prelude::WidgetExt;
                 let view = webview.inner();
+                let applied = || {
+                    webkit2gtk::WebViewExt::settings(&view)
+                        .is_some_and(|settings| crate::webkit_damage::disable(&settings))
+                };
+                if full_repaint && !applied() {
+                    eprintln!("cortex-workspace-desktop: webkit_damage_feature_not_applied");
+                }
                 crate::keyboard::install(&view, edit_keys);
                 view.connect_drag_data_received(move |_, _, _, _, selection, _, _| {
                     let uris = selection.uris();

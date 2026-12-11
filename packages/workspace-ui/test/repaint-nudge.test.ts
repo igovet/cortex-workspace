@@ -53,6 +53,14 @@ describe("repaint nudge", () => {
     installRepaintNudge(root, shell(CHROME, false))();
     installRepaintNudge(root, shell(ANDROID, true))();
     expect(observe).not.toHaveBeenCalled();
+
+    // The shell turned WebKit's damage tracking off: the whole surface repaints, so there is nothing to nudge.
+    const repainting = shell(GTK, true);
+    Object.assign(repainting, { __CW_FULL_REPAINT__: true });
+    installRepaintNudge(root, repainting)();
+    expect(observe).not.toHaveBeenCalled();
+    installRepaintNudge(root, Object.assign(shell(GTK, true), { __CW_FULL_REPAINT__: false }))();
+    expect(observe).toHaveBeenCalledTimes(1);
   });
 
   it("coalesces a burst into one frame callback and nudges the outermost changed element a frame later", async () => {

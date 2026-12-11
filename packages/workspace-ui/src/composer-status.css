@@ -44,7 +44,8 @@ button.mc-status-lead:hover { color: var(--fg); }
 .mc-status-pop .btn { justify-self: start; }
 
 @media (prefers-reduced-motion: no-preference) {
-  .mc-status-dot[data-tone="working"] { animation: ws-pulse .9s ease-in-out infinite alternate; }
+  /* The view's one pulsing indicator while a run works (loader-clock.ts); a slow breath on a 7px dot, opacity only. */
+  .mc-status-dot[data-tone="working"] { animation: ws-pulse 1.6s ease-in-out infinite alternate; will-change: opacity; }
 }
 .mc-status-dot { transition: background-color var(--motion-base) var(--ease-out); }
 
