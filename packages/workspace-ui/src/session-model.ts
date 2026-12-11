@@ -151,7 +151,7 @@ export function sessionModel(index: WorkspaceIndex, id: string): SessionModel | 
   return {
     view, session, archivedDispatches, workers, messages, mode: composerMode(view),
     active: workers.filter(w => ACTIVE.includes(w.status) && !w.stale && !replacedUnconfirmed(w)), finished: workers.filter(isFinished), running: view.running ? workers.filter(w => w.status === "working" && !w.resourceWait && !w.waitLabel) : [],
-    queue: messages.filter(m => m.mode === "queue" && m.delivery === "queued" && m.workerId === null), open: view.task.closedAs === "unconfirmed" ? [] : session.decisions.filter(isOpen),
+    queue: messages.filter(m => m.mode === "queue" && m.delivery === "queued" && m.workerId === null), open: view.task.closedAs === "unconfirmed" ? [] : session.decisions.filter(d => isOpen(d) && !d.sent),
     planRevision: compact?.revision ?? session.plan?.revision,
     planDone: compact?.done ?? nodes.filter(n => n.workerId && byId.get(n.workerId)?.status === "completed").length,
     planTotal: compact?.total ?? nodes.length,

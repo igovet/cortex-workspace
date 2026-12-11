@@ -544,6 +544,8 @@ export type Decision = {
   optionsOnly?: true;
   /** The answer waits in the app for the rest of its batch: it has not reached the machine. */
   held?: true;
+  /** The service acknowledged the owner's answer from this window, and the projection on screen still lists the decision open. */
+  sent?: true;
   /** Questions asked together share this. The owner reads them as tabs of one card. */
   /** A batch member's optional short subject label (1 to 24 characters), as the asker gave it. */
   topic?: string;

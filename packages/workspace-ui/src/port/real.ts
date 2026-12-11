@@ -2130,6 +2130,18 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     if (decisionsAhead(asked.find(d => d.executionId === task.executionId), held?.coverage)) {
       session.decisions = asked.filter(d => d.executionId === task.executionId).map(mapDecision);
     }
+    // A recorded answer is never undone: when the board already has a decision answered (the owner's own acknowledged answer,
+    // or a newer decision read) and the transcript's held cards still list it open, the answer is shown. Otherwise the worker
+    // reads "waiting for you" until the conversation's cards are read again.
+    const answered = new Map(asked.filter(d => d.executionId === task.executionId && d.status === "answered" && Array.isArray(d.options)).map(d => [d.decisionId, d]));
+    if (answered.size && session.decisions.some(d => !d.answer && answered.has(d.id))) {
+      session.decisions = session.decisions.map(d => {
+        const wire = d.answer ? undefined : answered.get(d.id);
+        if (!wire) return d;
+        const { held: _held, suspended: _suspended, ...rest } = d;
+        return { ...rest, answer: mapDecision(wire).answer, withdrawn: false };
+      });
+    }
     if (held?.later) session.historyLater = {...(laterReads.get(task.taskId) ?? {state:"available"}), until:historyStamp(held.rows) ?? null};
     if (partial) session.historyEarlier = {...(earlierReads.get(task.taskId) ?? {state:"available" as const}), since:projected.since};
   }

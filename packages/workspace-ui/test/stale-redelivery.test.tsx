@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { emptySession, emptyWorkspace, LOCAL_MACHINE_ID, mapDecision } from "@cortex/workspace-domain";
 import { Workspace } from "../src";
 import { createRealPort } from "../src/port/real";
-import { ANSWERED_CARD_HOLD_MS, withAnswered } from "../src/store";
+import { ANSWERED_CARD_HOLD_MS, listedOpen, withAnswered } from "../src/store";
 import { capabilitiesWire, flush, projection, scriptedPort, scriptedTransport, withTask } from "./support";
 
 let dispose: (() => void) | undefined;
@@ -35,6 +35,35 @@ it("withAnswered reads an acknowledged card as answered and leaves other cards a
   expect(a.answer?.text).toBe("Allowed once");
   expect(b.answer).toBeNull();
   expect(next.sessions[0].decisions[1]).toBe(state.sessions[0].decisions[1]);
+});
+
+it("withAnswered settles an acknowledged question too and marks it sent; listedOpen reads the projection", () => {
+  const state = world("a");
+  state.sessions[0].decisions = [{ ...state.sessions[0].decisions[0], kind: "question", permission: undefined, workerId: "w" }];
+  expect(listedOpen(state, "a")).toBe(true);
+  const next = withAnswered(state, new Map([["a", { text: "Yes", at: 1 }]]));
+  // The question form keeps its own answered state: the question is only marked sent, which takes it out of the open set.
+  expect(next.sessions[0].decisions[0]).toMatchObject({ answer: null, sent: true });
+  expect(withAnswered(next, new Map([["a", { text: "Yes", at: 1 }]]))).toBe(next);
+  // A held batch answer is the batch's own state and is left alone.
+  state.sessions[0].decisions[0] = { ...state.sessions[0].decisions[0], held: true };
+  expect(withAnswered(state, new Map([["a", { text: "Yes", at: 1 }]]))).toBe(state);
+});
+
+it("an acknowledged answer stays answered past the hold while the projection still lists it open", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const settle = async () => { for (let i = 0; i < 10; i++) await vi.advanceTimersByTimeAsync(1); };
+  const p = scriptedPort({ capabilities: { everything: true, operations: [] } });
+  history.replaceState(null, "", `/m/${LOCAL_MACHINE_ID}/t/t`);
+  const root = document.createElement("div"); document.body.append(root);
+  dispose = render(() => <Workspace port={p.port} />, root);
+  await settle(); p.emit(projection("1", world("wd_1"))); await settle();
+  const card = (id: string) => document.getElementById(`decision-${id}`);
+  [...card("wd_1")!.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === "Allow once")!.click(); await settle();
+  p.receipt(); await settle();
+  await vi.advanceTimersByTimeAsync(ANSWERED_CARD_HOLD_MS * 3); await settle();
+  p.emit(projection("2", world("wd_1"))); await settle();
+  expect(card("wd_1")).toBeNull();
 });
 
 it("an answered card stays answered when a stale or re-delivered projection lists it open again, and a new card is not covered", async () => {

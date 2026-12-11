@@ -288,6 +288,42 @@ it("reads waiting for you in the capsule when the lead worker has an open owner 
   expect(bar()?.querySelector(".mc-status-what")?.textContent).toBe("waiting for you");
 });
 
+it("leaves waiting for you as soon as the owner's answer to the worker's question is recorded, without a remount", async () => {
+  const asked = () => {
+    const state = world([worker({ id: "w", role: "general", roleLabel: "Backend + QA developer" })]);
+    state.sessions[0].decisions = [{ id: "d1", kind: "question", from: "Backend + QA developer", workerId: "w", at: 1, text: "Which sites lost an email?",
+      options: [{ label: "I will list them", optionId: "a" }], answer: null, withdrawn: false }];
+    state.sessions[0].timeline.push({ id: "e-d1", kind: "decision", decisionId: "d1" });
+    return state;
+  };
+  const p = await mount(asked());
+  const what = () => bar()?.querySelector(".mc-status-what")?.textContent;
+  expect(what()).toBe("waiting for your answer");
+  const field = document.querySelector<HTMLTextAreaElement>(".dc-answer textarea")!;
+  field.value = "braunmgmt.com"; field.dispatchEvent(new Event("input", { bubbles: true }));
+  document.querySelector<HTMLButtonElement>(".dc-answer .mc-send")!.click(); await settle();
+  expect(p.commands.at(-1)?.payload.type).toBe("answer_decision");
+  p.receipt(); await settle();
+  // Recorded, while the view still lists the question open: a neutral state, never "waiting for you".
+  expect(what()).toBe("answer sent");
+  expect(bar()?.getAttribute("data-tone")).not.toBe("waiting");
+  p.emit(projection("2", asked())); await settle();
+  expect(what()).toBe("answer sent");
+  // The projection confirms the answer: the worker's own state.
+  const confirmed = asked();
+  confirmed.sessions[0].decisions[0].answer = { text: "braunmgmt.com", at: 2 };
+  p.emit(projection("3", confirmed)); await settle();
+  expect(what()).toBe("working");
+});
+
+it("keeps a genuinely open worker question reading as waiting for the owner's answer", async () => {
+  const state = world([worker({ id: "w", roleLabel: "Backend + QA developer" })]);
+  state.sessions[0].decisions = [{ id: "d1", kind: "question", from: "Backend + QA developer", workerId: "w", at: 1, text: "Which sites?", options: [], answer: null, withdrawn: false }];
+  const p = await mount(state);
+  p.emit(projection("2", structuredClone(state))); await settle();
+  expect(bar()?.querySelector(".mc-status-what")?.textContent).toBe("waiting for your answer");
+});
+
 it("never names a replaced attempt with no recorded outcome while the current worker waits between steps", async () => {
   const current = worker({ id: "now", roleLabel: "DevOps + Accessibility developer", waitLabel: "Waiting for its command" } as Partial<Worker>);
   const ghost = worker({ id: "old", roleLabel: "Frontend + QA developer", status: "unknown", superseded: true, replacedIn: 4 });

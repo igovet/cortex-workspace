@@ -1,10 +1,10 @@
 import { CODE_LANGUAGE, type LocalCodePort } from "./code-support";
-import { batch, createMemo, createSignal, onCleanup } from "solid-js";
+import { batch, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { applyConversation, sessionInState, withoutConversation, applyFacts, applyTaskFacts, applyMachineFacts, applyProjection, applySprintDeletion, capabilityOf, compareVersions, emptyWorkspace, engineSetupUnderWay, FEATURES, hasCapability, isOpen, noCapabilities, projectionKey } from "@cortex/workspace-domain";
 import { FactsReadOrder } from "./facts-order";
 import type { ConversationUpdate, ResultTextRead } from "@cortex/workspace-domain";
 import type { Attachment, AttachmentInput, AttachmentRef, CommandEnvelope, CommandReceipt, FileRead, GitInterest, FolderListing, FolderListRequest, IntegrationText, IntegrationTextRequest, LiveSprintGraph, MachineFacts, RemoteOperation, RemoteRequests, RemoteStatus, PortCapabilities, PortConnection, PortUpdate, ProjectFacts, RepositoryReadState, ProjectRepo, ProjectionUpdate, ProjectSkills, SprintGraphEdit, SprintGraphWrite, SprintOrder, WorkspaceCommand, WorkspacePort, WorkspaceState } from "@cortex/workspace-domain";
-import type { OwnerActionVerb } from "@cortex/workspace-domain";
+import type { Decision, OwnerActionVerb } from "@cortex/workspace-domain";
 import { downloadAttachment } from "./attachments";
 import { COPY, REQUESTING } from "./copy";
 import { buildIndex, revisionHeld, stableIndex, type WorkspaceIndex } from "./selectors";
@@ -59,19 +59,26 @@ const transientRead = (error: unknown) => /^(machine_busy|machine_tool_timeout|s
 /** The machine this app runs on is connected exactly when its service is. */
 /** The local machine as the connection shows it, made once per record: a read while offline must not hand every screen a new machine. */
 const shownLocal = new WeakMap<WorkspaceState["machines"][number], WorkspaceState["machines"][number]>();
-/** How long an acknowledged answer keeps its card answered against a projection that still lists it as open. */
+/** How often an acknowledged answer is checked against the projection; it is kept while the projection still lists the decision open. */
 export const ANSWERED_CARD_HOLD_MS = 60_000;
-/** The state with every acknowledged-but-still-open card read as answered. The same object when nothing applies. */
+/** The state with every acknowledged-but-still-open decision marked sent. A permission card also reads as answered; a question
+ *  form keeps its own answered state and only leaves the open set (`SessionModel.open`). The same object when nothing applies.
+ *  A recorded answer never makes the same decision open again, so a projection that has not caught up yet never reads as
+ *  "waiting for you". */
 export function withAnswered(state: WorkspaceState, answered: ReadonlyMap<string, { text: string; at: number }>): WorkspaceState {
   if (!answered.size) return state;
   let changed = false;
+  const settles = (d: Decision) => isOpen(d) && !d.held && !d.sent && answered.has(d.id);
+  const settled = (d: Decision): Decision => d.kind === "permission" ? { ...d, answer: { text: answered.get(d.id)!.text, at: null }, sent: true } : { ...d, sent: true };
   const sessions = state.sessions.map(session => {
-    if (!session.decisions.some(d => d.kind === "permission" && isOpen(d) && answered.has(d.id))) return session;
+    if (!session.decisions.some(settles)) return session;
     changed = true;
-    return { ...session, decisions: session.decisions.map(d => d.kind === "permission" && isOpen(d) && answered.has(d.id) ? { ...d, answer: { text: answered.get(d.id)!.text, at: null } } : d) };
+    return { ...session, decisions: session.decisions.map(d => settles(d) ? settled(d) : d) };
   });
   return changed ? { ...state, sessions } : state;
 }
+/** Whether a projection still lists this decision open: its acknowledged answer is kept over it until it does not. */
+export const listedOpen = (state: WorkspaceState, id: string) => state.sessions.some(s => s.decisions.some(d => d.id === id && isOpen(d)));
 function withConnection(state: WorkspaceState, connection: PortConnection): WorkspaceState {
   const live = connection.state === "connected" ? "connected" : "disconnected";
   const local = state.machines.find(m => m.kind === "local");
@@ -151,9 +158,10 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
   const [savedProjects, setSavedProjects] = createSignal<ReadonlyMap<string, string>>(new Map());
   const [acceptanceIssue, setAcceptanceIssue] = createSignal<{ taskId: string; message: string } | null>(null);
   /**
-   * Permissions the service acknowledged an answer to from this window (a question form keeps its own answered state). A projection read before (or delivered
-   * again after) that acknowledgement can still list the same card as open; it reads as answered here, for a bounded time, so
-   * the card never comes back after the owner pressed. A new card (another id) is never covered.
+   * Permissions and questions the service acknowledged an answer to from this window. A projection read before (or delivered
+   * again after) that acknowledgement, or a view that has not reread its decisions yet, can still list the same decision as
+   * open; it reads as answered here until the projection no longer lists it open, so neither the card nor a worker's
+   * "waiting for you" comes back after the owner answered. A new decision (another id) is never covered.
    */
   const [answeredCards, setAnsweredCards] = createSignal<ReadonlyMap<string, { text: string; at: number }>>(new Map());
   const state = createMemo(() => withAnswered(port.mode === "real" ? withConnection(projected(), connection()) : projected(), answeredCards()));
@@ -164,10 +172,16 @@ export function createWorkspaceStore(port: WorkspacePort & LocalCodePort, option
     const at = Date.now();
     setAnsweredCards(prior => { const next = new Map(prior); for (const g of given) next.set(g.id, { text: g.text, at }); return next; });
     const ids = given.map(g => g.id);
-    setTimeout(() => setAnsweredCards(prior => {
-      if (!ids.some(id => prior.get(id)?.at === at)) return prior;
-      const next = new Map(prior); for (const id of ids) if (next.get(id)?.at === at) next.delete(id); return next;
-    }), ANSWERED_CARD_HOLD_MS);
+    const release = () => setAnsweredCards(prior => {
+      const mine = ids.filter(id => prior.get(id)?.at === at);
+      if (!mine.length) return prior;
+      // Still listed open: the view has not caught up with the recorded answer, so it stays answered and is checked again.
+      const current = untrack(projected), done = mine.filter(id => !listedOpen(current, id));
+      if (done.length < mine.length) setTimeout(release, ANSWERED_CARD_HOLD_MS);
+      if (!done.length) return prior;
+      const next = new Map(prior); for (const id of done) next.delete(id); return next;
+    });
+    setTimeout(release, ANSWERED_CARD_HOLD_MS);
   };
   // Unchanged task views and summaries stay the same objects across reads, so rows built from them are not rebuilt.
   // ---------- Live sprint graphs: read when a screen shows the sprint, and again when what it shows changes ----------
