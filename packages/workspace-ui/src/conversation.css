@@ -164,7 +164,7 @@
   font: 12.5px/1.55 var(--mono);
 }
 
-.task-conversation [data-question-form]:not(.dc-done) {
+.task-conversation [data-question-form]:not(.dc-done), .task-conversation .dc.dc-waiting {
   margin-block: 32px 16px;
   padding-inline-start: 24px;
   border: 0;
@@ -731,7 +731,7 @@ html[data-shell="phone"] .ws-plan-pop-step { min-height: 44px; }
     max-width: 88%;
   }
 
-  .task-conversation [data-question-form]:not(.dc-done) {
+  .task-conversation [data-question-form]:not(.dc-done), .task-conversation .dc.dc-waiting {
     padding-inline-start: 16px;
   }
 }

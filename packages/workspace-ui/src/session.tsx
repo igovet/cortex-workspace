@@ -670,7 +670,7 @@ function Waiting(props: { m: SessionModel }) {
   const ws = useWs();
   const t = () => props.m.view.task;
   const conflict = (): Route => ({ name: "task", machine: props.m.view.machine.id, task: t().id, tab: "changes", sub: "conflict" });
-  return <div class="dc" id="decision-issue">
+  return <div class="dc dc-waiting" id="decision-issue">
     <div class="dc-h"><I n={t().conflict !== "none" ? "alert" : "pause"} s={14} />{t().conflict !== "none" ? "Conflict" : "Waiting for you"}</div>
     <div class="dc-q">{t().conflict !== "none" ? `Merge conflict with ${props.m.view.target}` : plainReason(t().issue, "Waiting for a decision")}</div>
     {/* A card's action bar, so a way out the machine does not offer says why beside it. */}
@@ -1359,6 +1359,7 @@ export function Conversation(props: {
   const waiting = () => runtimeVisible() && factsReady() && stranded() && m().view.task.observedPhase !== "recovery"
     && !isAnswered(m().view.task)
     && (m().view.task.status === "needs_you" || m().view.task.conflict !== "none");
+  const waitingShown = createSteady(() => waiting() || undefined, { showAfter: 1500 });
   const currentResult = () => runtimeVisible() && factsReady() && !!m().view.task.result && !held() && !resultContinued() && !planning();
   const tailResult = () => currentResult() && !resultMarker() && !m().session.historyLater;
   const [resultControls, setResultControls] = createSignal<HTMLElement>();
@@ -1614,7 +1615,8 @@ export function Conversation(props: {
                 <Questions m={m()} onSubmitting={onSubmitting} asks={group().decisions} now={props.now} />
               </Show>
             }</Keyed>
-            <Show when={waiting()}><Waiting m={m()} /></Show>
+            {/* The decision card usually arrives within a moment of opening the task: the stand-in shows only if it does not. */}
+            <Show when={waitingShown()}><Waiting m={m()} /></Show>
             <Show when={tailResult()}>{currentCard()}</Show>
           </div>
           </Show>
