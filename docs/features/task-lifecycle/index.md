@@ -1264,7 +1264,8 @@ The runtime never repeats an identical turn forever and never waits without some
 acts next.
 
 - **Empty dependency decisions.** Each dependency decision turn has a 10-minute budget of
-  its own; the route's 30-second deadline bounds only single engine protocol requests, not
+  its own, counted from prompt delivery and shown to the coordinator in the turn's `limits`
+  section; the route's 30-second deadline bounds only single engine protocol requests, not
   the turn. A parked dependency wait whose coordinator ended two turns (the first and its
   one repair) on the same decision snapshot without deciding gets no third turn, however
   long it has been. The runtime records `DEPENDENCY_NO_PROGRESS` once for that snapshot

@@ -17,6 +17,21 @@ pub trait NativeRoutes: Send + Sync {
         DEPENDENCY_DECISION_TURN_BOUND
     }
 
+    #[doc(hidden)]
+    fn peer_coordination_timeout(&self, _root: &Path) -> std::time::Duration {
+        PEER_COORDINATION_TURN_BOUND
+    }
+
+    #[doc(hidden)]
+    fn shared_conflict_timeout(&self, _root: &Path) -> std::time::Duration {
+        SHARED_CONFLICT_TURN_BOUND
+    }
+
+    #[doc(hidden)]
+    fn technical_recovery_timeout(&self, _root: &Path) -> std::time::Duration {
+        TECHNICAL_RECOVERY_REPLY_BOUND
+    }
+
     fn default_language(&self) -> Option<String> {
         None
     }

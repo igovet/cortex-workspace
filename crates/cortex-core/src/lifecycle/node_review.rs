@@ -343,14 +343,7 @@ fn advance_tx(db: &Transaction<'_>, task: &str, revision: i64) -> CoreResult<()>
             settle("deferred", Some("dependents_started"), Value::Null)?;
             continue;
         }
-        let used: i64 = db.query_row(
-            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type=? AND actor='runtime'
-             AND json_extract(payload_json,'$.revision')=? AND json_extract(payload_json,'$.node')=?
-             AND json_extract(payload_json,'$.disposition')='reexecute'",
-            (task, SETTLED, revision, &producer),
-            |row| row.get(0),
-        )?;
-        if used >= MAX_REEXECUTIONS {
+        if reexecutions_used(db, task, revision, &producer)? >= MAX_REEXECUTIONS {
             settle("deferred", Some("node_review_repair_limit"), Value::Null)?;
             continue;
         }
@@ -390,6 +383,23 @@ fn advance_tx(db: &Transaction<'_>, task: &str, revision: i64) -> CoreResult<()>
         )?;
     }
     Ok(())
+}
+
+/// Review-requested re-executions of `node` already used in plan `revision`
+/// (compared with [`MAX_REEXECUTIONS`]).
+pub fn reexecutions_used(
+    db: &Connection,
+    task: &str,
+    revision: i64,
+    node: &str,
+) -> CoreResult<i64> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE task_id=? AND type=? AND actor='runtime'
+         AND json_extract(payload_json,'$.revision')=? AND json_extract(payload_json,'$.node')=?
+         AND json_extract(payload_json,'$.disposition')='reexecute'",
+        (task, SETTLED, revision, node),
+        |row| row.get(0),
+    )?)
 }
 
 /// What a node re-executed after its own review needs in its assignment.

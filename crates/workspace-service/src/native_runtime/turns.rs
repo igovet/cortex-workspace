@@ -5,6 +5,10 @@ use crate::native_route_hold::{Attempt as RouteAttempt, RouteKey, LIMITED};
 use crate::native_sessions::{LaunchInterrupts, SteeringPrompt};
 use cortex_core::error::PromptFailure;
 
+/// Runtime follow-up prompts (no result yet, a pending command reply, a refused
+/// result) one worker turn receives; after them the turn ends without a result.
+const COMMAND_CONTINUATIONS: usize = 2;
+
 struct TurnMarker {
     state_and_revision: (String, i64),
     has_synthesis: bool,
@@ -568,27 +572,42 @@ impl Runtime {
             _ => None,
         };
         let is_worker = assignment.is_some();
+        // Only the engine start of a technical-recovery turn is bounded by the
+        // route's protocol deadline; its reply has its own budget after delivery.
         let technical_start = matches!(role, SessionRole::TechnicalRecovery { .. })
             .then(|| tokio::time::Instant::now() + route.deadline);
-        // A dependency decision gets its own whole-turn budget: the route deadline
-        // bounds one protocol request, not a turn that must read reports first.
-        let peer_deadline = match &role {
-            SessionRole::DependencyHandoff { .. } => Some(
-                tokio::time::Instant::now()
-                    + self.routes.dependency_decision_timeout(&self.host.root),
-            ),
-            SessionRole::PeerCoordination { .. } | SessionRole::SharedConflict { .. } => {
-                Some(tokio::time::Instant::now() + route.deadline)
-            }
-            _ => None,
-        };
+        // Each scoped turn's whole-turn budget runs from prompt delivery, never from
+        // launch: the route deadline bounds one protocol request, and a launch-slot
+        // wait or a cold engine start is not the model's time.
+        let budget = turn_limits::whole_turn_budget(&*self.routes, &self.host.root, &role);
+        let peer_turn = matches!(
+            role,
+            SessionRole::DependencyHandoff { .. }
+                | SessionRole::PeerCoordination { .. }
+                | SessionRole::SharedConflict { .. }
+        );
         let decision = match &role {
-            SessionRole::OwnerDecision { obstacle } => Some((
-                obstacle.clone(),
-                tokio::time::Instant::now() + route.deadline,
-            )),
+            SessionRole::OwnerDecision { obstacle } => Some(obstacle.clone()),
             _ => None,
         };
+        let last_decision_turn =
+            matches!(role, SessionRole::DependencyHandoff { repair: true, .. });
+        // The limits the model is shown, from the runtime's own records.
+        let mut limits = {
+            let (t, a) = (task.to_owned(), assignment.clone());
+            self.host
+                .executor
+                .read(move |db| turn_limits::recorded(db, &t, a.as_deref()))?
+                .await
+                .map_err(|_| CoreError::Refused("native_host_closed"))??
+        };
+        limits.budget = budget;
+        limits.last_decision_turn = last_decision_turn;
+        limits.tool_calls = Some(if is_worker {
+            crate::native_turn_guard::WORKER_CALL_CEILING
+        } else {
+            crate::native_turn_guard::COORDINATOR_CALL_CEILING
+        });
         let active_steering = matches!(role, SessionRole::ActiveSteering);
         // Register owner guidance/stop before dispatch: dispatch already reports the
         // worker ready, and a message sent at that moment must reach it.
@@ -670,6 +689,9 @@ impl Runtime {
             }
         };
         driver.treat_refusal_as_degenerate();
+        limits.context = driver.observed_context();
+        // Workers carry `limits` inside their execution brief, composed below.
+        let scoped_prompt = turn_limits::attach(prompt, &limits);
         // Cheap early checks of what this worker changes; dropped when the turn ends.
         let _early = match &assignment {
             Some(a) => {
@@ -695,7 +717,7 @@ impl Runtime {
                     _ = stop.changed() => Ok(false),
                     _ = cancelled.changed() => Ok(false),
                     _ = tokio::time::sleep_until(input.deadline) => driver.expire_steering().await,
-                    reply = driver.prompt_active_steering(prompt, input) => reply.map(|reply| reply.steering_confirmed),
+                    reply = driver.prompt_active_steering(&scoped_prompt, input) => reply.map(|reply| reply.steering_confirmed),
                 }
             };
             // Neither the prompt deadline nor a worker ending can drop the owned
@@ -713,7 +735,9 @@ impl Runtime {
                 }
             });
         }
-        if let Some((obstacle, deadline)) = decision {
+        if let Some(obstacle) = decision {
+            let deadline = tokio::time::Instant::now()
+                + budget.unwrap_or_else(|| self.routes.owner_decision_timeout(&self.host.root));
             let result = if *stop.borrow_and_update() || *cancelled.borrow() {
                 Err(CoreError::Refused("native_task_interrupted"))
             } else {
@@ -722,7 +746,7 @@ impl Runtime {
                     _ = stop.changed() => Err(CoreError::Refused("native_service_stopped")),
                     _ = cancelled.changed() => Err(CoreError::Refused("native_task_interrupted")),
                     _ = tokio::time::sleep_until(deadline) => Err(CoreError::Refused("owner_decision_turn_timeout")),
-                    result = driver.prompt(prompt) => result.map(|_| ()),
+                    result = driver.prompt(&scoped_prompt) => result.map(|_| ()),
                 }
             };
             // Fence a late tool call in the writer transaction before awaiting
@@ -746,7 +770,8 @@ impl Runtime {
             return Ok(TurnOutcome::Ordinary);
         }
         if let Some(deadline) = technical_start {
-            let reply_budget = self.routes.owner_decision_timeout(&self.host.root);
+            let reply_budget =
+                budget.unwrap_or_else(|| self.routes.technical_recovery_timeout(&self.host.root));
             let result = if *stop.borrow_and_update() || *cancelled.borrow() {
                 Err(CoreError::Refused("native_task_interrupted"))
             } else {
@@ -754,7 +779,7 @@ impl Runtime {
                     biased;
                     _ = stop.changed() => Err(CoreError::Refused("native_service_stopped")),
                     _ = cancelled.changed() => Err(CoreError::Refused("native_task_interrupted")),
-                    result = driver.prompt_technical(prompt, deadline, reply_budget) => result.map(|_| ()),
+                    result = driver.prompt_technical(&scoped_prompt, deadline, reply_budget) => result.map(|_| ()),
                 }
             };
             driver.shutdown_managed(None).await?;
@@ -763,7 +788,10 @@ impl Runtime {
             }
             return result.map(|_| TurnOutcome::Ordinary);
         }
-        if let Some(deadline) = peer_deadline {
+        if let Some(deadline) = budget
+            .filter(|_| peer_turn)
+            .map(|budget| tokio::time::Instant::now() + budget)
+        {
             let result = if *stop.borrow_and_update() || *cancelled.borrow() {
                 Err(CoreError::Refused("native_task_interrupted"))
             } else {
@@ -772,7 +800,7 @@ impl Runtime {
                     _ = stop.changed() => Err(CoreError::Refused("native_service_stopped")),
                     _ = cancelled.changed() => Err(CoreError::Refused("native_task_interrupted")),
                     _ = tokio::time::sleep_until(deadline) => Err(CoreError::Refused("peer_coordination_turn_timeout")),
-                    result = driver.prompt(prompt) => result.map(|_| ()),
+                    result = driver.prompt(&scoped_prompt) => result.map(|_| ()),
                 }
             };
             driver.shutdown_managed(None).await?;
@@ -808,6 +836,7 @@ impl Runtime {
                             if let Some(note) = driver.continuation_note() {
                                 brief["session_continuation"] = note;
                             }
+                            brief["limits"] = limits.render();
                             // Required reports are read for the worker at dispatch, so the
                             // first submission needs no unread-report refusal round.
                             if let Some(delivered) = driver.deliver_required_reports().await? {
@@ -816,8 +845,9 @@ impl Runtime {
                             worker_prompt = Some(driver.prepare_assignment_brief(owner, brief).await?);
                         }
                     }
+                    let delivered_at = tokio::time::Instant::now();
                     self.guided_prompt(
-                        &driver, TurnInput::Prompt(worker_prompt.as_deref().unwrap_or(prompt).into()),
+                        &driver, TurnInput::Prompt(worker_prompt.as_deref().unwrap_or(&scoped_prompt).into()),
                         &mut guidance, is_worker,
                     ).await?;
                     if let Some(request) = merge_handoff {
@@ -935,7 +965,7 @@ impl Runtime {
                             },
                             _ if is_worker => {
                                 let next=tokio::select!{
-                                    result=driver.command_continuation(handled_refusal, continuations < 2)=>result?,
+                                    result=driver.command_continuation(handled_refusal, continuations < COMMAND_CONTINUATIONS)=>result?,
                                     _=driver.process_exited()=>return Ok("process_exited"),
                                 };
                                 if *shutdown.borrow() {
@@ -944,6 +974,14 @@ impl Runtime {
                                 let Some((id,message))=next else {break;};
                                 handled_refusal=id;
                                 continuations+=1;
+                                // A continuation shows the time spent, the context now
+                                // and how many runtime continuations remain in this turn.
+                                let mut now = limits.clone();
+                                now.turn_elapsed = Some(delivered_at.elapsed().as_secs());
+                                now.context = driver.observed_context().or(now.context);
+                                now.continuations_left =
+                                    Some(COMMAND_CONTINUATIONS.saturating_sub(continuations) as u64);
+                                let message = turn_limits::attach(&message, &now);
                                 self.guided_prompt(&driver, TurnInput::Prompt(message.into()), &mut guidance, true).await?;
                             }
                             _ => break,

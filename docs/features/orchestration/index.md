@@ -2238,8 +2238,14 @@ that would not start or confirm the worker's mode) is instead retried on the
 next available route, possibly another provider. Those retries don't count
 against the two ordinary retries and are bounded separately. A routing refusal
 stops the work under its own name and is never retried. See
-[routing and fallback](../routing-and-fallback/index.md#automatic-worker-routing-unavailable-routes). Coordinator, worker and review turns have no runtime total or idle kill
-deadline; a stalled engine receives an adapter nudge rather than being killed. Scope reservations remain occupied until engine termination
+[routing and fallback](../routing-and-fallback/index.md#automatic-worker-routing-unavailable-routes). Coordinator, worker and review turns have no runtime total
+deadline; a stalled engine receives an adapter nudge rather than being killed. Their
+backstops are the turn guard's tool-call ceiling and silence cut. Owner-decision,
+dependency-decision, peer-coordination, shared-conflict and technical-recovery turns
+have whole-turn budgets of 300 to 600 seconds from prompt delivery. Every turn shows
+its budget, elapsed time, observed context against the session-continuation gate,
+remaining retries and review repairs, and backstops in one `limits` section (see
+[turn limits](../recovery-capsules/index.md#turn-limits-shown-to-the-model)). Scope reservations remain occupied until engine termination
 is observed. A task waiting for another task's capacity remains pending with a
 bounded wait. Runtime-detected plan risk and an accepted senior escalation can insert a
 read-only consultant routed automatically by the runtime. The runtime builds that
@@ -2405,7 +2411,8 @@ owner input. It can reuse a producer or add a step that verifies the missing
 prerequisite. The repair uses the existing checkpoint and dependencies, so
 independent work can continue. A decision launch that never started its engine
 session is started again once its process has settled. Each decision turn has a
-10-minute budget. After
+10-minute budget from prompt delivery, shown to the coordinator in the turn's
+`limits` section, which also marks the repair turn as `last_decision_turn`. After
 two turns on one snapshot end without a decision, the runtime returns the task to
 its coordinator for a replan with the checkpoint (`dependency_no_progress`, see
 [dead ends](../task-lifecycle/index.md#dead-ends-always-reach-the-owner)); the owner

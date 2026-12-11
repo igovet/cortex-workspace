@@ -1478,6 +1478,8 @@ impl NativeHost {
         let mut attempt: u32 = 0;
         // Set once the session this attempt runs in was loaded from an earlier one.
         let mut resumed: Option<(cortex_core::session_resume::Kind, String)>;
+        // The continued session's context as the resume gate sized it.
+        let mut resumed_context: Option<ObservedContext>;
         let instructions_sha256 = {
             use sha2::{Digest, Sha256};
             format!("{:x}", Sha256::digest(instructions.as_bytes()))
@@ -1544,6 +1546,7 @@ impl NativeHost {
             };
             attempt += 1;
             resumed = None;
+            resumed_context = None;
             let mut broker = None;
             let mut external = Vec::new();
             let mut withheld = Vec::new();
@@ -1788,6 +1791,12 @@ impl NativeHost {
                                         Ok(done) => {
                                             path_reason = "resumed";
                                             resumed = Some((c.kind, c.holder_assignment.clone()));
+                                            resumed_context =
+                                                c.context_tokens.map(|tokens| ObservedContext {
+                                                    tokens,
+                                                    window: None,
+                                                    basis: c.context_basis.unwrap_or("estimated"),
+                                                });
                                             loaded = Some((done, c));
                                         }
                                         // The engine answered with a refusal: nothing was
@@ -2214,6 +2223,7 @@ impl NativeHost {
             worker_refused: std::sync::atomic::AtomicBool::new(false),
             dispatched_prompts: std::sync::atomic::AtomicI64::new(0),
             occupancy: Arc::default(),
+            observed_context: std::sync::Mutex::new(resumed_context),
             runtime_cancelled: std::sync::atomic::AtomicBool::new(false),
             provider_refusal: Default::default(),
             ledger: crate::native_routes::cost::Subject::new(
@@ -2515,6 +2525,15 @@ impl WorkerLaunch {
         self.interrupts.interruption()
     }
 }
+/// A session's context occupancy as the runtime observed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedContext {
+    pub tokens: u64,
+    /// The engine-reported context window, when it sent one.
+    pub window: Option<u64>,
+    /// `reported` (engine `usage_update`) or `estimated` (the resume gate's estimate).
+    pub basis: &'static str,
+}
 #[derive(Clone)]
 pub enum SessionRole {
     Coordinator,
@@ -2634,6 +2653,10 @@ pub struct SessionDriver {
     /// The latest `usage_update` (`used`, `size`) of the current prompt: the engine's own
     /// context occupancy, recorded with the turn's usage (`session_resume`).
     occupancy: Arc<std::sync::Mutex<Option<(u64, u64)>>>,
+    /// The session's context as the runtime last observed it (the engine's newest
+    /// `usage_update`, or the resume gate's size of a continued session). Unlike
+    /// `occupancy` it is never cleared, so a later prompt can show it to the model.
+    observed_context: std::sync::Mutex<Option<ObservedContext>>,
     /// The runtime itself asked the engine to cancel the current turn (a revoked
     /// worker, a tripped guard or the owner's guidance preemption), so an unanswered
     /// cancel is the runtime's own interruption, not an unexplained loss.
@@ -2755,6 +2778,11 @@ impl SessionDriver {
         self.session.id()
     }
     /// The note a continued session's brief carries, or `None` for a fresh session.
+    /// The session's context as the runtime last observed it, if it observed any.
+    pub(crate) fn observed_context(&self) -> Option<ObservedContext> {
+        self.observed_context.lock().ok().and_then(|seen| *seen)
+    }
+
     pub(crate) fn continuation_note(&self) -> Option<Value> {
         self.resumed.as_ref().map(|(kind, from)| {
             json!({"kind":kind.as_str(),"continued_from_assignment":from,"note":kind.note(),
@@ -4013,6 +4041,13 @@ impl SessionDriver {
         if let Some(found) = cortex_core::session_resume::occupancy_of(update) {
             if let Ok(mut latest) = self.occupancy.lock() {
                 *latest = Some(found);
+            }
+            if let Ok(mut seen) = self.observed_context.lock() {
+                *seen = Some(ObservedContext {
+                    tokens: found.0,
+                    window: (found.1 > 0).then_some(found.1),
+                    basis: "reported",
+                });
             }
         }
         let signal = matches!(

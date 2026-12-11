@@ -185,13 +185,14 @@ async fn unfinished_owner_consultation_never_opens_owner_question() {
             entered(&root, "orchestrator").await;
             entered(&root, "other").await;
             tokio::time::pause();
-            tokio::time::advance(DECISION_PEER_DEADLINE).await;
+            // The owner decision turn ends on its own whole-turn budget, not the route deadline.
+            tokio::time::advance(OWNER_DECISION_TURN_BOUND).await;
             tokio::time::resume();
         }
         // A hang guard, not a deadline under test: it outlasts the decision deadline so a
         // turn that never settles ends as the runtime's own `timeout` disposition (and a
         // reason mismatch below) rather than an anonymous elapsed guard.
-        let (disposition, starts, siblings, questions) = tokio::time::timeout(DECISION_PEER_DEADLINE + Duration::from_secs(30), async {
+        let (disposition, starts, siblings, questions) = tokio::time::timeout(OWNER_DECISION_TURN_BOUND + Duration::from_secs(30), async {
             loop {
                 let result = runtime.host.executor.read(move |db| {
                     use rusqlite::OptionalExtension;

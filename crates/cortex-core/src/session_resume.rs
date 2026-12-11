@@ -635,6 +635,17 @@ pub fn fits_window(used: u64, window: u64) -> bool {
     used + BRIEF_ALLOWANCE_TOKENS + window / WINDOW_MARGIN_DIVISOR <= window
 }
 
+/// The largest context (in tokens) a session may hold for a later node to continue
+/// it: [`CONTEXT_LIMIT_TOKENS`], lowered by [`fits_window`] when the window is known.
+/// Shown to the model so a fresh session for its next node is not a surprise.
+pub fn continuation_gate(window: Option<u64>) -> u64 {
+    match window {
+        Some(window) => CONTEXT_LIMIT_TOKENS
+            .min(window.saturating_sub(BRIEF_ALLOWANCE_TOKENS + window / WINDOW_MARGIN_DIVISOR)),
+        None => CONTEXT_LIMIT_TOKENS,
+    }
+}
+
 /// What the context gate may use: the route's catalogue window, and whether a size
 /// the engine did not report may be estimated (with a window to size it against, or
 /// when route selection sizes it per route afterwards).

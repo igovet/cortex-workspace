@@ -39,6 +39,45 @@ pub const INFRASTRUCTURE_RETRY_CAP: usize = 6;
 /// doubles with every further loss up to [`INFRASTRUCTURE_WAIT_MAX`].
 pub const INFRASTRUCTURE_WAIT_FIRST: f64 = 300.0;
 pub const INFRASTRUCTURE_WAIT_MAX: f64 = 3600.0;
+/// Ordinary (non-route, non-infrastructure) retries of one node per plan revision;
+/// the next ordinary loss stops with `worker_retry_limit`.
+pub const ORDINARY_RETRY_CAP: usize = 2;
+
+/// Whether a recorded `ASSIGNMENT_RETRIED` payload counts toward
+/// [`ORDINARY_RETRY_CAP`].
+fn ordinary_retry(r: &Value) -> bool {
+    r["route_failure"] != true
+        && r["failed_at"].is_null()
+        && r["auth_retry"] != true
+        && r["owner_wait_continuation"] != true
+        && r["obstacle_retry"] != true
+        && r["reason"] != "dependency_checkpoint"
+}
+
+/// Ordinary retries of `node` already used in plan `revision` (the count
+/// [`retry_lost_tx`] compares with [`ORDINARY_RETRY_CAP`]).
+pub fn ordinary_retries_used(
+    db: &Connection,
+    task: &str,
+    node: &str,
+    revision: i64,
+) -> CoreResult<usize> {
+    let rows = db
+        .prepare(
+            "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
+             AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=?",
+        )?
+        .query_map((task, node, revision), |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut used = 0;
+    for row in rows {
+        if ordinary_retry(&serde_json::from_str::<Value>(&row)?) {
+            used += 1;
+        }
+    }
+    Ok(used)
+}
+
 /// Classes that are not a failure of the node at all (the owner paused, the runtime
 /// restarted): retried at once and never counted toward [`INFRASTRUCTURE_RETRY_CAP`].
 /// A restart streak has its own bound, [`RESTART_RETRY_CAP`].
@@ -524,17 +563,7 @@ pub fn retry_lost_tx(
     }
     let route = class == "capacity_unavailable" || failure["route_failure"] == true;
     let infrastructure = infrastructure_class(class) && !route;
-    let ordinary = retries
-        .iter()
-        .filter(|r| {
-            r["route_failure"] != true
-                && r["failed_at"].is_null()
-                && r["auth_retry"] != true
-                && r["owner_wait_continuation"] != true
-                && r["obstacle_retry"] != true
-                && r["reason"] != "dependency_checkpoint"
-        })
-        .count();
+    let ordinary = retries.iter().filter(|r| ordinary_retry(r)).count();
     // What the runtime recorded of the lost attempt's engine session: `saved` when its
     // configuration (engine session id) is on record, so the replacement may continue
     // it with `session/load` where the engine advertises it ([`crate::session_resume`]);
@@ -631,7 +660,7 @@ pub fn retry_lost_tx(
             };
             retry["retry_not_before"] = json!(observed.now + delay);
         }
-    } else if ordinary >= 2 {
+    } else if ordinary >= ORDINARY_RETRY_CAP {
         return refuse("worker_retry_limit");
     }
     if let Some(attempt) = observed.attempt {

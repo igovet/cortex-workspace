@@ -127,6 +127,54 @@ bounded by construction and never stops a task for size:
   reach: a message may be as long as the 500,000-character wire cap, but a long text is
   carried as a bounded preview with its size and digest.
 
+## Turn limits shown to the model
+
+A model cannot plan around a limit it cannot see. Every runtime turn therefore
+carries one compact `limits` value beside the capsule, computed at delivery by
+`crates/workspace-service/src/native_runtime/turn_limits.rs` from the runtime's own
+bounds and records. It is a delivery-time field of the prompt, not a capsule
+section: the capsule stays deterministic and free of wall-clock values. A worker's
+execution brief carries it as `limits`; another JSON prompt gets a `limits` key; a
+text prompt ends with one `limits: {...}` line. Only fields the runtime knows
+appear (about 300 bytes):
+
+- `turn_budget_s`: the whole-turn cutoff from prompt delivery, or `null` when the
+  turn is never cut on time (coordinator, worker and reviewer turns).
+- `task_elapsed_s`: seconds since the task was created; on an in-turn
+  continuation also `turn_elapsed_s`, and `continuations_left` (the runtime's
+  follow-up prompts left in this worker turn, of 2).
+- `context`: the session's context in tokens as the runtime last observed it
+  (`basis` `reported` from the engine's `usage_update`, or `estimated` by the
+  resume gate for a continued session) and `next_node_fresh_above`, the size above
+  which the next node starts a fresh session instead of continuing this one
+  (120,000 tokens, lowered for a smaller reported window; see
+  `session_resume::continuation_gate`).
+- `retries_left` (`left/cap`, ordinary retries of this node in this plan revision,
+  cap 2) and, for an execution node, `review_repairs_left` (review-requested
+  re-executions, cap 2). They are counted exactly as the retry and node-review
+  decisions count them.
+- `last_decision_turn: true` on the repair turn of a dependency decision, after
+  which the runtime replans instead of running a third turn.
+- `backstops`: the turn guard's tool-call ceiling (400 coordinator, 2,000 worker)
+  and the 1,200-second silence cut.
+- `pace`: one line derived from the budget, either the seconds left before the cut
+  with the instruction to record a decision or checkpoint before it, or that there
+  is no whole-turn cutoff and commands keep their own timeouts.
+
+Whole-turn budgets of scoped coordinator turns start at prompt delivery, so a
+launch-slot wait or a cold engine start never uses the model's time. The route's
+30-second deadline bounds only single engine protocol requests:
+
+| Turn | Budget | Why |
+|---|---|---|
+| Owner decision | 600 s | Reads predecessor reports and pages owner answers before deciding; the earlier 30 s cut ended real turns. |
+| Dependency decision | 600 s | Reads the worker's checkpoint and reports first (owner store 2026-12-11: two turns cut at 30 s). |
+| Peer coordination | 300 s | Messages are inline, but a reply or checkout-yield decision can need the plan and a report; the task driver waits for the turn. |
+| Shared conflict | 300 s | Scoping one resolver can need both retained versions and the owning reports; the task driver waits for the turn. |
+| Technical recovery | 300 s reply after delivery | The packet is inline; an owner question with each action's consequences in the task language did not fit in 60 s. The engine start stays bounded by the route deadline. |
+| Active steering | 600 s | Unchanged. |
+| Coordinator, worker, reviewer | none | Bounded only by the backstops above. |
+
 This page documents the recovery capsule
 and the `read_capsule` MCP tool. A capsule is a **derived, rebuildable view**
 over already-durable state — never a second authoritative pipeline, and

@@ -61,7 +61,6 @@ struct SteeringSnapshot {
 
 /// Deadline for a live steering reply, not for its supervised cleanup.
 const ACTIVE_STEERING_TURN_BOUND: std::time::Duration = std::time::Duration::from_secs(600);
-const OWNER_DECISION_TURN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 /// Whole-turn budget of a dependency decision coordinator. The route's own deadline
 /// (30 s) bounds single engine protocol requests; a decision turn reads the worker's
 /// checkpoint and reports first, and a 30 s cut ended every real turn without a
@@ -424,7 +423,12 @@ mod escalation;
 mod liveness;
 pub(crate) mod release_qualification;
 mod routes;
+mod turn_limits;
 mod turns;
+use turn_limits::{
+    OWNER_DECISION_TURN_BOUND, PEER_COORDINATION_TURN_BOUND, SHARED_CONFLICT_TURN_BOUND,
+    TECHNICAL_RECOVERY_REPLY_BOUND,
+};
 pub use routes::{NativeRoutes, UnqualifiedRoutes};
 
 /// `history.page` is served from the core projection (see `Service::workspace`
