@@ -1129,7 +1129,10 @@ mod cargo_provenance_tests {
             host.advance_step(task.clone(), owner.clone(), true),
         );
         let concurrent = async {
-            let other = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            // A hang guard, not a deadline under test: the verifier waits for the release
+            // file, written only after this block, so a claim it blocked would wait forever.
+            // It also covers the verifier's spawn and the store work of a loaded host.
+            let other = tokio::time::timeout(std::time::Duration::from_secs(60), async {
                 spawned.notified().await;
                 let duplicate = host.advance_step(task.clone(), owner, true).await.unwrap();
                 let claimed = host.advance_step("independent-b".into(), other_owner, true).await.unwrap();

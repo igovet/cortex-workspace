@@ -13,6 +13,8 @@ use std::{
 use tokio::{sync::watch, time::Instant};
 
 const INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// When a project's visit finds its repository or machine lock taken.
+const BUSY_RETRY: Duration = Duration::from_secs(60);
 const DIAGNOSTIC_AGE: Duration = Duration::from_secs(30 * 86_400);
 const DIAGNOSTIC_BATCH: usize = 128;
 const DIAGNOSTIC_BYTES: u64 = 64 * 1024 * 1024;
@@ -536,16 +538,50 @@ mod tests {
                 }
             },
         ));
-        let activated_at = Instant::now();
+        // Each activation starts a background checkout reconciliation that holds the
+        // project's repository lock for a moment; on a busy host it overlapped the visit the
+        // same activation wakes, and that visit was then lost for an hour. Hold both
+        // repository locks over the activations so every activation visit deterministically
+        // finds its project busy (the reconciliation finds the lock taken and does nothing),
+        // and check that the visit is retried after BUSY_RETRY, not after an interval.
+        let repo_locks = [&alpha, &beta].map(|root| {
+            crate::machine::settings::Lock::try_new(
+                &config.state_dir,
+                &crate::machine::retention::repo_lock(root),
+            )
+            .unwrap()
+            .unwrap()
+        });
         checkpoint.set("alpha activation");
         service.activate(&a).await.unwrap();
-        wait_for_invalidation(&mut events, &a).await;
-        assert_eq!(archived(&first)["at"], START);
+        let retry = next_deadline(&mut schedule, None).await;
+        assert_eq!(
+            retry,
+            Instant::now() + BUSY_RETRY,
+            "busy visit retried soon"
+        );
+        assert!(archived(&first).is_null());
         assert!(archived(&second).is_null());
 
         checkpoint.set("beta activation");
+        schedule.borrow_and_update();
         service.activate(&b).await.unwrap();
+        // The activation woke the loop; its busy visit of beta parks at the same retry.
+        schedule.changed().await.unwrap();
+        assert_eq!(*schedule.borrow_and_update(), Some(retry));
+        assert!(archived(&second).is_null());
+        checkpoint.set("activation recovery jobs");
+        for id in [&a, &b] {
+            let runtime = service.state.lock().await.native[id.as_str()].clone();
+            runtime.settle_recovery_jobs().await;
+        }
+        drop(repo_locks);
+        checkpoint.set("retried activation visits");
+        advance_through(retry).await;
+        let activated_at = Instant::now();
+        wait_for_invalidation(&mut events, &a).await;
         wait_for_invalidation(&mut events, &b).await;
+        assert_eq!(archived(&first)["at"], START);
         assert_eq!(archived(&second)["at"], START);
         record(&second, START - WEEK);
         let store = cortex_core::Store::open_for_workspace_retention(
@@ -579,7 +615,7 @@ mod tests {
         fs::write(&saved_settings, br#"{"automaticArchivePurge":false}"#).unwrap();
         // An unreadable first project does not stop the other project's hourly visit.
         fs::write(&first, b"{broken").unwrap();
-        let first_due = next_deadline(&mut schedule, None).await;
+        let first_due = next_deadline(&mut schedule, Some(retry)).await;
         assert_eq!(first_due, activated_at + INTERVAL);
         for _ in 0..3 {
             schedule.borrow_and_update();
@@ -732,21 +768,28 @@ impl Service {
                 }
                 let stopping =
                     || self.stopping.load(Ordering::Acquire) || stop.has_changed().is_err();
-                if matches!(
-                    retention::scheduled_project(
-                        &self.config,
-                        &root,
-                        &id,
-                        at_ms,
-                        &mut visit.cursor,
-                        stopping
-                    )
-                    .await,
-                    Ok(true)
-                ) {
-                    let _ = self
-                        .events
-                        .send(serde_json::json!({"type":"invalidation","projectId":id}));
+                match retention::scheduled_project(
+                    &self.config,
+                    &root,
+                    &id,
+                    at_ms,
+                    &mut visit.cursor,
+                    stopping,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        let _ = self
+                            .events
+                            .send(serde_json::json!({"type":"invalidation","projectId":id}));
+                    }
+                    // A lock held for a moment (a checkout reconciliation that the same
+                    // activation started, an owner Git action) postpones the visit by
+                    // BUSY_RETRY, not by a whole interval.
+                    Err(refused) if refused.code == "retention_busy" => {
+                        visit.due = now + BUSY_RETRY;
+                    }
+                    _ => {}
                 }
             }
             if visited && !self.stopping.load(Ordering::Acquire) && stop.has_changed().is_ok() {

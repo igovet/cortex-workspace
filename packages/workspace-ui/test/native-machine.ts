@@ -72,7 +72,12 @@ export class NativeService {
     for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const clean: Record<string, string> = {};
     for (const key of ["PATH", "LANG", "LC_ALL"]) if (process.env[key] !== undefined) clean[key] = process.env[key]!;
-    Object.assign(clean, { HOME: home, TMPDIR: home, XDG_CONFIG_HOME: dirs.config, XDG_STATE_HOME: dirs.state, XDG_CACHE_HOME: dirs.cache, XDG_RUNTIME_DIR: dirs.runtime }, env);
+    // As in the Rust test processes (`crates/workspace-service/tests/support/hermetic.rs`): the
+    // service under test gets its own admission slots instead of the user's host-wide ones,
+    // and one fixed quiet host measurement (honoured by this debug build only), so its
+    // launches never queue behind the real service or wait on how busy the machine is.
+    const isolation = { CORTEX_RESOURCE_NAMESPACE: `ui-test.${process.pid}`, CORTEX_RESOURCE_MEASUREMENTS: "fixed-quiet" };
+    Object.assign(clean, { HOME: home, TMPDIR: home, XDG_CONFIG_HOME: dirs.config, XDG_STATE_HOME: dirs.state, XDG_CACHE_HOME: dirs.cache, XDG_RUNTIME_DIR: dirs.runtime }, isolation, env);
     const child = spawn(BINARY, [projects, ROOT], { env: clean, stdio: "ignore" });
     const exited = new Promise<number>(resolveExit => child.on("exit", (code, signal) => resolveExit(code ?? (signal ? 1 : 0))));
     // The service socket lives under the channel's runtime namespace; the debug build is the dev channel.

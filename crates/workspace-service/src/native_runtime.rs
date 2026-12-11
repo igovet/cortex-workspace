@@ -1322,6 +1322,15 @@ impl Runtime {
         jobs.retain(|j| !j.is_finished());
         jobs.push(tokio::spawn(job));
     }
+    /// Waits for the background recovery jobs started so far (for example the startup
+    /// checkout reconciliation of an activation) to end.
+    #[cfg(test)]
+    pub(crate) async fn settle_recovery_jobs(&self) {
+        let jobs: Vec<_> = self.jobs.lock().await.drain(..).collect();
+        for job in jobs {
+            let _ = job.await;
+        }
+    }
     pub(super) fn progress<'a>(
         &'a self,
         task: &'a str,

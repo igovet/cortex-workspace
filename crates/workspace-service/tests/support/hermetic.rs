@@ -97,6 +97,15 @@ extern "C" fn private_home() {
                 format!("test.{}", std::process::id()),
             );
         }
+        // The admission gates also read the host's memory stalls, available memory and CPU
+        // pressure. On a machine that is building or swapping they hold engine starts and
+        // commands for as long as it stays busy, so fixtures failed or overran their
+        // deadlines with the machine's load, not with the code under test. Test processes
+        // (and the service and peers they start) read one fixed, quiet measurement instead;
+        // the gates are tested with explicit samples. A release build ignores this.
+        if std::env::var_os("CORTEX_RESOURCE_MEASUREMENTS").is_none() {
+            std::env::set_var("CORTEX_RESOURCE_MEASUREMENTS", "fixed-quiet");
+        }
         REMOVE.store(
             Box::into_raw(Box::new(base)) as usize,
             std::sync::atomic::Ordering::SeqCst,

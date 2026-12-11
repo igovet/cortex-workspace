@@ -24,6 +24,23 @@ const DEFAULT_AUTO_MAX: u8 = 6;
 const COMMAND_SLOT_KIB: u64 = 2 * 1024 * 1024;
 const COMMAND_SLOT_CPUS: usize = 2;
 
+/// Environment variable that replaces the host's memory, stall and CPU measurements read by
+/// every admission gate with one fixed, quiet reading ([`FIXED_MEASUREMENTS`]). Test processes
+/// set it (`tests/support/hermetic.rs`) so that what a fixture launches never waits on, or is
+/// refused by, how busy the machine running the suite happens to be: the gates themselves are
+/// tested with explicit samples. Only a debug build honours it; a release build always
+/// measures the host, whatever its environment says.
+pub const MEASUREMENTS_ENV: &str = "CORTEX_RESOURCE_MEASUREMENTS";
+/// The value of [`MEASUREMENTS_ENV`] that selects the fixed reading.
+pub const FIXED_MEASUREMENTS: &str = "fixed-quiet";
+/// Available memory of the fixed reading (64 GiB): above every floor and the ample mark.
+const FIXED_AVAILABLE_KIB: u64 = 64 * 1024 * 1024;
+
+fn fixed_measurements() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var_os(MEASUREMENTS_ENV).is_some_and(|value| value == FIXED_MEASUREMENTS)
+}
+
 fn pressure_avg10(sample: &str, kind: &str) -> Option<f64> {
     let mut fields = sample
         .lines()
@@ -149,6 +166,18 @@ struct Host {
 
 impl Host {
     fn read() -> Self {
+        if fixed_measurements() {
+            return Self {
+                memory: Memory {
+                    available_kib: Some(FIXED_AVAILABLE_KIB),
+                    full_avg10: Some(0.0),
+                    some_avg10: Some(0.0),
+                    ..Memory::default()
+                },
+                cpus: std::thread::available_parallelism().map_or(1, usize::from),
+                cpu_pressure: Some(0.0),
+            };
+        }
         let mut memory = Memory::parse(
             &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
             &fs::read_to_string("/proc/pressure/memory").unwrap_or_default(),
@@ -805,6 +834,14 @@ fn command_sample(
 
 impl CommandSample {
     fn read(destination: &Destination) -> Self {
+        if fixed_measurements() {
+            return Self {
+                host_headroom: Some(FIXED_AVAILABLE_KIB),
+                host_pressure: [Some(0.0), Some(0.0)],
+                groups: Vec::new(),
+                configured_max: destination.configured_max,
+            };
+        }
         command_sample(
             Path::new(CGROUP_ROOT),
             destination,
@@ -2651,6 +2688,40 @@ some avg10=24.0
         );
     }
 
+    /// Test processes never admit or hold work on how busy the machine running them is.
+    #[test]
+    fn test_processes_read_one_fixed_quiet_measurement() {
+        assert_eq!(
+            std::env::var(MEASUREMENTS_ENV).as_deref(),
+            Ok(FIXED_MEASUREMENTS)
+        );
+        assert!(fixed_measurements());
+        let host = Host::read();
+        assert_eq!(host.memory.available_kib, Some(FIXED_AVAILABLE_KIB));
+        assert_eq!(
+            (
+                host.memory.full_avg10,
+                host.memory.some_avg10,
+                host.cpu_pressure
+            ),
+            (Some(0.0), Some(0.0), Some(0.0))
+        );
+        for work in [Work::Engine, Work::Light, Work::Standard, Work::Heavy] {
+            assert_eq!(Limits::host().pressure(host.memory, work), None);
+        }
+        let destination = Destination {
+            group: Some("system.slice/fixture.scope".into()),
+            configured_max: Some(4 << 30),
+        };
+        let sample = CommandSample::read(&destination);
+        assert!(sample.groups.is_empty());
+        assert_eq!(sample.configured_max, Some(4 << 30));
+        assert!(sample
+            .reason(Limits::host(), Work::Heavy, STARTUP_RESERVE_KIB)
+            .is_none());
+        assert!(sample.quiet());
+    }
+
     #[test]
     fn standard_and_light_commands_never_wait_for_a_full_set_of_heavy_slots() {
         let limits = Limits {
@@ -2661,10 +2732,17 @@ some avg10=24.0
         };
         let namespace = format!("test.standard.{}", std::process::id());
         let quiet = || sample(64, 0.0, 32, Some(0.0));
-        let build = try_admit(quiet, limits, Work::Heavy, &namespace)
-            .unwrap()
-            .ok()
-            .unwrap();
+        // Sibling tests of this process fork commands all the time. A child keeps a copy of
+        // every descriptor open at its fork until it execs (CLOEXEC acts only then), so a
+        // probe socket this test just closed can stay bound for the moment a loaded host
+        // takes to exec. Readings that need the admission lock or count slots are therefore
+        // retried until no such stray copy remains; the expected values are unchanged.
+        let build = eventually(|| {
+            try_admit(quiet, limits, Work::Heavy, &namespace)
+                .unwrap()
+                .ok()
+        })
+        .expect("the first heavy command is admitted");
         assert_eq!(
             try_admit(quiet, limits, Work::Heavy, &namespace).unwrap().err(),
             Some("heavy_command_slot")
@@ -2680,8 +2758,11 @@ some avg10=24.0
         );
         assert!(try_admit(low, limits, Work::Light, &namespace).unwrap().is_ok());
         // The refused heavy admission reports the slots in use and offered.
-        let reason = slot_wait("heavy_command_slot", &namespace, limits);
-        assert_eq!(reason.detail, "1 of 1 heavy command slots in use");
+        let reason = eventually(|| {
+            let reason = slot_wait("heavy_command_slot", &namespace, limits);
+            (reason.detail == "1 of 1 heavy command slots in use").then_some(reason)
+        })
+        .expect("the refused heavy admission reports 1 of 1 slots in use");
         assert_eq!(reason.observations["slots_in_use"], 1);
         // Dropping the permit frees the slot at once.
         drop(build);

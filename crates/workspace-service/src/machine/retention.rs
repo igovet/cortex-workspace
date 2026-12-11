@@ -1,4 +1,7 @@
 //! Retention and two-phase sprint deletion. Worktrees are never force-removed.
+/// The repository lock a scheduled visit tries, for tests that hold it.
+#[cfg(test)]
+pub(crate) use super::git::repo_lock;
 use super::{
     context,
     git::Git,
@@ -476,11 +479,19 @@ pub(crate) async fn scheduled_project(
 ) -> Result<bool> {
     let state = &config.state_dir;
     crate::project_guard::check(root)?;
+    // A visit never waits behind an owner Git action or a checkout reconciliation; it is
+    // reported busy so the caller retries it soon instead of an interval later.
+    let busy = || {
+        refuse(
+            "retention_busy",
+            "The project was busy with another Git or machine change.",
+        )
+    };
     let Some(_repo) = Lock::try_new(state, &super::git::repo_lock(root))? else {
-        return Ok(false);
+        return Err(busy());
     };
     let Some(lock) = Lock::try_new(state, "machine.lock")? else {
-        return Ok(false);
+        return Err(busy());
     };
     let settings = settings::machine(state)?;
     let mut git = Git::for_service(config);

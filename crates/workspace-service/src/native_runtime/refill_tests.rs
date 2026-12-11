@@ -99,6 +99,39 @@ async fn native_obstacle_card_resolution_dispatches_only_the_blocked_node() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The owner-decision turn deadline of [`DecisionPeer`]: the runtime's own bound for that
+/// turn (`OWNER_DECISION_TURN_BOUND`), which the route deadline can only shorten.
+const DECISION_PEER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`CapacityPeer`] whose route deadline is the full owner-decision bound. The decision
+/// deadline starts before the shell peer is spawned and handshaken, so with the 5 s capacity
+/// deadline a peer that a loaded host started slowly ended its turn as a `timeout` rather
+/// than the failure under test. Only the `timeout` case reaches the deadline, and it does so
+/// by advancing paused time, never by waiting for it.
+struct DecisionPeer;
+impl NativeRoutes for DecisionPeer {
+    fn worker_route(
+        &self,
+        root: &Path,
+        role: &str,
+        node: &Value,
+        evidence: &cortex_core::routing::Evidence,
+        escalated: bool,
+        previous: Option<&str>,
+    ) -> CoreResult<SessionRoute> {
+        let mut route =
+            CapacityPeer.worker_route(root, role, node, evidence, escalated, previous)?;
+        route.deadline = DECISION_PEER_DEADLINE;
+        Ok(route)
+    }
+
+    fn route(&self, root: &Path, label: &str) -> CoreResult<SessionRoute> {
+        let mut route = CapacityPeer.route(root, label)?;
+        route.deadline = DECISION_PEER_DEADLINE;
+        Ok(route)
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn unfinished_owner_consultation_never_opens_owner_question() {
     use cortex_core::lifecycle::{event_tx, obstacles};
@@ -108,7 +141,7 @@ async fn unfinished_owner_consultation_never_opens_owner_question() {
         ("ru", "timeout", true),
         ("en", "no_decision", false),
     ] {
-        let (mut runtime, owner, task, root) = fixture_with_routes(Arc::new(CapacityPeer)).await;
+        let (mut runtime, owner, task, root) = fixture_with_routes(Arc::new(DecisionPeer)).await;
         runtime.host.executor.write(move |db| {
             let result = json!({"blocker":{"kind":"owner_decision","detail":"Retain the old API?"}});
             db.execute("UPDATE runtime_tasks SET plan_json=? WHERE task_id='t'",
@@ -133,7 +166,7 @@ async fn unfinished_owner_consultation_never_opens_owner_question() {
             // Restart with a durable trigger and no channel issued yet.
             runtime.shutdown().await;
             drop(runtime);
-            runtime = open_refill_runtime(root.clone(), Arc::new(CapacityPeer)).await;
+            runtime = open_refill_runtime(root.clone(), Arc::new(DecisionPeer)).await;
             std::fs::write(root.join("interrupt-orchestrator"), "").unwrap();
         } else if failure == "no_decision" {
             std::fs::write(root.join("release-orchestrator"), "").unwrap();
@@ -147,12 +180,18 @@ async fn unfinished_owner_consultation_never_opens_owner_question() {
         if failure == "timeout" {
             // Advance the deadline only after the peer has validated the prompt.
             // That tests a genuinely unanswered prompt, not a slow handshake.
+            // The live sibling must be past its own handshake too, or the advance would
+            // expire that worker's protocol request as well.
             entered(&root, "orchestrator").await;
+            entered(&root, "other").await;
             tokio::time::pause();
-            tokio::time::advance(CAPACITY_PEER_DEADLINE).await;
+            tokio::time::advance(DECISION_PEER_DEADLINE).await;
             tokio::time::resume();
         }
-        let (disposition, starts, siblings, questions) = tokio::time::timeout(Duration::from_secs(8), async {
+        // A hang guard, not a deadline under test: it outlasts the decision deadline so a
+        // turn that never settles ends as the runtime's own `timeout` disposition (and a
+        // reason mismatch below) rather than an anonymous elapsed guard.
+        let (disposition, starts, siblings, questions) = tokio::time::timeout(DECISION_PEER_DEADLINE + Duration::from_secs(30), async {
             loop {
                 let result = runtime.host.executor.read(move |db| {
                     use rusqlite::OptionalExtension;
@@ -1159,8 +1198,15 @@ async fn shutdown_fences_a_command_wait_claim_already_queued_at_the_writer() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// How long a fixture waits for a shell peer to start, reach its prompt, settle a turn or
+/// record a wait. These are hang guards, not deadlines under test: provider holds expire
+/// by `expire_for_test` and peers by explicit release files. Hundreds of refill tests run in
+/// parallel and each spawns real processes, so on a loaded host one peer's spawn, handshake
+/// and turn took longer than the former 5–8 s guards without any scheduling fault.
+const FIXTURE_PROGRESS_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
 async fn observe_waits(runtime: &Runtime, count: i64) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(FIXTURE_PROGRESS_BOUND, async {
         loop {
             if capacity_wait_count(runtime).await == (count, true) {
                 break;
@@ -1240,7 +1286,7 @@ async fn provider_wait_facts(runtime: &Runtime) -> (i64, Option<&'static str>) {
 }
 
 async fn observe_provider_wait(runtime: &Runtime, count: i64, reason: &'static str) {
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+    tokio::time::timeout(FIXTURE_PROGRESS_BOUND, async {
         loop {
             if provider_wait_facts(runtime).await == (count, Some(reason)) {
                 return;
@@ -1256,7 +1302,7 @@ async fn entered(root: &Path, label: &str) {
     // The refill suite runs hundreds of tests in parallel; under the full
     // source gate a worker can be queued behind compilation/test-system load
     // without indicating a scheduling or checkout failure.
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    tokio::time::timeout(FIXTURE_PROGRESS_BOUND, async {
         while !root.join(format!("entered-{label}")).exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -1275,7 +1321,7 @@ async fn entered(root: &Path, label: &str) {
 }
 
 async fn end_provider_turn(job: tokio::task::JoinHandle<CoreResult<()>>) -> CoreResult<()> {
-    tokio::time::timeout(std::time::Duration::from_secs(8), job)
+    tokio::time::timeout(FIXTURE_PROGRESS_BOUND, job)
         .await
         .unwrap()
         .unwrap()
