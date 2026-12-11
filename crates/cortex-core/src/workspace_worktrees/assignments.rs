@@ -3446,9 +3446,6 @@ mod tests {
         }).unwrap();
     }
 
-    #[test]
-    fn private_review_keeps_the_canonical_snapshot_across_restart() {
-        let fixture = Fixture::new();
     /// Owner store 2026-12-11: a reviewer without a complete file binding waited
     /// 0.7 h behind another task's writer because its hold was the checkout root.
     /// The hold is the task's declared scopes: a writer elsewhere in the same
@@ -3571,6 +3568,9 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn private_review_keeps_the_canonical_snapshot_across_restart() {
+        let fixture = Fixture::new();
         let (store, trees, owner) = setup(&fixture);
         select_private_review(&store);
         let key = store.key().clone();

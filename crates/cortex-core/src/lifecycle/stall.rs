@@ -60,7 +60,8 @@ pub fn stalled(db: &Connection, task: &str, now: i64, threshold: i64) -> CoreRes
     Ok(liveness::idle_seconds(db, task, now)? > threshold)
 }
 
-/// Record the stall and ask the owner. Returns whether a question was opened.
+/// Record the stall and apply the runtime's decision: the technical stop once per owner
+/// input, then its own pause. Returns whether the task was stopped or paused.
 pub fn detect_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -72,7 +73,6 @@ pub fn detect_tx(
     }
     let (state, revision) = domain::task_tx(db, task)?;
     let idle = liveness::idle_seconds(db, task, now)?;
-    event_tx(
     // The runtime's next strategy, once per owner input: the ordinary technical stop.
     let stopped_before: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2
@@ -94,6 +94,7 @@ pub fn detect_tx(
             Err(_) => db.execute_batch("ROLLBACK TO stall_stop; RELEASE stall_stop")?,
         }
     }
+    event_tx(
         db,
         task,
         STALL_EVENT,

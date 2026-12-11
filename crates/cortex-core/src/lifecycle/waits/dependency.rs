@@ -713,9 +713,9 @@ pub fn awaiting_decision(db: &Connection, task: &str, revision: i64) -> CoreResu
             blocked.push(field(&wait, "node_id")?.to_owned());
         }
     }
-    Ok(blocked)
     // A node whose external job the runtime still watches has no live session and no claim.
     blocked.extend(super::external_job_watch::holding_nodes(db, task, revision)?);
+    Ok(blocked)
 }
 
 pub fn consume(
