@@ -253,7 +253,7 @@ async fn bundled_mcp_catalogue(entry: &Value) {
         match request["method"].as_str().unwrap() {
             "initialize" => {
                 assert_eq!(result["serverInfo"]["name"], "codebase-memory-mcp");
-                assert_eq!(result["serverInfo"]["version"], "0.12.1");
+                assert_eq!(result["serverInfo"]["version"], "0.13.0");
             }
             "tools/list" => {
                 let tools = result["tools"].as_array().unwrap();

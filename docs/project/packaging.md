@@ -330,7 +330,7 @@ bundle. Neither tool downloads a browser or server at first launch.
 Under Settings → Orchestration → MCP servers, both appear as built in at machine
 and project scope. Their grants and enable state are locked. Old registry
 entries and project overrides with those names cannot replace the bundled
-versions. A read-only worker receives code searches only after Cortex prepares the checkout index in that attachment’s private cache. It does not receive the indexing tool or any project write grant. A source or standalone ACP launch without the Workspace bundle still
+versions. Cortex indexes each session's checkout in that attachment’s private cache before the worker starts, so a worker needs no project discovery or indexing calls; a read-only worker receives code searches only after that index exists and gets neither the indexing tool nor any project write grant. A failed index never stops a session of a worker that may index itself: it is recorded as a `NATIVE_CODE_INDEX` event. codebase-memory-mcp is pinned at 0.13.0; its `search_code` still needs the host's shared `/tmp` for scratch, so it stays ungranted, and no mutating or project-deleting tool of the server is ever granted. A source or standalone ACP launch without the Workspace bundle still
 uses its owner-configured registry. See [MCP settings](../configuration.md#mcp-servers-for-cortex-and-workers)
 for configuration and the normal containment boundary.
 

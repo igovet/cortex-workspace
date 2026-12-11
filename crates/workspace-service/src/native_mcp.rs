@@ -49,8 +49,10 @@ pub(crate) fn installed_builtin(name: &str) -> bool {
 
 pub(crate) fn builtin_specs(dir: &Path) -> Value {
     use serde_json::json;
-    // Pinned CBM 0.12.1 creates search_code scratch in the host's /tmp even
-    // with TMPDIR set. The contained process may write only its own runtime.
+    // Pinned CBM (0.12.1 and 0.13.0) creates search_code scratch in the host's /tmp
+    // even with TMPDIR set, and "cannot create temp file" under containment: the
+    // contained process may write only its own runtime. Mutating and project-deleting
+    // tools (index writes aside) are never granted.
     let code_tools = [
         "search_graph",
         "query_graph",
@@ -58,6 +60,7 @@ pub(crate) fn builtin_specs(dir: &Path) -> Value {
         "get_code_snippet",
         "get_graph_schema",
         "get_architecture",
+        "get_file_outline",
         "list_projects",
         "index_status",
         "check_index_coverage",
@@ -107,7 +110,7 @@ fn without_builtins(raw: &mut Option<Value>) {
 const PLAYWRIGHT_SOCKET_DIRECTORY_BUDGET: usize = 72;
 
 fn codebase_memory_runtime_budget(uid: libc::uid_t) -> usize {
-    // Pinned CBM 0.12.1 validates the complete Linux socket address before
+    // Pinned CBM validates the complete Linux socket address before
     // starting its daemon: <runtime>/cbm-daemon-<euid>/cbm-<16 hex>.sock.
     // The .anc address used to bind is one byte shorter. Reserve the NUL.
     const UNIX_SOCKET_PATH_MAX: usize = 107;
@@ -2291,6 +2294,55 @@ mod tests {
         assert!(!root.join(".codebase-memory").exists());
     }
 
+    /// Run with the staged package executable, not an owner installation or account.
+    #[tokio::test]
+    #[ignore = "requires the bundled codebase-memory-mcp binary and Landlock"]
+    async fn search_code_still_needs_the_host_temp_so_it_stays_ungranted() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let listing = || {
+            let mut names: Vec<_> = ["/tmp", "/var/tmp"]
+                .iter()
+                .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
+                .map(|e| e.path())
+                .collect();
+            names.sort();
+            names
+        };
+        let base = Scratch(scratch("search-code"));
+        let root = base.0.join("project");
+        let home = base.0.join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn cortex_search_fixture() {}\n").unwrap();
+        let binary =
+            PathBuf::from(std::env::var_os("CORTEX_TEST_BUNDLED_CBM").expect("staged CBM path"));
+        let mut specs = builtin_specs(Path::new("/fixture/package/engines"));
+        specs["codebase-memory-mcp"]["command"] = json!(binary);
+        specs.as_object_mut().unwrap().remove("playwright");
+        let mut registry = Registry::parse(Some(&json!({"servers": specs})), home).unwrap();
+        registry.servers[0].built_in = true;
+        let before = listing();
+        let (_, results) = registry
+            .code_intel(
+                &root,
+                vec![("search_code", json!({"pattern":"cortex_search_fixture"}))],
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("contained session");
+        // The server needs a scratch file outside its runtime directory (CBM 0.12.1 and
+        // 0.13.0 alike), which containment refuses. While this holds search_code stays
+        // out of the grants; when it starts working contained, grant it and flip this.
+        assert_eq!(results[0]["isError"], true, "{}", results[0]);
+        assert!(results[0].to_string().contains("cannot create temp file"), "{}", results[0]);
+        assert_eq!(listing(), before, "search_code wrote to the host's system temp");
+    }
+
+    /// Run with the staged package executable, not an owner installation or account.
     #[tokio::test]
     #[ignore = "requires the bundled codebase-memory-mcp binary and Landlock"]
     async fn cold_read_only_review_resolves_a_checkout_symbol() {
@@ -2450,7 +2502,7 @@ mod tests {
         assert!(runtime.as_os_str().len() <= codebase_memory_runtime_budget(uid));
         assert_eq!(
             attachment.offered().unwrap(),
-            json!({"server":"codebase-memory-mcp","tools":10})
+            json!({"server":"codebase-memory-mcp","tools":11})
         );
         let proxy = attachment.proxy.as_ref().unwrap().clone();
         let ask = |id: u32, method: &str, params: Value| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
@@ -2478,7 +2530,7 @@ mod tests {
                 .as_ref()
                 .and_then(|x| x["result"]["content"][0]["text"].as_str())
                 .ok_or(Error::Protocol)?;
-            // Pinned 0.12.1 uses a text table for the default list_projects response.
+            // The pinned server uses a text table for the default list_projects response.
             let projects = rows
                 .lines()
                 .filter_map(|line| {

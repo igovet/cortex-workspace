@@ -24,6 +24,13 @@ For external tools, consult the engine's session tool list or search if offered.
 Use the name, description and schema advertised there, not the Cortex namespace
 or a tool's display title. An absent code-index tool calls for the applicable
 project-read fallback, not a guessed alias.
+The runtime itself applies the bundled code-memory graph, so nothing depends on a model remembering to ask:
+
+- At session start the runtime indexes the session's checkout (a linked worktree is its own project) and records a `NATIVE_CODE_INDEX` event. The channel's capsule carries `code_index`: the project name to query and `state` `fresh`, `stale` (files changed after the index was taken) or `unavailable` with a reason. An index that cannot be built never stops the session.
+- A review packet carries `affected_symbols`: at most 60 lines, each changed symbol with a risk (derived from its direct caller count) and its direct callers, taken from the graph's `detect_changes` on the task's diff against its execution baseline.
+- A worker's capsule carries `test_impact_hint` once its writes have been quiet for the early-check debounce, and only when the graph selected a subset of tests. It is a suggestion for targeted runs; the final runtime verification is complete and unchanged.
+- When the graph is missing, not built or times out, the section is omitted and a `NATIVE_CODE_INTEL_SKIPPED` event records the section and the reason.
+
 Existing individual tools and ordinary engine loading remain available to the authenticated role.
 This is not a Cortex-owned Code Mode sandbox or a two-tool replacement for MCP.
 

@@ -252,6 +252,7 @@ fn shipped_instructions_name_no_retired_cortex_tool() {
         "get_code_snippet",
         "query_graph",
         "get_architecture",
+        "get_file_outline",
         "get_graph_schema",
         "detect_changes",
         "index_repository",

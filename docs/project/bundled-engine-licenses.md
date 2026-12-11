@@ -15,7 +15,9 @@ codebase-memory-mcp in `engines/mcp/` and the headless Chromium notices in
 `engines/mcp/chromium/LICENSE.headless_shell`. The Playwright MCP, Playwright and
 Playwright Core npm distributions declare Apache-2.0 and ship their original
 licence files in `engines/node_modules`. The versions and native archive hashes
-are recorded in [the MCP asset pins](../../packaging/engines/mcp-pins.json). These
+are recorded in [the MCP asset pins](../../packaging/engines/mcp-pins.json); the
+codebase-memory-mcp pin is the upstream 0.13.0 portable archive, whose hashes
+match the release's published checksums. These
 three npm distributions are additional to the engine-only inventory below.
 
 ## Public distribution: owner risk decision (2026-11-06)

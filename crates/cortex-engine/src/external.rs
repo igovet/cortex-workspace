@@ -811,7 +811,10 @@ impl ExternalProxy {
             self.codebase_catalogue_json.store(
                 reply.as_ref().is_some_and(|reply| {
                     reply["result"]["serverInfo"]["name"] == "codebase-memory-mcp"
-                        && reply["result"]["serverInfo"]["version"] == "0.12.1"
+                        && matches!(
+                            reply["result"]["serverInfo"]["version"].as_str(),
+                            Some("0.12.1" | "0.13.0")
+                        )
                 }),
                 Ordering::Release,
             );
