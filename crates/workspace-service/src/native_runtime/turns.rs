@@ -8,6 +8,24 @@ use cortex_core::error::PromptFailure;
 /// Runtime follow-up prompts (no result yet, a pending command reply, a refused
 /// result) one worker turn receives; after them the turn ends without a result.
 const COMMAND_CONTINUATIONS: usize = 2;
+/// The hard deadline for a coordinator or handoff session to start (engine admission
+/// and handshake). A start that misses it is retried once on the same route.
+pub(super) const TURN_START_DEADLINE: Duration = Duration::from_secs(10 * 60);
+
+/// The role name a start retry records.
+fn role_name(role: &SessionRole) -> &'static str {
+    match role {
+        SessionRole::Coordinator => "coordinator",
+        SessionRole::ActiveSteering => "active_steering",
+        SessionRole::PeerCoordination { .. } => "peer_coordination",
+        SessionRole::OwnerDecision { .. } => "owner_decision",
+        SessionRole::Handoff { .. } => "handoff",
+        SessionRole::DependencyHandoff { .. } => "dependency_handoff",
+        SessionRole::SharedConflict { .. } => "shared_conflict",
+        SessionRole::TechnicalRecovery { .. } => "technical_recovery",
+        SessionRole::Worker { .. } => "worker",
+    }
+}
 
 struct TurnMarker {
     state_and_revision: (String, i64),
@@ -390,6 +408,7 @@ impl Runtime {
         }
         let order = launch.as_ref().map(LaunchTicket::order);
         let mut tried_alternate_account = false;
+        let mut start_retried = false;
         loop {
             let mut attempt = RouteAttempt::new(
                 self.host.route_holds.clone(),
@@ -413,6 +432,33 @@ impl Runtime {
                     steering,
                 )
                 .await;
+            if !start_retried
+                && !*self.stop.borrow()
+                && !*cancelled.borrow()
+                && matches!(&result, Err(error) if error.code() == crate::native_sessions::TURN_START_TIMEOUT)
+            {
+                // One automatic retry of a session that never started, on the same route.
+                start_retried = true;
+                let (t, r) = (task.to_owned(), role_name(&role));
+                if let Ok(reply) = self.host.executor.write(move |db| {
+                    cortex_core::lifecycle::event_tx(
+                        db,
+                        &t,
+                        "NATIVE_TURN_START_RETRIED",
+                        json!({"reason":crate::native_sessions::TURN_START_TIMEOUT,"role":r,
+                            "deadline_seconds":TURN_START_DEADLINE.as_secs()}),
+                    )?;
+                    Ok(())
+                }) {
+                    let _ = reply.await;
+                }
+                eprintln!(
+                    "workspace-service: a {} session did not start within {} s; retrying once on the same route",
+                    role_name(&role),
+                    TURN_START_DEADLINE.as_secs()
+                );
+                continue;
+            }
             if scoped_coordination {
                 return result;
             }
@@ -567,6 +613,9 @@ impl Runtime {
         if self.archive_fenced(task, true).await? {
             return Err(CoreError::Refused("task_archived"));
         }
+        // From here until the turn ends the scheduling watchdog sees a live turn,
+        // including the engine-start and command-admission waits inside it.
+        let _live = self.live_turn(task);
         let assignment = match &role {
             SessionRole::Worker { assignment } => Some(assignment.clone()),
             _ => None,
@@ -576,6 +625,17 @@ impl Runtime {
         // route's protocol deadline; its reply has its own budget after delivery.
         let technical_start = matches!(role, SessionRole::TechnicalRecovery { .. })
             .then(|| tokio::time::Instant::now() + route.deadline);
+        // A coordinator or handoff session that never starts (engine admission and
+        // handshake) ends at a hard deadline instead of holding its driver for hours;
+        // `turn_once_scoped` retries it once on the same route.
+        let (start_budget, start_timeout) = if technical_start.is_none() && !is_worker {
+            (
+                Some(TURN_START_DEADLINE),
+                crate::native_sessions::TURN_START_TIMEOUT,
+            )
+        } else {
+            (None, "technical_recovery_start_timeout")
+        };
         // Each scoped turn's whole-turn budget runs from prompt delivery, never from
         // launch: the route deadline bounds one protocol request, and a launch-slot
         // wait or a cold engine start is not the model's time.
@@ -646,6 +706,8 @@ impl Runtime {
                         batch: cancelled.clone(),
                         worker: worker_cancelled.clone(),
                         technical_start,
+                        start_budget,
+                        start_timeout,
                     },
                 )),
             )

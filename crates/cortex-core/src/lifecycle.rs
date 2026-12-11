@@ -35,6 +35,7 @@ pub mod repair_checks;
 pub mod review;
 pub mod verification_repair;
 pub mod runtime;
+pub mod scheduling_watchdog;
 pub mod scope_reduction;
 pub mod shared_conflict;
 pub mod skill_proposals;

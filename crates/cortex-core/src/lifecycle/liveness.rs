@@ -230,11 +230,13 @@ fn unix_of(db: &Connection, sql: &str, task: &str) -> CoreResult<Option<i64>> {
         .unwrap_or(None))
 }
 
-/// Seconds since the newest recorded event of the task.
+/// Seconds since the newest recorded event of the task. The scheduling watchdog's own
+/// record is not activity of the task, so it never postpones a recovery or a stall.
 pub fn idle_seconds(db: &Connection, task: &str, now: i64) -> CoreResult<i64> {
     let newest = unix_of(
         db,
-        "SELECT CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events WHERE task_id=? ORDER BY id DESC LIMIT 1",
+        "SELECT CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events WHERE task_id=?
+         AND type<>'TASK_SCHEDULING_WATCHDOG' ORDER BY id DESC LIMIT 1",
         task,
     )?;
     Ok(newest.map_or(0, |at| (now - at).max(0)))

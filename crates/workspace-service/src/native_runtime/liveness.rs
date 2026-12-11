@@ -60,6 +60,24 @@ impl Runtime {
         let mut recovered = 0;
         let mut next: Option<i64> = None;
         for (task, owner) in tasks {
+            // The scheduling watchdog looks at driven and driverless tasks alike.
+            match self.scheduling_watchdog(&task, &owner).await {
+                Ok(Some(wait)) => next = Some(next.map_or(wait, |n| n.min(wait))),
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "workspace-service: scheduling watchdog look at a task did not settle ({})",
+                    error.code()
+                ),
+            }
+            // An interrupted turn never waits for the owner.
+            match self.continue_interrupted(&task, &owner).await {
+                Ok(Some(wait)) => next = Some(next.map_or(wait, |n| n.min(wait))),
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "workspace-service: continuing an interrupted turn did not settle ({})",
+                    error.code()
+                ),
+            }
             if self.driven(&task).await || self.pull_drivers.lock().await.contains(&task) {
                 continue;
             }

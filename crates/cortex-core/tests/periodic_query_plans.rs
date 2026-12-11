@@ -17,7 +17,10 @@ fn statements() -> Vec<(&'static str, String)> {
     let t = "'t0'";
     vec![
         ("liveness: active tasks", liveness::ACTIVE_TASKS_SQL.to_owned()),
-        ("liveness: newest event", format!("SELECT CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events WHERE task_id={t} ORDER BY id DESC LIMIT 1")),
+        ("liveness: newest event", format!("SELECT CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events WHERE task_id={t} AND type<>'TASK_SCHEDULING_WATCHDOG' ORDER BY id DESC LIMIT 1")),
+        ("watchdog: newest progress", format!("SELECT id,CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events WHERE task_id={t} AND type NOT IN ('TASK_SCHEDULING_WATCHDOG','NATIVE_TASK_CONTINUED') ORDER BY id DESC LIMIT 1")),
+        ("watchdog: firings", format!("SELECT count(*) FROM runtime_events WHERE task_id={t} AND type='TASK_SCHEDULING_WATCHDOG' AND id>0")),
+        ("watchdog: worker waits", format!("SELECT id,payload_json FROM runtime_events WHERE task_id={t} AND type='WORKER_WAIT_CHANGED' ORDER BY id")),
         ("liveness: last recovery", format!("SELECT CAST(strftime('%s',created_at) AS INTEGER) FROM runtime_events WHERE task_id={t} AND type='TASK_LIVENESS_RECOVERY' ORDER BY id DESC LIMIT 1")),
         ("liveness: attempts", format!("SELECT count(*) FROM runtime_events WHERE task_id={t} AND type='TASK_LIVENESS_RECOVERY' AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id={t} AND type IN ('NATIVE_ATTEMPT_DELIVERY','WORKER_COMPLETED','PLAN_ACCEPTED')),0)")),
         ("liveness: graph", format!("SELECT node_id,status,assignment_ref,dependencies_json FROM runtime_nodes WHERE task_id={t} AND revision=1 ORDER BY rowid")),

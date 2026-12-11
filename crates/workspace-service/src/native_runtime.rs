@@ -425,6 +425,7 @@ pub(crate) mod release_qualification;
 mod routes;
 mod turn_limits;
 mod turns;
+mod watchdog;
 use turn_limits::{
     OWNER_DECISION_TURN_BOUND, PEER_COORDINATION_TURN_BOUND, SHARED_CONFLICT_TURN_BOUND,
     TECHNICAL_RECOVERY_REPLY_BOUND,
@@ -477,6 +478,8 @@ pub(crate) struct Runtime {
     pub(super) settings_controls: Arc<Mutex<()>>,
     pub(super) settings_slots: Arc<tokio::sync::Semaphore>,
     pumps: Mutex<HashMap<String, Pump>>,
+    /// Turns in flight per task (`watchdog::LiveTurn`), for the scheduling watchdog.
+    live_turns: std::sync::Mutex<HashMap<String, usize>>,
     pull_drivers: Mutex<std::collections::BTreeSet<String>>,
     pub(super) guidance: Mutex<HashMap<String, tokio::sync::mpsc::Sender<Value>>>,
     pub(super) wake: tokio::sync::Notify,
@@ -614,6 +617,7 @@ impl Runtime {
                 settings_controls: Arc::new(Mutex::new(())),
                 settings_slots: Arc::new(tokio::sync::Semaphore::new(8)),
                 pumps: Mutex::new(HashMap::new()),
+                live_turns: Default::default(),
                 pull_drivers: Mutex::new(std::collections::BTreeSet::new()),
                 guidance: Mutex::new(HashMap::new()),
                 wake: tokio::sync::Notify::new(),
@@ -3691,6 +3695,8 @@ impl Service {
 }
 #[cfg(test)]
 mod liveness_tests;
+#[cfg(test)]
+mod watchdog_tests;
 #[cfg(test)]
 mod pump_tests;
 

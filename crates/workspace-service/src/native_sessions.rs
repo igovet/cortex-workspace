@@ -1316,6 +1316,15 @@ impl NativeHost {
             automatic,
             shared_file_proposal,
         ) = admitted?;
+        // A coordinator or handoff start budget runs from here: the connection-slot and
+        // provider-hold waits above are not the engine start.
+        if let Some((_, watches)) = &mut managed {
+            if watches.technical_start.is_none() {
+                watches.technical_start = watches
+                    .start_budget
+                    .map(|budget| tokio::time::Instant::now() + budget);
+            }
+        }
         if let Some(error) = managed
             .as_ref()
             .and_then(|(_, watches)| watches.interruption())
@@ -1520,13 +1529,14 @@ impl NativeHost {
                 if let Some(slot) = &self.fixture_engine_startup {
                     authorize().await?;
                     let acquisition = slot.acquire();
-                    let permit = match managed
-                        .as_ref()
-                        .and_then(|(_, watches)| watches.technical_start)
-                    {
-                        Some(deadline) => tokio::time::timeout_at(deadline, acquisition)
+                    let permit = match managed.as_ref().and_then(|(_, watches)| {
+                        watches
+                            .technical_start
+                            .map(|deadline| (deadline, watches.start_timeout))
+                    }) {
+                        Some((deadline, code)) => tokio::time::timeout_at(deadline, acquisition)
                             .await
-                            .map_err(|_| CoreError::Refused("technical_recovery_start_timeout"))?,
+                            .map_err(|_| CoreError::Refused(code))?,
                         None => acquisition.await,
                     }
                     .map_err(|_| CoreError::Refused("fixture_engine_startup_closed"))?;
@@ -1953,13 +1963,15 @@ impl NativeHost {
                 }).map_err(engine_error)?).await.map_err(engine_error)?;
                 Ok::<_, Error>(s)
             };
-            let started = if let Some(deadline) = managed
-                .as_ref()
-                .and_then(|(_, watches)| watches.technical_start)
-            {
+            let started = if let Some((deadline, code)) =
+                managed.as_ref().and_then(|(_, watches)| {
+                    watches
+                        .technical_start
+                        .map(|deadline| (deadline, watches.start_timeout))
+                }) {
                 match tokio::time::timeout_at(deadline, start).await {
                     Ok(result) => result,
-                    Err(_) => Err(Error::Refused("technical_recovery_start_timeout")),
+                    Err(_) => Err(Error::Refused(code)),
                 }
             } else {
                 start.await
@@ -2470,8 +2482,17 @@ pub(super) struct LaunchInterrupts {
     pub service: StopWatch,
     pub batch: StopWatch,
     pub worker: StopWatch,
+    /// The hard deadline of the session start, when the turn has one: a technical-recovery
+    /// turn sets it from launch; a coordinator or handoff turn's is set from
+    /// `start_budget` once the connection-slot and provider-hold waits are over.
     pub technical_start: Option<tokio::time::Instant>,
+    /// The budget of a coordinator or handoff start (engine admission and handshake).
+    pub start_budget: Option<Duration>,
+    /// The refusal a start that passed `technical_start` ends with.
+    pub start_timeout: &'static str,
 }
+/// A coordinator or handoff turn whose session did not start within its hard deadline.
+pub(super) const TURN_START_TIMEOUT: &str = "turn_start_timeout";
 impl LaunchInterrupts {
     fn interruption(&self) -> Option<CoreError> {
         let code = if *self.service.borrow() || self.service.has_changed().is_err() {
@@ -2484,7 +2505,7 @@ impl LaunchInterrupts {
             .technical_start
             .is_some_and(|at| tokio::time::Instant::now() >= at)
         {
-            "technical_recovery_start_timeout"
+            self.start_timeout
         } else {
             return None;
         };
@@ -2517,6 +2538,8 @@ impl WorkerLaunch {
                 batch,
                 worker,
                 technical_start: None,
+                start_budget: None,
+                start_timeout: "technical_recovery_start_timeout",
             },
         }
     }

@@ -156,8 +156,14 @@ and heavy floors (defaults 512 and 1536 MiB, range 64–1,048,576 MiB; heavy is
 at least critical). Light launches wait at full PSI 10% or some PSI 40%;
 heavy/unknown launches at 5% or 20%. After pressure, two stable seconds with
 available full PSI below 1% and some PSI below 5% and sufficient headroom allow
-recovery. Each preflight or release wait has a 30-second refusal bound; it does
-not start anyway. Waits can display the controlling measurement.
+recovery. A queued command stays queued for up to 20 minutes
+(`COMMAND_ADMISSION_BOUND`) while memory, the shared launch cycle or a heavy-command slot
+holds it, with its wait recorded (`NATIVE_RESOURCE_WAITING`); it never starts anyway. A
+model's command call also keeps its own launch budget (about four minutes, below the
+engine's tool-call timeout) and ends first with `command_request_expired_before_start`
+when that runs out. Either refusal is a settled no-launch receipt whose `message` says
+that nothing ran, that this is host contention and how to retry. Waits can display the
+controlling measurement.
 
 `CORTEX_RESOURCE_NAMESPACE` isolates shared admission for a separate service;
 names use letters, digits, `.`, `-`, `_` and at most 64 characters. Invalid
@@ -193,9 +199,12 @@ A waiting verification polls every 250 ms and records `NATIVE_RESOURCE_WAITING` 
 `slots_in_use` and `slots_offered` measurements. The task's time breakdown
 (`counts.capacityReasons`) totals the waits and their time per reason, and the Work
 details list shows the heavy-command slot waits.
-A session start that finds the host user's one engine-start slot taken
-(`engine_start_slot`) asks for it again every 25 ms and rechecks its authority every
-250 ms, so it is not overtaken indefinitely by other starts that take a freed slot first.
+Engine starts (the admission measurement and the handshake) share engine-start slots
+across every Cortex process of the host user: two on a host with at least 8 CPUs and
+16 GB of memory, otherwise one. `CORTEX_ENGINE_START_SLOTS` (1 to 4) fixes the count; an
+invalid value is ignored. A session start that finds every slot taken
+(`engine_start_slot`) asks again every 25 ms and rechecks its authority every 250 ms, so
+it is not overtaken indefinitely by other starts that take a freed slot first.
 
 Verification uses the bounded pressure wait described above. Background Git
 fetch retains its separate one-fetch permit, host capacity checks and
@@ -1279,6 +1288,50 @@ steering). From the fourth recovery the task shows an owner-visible reason and a
 gap. A refused stop is recorded and spaced by the same backoff. Sprint planning tasks and
 tasks in `RECOVERING`, `WAITING_USER` or `PAUSED` are not covered because their recorded
 owner (the continuation, the question, the owner) already names who acts next.
+
+### Scheduling watchdog
+
+The liveness check only sees a task whose process holds no driver. A driver that is
+installed but missed its wake, and a planning task left without one, are found by the
+per-task scheduling watchdog in the same pass. A task in `PLANNING`, `EXECUTING`,
+`REVIEWING` or `VERIFYING` qualifies when this process runs no turn for it (a turn counts
+from before its engine start, so engine-slot and command-admission waits inside it are
+live), no supervised command and no runtime verification, and the store names no wait:
+no runtime blocker or hold, no open owner question, owner action or decision, no external
+wait, no open or checkpointed worker wait and no write-lease wait
+(`NATIVE_WRITE_CONFLICT_WAITING`). When such a task recorded nothing for 3 minutes the
+watchdog re-runs the existing scheduling decision and records `TASK_SCHEDULING_WATCHDOG`
+(action, attempt, idle time, graph state): a driven task is woken first (`wake`, the
+driver re-reads its step); a driver that a wake did not move is cancelled and the task
+resumed through the ordinary resume path (`restart_driver`, at most 30 s for the driver to
+end; a driver that does not end is left alone and logged); a task without a driver is
+resumed (`resume`). A driverless task that breaks the liveness invariant stays with the
+liveness recovery. Repeats without progress are spaced 6, 12, 24 and then 30 minutes. The
+watchdog's own record is not activity for the liveness and stall checks.
+
+A coordinator or handoff session (coordinator, active steering, owner decision, peer
+coordination, handoff, dependency handoff or shared conflict) that does not start within
+10 minutes of its connection-slot and provider-hold waits (engine admission and handshake)
+ends with `turn_start_timeout` and is started once more on the same route
+(`NATIVE_TURN_START_RETRIED`); a second miss ends the turn as a failed start, which the
+driver's ordinary stop and continuation handle.
+
+### Interrupted turns continue by themselves
+
+An interrupted turn (an engine exit, a service restart, a stalled driver or another
+runtime-side interrupt) never leaves the task waiting for the owner. A task in
+`RECOVERING` with no owed continuation, no runtime hold or paused continuation, no open
+owner question or owner action, every owned process settled and no driver, turn or
+command in this process is continued by the runtime after a 20-second grace, through the
+same transition as the owner's Continue: unknown-outcome effects are recorded as
+settled-unknown (`settled_by: runtime_continue`, never as success; the next coordinator
+re-verifies them), `TURN_INTERRUPTED` marks the boundary and the coordinator is relaunched
+from the retained state. When this happened three times within 30 minutes, the next
+interruption takes the next rung of the strategy ladder instead (replan, then an
+escalated or fallback route) through the ordinary stop `turn_interrupted_repeatedly` and
+its continuation. Each decision records `TASK_INTERRUPTION_CONTINUED` (action `continue`
+or `escalate`, reason, repeat count). Only an explicit owner Stop or Pause, a real owner
+question or an owner action leaves the task waiting.
 
 ### Dead ends always reach the owner
 
