@@ -2902,6 +2902,43 @@ done
 
     include!("native_runtime/path_limit_recovery_tests.rs");
 
+    /// A task the runtime paused itself is settled like an owner pause: the safety
+    /// tick ends its still-running driver.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_runtime_pause_ends_the_tasks_running_driver() {
+        let (root, runtime, _execution, task) = seeded(Routes {
+            generation: AtomicUsize::new(0),
+            default_available: true,
+        })
+        .await;
+        let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let (done, finished) = tokio::sync::watch::channel(false);
+        runtime.install_pump(task.clone(), cancel, finished).await;
+        tokio::spawn(async move {
+            let _ = cancelled.wait_for(|c| *c).await;
+            done.send_replace(true);
+        });
+        assert!(runtime.driven(&task).await);
+        let id = task.clone();
+        runtime.host.executor.write(move |db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id=?", [&id])?;
+            lifecycle::runtime_pause::pause_tx(db, &id, lifecycle::runtime_pause::Report {
+                situation: "stall".into(), reason: "stall".into(), node: String::new(),
+                tried: vec![], blocked: "nothing is running".into(), evidence: json!({}),
+            })?;
+            Ok(())
+        }).unwrap().await.unwrap().unwrap();
+        runtime.continue_automatic_tasks().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.driven(&task).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the runtime pause settles the driver");
+        close(root, runtime).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn workspace_answer_relaunches_ordinary_coordinator_question_once() {
         let (root, runtime, execution, task) = seeded(Routes {
@@ -4616,8 +4653,32 @@ impl Runtime {
         for task in tasks {
             self.continue_one(&task).await?;
         }
+        self.settle_runtime_paused().await?;
         self.resume_answered_planning().await?;
         Ok(active)
+    }
+
+    /// A task the runtime paused itself (`TASK_PAUSED_BY_RUNTIME`) is settled like an
+    /// owner pause: its running commands stop and its driver, with the workers it
+    /// runs, ends. Spawned, so a tick reached from a driver never waits on itself.
+    async fn settle_runtime_paused(self: &Arc<Self>) -> CoreResult<()> {
+        let paused = self.host.executor.read(|db| {
+            Ok(db.prepare(
+                "SELECT t.task_id FROM runtime_tasks t WHERE t.state='PAUSED' AND json_extract((
+                   SELECT payload_json FROM runtime_events e WHERE e.task_id=t.task_id
+                     AND e.type='OWNER_TASK_PAUSED' ORDER BY e.id DESC LIMIT 1),'$.runtimePause') IS NOT NULL",
+            )?.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?)
+        })?.await.map_err(|_| CoreError::Refused("native_host_closed"))??;
+        for task in paused {
+            if self.driven(&task).await {
+                let runtime = self.clone();
+                tokio::spawn(async move {
+                    runtime.stop_task_commands(&task).await;
+                    let _ = runtime.settle_task(&task).await;
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Relaunch a coordinator after its ordinary owner question was answered.

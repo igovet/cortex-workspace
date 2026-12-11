@@ -672,7 +672,7 @@ The pause records:
   (`OWNER_TASK_PAUSED`, `initiator: runtime`, `runtimePause`): open waits are kept and
   Resume restores exactly the saved state.
 
-Nothing runs while the task is paused. The owner continues it by Resume or by sending
+Nothing runs while the task is paused: the service's safety tick settles a runtime-paused task like an owner pause, stopping its running commands and ending its driver and the workers it runs. The owner continues it by Resume or by sending
 a message (a message resumes a paused task and is delivered as steering). Resume of a
 runtime pause (`OWNER_TASK_RESUMED` with `runtime_pause`) is owner input: every loop
 window, the infrastructure lineage and restart counts, the dependency replan and the
