@@ -21,13 +21,18 @@ const fn rows_for(budget: usize) -> usize {
 }
 /// The constraints section also lists omitted ids (`CONSTRAINT_INDEX_BUDGET`).
 const CONSTRAINT_ROWS: usize = 1500;
+/// Bound for the identifier-only last tier, which always lists every node of a
+/// maximum-size plan.
 const NODE_BUDGET: usize = 34_000;
-const DECISION_BUDGET: usize = 6_000;
+/// Bound for the richer tiers: a completed node's full result is its report, read by
+/// `report_ref`, so node rows fall back to previews well before `NODE_BUDGET`.
+const NODE_DETAIL_BUDGET: usize = 18_000;
+const DECISION_BUDGET: usize = 4_000;
 const MESSAGE_BUDGET: usize = 6_000;
 const CONSTRAINT_BUDGET: usize = 5_000;
 const QUESTION_BUDGET: usize = 3_000;
 const SOURCE_BUDGET: usize = 2_000;
-const ATTEMPT_BUDGET: usize = 3_000;
+const ATTEMPT_BUDGET: usize = 1_500;
 const COMMAND_BUDGET: usize = 3_000;
 const VERIFICATION_BUDGET: usize = 6_000;
 const EVENT_PAYLOAD_CHARS: usize = 1_500;
@@ -226,7 +231,7 @@ fn clipped_list(value: &Value, items: usize, cap: usize) -> Value {
 /// scope item chars, dependency items, result chars). The last tier is bounded by
 /// node count alone.
 const TIERS: [(usize, usize, usize, usize, usize); 4] = [
-    (2000, 16, 200, 32, 4000),
+    (1200, 16, 200, 32, 1500),
     (600, 8, 120, 16, 1200),
     (200, 3, 80, 8, 300),
     (0, 0, 0, 0, 0),
@@ -316,18 +321,19 @@ fn nodes(
         .collect::<CoreResult<Vec<_>>>()?;
     let is_own = |n: &Node| own.is_some() && n.assignment.as_deref() == own;
     // The recipient's own full objective is on top of the shared node budget.
-    let budget = NODE_BUDGET
-        + all
-            .iter()
-            .filter(|n| is_own(n))
-            .map(|n| n.objective.chars().count())
-            .sum::<usize>();
+    let own_chars = all
+        .iter()
+        .filter(|n| is_own(n))
+        .map(|n| n.objective.chars().count())
+        .sum::<usize>();
+    let budget = NODE_BUDGET + own_chars;
+    let detail_budget = NODE_DETAIL_BUDGET + own_chars;
     let render =
         |tier: usize| -> Vec<Value> { all.iter().map(|n| node_json(n, tier, is_own(n))).collect() };
     let total = all.len();
     for tier in 0..TIERS.len() {
         let rows = render(tier);
-        if rows.iter().map(size).sum::<usize>() <= budget || tier == TIERS.len() - 1 {
+        if rows.iter().map(size).sum::<usize>() <= detail_budget || tier == TIERS.len() - 1 {
             if tier > 0 {
                 notices.push(json!({"section":"current_nodes","total":total,"reduced_detail_level":tier,
                     "note":"plan node objectives, scopes, dependency lists and results are shortened to previews with size_chars and sha256; \
@@ -440,7 +446,7 @@ fn verification_checks_summary(payload: &Value) -> Value {
         .map(|c| json!({"argv":clipped_value(&c["argv"],120),"exit_code":c["exit_code"]}))
         .collect::<Vec<_>>())
 }
-const EVENT_REFERENCE_GUIDE: &str = "The numeric id of an entry in retained_decisions (and of every runtime event) is a correlation id only: id_readable is false and no read tool accepts it, so never pass it to read_source. Readable evidence is listed in an entry's evidence array, each with its tool and exact argument: {tool:read_report,report_id}, {tool:read_large_output,large_output_id}. read_source takes only a source_ref from list_sources, an answered-question ref from list_sources, or a constraint id followed by :constraint (steering:<n>:constraint for owner steering). An inline marker names a section of this context that already carries the bounded evidence.";
+const EVENT_REFERENCE_GUIDE: &str = "A retained_decisions id (like every runtime event id) is a correlation id only (id_readable false): never pass it to read_source. Read evidence through an entry's evidence array ({tool:read_report,report_id} or {tool:read_large_output,large_output_id}). read_source takes a source_ref or answered-question ref from list_sources, or a constraint id followed by :constraint (steering:<n>:constraint for owner steering). An inline marker names the section of this context that already carries the evidence.";
 /// The latest failed runtime verification not followed by a passing one: its revision,
 /// failed commands and the excerpt of what failed
 /// (`completion::verification_diagnostics`). The runtime's full output is not readable
@@ -583,11 +589,11 @@ fn plan_summary(db: &Connection, task: &str, plan: Option<&str>) -> CoreResult<V
     }
     Ok(summary)
 }
-const CARRY_FORWARD_NOTE: &str = "outcomes the latest independent review of the plan in force approved as delivered, each with that review's exact report_ref. A replacement plan may list them in plan.carried_outcomes ([{\"id\":...,\"report_ref\":...}]) instead of a task's delivers; only new work needs a delivering task. A carried outcome stays part of the goal: the new plan's own independent review and the final verification still judge it, and the runtime binds each entry to this list by outcome id (a stale or missing report_ref is corrected); an id not on this list is refused (plan_carry_forward_unbound)";
+const CARRY_FORWARD_NOTE: &str = "outcomes the latest independent review of the plan in force approved as delivered, each with that review's report_ref. A replacement plan may list them in plan.carried_outcomes ([{\"id\":...,\"report_ref\":...}]) instead of a task's delivers; only new work needs a delivering task. The new plan's review and final verification still judge a carried outcome; the runtime binds each entry by outcome id (correcting a stale report_ref) and refuses an id not on this list (plan_carry_forward_unbound)";
 /// Size above which deferral reasons in `plan_summary.outcomes` are shortened.
 const OUTCOME_BUDGET: usize = 40_000;
-const OUTCOMES_NOTE: &str = "the goal outcomes of the plan in force, verbatim. A new plan (replan, continuation or steering amendment) keeps every one with the same id: repeat its exact statement, or send only {\"id\":...} (plus deferred when no task delivers it) and the runtime fills the recorded statement. A changed statement is refused (plan_outcome_dropped); add a new outcome instead. deferred_by \"runtime\" marks an outcome the runtime kept after a plan dropped it: like every outcome it is still owed, and the task completes only when a final result reports it done or the owner closes the task as is";
-pub const REQUIRED_VERIFICATION_NOTE: &str = "verification commands (argv, verbatim) that the next plan owes: unresolved failed checks and the commands of a stage whose review approved it but reported the goal unmet, which never ran. Put them in plan.verification with the same argv; a plan that leaves one out is accepted anyway, and the runtime appends the missing ones itself (event PLAN_VERIFICATION_KEPT, reply verification_kept_by_runtime)";
+const OUTCOMES_NOTE: &str = "the goal outcomes of the plan in force, verbatim. A new plan (replan, continuation or steering amendment) keeps each with its id: repeat its exact statement or send only {\"id\":...} (plus deferred when no task delivers it). A changed statement is refused (plan_outcome_dropped); add a new outcome instead. deferred_by \"runtime\" marks an outcome the runtime kept after a plan dropped it: it is still owed until a final result reports it done or the owner closes the task as is";
+pub const REQUIRED_VERIFICATION_NOTE: &str = "verification commands (argv, verbatim) the next plan owes: unresolved failed checks and the never-run commands of a stage whose review reported the goal unmet. Put them in plan.verification with the same argv; if a plan leaves one out, the runtime appends it (event PLAN_VERIFICATION_KEPT, reply verification_kept_by_runtime)";
 const RETIRED_VERIFICATION_NOTE: &str = "verification commands the owner retired by telling the runtime in chat to remove or stop using the path they run (owner_event is that message). They are no longer owed: do not put them in plan.verification; plan the owner's instruction (remove the path, use only the project's own checks) instead";
 const RULE_FILE_NOTE: &str = "project rule files have no default write protection; the runtime approves edits like any other project file. Only an explicit owner deny-write: <path> protects a path; allow-write: <path> lifts that denial. Respect owner_write_denials and do not ask the owner to permit a rule-file edit";
 /// Budget for the host facts recorded at task start.
@@ -1059,9 +1065,9 @@ pub fn snapshot_untrimmed_for(
     let sources = source_descriptors(db, task, n)?;
     let af = "FROM delegation_provisioning WHERE task_id=?";
     let attempts = clip("attempts", fetch(db,
+        // Channel, engine session and owner epoch are runtime bookkeeping no tool accepts.
         &format!("SELECT json_object('attempt',attempt_id,'role',role_id,'assignment',idempotency_key,
-        'channel',channel_id,'engine_session',engine_session_ref,'step',step,'status',status,'owner_epoch',owner_epoch)
-        {af} ORDER BY rowid DESC"), task, rows_for(ATTEMPT_BUDGET))?, ATTEMPT_BUDGET, "current_nodes carries each node's assignment and status", n);
+        'step',step,'status',status) {af} ORDER BY rowid DESC"), task, rows_for(ATTEMPT_BUDGET))?, ATTEMPT_BUDGET, "current_nodes carries each node's assignment and status", n);
     // Capacity reservations are runtime scheduling state no coordinator or worker
     // decision uses. A worker that read `"kind":"worker","state":"reserved"` rows
     // took them for exhausted capacity and gave up (owner store 2026-12-11), so no
@@ -1147,7 +1153,7 @@ pub fn snapshot_untrimmed_for(
         if !retained_checkouts.is_empty() {
             context["assignment_checkout_recovery"] = json!({
                 "candidates":retained_checkouts,
-                "note":"The previous result remains in its assignment checkout. Keep its exact file scope and delivered outcome statements on the corresponding execution responsibility. The runtime can integrate the previous result before starting workers after it checks custody, process exit and the destination. Use the retained report to plan only remaining implementation and checks. Do not copy the checkout or redo completed implementation."
+                "note":"The previous result remains in its assignment checkout, and the runtime can integrate it before starting workers. Keep its exact file scope and delivered outcome statements on the corresponding execution responsibility, plan only the remaining implementation and checks from its retained report, and do not copy the checkout or redo completed work."
             });
         }
         let settled_checkouts =
@@ -1155,7 +1161,7 @@ pub fn snapshot_untrimmed_for(
         if !settled_checkouts.is_empty() {
             context["assignment_checkouts_settled_by_runtime"] = json!({
                 "copies":settled_checkouts,
-                "note":"The runtime settled these assignment copies itself; nobody is asked about them. A transfer_pending copy holds an accepted result whose transfer waits for a busy destination: the runtime transfers it when the destination is free, and work that depends on it or overlaps its files waits for that transfer. Do not plan that result again. A kept_separately copy holds a failed or cancelled attempt: its folder and branch stay, nothing from it is in the project, and its node's work is planned like any unfinished work."
+                "note":"The runtime settled these assignment copies itself; nobody is asked. transfer_pending: an accepted result the runtime transfers once its busy destination is free (dependent or overlapping work waits); do not plan it again. kept_separately: a failed or cancelled attempt kept outside the project; plan its node's work like any unfinished work."
             });
         }
         if let Some(drift) = crate::lifecycle::completion::latest_completion_drift(db, task)? {
@@ -1195,7 +1201,12 @@ pub fn snapshot_untrimmed_for(
         context["external_job_wait_history"] = json!({"recent":external_waits,
             "note":"These are earlier observations of an existing external job. Observe that same job if still relevant. A replacement session does not replay the old wait, start the job, or treat its stated status as verification."});
     }
-    let command_waits = crate::lifecycle::waits::command_wait_history(db, task, own_assignment)?;
+    // A coordinator runs no commands and reads worker results through current_nodes;
+    // only a worker's capsule carries the wait outcomes of its own assignment.
+    let command_waits = match own_assignment {
+        Some(_) => crate::lifecycle::waits::command_wait_history(db, task, own_assignment)?,
+        None => Vec::new(),
+    };
     if !command_waits.is_empty() {
         context["command_wait_history"] = json!({"recent":command_waits,
             "note":"Retained outcomes of selected waits. Do not replay a command or cite another attempt's receipt as your own evidence."});

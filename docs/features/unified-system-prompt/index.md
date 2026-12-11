@@ -65,7 +65,8 @@ The final text for a session is built in
    (`schema::catalogue` in `crates/cortex-engine/src/schema.rs`, filtered by
    `native_instructions::supports`). Required and optional fields, enums and the
    first schema example come from the schema; priority tools come first; the
-   section is capped at 8,000 bytes, after which a line points to
+   section is capped at 6,000 bytes: every served tool keeps its name line, and
+   tools past the budget have no signature and are looked up with
    `tools_discover`. Claude sessions never receive it.
 5. **Mode additions** (`native_sessions.rs`): a coordinator always gets
    `lifecycle::automatic::COORDINATOR_NOTE`, plus a sentence about project file

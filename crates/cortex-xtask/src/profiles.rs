@@ -222,7 +222,7 @@ pub fn expected_skills(root: &Path) -> Res<BTreeMap<PathBuf, Vec<u8>>> {
             return Err(format!("empty base profile for {pname}"));
         }
         let responsibility = values.get_mut("Role and responsibility").unwrap();
-        responsibility.insert_str(0, &format!("{base_body}\n\n"));
+        responsibility.push_str(&format!("\n\n{base_body}"));
         let stated = when_to_use(&values["When to use this profile"])?;
         for key in ["select_when", "avoid_when"] {
             if profile.get(key).and_then(Value::as_str) != stated.get(key).map(String::as_str) {

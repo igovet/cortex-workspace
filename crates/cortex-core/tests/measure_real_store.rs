@@ -131,3 +131,53 @@ fn measure_briefs_and_capsules() {
         println!("capsule section {key}: mean={mean}");
     }
 }
+
+/// Coordinator capsule sizes and their largest sections for the newest tasks of a
+/// store opened read-only. Run with `CORTEX_MEASURE_DB=<cortex.sqlite3>` (optionally
+/// `CORTEX_MEASURE_TASKS=<n>`, default 20) and `-- --ignored --nocapture`. Prints sizes only.
+#[test]
+#[ignore]
+fn measure_coordinator_capsules() {
+    let path = std::env::var("CORTEX_MEASURE_DB").expect("CORTEX_MEASURE_DB");
+    let limit: i64 = std::env::var("CORTEX_MEASURE_TASKS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(20);
+    let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let tasks: Vec<String> = db
+        .prepare("SELECT task_id FROM runtime_tasks ORDER BY rowid DESC LIMIT ?")
+        .unwrap()
+        .query_map([limit], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut capsules = vec![];
+    let mut sections: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+    for task in tasks {
+        let Ok(capsule) = recovery_context::snapshot(&db, &task) else {
+            continue;
+        };
+        capsules.push(len(&capsule));
+        for (key, value) in capsule.as_object().into_iter().flatten() {
+            sections.entry(key.clone()).or_default().push(len(value));
+        }
+        for (key, value) in capsule["plan_summary"].as_object().into_iter().flatten() {
+            sections
+                .entry(format!("plan_summary.{key}"))
+                .or_default()
+                .push(len(value));
+        }
+    }
+    summary("coordinator_capsule", capsules);
+    let mut ranked: Vec<(usize, usize, String)> = sections
+        .iter()
+        .map(|(k, v)| {
+            let mean = v.iter().sum::<usize>() / v.len().max(1);
+            (mean, v.iter().copied().max().unwrap_or(0), k.clone())
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+    for (mean, max, key) in ranked {
+        println!("coordinator capsule section {key}: mean={mean} max={max}");
+    }
+}

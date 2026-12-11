@@ -1132,7 +1132,7 @@ pub fn extras(
         let required = crate::required_reports::selected(db, task, node)?;
         if !required.is_empty() {
             v["required_reports"] = json!(required);
-            v["required_reports_guidance"] = json!("Use read_report on this assignment to read each required report or its specified section completely before submitting your result. Other predecessor reports are available when needed.");
+            v["required_reports_guidance"] = json!("The runtime delivers a digest of each required report; it counts as reading that report, together with the essential-section pages delivered with it. Read further with read_report only for a detail the work needs that the digest does not cover, and finish any delivered page that still has next_cursor before submitting. Other predecessor reports are available when needed.");
         }
         if node != "_consultation" {
             let revision: Option<i64> = db
