@@ -10588,11 +10588,12 @@ async fn native_review_second_misbinding_falls_back_to_every_branch() -> bool {
     p.store().read(|db| {
         let all: Vec<String> = db.prepare("SELECT node_id FROM runtime_nodes WHERE task_id='rebind' AND node_id LIKE '\\_fix\\_%' ESCAPE '\\' ORDER BY node_id")?
             .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        assert_eq!(all, ["_fix_1_a", "_fix_1_b", "_fix_1_c"], "the conservative fallback repairs every branch");
+        // A misbound finding is routed by file owner: a.txt to a, b.txt to b; the unrelated branch c is not repaired.
+        assert_eq!(all, ["_fix_1_a", "_fix_1_b"], "each named file is repaired by the branch that owns it");
         assert_eq!(db.query_row("SELECT count(*) FROM runtime_events WHERE task_id='rebind' AND type='LOOP_BROKEN' AND json_extract(payload_json,'$.code')='review_findings_scope'", [], |r| r.get::<_, i64>(0))?, 1,
             "the limit must be disclosed once");
-        let fallback: String = db.query_row("SELECT json_extract(payload_json,'$.fallback') FROM runtime_events WHERE task_id='rebind' AND type='REVIEW_CHANGES_REQUESTED' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))?;
-        assert_eq!(fallback, "files_outside_scope");
+        let fallback: Option<String> = db.query_row("SELECT json_extract(payload_json,'$.fallback') FROM runtime_events WHERE task_id='rebind' AND type='REVIEW_CHANGES_REQUESTED' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))?;
+        assert_eq!(fallback, None, "owner routing needs no broad fallback");
         Ok(())
     }).unwrap();
     close(h).await;
