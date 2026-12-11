@@ -120,6 +120,31 @@ assignment references and the observed failure category. Where it can verify
 the preserved worktree, Cortex asks the owner to keep it separately or require
 integration. The original checkout stays available while that decision is open.
 
+A recorded assignment copy that the runtime can no longer reach is settled by
+the runtime before it judges the next plan; the owner is never asked to repair
+the record, and the coordinator is told not to. With no live worker in it:
+
+- A copy whose folder is gone and that held no accepted result, or whose
+  creation never completed, is closed (`ASSIGNMENT_WORKTREE_RETIRED`,
+  `closed_by: runtime`). The cleanup pass does the same for every task.
+- A copy whose folder is gone after its result was accepted but before that
+  result was integrated is closed, and the loss is recorded
+  (`ASSIGNMENT_WORKTREE_WORK_LOST`). The plan is held once with
+  `reason: assignment_work_lost` and the affected nodes, so the coordinator
+  plans that work again; the next submission proceeds.
+- A copy whose folder is still present but whose Git registration was removed
+  is closed and its folder is left in place; the cleanup pass never removes it,
+  because it cannot prove the folder unchanged.
+
+A branch such a copy left behind is never deleted while it holds commits. A
+copy whose integration began stays with integration recovery. A copy whose
+parent folder is missing (for example an unmounted volume) is not judged
+removed: the plan is held with a message that the runtime keeps the record and
+checks it again on every submission, never refused with a code that tells the
+model to have the owner repair it. Every plan hold for unsettled copies says
+what the runtime does with them and what the coordinator does meanwhile. See
+[missing assignment copies](../../../crates/cortex-core/src/workspace_worktrees/assignments/missing.rs).
+
 An isolated execution step can park at a dependency checkpoint. After the
 runtime observes the worker process exit and settles its effects, it records a
 digest of the Git-visible regular-file contents, explicitly scoped ignored
