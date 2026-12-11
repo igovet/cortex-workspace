@@ -39,7 +39,7 @@ import { Inbox, NotFound } from "./pages";
 import { EmptyUntilRead, projectsPending } from "./skeleton";
 import { createPanels, type createStreamingTextPreference } from "./prefs";
 import { createPress } from "./press";
-import { installRepaintNudge } from "./repaint-nudge";
+import { installRepaintNudge, isWebKitGtkShell } from "./repaint-nudge";
 import { acceptNeedsTick } from "./review-model";
 import { parseRoute, type Route, type Router } from "./router";
 import { TaskPage } from "./session";
@@ -274,6 +274,8 @@ export function Workspace(props: WorkspaceProps) {
   onCleanup(press.dispose);
   // WebKitGTK on NVIDIA can leave a changed node unpainted; the Linux desktop shell repaints changed elements once more.
   onCleanup(installRepaintNudge(document.body));
+  // Marks the Linux desktop webview so CSS can drop entrance animations it may leave on their transparent first frame.
+  if (isWebKitGtkShell(window)) document.documentElement.setAttribute("data-webkitgtk", "");
   const around: Shell = props.shell ?? { kind: "desktop" };
   const phone = around.kind === "phone" ? around : undefined;
   // The shell may supply a JSX getter. Sidebar availability belongs to the same port the store negotiates.

@@ -1937,7 +1937,13 @@ section:first-child > .ws-keys-h { margin-top: 0; }
 
 /* The desktop webview paints on the GPU (DMA-BUF), so loaders keep their smooth curves; all of them rest while the
    window has no focus. */
-html[data-blurred] *, html[data-blurred] *::after, html[data-blurred] *::before { animation-play-state: paused !important; }
+/* Only endless loaders rest while the window has no focus. A one-shot entrance animation must never be paused: paused on
+   its first frame (opacity 0) it hid arriving text until something forced a repaint. */
+html[data-blurred] :is(.spin, .shimmer, .mc-status-dot, [data-busy], .btn[aria-busy="true"]),
+html[data-blurred] :is([data-busy], .btn[aria-busy="true"])::after { animation-play-state: paused !important; }
+/* The desktop WebKitGTK webview composites opacity/transform entrance animations on the GPU and can leave the element on
+   its first (transparent) frame; arriving content appears at once there. The phone and browsers keep the motion. */
+html:not([data-shell="phone"])[data-webkitgtk] :is([data-arrive], [data-reveal], .typing, .conversation-reply-latest .ws-result-copy > *, .attempt-enter, .ws-status-slot > *) { animation: none !important; }
 /* repaint-nudge.ts: in the Linux desktop shell a changed element is repainted once more by flipping this outline between two
    fully transparent colours. Both are drawn as nothing; the flip only makes WebKit repaint the element's box. A focused
    element keeps its own focus outline. */
