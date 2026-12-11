@@ -271,3 +271,53 @@ pub(crate) fn planning_summary(db: &Connection, task: &str) -> CoreResult<Vec<Va
     }
     Ok(summary)
 }
+
+/// The current wait of a bound copy whose transfer waits for named holders of its
+/// files: the copy's latest deferral names them (`waiting_on`, one entry per holder
+/// with its files) and at least one named holder is still active (a task that has not
+/// ended, or the owner's file lease). The value carries the assignment and the
+/// entries of the active holders only. `None` when no copy of the task waits that way.
+pub(crate) fn named_wait(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
+    if !super::installed(db)? {
+        return Ok(None);
+    }
+    let mut rows = db.prepare(&format!(
+        "SELECT w.assignment_ref,d.payload_json FROM assignment_worktrees w
+         JOIN runtime_events d ON d.id=(SELECT max(x.id) FROM runtime_events x
+           WHERE x.task_id=w.task_id AND x.actor='runtime'
+             AND x.type='ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED'
+             AND json_extract(x.payload_json,'$.assignment_ref')=w.assignment_ref)
+         WHERE w.task_id=?1 AND w.state='bound' AND {}
+           AND json_extract(d.payload_json,'$.reason')=?2
+           AND json_extract(d.payload_json,'$.revision')=w.revision
+           AND json_type(d.payload_json,'$.waiting_on')='array'
+         ORDER BY d.id DESC",
+        recovery::NOT_RETIRED,
+    ))?;
+    let rows = rows
+        .query_map((task, BUSY), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (assignment, raw) in rows {
+        let record: Value = serde_json::from_str(&raw)?;
+        let mut active = Vec::new();
+        for entry in record["waiting_on"].as_array().into_iter().flatten() {
+            let Some(holder) = entry["holder_task"].as_str() else {
+                continue;
+            };
+            let live = holder == "owner"
+                || db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_tasks WHERE task_id=?
+                       AND state NOT IN ('COMPLETED','CANCELLED','FAILED'))",
+                    [holder],
+                    |row| row.get::<_, bool>(0),
+                )?;
+            if live {
+                active.push(entry.clone());
+            }
+        }
+        if !active.is_empty() {
+            return Ok(Some(json!({"assignment_ref":assignment,"waiting_on":active})));
+        }
+    }
+    Ok(None)
+}

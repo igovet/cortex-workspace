@@ -166,6 +166,38 @@ fn record_after(
     let revision = intent["revision"]
         .as_i64()
         .ok_or(CoreError::Refused("assignment_worktree_outcome_unknown"))?;
+    if !intent["partial"].is_null() {
+        // Only the free files of the copy were in this transfer: record them and keep
+        // the copy bound for its held files.
+        let checkout = intent["checkout_id"]
+            .as_str()
+            .ok_or(CoreError::Refused("assignment_worktree_outcome_unknown"))?;
+        let present = serde_json::from_value::<std::collections::BTreeSet<String>>(
+            intent["already_present"].clone(),
+        )
+        .unwrap_or_default();
+        super::record_partial(
+            db,
+            task,
+            assignment,
+            revision,
+            checkout,
+            &after,
+            &present,
+            &json!({"base":intent["base"],"ordinary_target":intent["target_root_sha256"],
+                "sprint_dirty_batch":intent["sprint_dirty_batch"],"target_head":intent["target_head"],
+                "reconciled_intent":intent_id}),
+        )?;
+        let changed = db.execute(
+            "UPDATE assignment_worktrees SET state='bound'
+             WHERE task_id=? AND revision=? AND assignment_ref=? AND state='integrating'",
+            (task, revision, assignment),
+        )?;
+        if changed != 1 {
+            return refuse("assignment_worktree_outcome_unknown");
+        }
+        return Ok(());
+    }
     let event = event_tx(
         db,
         task,

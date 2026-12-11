@@ -595,7 +595,12 @@ export function buildIndex(state: WorkspaceState, now: number, orders: ReadonlyM
       && (task.status === "working" || task.status === "needs_you") && (sprintQueue || task.warnings?.includes("waiting_for_files"))) {
       const context = task.filesWait?.holder;
       const holder = context && tasks.get(context.holderTaskId);
-      if (context && holder && holder.id !== task.id && holder.projectId === task.projectId) {
+      if (context && holder && holder.id !== task.id && holder.projectId === task.projectId && task.warnings?.includes("waiting_for_integration")) {
+        // A finished worker's files wait to be copied in until the other task stops writing them.
+        const before = "Waiting for «", after = `» to finish writing ${context.releaseTarget}`;
+        filesWait = { text: before + holder.title + after, paths: context.paths, holderTitle: holder.title,
+          ...(!holder.planningSprintId ? { link: { taskId: holder.id, title: holder.title, before, after } } : {}) };
+      } else if (context && holder && holder.id !== task.id && holder.projectId === task.projectId) {
         const before = task.warnings?.includes("review_checkout_wait") ? "Independent review is waiting for the task “"
           : task.warnings?.includes("verification_checkout_wait") ? "Verification is waiting for the task “" : "Waiting for the task “";
         const after = sprintQueue ? "” in the sprint queue" : `” to release ${context.releaseTarget}`;

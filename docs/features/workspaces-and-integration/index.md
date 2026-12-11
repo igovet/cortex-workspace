@@ -415,6 +415,27 @@ cause. That wait holds only the copy's dependents: a failed node of the same
 task still takes its failure route at once (see
 [failures and cancellation](../failures-and-cancellation/index.md#recovery-cancels-only-live-assignments)).
 
+A copy with an ordinary baseline is admitted file by file. A changed file waits
+only while someone may still write it: an earlier sprint task whose pending or
+running node scope, or unintegrated copy, covers it; another writer's held
+scope; an overlapping review or verification reservation; another integration
+of that file; or an owner file lease. A running host command of an earlier
+sprint task holds nothing beyond its node's scope. Files nobody holds transfer
+at once through the same before/after-verified effect and record
+`ASSIGNMENT_WORKTREE_PARTIALLY_INTEGRATED` (the transferred `paths`, their
+`path_hashes` and fingerprints); the copy stays bound and untouched destination
+files stay intact. A free file that would need a three-way merge waits for the
+complete transfer. The deferral then names exactly what waits:
+`waiting_on` lists each holder (`holder_task`, or `owner` for an owner file
+lease) with its files, and `destination_holders` lists those holder tasks. A
+later pass finds the transferred files already present and moves only the rest.
+The driver retries the transfer on every release it is woken for (a worker
+exit, a capacity change, an owner action) and otherwise every second, so a
+released file lands on the next pass. While a named holder is still active,
+the scheduling watchdog treats the copy as waiting (`integration_wait`) and
+does not wake or restart the driver, and the task card reads "Waiting for
+«holder title» to finish writing N files".
+
 When the task then returns to planning, a copy whose accepted result waits only
 for such a busy destination is no checkout question. The plan check records
 `ASSIGNMENT_WORKTREE_TRANSFER_KEPT` (`decided_by: runtime`,

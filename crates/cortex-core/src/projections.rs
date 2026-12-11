@@ -812,6 +812,19 @@ fn task_card(
                                 warnings.push(warning.into());
                             }
                         }
+                        // A completed copy whose files wait for another task to finish
+                        // writing them names that task and how many files wait.
+                        if reason.is_none() && raw == "EXECUTING" {
+                            if let Some((message, context)) =
+                                integration_wait(db, project, runtime)?
+                            {
+                                reason = Some(message);
+                                files_wait_context = context;
+                                checkout_wait_work_continues = Some(false);
+                                warnings.push("waiting_for_files".into());
+                                warnings.push("waiting_for_integration".into());
+                            }
+                        }
                     }
                     if state != "paused"
                         && valid
@@ -1469,6 +1482,89 @@ fn files_wait(
         &state,
         ru,
     )))
+}
+
+/// The notice of a completed copy whose transfer waits for another task (or the
+/// owner's Code edit) to finish writing some of its files. Only the files that wait are
+/// counted; the copy's other files are already in the checkout.
+fn integration_wait(
+    db: &Connection,
+    project: &str,
+    runtime: &str,
+) -> CoreResult<Option<(String, Option<FilesWait>)>> {
+    let Some(wait) =
+        crate::workspace::worktrees::assignments::busy_transfer::named_wait(db, runtime)?
+    else {
+        return Ok(None);
+    };
+    let entries = wait["waiting_on"].as_array().cloned().unwrap_or_default();
+    let paths_of = |entry: &Value| -> Vec<String> {
+        entry["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    let files = |count: usize| {
+        if count == 1 {
+            "1 file".to_owned()
+        } else {
+            format!("{count} files")
+        }
+    };
+    let task_entry = entries.iter().find(|entry| {
+        entry["holder_task"]
+            .as_str()
+            .is_some_and(|holder| holder != "owner" && holder != runtime)
+    });
+    let Some(entry) = task_entry else {
+        let count = entries
+            .iter()
+            .filter(|entry| entry["holder_task"] == "owner")
+            .map(|entry| paths_of(entry).len())
+            .sum::<usize>();
+        if count == 0 {
+            return Ok(None);
+        }
+        return Ok(Some((
+            format!("Waiting for you to finish editing {} in Code", files(count)),
+            None,
+        )));
+    };
+    let holder = entry["holder_task"].as_str().unwrap_or_default();
+    let paths = paths_of(entry);
+    let Some(w) = row(
+        db,
+        "SELECT (SELECT d.task_id FROM workspace_tasks d JOIN workspace_executions x USING(task_id)
+                 WHERE x.runtime_task_id=?1 AND d.project_id=?2 AND d.execution_id=x.execution_id) AS workspace_holder,
+                coalesce((SELECT d.description FROM workspace_tasks d JOIN workspace_executions x USING(task_id)
+                 WHERE x.runtime_task_id=?1),(SELECT goal FROM runtime_tasks WHERE task_id=?1)) AS title",
+        (holder, project),
+    )?
+    else {
+        return Ok(None);
+    };
+    let first = field(&w, "title")
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let title: String = if first.chars().count() > 60 {
+        format!("{}…", first.chars().take(60).collect::<String>())
+    } else {
+        first.to_owned()
+    };
+    let release_target = files(paths.len());
+    let message = format!("Waiting for «{title}» to finish writing {release_target}");
+    let context = field(&w, "workspace_holder").map(|holder| FilesWait {
+        holder_task_id: holder.into(),
+        release_target,
+        paths,
+    });
+    Ok(Some((message, context)))
 }
 
 fn checkout_wait_notice(

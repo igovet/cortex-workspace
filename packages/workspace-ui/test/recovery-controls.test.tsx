@@ -139,6 +139,19 @@ describe("the file-wait display", () => {
     expect(card().filesWait).toBeUndefined();
   });
 
+  it("names the task still writing a finished worker's files instead of waiting for runtime activity", () => {
+    const s = world("running");
+    const integrating = mapTask(wireTask({ ...running, taskId: "t", title: "Work",
+      waitReason: "Waiting for «old description» to finish writing 2 files",
+      filesWait: { holderTaskId: "holder", releaseTarget: "2 files", paths: ["README.md", "docs/a.md"] },
+      warnings: ["waiting_for_files", "waiting_for_integration", "execution_activity_unconfirmed"] }), { projectId: "p" });
+    s.tasks = [integrating, overlayTask(holder(), { title: "Android pairing", titleState: "user" }, "")];
+    const card = buildIndex(s, 0).byId.get("t")!;
+    expect(card.fact).toMatchObject({ text: "Waiting for «Android pairing» to finish writing 2 files", icon: "hourglass" });
+    expect(card.filesWait?.paths).toEqual(["README.md", "docs/a.md"]);
+    expect(card.fact.text).not.toBe("Waiting for runtime activity");
+  });
+
   it("shows the current file wait on the Working card after automatic continuation", () => {
     const s = world("running");
     const own = overlayTask(holder(), { title: "Current holder title", titleState: "user" }, "");

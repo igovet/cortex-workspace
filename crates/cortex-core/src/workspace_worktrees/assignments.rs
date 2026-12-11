@@ -2091,6 +2091,7 @@ pub fn finalize_conflict(
         owner,
         assignment,
         Some((conflict, resolutions)),
+        &mut None,
     )
 }
 
@@ -2103,7 +2104,7 @@ pub fn integrate(
     owner: &ownership::OwnerEpoch,
     assignment: &str,
 ) -> CoreResult<()> {
-    integrate_inner(store, task, owner, assignment, None)
+    integrate_inner(store, task, owner, assignment, None, &mut None)
 }
 
 fn integrate_inner(
@@ -2112,6 +2113,7 @@ fn integrate_inner(
     owner: &ownership::OwnerEpoch,
     assignment: &str,
     resolution: Option<(&serde_json::Value, &serde_json::Value)>,
+    held_out: &mut Option<HeldPaths>,
 ) -> CoreResult<()> {
     use checkout::integration::{clean_target_index, Transfer};
     let logical = store.key().checkout_root();
@@ -2140,7 +2142,7 @@ fn integrate_inner(
     if let Some(baseline) = &source.ordinary_baseline {
         return integrate_ordinary(
             store, task, owner, assignment, revision, &source, &witness, target, &scope, baseline,
-            resolution,
+            resolution, held_out,
         );
     }
     let patch = Transfer::observe(&source.path, &source.base_sha)?;
@@ -2403,7 +2405,8 @@ fn ordinary_intervening_writer(
          SELECT sha FROM (
            SELECT e.id, (SELECT value FROM json_each(e.payload_json,'$.path_hashes') WHERE key=?4) AS sha
            FROM runtime_events e, bound
-           WHERE e.id>bound.id AND e.actor='runtime' AND e.type='ASSIGNMENT_WORKTREE_INTEGRATED'
+           WHERE e.id>bound.id AND e.actor='runtime'
+             AND e.type IN ('ASSIGNMENT_WORKTREE_INTEGRATED','ASSIGNMENT_WORKTREE_PARTIALLY_INTEGRATED')
              AND json_extract(e.payload_json,'$.ordinary_target')=?5
              AND (?6 IS NULL OR e.task_id=?1 OR e.task_id IN (SELECT value FROM json_each(?6)))
              AND EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.paths') WHERE value=?4)
@@ -2508,6 +2511,62 @@ fn record_ignored_blocker(
     Ok(())
 }
 
+/// Changed files of a completed copy that wait for another holder, each with that
+/// holder (a task, or `owner` for an owner file lease).
+pub(super) type HeldPaths = BTreeMap<String, String>;
+
+/// The recorded form of a wait on held files: one entry per holder with its files.
+fn waiting_on(held: &HeldPaths) -> serde_json::Value {
+    let mut by_holder = BTreeMap::<&str, Vec<&str>>::new();
+    for (path, holder) in held {
+        by_holder.entry(holder).or_default().push(path);
+    }
+    json!(by_holder
+        .into_iter()
+        .map(|(holder, paths)| json!({"holder_task":holder,"paths":paths}))
+        .collect::<Vec<_>>())
+}
+
+/// Record the files of a copy that reached the destination while its other files
+/// still wait for their holders. Other transfers read the recorded hashes as
+/// runtime-witnessed writes, as they do for a complete transfer.
+#[allow(clippy::too_many_arguments)]
+fn record_partial(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    revision: i64,
+    checkout: &str,
+    after: &ordinary::Baseline,
+    present: &std::collections::BTreeSet<String>,
+    context: &serde_json::Value,
+) -> CoreResult<i64> {
+    let paths = after.keys().collect::<Vec<_>>();
+    let hashes = after
+        .iter()
+        .filter_map(|(path, value)| value.as_ref().map(|value| (path, &value.1)))
+        .collect::<BTreeMap<_, _>>();
+    let removed = after
+        .iter()
+        .filter(|(_, fingerprint)| fingerprint.is_none())
+        .map(|(path, _)| path)
+        .collect::<Vec<_>>();
+    let mut evidence = json!({
+        "revision":revision,"assignment_ref":assignment,"checkout_id":checkout,
+        "paths":paths,"path_hashes":hashes,"target_fingerprints":after,
+        "removed_paths":removed,"already_present":present,
+    });
+    if let (Some(evidence), Some(context)) = (evidence.as_object_mut(), context.as_object()) {
+        for (key, value) in context {
+            evidence.insert(key.clone(), value.clone());
+        }
+    }
+    event_tx(db, task, PARTIALLY_INTEGRATED, evidence)
+}
+
+/// A copy's free files transferred while its held files wait.
+pub(crate) const PARTIALLY_INTEGRATED: &str = "ASSIGNMENT_WORKTREE_PARTIALLY_INTEGRATED";
+
 #[allow(clippy::too_many_arguments)]
 fn integrate_ordinary(
     store: &Store,
@@ -2521,6 +2580,7 @@ fn integrate_ordinary(
     scope: &[String],
     baseline: &OrdinaryBaseline,
     resolution: Option<(&serde_json::Value, &serde_json::Value)>,
+    held_out: &mut Option<HeldPaths>,
 ) -> CoreResult<()> {
     let root = target
         .to_str()
@@ -2581,10 +2641,35 @@ fn integrate_ordinary(
         if current != revision || integration_holder(db, root)?.is_some() {
             return refuse("assignment_worktree_target_busy");
         }
-        let earlier = source.ordinary_batch_id.as_deref()
-            .map(|batch| sprint::require_ordinary_integration(db, task, batch, &paths))
-            .transpose()?;
-        policy::require_ordinary_assignment_integration(db, task, root, &paths)?;
+        // Each changed file is admitted on its own. A file another holder may still
+        // write (an earlier sprint member, a writer's held scope, a review or
+        // verification reservation, another integration, an owner file lease) waits
+        // for that holder; the others transfer now.
+        let (earlier, mut held) = match source.ordinary_batch_id.as_deref() {
+            Some(batch) => {
+                let (released, held) = sprint::ordinary_integration_holders(db, task, batch, &paths)?;
+                (Some(released), held)
+            }
+            None => (None, BTreeMap::new()),
+        };
+        for (path, holder) in policy::ordinary_integration_holders(db, task, root, &paths)? {
+            held.entry(path).or_insert(holder);
+        }
+        // A held file whose destination already holds the copy's version needs no write.
+        let mut waiting = BTreeMap::new();
+        for (path, holder) in &held {
+            if ordinary::version(target, path)? != delta[path] {
+                waiting.insert(path.clone(), holder.clone());
+            }
+        }
+        let partial = !waiting.is_empty();
+        if partial {
+            *held_out = Some(waiting.clone());
+            if resolution.is_some() {
+                return refuse("assignment_worktree_target_busy");
+            }
+        }
+        let work = paths.iter().filter(|path| !held.contains_key(*path)).cloned().collect::<Vec<_>>();
         require_not_denied(db, task, &paths)?;
         let head = ordinary::integration_head(target, &source.base_sha,
             source.ordinary_target_ref.as_deref())?;
@@ -2599,11 +2684,20 @@ fn integrate_ordinary(
         let mut present = std::collections::BTreeSet::new();
         for path in &paths {
             let current = ordinary::version(target, path)?;
-            let expected = ordinary_original(db, task, target, source, baseline, path)?;
             if current == delta[path] {
+                let expected = ordinary_original(db, task, target, source, baseline, path)?;
                 present.insert(path.clone());
                 before.insert(path.clone(), current);
                 original.insert(path.clone(), expected);
+                continue;
+            }
+            if waiting.contains_key(path) {
+                continue;
+            }
+            let expected = ordinary_original(db, task, target, source, baseline, path)?;
+            if partial && current != expected {
+                // A file that needs a three-way merge or raises a conflict transfers
+                // with the rest of the copy once nothing it waits for is held.
                 continue;
             }
             if current != expected {
@@ -2655,7 +2749,14 @@ fn integrate_ordinary(
             before.insert(path.clone(), current);
             original.insert(path.clone(), expected);
         }
-        let index = ordinary::index_digest(target, &paths)?;
+        let effect_paths = before.keys().cloned().collect::<Vec<_>>();
+        let work = work.into_iter().filter(|path| before.contains_key(path)).collect::<Vec<_>>();
+        if partial && effect_paths.iter().all(|path| present.contains(path)) {
+            // Nothing free is left to transfer before the held files are released.
+            return refuse("assignment_worktree_target_busy");
+        }
+        let custody = custody.as_ref().filter(|_| !partial);
+        let index = ordinary::index_digest(target, &effect_paths)?;
         let target_digest = crate::digest(&serde_json::to_vec(&json!([&before, &index]))?);
         if let Some((conflict, resolved)) = resolution {
             if active_conflict(db, task)?.as_ref() != Some(conflict)
@@ -2671,7 +2772,8 @@ fn integrate_ordinary(
                 return refuse("assignment_worktree_conflict_changed");
             }
         }
-        let transferred = delta.iter().filter(|(path, _)| !present.contains(*path))
+        let transferred = delta.iter()
+            .filter(|(path, _)| !present.contains(*path) && before.contains_key(*path))
             .map(|(path, version)| (path.clone(), version.clone())).collect::<ordinary::Baseline>();
         let merge = ordinary::effect(target, &source.path, &before, &transferred, &original,
             |path, base| ordinary_baseline_text(db, task, source, baseline, path, &base.1),
@@ -2710,12 +2812,12 @@ fn integrate_ordinary(
             }
         };
         effect.check(target)?;
-        if let Some(custody) = custody.as_ref() {
+        if let Some(custody) = custody {
             if !custody.recheck(&source.path, target)? {
                 return refuse("assignment_worktree_target_busy");
             }
         }
-        if let Some(custody) = custody.as_ref() {
+        if let Some(custody) = custody {
             record_ignored_custody(db, task, assignment, revision, &source.id, custody)?;
         }
 
@@ -2728,27 +2830,29 @@ fn integrate_ordinary(
             "revision":revision,"assignment_ref":assignment,"checkout_id":source.id,"base":source.base_sha,
             "patch_digest":source_digest,"effect_digest":effect.digest(),"target_before":target_digest,"target_index":index,
             "target_head":head,"sprint_dirty_batch":source.ordinary_batch_id,
-            "effect_paths":paths,"target_root_sha256":root_digest,
+            "effect_paths":effect_paths,"target_root_sha256":root_digest,
             "recovery":{"source_owner_epoch":source_owner,"preparing_owner_epoch":owner.epoch,
                 "target_ref":source.ordinary_target_ref,"before":before,"after":after,"three_way":merged},
-            "ignored_keep_both":custody.as_ref().map(|custody| &custody.keep_both),
-            "ignored_copies":custody.as_ref().map(|custody| &custody.copies),
-            "ignored_copies_root":custody.as_ref().map(|_| crate::digest(target.as_os_str().as_encoded_bytes())),
-            "removed_paths":delta.iter().filter(|(_, fingerprint)| fingerprint.is_none())
+            "ignored_keep_both":custody.map(|custody| &custody.keep_both),
+            "ignored_copies":custody.map(|custody| &custody.copies),
+            "ignored_copies_root":custody.map(|_| crate::digest(target.as_os_str().as_encoded_bytes())),
+            "removed_paths":delta.iter().filter(|(path, fingerprint)| fingerprint.is_none() && before.contains_key(*path))
                 .map(|(path, _)| path).collect::<Vec<_>>(),
             "already_present":present,
-            "conflict_id":resolution.map(|(conflict, _)| &conflict["conflict_id"])
+            "conflict_id":resolution.map(|(conflict, _)| &conflict["conflict_id"]),
+            "partial":partial.then(|| waiting_on(&waiting)),
         }))?;
-        Ok(Some((before, index, effect, after, merged, head, present)))
+        Ok(Some((before, index, effect, after, merged, head, present, effect_paths, work, partial)))
     })?;
-    let Some((before, index, effect, after, merged, head, present)) = prepared else {
+    let Some((before, index, effect, after, merged, head, present, effect_paths, work, partial)) = prepared else {
         return refuse("assignment_worktree_conflict");
     };
+    let custody = custody.as_ref().filter(|_| !partial);
     let applied = store.write(|db| {
         completed_scope(db, task, owner, assignment, "integrating", resolution.is_some())?;
-        let admission = policy::require_ordinary_assignment_integration(db, task, root, &paths).and_then(|()| {
+        let admission = policy::require_ordinary_assignment_integration(db, task, root, &work).and_then(|()| {
             if let Some(batch) = source.ordinary_batch_id.as_deref() {
-                sprint::require_ordinary_integration(db, task, batch, &paths)?;
+                sprint::require_ordinary_integration(db, task, batch, &work)?;
             }
             Ok(())
         });
@@ -2781,7 +2885,7 @@ fn integrate_ordinary(
         source.verify(store.key().checkout_root(), witness)?;
         ordinary::require_target(target, &head, source.ordinary_target_ref.as_deref())?;
         if baseline_delta(db, task, source, scope, baseline)? != delta
-            || ordinary::index_digest(target, &paths)? != index
+            || ordinary::index_digest(target, &effect_paths)? != index
             || before.iter().any(|(path, expected)| ordinary::version(target, path).ok().as_ref() != Some(expected))
         {
             return refuse("assignment_worktree_outcome_unknown");
@@ -2793,7 +2897,7 @@ fn integrate_ordinary(
         }
         effect.apply_to(target)?;
         ordinary::require_target(target, &head, source.ordinary_target_ref.as_deref())?;
-        if ordinary::index_digest(target, &paths)? != index {
+        if ordinary::index_digest(target, &effect_paths)? != index {
             return refuse("assignment_worktree_outcome_unknown");
         }
         if let Some(custody) = custody.as_ref() {
@@ -2836,6 +2940,21 @@ fn integrate_ordinary(
         let changed = after.iter().filter_map(|(path, value)| value.as_ref().map(|value| (path, &value.1)))
             .collect::<BTreeMap<_, _>>();
         let target_after = crate::digest(&serde_json::to_vec(&after)?);
+        if partial {
+            // The free files are in the destination; the copy stays bound and the held
+            // files transfer on a later pass, which finds these already present.
+            record_partial(db, task, assignment, revision, &source.id, &after, &present,
+                &json!({"base":source.base_sha,"ordinary_target":root_digest,
+                    "sprint_dirty_batch":source.ordinary_batch_id,"target_head":head,
+                    "elapsed_ms":started.elapsed().as_millis().max(1) as u64}))?;
+            let updated = db.execute("UPDATE assignment_worktrees SET state='bound'
+                 WHERE task_id=? AND revision=? AND assignment_ref=? AND state='integrating'",
+                (task, revision, assignment))?;
+            if updated != 1 {
+                return refuse("assignment_worktree_outcome_unknown");
+            }
+            return Ok(false);
+        }
         let event = event_tx(db, task, "ASSIGNMENT_WORKTREE_INTEGRATED", json!({
             "revision":revision,"assignment_ref":assignment,"checkout_id":source.id,"base":source.base_sha,
             "target_after":target_after,"paths":paths,"path_hashes":changed,"target_fingerprints":after,
@@ -2916,7 +3035,7 @@ fn defer_behind_live_writers(
         if live.is_empty() {
             return Ok(false);
         }
-        record_deferral(db, task, assignment, code, &live, &[])
+        record_deferral(db, task, assignment, code, &live, &[], None)
     })
 }
 
@@ -2949,6 +3068,7 @@ fn record_deferral(
     code: &str,
     live: &[String],
     holders: &[String],
+    held: Option<&HeldPaths>,
 ) -> CoreResult<bool> {
     {
         let Some(revision) = db
@@ -2968,6 +3088,9 @@ fn record_deferral(
         });
         if !holders.is_empty() {
             evidence["destination_holders"] = json!(holders);
+        }
+        if let Some(held) = held.filter(|held| !held.is_empty()) {
+            evidence["waiting_on"] = waiting_on(held);
         }
         let previous: Option<String> = db
             .query_row(
@@ -3006,11 +3129,23 @@ fn record_busy_deferral(
     task: &str,
     owner: &ownership::OwnerEpoch,
     assignment: &str,
+    held: Option<&HeldPaths>,
 ) -> CoreResult<()> {
     store.write(|db| {
         ownership::check_tx(db, task, owner)?;
         let live = live_sibling_workers(db, task, assignment)?;
-        let holders = sprint::unreleased_earlier_peers(db, task)?;
+        // A wait on named files names exactly the tasks holding them; otherwise the
+        // earlier sprint members still ahead of this copy.
+        let holders = match held.filter(|held| !held.is_empty()) {
+            Some(held) => held
+                .values()
+                .filter(|holder| holder.as_str() != "owner")
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            None => sprint::unreleased_earlier_peers(db, task)?,
+        };
         record_deferral(
             db,
             task,
@@ -3018,6 +3153,7 @@ fn record_busy_deferral(
             "assignment_worktree_target_busy",
             &live,
             &holders,
+            held,
         )
         .map(|_| ())
     })
@@ -3210,17 +3346,18 @@ fn integrate_ready_inner(
         if preparing && !required {
             continue;
         }
+        let mut held = None;
         let result = if unfinished && !required {
             recovery::retire_cancelled(store, task, owner, &assignment)
         } else {
-            integrate(store, task, owner, &assignment)
+            integrate_inner(store, task, owner, &assignment, None, &mut held)
         };
         match result {
             Err(error) if error.code() == "assignment_worktree_target_busy" => {
                 // Each transfer has its own admission. A busy path leaves
                 // its source bound while independent results settle.
                 if !unfinished {
-                    record_busy_deferral(store, task, owner, &assignment)?;
+                    record_busy_deferral(store, task, owner, &assignment, held.as_ref())?;
                 }
                 deferred = Some(error);
             }
@@ -4531,27 +4668,11 @@ mod tests {
         let android = provision(&store, "fixture", &android_owner, "a1", &trees).unwrap();
         fs::rename(android.path().join(old), android.path().join(new)).unwrap();
         settle(&store, "a1");
-        store
-            .write(|db| {
-                event_tx(
-                    db,
-                    "peer",
-                    "NATIVE_COMMAND_STARTED",
-                    json!({"ref":"opaque-command"}),
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            integrate(&store, "fixture", &android_owner, "a1")
-                .unwrap_err()
-                .code(),
-            "assignment_worktree_target_busy"
-        );
-        assert!(root.join(old).exists());
-        assert!(!root.join(new).exists());
+        // The earlier member's running command holds back only the paths its work can
+        // affect; its overlapping unstarted node holds the new file, so the removal
+        // (a file nobody holds) transfers now and the new file waits for that node.
         store.write(|db| {
-            event_tx(db, "peer", "NATIVE_COMMAND_FINISHED", json!({"ref":"opaque-command"}))?;
+            event_tx(db, "peer", "NATIVE_COMMAND_STARTED", json!({"ref":"opaque-command"}))?;
             db.execute("INSERT INTO runtime_nodes VALUES ('peer',1,'needs_android','worker-backend-dev','Overlapping work',
                 ?,?,'execution','pending',NULL,NULL)", (json!(["phone"]).to_string(), json!([new]).to_string()))?;
             Ok(())
@@ -4562,6 +4683,20 @@ mod tests {
                 .code(),
             "assignment_worktree_target_busy"
         );
+        assert!(!root.join(old).exists());
+        assert!(!root.join(new).exists());
+        store
+            .read(|db| {
+                let partial: String = db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE task_id='fixture' AND type=?",
+                    [PARTIALLY_INTEGRATED],
+                    |row| row.get(0),
+                )?;
+                let partial: serde_json::Value = serde_json::from_str(&partial)?;
+                assert_eq!(partial["removed_paths"], json!([old]));
+                Ok(())
+            })
+            .unwrap();
         store
             .write(|db| {
                 db.execute(
@@ -4847,7 +4982,10 @@ mod tests {
                 .code(),
             "assignment_worktree_target_busy"
         );
-        assert!(!shared.path.join(&extra_screenshot).exists());
+        // Only alpha.txt, which the earlier member still writes, waits; the evidence
+        // files nobody holds are already in the shared checkout.
+        assert_eq!(fs::read(shared.path.join(&extra_screenshot)).unwrap(), b"\x89PNG\x00new-2");
+        assert_eq!(fs::read_to_string(shared.path.join("alpha.txt")).unwrap(), earlier);
         git(
             &shared.path,
             &[

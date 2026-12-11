@@ -6,8 +6,8 @@
 //! read from the store, so a restarted service repeats nothing it already recorded.
 //!
 //! When the stored facts show no registered wait (an open owner question, an owner action
-//! or decision, an active worker wait, an external wait, a write-conflict wait, a runtime
-//! hold or blocker), or an owner message is still unhandled whatever else the task waits
+//! or decision, an active worker wait, an external wait, a write-conflict wait, a completed
+//! copy waiting for a named holder of its files, a runtime hold or blocker), or an owner message is still unhandled whatever else the task waits
 //! on, and the task recorded nothing for [`IDLE_SECS`], the runtime re-runs
 //! its existing scheduling decision for the task and records [`EVENT`]. Repeats without
 //! progress in between are spaced by a doubling gap up to [`MAX_GAP_SECS`].
@@ -109,6 +109,11 @@ pub fn registered_wait(db: &Connection, task: &str) -> CoreResult<Option<&'stati
     )?;
     if write_wait {
         return Ok(Some("write_lease"));
+    }
+    // A completed copy whose files wait for a named, still-active holder: the holder's
+    // release wakes the driver, which retries the transfer.
+    if crate::workspace::worktrees::assignments::busy_transfer::named_wait(db, task)?.is_some() {
+        return Ok(Some("integration_wait"));
     }
     Ok(None)
 }

@@ -285,23 +285,12 @@ fn ordinary_peer_blocks(
         }
     }
 
-    // An unsettled host command may read anywhere in the canonical checkout.
-    // Review and verification reservations are checked separately by policy.
-    if crate::store::open_commands::available(db, &peer.task)? {
-        return Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_open_commands WHERE task_id=?)",
-            [&peer.task],
-            |row| row.get(0),
-        )?);
-    }
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events s WHERE s.task_id=? AND s.type='NATIVE_COMMAND_STARTED'
-           AND NOT EXISTS(SELECT 1 FROM runtime_events f WHERE f.task_id=s.task_id AND f.id>s.id
-              AND f.type IN ('NATIVE_COMMAND_FINISHED','NATIVE_COMMAND_RECOVERED')
-              AND coalesce(json_extract(f.payload_json,'$.receipt.tool_call_ref'),json_extract(f.payload_json,'$.ref'))
-                  =json_extract(s.payload_json,'$.ref')))",
-        [&peer.task], |row| row.get(0),
-    )?)
+    // A running host command of the peer writes within its node's scope, checked
+    // above; files outside every scope it holds are not the peer's to wait for. Its
+    // change record attributes conservatively (it can only name more paths, never
+    // fewer), and review and verification reservations are checked separately by
+    // policy.
+    Ok(false)
 }
 
 /// A peer's unstarted node is ready by its dependencies and the scheduler holds its
@@ -335,6 +324,22 @@ pub(super) fn require_ordinary_integration(
     expected_batch: &str,
     paths: &[String],
 ) -> CoreResult<Vec<String>> {
+    let (released, held) = ordinary_integration_holders(db, task, expected_batch, paths)?;
+    if !held.is_empty() {
+        return refuse("assignment_worktree_target_busy");
+    }
+    Ok(released)
+}
+
+/// The earlier members of the sprint batch that released their writers, and the
+/// earlier unreleased member that still goes first on each of these paths. A path no
+/// earlier member can affect is absent from the map and may transfer now.
+pub(super) fn ordinary_integration_holders(
+    db: &Connection,
+    task: &str,
+    expected_batch: &str,
+    paths: &[String],
+) -> CoreResult<(Vec<String>, std::collections::BTreeMap<String, String>)> {
     let Some(batch) = batch(db, task)?.filter(|batch| batch.batch_id == expected_batch) else {
         return refuse("assignment_worktree_conflict");
     };
@@ -346,24 +351,39 @@ pub(super) fn require_ordinary_integration(
         return refuse("assignment_worktree_target_busy");
     }
     let mut released = Vec::new();
+    let mut held = std::collections::BTreeMap::new();
     for peer in &peers[..position] {
         if peer.released {
             released.push(peer.task.clone());
-        } else if !paths.is_empty() && ordinary_peer_blocks(db, peer, &batch, paths, None)? {
-            // The earlier member may itself wait for this task: its only overlapping work
-            // is unstarted and the scheduler holds that node for this task. Neither could
-            // move, so this completed transfer lands first and the unstarted node then
-            // starts on the combined destination.
-            if ordinary_peer_blocks(db, peer, &batch, paths, Some(task))? {
-                return refuse("assignment_worktree_target_busy");
-            }
+            continue;
+        }
+        let open = paths
+            .iter()
+            .filter(|path| !held.contains_key(*path))
+            .cloned()
+            .collect::<Vec<_>>();
+        if open.is_empty() || !ordinary_peer_blocks(db, peer, &batch, &open, None)? {
+            continue;
+        }
+        // The earlier member may itself wait for this task: its only overlapping work
+        // is unstarted and the scheduler holds that node for this task. Neither could
+        // move, so this completed transfer lands first and the unstarted node then
+        // starts on the combined destination.
+        if !ordinary_peer_blocks(db, peer, &batch, &open, Some(task))? {
             record_cycle(db, task, &peer.task, &batch.batch_id)?;
+            continue;
+        }
+        // Only the paths the earlier member can still affect wait for it.
+        for path in open {
+            if ordinary_peer_blocks(db, peer, &batch, std::slice::from_ref(&path), Some(task))? {
+                held.insert(path, peer.task.clone());
+            }
         }
     }
     // Only writers actually released by the sprint can authorize
     // intervening working-file provenance. A branch advance is checked per
     // transferred path against the committed tip by the integration itself.
-    Ok(released)
+    Ok((released, held))
 }
 
 fn record_cycle(db: &Connection, task: &str, holder: &str, batch: &str) -> CoreResult<()> {

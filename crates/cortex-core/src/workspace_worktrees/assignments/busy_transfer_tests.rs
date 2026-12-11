@@ -389,3 +389,164 @@ fn seeded_files_outside_the_scope_are_not_the_workers_changes() {
         assert_eq!(fs::read(root.join("beta.txt")).unwrap(), b"owner moved on\n");
     }
 }
+
+/// Owner store 2026-12-11: a completed copy changed a file an earlier, still-writing
+/// sprint member holds (`SHELL`, in the peer's unstarted `parity_phone` scope) and a
+/// file no other work holds (`NOTES`). The peer also runs a host command throughout.
+const NOTES: &str = "docs/notes.md";
+
+fn held_and_free_copy(fixture: &Fixture) -> (Store, ownership::OwnerEpoch, ExecutionCheckout) {
+    let (store, trees, owner) = setup(fixture);
+    let (_peer, mut batch) = sprint_pair(&store);
+    batch["cohort"] = serde_json::Value::Null;
+    batch["members"] = json!(["draft-two", "draft-one"]);
+    store.write(|db| {
+        for task in ["peer", "fixture"] {
+            event_tx(db, task, "SPRINT_PARALLEL_ADMITTED", batch.clone())?;
+        }
+        db.execute("UPDATE runtime_nodes SET node_id='settings',scope_json=? WHERE assignment_ref='peer-a'",
+            [json!(["crates/workspace-slint-ui/ui"]).to_string()])?;
+        db.execute("INSERT INTO runtime_nodes VALUES ('peer',1,'parity_phone','worker-backend-dev','Phone parity',
+            ?,?,'execution','pending',NULL,NULL)",
+            (json!(["settings"]).to_string(),
+             json!(["crates/workspace-slint-ui/ui","apps/cortex-workspace-slint-android"]).to_string()))?;
+        db.execute("UPDATE runtime_nodes SET node_id='shell',scope_json=? WHERE assignment_ref='a1'",
+            [json!(["apps/cortex-workspace-slint-android", NOTES]).to_string()])?;
+        event_tx(db, "fixture", "ASSIGNMENT_WORKTREE_SELECTED", json!({
+            "assignment_ref":"a1","revision":1,"ordinary_isolation":true,"sprint_dirty_batch":"batch",
+        }))?;
+        // The earlier member's command is still running in the shared checkout.
+        event_tx(db, "peer", "NATIVE_COMMAND_STARTED", json!({"argv":["cargo","test"],"ref":"peer-command"}))?;
+        Ok(())
+    }).unwrap();
+    let copy = provision(&store, "fixture", &owner, "a1", &trees).unwrap();
+    fs::create_dir_all(copy.path().join(SHELL).parent().unwrap()).unwrap();
+    fs::write(copy.path().join(SHELL), "phone shell\n").unwrap();
+    fs::create_dir_all(copy.path().join(NOTES).parent().unwrap()).unwrap();
+    fs::write(copy.path().join(NOTES), "pairing notes\n").unwrap();
+    settle(&store, "a1");
+    (store, owner, copy)
+}
+
+fn copy_state(store: &Store) -> String {
+    store
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT state FROM assignment_worktrees WHERE task_id='fixture' AND assignment_ref='a1'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_copy_transfers_its_free_files_while_an_earlier_member_still_writes_the_others() {
+    let fixture = Fixture::new();
+    let (store, owner, _copy) = held_and_free_copy(&fixture);
+    let root = store.key().checkout_root().to_owned();
+    assert_eq!(
+        integrate_ready(&store, "fixture", &owner).unwrap_err().code(),
+        "assignment_worktree_target_busy"
+    );
+    // The free file is in the checkout; the held one waits, named with its holder.
+    assert_eq!(fs::read(root.join(NOTES)).unwrap(), b"pairing notes\n");
+    assert!(!root.join(SHELL).exists());
+    assert_eq!(copy_state(&store), "bound");
+    let partial = events_of(&store, PARTIALLY_INTEGRATED);
+    assert_eq!(partial.len(), 1);
+    assert_eq!(partial[0]["paths"], json!([NOTES]));
+    let deferred = events_of(&store, "ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED");
+    let last = deferred.last().unwrap();
+    assert_eq!(last["destination_holders"], json!(["peer"]));
+    assert_eq!(last["waiting_on"], json!([{"holder_task":"peer","paths":[SHELL]}]));
+
+    // Another pass while the holder still writes changes nothing and records nothing new.
+    assert!(integrate_ready(&store, "fixture", &owner).is_err());
+    assert_eq!(events_of(&store, PARTIALLY_INTEGRATED).len(), 1);
+    assert_eq!(events_of(&store, "ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED").len(), deferred.len());
+    assert_eq!(questions(&store), 0);
+
+    // The card names the holder and how many files wait.
+    let checkout = root.to_str().unwrap();
+    store
+        .write(|db| {
+            db.execute("INSERT INTO acp_host_sessions VALUES ('session-one',?,'fixture','{}','{}','[]','now',NULL)",
+                [checkout])?;
+            let card = crate::projections::task_detail(db, "project", checkout, "draft-one")?.unwrap();
+            assert!(card.warnings.iter().any(|w| w == "waiting_for_integration"), "{card:?}");
+            assert_eq!(card.wait_reason.as_deref(), Some("Waiting for «draft» to finish writing 1 file"));
+            let wait = card.files_wait.unwrap();
+            assert_eq!(wait.holder_task_id, "draft-two");
+            assert_eq!(wait.paths, vec![SHELL.to_owned()]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_held_file_transfers_on_the_first_pass_after_its_holder_releases_it() {
+    let fixture = Fixture::new();
+    let (store, owner, copy) = held_and_free_copy(&fixture);
+    let root = store.key().checkout_root().to_owned();
+    assert!(integrate_ready(&store, "fixture", &owner).is_err());
+    assert!(!root.join(SHELL).exists());
+
+    // The earlier member releases its writers: the very next pass lands the held file.
+    store
+        .write(|db| {
+            event_tx(db, "peer", "SPRINT_PARALLEL_WRITER_RELEASED",
+                json!({"batch_id":"batch","draft_id":"draft-two"}))?;
+            Ok(())
+        })
+        .unwrap();
+    integrate_ready(&store, "fixture", &owner).unwrap();
+    assert_eq!(fs::read(root.join(SHELL)).unwrap(), b"phone shell\n");
+    assert_eq!(fs::read(root.join(NOTES)).unwrap(), b"pairing notes\n");
+    assert!(!copy.path().exists(), "the transferred copy is removed");
+    let integrated = events_of(&store, "ASSIGNMENT_WORKTREE_INTEGRATED");
+    assert_eq!(integrated.len(), 1);
+    assert_eq!(integrated[0]["already_present"], json!([NOTES]));
+    store
+        .read(|db| {
+            require_integrated(db, "fixture")?;
+            assert!(busy_transfer::named_wait(db, "fixture")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(questions(&store), 0);
+}
+
+#[test]
+fn the_watchdog_leaves_a_copy_waiting_for_a_named_active_holder_alone() {
+    use crate::lifecycle::scheduling_watchdog::{check, registered_wait, Check, IDLE_SECS};
+    let fixture = Fixture::new();
+    let (store, owner, _copy) = held_and_free_copy(&fixture);
+    assert!(integrate_ready(&store, "fixture", &owner).is_err());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let later = now + IDLE_SECS * 10;
+    store
+        .read(|db| {
+            assert_eq!(registered_wait(db, "fixture")?, Some("integration_wait"));
+            assert_eq!(check(db, "fixture", later)?, Check::Quiet("integration_wait"));
+            Ok(())
+        })
+        .unwrap();
+    // A holder that ended names no wait: the watchdog looks at the task again.
+    store
+        .write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='COMPLETED' WHERE task_id='peer'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .read(|db| {
+            assert!(busy_transfer::named_wait(db, "fixture")?.is_none());
+            assert_ne!(registered_wait(db, "fixture")?, Some("integration_wait"));
+            Ok(())
+        })
+        .unwrap();
+}

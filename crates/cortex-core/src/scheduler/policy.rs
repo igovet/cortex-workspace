@@ -963,6 +963,58 @@ pub(crate) fn require_ordinary_assignment_integration(
     Ok(())
 }
 
+/// The holder of each of these concrete paths that an ordinary integration may not
+/// change now: an overlapping review or verification reservation, another
+/// integration, a writer's held scope (each named by its task) or an owner file lease
+/// (`owner`). Paths nobody holds are absent, so the free ones can transfer while the
+/// held ones wait. A changed destination root is busy as a whole.
+pub(crate) fn ordinary_integration_holders(
+    db: &Connection,
+    task: &str,
+    root: &str,
+    scope: &[String],
+) -> CoreResult<std::collections::BTreeMap<String, String>> {
+    let mut held = std::collections::BTreeMap::new();
+    if require_ordinary_assignment_integration(db, task, root, scope).is_ok() {
+        return Ok(held);
+    }
+    if root_tx(db, task)? != root {
+        return crate::error::refuse("assignment_worktree_target_busy");
+    }
+    let holdings = holdings_tx(db)?;
+    for relative in scope {
+        let paths = absolute(root, std::slice::from_ref(relative));
+        let holder = if let Some((holder, _)) = review_holder_tx(db, task, &paths)? {
+            Some(holder)
+        } else if let Some(holder) =
+            crate::workspace::worktrees::assignments::integration_overlaps_except(
+                db,
+                root,
+                Some(task),
+                |changed| scope_intersects_literal(&paths[0], changed),
+            )?
+        {
+            Some(holder)
+        } else if let Some(holding) = holdings.iter().find(|holding| {
+            holding.root.as_deref() == Some(root)
+                && holding
+                    .paths
+                    .iter()
+                    .any(|held| scope_intersects_literal(held, Path::new(&paths[0])))
+        }) {
+            Some(holding.task.clone())
+        } else if owner_blocker_tx(db, root, &paths)?.is_some() {
+            Some("owner".to_owned())
+        } else {
+            None
+        };
+        if let Some(holder) = holder {
+            held.insert(relative.clone(), holder);
+        }
+    }
+    Ok(held)
+}
+
 fn integration_blocks_paths(
     db: &Connection,
     task: &str,

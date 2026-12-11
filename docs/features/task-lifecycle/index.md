@@ -1311,8 +1311,10 @@ per-task scheduling watchdog in the same pass. A task in `PLANNING`, `EXECUTING`
 from before its engine start, so engine-slot and command-admission waits inside it are
 live), no supervised command and no runtime verification, and the store names no wait:
 no runtime blocker or hold, no open owner question, owner action or decision, no external
-wait, no open or checkpointed worker wait and no write-lease wait
-(`NATIVE_WRITE_CONFLICT_WAITING`). When such a task recorded nothing for 3 minutes the
+wait, no open or checkpointed worker wait, no write-lease wait
+(`NATIVE_WRITE_CONFLICT_WAITING`) and no completed copy whose files wait for a named,
+still-active holder (`waiting_on` in its latest `ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED`;
+see [workspaces and integration](../workspaces-and-integration/index.md)). When such a task recorded nothing for 3 minutes the
 watchdog re-runs the existing scheduling decision and records `TASK_SCHEDULING_WATCHDOG`
 (action, attempt, idle time, graph state): a driven task is woken first (`wake`, the
 driver re-reads its step); a driver that a wake did not move is cancelled and the task
