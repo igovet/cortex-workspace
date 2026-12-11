@@ -195,6 +195,69 @@ fn hints() -> &'static Mutex<BTreeMap<String, Value>> {
     HINTS.get_or_init(Default::default)
 }
 
+/// The live code-memory connection of each task's session (held weakly: it ends with the
+/// session) and the checkout it indexed.
+fn sessions() -> &'static Mutex<BTreeMap<String, (std::sync::Weak<cortex_engine::external::ExternalProxy>, PathBuf)>> {
+    static SESSIONS: OnceLock<Mutex<BTreeMap<String, (std::sync::Weak<cortex_engine::external::ExternalProxy>, PathBuf)>>> =
+        OnceLock::new();
+    SESSIONS.get_or_init(Default::default)
+}
+
+/// The task's change generation its session index last covered.
+fn indexed() -> &'static Mutex<BTreeMap<String, u64>> {
+    static INDEXED: OnceLock<Mutex<BTreeMap<String, u64>>> = OnceLock::new();
+    INDEXED.get_or_init(Default::default)
+}
+
+/// Remember the session's own code-memory connection so the runtime can re-index through it
+/// once the worker's writes go quiet.
+pub(crate) fn register_session(
+    task: &str,
+    proxy: &Arc<cortex_engine::external::ExternalProxy>,
+    root: &Path,
+) {
+    let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (weak, _)| weak.strong_count() > 0);
+    map.insert(task.to_owned(), (Arc::downgrade(proxy), root.to_path_buf()));
+}
+
+/// Whether the task's session index still matches its checkout: nothing changed, or the
+/// runtime re-indexed after the last change it saw.
+pub(crate) fn index_current(task: &str, changed: usize, generation: u64) -> bool {
+    changed == 0
+        || indexed().lock().unwrap_or_else(|e| e.into_inner()).get(task).is_some_and(|g| *g >= generation)
+}
+
+/// Re-index the session's checkout through the session's own connection, serialized with the
+/// worker's calls. `generation` is the change counter the index will cover; a change that
+/// lands during the call leaves the index stale again.
+pub(crate) async fn refresh_index(task: &str, generation: u64) -> Result<(), &'static str> {
+    let (proxy, root) = {
+        let map = sessions().lock().unwrap_or_else(|e| e.into_inner());
+        let (weak, root) = map.get(task).ok_or("code_index_session_unavailable")?;
+        (weak.upgrade().ok_or("code_index_session_unavailable")?, root.clone())
+    };
+    let reply = proxy
+        .runtime_call(
+            "index_repository",
+            json!({"repo_path":root,"mode":"fast","persistence":false}),
+            DEADLINE,
+        )
+        .await
+        .map_err(|_| "code_index_refresh_failed");
+    finish_refresh(task, generation, reply)
+}
+
+/// Mark the task's index as covering `generation` when the reply says the checkout was indexed.
+fn finish_refresh(task: &str, generation: u64, reply: Result<Value, &'static str>) -> Result<(), &'static str> {
+    if code_payload(&reply?).is_some_and(|p| p["status"] == "indexed") {
+        indexed().lock().unwrap_or_else(|e| e.into_inner()).insert(task.to_owned(), generation);
+        Ok(())
+    } else {
+        Err("code_index_refresh_failed")
+    }
+}
+
 /// The task's current test-impact hint, if its last quiet period produced one.
 pub(crate) fn hint(task: &str) -> Option<Value> {
     hints().lock().unwrap_or_else(|e| e.into_inner()).get(task).cloned()
@@ -214,6 +277,7 @@ fn set_hint(task: &str, hint: Option<Value>) {
 
 /// Forget the task's hint (its worker ended).
 pub(crate) fn clear(task: &str) {
+    indexed().lock().unwrap_or_else(|e| e.into_inner()).remove(task);
     set_hint(task, None);
 }
 
@@ -271,6 +335,7 @@ pub(crate) fn watch_hint(
                 continue;
             }
             done = seen;
+            let covered = refresh_index(&task, seen).await;
             let t = task.clone();
             let base = executor
                 .read(move |db| {
@@ -289,7 +354,11 @@ pub(crate) fn watch_hint(
             };
             let facts = facts(&registry, &root, base.as_deref(), false, true).await;
             set_hint(&task, facts.tests);
-            let fresh: Vec<_> = facts.skipped.into_iter().filter(|(_, r)| recorded.insert(r)).collect();
+            let mut skipped = facts.skipped;
+            if let Err(reason) = covered {
+                skipped.push(("code_index_refresh", reason));
+            }
+            let fresh: Vec<_> = skipped.into_iter().filter(|(_, r)| recorded.insert(r)).collect();
             record_skipped(&executor, &task, "worker_delivery", &fresh).await;
         }
     })
@@ -370,6 +439,30 @@ mod tests {
                 ("test_impact_hint", "code_index_not_installed")
             ]
         );
+    }
+
+    #[test]
+    fn a_refresh_that_indexed_the_checkout_returns_the_stale_index_to_fresh() {
+        let task = "refresh-task";
+        assert!(index_current(task, 0, 0));
+        assert!(!index_current(task, 2, 3));
+        let ok = json!({"structuredContent":{"status":"indexed","project":"p"}});
+        assert!(finish_refresh(task, 3, Ok(ok)).is_ok());
+        assert!(index_current(task, 2, 3));
+        // A write that lands after the covered generation makes it stale again.
+        assert!(!index_current(task, 3, 4));
+        // A failed or aborted index never claims freshness.
+        let aborted = json!({"isError":true,"structuredContent":{"status":"aborted_previous_preserved"}});
+        assert_eq!(finish_refresh(task, 4, Ok(aborted)), Err("code_index_refresh_failed"));
+        assert_eq!(finish_refresh(task, 4, Err("code_index_refresh_failed")), Err("code_index_refresh_failed"));
+        assert!(!index_current(task, 3, 4));
+        clear(task);
+        assert!(!index_current(task, 2, 3));
+    }
+
+    #[tokio::test]
+    async fn without_a_live_session_the_refresh_reports_why() {
+        assert_eq!(refresh_index("no-session", 1).await, Err("code_index_session_unavailable"));
     }
 
     #[test]

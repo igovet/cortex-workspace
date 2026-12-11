@@ -366,6 +366,22 @@ async fn discover(proxy: &ExternalProxy) {
 }
 
 #[tokio::test]
+async fn a_runtime_call_needs_a_handshaken_connection_and_leaves_no_receipt() {
+    let fixture = ExternalFixture::new();
+    let core = core();
+    let p = fixture.start(core.clone(), "codebase-memory-mcp", false).await;
+    let call = || p.runtime_call("search_graph", json!({"project":"fixture"}), Duration::from_secs(3));
+    assert!(call().await.is_err(), "a connection the worker has not initialized is refused");
+    discover(&p).await;
+    let dispatches = core.dispatches.load(Ordering::SeqCst);
+    assert_eq!(call().await.unwrap(), json!({"tool":"search_graph"}));
+    // Runtime-owned: no worker receipt is reserved, and the worker's own calls still work.
+    assert_eq!(core.dispatches.load(Ordering::SeqCst), dispatches);
+    assert_eq!(p.handle(request(7, "search_graph")).await.unwrap().unwrap()["id"], 7);
+    p.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn trusted_same_server_reads_overlap_and_restore_out_of_order_caller_ids() {
     let fixture = ExternalFixture::new();
     let core = core();

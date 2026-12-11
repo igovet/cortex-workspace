@@ -1456,6 +1456,11 @@ impl Attachment {
             Err(reason) => serde_json::json!({"state":"unavailable","reason":reason,"root":root}),
         })
     }
+    /// The live connection and checkout of the session's bundled code-memory server, once indexed.
+    pub(crate) fn code_session(&self) -> Option<(Arc<ExternalProxy>, PathBuf)> {
+        self.index.as_ref()?.as_ref().ok()?;
+        Some((self.proxy.clone()?, self.root.clone()))
+    }
     /// Secret-free record of what this session is offered: the name and allowed-tool count.
     pub(crate) fn offered(&self) -> Option<Value> {
         Some(serde_json::json!({"server": self.name()?, "tools": self.tools}))
@@ -1473,6 +1478,7 @@ pub(crate) async fn record_offered(
         return Ok(());
     }
     let indexes: Vec<Value> = attachments.iter().filter_map(Attachment::code_index).collect();
+    let sessions: Vec<_> = attachments.iter().filter_map(Attachment::code_session).collect();
     let c = credential.clone();
     executor
         .write(move |db| {
@@ -1483,6 +1489,9 @@ pub(crate) async fn record_offered(
                 "NATIVE_EXTERNAL_MCP_OFFERED",
                 serde_json::json!({"channel_id":c.channel_id,"servers":servers}),
             )?;
+            for (proxy, root) in &sessions {
+                crate::native_code_intel::register_session(&i.task, proxy, root);
+            }
             // A failed index is a recorded fact, never a stop: the session runs without it.
             for index in indexes {
                 let mut event = index;

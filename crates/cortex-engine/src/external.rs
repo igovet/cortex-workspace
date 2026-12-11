@@ -376,6 +376,8 @@ pub struct ExternalProxy {
     codebase_root: Option<PathBuf>,
     codebase_catalogue_json: AtomicBool,
     readiness: AtomicU8,
+    /// The upstream completed `initialize` and `notifications/initialized` on this connection.
+    handshaken: AtomicBool,
     listed_reads: std::sync::RwLock<BTreeSet<String>>,
     reader: Option<JoinHandle<()>>,
     stop: watch::Sender<bool>,
@@ -560,6 +562,7 @@ impl ExternalProxy {
             codebase_root: known_server.then_some(spec.cwd),
             codebase_catalogue_json: AtomicBool::new(false),
             readiness: AtomicU8::new(STARTING),
+            handshaken: AtomicBool::new(false),
             listed_reads: Default::default(),
             reader: Some(reader),
             stop,
@@ -679,6 +682,23 @@ impl ExternalProxy {
             None => Ok(None),
         }
     }
+    /// One runtime-owned `tools/call` on this live connection, outside the worker's grants
+    /// and receipts. It takes the same exclusive admission as a worker's mutating call, so it
+    /// never overlaps one, and it needs a connection the worker has already initialized.
+    /// The reply is the call's `result`; it is never shown to the worker.
+    pub async fn runtime_call(&self, name: &str, arguments: Value, deadline: Duration) -> Result<Value> {
+        let _exclusive = self.admission.write().await;
+        if self.closed.load(Ordering::SeqCst) || !self.handshaken.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        let request = json!({"jsonrpc":"2.0","id":"cortex-runtime","method":"tools/call",
+            "params":{"name":name,"arguments":arguments}});
+        let reply = tokio::time::timeout(deadline, self.exchange(request))
+            .await
+            .map_err(|_| Error::Unknown)??
+            .ok_or(Error::Protocol)?;
+        Ok(reply["result"].clone())
+    }
     async fn dispatch(&self, request: Value) -> Result<Option<Value>> {
         let mut read_lane = if self.independent_read(&request) {
             Some(self.admission.read().await)
@@ -788,6 +808,7 @@ impl ExternalProxy {
         };
         if method == "initialize" {
             self.readiness.store(STARTING, Ordering::Release);
+            self.handshaken.store(false, Ordering::Release);
             self.listed_reads.write().map_err(|_| Error::Io)?.clear();
         }
         let observe_index = self.codebase_catalogue_json.load(Ordering::Acquire)
@@ -854,6 +875,9 @@ impl ExternalProxy {
             })
         {
             self.readiness.store(INITIALIZED, Ordering::Release);
+        }
+        if method == "notifications/initialized" {
+            self.handshaken.store(true, Ordering::Release);
         }
         if method == "notifications/initialized"
             && self.readiness.load(Ordering::Acquire) == INITIALIZED

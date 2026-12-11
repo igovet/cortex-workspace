@@ -184,7 +184,12 @@ fn code_index(store: &Store, channel: &str, task: &str) -> CoreResult<Option<Val
         object.remove("root");
     }
     let changed = crate::native_early_checks::shared().changed_files(task);
-    if index["state"] == "fresh" && changed > 0 {
+    let current = crate::native_code_intel::index_current(
+        task,
+        changed,
+        crate::native_early_checks::shared().generation(task),
+    );
+    if index["state"] == "fresh" && !current {
         index["state"] = json!("stale");
         index["files_changed_since_index"] = json!(changed);
     }
