@@ -377,6 +377,21 @@ pub fn run(
             ) {
                 let _ = std::fs::write("/evidence/failure-user-service.log", d.stdout);
             }
+            // The fixture store's own record of the stopped journey (fixture-only data):
+            // which runtime step the task reached and when, for diagnosing a deadline.
+            if let Ok(db) = channel.store_db(&home, &project) {
+                let rows = super::native::query(
+                    &db,
+                    "SELECT 'task '||task_id||' '||state FROM runtime_tasks;
+                     SELECT id||' '||created_at||' '||task_id||' '||type||' '||substr(payload_json,1,600)
+                     FROM runtime_events ORDER BY id",
+                )
+                .unwrap_or_else(|e| e);
+                let _ = std::fs::write(
+                    format!("/evidence/failure-runtime-events-{name}.log"),
+                    rows,
+                );
+            }
         }
         let fixture_error = std::fs::read_to_string(project.join("fixture-error")).ok();
         emit(
