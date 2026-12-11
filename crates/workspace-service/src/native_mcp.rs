@@ -851,12 +851,9 @@ impl Registry {
         let credentials = credentials().map_err(|_| "launch_failed")?;
         let sandbox = sandbox.map(Arc::new);
         if server.built_in && server.name == "codebase-memory-mcp" {
-            // This is runtime-owned preparation, not a tool grant: the checkout is
-            // indexed in this one attachment's cache before the worker starts, so it
-            // needs neither index_repository nor project discovery calls. A cold
-            // read-only channel has no other way to an index and is withheld without
-            // one; any other channel starts regardless and the event records why not.
-            let read_only = !grants.allowed_tools.contains("index_repository");
+            // Runtime-owned preparation, not a tool grant. It is bounded (10 s), and never withholds the tool: a failed or late index is
+            // only recorded, and the runtime indexes on demand once the worker's
+            // connection is up (see `index_on_demand`).
             core.authorize(&credentials, &server.name)
                 .await
                 .map_err(|_| "launch_failed")?;
@@ -864,17 +861,19 @@ impl Registry {
                 Some(sandbox) => prepare_code_index(&launch, sandbox.clone()).await,
                 None => Err("containment_unavailable"),
             };
-            if read_only {
-                indexed.clone()?;
-            }
+            let proxy = match sandbox {
+                Some(sandbox) => {
+                    ExternalProxy::launch_contained(launch, credentials, core, grants, sandbox).await
+                }
+                None => ExternalProxy::launch(launch, credentials, core, grants).await,
+            };
             attachment.index = Some(indexed);
+            return finish_attachment(attachment, server, parent, relay, proxy);
         }
         let proxy = match sandbox {
             Some(sandbox) => {
                 ExternalProxy::launch_contained(launch, credentials, core, grants, sandbox).await
             }
-            // The owner's explicit opt-out: the registry's own executable,
-            // still behind the channel-bound relay and in its own process group.
             None => ExternalProxy::launch(launch, credentials, core, grants).await,
         };
         finish_attachment(attachment, server, parent, relay, proxy)
@@ -1125,7 +1124,7 @@ async fn prepare_code_index(
 ) -> Result<String, &'static str> {
     let call = ("index_repository",
         serde_json::json!({"repo_path":launch.cwd,"mode":"fast","persistence":false}));
-    let results = code_session(launch, sandbox, vec![call], Duration::from_secs(30)).await?;
+    let results = code_session(launch, sandbox, vec![call], Duration::from_secs(10)).await?;
     code_payload(&results[0])
         .filter(|p| p["status"] == "indexed")
         .and_then(|p| p["project"].as_str().map(str::to_owned))
@@ -1461,6 +1460,12 @@ impl Attachment {
         self.index.as_ref()?.as_ref().ok()?;
         Some((self.proxy.clone()?, self.root.clone()))
     }
+    /// The live connection and checkout of a bundled code-memory server whose attach-time
+    /// index failed: the runtime indexes it on demand, in the background.
+    pub(crate) fn unindexed_session(&self) -> Option<(Arc<ExternalProxy>, PathBuf)> {
+        self.index.as_ref()?.as_ref().err()?;
+        Some((self.proxy.clone()?, self.root.clone()))
+    }
     /// Secret-free record of what this session is offered: the name and allowed-tool count.
     pub(crate) fn offered(&self) -> Option<Value> {
         Some(serde_json::json!({"server": self.name()?, "tools": self.tools}))
@@ -1479,8 +1484,9 @@ pub(crate) async fn record_offered(
     }
     let indexes: Vec<Value> = attachments.iter().filter_map(Attachment::code_index).collect();
     let sessions: Vec<_> = attachments.iter().filter_map(Attachment::code_session).collect();
+    let late: Vec<_> = attachments.iter().filter_map(Attachment::unindexed_session).collect();
     let c = credential.clone();
-    executor
+    let result = executor
         .write(move |db| {
             let i = cortex_core::channels::authenticate(db, &c.channel_id, c.secret(), false)?;
             cortex_core::lifecycle::event_tx(
@@ -1501,7 +1507,37 @@ pub(crate) async fn record_offered(
             Ok(())
         })?
         .await
-        .map_err(|_| CoreError::Refused("session_host_closed"))?
+        .map_err(|_| CoreError::Refused("session_host_closed"))?;
+    for (proxy, root) in late {
+        index_on_demand(Arc::downgrade(&proxy), root);
+    }
+    result
+}
+/// Index a checkout whose attach-time index failed, once the worker's own connection is up.
+/// Background, bounded and yielding to the worker's calls; a failure is final and silent
+/// (the tool stays offered and the worker may call `index_repository` itself).
+fn index_on_demand(proxy: std::sync::Weak<ExternalProxy>, root: PathBuf) {
+    tokio::spawn(async move {
+        for _ in 0..5 {
+            // Held weakly: the session ending must still shut its server down.
+            let Some(proxy) = proxy.upgrade() else { return };
+            if proxy.exited() {
+                return;
+            }
+            let call = proxy
+                .runtime_call(
+                    "index_repository",
+                    serde_json::json!({"repo_path":root,"mode":"fast","persistence":false}),
+                    Duration::from_secs(10),
+                )
+                .await;
+            if call.as_ref().is_ok_and(|r| code_payload(r).is_some_and(|p| p["status"] == "indexed")) {
+                return;
+            }
+            drop(proxy);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
 }
 impl Attachment {
     pub fn entry(&self) -> RelayEntry {
@@ -1671,6 +1707,14 @@ mod tests {
             tools: 0,
             stderr_secrets: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn an_on_demand_index_holds_the_session_weakly_and_ends_when_it_is_gone() {
+        // A session that ended leaves nothing for the background index to keep alive.
+        index_on_demand(std::sync::Weak::new(), PathBuf::from("/work/tree"));
+        assert!(attachment(Some(Err("code_index_timeout"))).unindexed_session().is_none());
+        assert!(attachment(Some(Ok("p".into()))).unindexed_session().is_none());
     }
 
     #[test]

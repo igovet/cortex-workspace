@@ -687,13 +687,28 @@ impl ExternalProxy {
     /// never overlaps one, and it needs a connection the worker has already initialized.
     /// The reply is the call's `result`; it is never shown to the worker.
     pub async fn runtime_call(&self, name: &str, arguments: Value, deadline: Duration) -> Result<Value> {
-        let _exclusive = self.admission.write().await;
+        // The runtime yields to the worker: it never queues for exclusive admission (a
+        // queued writer would hold back the worker's own calls behind it), it takes the
+        // lane only while no worker call is running or waiting, and gives up at `deadline`.
+        let began = tokio::time::Instant::now();
+        let _exclusive = loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(Error::Closed);
+            }
+            if let Ok(lane) = self.admission.try_write() {
+                break lane;
+            }
+            if began.elapsed() >= deadline {
+                return Err(Error::Unknown);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         if self.closed.load(Ordering::SeqCst) || !self.handshaken.load(Ordering::Acquire) {
             return Err(Error::Closed);
         }
         let request = json!({"jsonrpc":"2.0","id":"cortex-runtime","method":"tools/call",
             "params":{"name":name,"arguments":arguments}});
-        let reply = tokio::time::timeout(deadline, self.exchange(request))
+        let reply = tokio::time::timeout(deadline.saturating_sub(began.elapsed()), self.exchange(request))
             .await
             .map_err(|_| Error::Unknown)??
             .ok_or(Error::Protocol)?;

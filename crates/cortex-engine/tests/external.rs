@@ -551,3 +551,33 @@ async fn dropping_a_concurrent_external_read_fences_both_in_flight_exchanges() {
         .is_err());
     p.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_runtime_call_yields_to_a_worker_call_in_flight_and_never_delays_it() {
+    let fixture = ExternalFixture::new();
+    let core = core();
+    let p = std::sync::Arc::new(fixture.start(core.clone(), "codebase-memory-mcp", true).await);
+    discover(&p).await;
+    // A lone paired read waits for its partner, so it holds the worker's lane.
+    let mut graph = request(101, "search_graph");
+    graph["params"]["arguments"]["pair"] = json!(true);
+    let mut code = request(422, "search_code");
+    code["params"]["arguments"]["pair"] = json!(true);
+    let held = tokio::spawn({
+        let p = p.clone();
+        async move { p.handle(graph).await }
+    });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let began = std::time::Instant::now();
+    let refused = p
+        .runtime_call("index_repository", json!({}), Duration::from_millis(300))
+        .await;
+    assert!(refused.is_err() && began.elapsed() < Duration::from_secs(2));
+    // The runtime's waiting left no queued writer: the worker's partner call is admitted.
+    let (graph_reply, code_reply) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(held, p.handle(code))
+    })
+    .await
+    .expect("a runtime call must not hold back the worker's calls");
+    assert!(graph_reply.unwrap().unwrap().is_some() && code_reply.unwrap().is_some());
+}
