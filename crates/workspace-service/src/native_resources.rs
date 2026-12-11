@@ -574,6 +574,52 @@ impl Limits {
     }
 }
 
+/// Overrides how many engines of this host user may start at once (1 to 4).
+pub const ENGINE_START_SLOTS_ENV: &str = "CORTEX_ENGINE_START_SLOTS";
+const MAX_ENGINE_START_SLOTS: u64 = 4;
+/// The memory a host needs for two concurrent engine starts: a 16 GB machine reports
+/// a little less than 16 GiB as `MemTotal`.
+const TWO_START_TOTAL_KIB: u64 = 15 * 1024 * 1024;
+const TWO_START_CPUS: usize = 8;
+
+/// How many engine starts (admission measurement and handshake) of this host user run
+/// at once: two on a host with at least 8 CPUs and 16 GB of memory, otherwise one. A
+/// valid `CORTEX_ENGINE_START_SLOTS` (1 to 4) replaces the host-derived count; an invalid
+/// one is ignored.
+fn engine_start_slots_for(cpus: usize, total_kib: Option<u64>, configured: Option<&str>) -> u8 {
+    if let Some(slots) = configured
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|slots| (1..=MAX_ENGINE_START_SLOTS).contains(slots))
+    {
+        return slots as u8;
+    }
+    if cpus >= TWO_START_CPUS && total_kib.is_some_and(|total| total >= TWO_START_TOTAL_KIB) {
+        2
+    } else {
+        1
+    }
+}
+
+fn engine_start_slots() -> u8 {
+    #[cfg(test)]
+    return ENGINE_START_SLOTS_FIXTURE.try_with(|slots| *slots).unwrap_or(1);
+    #[cfg(not(test))]
+    {
+        static HOST: std::sync::OnceLock<(usize, Option<u64>)> = std::sync::OnceLock::new();
+        let (cpus, total) = *HOST.get_or_init(|| {
+            (
+                std::thread::available_parallelism().map_or(1, usize::from),
+                crate::native_command_scope::mem_total().map(|bytes| bytes / 1024),
+            )
+        });
+        engine_start_slots_for(
+            cpus,
+            total,
+            std::env::var(ENGINE_START_SLOTS_ENV).ok().as_deref(),
+        )
+    }
+}
+
 /// Budget for concurrent members of one queue-driven sprint.
 /// A missing pressure signal leaves a single admission slot. Active members
 /// keep running when the budget contracts.
@@ -612,10 +658,17 @@ fn try_admit(
     work: Work,
     namespace: &str,
 ) -> CoreResult<Result<Permit, &'static str>> {
-    // Serialize the measurement and start across services of this user.
-    // The next startup sees a fresh sample after the last engine handshake.
+    // Bound concurrent measurements and starts across services of this user
+    // ([`engine_start_slots`]). A later startup sees a fresh sample after a handshake.
     let slot = if work == Work::Engine {
-        let Some(slot) = bind_slot(namespace, "engine.0")? else {
+        let mut taken = None;
+        for index in 0..engine_start_slots() {
+            if let Some(slot) = bind_slot(namespace, &format!("engine.{index}"))? {
+                taken = Some(slot);
+                break;
+            }
+        }
+        let Some(slot) = taken else {
             return Ok(Err("engine_start_slot"));
         };
         Some(slot)
@@ -697,7 +750,12 @@ const SAMPLE_CYCLE: Duration = Duration::from_millis(250);
 /// [`SAMPLE_CYCLE`].
 const START_SLOT_RETRY: Duration = Duration::from_millis(25);
 const COMMAND_RECOVERY: Duration = Duration::from_secs(2);
-const COMMAND_ADMISSION_BOUND: Duration = Duration::from_secs(30);
+/// How long a queued command waits for launch admission (memory gates, the shared launch
+/// cycle, heavy-command slots) before it is refused with `command_admission_timeout`. The
+/// command stays queued, with its wait recorded, for the whole bound. A model's wire
+/// request keeps its own, shorter launch budget and ends with
+/// `command_request_expired_before_start` when that runs out first.
+const COMMAND_ADMISSION_BOUND: Duration = Duration::from_secs(20 * 60);
 const STARTUP_RESERVE_KIB: u64 = 128 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1559,8 +1617,10 @@ impl CommandFence {
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static COMMAND_NAMESPACE_FIXTURE: String;
-    /// A shorter admission bound, so a test reaches the timeout without waiting 30 s.
+    /// A shorter admission bound, so a test reaches the timeout without waiting 20 min.
     pub(super) static COMMAND_ADMISSION_BOUND_FIXTURE: Duration;
+    /// The engine-start slot count a test runs with (one when unset).
+    pub(super) static ENGINE_START_SLOTS_FIXTURE: u8;
 }
 
 #[cfg(test)]
@@ -1621,6 +1681,7 @@ where
     let bound = COMMAND_ADMISSION_BOUND_FIXTURE
         .try_with(|bound| *bound)
         .unwrap_or(bound);
+
     let work = Work::command(argv);
     let planned = Destination::from(placement);
     let destination = payload_pid
@@ -2840,5 +2901,76 @@ some avg10=24.0
         .is_some());
         assert!(began.elapsed() < Duration::from_secs(5));
         drop(stop);
+    }
+
+    /// Owner stores 2026-12-10/11: every engine start of the host user queued behind one
+    /// global slot. A host with 8 CPUs and 16 GB starts two at once; the override wins.
+    #[test]
+    fn engine_start_slots_follow_host_size_and_the_override() {
+        assert_eq!(ENGINE_START_SLOTS_ENV, "CORTEX_ENGINE_START_SLOTS");
+        let gib = |n: u64| Some(n * 1024 * 1024);
+        // A 16 GB machine reports a little less than 16 GiB.
+        assert_eq!(engine_start_slots_for(8, Some(15_800_000), None), 2);
+        assert_eq!(engine_start_slots_for(32, gib(64), None), 2);
+        assert_eq!(engine_start_slots_for(4, gib(64), None), 1);
+        assert_eq!(engine_start_slots_for(16, gib(8), None), 1);
+        assert_eq!(engine_start_slots_for(16, None, None), 1);
+        assert_eq!(engine_start_slots_for(4, gib(8), Some("3")), 3);
+        assert_eq!(engine_start_slots_for(32, gib(64), Some(" 1 ")), 1);
+        for invalid in ["0", "5", "two", ""] {
+            assert_eq!(engine_start_slots_for(32, gib(64), Some(invalid)), 2, "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_engine_start_slots_admit_two_starts_and_queue_the_third() {
+        let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: None,
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let quiet = || sample(16, 0.0, 16, Some(0.0));
+        ENGINE_START_SLOTS_FIXTURE
+            .scope(2, async {
+                let first = try_admit(quiet, limits, Work::Engine, &namespace)
+                    .unwrap()
+                    .unwrap();
+                let second = try_admit(quiet, limits, Work::Engine, &namespace)
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    try_admit(quiet, limits, Work::Engine, &namespace).unwrap(),
+                    Err("engine_start_slot")
+                ));
+                // A finished handshake frees its slot for the next start.
+                drop(first);
+                let third = try_admit(quiet, limits, Work::Engine, &namespace)
+                    .unwrap()
+                    .unwrap();
+                drop((second, third));
+            })
+            .await;
+        // One slot (a small host, or the override) keeps starts serialized.
+        ENGINE_START_SLOTS_FIXTURE
+            .scope(1, async {
+                let held = try_admit(quiet, limits, Work::Engine, &namespace)
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    try_admit(quiet, limits, Work::Engine, &namespace).unwrap(),
+                    Err("engine_start_slot")
+                ));
+                drop(held);
+            })
+            .await;
+    }
+
+    /// Owner stores 2026-12-10/11: 28 commands were refused after a 30-second admission
+    /// wait and their workers failed. A queued command now stays queued for 20 minutes.
+    #[test]
+    fn command_admission_waits_twenty_minutes() {
+        assert_eq!(COMMAND_ADMISSION_BOUND, Duration::from_secs(1200));
     }
 }

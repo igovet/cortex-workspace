@@ -35,17 +35,19 @@ relax credential redaction or turn engine prose into a trusted diagnosis.
 These fields are display metadata, not permission or retry evidence.
 
 When a command reaches the
-[30-second admission bound](../task-lifecycle/index.md#host-memory-and-heavy-commands),
+[20-minute admission bound or its call's launch budget](../task-lifecycle/index.md#host-memory-and-heavy-commands),
 the model-facing `command_admission_timeout` hint says that no payload ran.
 After pressure or launch contention clears, the model can retry the same
 command with a fresh `request_key`. The hint does not grant authorization.
 When the timeout is settled as a no-launch receipt (`failure:
 command_not_started`, `launched: false`, `settled: true`, `cause:
-command_admission_timeout`), as for a direct `outside_command` or a rerouted
+command_admission_timeout`, or `command_request_expired_before_start` when the
+call's own launch budget ended first), as for a direct `outside_command` or a rerouted
 `command_run`, the same guidance is the receipt's `message`, with
 `retry_request_key: "fresh"`, in the reply and in its retained copy. It also
 points at the prompt's `limits` section, so the model spaces its retries within
-the turn's budget and reports a blocker if admission keeps timing out.
+the turn's budget; the hint names the wait as host contention and asks for a
+blocker only when no other work can proceed without the command.
 
 The runtime sends `cortexWorkerOutcome: { status, openIssues }` in a panel card's `rawOutput`, which survives the installed bridge's dropped update metadata. The provider reduces legacy terminal `{summary, checks}` to the same count (open issues are checks that did not pass and that no exact later rerun closed), and its timeline transformer reduces an item saved by an older plugin, which still carries the full `cortexWorkerResult`, to the same count. A hidden polite live region outside the card's button announces each real status or issue-count transition once with the worker's role and title; mounting or replaying a card, its first reconciling read and usage polls announce nothing. Its only store read is a compact history read (`compact: true`: status, route, usage and the open-issue count, no summary, check list or events), polled while the host shows the card running; an unchanged poll keeps the same state and does not re-render the card. The durable attempt route from the dispatch audit takes precedence over the static timeline title, including its recorded selection provenance. A route-only update re-renders the card on the next poll (normally within three seconds); before dispatch supplies a route, active cards say "Route pending". Settled cards with no known route say "Route unavailable". Older title-carried routes remain a fallback. The per-card result fetch is retired.
 

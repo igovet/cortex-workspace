@@ -409,13 +409,15 @@ fn hint(code: &str) -> &'static str {
 
 /// Why a launch admission timeout ran nothing and how to retry it: the refusal's
 /// hint and the `message` of its settled no-launch receipt.
-const COMMAND_ADMISSION_TIMEOUT: &str = "No command payload ran. Launch admission did not clear within the 30-second wait. Once memory pressure or launch contention has cleared, retry the same command with a fresh request_key. Each wait spends up to 30 seconds of the turn: check the time left in the prompt's limits section, do other authorized work between retries, and if admission keeps timing out, report it as a blocker citing this receipt.";
+const COMMAND_ADMISSION_TIMEOUT: &str = "No command payload ran. The command stayed queued for launch admission for as long as this call could wait (up to 20 minutes, never past the request's own launch budget) and admission did not clear. This is host contention, not a failure of the command or of your work. Once memory pressure or launch contention has cleared, retry the same command with a fresh request_key: check the time left in the prompt's limits section and do other authorized work between retries. Report it as a blocker citing this receipt only when no other work can proceed without this command.";
 
 /// The guidance a settled no-launch receipt carries for its `cause`, when the
 /// cause has one (a cause recorded as `refused:<code>` names the same code).
 pub(crate) fn not_started_guidance(cause: &str) -> Option<&'static str> {
     match cause.strip_prefix("refused:").unwrap_or(cause) {
-        "command_admission_timeout" => Some(COMMAND_ADMISSION_TIMEOUT),
+        "command_admission_timeout" | "command_request_expired_before_start" => {
+            Some(COMMAND_ADMISSION_TIMEOUT)
+        }
         _ => None,
     }
 }
@@ -782,7 +784,8 @@ mod tests {
         assert_eq!(body["code"], "command_admission_timeout");
         let hint = body["hint"].as_str().unwrap();
         assert!(hint.contains("No command payload ran"));
-        assert!(hint.contains("memory pressure") && hint.contains("30-second"));
+        assert!(hint.contains("memory pressure") && hint.contains("20 minutes"));
+        assert!(hint.contains("host contention"));
         assert!(hint.contains("retry the same command") && hint.contains("fresh request_key"));
         assert!(body.get("field").is_none());
         assert!(body.get("next").is_none());
