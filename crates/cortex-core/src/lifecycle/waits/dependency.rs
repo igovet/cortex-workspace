@@ -365,10 +365,10 @@ pub const REPLAN_REASON: &str = "dependency_no_progress";
 /// for a replan ([`REPLAN_REASON`]): the checkpoint (for example a repair outside the
 /// parked worker's scope) becomes a planning input and the coordinator adds the
 /// repair step. Only when that replan was already used for the same node since the
-/// owner's last input, or the coordinator return budget is spent, does the runtime ask
-/// the owner (fixed options). The owner's answer or any new input changes the
-/// snapshot and allows a fresh decision. Returns whether this call replanned the task
-/// or opened a question.
+/// owner's last input, or the coordinator return budget is spent, does the runtime pause
+/// the task itself with its report (`retry::stall_pause_tx`); the owner is never asked.
+/// The owner's Resume, message or any new input changes the snapshot and allows a
+/// fresh decision. Returns whether this call replanned or paused the task.
 pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     let (state, revision) = domain::task_tx(db, task)?;
     if state != TaskState::Executing {
@@ -429,7 +429,7 @@ pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
             // The revision's waits and nodes are cancelled: nothing else to decide here.
             return Ok(true);
         }
-        opened |= crate::scheduler::retry::ask_owner_stall_tx(
+        opened |= crate::scheduler::retry::stall_pause_tx(
             db,
             task,
             &node,
@@ -440,16 +440,17 @@ pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
 }
 
 /// Whether the runtime already replanned a dependency checkpoint of this node (by its
-/// base name, across revisions) since the owner's last answer or message: a second
-/// one goes to the owner instead of looping through replans.
+/// base name, across revisions) since the owner's last answer, message or Resume of a
+/// runtime pause: a second one pauses the task instead of looping through replans.
 fn replanned_since_owner_input(db: &Connection, task: &str, node: &str) -> CoreResult<bool> {
     let base = crate::scheduler::retry::node_base(node);
     let nodes = db
         .prepare(
             "SELECT json_extract(payload_json,'$.dependency.node') FROM runtime_events
              WHERE task_id=?1 AND type='RETURNED_TO_COORDINATOR' AND json_extract(payload_json,'$.reason')=?2
-               AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
-                 AND type IN ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','TASK_REOPENED')),0)",
+               AND id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=?1
+                 AND (e.type IN ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','TASK_REOPENED')
+                   OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))),0)",
         )?
         .query_map((task, REPLAN_REASON), |r| r.get::<_, Option<String>>(0))?
         .collect::<Result<Vec<_>, _>>()?;

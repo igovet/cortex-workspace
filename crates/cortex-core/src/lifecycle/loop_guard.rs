@@ -3,7 +3,7 @@
 //! interruption) gets a stable key, and each sighting is recorded as `LOOP_OBSERVED`
 //! `{key, kind, node, count, rungs_used, rung | action}`. The count window starts at
 //! the owner's newest input that can change the situation — `TASK_REOPENED`,
-//! `USER_STEERING`, `AUTOMATIC_CAP_RENEWED`, or an answer given while this key was the
+//! `USER_STEERING`, `AUTOMATIC_CAP_RENEWED`, Resume of a runtime pause, or an answer given while this key was the
 //! current loop — and never at `AUTOMATIC_RESUMED`, `PLAN_ACCEPTED` or a new plan
 //! revision, which every cycle passes through. When the caller breaks a loop it
 //! records `LOOP_BROKEN {key, kind, action, limits, evidence}`.
@@ -183,7 +183,8 @@ pub enum Verdict {
 }
 
 /// The first event id of `key`'s window: the newest `TASK_REOPENED`, `USER_STEERING`,
-/// `AUTOMATIC_CAP_RENEWED`, or owner answer given while this key was the current loop
+/// `AUTOMATIC_CAP_RENEWED`, owner Resume of the runtime's own pause
+/// (`runtime_pause`), or owner answer given while this key was the current loop
 /// (the newest `LOOP_OBSERVED` before the answer is this key's). With `progress`, also
 /// the newest real progress other than an accepted plan (`TASK_PROGRESS` of a
 /// completed node, a passed check, review or verification), for loops that only
@@ -192,6 +193,7 @@ pub fn window_start(db: &Connection, task: &str, key: &str, progress: bool) -> C
     let owner: i64 = db.query_row(
         "SELECT coalesce(max(e.id),0) FROM runtime_events e WHERE e.task_id=?1
            AND (e.type IN ('TASK_REOPENED','USER_STEERING','AUTOMATIC_CAP_RENEWED')
+             OR e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL
              OR e.type IN ('USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED')
                 AND (SELECT json_extract(o.payload_json,'$.key') FROM runtime_events o
                      WHERE o.task_id=?1 AND o.type='LOOP_OBSERVED' AND o.id<e.id

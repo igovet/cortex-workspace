@@ -1363,10 +1363,10 @@ fn display_row(
     } else {
         (None, None)
     };
-    let (kind, text, status) = if update_value
-        .as_ref()
-        .is_some_and(|update| update["sessionUpdate"] == "workspace_result_snapshot")
-    {
+    let (kind, text, status) = if update_value.as_ref().is_some_and(|update| {
+        update["sessionUpdate"] == "workspace_result_snapshot"
+            || update["sessionUpdate"] == crate::lifecycle::runtime_pause::NOTICE
+    }) {
         (
             "system".into(),
             update_value

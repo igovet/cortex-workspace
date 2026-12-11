@@ -1,8 +1,10 @@
 //! Runtime-owned continuation of every task (the no-stop policy). The runtime
 //! records a continuation on the strategy ladder, continues on the same rung
 //! for infrastructure interruptions, or waits as recorded. The sixth series
-//! of identical coordinator turn interruptions without progress asks the owner
-//! instead of scheduling another cooldown. `AUTOMATIC_POLICY_BOUND` marks a task
+//! of identical coordinator turn interruptions without progress goes to the
+//! technical recovery consultation instead of another cooldown, and a loop whose
+//! strategies are used up is paused by the runtime itself with its report
+//! ([`super::runtime_pause`]); a process matter is never an owner question. `AUTOMATIC_POLICY_BOUND` marks a task
 //! an Automatic sprint started (its finish and file-tool rules); the continuation
 //! itself applies to every task. Events are additive in format 12.
 use super::{domain, event_tx, obstacles, plan, waits};
@@ -19,7 +21,7 @@ pub(super) use technical::technical_question_tx;
 pub use technical::{
     admit_consultation_tx, consultation_admitted, consultation_question_actions,
     finish_consultation_tx, mediate_legacy_stop_tx, owner_decision_required, ConsultationAdmission,
-    ConsultationDecision,
+    ConsultationDecision, CONSULTATION_ATTEMPT_LIMIT, CONSULTATION_RETRY_LIMIT,
 };
 /// The stop reason of a store error inside a runtime transition (`CoreError::Sql` or
 /// `Io`), and the blocker the task keeps in its own state after the driver retried it.
@@ -1178,12 +1180,14 @@ pub fn retry_limit_waiting(db: &Connection, task: &str) -> CoreResult<bool> {
 /// attempt's is skipped). Once every rung was used for one fingerprint the loop is
 /// broken (`LOOP_BROKEN`) instead of cycling: review dead ends are disclosed as
 /// `unverified` limits and the task continues to verification; anything else that
-/// cannot be disclosed (a failing check, repeated findings) is put to the owner as
-/// one runtime question without any model call ([`loop_question_tx`]). An infrastructure, host or owner interruption
+/// cannot be disclosed (a failing check, repeated findings) goes to the bounded
+/// technical recovery consultation, and when that finds nothing more to try the
+/// runtime pauses the task itself with its report ([`loop_question_tx`],
+/// [`super::runtime_pause`]). An infrastructure, host or owner interruption
 /// ([`infrastructure_stop`]) takes no rung: it resumes on the current rung, and when
 /// the same interruption repeats without progress the runtime waits it out
-/// (`pause_kind: infrastructure`). A coordinator turn interruption asks the owner
-/// instead of taking its sixth cooldown. An owner decision already answered for
+/// (`pause_kind: infrastructure`). A coordinator turn interruption goes to the
+/// consultation (then the runtime's pause) instead of taking its sixth cooldown. An owner decision already answered for
 /// the same items is not asked again: its items are disclosed instead.
 ///
 /// It does not prove that a child exited: resuming still requires every owned
@@ -1249,8 +1253,8 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
     let count = count(db, task)?;
     if reason == super::no_progress::BLOCKER {
         // The same verification keeps failing on the same project state: no plan can
-        // change it. Ask the owner before planning can create another revision; the
-        // options are the runtime's (`pause`, `retry_once`, `close_as_is`).
+        // change it. The runtime pauses the task with its report before planning can
+        // create another revision (`technical_question_tx`).
         let Some((_, observed)) = latest(db, task, super::no_progress::EVENT)? else {
             return Err(CoreError::Refused("automatic_evidence_missing"));
         };
@@ -1319,10 +1323,9 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
         );
     }
     if reason == "project_unobservable_too_many_paths" {
-        // A path-cap refusal is a deterministic observation blocker. Ask the
-        // owner before planning can create another revision. An owner retry
-        // re-enters the same native probe once, and a second identical refusal
-        // returns here with a fresh factual count.
+        // A path-cap refusal is a deterministic observation blocker. The bounded
+        // technical consultation may re-check it once; otherwise the runtime pauses
+        // the task with its report before planning can create another revision.
         let observed = native_driver_stopped_count(db, task, reason)?;
         let (history, _, _) = guard::observe_tx(
             db,
@@ -1719,8 +1722,8 @@ pub(super) fn stop_tx(db: &Transaction<'_>, task: &str, reason: &str) -> CoreRes
     let next = count + 1;
     let strategy = match &ladder {
         Some((_, Verdict::Continue { rung }, _)) => *rung,
-        // Every rung was used and nothing can be disclosed: the owner decides; the
-        // attempt after the answer starts a new round of the ladder.
+        // Every rung was used and nothing can be disclosed: the consultation, then
+        // the runtime's pause; the owner's Resume or message starts a new round.
         Some((_, Verdict::Break { .. }, _)) => "repair",
         None => strategy_for(next),
     };
@@ -1883,33 +1886,14 @@ pub(crate) fn task_name(db: &Connection, task: &str) -> CoreResult<String> {
     Ok(name)
 }
 
-/// The loop's recovery budget is exhausted and the failure cannot be disclosed.
-/// The runtime asks the owner using the task language and retained recovery
-/// evidence. It applies the answer itself ([`owed`], [`resume_tx`]).
-pub(super) fn loop_question_tx(
-    db: &Transaction<'_>,
+/// The ladder strategies the runtime resumed with for `history`'s loop since its
+/// window started, in order and in plain words.
+pub(super) fn tried_strategies(
+    db: &Connection,
     task: &str,
-    revision: i64,
-    reason: &str,
     history: &super::loop_guard::History,
-    items: &[String],
-    details: Value,
-) -> CoreResult<TaskState> {
-    let attempt = question_attempt(db, task, &history.key)?;
-    let ru = domain::task_language_tx(db, task)? == "ru";
-    let name = task_name(db, task)?;
-    let failure = domain::owner_readable_blocker(reason, ru);
-    let detail: String = items
-        .iter()
-        .take(2)
-        .map(|i| i.chars().take(120).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("; ");
-    let detail = if detail.is_empty() {
-        String::new()
-    } else {
-        format!(" ({detail})")
-    };
+    ru: bool,
+) -> CoreResult<Vec<&'static str>> {
     let strategies = db
         .prepare(
             "SELECT json_extract(payload_json,'$.evidence.strategy') FROM runtime_events
@@ -1934,6 +1918,38 @@ pub(super) fn loop_question_tx(
             _ => None,
         })
         .collect::<Vec<_>>();
+    Ok(strategies)
+}
+
+/// The loop's recovery budget is exhausted and the failure cannot be disclosed.
+/// The runtime describes the stop in the task language from retained recovery
+/// evidence and hands it to the bounded technical consultation; when that finds
+/// nothing more to try the runtime pauses the task itself with its report.
+pub(super) fn loop_question_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    reason: &str,
+    history: &super::loop_guard::History,
+    items: &[String],
+    details: Value,
+) -> CoreResult<TaskState> {
+    let attempt = question_attempt(db, task, &history.key)?;
+    let ru = domain::task_language_tx(db, task)? == "ru";
+    let name = task_name(db, task)?;
+    let failure = domain::owner_readable_blocker(reason, ru);
+    let detail: String = items
+        .iter()
+        .take(2)
+        .map(|i| i.chars().take(120).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let detail = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(" ({detail})")
+    };
+    let strategies = tried_strategies(db, task, history, ru)?;
     let recovery = if strategies.is_empty() {
         String::new()
     } else if ru {
@@ -1987,9 +2003,9 @@ pub enum InitialPlanning {
 /// The dead end after the automatic senior consultation: the task resumed into PLANNING
 /// on the `consult` rung, and a coordinator turn since then ended with no plan, no
 /// consultation request, no owner input and no question. The coordinator is never
-/// asked again in a loop; the runtime shows the owner its own fixed question (Retry
-/// now, Pause the task, Close as is) and the driver ends. Returns whether the driver
-/// must end here (a question was opened now or is already open).
+/// asked again in a loop; the runtime pauses the task itself with its report
+/// (`retry::stall_pause_tx`) and the driver ends. Returns whether the driver must end
+/// here (the task was paused now or is paused, or a question is open).
 pub fn consultation_dead_end_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     if domain::task_tx(db, task)?.0 != TaskState::Planning {
         return Ok(false);
@@ -2018,7 +2034,7 @@ pub fn consultation_dead_end_tx(db: &Transaction<'_>, task: &str) -> CoreResult<
     if progressed || turns < 1 {
         return Ok(false);
     }
-    let asked = crate::scheduler::retry::ask_owner_stall_tx(
+    let asked = crate::scheduler::retry::stall_pause_tx(
         db,
         task,
         "",
@@ -2037,7 +2053,7 @@ pub fn consultation_dead_end_tx(db: &Transaction<'_>, task: &str) -> CoreResult<
         [task],
         |r| r.get(0),
     )?;
-    Ok(asked || open)
+    Ok(asked || open || domain::task_tx(db, task)?.0 == TaskState::Paused)
 }
 
 /// Count continuation turns since the last durable planning advance. A sprint
@@ -2156,9 +2172,9 @@ pub fn initial_planning_tx(db: &Transaction<'_>, task: &str) -> CoreResult<Initi
     Ok(InitialPlanning::WaitingForOwner)
 }
 
-/// Break a coordinator replan loop through the same runtime-owned question path
-/// used by automatic loop guards. This preserves the supported Continue/close
-/// semantics; an ordinary coordinator question must not masquerade as a stop.
+/// Break a coordinator replan loop through the same runtime-owned path the automatic
+/// loop guards use: the bounded consultation, then the runtime's own pause with its
+/// report; an ordinary coordinator question must not masquerade as a stop.
 pub(crate) fn replan_limit_question_tx(
     db: &Transaction<'_>,
     task: &str,
@@ -2226,121 +2242,6 @@ fn loop_question_actions(details: &Value, reason: &str) -> &'static [&'static st
         )
         .0
     }
-}
-
-/// Publish the authenticated coordinator's wording with the runtime's continuation binding.
-#[allow(clippy::too_many_arguments)]
-fn runtime_question_tx(
-    db: &Transaction<'_>,
-    task: &str,
-    revision: i64,
-    reason: &str,
-    history: &super::loop_guard::History,
-    items: &[String],
-    mut details: Value,
-    authored: crate::channels::TechnicalRecoveryQuestion,
-    request: &str,
-    attempt: i64,
-) -> CoreResult<TaskState> {
-    let interruption = interruption_question(&details);
-    let mut stored = authored.stored_options();
-    let option_ids = authored.action_ids();
-    let no_progress = details["no_progress"].is_object();
-    let no_progress_evidence = details["no_progress"].clone();
-    if no_progress {
-        // The runtime, not the wording, decides what each option does: `pause` waits
-        // until the owner resumes the task, `close_as_is` closes it uncertified.
-        for (option, id) in stored.iter_mut().zip(&option_ids) {
-            match *id {
-                "pause" => option["after"] = json!("pause"),
-                "close_as_is" => option["action"] = json!("close_as_is"),
-                _ => {}
-            }
-        }
-    }
-    let text = &authored.text;
-    let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
-    // A runtime transition can be retried after the question transaction has
-    // already committed. Reuse that still-open durable question instead of
-    // attempting the same unique (task, dedup_key) insert again. A later owner
-    // authorization gets a new attempt and therefore a new durable key.
-    let dedup_key = format!("runtime:loop:{}:{attempt}", history.key);
-    let existing_open: Option<String> = db
-        .query_row(
-            "SELECT id FROM pending_questions WHERE task_id=? AND dedup_key=? AND status='open'",
-            (task, &dedup_key),
-            |r| r.get(0),
-        )
-        .optional()?;
-    if existing_open.is_some() {
-        // The insert may have committed just before a retry observed a later
-        // transition error. Reconcile the task projection before returning so
-        // an old open card never masquerades as a Planning task.
-        domain::state_tx(db, task, TaskState::WaitingUser, Some(reason))?;
-        return Ok(TaskState::WaitingUser);
-    }
-    db.execute(
-        "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
-         VALUES (?,?,?,?,?,'open',?)",
-        (
-            &question,
-            task,
-            &dedup_key,
-            &text,
-            json!(stored).to_string(),
-            crate::now(),
-        ),
-    )?;
-    details["owner_question"] = json!(question);
-    details["loop_attempt"] = json!(attempt);
-    details["authored_option_labels"] = json!(stored
-        .iter()
-        .filter_map(super::waits::option_label)
-        .collect::<Vec<_>>());
-    details["authored_option_ids"] = json!(option_ids);
-    let legacy_question = details["legacy_question"].clone();
-    let id = event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
-    super::loop_guard::broken_tx(
-        db,
-        task,
-        history,
-        if interruption {
-            "infrastructure"
-        } else {
-            "stop"
-        },
-        "ask_owner",
-        json!([]),
-        json!({"stop":reason,"question_id":question,"attempt":attempt,"items":items}),
-    )?;
-    let mut requested = json!({"question_id":question,"question":text,
-        "options":stored.iter().filter_map(super::waits::option_label).collect::<Vec<_>>(),
-        "recommended":stored.iter().position(|o| o["recommended"]==true).map(|i| i+1),"option_ids":option_ids,
-        "resume_state":if no_progress { "PLANNING" } else { "RECOVERING" },"revision":revision,"blocker":reason,
-        "runtime_loop":{"key":history.key,"attempt":attempt,"continuation_event":id,"stop":reason},
-        "asked_by":"coordinator","consultation_request":request});
-    if legacy_question.is_string() {
-        requested["supersedes"] = json!([legacy_question]);
-    }
-    if no_progress {
-        // An answer returns the task to planning with a fresh coordinator turn, like
-        // an answer to any coordinator question; the guard's own record stays.
-        requested["coordinator"] = json!(true);
-        requested["no_progress"] = no_progress_evidence;
-        requested["owner_action"] = json!("close_as_is");
-        requested["option_details"] = json!(stored
-            .iter()
-            .filter(|o| o["action"] == "close_as_is")
-            .map(|o| json!({"label":o["label"],"action":"close_as_is"}))
-            .collect::<Vec<_>>());
-    }
-    if let Some(description) = authored.description.as_deref() {
-        requested["description"] = json!(description);
-        super::waits::record_question_scope_tx(db, task, &question, None, Some(description))?;
-    }
-    event_tx(db, task, "USER_QUESTION_REQUESTED", requested)?;
-    domain::state_tx(db, task, TaskState::WaitingUser, Some(reason))?;
-    Ok(TaskState::WaitingUser)
 }
 
 /// The answer to a loop question: its option id and the owner's own words. An answer

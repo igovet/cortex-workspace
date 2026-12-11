@@ -51,11 +51,10 @@ mod coordinator_card_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Owner store 2026-12-11: the runtime's stall question was open in the store while
-    /// the task kept EXECUTING, but the card read `superseded` with no operation, so
-    /// nobody could answer the question the task waited for.
+    /// Owner directive 2026-12-11: a stall is a process matter. The runtime pauses the
+    /// task itself with a report instead of opening a question the owner must answer.
     #[test]
-    fn an_open_runtime_stall_question_is_pending_and_answerable_while_executing() {
+    fn a_runtime_stall_pauses_the_task_with_a_report_and_no_owner_question() {
         let root = std::env::temp_dir().join(format!("runtime-stall-card-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let key = crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap();
@@ -77,32 +76,26 @@ mod coordinator_card_tests {
                  VALUES ('t',10,'evidence','worker-frontend-dev','objective','[]','[\"src\"]','execution','pending')",
                 [],
             )?;
-            assert!(crate::scheduler::retry::ask_owner_stall_tx(db, "t", "evidence", "dependency_no_progress")?);
-            let id: String = db.query_row(
-                "SELECT id FROM pending_questions WHERE task_id='t' AND status='open'", [], |r| r.get(0))?;
-            let card = decisions_tx(db, &binding)?.remove(0);
-            assert_eq!(card["status"], "pending", "the store says open: {card}");
-            assert_eq!(card["allowedOperations"], json!(["decisions.answer"]));
-            assert_eq!(card["askedBy"], "runtime");
-            assert_eq!(card["blocker"], "task_stalled");
-            // A later question of the task does not make this one unanswerable.
-            lifecycle::event_tx(db, "t", "USER_QUESTION_REQUESTED",
-                json!({"question_id":"pq_later","question":"Later?","options":["A"],"coordinator":true}))?;
-            assert!(waits::answer_selected_tx(db, "t", &id, "Retry now (allow it to try again)", "text", Some("s"), Some(0))?);
-            let card = decisions_tx(db, &binding)?.remove(0);
-            assert_eq!(card["status"], "answered");
-            let retried: i64 = db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='OWNER_RETRY_REQUESTED'", [], |r| r.get(0))?;
-            assert_eq!(retried, 1, "retry_now is executed by the runtime");
+            // The runtime decides a stall itself: it pauses the task with its report
+            // and opens no owner question.
+            assert!(crate::scheduler::retry::stall_pause_tx(db, "t", "evidence", "dependency_no_progress")?);
+            assert!(decisions_tx(db, &binding)?.is_empty());
+            let open: i64 = db.query_row(
+                "SELECT count(*) FROM pending_questions WHERE task_id='t' AND status='open'", [], |r| r.get(0))?;
+            assert_eq!(open, 0);
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Paused);
+            let report: String = db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='TASK_PAUSED_BY_RUNTIME'", [], |r| r.get(0))?;
+            let report: Value = serde_json::from_str(&report)?;
+            assert_eq!(report["situation"], "dependency_no_progress");
+            assert_eq!(report["node"], "evidence");
+            assert!(report["message"].as_str().unwrap().contains("send a message"), "{report}");
+            // Already paused: nothing more is recorded.
+            assert!(!crate::scheduler::retry::stall_pause_tx(db, "t", "evidence", "dependency_no_progress")?);
+            // The owner's Resume restores the saved state and marks the runtime pause.
+            domain::owner_pause_tx(db, "t", &owner, "resume-after-runtime-pause", true, domain::pause_version_tx(db, "t")?)?;
             assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Executing);
-            // A question the runtime withdrew reads as withdrawn, as in the store.
-            assert!(crate::scheduler::retry::ask_owner_stall_tx(db, "t", "evidence", "dependency_no_progress")?);
-            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='t' AND node_id='evidence'", [])?;
-            assert_eq!(lifecycle::stale_questions::withdraw_stale_tx(db, "t")?, 1);
-            let cards = decisions_tx(db, &binding)?;
-            let withdrawn = cards.iter().find(|c| c["status"] != "answered").unwrap();
-            assert_eq!(withdrawn["status"], "superseded");
-            assert_eq!(withdrawn["allowedOperations"], json!([]));
+            assert!(lifecycle::runtime_pause::last_resume(db, "t")? > 0);
             Ok(())
         }).unwrap();
         drop(store);

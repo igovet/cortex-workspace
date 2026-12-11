@@ -202,20 +202,98 @@ fn path_limit_waits_for_a_channel_bound_coordinator_decision_after_restart() {
                 [&channel.channel_id],
             )?;
             automatic::finish_consultation_tx(db, "t", event, ConsultationDecision::AskOwner)?;
-            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
+            // The consultation found nothing more to try: a process matter is never an
+            // owner question. The runtime pauses the task itself with its report, which
+            // carries the consultation's assessment.
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Paused);
             let count: i64 = db.query_row(
                 "SELECT count(*) FROM pending_questions WHERE status='open'",
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(count, 1);
-            let text: String = db.query_row("SELECT text FROM pending_questions WHERE status='open'", [], |row| row.get(0))?;
-            assert_eq!(text, "May I change the checkout setup?");
-            let stored: String = db.query_row("SELECT options_json FROM pending_questions WHERE status='open'", [], |row| row.get(0))?;
-            let labels: Vec<String> = serde_json::from_str::<Vec<serde_json::Value>>(&stored)?
-                .iter().map(|o| o["label"].as_str().unwrap().to_owned()).collect();
-            let wanted: Vec<String> = expected.iter().map(|a| format!("Choose {a}")).collect();
-            assert_eq!(labels, wanted);
+            assert_eq!(count, 0);
+            let report: serde_json::Value = serde_json::from_str(&db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE type='TASK_PAUSED_BY_RUNTIME'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?)?;
+            assert_eq!(report["situation"], "loop_exhausted");
+            assert_eq!(report["reason"], "project_unobservable_too_many_paths");
+            assert_eq!(report["evidence"]["consultation"]["assessment"], "May I change the checkout setup?");
+            let broken: String = db.query_row(
+                "SELECT json_extract(payload_json,'$.action') FROM runtime_events WHERE type='LOOP_BROKEN' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(broken, "runtime_pause");
+            // Resume restores the recovery with a fresh repair continuation.
+            let version = domain::pause_version_tx(db, "t")?;
+            domain::owner_pause_tx(db, "t", &owner, "resume", true, version)?;
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Recovering);
+            let owed = automatic::owed(db, "t")?.unwrap();
+            assert_eq!(owed.evidence["strategy"], "repair");
+            assert_eq!(owed.evidence["runtime_pause"], true);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A consultation that keeps ending without a decision is retried on a growing delay a
+/// bounded number of times; then the runtime pauses the task itself with its report
+/// instead of retrying forever or asking the owner.
+#[test]
+fn a_consultation_without_a_decision_is_bounded_then_the_runtime_pauses() {
+    let project = Project::new();
+    let store = project.open();
+    TaskMachine::new(&store).create("t", "Goal", "owner").unwrap();
+    let event = store
+        .write(|db| {
+            domain::stop_tx(db, "t", "project_unobservable_too_many_paths")?;
+            Ok(automatic::owed(db, "t")?.unwrap().event)
+        })
+        .unwrap();
+    for attempt in 1..=automatic::CONSULTATION_ATTEMPT_LIMIT {
+        store
+            .write(|db| {
+                db.execute(
+                    "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.not_before',0)
+                        WHERE type='AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED'",
+                    [],
+                )?;
+                assert!(matches!(
+                    automatic::admit_consultation_tx(db, "t", event)?,
+                    ConsultationAdmission::Run(_)
+                ));
+                automatic::finish_consultation_tx(
+                    db,
+                    "t",
+                    event,
+                    ConsultationDecision::Unavailable("consultation_no_decision"),
+                )?;
+                let state = domain::task_tx(db, "t")?.0;
+                if attempt < automatic::CONSULTATION_ATTEMPT_LIMIT {
+                    assert_eq!(state, TaskState::Recovering, "attempt {attempt} waits");
+                } else {
+                    assert_eq!(state, TaskState::Paused, "the last attempt pauses");
+                }
+                let open: i64 = db.query_row("SELECT count(*) FROM pending_questions", [], |r| r.get(0))?;
+                assert_eq!(open, 0);
+                Ok(())
+            })
+            .unwrap();
+    }
+    store
+        .read(|db| {
+            let report: serde_json::Value = serde_json::from_str(&db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE type='TASK_PAUSED_BY_RUNTIME'",
+                [],
+                |row| row.get::<_, String>(0),
+            )?)?;
+            assert_eq!(report["evidence"]["consultation"]["decision"], "unavailable");
+            assert_eq!(
+                report["evidence"]["consultation"]["attempts"],
+                automatic::CONSULTATION_ATTEMPT_LIMIT
+            );
             Ok(())
         })
         .unwrap();

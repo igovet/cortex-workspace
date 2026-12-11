@@ -35,49 +35,56 @@ async fn fixture_coordinator_asks_at_path_limit(runtime: &Runtime) {
     }).unwrap().await.unwrap().unwrap();
 }
 
-async fn wait_for_path_limit_question(runtime: &Runtime, phase: &str, ordinal: i64) -> Value {
+/// The runtime's own pause after the consultation found nothing more to try (no owner
+/// question): its report carries the factual driver-stop count.
+async fn wait_for_path_limit_pause(runtime: &Runtime, phase: &str, ordinal: i64) -> Value {
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             fixture_coordinator_asks_at_path_limit(runtime).await;
-            let question =
-                runtime
-                    .host
-                    .executor
-                    .read(move |db| {
-                        let (state, total): (String, i64) = db.query_row(
-                    "SELECT state,(SELECT count(*) FROM pending_questions) FROM runtime_tasks", [],
-                    |r| Ok((r.get(0)?,r.get(1)?)))?;
-                        if total != ordinal || state != "WAITING_USER" {
-                            return Ok(None);
-                        }
-                        let (id, text): (String, String) = db.query_row(
-                            "SELECT id,text FROM pending_questions WHERE status='open'",
-                            [],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )?;
-                        Ok(Some(json!({"id":id,"text":text})))
-                    })
-                    .unwrap()
-                    .await
-                    .unwrap()
-                    .unwrap();
-            if let Some(question) = question {
-                let text = question["text"].as_str().unwrap();
+            let report = runtime
+                .host
+                .executor
+                .read(move |db| {
+                    let (state, total, questions): (String, i64, i64) = db.query_row(
+                        "SELECT state,(SELECT count(*) FROM runtime_events WHERE type='TASK_PAUSED_BY_RUNTIME'),
+                            (SELECT count(*) FROM pending_questions) FROM runtime_tasks",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                    assert_eq!(questions, 0, "a process matter never opens an owner question");
+                    if total != ordinal || state != "PAUSED" {
+                        return Ok(None);
+                    }
+                    let (id, raw): (i64, String) = db.query_row(
+                        "SELECT id,payload_json FROM runtime_events WHERE type='TASK_PAUSED_BY_RUNTIME' ORDER BY id DESC LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    let mut report: Value = serde_json::from_str(&raw)?;
+                    report["id"] = json!(id);
+                    Ok(Some(report))
+                })
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(report) = report {
+                let text = report["evidence"]["stop_text"].as_str().unwrap();
                 assert!(
                     text.contains(&format!("Confirmed driver stops: {ordinal}."))
                         || text.contains(&format!("Подтверждённых остановок драйвера: {ordinal}.")),
                     "{text}"
                 );
-                return question;
+                return report;
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })
     .await;
     match result {
-        Ok(question) => question,
+        Ok(report) => report,
         Err(_) => panic!(
-            "{phase} question {ordinal}: phase={}, latest event={}",
+            "{phase} pause {ordinal}: phase={}, latest event={}",
             sql(runtime, "SELECT state FROM runtime_tasks").await,
             sql(
                 runtime,
@@ -88,31 +95,20 @@ async fn wait_for_path_limit_question(runtime: &Runtime, phase: &str, ordinal: i
     }
 }
 
-async fn retry_path_limit(runtime: &Arc<Runtime>, execution: &str, question: &Value) {
-    let list = runtime
-        .decisions(
-            "project".into(),
-            json!({"operation":"decisions.list","target":execution}),
-        )
-        .await
-        .unwrap();
-    let item = list["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["questionId"] == question["id"])
-        .unwrap();
-    let retry = &item["options"][0];
-    assert!(
-        retry["label"].as_str().unwrap().contains("re-check")
-            || retry["label"].as_str().unwrap().contains("перепроверить"),
-        "{item}"
-    );
-    let request = json!({"protocol":{"major":1,"minor":8},"requestId":format!("retry-{}",question["id"].as_str().unwrap()),"projectId":"project","actorId":actor(),"operation":"decisions.answer","target":item["decisionId"],"expectedVersion":item["version"],"ownerEpoch":item["ownerEpoch"],"payload":{"executionId":execution,"acpSessionId":item["acpSessionId"],"batchId":null,"answers":[{"decisionId":item["decisionId"],"questionId":item["questionId"],"expectedVersion":item["version"],"optionId":retry["optionId"],"text":null}]}});
-    runtime
-        .answer_command("project".into(), request)
-        .await
-        .unwrap();
+/// The owner's Resume of the runtime's pause re-checks the stopped phase once. The
+/// fixture has no qualified route for the Workspace control, so the core Resume is
+/// applied directly and the runtime follows the owed continuation.
+async fn retry_path_limit(runtime: &Arc<Runtime>, _execution: &str, report: &Value) {
+    let key = format!("resume-{}", report["id"]);
+    runtime.host.executor.write(move |db| {
+        let task: String = db.query_row("SELECT task_id FROM runtime_tasks", [], |r| r.get(0))?;
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task],
+            |r| Ok(OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? }))?;
+        let version = lifecycle::domain::pause_version_tx(db, &task)?;
+        lifecycle::domain::owner_pause_tx(db, &task, &owner, &key, true, version)?;
+        Ok(())
+    }).unwrap().await.unwrap().unwrap();
+    runtime.continue_owed_tasks().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -142,9 +138,9 @@ async fn path_limit_owner_retry_rechecks_the_stopped_native_phase() {
                 |r| Ok(OwnerEpoch{owner:r.get(0)?,epoch:r.get(1)?}))?)
         }).unwrap().await.unwrap().unwrap();
         runtime.resume_task(task.clone(), owner).await.unwrap();
-        let first = wait_for_path_limit_question(&runtime, phase, 1).await;
+        let first = wait_for_path_limit_pause(&runtime, phase, 1).await;
         retry_path_limit(&runtime, &execution, &first).await;
-        let second = wait_for_path_limit_question(&runtime, phase, 2).await;
+        let second = wait_for_path_limit_pause(&runtime, phase, 2).await;
         assert_ne!(first["id"], second["id"]);
         assert_eq!(sql(&runtime,"SELECT count(*) FROM runtime_events WHERE type='NATIVE_DRIVER_STOPPED' AND json_extract(payload_json,'$.reason')='project_unobservable_too_many_paths'").await,"2");
         assert_eq!(

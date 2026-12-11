@@ -2692,7 +2692,7 @@ fn dependency_coordinator_restart_reconciles_exact_attempt_before_repair() {
                     )?;
                     // Two turns ended without a decision on this snapshot: the
                     // runtime starts no third identical turn. Its one replan of this
-                    // node was already used, so it asks the owner.
+                    // node was already used, so the runtime pauses the task with its report.
                     assert!(
                         dependency::pending(db, "t")?.is_none(),
                         "no third identical coordinator turn"
@@ -2704,6 +2704,10 @@ fn dependency_coordinator_restart_reconciles_exact_attempt_before_repair() {
                         json!({"reason":dependency::REPLAN_REASON,"dependency":{"node":"consumer"}}),
                     )?;
                     assert!(dependency::no_progress_tx(db, "t")?);
+                    assert_eq!(cortex_core::lifecycle::domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
+                    // The owner's message resumes the paused task (the resume path itself
+                    // is covered in stall_dead_ends); here only the restored state matters.
+                    db.execute("UPDATE runtime_tasks SET state='EXECUTING' WHERE task_id='t'", [])?;
                 }
                 event_tx(db, "t", "USER_STEERING", json!({}))?;
                 dependency::unresolved_turn(db, "t", "restart-wait", &snapshot, delivered)?;

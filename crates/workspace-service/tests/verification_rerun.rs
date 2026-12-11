@@ -352,11 +352,11 @@ fn coordinator_asks_owner(s: &Store) {
     .unwrap();
 }
 
-/// Past the 10-minute recheck the runtime stops waiting and asks the owner one
-/// question (no model call) naming the command and the reason; nothing is recorded
-/// as failed or passed.
+/// Past the 10-minute recheck the runtime stops waiting; after the bounded technical
+/// consultation it pauses the task itself with a report naming the command and the
+/// reason (no owner question); nothing is recorded as failed or passed.
 #[tokio::test]
-async fn after_the_ten_minute_recheck_the_owner_is_asked_once() {
+async fn after_the_ten_minute_recheck_the_runtime_pauses_with_a_report() {
     let p = Project::new("asked");
     let (h, o, s) = verifying(&p, "missing").await;
     h.advance("t".into(), o.clone()).await.unwrap();
@@ -374,21 +374,20 @@ async fn after_the_ten_minute_recheck_the_owner_is_asked_once() {
         assert_eq!(step["state"], "RECOVERING", "{step}");
         assert_eq!(count(&s, "USER_QUESTION_REQUESTED"), 0);
         coordinator_asks_owner(&s);
-        let step = h.advance("t".into(), o.clone()).await.unwrap();
-        assert_eq!(step["state"], "WAITING_USER", "{step}");
-        assert_eq!(state(&s), "WAITING_USER");
-        assert_eq!(count(&s, "USER_QUESTION_REQUESTED"), 1);
+        // A process matter: the runtime pauses the task itself with its report.
+        assert_eq!(state(&s), "PAUSED");
+        assert_eq!(count(&s, "USER_QUESTION_REQUESTED"), 0);
         assert_eq!(count(&s, "VERIFICATION_FAILED"), 0);
         assert_eq!(count(&s, "VERIFICATION_PASSED"), 0);
-        let question = latest(&s, "USER_QUESTION_REQUESTED");
-        let text = question["question"].as_str().unwrap();
+        let report = latest(&s, "TASK_PAUSED_BY_RUNTIME");
+        let text = report["evidence"]["consultation"]["assessment"].as_str().unwrap();
         assert!(text.contains("`/bin/sh check.sh missing`"), "{text}");
         assert!(text.contains("the program is not found there"), "{text}");
-        // Waiting for the owner runs nothing more.
+        // A paused task runs nothing more.
         let started = count(&s, "NATIVE_COMMAND_STARTED");
         let _ = h.advance("t".into(), o.clone()).await;
         assert_eq!(count(&s, "NATIVE_COMMAND_STARTED"), started);
-        assert_eq!(count(&s, "USER_QUESTION_REQUESTED"), 1);
+        assert_eq!(count(&s, "USER_QUESTION_REQUESTED"), 0);
     }
     close(h).await;
 }

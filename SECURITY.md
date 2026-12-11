@@ -1087,10 +1087,12 @@ recover capacity. Cancellation travels through an independent writer, process
 exit observation does not depend on free event slots, and transport closure has
 a reserved terminal slot. This does not make events durable across process loss.
 After the sixth series of identical interruptions to a running coordinator
-without progress, the runtime records a durable owner question rather than
-another timed retry. It reports the safe recorded reason, not engine output.
-An answer authorizes continuation, not replay of uncertain effects or a waiver
-of verification or process-settlement checks.
+without progress, the runtime runs its bounded technical recovery consultation
+and then pauses the task itself with a durable report (`TASK_PAUSED_BY_RUNTIME`)
+rather than another timed retry or an owner question. It reports the safe
+recorded reason, not engine output. The owner's Resume or message authorizes
+continuation, not replay of uncertain effects or a waiver of verification or
+process-settlement checks.
 Installed desktop qualification remains a separate exact-archive gate.
 
 Native worker guidance binds one live assignment/attempt, persists before queuing,

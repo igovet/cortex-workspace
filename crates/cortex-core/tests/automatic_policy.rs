@@ -474,38 +474,32 @@ fn the_strategy_ladder_continues_without_a_cap_and_consults_on_its_rung() {
                 "continuation {n}"
             );
         }
-        // Every rung was used for this same stop: one runtime question, no model call.
-        let question = s
-            .write(|db| {
-                assert_eq!(
-                    domain::stop_tx(db, &task, "worker_failed")?,
-                    TaskState::Recovering
-                );
-                assert_eq!(
-                    support::coordinator_asks_for_recovery(db, &task)?,
-                    TaskState::WaitingUser
-                );
-                assert!(automatic::owed(db, &task)?.is_none());
-                Ok(db.query_row(
-                    "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
-                    [&task],
-                    |r| r.get::<_, String>(0),
-                )?)
-            })
-            .unwrap();
-        assert_eq!(event_count(&s, &task, "LOOP_BROKEN"), 1);
-        assert_eq!(support::count(&s, "pending_questions"), 1);
+        // Every rung was used for this same stop: the runtime pauses the task itself
+        // with its report; no owner question.
         s.write(|db| {
-            assert!(lifecycle::waits::answer_tx(
-                db,
-                &task,
-                &question,
-                "Retry now: start a new round of every strategy",
-                "text",
-                None
-            )?);
+            assert_eq!(
+                domain::stop_tx(db, &task, "worker_failed")?,
+                TaskState::Recovering
+            );
+            assert_eq!(
+                support::coordinator_asks_for_recovery(db, &task)?,
+                TaskState::Paused
+            );
+            assert!(automatic::owed(db, &task)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(event_count(&s, &task, "LOOP_BROKEN"), 1);
+        assert_eq!(event_count(&s, &task, "TASK_PAUSED_BY_RUNTIME"), 1);
+        assert_eq!(support::count(&s, "pending_questions"), 0);
+        s.write(|db| {
+            let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task], |r| {
+                Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
+            })?;
+            let version = domain::pause_version_tx(db, &task)?;
+            domain::owner_pause_tx(db, &task, &owner, "resume", true, version)?;
             let owed = automatic::owed(db, &task)?.unwrap();
-            assert_eq!(owed.evidence["owner_choice"], "retry_now");
+            assert_eq!(owed.evidence["strategy"], "repair");
             automatic::resume_tx(db, &task, owed.event)?.unwrap();
             plan::accept_tx(
                 db,
@@ -514,11 +508,11 @@ fn the_strategy_ladder_continues_without_a_cap_and_consults_on_its_rung() {
                 "plan-5",
                 &support::with_goal(&test_plan()),
             )?;
-            // The resumed attempt was the new round's `repair`: the next stop escalates.
+            // The owner's Resume started a new round: the next stop repairs first.
             domain::stop_tx(db, &task, "worker_failed")?;
             assert_eq!(
                 automatic::owed(db, &task)?.unwrap().evidence["strategy"],
-                "escalate_route"
+                "repair"
             );
             Ok(())
         })
@@ -537,11 +531,11 @@ fn the_strategy_ladder_continues_without_a_cap_and_consults_on_its_rung() {
     );
 }
 
-/// The owner's answer to the loop question settles that question for good, even while
-/// a worker of the task is still live: the resume waits (no refusal that loses the
-/// answer, no second question), and applies the same answer once the worker settled.
+/// The owner's Resume of a runtime pause continues even while a worker of the task is
+/// still live: the resume waits (no refusal that loses the continuation, no question),
+/// and continues once the worker settled.
 #[test]
-fn an_answered_loop_question_survives_live_workers_and_is_never_asked_again() {
+fn a_resumed_runtime_pause_waits_for_live_workers_and_never_asks() {
     let (_p, s, task, _) = start(true);
     for _ in 0..4 {
         s.write(|db| {
@@ -559,73 +553,49 @@ fn an_answered_loop_question_survives_live_workers_and_is_never_asked_again() {
         })
         .unwrap();
     }
-    let question = s
-        .write(|db| {
-            domain::stop_tx(db, &task, "worker_failed")?;
-            support::coordinator_asks_for_recovery(db, &task)?;
-            Ok(db.query_row(
-                "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
-                [&task],
-                |r| r.get::<_, String>(0),
-            )?)
-        })
-        .unwrap();
-    let asked = support::count(&s, "pending_questions");
     s.write(|db| {
-        assert!(lifecycle::waits::answer_tx(
-            db, &task, &question, "Retry now: start a new round of every strategy", "text", None
-        )?);
+        domain::stop_tx(db, &task, "worker_failed")?;
+        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::Paused);
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task], |r| {
+            Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
+        })?;
+        let version = domain::pause_version_tx(db, &task)?;
+        domain::owner_pause_tx(db, &task, &owner, "resume", true, version)?;
         // A worker of the task is still live.
         db.execute("INSERT INTO capacity_reservations VALUES ('r','c',?,NULL,'a','worker','reserved','0','0',NULL)", [&task])?;
         Ok(())
     })
     .unwrap();
     let owed = s.read(|db| automatic::owed(db, &task)).unwrap().unwrap();
-    // Deferred, not refused for good and not dropped: the answer stays applicable.
     let refused = s.write(|db| automatic::resume_tx(db, &task, owed.event));
     assert_eq!(
         refused.unwrap_err().code(),
         "lost_worker_termination_unconfirmed"
     );
-    s.read(|db| {
-        assert!(automatic::held(db, &task)?);
-        let open: i64 = db.query_row(
-            "SELECT count(*) FROM pending_questions WHERE task_id=? AND status='open'",
-            [&task],
-            |r| r.get(0),
-        )?;
-        assert_eq!(
-            open, 0,
-            "the answered question is never listed as open again"
-        );
-        Ok(())
-    })
-    .unwrap();
     s.write(|db| {
+        assert!(automatic::held(db, &task)?);
         db.execute(
             "UPDATE capacity_reservations SET state='released' WHERE task_id=?",
             [&task],
         )?;
         let again = automatic::owed(db, &task)?.unwrap();
         assert_eq!(again.event, owed.event);
-        assert_eq!(again.evidence["owner_choice"], "retry_now");
         automatic::resume_tx(db, &task, owed.event)?.unwrap();
         assert!(automatic::owed(db, &task)?.is_none());
         Ok(())
     })
     .unwrap();
-    // No new question under another id for the unchanged input.
-    assert_eq!(support::count(&s, "pending_questions"), asked);
+    assert_eq!(support::count(&s, "pending_questions"), 0);
 }
 
 /// A degenerate model turn never runs on the same model again: its continuation is at
 /// least an escalated rung and moves the coordinator to another model.
 /// A coordinator that keeps ending turns without a plan, a result or a question has
 /// already burned its turns on every rung: the first sighting runs the senior consultation, the second moves
-/// the coordinator to another model (`reassign`), and the third is the owner's question
-/// (`LOOP_BROKEN` action `ask_owner`), never the two further rungs of the full ladder.
+/// the coordinator to another model (`reassign`), and the third is the runtime's own
+/// pause (`LOOP_BROKEN` action `runtime_pause`), never the two further rungs of the full ladder.
 #[test]
-fn a_silent_coordinator_is_consulted_first_then_reassigned_and_only_then_the_owner_is_asked() {
+fn a_silent_coordinator_is_consulted_first_then_reassigned_and_only_then_paused() {
     let (_p, s, task, _) = start(true);
     for (n, strategy) in [(1i64, "consult"), (2, "reassign")] {
         s.write(|db| {
@@ -652,24 +622,25 @@ fn a_silent_coordinator_is_consulted_first_then_reassigned_and_only_then_the_own
         );
         assert_eq!(
             support::coordinator_asks_for_recovery(db, &task)?,
-            TaskState::WaitingUser
+            TaskState::Paused
         );
         assert!(automatic::owed(db, &task)?.is_none());
         Ok(())
     })
     .unwrap();
     assert_eq!(event_count(&s, &task, "LOOP_BROKEN"), 1);
-    assert_eq!(support::count(&s, "pending_questions"), 1);
-    let question: String = s
+    assert_eq!(support::count(&s, "pending_questions"), 0);
+    let report: Value = s
         .read(|db| {
-            Ok(db.query_row(
-                "SELECT text FROM pending_questions WHERE task_id=? AND status='open'",
+            Ok(serde_json::from_str(&db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id=? AND type='TASK_PAUSED_BY_RUNTIME'",
                 [&task],
-                |row| row.get(0),
-            )?)
+                |row| row.get::<_, String>(0),
+            )?)?)
         })
         .unwrap();
-    assert!(question.contains("these strategies: senior consultation, reassignment."));
+    let message = report["message"].as_str().unwrap();
+    assert!(message.contains("senior consultation; reassignment"), "{message}");
 }
 
 #[test]

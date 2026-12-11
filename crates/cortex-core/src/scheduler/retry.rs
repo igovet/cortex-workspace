@@ -114,8 +114,10 @@ pub fn restart_retries_without_progress(
             "SELECT json_extract(payload_json,'$.node') FROM runtime_events
              WHERE task_id=?1 AND type='ASSIGNMENT_RETRIED'
                AND json_extract(payload_json,'$.failure_class')='runtime_restart'
-               AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
-                   AND type IN ('TASK_PROGRESS','TASK_REOPENED','OWNER_RETRY_REQUESTED')),0)",
+               AND id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=?1
+                   AND (e.type IN ('TASK_PROGRESS','TASK_REOPENED','OWNER_RETRY_REQUESTED')
+                     OR (e.type='OWNER_TASK_RESUMED'
+                         AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))),0)",
         )?
         .query_map([task], |r| r.get::<_, Option<String>>(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -142,22 +144,34 @@ fn infrastructure_failure_words(class: &str, ru: bool) -> &'static str {
     }
 }
 
-/// Ask the owner once per open failure whether to keep waiting: a persistent
-/// infrastructure failure of a worker node (budget spent) is otherwise retried on a
-/// growing delay forever while the task looks busy. The question is the runtime's own
-/// (fixed options, no model call) and is raised again only after the previous one was
-/// answered and the node failed again. The task keeps its state: independent nodes
-/// run on. Returns whether a question was opened.
-fn ask_owner_infrastructure_tx(
+/// Growing waits (5, 10, 20 minutes) a node lineage takes after its infrastructure
+/// retry budget is spent, before the runtime pauses the task itself.
+pub const INFRASTRUCTURE_WAITS_BEFORE_PAUSE: usize = 3;
+/// Waits after [`RESTART_RETRY_CAP`] restarts without progress before the pause.
+pub const RESTART_WAITS_BEFORE_PAUSE: usize = 2;
+/// The runtime's record that a node whose infrastructure budget is spent keeps
+/// retrying on a growing delay: never an owner question.
+pub const INFRASTRUCTURE_WAIT_DECIDED: &str = "INFRASTRUCTURE_WAIT_DECIDED_BY_RUNTIME";
+
+/// The runtime's decision for a node whose infrastructure budget is spent (`over` is
+/// the number of losses past the budget, 0 for the first). Waiting for engine capacity
+/// keeps waiting (`CAPACITY_WAIT_DECIDED_BY_RUNTIME`); any other class retries on the
+/// growing delay, recorded once per series (`INFRASTRUCTURE_WAIT_DECIDED_BY_RUNTIME`),
+/// and once `limit` such waits were used the task is paused by the runtime with a
+/// report (returned for the caller to apply after its retry is recorded). The owner is
+/// never asked.
+fn infrastructure_decision_tx(
     db: &Transaction<'_>,
     task: &str,
     node: &str,
     class: &str,
     count: usize,
-) -> CoreResult<bool> {
+    over: usize,
+    limit: usize,
+) -> CoreResult<Option<crate::lifecycle::runtime_pause::Report>> {
     let (state, revision) = domain::task_tx(db, task)?;
     if state.terminal() || matches!(state, TaskState::Paused) {
-        return Ok(false);
+        return Ok(None);
     }
     let key = loop_key("worker_infrastructure", node, class);
     if class == "capacity_unavailable" {
@@ -180,62 +194,45 @@ fn ask_owner_infrastructure_tx(
                     "decision":"keep_waiting","reason":"capacity_wait_is_a_process_matter"}),
             )?;
         }
-        return Ok(false);
+        return Ok(None);
     }
-    let prefix = format!("{INFRASTRUCTURE_QUESTION_PREFIX}{key}:");
-    let (open, asked): (bool, i64) = db.query_row(
-        "SELECT coalesce(max(status='open'),0),count(*) FROM pending_questions
-         WHERE task_id=? AND substr(dedup_key,1,length(?))=?",
-        (task, &prefix, &prefix),
-        |r| Ok((r.get::<_, i64>(0)? == 1, r.get(1)?)),
-    )?;
-    if open {
-        return Ok(false);
+    if over < limit {
+        if over == 0 {
+            event_tx(
+                db,
+                task,
+                INFRASTRUCTURE_WAIT_DECIDED,
+                json!({"key":key,"node":node_base(node),"class":class,"count":count,
+                    "revision":revision,"decided_by":"runtime","decision":"retry_on_growing_delay",
+                    "waits_before_pause":limit}),
+            )?;
+        }
+        return Ok(None);
     }
     let ru = domain::task_language_tx(db, task)? == "ru";
-    let name = crate::lifecycle::automatic::task_name(db, task)?;
-    let what = infrastructure_failure_words(class, ru);
-    let (text, labels): (String, [&str; 3]) = if ru {
-        (
-            format!("Задача «{name}»: работа «{}» не продвигается: {what}. Автоматические повторы идут с растущей паузой. Как продолжить?", node_base(node)),
-            ["Retry now", "Pause the task", "Close as is"],
-        )
+    let waits: Vec<String> = (0..limit)
+        .map(|n| format!("{}", (infrastructure_wait(n) / 60.0).round() as i64))
+        .collect();
+    let tried = if ru {
+        vec![
+            format!("{} автоматических повторов", count - over - 1),
+            format!("повторы после пауз {} минут", waits.join(", ")),
+        ]
     } else {
-        (
-            format!("Task \"{name}\": the work \"{}\" is not progressing: {what}. Automatic retries continue on a growing delay. How should it continue?", node_base(node)),
-            ["Retry now", "Pause the task", "Close as is"],
-        )
+        vec![
+            format!("{} automatic retries", count - over - 1),
+            format!("retries after waits of {} minutes", waits.join(", ")),
+        ]
     };
-    let options = json!([
-        {"label":labels[0],"recommended":true},
-        {"label":labels[1],"after":"pause"},
-        {"label":labels[2],"action":"close_as_is"}
-    ]);
-    let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
-    db.execute(
-        "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
-         VALUES (?,?,?,?,?,'open',?)",
-        (
-            &question,
-            task,
-            format!("{prefix}{}", asked + 1),
-            &text,
-            options.to_string(),
-            crate::now(),
-        ),
-    )?;
-    event_tx(
-        db,
-        task,
-        "USER_QUESTION_REQUESTED",
-        json!({"question_id":question,"question":text,"options":labels,
-            "option_ids":INFRASTRUCTURE_QUESTION_OPTIONS,"recommended":1,
-            "resume_state":state.as_str(),"revision":revision,"blocker":"worker_infrastructure",
-            "asked_by":"runtime","owner_action":"close_as_is",
-            "option_details":[{"label":labels[2],"action":"close_as_is"}],
-            "runtime_infra":{"key":key,"node":node_base(node),"class":class,"count":count,"attempt":asked+1}}),
-    )?;
-    Ok(true)
+    Ok(Some(crate::lifecycle::runtime_pause::Report {
+        situation: "worker_infrastructure".into(),
+        reason: class.into(),
+        node: node_base(node).into(),
+        tried,
+        blocked: infrastructure_failure_words(class, ru).into(),
+        evidence: json!({"key":key,"class":class,"count":count,"revision":revision,
+            "waits_after_budget":over}),
+    }))
 }
 
 /// The owner's answer to the infrastructure question (called by the generic answer
@@ -314,7 +311,9 @@ pub fn lineage_infrastructure_retries(
             "SELECT json_extract(payload_json,'$.node'),coalesce(json_extract(payload_json,'$.failure_class'),'')
              FROM runtime_events WHERE task_id=?1 AND type='ASSIGNMENT_RETRIED'
              AND json_extract(payload_json,'$.failed_at') IS NOT NULL
-             AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1 AND type='TASK_REOPENED'),0)",
+             AND id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=?1
+                 AND (e.type='TASK_REOPENED' OR (e.type='OWNER_TASK_RESUMED'
+                      AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))),0)",
         )?
         .query_map([task], |r| {
             Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
@@ -607,15 +606,23 @@ pub fn retry_lost_tx(
     if failure["ending"].is_object() {
         retry["ending"] = failure["ending"].clone();
     }
+    // A bounded infrastructure wait that is used up: the task is paused with the
+    // runtime's report once this retry is recorded.
+    let mut pause: Option<crate::lifecycle::runtime_pause::Report> = None;
     if continuing {
         retry["owner_wait_continuation"] = json!(true);
     } else if auth {
         retry["auth_retry"] = json!(true);
     } else if route {
-        let routed = retries
-            .iter()
-            .filter(|r| r["route_failure"] == true)
-            .count();
+        // Route failures since the owner last resumed a runtime pause of this task.
+        let since = crate::lifecycle::runtime_pause::last_resume(db, task)?;
+        let routed: usize = db.query_row(
+            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='ASSIGNMENT_RETRIED'
+             AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=?
+             AND json_extract(payload_json,'$.route_failure')=1 AND id>?",
+            (task, &node, revision, since),
+            |r| r.get::<_, i64>(0),
+        )? as usize;
         if auth {
             return refuse("engine_authentication_required");
         }
@@ -629,7 +636,15 @@ pub fn retry_lost_tx(
             if routed == INFRASTRUCTURE_RETRY_CAP {
                 loop_broken_tx(db, task, &node, class, routed + 1, delay)?;
             }
-            ask_owner_infrastructure_tx(db, task, &node, class, routed + 1)?;
+            pause = infrastructure_decision_tx(
+                db,
+                task,
+                &node,
+                class,
+                routed + 1,
+                routed - INFRASTRUCTURE_RETRY_CAP,
+                INFRASTRUCTURE_WAITS_BEFORE_PAUSE,
+            )?;
         }
     } else if infrastructure && interruption(class) {
         // The owner paused or the runtime restarted: not a failure of the node.
@@ -638,8 +653,8 @@ pub fn retry_lost_tx(
         retry["infrastructure_retry"] = json!(0);
         if class == "runtime_restart" {
             // Counted and capped (never toward the lineage budget): the restarts
-            // since the task last progressed. Past the cap the node waits and the
-            // owner decides.
+            // since the task last progressed. Past the cap the node waits on a growing
+            // delay, and a bounded series of those waits pauses the task.
             let restarts = restart_retries_without_progress(db, task, &node)?;
             retry["restart_retry"] = json!(restarts + 1);
             if restarts >= RESTART_RETRY_CAP {
@@ -649,7 +664,15 @@ pub fn retry_lost_tx(
                 if restarts == RESTART_RETRY_CAP {
                     loop_broken_tx(db, task, &node, class, restarts + 1, delay)?;
                 }
-                ask_owner_infrastructure_tx(db, task, &node, class, restarts + 1)?;
+                pause = infrastructure_decision_tx(
+                    db,
+                    task,
+                    &node,
+                    class,
+                    restarts + 1,
+                    restarts - RESTART_RETRY_CAP,
+                    RESTART_WAITS_BEFORE_PAUSE,
+                )?;
             }
         }
     } else if infrastructure {
@@ -674,7 +697,15 @@ pub fn retry_lost_tx(
             if lineage == INFRASTRUCTURE_RETRY_CAP {
                 loop_broken_tx(db, task, &node, class, lineage + 1, delay)?;
             }
-            ask_owner_infrastructure_tx(db, task, &node, class, lineage + 1)?;
+            pause = infrastructure_decision_tx(
+                db,
+                task,
+                &node,
+                class,
+                lineage + 1,
+                lineage - INFRASTRUCTURE_RETRY_CAP,
+                INFRASTRUCTURE_WAITS_BEFORE_PAUSE,
+            )?;
         } else {
             // A streak that kept failing for a whole window waits the longest
             // ordinary delay; it is never turned into the model's failure.
@@ -776,6 +807,9 @@ pub fn retry_lost_tx(
         return refuse("lost_worker_result_changed");
     }
     event_tx(db, task, "ASSIGNMENT_RETRIED", retry)?;
+    if let Some(report) = pause {
+        crate::lifecycle::runtime_pause::pause_tx(db, task, report)?;
+    }
     Ok(())
 }
 /// The delay of the `n`-th (0-based) loss after a lineage's infrastructure budget
@@ -1013,11 +1047,13 @@ fn stall_words(class: &str, ru: bool) -> &'static str {
     }
 }
 
-/// The runtime's own owner question for a task that made no progress and has no next
-/// action (`class` names why: `dependency_no_progress` or `stall`). Fixed options, no
-/// model call; asked once per open stall (the next only after this one was answered
-/// and the stall recurred). The task keeps its state. Returns whether it was opened.
-pub fn ask_owner_stall_tx(
+/// A task that made no progress and has no next action after the runtime's bounded
+/// strategies (`class` names why: `dependency_no_progress` after the step's replan,
+/// [`NO_PLAN_CLASS`] after the ladder's consultation, `stall` after the idle task's
+/// technical stop) is paused by the runtime itself with a report
+/// ([`crate::lifecycle::runtime_pause`]); the owner is never asked. Returns whether the
+/// task was paused now.
+pub fn stall_pause_tx(
     db: &Transaction<'_>,
     task: &str,
     node: &str,
@@ -1027,80 +1063,45 @@ pub fn ask_owner_stall_tx(
     if state.terminal() || matches!(state, TaskState::Paused) {
         return Ok(false);
     }
-    let key = loop_key("stall_question", node, class);
-    let prefix = format!("{INFRASTRUCTURE_QUESTION_PREFIX}{key}:");
-    let (open, asked): (bool, i64) = db.query_row(
-        "SELECT coalesce(max(status='open'),0),count(*) FROM pending_questions
-         WHERE task_id=? AND substr(dedup_key,1,length(?))=?",
-        (task, &prefix, &prefix),
-        |r| Ok((r.get::<_, i64>(0)? == 1, r.get(1)?)),
-    )?;
-    if open {
-        return Ok(false);
-    }
     let ru = domain::task_language_tx(db, task)? == "ru";
-    let name = crate::lifecycle::automatic::task_name(db, task)?;
-    let what = stall_words(class, ru);
-    let subject = if node.is_empty() { String::new() } else { format!(" \"{}\"", node_base(node)) };
-    let three = class == NO_PLAN_CLASS;
-    let (text, labels): (String, Vec<&str>) = if ru {
-        (
-            format!("Задача «{name}»: работа{subject} не продвигается: {what}. Как продолжить?"),
-            if three {
-                vec!["Retry now", "Pause the task", "Close as is"]
-            } else {
-                vec!["Retry now (allow it to try again)", "Replan the step", "Pause the task", "Close as is"]
-            },
-        )
-    } else {
-        (
-            format!("Task \"{name}\": the work{subject} is not progressing: {what}. How should it continue?"),
-            if three {
-                vec!["Retry now", "Pause the task", "Close as is"]
-            } else {
-                vec!["Retry now (allow it to try again)", "Replan the step", "Pause the task", "Close as is"]
-            },
-        )
+    let tried: Vec<String> = match (class, ru) {
+        ("dependency_no_progress", false) => vec![
+            "two coordinator decision turns on the same dependency".into(),
+            "a replan of the step through its coordinator".into(),
+        ],
+        ("dependency_no_progress", true) => vec![
+            "два хода координатора с решением по той же зависимости".into(),
+            "перепланирование шага через координатора".into(),
+        ],
+        (NO_PLAN_CLASS, false) => vec![
+            "the strategy ladder up to the senior consultation".into(),
+            "a coordinator planning turn after the consultation".into(),
+        ],
+        (NO_PLAN_CLASS, true) => vec![
+            "лестница стратегий вплоть до консультации старшего специалиста".into(),
+            "ход планирования координатора после консультации".into(),
+        ],
+        (_, false) => vec![
+            "automatic recovery of the idle task".into(),
+            "a technical stop that handed the task to its coordinator".into(),
+        ],
+        (_, true) => vec![
+            "автоматическое восстановление простаивающей задачи".into(),
+            "техническая остановка с передачей задачи координатору".into(),
+        ],
     };
-    let (ids, close): (&[&str], usize) = if three {
-        (&INFRASTRUCTURE_QUESTION_OPTIONS, 2)
-    } else {
-        (&STALL_QUESTION_OPTIONS, 3)
-    };
-    let pause = labels.len() - 2;
-    let options = Value::Array(
-        labels
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                if i == 0 {
-                    json!({"label":label,"recommended":true})
-                } else if i == pause {
-                    json!({"label":label,"after":"pause"})
-                } else if i == labels.len() - 1 {
-                    json!({"label":label,"action":"close_as_is"})
-                } else {
-                    json!({"label":label})
-                }
-            })
-            .collect(),
-    );
-    let question = format!("pq_{}", uuid::Uuid::new_v4().simple());
-    db.execute(
-        "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
-         VALUES (?,?,?,?,?,'open',?)",
-        (&question, task, format!("{prefix}{}", asked + 1), &text, options.to_string(), crate::now()),
-    )?;
-    event_tx(
+    let paused = crate::lifecycle::runtime_pause::pause_tx(
         db,
         task,
-        "USER_QUESTION_REQUESTED",
-        json!({"question_id":question,"question":text,"options":labels,
-            "option_ids":ids,"recommended":1,
-            "resume_state":state.as_str(),"revision":revision,"blocker":"task_stalled",
-            "asked_by":"runtime","owner_action":"close_as_is",
-            "option_details":[{"label":labels[close],"action":"close_as_is"}],
-            "runtime_infra":{"key":key,"node":node_base(node),"class":class,"count":0,"attempt":asked+1}}),
+        crate::lifecycle::runtime_pause::Report {
+            situation: class.into(),
+            reason: class.into(),
+            node: node_base(node).into(),
+            tried,
+            blocked: stall_words(class, ru).into(),
+            evidence: json!({"class":class,"revision":revision,"state":state.as_str(),
+                "key":loop_key("stall_question", node, class)}),
+        },
     )?;
-    Ok(true)
+    Ok(paused.is_some())
 }

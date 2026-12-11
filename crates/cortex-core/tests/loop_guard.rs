@@ -125,7 +125,7 @@ fn undelivered_goal_replans_use_the_ladder_without_waiving_delivery() {
                 assert_eq!(owed.evidence["reason"], "goal_not_met");
                 automatic::resume_tx(db, &task, owed.event)?.expect("resume goal recovery");
             } else {
-                assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::WaitingUser);
+                assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::Paused);
                 assert!(automatic::owed(db, &task)?.is_none());
             }
             Ok(())
@@ -133,23 +133,11 @@ fn undelivered_goal_replans_use_the_ladder_without_waiving_delivery() {
     }
     assert_eq!(count(&store, &task, "RETURNED_TO_COORDINATOR"), 2);
     assert_eq!(count(&store, &task, "VERIFICATION_PASSED"), 0);
-    let question = latest(&store, &task, "USER_QUESTION_REQUESTED");
-    assert_eq!(
-        question["option_ids"],
-        json!(["retry_now", "other_approach", "retry_later"])
-    );
-    assert!(question["question"]
-        .as_str()
-        .unwrap()
-        .contains("The changes are delivered"));
-    let owed = answer(
-        &store,
-        &task,
-        question["question_id"].as_str().unwrap(),
-        "accept_unverified",
-    );
-    assert_eq!(owed.evidence["owner_choice"], "other_approach");
-    assert_eq!(latest(&store, &task, "LOOP_BROKEN")["action"], "ask_owner");
+    // Every strategy was used: the runtime pauses the task itself with its report.
+    assert_eq!(count(&store, &task, "USER_QUESTION_REQUESTED"), 0);
+    let report = latest(&store, &task, "TASK_PAUSED_BY_RUNTIME");
+    assert_eq!(report["reason"], "goal_not_met");
+    assert_eq!(latest(&store, &task, "LOOP_BROKEN")["action"], "runtime_pause");
 }
 
 /// The real failed-verification shape (cortex store, `VERIFICATION_FAILED`), with a
@@ -187,8 +175,9 @@ fn resume_and_plan(db: &Transaction<'_>, task: &str, n: i64) -> Value {
 }
 
 /// Walk the same verification failure over every rung (each cycle resumes and accepts
-/// a fresh plan), then stop once more: the loop question. Returns its id and text.
-fn exhaust(s: &Store, task: &str) -> (String, String) {
+/// a fresh plan), then stop once more: the consultation finds nothing more and the
+/// runtime pauses the task. Returns its report.
+fn exhaust(s: &Store, task: &str) -> Value {
     let mut strategies = Vec::new();
     for n in 1..=4 {
         s.write(|db| {
@@ -213,31 +202,37 @@ fn exhaust(s: &Store, task: &str) -> (String, String) {
         );
         assert_eq!(
             support::coordinator_asks_for_recovery(db, task)?,
-            TaskState::WaitingUser
+            TaskState::Paused
         );
-        // The task waits without any model call.
+        // The task waits without any model call and without an owner question.
         assert!(automatic::owed(db, task)?.is_none());
-        Ok(db.query_row(
-            "SELECT id,text FROM pending_questions WHERE task_id=? AND status='open'",
+        let open: i64 = db.query_row(
+            "SELECT count(*) FROM pending_questions WHERE task_id=? AND status='open'",
             [task],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )?)
+            |r| r.get(0),
+        )?;
+        assert_eq!(open, 0);
+        Ok(())
     })
-    .unwrap()
+    .unwrap();
+    latest(s, task, "TASK_PAUSED_BY_RUNTIME")
 }
 
-fn answer(s: &Store, task: &str, question: &str, text: &str) -> automatic::Owed {
+/// The owner's Resume of a runtime pause.
+fn resume_pause(s: &Store, task: &str) {
     s.write(|db| {
-        assert!(lifecycle::waits::answer_tx(
-            db, task, question, text, "text", None
-        )?);
-        Ok(automatic::owed(db, task)?.unwrap())
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [task], |r| {
+            Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
+        })?;
+        let version = domain::pause_version_tx(db, task)?;
+        domain::owner_pause_tx(db, task, &owner, &format!("resume-{version}"), true, version)?;
+        Ok(())
     })
-    .unwrap()
+    .unwrap();
 }
 
 #[test]
-fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
+fn the_same_stop_walks_every_rung_once_then_the_runtime_pauses_with_a_report() {
     let (_p, s, task) = start();
     // The owner works in Russian.
     s.write(|db| {
@@ -250,67 +245,35 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
         Ok(())
     })
     .unwrap();
-    let (question, text) = exhaust(&s, &task);
-    let opening = latest(&s, &task, "USER_QUESTION_REQUESTED");
-    let text = opening["description"].as_str().unwrap_or(&text);
-    assert!(text.starts_with("Задача «Implement the change»"), "{text}");
+    let report = exhaust(&s, &task);
+    let text = report["message"].as_str().unwrap();
+    assert!(text.contains("Cortex сам приостановил задачу «Implement the change»"), "{text}");
     assert!(text.contains("проверка результата не прошла"), "{text}");
-    assert!(text.contains("scripts/cortex-xtask.sh"), "{text}");
-    // This is the ordinal of the owner question for this loop, not the
-    // number of failed checks or recovery strategies.
-    assert!(text.contains("Вопрос №1."), "{text}");
-    assert_eq!(text.matches('?').count(), 1);
-    let asked = latest(&s, &task, "USER_QUESTION_REQUESTED");
-    assert_eq!(
-        asked["option_ids"],
-        json!([
-            "retry_now",
-            "other_approach",
-            "accept_unverified",
-            "retry_later"
-        ])
-    );
-    assert_eq!(
-        asked["options"],
-        json!([
-            "Retry now: start a new round of every strategy",
-            "Another approach: describe in your answer what to do differently",
-            "Accept unverified: record this as not verified and finish the task",
-            "Retry later: try again automatically in 30 minutes",
-        ])
-    );
-    assert!(asked["runtime_stop"].is_null());
+    assert!(text.contains("более сильная модель"), "{text}");
+    assert!(report["evidence"]["stop_text"].as_str().unwrap().contains("scripts/cortex-xtask.sh"));
+    assert_eq!(report["situation"], "loop_exhausted");
     let broken = latest(&s, &task, "LOOP_BROKEN");
-    assert_eq!(broken["action"], "ask_owner");
+    assert_eq!(broken["action"], "runtime_pause");
     assert_eq!(broken["count"], 5);
     assert_eq!(
         broken["rungs_used"],
         json!(["repair", "escalate_route", "consult", "reassign"])
     );
-    assert_eq!(count(&s, &task, "AUTOMATIC_PAUSED"), 0);
-    // Retry now: a new round; after it is used up the question names attempt 2.
-    let owed = answer(
-        &s,
-        &task,
-        &question,
-        "Retry now: start a new round of every strategy",
-    );
-    assert_eq!(owed.evidence["owner_choice"], "retry_now");
-    assert!(owed.waiting.is_empty());
+    assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 0);
+    let paused = latest(&s, &task, "OWNER_TASK_PAUSED");
+    assert_eq!(paused["initiator"], "runtime");
+    // Resume: a fresh repair continuation, then a new round of every rung, and a
+    // second pause once that round is used up too.
+    resume_pause(&s, &task);
     s.write(|db| {
-        automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        plan::accept_tx(
-            db,
-            &task,
-            "coordinator",
-            "after-answer",
-            &support::with_goal(&test_plan()),
-        )?;
+        let evidence = resume_and_plan(db, &task, 9);
+        assert_eq!(evidence["strategy"], "repair");
+        assert_eq!(evidence["runtime_pause"], true);
         Ok(())
     })
     .unwrap();
     let mut strategies = Vec::new();
-    for n in 10..13 {
+    for n in 10..14 {
         s.write(|db| {
             verification_failed(db, &task, n);
             domain::stop_tx(db, &task, "verification_failed")?;
@@ -319,120 +282,54 @@ fn the_same_stop_walks_every_rung_once_then_the_runtime_asks_the_owner_once() {
         })
         .unwrap();
     }
-    assert_eq!(strategies, ["escalate_route", "consult", "reassign"]);
-    let (second, text) = s
-        .write(|db| {
-            verification_failed(db, &task, 13);
-            assert_eq!(
-                domain::stop_tx(db, &task, "verification_failed")?,
-                TaskState::Recovering
-            );
-            assert_eq!(
-                support::coordinator_asks_for_recovery(db, &task)?,
-                TaskState::WaitingUser
-            );
-            Ok(db.query_row(
-                "SELECT id,text FROM pending_questions WHERE task_id=? AND status='open'",
-                [&task],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )?)
+    assert_eq!(strategies, ["repair", "escalate_route", "consult", "reassign"]);
+    s.write(|db| {
+        verification_failed(db, &task, 14);
+        domain::stop_tx(db, &task, "verification_failed")?;
+        assert_eq!(
+            support::coordinator_asks_for_recovery(db, &task)?,
+            TaskState::Paused
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count(&s, &task, "TASK_PAUSED_BY_RUNTIME"), 2);
+    assert_eq!(support::count(&s, "pending_questions"), 0);
+}
+
+/// A loop whose consultation already granted its bounded retries is paused at once
+/// the next time it is exhausted, without another consultation.
+#[test]
+fn consultation_retries_are_bounded_then_the_runtime_pauses_without_consulting() {
+    let (_p, s, task) = start();
+    for n in 1..=4 {
+        s.write(|db| {
+            verification_failed(db, &task, n);
+            domain::stop_tx(db, &task, "verification_failed")?;
+            resume_and_plan(db, &task, n);
+            Ok(())
         })
         .unwrap();
-    assert_ne!(second, question);
-    let opening = latest(&s, &task, "USER_QUESTION_REQUESTED");
-    let text = opening["description"].as_str().unwrap_or(&text);
-    assert!(text.contains("Вопрос №2."), "{text}");
-    assert_eq!(text.matches('?').count(), 1);
-    assert_eq!(support::count(&s, "pending_questions"), 2);
-}
-
-#[test]
-fn another_approach_reaches_the_next_plan_as_the_owners_direction() {
-    let (_p, s, task) = start();
-    let (question, text) = exhaust(&s, &task);
-    assert!(text.starts_with("Task \"Implement the change\""), "{text}");
-    // An option with the owner's own words, and a free-text answer, both direct the plan.
-    let owed = answer(
-        &s,
-        &task,
-        &question,
-        "Another approach: describe in your answer what to do differently\n\nSplit the slow test suite first",
-    );
-    assert_eq!(owed.evidence["owner_choice"], "other_approach");
-    assert_eq!(
-        owed.evidence["owner_direction"],
-        "Split the slow test suite first"
-    );
-    let evidence = s
-        .write(|db| automatic::resume_tx(db, &task, owed.event))
-        .unwrap()
-        .unwrap();
-    assert!(evidence["instruction"]
-        .as_str()
-        .unwrap()
-        .contains("Split the slow test suite first"));
-    assert_eq!(
-        s.write(|db| Ok(domain::task_tx(db, &task)?.0)).unwrap(),
-        TaskState::Planning
-    );
-}
-
-#[test]
-fn accept_unverified_records_a_disclosed_limit_never_a_pass() {
-    let (_p, s, task) = start();
-    let (question, _) = exhaust(&s, &task);
-    let owed = answer(
-        &s,
-        &task,
-        &question,
-        "Accept unverified: record this as not verified and finish the task",
-    );
-    assert_eq!(owed.evidence["owner_choice"], "accept_unverified");
+    }
     s.write(|db| {
-        automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        // An Automatic repair plan may leave the accepted command out now.
-        assert_eq!(
-            automatic::owner_accepted_commands(db, &task)?,
-            vec![json!(["scripts/cortex-xtask.sh", "test-fast"])]
-        );
-        // The limit is a gap of the final result (Not verified), never a pass.
-        let gaps = lifecycle::reconciliation::gaps(db, &task)?;
-        assert!(
-            gaps.values()
-                .any(|g| g.starts_with("Accepted without verification")),
-            "{gaps:?}"
-        );
-        Ok(())
-    })
-    .unwrap();
-    let broken = latest(&s, &task, "LOOP_BROKEN");
-    assert_eq!(broken["action"], "accept_unverified");
-    assert_eq!(broken["limits"][0]["outcome"], "unverified");
-    assert_eq!(broken["limits"][0]["source"], "runtime");
-    assert_eq!(count(&s, &task, "VERIFICATION_PASSED"), 0);
-}
-
-#[test]
-fn retry_later_waits_without_model_calls_then_continues() {
-    let (_p, s, task) = start();
-    let (question, _) = exhaust(&s, &task);
-    let owed = answer(&s, &task, &question, "4");
-    assert_eq!(owed.evidence["owner_choice"], "retry_later");
-    assert_eq!(owed.waiting.len(), 1);
-    s.write(|db| {
-        assert!(automatic::resume_tx(db, &task, owed.event)?.is_none());
-        // Thirty minutes later (the answer's time moved back).
-        db.execute(
-            "UPDATE pending_questions SET answered_at='2020-01-01T00:00:00+00:00' WHERE id=?",
-            [&question],
+        let key: String = db.query_row(
+            "SELECT json_extract(payload_json,'$.key') FROM runtime_events WHERE task_id=? AND type='LOOP_OBSERVED' ORDER BY id DESC LIMIT 1",
+            [&task],
+            |r| r.get(0),
         )?;
-        let owed = automatic::owed(db, &task)?.unwrap();
-        assert!(owed.waiting.is_empty());
-        automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
+        for _ in 0..automatic::CONSULTATION_RETRY_LIMIT {
+            lifecycle::event_tx(db, &task, "AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED",
+                json!({"continuation_event":0,"admission":0,"decision":"retry","loop_key":key}))?;
+        }
+        verification_failed(db, &task, 5);
+        assert_eq!(domain::stop_tx(db, &task, "verification_failed")?, TaskState::Paused);
+        assert!(automatic::owed(db, &task)?.is_none());
         Ok(())
     })
     .unwrap();
+    assert_eq!(count(&s, &task, "AUTOMATIC_TECHNICAL_CONSULTATION_STARTED"), 0);
+    let report = latest(&s, &task, "TASK_PAUSED_BY_RUNTIME");
+    assert_eq!(report["evidence"]["consultation"]["retries"], automatic::CONSULTATION_RETRY_LIMIT);
 }
 
 #[test]
@@ -683,91 +580,38 @@ fn real_progress_resets_the_coordinator_interruption_series_but_plan_acceptance_
 }
 
 #[test]
-fn the_owner_sees_the_coordinator_reason_and_can_delay_or_give_new_direction() {
-    for (language, answer_text, choice) in [
-        ("ru", "3", "retry_later"),
-        (
-            "en",
-            "Use the existing evidence and investigate the connection.",
-            "other_approach",
-        ),
-    ] {
+fn the_owner_sees_the_coordinator_reason_in_the_runtime_pause_report() {
+    for language in ["ru", "en"] {
         let (_p, s, task) = start();
         let reason = "native_turn_outcome_unknown";
-        let question = s
-            .write(|db| {
-                lifecycle::event_tx(
-                    db,
-                    &task,
-                    "NATIVE_TASK_SETTINGS",
-                    json!({"settings":{"language":language}}),
-                )?;
-                for _ in 0..7 {
-                    assert_eq!(domain::stop_tx(db, &task, reason)?, TaskState::Recovering);
-                    finish_interruption_wait(db, &task)?;
-                }
+        s.write(|db| {
+            lifecycle::event_tx(
+                db,
+                &task,
+                "NATIVE_TASK_SETTINGS",
+                json!({"settings":{"language":language}}),
+            )?;
+            for _ in 0..7 {
                 assert_eq!(domain::stop_tx(db, &task, reason)?, TaskState::Recovering);
-                assert_eq!(
-                    support::coordinator_asks_for_recovery(db, &task)?,
-                    TaskState::WaitingUser
-                );
-                Ok(db.query_row(
-                    "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
-                    [&task],
-                    |r| r.get::<_, String>(0),
-                )?)
-            })
-            .unwrap();
-        let card = workspace::control::decisions(
-            &s,
-            "p",
-            "owner",
-            &json!({"operation":"decisions.get","target":format!("wd_{question}")}),
-        )
+                finish_interruption_wait(db, &task)?;
+            }
+            assert_eq!(domain::stop_tx(db, &task, reason)?, TaskState::Recovering);
+            assert_eq!(
+                support::coordinator_asks_for_recovery(db, &task)?,
+                TaskState::Paused
+            );
+            Ok(())
+        })
         .unwrap();
-        assert_eq!(card["status"], "pending");
-        assert_eq!(card["allowedOperations"], json!(["decisions.answer"]));
-        let prompt = card["prompt"].as_str().unwrap();
-        let labels: Vec<_> = card["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|o| o["label"].as_str().unwrap())
-            .collect();
+        let report = latest(&s, &task, "TASK_PAUSED_BY_RUNTIME");
+        assert_eq!(report["reason"], reason);
+        let message = report["message"].as_str().unwrap();
         if language == "ru" {
-            assert!(prompt.contains("ход координатора был прерван"));
-            assert_eq!(
-                labels,
-                [
-                    "Retry now: continue on the current approach",
-                    "Another approach: describe in your answer what to do differently",
-                    "Retry later: try again automatically in 30 minutes",
-                ]
-            );
+            assert!(message.contains("ход координатора был прерван"), "{message}");
         } else {
-            assert!(prompt.contains("the coordinator's turn was interrupted"));
-            assert_eq!(
-                labels,
-                [
-                    "Retry now: continue on the current approach",
-                    "Another approach: describe in your answer what to do differently",
-                    "Retry later: try again automatically in 30 minutes",
-                ]
-            );
+            assert!(message.contains("the coordinator's turn was interrupted"), "{message}");
         }
-
-        let owed = answer(&s, &task, &question, answer_text);
-        assert_eq!(owed.evidence["owner_choice"], choice);
-        if choice == "retry_later" {
-            assert_eq!(owed.waiting.len(), 1);
-            assert!(s
-                .write(|db| automatic::resume_tx(db, &task, owed.event))
-                .unwrap()
-                .is_none());
-        } else {
-            assert!(owed.waiting.is_empty());
-            assert_eq!(owed.evidence["owner_direction"], answer_text);
-        }
+        assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 0);
         assert!(s
             .read(|db| automatic::owner_accepted_commands(db, &task))
             .unwrap()
@@ -894,81 +738,40 @@ fn incomplete_review(db: &Transaction<'_>, task: &str, revision: i64, blocked: V
 }
 
 #[test]
-fn a_review_dead_end_on_every_rung_asks_the_owner_and_only_their_close_as_is_reaches_verification()
+fn a_review_dead_end_on_every_rung_is_paused_by_the_runtime_and_never_verified()
 {
     let (_p, s, task) = start();
     let blocked = json!([
         {"blocker":"other_role_work","item":"channels/data/generated-index.json (66 KB generated)","reason":"generated by the build role"},
         {"blocker":"tool_unavailable","item":"assets/cover.png","reason":"image"}]);
-    let question: String = s
-        .write(|db| {
-            for n in 1..=4i64 {
-                incomplete_review(db, &task, 10 + n, blocked.clone());
-                domain::stop_tx(db, &task, "review_incomplete")?;
-                resume_and_plan(db, &task, n);
-            }
-            incomplete_review(db, &task, 20, blocked.clone());
-            // Every strategy met the same dead end: the owner decides, the review is
-            // not disclosed by the runtime and verification does not run.
-            assert_eq!(
-                domain::stop_tx(db, &task, "review_incomplete")?,
-                TaskState::Recovering
-            );
-            assert_eq!(
-                support::coordinator_asks_for_recovery(db, &task)?,
-                TaskState::WaitingUser
-            );
-            Ok(db.query_row(
-                "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
-                [&task],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(latest(&s, &task, "LOOP_BROKEN")["action"], "ask_owner");
+    s.write(|db| {
+        for n in 1..=4i64 {
+            incomplete_review(db, &task, 10 + n, blocked.clone());
+            domain::stop_tx(db, &task, "review_incomplete")?;
+            resume_and_plan(db, &task, n);
+        }
+        incomplete_review(db, &task, 20, blocked.clone());
+        // Every strategy met the same dead end: the review is not disclosed by the
+        // runtime, verification does not run, and the runtime pauses the task.
+        assert_eq!(
+            domain::stop_tx(db, &task, "review_incomplete")?,
+            TaskState::Recovering
+        );
+        assert_eq!(
+            support::coordinator_asks_for_recovery(db, &task)?,
+            TaskState::Paused
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(latest(&s, &task, "LOOP_BROKEN")["action"], "runtime_pause");
     assert_eq!(count(&s, &task, "REVIEW_LIMIT_DISCLOSED"), 0);
     assert_eq!(
         count(&s, &task, "VERIFICATION_PASSED") + count(&s, &task, "VERIFICATION_FAILED"),
         0
     );
-    // The owner closes the unreachable parts as is.
-    let owed = answer(
-        &s,
-        &task,
-        &question,
-        "Accept unverified: record this as not verified and finish the task",
-    );
-    assert_eq!(owed.evidence["owner_choice"], "accept_unverified");
-    s.write(|db| {
-        automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        plan::accept_tx(
-            db,
-            &task,
-            "coordinator",
-            "after-close",
-            &support::with_goal(&test_plan()),
-        )?;
-        incomplete_review(db, &task, 30, blocked.clone());
-        lifecycle::review::advance_tx(db, &task)?;
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Verifying);
-        Ok(())
-    })
-    .unwrap();
-    let disclosed = latest(&s, &task, "REVIEW_LIMIT_DISCLOSED");
-    assert_eq!(disclosed["owner_authorized"], true);
-    assert_eq!(disclosed["limits"].as_array().unwrap().len(), 2);
-    let result: Value = s
-        .read(|db| {
-            Ok(serde_json::from_str(&db.query_row(
-                "SELECT result_json FROM runtime_nodes WHERE task_id=? AND revision=30 AND node_id='_review_1'",
-                [&task],
-                |r| r.get::<_, String>(0),
-            )?)?)
-        })
-        .unwrap();
-    assert_eq!(result["review_limit_disclosed"], true);
-    assert_eq!(result["review_limit_owner_authorized"], true);
-    assert_eq!(result["checks"].as_array().unwrap().len(), 2);
+    let report = latest(&s, &task, "TASK_PAUSED_BY_RUNTIME");
+    assert_eq!(report["reason"], "review_incomplete");
 }
 
 /// Insert the executing node `work` of `revision` beside its review.
@@ -1094,7 +897,7 @@ fn repeated_replans_without_failure_evidence_do_not_escalate() {
 }
 
 #[test]
-fn repeated_unobservable_project_replans_require_owner_input() {
+fn repeated_unobservable_project_replans_pause_with_a_report_and_resume_rechecks() {
     let (_p, s, task) = start();
     s.write(|db| {
         plan::accept_tx(
@@ -1116,214 +919,26 @@ fn repeated_unobservable_project_replans_require_owner_input() {
         );
         assert_eq!(
             support::coordinator_asks_for_recovery(db, &task)?,
-            TaskState::WaitingUser
+            TaskState::Paused
         );
-        let (question, text): (String, String) = db.query_row(
-            "SELECT id,text FROM pending_questions WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
-            [&task],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        assert!(
-            text.contains("Confirmed driver stops: 1")
-                || text.contains("Подтверждённых остановок драйвера: 1"),
-            "{text}"
-        );
-        assert!(!text.contains("2"), "{text}");
-        assert!(!question.is_empty());
         Ok(())
     })
     .unwrap();
-    let question: String = s
-        .read(|db| {
-            Ok(db.query_row(
-                "SELECT id FROM pending_questions WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
-                [&task],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
-    let owed = answer(
-        &s,
-        &task,
-        &question,
-        "Retry now: re-check the current project folder once",
+    let report = latest(&s, &task, "TASK_PAUSED_BY_RUNTIME");
+    let text = report["evidence"]["stop_text"].as_str().unwrap();
+    assert!(
+        text.contains("Confirmed driver stops: 1")
+            || text.contains("Подтверждённых остановок драйвера: 1"),
+        "{text}"
     );
+    assert_eq!(count(&s, &task, "USER_QUESTION_REQUESTED"), 0);
+    // Resume re-checks the stopped phase once, like the former retry answer.
+    resume_pause(&s, &task);
     s.write(|db| {
-        let _resumed = automatic::resume_tx(db, &task, owed.event)?.unwrap();
+        let owed = automatic::owed(db, &task)?.unwrap();
+        assert_eq!(owed.evidence["runtime_pause"], true);
+        automatic::resume_tx(db, &task, owed.event)?.unwrap();
         assert_eq!(domain::task_tx(db, &task)?.0, TaskState::PlanReady);
-        Ok(())
-    })
-    .unwrap();
-}
-
-/// The path-limit question offers the runtime-owned Git setup; answering it resumes
-/// the stopped phase exactly like a retry (the host runs the setup first) and keeps the
-/// choice, so the owner is not asked to set Git up by hand.
-#[test]
-fn unobservable_project_git_setup_answer_resumes_like_a_retry_and_keeps_the_choice() {
-    let (_p, s, task) = start();
-    s.write(|db| {
-        plan::accept_tx(
-            db,
-            &task,
-            "coordinator",
-            "path-git-plan",
-            &support::with_goal(&test_plan()),
-        )?;
-        lifecycle::event_tx(
-            db,
-            &task,
-            "NATIVE_DRIVER_STOPPED",
-            json!({"reason":"project_unobservable_too_many_paths"}),
-        )?;
-        assert_eq!(
-            domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
-            TaskState::Recovering
-        );
-        assert_eq!(
-            support::coordinator_asks_for_recovery(db, &task)?,
-            TaskState::WaitingUser
-        );
-        Ok(())
-    })
-    .unwrap();
-    let (question, options): (String, String) = s
-        .read(|db| {
-            Ok(db.query_row(
-                "SELECT id,options_json FROM pending_questions WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
-                [&task],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
-        .unwrap();
-    assert!(options.contains("Set up Git"), "{options}");
-    let owed = answer(
-        &s,
-        &task,
-        &question,
-        "Set up Git: initialize Git here, ignore generated folders, then re-check once",
-    );
-    assert_eq!(owed.evidence["owner_choice"], "git_setup");
-    assert!(owed.evidence["instruction"]
-        .as_str()
-        .unwrap()
-        .contains("authorized the runtime to set up Git"));
-    s.write(|db| {
-        let resumed = automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::PlanReady);
-        assert_eq!(resumed["owner_choice"], "git_setup");
-        Ok(())
-    })
-    .unwrap();
-}
-
-#[test]
-fn unobservable_project_other_approach_returns_to_planning_with_direction() {
-    let (_p, s, task) = start();
-    s.write(|db| {
-        plan::accept_tx(
-            db,
-            &task,
-            "coordinator",
-            "path-plan",
-            &support::with_goal(&test_plan()),
-        )?;
-        lifecycle::event_tx(
-            db,
-            &task,
-            "NATIVE_DRIVER_STOPPED",
-            json!({"reason":"project_unobservable_too_many_paths"}),
-        )?;
-        assert_eq!(
-            domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
-            TaskState::Recovering
-        );
-        assert_eq!(
-            support::coordinator_asks_for_recovery(db, &task)?,
-            TaskState::WaitingUser
-        );
-        Ok(())
-    })
-    .unwrap();
-    let question: String = s
-        .read(|db| {
-            Ok(db.query_row(
-                "SELECT id FROM pending_questions WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
-                [&task],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    let owed = answer(
-        &s,
-        &task,
-        &question,
-        "Another approach: describe in your answer what to do differently\n\nUse a focused folder",
-    );
-    assert_eq!(owed.evidence["owner_choice"], "other_approach");
-    s.write(|db| {
-        let resumed = automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
-        assert_eq!(resumed["owner_choice"], "other_approach");
-        Ok(())
-    })
-    .unwrap();
-}
-
-#[test]
-fn unobservable_project_accept_unverified_does_not_retry_observation() {
-    let (_p, s, task) = start();
-    s.write(|db| {
-        plan::accept_tx(
-            db,
-            &task,
-            "coordinator",
-            "path-plan",
-            &support::with_goal(&test_plan()),
-        )?;
-        lifecycle::event_tx(
-            db,
-            &task,
-            "NATIVE_DRIVER_STOPPED",
-            json!({"reason":"project_unobservable_too_many_paths"}),
-        )?;
-        assert_eq!(
-            domain::stop_tx(db, &task, "project_unobservable_too_many_paths")?,
-            TaskState::Recovering
-        );
-        assert_eq!(
-            support::coordinator_asks_for_recovery(db, &task)?,
-            TaskState::WaitingUser
-        );
-        Ok(())
-    })
-    .unwrap();
-    let question: String = s
-        .read(|db| {
-            Ok(db.query_row(
-                "SELECT id FROM pending_questions WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
-                [&task],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    let owed = answer(
-        &s,
-        &task,
-        &question,
-        "Accept unverified: record this as not verified and finish the task",
-    );
-    assert_eq!(owed.evidence["owner_choice"], "accept_unverified");
-    s.write(|db| {
-        let resumed = automatic::resume_tx(db, &task, owed.event)?.unwrap();
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
-        assert_eq!(resumed["owner_choice"], "accept_unverified");
-        let broken: i64 = db.query_row(
-            "SELECT count(*) FROM runtime_events WHERE task_id=? AND type='LOOP_BROKEN'",
-            [&task],
-            |r| r.get(0),
-        )?;
-        assert_eq!(broken, 2);
         Ok(())
     })
     .unwrap();
@@ -1391,21 +1006,18 @@ fn repeated_replans_for_one_handoff_require_new_evidence_or_owner_input() {
         )?;
         assert_eq!(waiting["state"], "RECOVERING");
         assert_eq!(waiting["decision"], "technical_consultation");
-        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::WaitingUser);
+        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::Paused);
         assert!(waiting["question_id"].is_null());
 
-        // Answer the actual runtime-owned question through the supported wait path.
-        // This closes the loop as an owner decision and resets the no-progress window.
-        let question_id: String = db.query_row(
-            "SELECT id FROM pending_questions WHERE task_id=? AND status='open' ORDER BY rowid DESC LIMIT 1",
-            [&task], |r| r.get(0),
-        )?;
-        assert!(lifecycle::waits::answer_tx(
-            db, &task, &question_id,
-            automatic::LOOP_OPTIONS[2], "text", None,
-        )?);
-        let owed = automatic::owed(db, &task)?.expect("owner answer must owe a continuation");
-        automatic::resume_tx(db, &task, owed.event)?.expect("owner answer must resume");
+        // The owner's Resume of the runtime pause is new owner input: it resets the
+        // no-progress window and the fresh repair continuation resumes planning.
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id=?", [&task], |r| {
+            Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
+        })?;
+        let version = domain::pause_version_tx(db, &task)?;
+        domain::owner_pause_tx(db, &task, &owner, "resume-handoff", true, version)?;
+        let owed = automatic::owed(db, &task)?.expect("resume must owe a continuation");
+        automatic::resume_tx(db, &task, owed.event)?.expect("resume must continue");
         assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
         // A different factual binding is also new evidence, even with the same
         // worker role and broad blocker class.
@@ -1535,7 +1147,7 @@ fn replan_budget_counts_legacy_events_and_ignores_unrelated_progress() {
         )?;
         assert_eq!(waiting["state"], "RECOVERING");
         assert_eq!(waiting["decision"], "technical_consultation");
-        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::WaitingUser);
+        assert_eq!(support::coordinator_asks_for_recovery(db, &task)?, TaskState::Paused);
         Ok(())
     })
     .unwrap();

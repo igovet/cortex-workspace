@@ -7,6 +7,107 @@ use rusqlite::{Connection, OptionalExtension};
 
 const STARTED: &str = "AUTOMATIC_TECHNICAL_CONSULTATION_STARTED";
 const SETTLED: &str = "AUTOMATIC_TECHNICAL_CONSULTATION_SETTLED";
+/// Retries the technical consultation may grant one loop (since its window started)
+/// before the next exhaustion of the same loop pauses the task without another
+/// consultation.
+pub const CONSULTATION_RETRY_LIMIT: i64 = 2;
+/// Consultation attempts of one stop that ended without a decision (`unavailable`)
+/// after which the runtime stops retrying it and pauses the task itself.
+pub const CONSULTATION_ATTEMPT_LIMIT: i64 = 4;
+
+/// Every strategy for this loop is used up: the runtime pauses the task itself with a
+/// recorded report ([`crate::lifecycle::runtime_pause`]) instead of asking the owner.
+/// A fresh `repair` continuation is recorded first, so the owner's Resume (or message)
+/// starts a new round of the ladder from a new plan; the loop is recorded broken with
+/// the action `runtime_pause`.
+#[allow(clippy::too_many_arguments)]
+fn exhausted_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    reason: &str,
+    history: &History,
+    items: &[String],
+    mut details: Value,
+    stop_text: &str,
+    consultation: Value,
+) -> CoreResult<TaskState> {
+    let ru = domain::task_language_tx(db, task)? == "ru";
+    let mut tried: Vec<String> = super::tried_strategies(db, task, history, ru)?
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let consulted: i64 = db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type=?2 AND id>?3
+          AND json_extract(payload_json,'$.loop_key')=?4",
+        (task, SETTLED, history.since, &history.key),
+        |row| row.get(0),
+    )?;
+    if consulted > 0 {
+        tried.push(if ru {
+            format!("техническая консультация ({consulted})")
+        } else {
+            format!("technical recovery consultation ({consulted})")
+        });
+    }
+    if details["no_progress"].is_object() {
+        let cycles = details["no_progress"]["cycles"].as_i64().unwrap_or(2);
+        tried.push(if ru {
+            format!("{cycles} циклов исправления и проверки")
+        } else {
+            format!("{cycles} repair and verification cycles")
+        });
+    }
+    let mut blocked = domain::owner_readable_blocker(reason, ru);
+    let detail: Vec<String> = items
+        .iter()
+        .take(2)
+        .map(|i| i.chars().take(120).collect())
+        .collect();
+    if !detail.is_empty() {
+        blocked.push_str(&format!(" ({})", detail.join("; ")));
+    }
+    let resume_state = details["resume_state"].clone();
+    for key in ["owner_question", "technical_stop", "technical_consultation"] {
+        if let Some(object) = details.as_object_mut() {
+            object.remove(key);
+        }
+    }
+    details["strategy"] = json!("repair");
+    details["instruction"] = json!(super::strategy_instruction("repair"));
+    details["switch_coordinator"] = json!(false);
+    details["runtime_pause"] = json!(true);
+    if details["path_observation"].is_object() {
+        details["pause_kind"] = json!(super::OBSTACLE_PAUSE);
+        details["resume_state"] = resume_state;
+    }
+    let continuation = event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
+    domain::state_tx(db, task, TaskState::Recovering, Some(PENDING))?;
+    loop_guard::broken_tx(
+        db,
+        task,
+        history,
+        "stop",
+        "runtime_pause",
+        json!([]),
+        json!({"stop":reason,"items":items,"continuation_event":continuation}),
+    )?;
+    crate::lifecycle::runtime_pause::pause_tx(
+        db,
+        task,
+        crate::lifecycle::runtime_pause::Report {
+            situation: "loop_exhausted".into(),
+            reason: reason.into(),
+            node: String::new(),
+            tried,
+            blocked,
+            evidence: json!({"loop_key":history.key,"loop_count":history.count,
+                "revision":revision,"items":items,"stop_text":stop_text,
+                "continuation_event":continuation,"consultation":consultation}),
+        },
+    )?;
+    Ok(domain::task_tx(db, task)?.0)
+}
 
 pub enum ConsultationAdmission {
     Gone,
@@ -38,11 +139,28 @@ pub(in super::super) fn technical_question_tx(
         return Ok(TaskState::Recovering);
     }
     let (state, _) = domain::task_tx(db, task)?;
-    let earlier_retry: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2 AND id>?3
-          AND json_extract(payload_json,'$.loop_key')=?4 AND json_extract(payload_json,'$.decision')='retry')",
+    let retries: i64 = db.query_row(
+        "SELECT count(*) FROM runtime_events WHERE task_id=?1 AND type=?2 AND id>?3
+          AND json_extract(payload_json,'$.loop_key')=?4 AND json_extract(payload_json,'$.decision')='retry'",
         (task, SETTLED, history.since, &history.key), |row| row.get(0),
     )?;
+    let earlier_retry = retries > 0;
+    // The no-progress guard leaves the consultation nothing to retry, and a loop whose
+    // consultation already granted its retries has no strategy left: the runtime pauses
+    // the task itself instead of another consultation or an owner question.
+    if details["no_progress"].is_object() || retries >= CONSULTATION_RETRY_LIMIT {
+        return exhausted_tx(
+            db,
+            task,
+            revision,
+            reason,
+            history,
+            items,
+            details,
+            text,
+            json!({"retries":retries,"attempt":attempt}),
+        );
+    }
     // The existing planning and execution continuation may repair work. A check
     // with an unchanged failed environment needs a new observed prerequisite.
     let verifier_retry = matches!(
@@ -313,13 +431,15 @@ pub fn finish_consultation_tx(
     )?;
     match outcome {
         ConsultationDecision::AskOwner => {
+            // The consultation found nothing more to try. Its wording becomes part of
+            // the runtime's pause report; the owner is not asked a process question.
             let items = serde_json::from_value::<Vec<String>>(stop["items"].clone())?;
             let mut history = loop_guard::history(db, task, key, false)?;
             history.count = number("loop_count")?;
-            let wait_event = details["verification_environment"]["wait_event"].as_i64();
-            details["strategy"] = json!("ask_owner");
+            let authored =
+                authored.ok_or(CoreError::Refused("technical_recovery_invalid_question"))?;
             details["consultation_event"] = json!(event);
-            super::runtime_question_tx(
+            exhausted_tx(
                 db,
                 task,
                 revision,
@@ -327,27 +447,9 @@ pub fn finish_consultation_tx(
                 &history,
                 &items,
                 details,
-                authored.ok_or(CoreError::Refused("technical_recovery_invalid_question"))?,
-                &request,
-                number("attempt")?,
+                field("text")?,
+                json!({"event":event,"decision":"ask_owner","assessment":authored.text}),
             )?;
-            if let Some(wait_event) = wait_event {
-                let question: String = db.query_row(
-                    "SELECT json_extract(payload_json,'$.owner_question') FROM runtime_events
-                     WHERE task_id=?1 AND type='AUTOMATIC_CONTINUATION'
-                       AND json_extract(payload_json,'$.consultation_event')=?2 ORDER BY id DESC LIMIT 1",
-                    (task, event), |row| row.get(0),
-                )?;
-                let linked = db.execute(
-                    "UPDATE runtime_events SET payload_json=json_set(payload_json,'$.owner_question',?4)
-                     WHERE task_id=?1 AND id=?2 AND type='VERIFICATION_ENVIRONMENT_WAIT'
-                       AND json_extract(payload_json,'$.revision')=?3",
-                    (task, wait_event, revision, question),
-                )?;
-                if linked != 1 {
-                    return Err(CoreError::Refused("automatic_evidence_missing"));
-                }
-            }
         }
         ConsultationDecision::Retry => {
             details["strategy"] = json!("repair");
@@ -361,6 +463,25 @@ pub fn finish_consultation_tx(
             }
             details["consultation_event"] = json!(event);
             event_tx(db, task, "AUTOMATIC_CONTINUATION", details)?;
+        }
+        ConsultationDecision::Unavailable(reason) if attempts >= CONSULTATION_ATTEMPT_LIMIT => {
+            // The consultation could not decide after its bounded attempts: the
+            // runtime stops retrying it and pauses the task with its report.
+            let items = serde_json::from_value::<Vec<String>>(stop["items"].clone())?;
+            let mut history = loop_guard::history(db, task, key, false)?;
+            history.count = number("loop_count")?;
+            details["consultation_event"] = json!(event);
+            exhausted_tx(
+                db,
+                task,
+                revision,
+                field("reason")?,
+                &history,
+                &items,
+                details,
+                field("text")?,
+                json!({"event":event,"decision":"unavailable","reason":reason,"attempts":attempts}),
+            )?;
         }
         ConsultationDecision::Unavailable(_) => {}
     }

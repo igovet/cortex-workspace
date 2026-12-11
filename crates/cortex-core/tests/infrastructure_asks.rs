@@ -1,7 +1,9 @@
 //! Restart streaks and persistent infrastructure failures of a worker node. A restart
 //! was retried at once and never counted; a node whose infrastructure failure
-//! persisted waited hourly forever without the owner being told. Both are now bounded
-//! and end in a runtime-owned owner question with fixed options.
+//! persisted waited hourly forever without the owner being told. Both are bounded:
+//! past the budget the runtime decides to keep retrying on a growing delay, and once a
+//! bounded series of those waits is used up it pauses the task itself with a report.
+//! The owner is never asked a process question.
 mod support;
 use cortex_core::{
     lifecycle::{event_tx, TaskMachine},
@@ -110,8 +112,28 @@ fn open_questions(s: &Store) -> Vec<(String, Value)> {
     .unwrap()
 }
 
+fn paused_reports(s: &Store) -> Vec<Value> {
+    events(s, cortex_core::lifecycle::runtime_pause::EVENT)
+}
+fn state(s: &Store) -> String {
+    s.read(|db| Ok(db.query_row("SELECT state FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?))
+        .unwrap()
+}
+fn resume(s: &Store) {
+    s.write(|db| {
+        let owner = db.query_row("SELECT owner_ref,epoch FROM task_owners WHERE task_id='t'", [], |r| {
+            Ok(cortex_core::ownership::OwnerEpoch { owner: r.get(0)?, epoch: r.get(1)? })
+        })?;
+        let version = cortex_core::lifecycle::domain::pause_version_tx(db, "t")?;
+        cortex_core::lifecycle::domain::owner_pause_tx(db, "t", &owner, "resume", true, version)?;
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// Restarts are counted per node lineage since the task last made progress and
-/// capped; past the cap the node waits and the owner is asked.
+/// capped; past the cap the node waits on a growing delay, and a bounded series of
+/// those waits pauses the task with the runtime's report, never an owner question.
 #[test]
 fn restart_retries_are_counted_capped_and_reset_by_progress() {
     let (_p, s) = setup();
@@ -138,7 +160,18 @@ fn restart_retries_are_counted_capped_and_reset_by_progress() {
         json!(200.0 + INFRASTRUCTURE_WAIT_FIRST)
     );
     assert_eq!(events(&s, "LOOP_BROKEN").len(), 1);
-    assert_eq!(open_questions(&s).len(), 1);
+    assert!(open_questions(&s).is_empty());
+    assert_eq!(events(&s, INFRASTRUCTURE_WAIT_DECIDED).len(), 1);
+    assert_eq!(state(&s), "EXECUTING");
+    for n in 0..RESTART_WAITS_BEFORE_PAUSE {
+        lose_node(&s, &format!("w{n}"), "runtime_restart", 300.0 + n as f64);
+    }
+    assert!(open_questions(&s).is_empty());
+    assert_eq!(state(&s), "PAUSED");
+    let report = paused_reports(&s).pop().unwrap();
+    assert_eq!(report["situation"], "worker_infrastructure");
+    assert_eq!(report["reason"], "runtime_restart");
+    assert_eq!(report["node"], "n");
 
     // Progress of the task starts the count again.
     let (_p, s) = setup();
@@ -159,60 +192,51 @@ fn restart_retries_are_counted_capped_and_reset_by_progress() {
     assert!(open_questions(&s).is_empty());
 }
 
-/// After the ordinary budget is spent the runtime asks once, with fixed options it
-/// owns; Retry now lifts the hold, and a later loss asks again as a new question.
+/// After the ordinary budget is spent the runtime keeps retrying on a growing delay
+/// (its recorded decision); after a bounded series of those waits it pauses the task
+/// itself with a report naming the step, the failure and what it tried. No owner
+/// question is opened. The owner's Resume starts a fresh budget.
 #[test]
-fn a_persistent_infrastructure_failure_asks_the_owner_with_fixed_options() {
+fn a_persistent_infrastructure_failure_is_paused_by_the_runtime_with_a_report() {
     let (_p, s) = setup();
     seed_retries(&s, "worker_lost", INFRASTRUCTURE_RETRY_CAP);
     lose_node(&s, "1", "worker_lost", 1000.0);
     let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
     assert_eq!(r["infrastructure_wait"], true);
-    let open = open_questions(&s);
-    assert_eq!(open.len(), 1);
-    let (question, options) = &open[0];
-    let labels: Vec<String> = options
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|o| o["label"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(labels.len(), 3, "{options}");
-    assert_eq!(options[1]["after"], "pause");
-    assert_eq!(options[2]["action"], "close_as_is");
-    let asked = events(&s, "USER_QUESTION_REQUESTED").pop().unwrap();
-    assert_eq!(
-        asked["option_ids"],
-        json!(["retry_now", "pause", "close_as_is"])
-    );
-    assert_eq!(asked["owner_action"], "close_as_is");
-    assert_eq!(asked["asked_by"], "runtime");
-    assert_eq!(asked["runtime_infra"]["node"], "n");
-    assert_eq!(asked["runtime_infra"]["class"], "worker_lost");
-
-    // The next loss while the question is open does not ask again.
-    lose_node(&s, "2", "worker_lost", 1500.0);
-    assert_eq!(open_questions(&s).len(), 1);
-
-    s.write(|db| {
-        assert!(cortex_core::lifecycle::waits::answer_selected_tx(
-            db, "t", question, &labels[0], "text", None, Some(0)
-        )?);
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(events(&s, "OWNER_RETRY_REQUESTED").len(), 1);
-    let answered = events(&s, "INFRASTRUCTURE_QUESTION_ANSWERED")
-        .pop()
-        .unwrap();
-    assert_eq!(answered["choice"], "retry_now");
-    assert_eq!(answered["node"], "n");
     assert!(open_questions(&s).is_empty());
+    let decided = events(&s, INFRASTRUCTURE_WAIT_DECIDED);
+    assert_eq!(decided.len(), 1);
+    assert_eq!(decided[0]["decided_by"], "runtime");
+    assert_eq!(decided[0]["decision"], "retry_on_growing_delay");
+    for n in 2..=INFRASTRUCTURE_WAITS_BEFORE_PAUSE {
+        lose_node(&s, &n.to_string(), "worker_lost", 1000.0 + 500.0 * n as f64);
+        assert_eq!(state(&s), "EXECUTING", "wait {n} still retries");
+    }
+    lose_node(&s, "last", "worker_lost", 9000.0);
+    assert_eq!(state(&s), "PAUSED");
+    assert!(open_questions(&s).is_empty());
+    assert!(events(&s, "USER_QUESTION_REQUESTED").is_empty());
+    let report = paused_reports(&s);
+    assert_eq!(report.len(), 1);
+    let report = &report[0];
+    assert_eq!(report["situation"], "worker_infrastructure");
+    assert_eq!(report["node"], "n");
+    assert_eq!(report["decided_by"], "runtime");
+    assert_eq!(report["tried"].as_array().unwrap().len(), 2, "{report}");
+    let message = report["message"].as_str().unwrap();
+    assert!(message.contains("paused the task") && message.contains("What was tried"), "{message}");
+    let paused = events(&s, "OWNER_TASK_PAUSED").pop().unwrap();
+    assert_eq!(paused["initiator"], "runtime");
+    assert_eq!(paused["resumeState"], "EXECUTING");
 
-    lose_node(&s, "3", "worker_lost", 2000.0);
-    let again = open_questions(&s);
-    assert_eq!(again.len(), 1);
-    assert_ne!(again[0].0, *question);
+    // Resume restores the task and starts a fresh infrastructure budget.
+    resume(&s);
+    assert_eq!(state(&s), "EXECUTING");
+    lose_node(&s, "after", "worker_lost", 20000.0);
+    let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
+    assert_eq!(r["lineage_infrastructure_retry"], 1, "{r}");
+    assert!(r["infrastructure_wait"].is_null());
+    assert_eq!(state(&s), "EXECUTING");
 }
 
 /// A stopped service records the engine session each running worker held, and the
@@ -271,13 +295,23 @@ fn node(db: &Transaction<'_>, revision: i64, id: &str, status: &str) {
     )
     .unwrap();
 }
+/// An open runtime question an earlier version raised (`runtime:infra:` key): stores
+/// may still hold them, and the runtime still withdraws them when they go stale.
 fn ask(s: &Store, node_id: &str, class: &str) -> String {
+    let id = format!("pq_{}", uuid::Uuid::new_v4().simple());
     s.write(|db| {
-        assert!(ask_owner_stall_tx(db, "t", node_id, class)?);
+        let revision: i64 = db.query_row("SELECT revision FROM runtime_tasks WHERE task_id='t'", [], |r| r.get(0))?;
+        db.execute(
+            "INSERT INTO pending_questions(id,task_id,dedup_key,text,options_json,status,created_at)
+             VALUES (?,'t',?,'Legacy question','[]','open','now')",
+            (&id, format!("{INFRASTRUCTURE_QUESTION_PREFIX}{class}:{node_id}:{id}")),
+        )?;
+        event_tx(db, "t", "USER_QUESTION_REQUESTED", json!({"question_id":id,"question":"Legacy question",
+            "revision":revision,"asked_by":"runtime","runtime_infra":{"node":node_id,"class":class}}))?;
         Ok(())
     })
     .unwrap();
-    open_questions(s).pop().unwrap().0
+    id
 }
 fn status(s: &Store, id: &str) -> String {
     s.read(|db| Ok(db.query_row("SELECT status FROM pending_questions WHERE id=?", [id], |r| r.get(0))?))

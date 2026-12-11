@@ -5,7 +5,7 @@
 //! outcome (the check waits for something outside the task, or the work does not touch
 //! what it tests), and every extra cycle only spends workers, reviews and verification
 //! runs. The runtime therefore decides, from its own records and never from model
-//! prose, when to stop replanning and ask the owner:
+//! prose, when to stop replanning and pause the task itself with its report:
 //!
 //! - `same_state`: the failing commands and failure scenarios equal those of an earlier
 //!   failed verification since the owner's last input and both runs observed the same
@@ -27,8 +27,11 @@
 //!
 //! A `failure_key` never takes part: it changes with every plan. Detection records
 //! `VERIFICATION_NO_PROGRESS` and stops the task through the `verification_no_progress`
-//! stop, which asks the owner at once (the coordinator words the question; the options
-//! are the runtime's: [`ACTIONS`]).
+//! stop, which the runtime ends at once with its own pause and report
+//! (`runtime_pause`); no consultation and no owner question. The owner's Resume runs
+//! exactly one more cycle (the earlier failures stay in the window); a message is new
+//! steering and starts a new window. [`ACTIONS`] remain the answers of a guard question
+//! an earlier version left open.
 use super::{domain, event_tx};
 use crate::CoreResult;
 use rusqlite::{Connection, Transaction};

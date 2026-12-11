@@ -4,8 +4,7 @@
 //! a different `failure_key`.
 mod support;
 use cortex_core::{
-    channels::{self, Principal},
-    lifecycle::{self, automatic, domain, no_progress, plan, waits},
+    lifecycle::{self, automatic, domain, no_progress, plan},
     ownership::OwnerEpoch,
     workspace::{self, NativeExecutionPolicy},
     Store, TaskState,
@@ -124,35 +123,45 @@ fn owner(db: &Transaction<'_>, task: &str) -> OwnerEpoch {
     .unwrap()
 }
 
-fn open_question(db: &Transaction<'_>, task: &str) -> String {
-    db.query_row(
-        "SELECT id FROM pending_questions WHERE task_id=? AND status='open'",
-        [task],
-        |r| r.get(0),
-    )
-    .unwrap()
+fn report(db: &Transaction<'_>, task: &str) -> Value {
+    latest(db, task, lifecycle::runtime_pause::EVENT)
+}
+
+/// The owner's Resume of the runtime's pause, then the fresh repair continuation.
+fn resume(db: &Transaction<'_>, task: &str) {
+    let who = owner(db, task);
+    let version = domain::pause_version_tx(db, task).unwrap();
+    domain::owner_pause_tx(db, task, &who, "resume-runtime-pause", true, version).unwrap();
+    assert_eq!(domain::task_tx(db, task).unwrap().0, TaskState::Recovering);
+    let owed = automatic::owed(db, task).unwrap().expect("a fresh repair continuation");
+    assert_eq!(owed.evidence["strategy"], "repair");
+    automatic::resume_tx(db, task, owed.event).unwrap();
+    assert_eq!(domain::task_tx(db, task).unwrap().0, TaskState::Planning);
 }
 
 /// The incident up to the guard: two failures of the gate, the second trips it and the
-/// coordinator words the owner's question.
-fn tripped(db: &Transaction<'_>, task: &str) -> String {
+/// runtime pauses the task itself with its report (no consultation, no owner question).
+fn tripped(db: &Transaction<'_>, task: &str) {
     assert!(!gate(db, task, 1), "the first failure replans as before");
     assert_eq!(count(db, task, no_progress::EVENT), 0);
     assert!(gate(db, task, 2));
-    assert_eq!(domain::task_tx(db, task).unwrap().0, TaskState::Recovering);
-    assert_eq!(
-        support::coordinator_asks_for_recovery(db, task).unwrap(),
-        TaskState::WaitingUser
-    );
-    open_question(db, task)
+    assert_eq!(domain::task_tx(db, task).unwrap().0, TaskState::Paused);
+    let open: i64 = db
+        .query_row(
+            "SELECT count(*) FROM pending_questions WHERE task_id=? AND status='open'",
+            [task],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 0, "no owner question");
 }
 
 #[test]
-fn a_repeating_gate_stops_after_the_second_failure_and_asks_the_owner() {
+fn a_repeating_gate_stops_after_the_second_failure_and_the_runtime_pauses() {
     let (_p, s, task) = start();
     s.write(|db| {
         let assignments = count(db, &task, "ASSIGNMENT_CREATED");
-        let question = tripped(db, &task);
+        tripped(db, &task);
         assert_eq!(count(db, &task, "ASSIGNMENT_CREATED"), assignments);
         let recorded = latest(db, &task, no_progress::EVENT);
         assert_eq!(recorded["rule"], "same_state");
@@ -162,46 +171,27 @@ fn a_repeating_gate_stops_after_the_second_failure_and_asks_the_owner() {
             json!(["bash dist/gate/verify.sh --baseline"])
         );
         assert_eq!(recorded["digest"], "1d7981ad".repeat(8));
-        let asked = latest(db, &task, "USER_QUESTION_REQUESTED");
-        assert_eq!(asked["question_id"], question);
-        assert_eq!(
-            asked["option_ids"],
-            json!(["pause", "retry_once", "close_as_is"])
-        );
-        assert_eq!(asked["no_progress"]["rule"], "same_state");
-        assert_eq!(asked["resume_state"], "PLANNING");
-        assert_eq!(asked["owner_action"], "close_as_is");
-        let options: Value = serde_json::from_str(&db.query_row(
-            "SELECT options_json FROM pending_questions WHERE task_id=? AND status='open'",
-            [&task],
-            |r| r.get::<_, String>(0),
-        )?)?;
-        assert_eq!(options[0]["after"], "pause");
-        assert_eq!(options[2]["action"], "close_as_is");
-        assert_eq!(asked["option_details"][0]["label"], options[2]["label"]);
-        // Nothing is owed: no plan, no worker and no coordinator turn until the owner answers.
+        let report = report(db, &task);
+        assert_eq!(report["situation"], "loop_exhausted");
+        assert_eq!(report["reason"], no_progress::BLOCKER);
+        assert!(report["tried"].to_string().contains("verification cycles"), "{report}");
+        assert_eq!(count(db, &task, "USER_QUESTION_REQUESTED"), 0);
+        assert_eq!(count(db, &task, "AUTOMATIC_TECHNICAL_CONSULTATION_STARTED"), 0);
+        // Nothing runs: no plan, no worker and no coordinator turn while paused.
         assert!(automatic::owed(db, &task)?.is_none());
         Ok(())
     })
     .unwrap();
 }
 
+/// Resume is the old "try once more": the earlier failures stay in view, so exactly one
+/// more cycle runs before the guard pauses again.
 #[test]
-fn try_once_more_allows_exactly_one_more_cycle() {
+fn resume_allows_exactly_one_more_cycle() {
     let (_p, s, task) = start();
     s.write(|db| {
-        let question = tripped(db, &task);
-        assert!(waits::answer_selected_tx(
-            db,
-            &task,
-            &question,
-            "Try once more",
-            "text",
-            None,
-            Some(1)
-        )?);
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
-        assert_eq!(count(db, &task, "NATIVE_COORDINATOR_RELAUNCH_REQUIRED"), 1);
+        tripped(db, &task);
+        resume(db, &task);
         // The one more cycle: a fresh plan, then the same failure on the same project.
         plan::accept_tx(
             db,
@@ -216,36 +206,22 @@ fn try_once_more_allows_exactly_one_more_cycle() {
         );
         assert_eq!(latest(db, &task, no_progress::EVENT)["cycles"], 3);
         assert_eq!(count(db, &task, no_progress::EVENT), 2);
-        assert_eq!(
-            support::coordinator_asks_for_recovery(db, &task)?,
-            TaskState::WaitingUser
-        );
+        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Paused);
+        assert_eq!(count(db, &task, lifecycle::runtime_pause::EVENT), 2);
         Ok(())
     })
     .unwrap();
 }
 
+/// The owner's message (steering) after the pause is new input: the earlier failures no
+/// longer count.
 #[test]
-fn pause_keeps_the_answer_and_a_later_failure_starts_a_new_window() {
+fn an_owner_message_after_the_pause_starts_a_new_window() {
     let (_p, s, task) = start();
     s.write(|db| {
-        let question = tripped(db, &task);
-        assert!(waits::answer_selected_tx(
-            db,
-            &task,
-            &question,
-            "Pause until something outside changes",
-            "text",
-            None,
-            Some(0)
-        )?);
-        let who = owner(db, &task);
-        domain::owner_pause_tx(db, &task, &who, "pause-after-answer", false, 0)?;
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Paused);
-        let version = domain::pause_version_tx(db, &task)?;
-        domain::owner_pause_tx(db, &task, &who, "resume", true, version)?;
-        assert_eq!(domain::task_tx(db, &task)?.0, TaskState::Planning);
-        // Resumed after something outside changed: the earlier failures no longer count.
+        tripped(db, &task);
+        resume(db, &task);
+        lifecycle::event_tx(db, &task, "USER_STEERING", json!({"text":"the service is up now"}))?;
         assert!(!gate(db, &task, 3));
         assert!(gate(db, &task, 4));
         Ok(())
@@ -325,48 +301,6 @@ fn a_different_failing_scenario_each_cycle_is_a_repair_in_progress() {
             );
             assert!(!no_progress::guard_tx(db, &task, id)?, "cycle {n}");
         }
-        Ok(())
-    })
-    .unwrap();
-}
-
-#[test]
-fn the_consultation_may_word_the_question_but_never_retry_the_repeat() {
-    let (_p, s, task) = start();
-    s.write(|db| {
-        assert!(!gate(db, &task, 1));
-        assert!(gate(db, &task, 2));
-        let who = owner(db, &task);
-        let owed = automatic::owed(db, &task)?.expect("pending guard stop");
-        assert!(owed.evidence["no_progress"].is_object());
-        let automatic::ConsultationAdmission::Run(admission) =
-            automatic::admit_consultation_tx(db, &task, owed.event)?
-        else {
-            panic!("not admitted");
-        };
-        let request = format!("stop:{}:{admission}", owed.event);
-        let channel = channels::issue_tx(
-            db,
-            &task,
-            &who,
-            Principal::TechnicalRecovery {
-                request: &request,
-                action: "retry",
-            },
-        )?;
-        channels::bind_session_tx(db, &channel, "fixture-coordinator")?;
-        let identity = channels::authenticate(db, &channel.channel_id, channel.secret(), true)?;
-        assert_eq!(
-            channels::record_technical_recovery_tx(
-                db,
-                &identity,
-                &channel.channel_id,
-                &json!({"decision":"retry","reason":"Try the same plan again."}),
-            )
-            .unwrap_err()
-            .code(),
-            "technical_recovery_owner_decision_required"
-        );
         Ok(())
     })
     .unwrap();

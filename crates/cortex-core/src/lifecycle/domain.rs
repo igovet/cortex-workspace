@@ -865,12 +865,14 @@ pub fn owner_pause_as_tx(
                 } else {
                     target
                 };
+                // Resuming the runtime's own pause starts every loop window afresh
+                // (`loop_guard::window_start`): the owner chose to continue.
                 event_tx(
                     db,
                     task,
                     "OWNER_TASK_RESUMED",
                     json!({"state":target,"questionIds":saved["questionIds"],"barrier":barrier,
-                        "initiator":initiator.as_str()}),
+                        "initiator":initiator.as_str(),"runtime_pause":saved["runtimePause"]}),
                 )?;
                 (
                     target,
@@ -880,40 +882,7 @@ pub fn owner_pause_as_tx(
                 if before == TaskState::Paused {
                     return refuse("already_paused");
                 }
-                let questions = db
-                    .prepare("SELECT id FROM pending_questions WHERE task_id=? AND status='open'")?
-                    .query_map([task], |r| r.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut ids = Vec::new();
-                for mut w in waits::projection_tx(db, task)? {
-                    if ["open", "ready"].contains(&w["status"].as_str().unwrap_or(""))
-                        && waits::valid_tx(db, &w)?
-                    {
-                        w["owner_paused"] = json!(true);
-                        w["continuation_required"] = json!(true);
-                        waits::change_tx(db, &mut w)?;
-                        db.execute("UPDATE trusted_channels SET revoked_at=? WHERE channel_id=? AND revoked_at IS NULL",
-                        (crate::now(),w["channel_id"].as_str()))?;
-                        ids.push(w["wait_id"].clone());
-                    }
-                }
-                // Resume continues from exactly where the task was paused. Running
-                // turns end at Pause; their nodes stay `running` and are continued
-                // by the lost-worker retry / coordinator recovery of the driver.
-                let resume_state = before;
-                let blocker: Option<String> = db.query_row(
-                    "SELECT blocker FROM runtime_tasks WHERE task_id=?",
-                    [task],
-                    |r| r.get(0),
-                )?;
-                event_tx(
-                    db,
-                    task,
-                    "OWNER_TASK_PAUSED",
-                    json!({"previous":before,"resumeState":resume_state,
-                "blocker":blocker,"questionIds":questions,"waitIds":ids,
-                "initiator":initiator.as_str()}),
-                )?;
+                let blocker = pause_record_tx(db, task, before, initiator, None)?;
                 (TaskState::Paused, blocker)
             };
             state_tx(db, task, target, blocker.as_deref())?;
@@ -938,6 +907,53 @@ pub fn owner_pause_as_tx(
             Ok(json!({"state":target,"outcome":"recorded"}))
         },
     )
+}
+/// Record a pause of `task` from state `before` (not PAUSED): open waits are kept for
+/// Resume (`owner_paused`, `continuation_required`, their channels revoked), and
+/// `OWNER_TASK_PAUSED` saves the state, blocker, open questions and waits that Resume
+/// restores. `runtime_pause` names the runtime's own pause report
+/// (`runtime_pause::EVENT`) when the runtime paused the task itself. Returns the
+/// blocker the paused task keeps; the caller moves the task to PAUSED with it.
+pub(crate) fn pause_record_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    before: TaskState,
+    initiator: PauseInitiator,
+    runtime_pause: Option<i64>,
+) -> CoreResult<Option<String>> {
+    let questions = db
+        .prepare("SELECT id FROM pending_questions WHERE task_id=? AND status='open'")?
+        .query_map([task], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut ids = Vec::new();
+    for mut w in waits::projection_tx(db, task)? {
+        if ["open", "ready"].contains(&w["status"].as_str().unwrap_or("")) && waits::valid_tx(db, &w)? {
+            w["owner_paused"] = json!(true);
+            w["continuation_required"] = json!(true);
+            waits::change_tx(db, &mut w)?;
+            db.execute(
+                "UPDATE trusted_channels SET revoked_at=? WHERE channel_id=? AND revoked_at IS NULL",
+                (crate::now(), w["channel_id"].as_str()),
+            )?;
+            ids.push(w["wait_id"].clone());
+        }
+    }
+    // Resume continues from exactly where the task was paused. Running turns end at
+    // Pause; their nodes stay `running` and are continued by the lost-worker retry /
+    // coordinator recovery of the driver.
+    let blocker: Option<String> = db.query_row(
+        "SELECT blocker FROM runtime_tasks WHERE task_id=?",
+        [task],
+        |r| r.get(0),
+    )?;
+    let mut saved = json!({"previous":before,"resumeState":before,
+        "blocker":blocker,"questionIds":questions,"waitIds":ids,
+        "initiator":initiator.as_str()});
+    if let Some(report) = runtime_pause {
+        saved["runtimePause"] = json!(report);
+    }
+    event_tx(db, task, "OWNER_TASK_PAUSED", saved)?;
+    Ok(blocker)
 }
 /// The owner answered the runtime's own stop question (resume RECOVERING) and
 /// nothing has run since. Python hands that answer to a new coordinator turn
@@ -1150,8 +1166,9 @@ pub fn propose_replan_tx(
             }
             if let Some((_, _, forward_progress)) = replan_forward_progress(db, task)? {
                 let owner_input: i64 = db.query_row(
-                "SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=?
-             AND type IN ('USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','USER_STEERING','TASK_REOPENED')",
+                "SELECT coalesce(max(e.id),0) FROM runtime_events e WHERE e.task_id=?
+             AND (e.type IN ('USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','USER_STEERING','TASK_REOPENED')
+               OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))",
                     [task],
                     |r| r.get(0),
                 )?;
@@ -1345,10 +1362,12 @@ pub fn return_to_coordinator_for_tx(
         return refuse("task_not_resumable");
     }
     let returned:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='RETURNED_TO_COORDINATOR'
-        AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=? AND type IN ('PLAN_ACCEPTED','USER_ANSWER_RECEIVED','USER_STEERING')),0)",
+        AND id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=? AND (e.type IN ('PLAN_ACCEPTED','USER_ANSWER_RECEIVED','USER_STEERING')
+            OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))),0)",
         (task,task),|r|r.get(0))?;
     let autonomous:i64=db.query_row("SELECT count(*) FROM runtime_events WHERE task_id=? AND type='RETURNED_TO_COORDINATOR'
-        AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=? AND type IN ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED')),0)",
+        AND id>coalesce((SELECT max(e.id) FROM runtime_events e WHERE e.task_id=? AND (e.type IN ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED')
+            OR (e.type='OWNER_TASK_RESUMED' AND json_extract(e.payload_json,'$.runtime_pause') IS NOT NULL))),0)",
         (task,task),|r|r.get(0))?;
     if returned >= MAX_COORDINATOR_RETURNS as i64
         || autonomous >= MAX_AUTONOMOUS_COORDINATOR_RETURNS as i64

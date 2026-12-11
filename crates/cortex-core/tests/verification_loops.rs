@@ -281,10 +281,11 @@ fn an_interrupted_verification_is_settled_unknown_and_rerun_by_the_runtime() {
 /// the verification became an unknown outcome and the next continuation called the
 /// senior consultant. An environmental failure that survives the runtime's rerun is
 /// the runtime's own wait, rechecked after 1, 2, 5 and 10 minutes: no replan, no rung,
-/// no passed record. Past the 10-minute recheck the runtime asks the owner one
-/// question (no model call) naming the command and the reason in plain words.
+/// no passed record. Past the 10-minute recheck the bounded consultation runs, and the
+/// runtime then pauses the task itself with a report naming the command and the reason
+/// in plain words (no owner question).
 #[test]
-fn repeated_identical_verifier_write_denial_asks_without_a_third_run() {
+fn repeated_identical_verifier_write_denial_pauses_without_a_third_run() {
     let (_p, store, _owner, _evidence) = setup();
     let argv = json!(["npm", "run", "build"]);
     let reason = "verification_output_write_denied";
@@ -324,7 +325,10 @@ fn repeated_identical_verifier_write_denial_asks_without_a_third_run() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(events(&store, "USER_QUESTION_REQUESTED").len(), 1);
+    // A process matter: the runtime pauses the task with its report, no question.
+    assert!(events(&store, "USER_QUESTION_REQUESTED").is_empty());
+    assert_eq!(events(&store, "TASK_PAUSED_BY_RUNTIME").len(), 1);
+    assert_eq!(state(&store), "PAUSED");
 }
 
 #[test]
@@ -435,7 +439,7 @@ fn missing_required_verification_snapshot_asks_after_one_observation() {
     assert!(events(&store, "VERIFICATION_PASSED").is_empty());
 }
 
-fn exhaust_environment_waits(s: &Store) -> String {
+fn exhaust_environment_waits(s: &Store) -> Value {
     let argv = json!(["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"]);
     let ru = s
         .read(|db| Ok(lifecycle::domain::task_language_tx(db, "t")? == "ru"))
@@ -498,30 +502,15 @@ fn exhaust_environment_waits(s: &Store) -> String {
     assert!(asked["retry_not_before"].is_null());
     assert_eq!(asked["technical_consultation"], true);
     assert!(events(s, "USER_QUESTION_REQUESTED").is_empty());
-    let question: String = s
-        .write(|db| {
-            coordinator_asks_for_recovery(db, "t")?;
-            Ok(db.query_row(
-                "SELECT id FROM pending_questions WHERE task_id='t' AND status='open'",
-                [],
-                |row| row.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(state(s), "WAITING_USER");
-    let (text, options): (String, String) = s
-        .read(|db| {
-            Ok(db.query_row(
-                 "SELECT coalesce((SELECT json_extract(payload_json,'$.description') FROM runtime_events
-                         WHERE task_id=pending_questions.task_id AND type='USER_QUESTION_REQUESTED'
-                           AND json_extract(payload_json,'$.question_id')=pending_questions.id
-                         ORDER BY id DESC LIMIT 1),text),options_json
-                 FROM pending_questions WHERE id=? AND status='open'",
-                [&question],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
-        .unwrap();
+    s.write(|db| {
+        coordinator_asks_for_recovery(db, "t")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(state(s), "PAUSED");
+    assert!(events(s, "USER_QUESTION_REQUESTED").is_empty());
+    let report = events(s, "TASK_PAUSED_BY_RUNTIME").pop().unwrap();
+    let text = report["evidence"]["stop_text"].as_str().unwrap();
     assert!(
         text.contains("`scripts/cortex-xtask.sh test-fast --only cargo`"),
         "{text}"
@@ -534,6 +523,7 @@ fn exhaust_environment_waits(s: &Store) -> String {
             ),
             "{text}"
         );
+        assert!(report["message"].as_str().unwrap().contains("приостановил"));
     } else {
         assert!(text.contains("its output never reached its end"), "{text}");
         assert!(
@@ -541,40 +531,16 @@ fn exhaust_environment_waits(s: &Store) -> String {
             "{text}"
         );
     }
-    assert_eq!(serde_json::from_str::<Value>(&options).unwrap(), {
-        // Fixed option labels are English whatever the task language.
-        let labels = json!([
-                "Retry now: start a new round of every strategy",
-                "Another approach: describe in your answer what to do differently",
-                "Accept unverified: record this as not verified and finish the task",
-                "Retry later: try again automatically in 30 minutes",
-            ]);
-        let mut expected = labels
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|l| json!({"label":l}))
-            .collect::<Vec<_>>();
-        expected[3]["recommended"] = json!(true);
-        json!(expected)
-    },);
-    let requested = events(s, "USER_QUESTION_REQUESTED");
-    assert_eq!(requested.len(), 1);
-    assert_eq!(
-        requested[0]["option_ids"],
-        json!(lifecycle::automatic::LOOP_OPTIONS)
-    );
-    assert_eq!(requested[0]["recommended"], 4);
     assert!(events(s, "VERIFICATION_FAILED").is_empty());
     assert!(events(s, "VERIFICATION_PASSED").is_empty());
     assert!(s
         .read(|db| verification_wait_tx(db, "t"))
         .unwrap()
         .is_none());
-    question
+    report
 }
 #[test]
-fn russian_verification_environment_question_and_disclosure_use_effective_language() {
+fn russian_verification_environment_report_uses_effective_language() {
     let (_p, s, _, _) = setup();
     s.write(|db| {
         lifecycle::event_tx(
@@ -592,172 +558,28 @@ fn russian_verification_environment_question_and_disclosure_use_effective_langua
         Ok(())
     })
     .unwrap();
-    let question = exhaust_environment_waits(&s);
-    let owed = answer(
-        &s,
-        &question,
-        "Accept unverified: record this as not verified and finish the task",
-    );
-    assert_eq!(owed.evidence["owner_choice"], "accept_unverified");
-    let broken = events(&s, "LOOP_BROKEN");
-    let limit = &broken.last().unwrap()["limits"][0];
-    assert_eq!(limit["outcome"], "unverified");
-    assert!(limit["blocker"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("(вопрос {question})")));
+    let report = exhaust_environment_waits(&s);
+    assert_eq!(report["reason"], "verifier_environment");
     assert!(events(&s, "VERIFICATION_PASSED").is_empty());
 }
 
-fn answer(s: &Store, question: &str, text: &str) -> lifecycle::automatic::Owed {
+/// Resume after the environment pause: a fresh repair continuation returns the task to
+/// planning, where the coordinator may change the verification procedure.
+#[test]
+fn after_the_ten_minute_recheck_the_runtime_pauses_and_resume_replans() {
+    let (_p, s, o, _e) = setup();
+    exhaust_environment_waits(&s);
     s.write(|db| {
-        assert!(lifecycle::waits::answer_tx(
-            db, "t", question, text, "text", None
-        )?);
+        let version = lifecycle::domain::pause_version_tx(db, "t")?;
+        lifecycle::domain::owner_pause_tx(db, "t", &o, "resume", true, version)?;
         let owed = lifecycle::automatic::owed(db, "t")?.unwrap();
+        assert_eq!(owed.evidence["strategy"], "repair");
         lifecycle::automatic::resume_tx(db, "t", owed.event)?.unwrap();
-        Ok(owed)
+        Ok(())
     })
-    .unwrap()
-}
-/// Another approach: the coordinator changes the verification procedure (a loopback
-/// service the verifier sandbox can never reach), and the new procedure decides.
-#[test]
-fn after_the_ten_minute_recheck_the_owner_is_asked_once_and_another_approach_changes_the_command() {
-    let (_p, s, o, e) = setup();
-    let question = exhaust_environment_waits(&s);
-    let owed = answer(&s, &question,
-        "Another approach: describe in your answer what to do differently\n\nRun the unit tests only");
-    assert_eq!(owed.evidence["owner_choice"], "other_approach");
-    let instruction = owed.evidence["instruction"].as_str().unwrap();
-    assert!(instruction.contains("verification_submit"), "{instruction}");
-    assert!(
-        instruction.contains("Run the unit tests only"),
-        "{instruction}"
-    );
+    .unwrap();
     assert_eq!(state(&s), "PLANNING");
-    s.write(|db| {
-        submit_verification_tx(
-            db,
-            "t",
-            "coordinator",
-            "changed",
-            &json!({"verification":[["cargo","test"]]}),
-        )
-    })
-    .unwrap();
-    assert_eq!(state(&s), "VERIFYING");
-    verify(&s, &o, &e, "changed", 0);
-    assert_eq!(state(&s), "RECONCILING");
-    assert_eq!(events(&s, "USER_QUESTION_REQUESTED").len(), 1);
-    assert!(events(&s, "AUTOMATIC_CONSULTATION_REQUESTED").is_empty());
-}
-/// Accept unverified: the command becomes a disclosed limit (Not verified), never a
-/// pass, and the rest of the verification completes the task.
-#[test]
-fn an_accepted_environment_failure_is_a_disclosed_limit_never_a_pass() {
-    let (_p, s, o, mut e) = setup();
-    e.artifacts.insert("r".into(), "f".repeat(64));
-    let question = exhaust_environment_waits(&s);
-    let owed = answer(&s, &question, "3");
-    assert_eq!(owed.evidence["owner_choice"], "accept_unverified");
-    s.read(|db| {
-        assert_eq!(
-            lifecycle::automatic::owner_accepted_commands(db, "t")?,
-            vec![json!([
-                "scripts/cortex-xtask.sh",
-                "test-fast",
-                "--only",
-                "cargo"
-            ])]
-        );
-        let gaps = gaps(db, "t")?;
-        assert!(
-            gaps.values()
-                .any(|g| g.starts_with("Accepted without verification")),
-            "{gaps:?}"
-        );
-        Ok(())
-    })
-    .unwrap();
-    s.write(|db| {
-        submit_verification_tx(
-            db,
-            "t",
-            "coordinator",
-            "rest",
-            &json!({"verification":[["cargo","test"]]}),
-        )
-    })
-    .unwrap();
-    verify(&s, &o, &e, "rest", 0);
-    let limit = s
-        .read(|db| gaps(db, "t"))
-        .unwrap()
-        .into_values()
-        .next()
-        .unwrap();
-    assert_eq!(
-        s.write(|db| submit_synthesis_tx(
-            db,
-            "t",
-            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done"})
-        ))
-        .unwrap_err()
-        .code(),
-        "synthesis_gaps_undisclosed"
-    );
-    s.write(|db| {
-        submit_synthesis_tx(
-            db,
-            "t",
-            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done",
-        "not_verified":[{"item":limit,"blocker":"Accepted by the owner without verification."}]}),
-        )
-    })
-    .unwrap();
-    s.write(|db| complete_tx(db, "t", &e)).unwrap();
-    assert_eq!(state(&s), "COMPLETED");
-    assert!(events(&s, "VERIFICATION_PASSED").iter().all(|p| p["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|c| c["argv"] != json!(["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"]))));
-}
-/// Retry now: the coordinator resubmits the same procedure and the runtime waits and
-/// reruns from the start again; the same question is asked again only after that.
-#[test]
-fn retry_now_reruns_the_same_verification_with_a_fresh_wait() {
-    let (_p, s, _o, _e) = setup();
-    let question = exhaust_environment_waits(&s);
-    let owed = answer(&s, &question, "retry_now");
-    assert_eq!(owed.evidence["owner_choice"], "retry_now");
-    let same = s.read(|db| Ok(db.query_row("SELECT json_extract(plan_json,'$.verification') FROM runtime_tasks WHERE task_id='t'",
-        [], |r| r.get::<_, String>(0))?)).unwrap();
-    s.write(|db| {
-        submit_verification_tx(
-            db,
-            "t",
-            "coordinator",
-            "again",
-            &json!({"verification":serde_json::from_str::<Value>(&same).unwrap()}),
-        )
-    })
-    .unwrap();
-    s.write(|db| {
-        let w = record_verification_wait_tx(
-            db,
-            "t",
-            &json!(["cargo", "test"]),
-            "output_unavailable",
-            &json!([]),
-            0.0,
-            VerificationRetryEvidence::default(),
-        )?;
-        assert_eq!(w["attempt"], 1);
-        Ok(())
-    })
-    .unwrap();
+    assert!(events(&s, "USER_QUESTION_REQUESTED").is_empty());
 }
 
 /// Defect 15: the same failure came back on every rung with nothing telling the
@@ -948,7 +770,10 @@ fn the_same_failure_on_an_unchanged_project_stops_replanning_at_the_second_failu
     assert_eq!(stopped[0]["rule"], "same_state");
     assert_eq!(stopped[0]["commands"], json!(["cargo test"]));
     assert_eq!(stopped[0]["digest"], "a".repeat(64));
-    assert_eq!(state(&s), "RECOVERING");
+    // The guard ends in the runtime's own pause with its report, never a question.
+    assert_eq!(state(&s), "PAUSED");
+    assert_eq!(events(&s, "TASK_PAUSED_BY_RUNTIME").len(), 1);
+    assert!(events(&s, "USER_QUESTION_REQUESTED").is_empty());
 }
 
 fn packet(path_sha: &[(&str, &str)], content: Option<&str>) -> Value {
@@ -1319,69 +1144,6 @@ fn an_owner_accepted_failing_command_completes_with_its_limit_disclosed() {
             );
         }
     }
-}
-
-/// The owner accepted the plan's only verification command as not verified: the
-/// empty procedure is accepted, nothing is run or recorded as passed, and the task
-/// completes with the limit under Not verified. With another command still in the
-/// plan an empty procedure is refused.
-#[test]
-fn every_command_accepted_unverified_completes_without_a_passed_verification() {
-    let (_p, s, _o, mut e) = setup();
-    e.artifacts.insert("r".into(), "f".repeat(64));
-    s.write(|db| {
-        db.execute("UPDATE runtime_tasks SET plan_json=json_set(plan_json,'$.verification',json(?)) WHERE task_id='t'",
-            [json!([["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"]]).to_string()])?;
-        Ok(())
-    })
-    .unwrap();
-    let question = exhaust_environment_waits(&s);
-    answer(&s, &question, "accept_unverified");
-    let empty = json!({"verification":[]});
-    let reply = s
-        .write(|db| submit_verification_tx(db, "t", "coordinator", "none-left", &empty))
-        .unwrap();
-    assert_eq!(reply["state"], "RECONCILING");
-    assert_eq!(state(&s), "RECONCILING");
-    let limit = s
-        .read(|db| gaps(db, "t"))
-        .unwrap()
-        .into_values()
-        .next()
-        .unwrap();
-    s.write(|db| {
-        submit_synthesis_tx(
-            db,
-            "t",
-            &json!({"outcomes":[{"id":"goal","status":"done","evidence":"r"}],"text":"Done",
-        "not_verified":[{"item":limit,"blocker":"Accepted by the owner without verification."}]}),
-        )
-    })
-    .unwrap();
-    s.write(|db| complete_tx(db, "t", &e)).unwrap();
-    assert_eq!(state(&s), "COMPLETED");
-    assert!(events(&s, "VERIFICATION_PASSED").is_empty());
-    assert_eq!(
-        events(&s, "VERIFICATION_REVISED").last().unwrap()["accepted_unverified"],
-        json!([["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"]])
-    );
-
-    // Another command still in the plan: an empty procedure is refused.
-    let (_p2, s2, _o2, _e2) = setup();
-    s2.write(|db| {
-        db.execute("UPDATE runtime_tasks SET plan_json=json_set(plan_json,'$.verification',json(?)) WHERE task_id='t'",
-            [json!([["scripts/cortex-xtask.sh", "test-fast", "--only", "cargo"], ["cargo", "test"]]).to_string()])?;
-        Ok(())
-    })
-    .unwrap();
-    let question = exhaust_environment_waits(&s2);
-    answer(&s2, &question, "accept_unverified");
-    assert_eq!(
-        s2.write(|db| submit_verification_tx(db, "t", "coordinator", "none-left", &empty))
-            .unwrap_err()
-            .code(),
-        "verification_required"
-    );
 }
 
 const BROKEN_OUTPUT: &str = "test a::b ... FAILED\nthread 'a::b' (7) panicked at src/a.rs:1:1:\nassertion failed: left == right\n";

@@ -4460,7 +4460,7 @@ mod restart_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn the_sixth_coordinator_interruption_series_waits_across_restart_and_resumes_once() {
+    fn the_sixth_coordinator_interruption_series_pauses_across_restart_and_resumes_once() {
         use cortex_core::lifecycle::automatic;
 
         let (root, mut store) = empty_store();
@@ -4505,7 +4505,7 @@ mod restart_tests {
         assert_eq!(count(&store, "USER_QUESTION_REQUESTED"), 0);
         drop(store);
         store = reopen();
-        let question = store
+        let owner_epoch = store
             .write(|db| {
                 // A newly interrupted turn's effect has no final receipt.
                 db.execute(
@@ -4558,38 +4558,30 @@ mod restart_tests {
                     [&credential.channel_id],
                 )?;
                 automatic::finish_consultation_tx(db, "t", owed.event, automatic::ConsultationDecision::AskOwner)?;
-                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::WaitingUser);
-                assert_eq!(domain::stop_tx(db, "t", reason)?, TaskState::WaitingUser);
+                // A process matter: the runtime pauses the task itself with its report;
+                // the consultation's wording is part of that report, never a question.
+                assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Paused);
                 assert!(automatic::owed(db, "t")?.is_none());
-                let (id, text): (String, String) = db.query_row(
-                    "SELECT id,text FROM pending_questions WHERE task_id='t' AND status='open'",
+                let report: Value = serde_json::from_str(&db.query_row(
+                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='TASK_PAUSED_BY_RUNTIME'",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
-                assert_eq!(text, sixth);
-                let asked: String = db.query_row(
-                    "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let asked: Value = serde_json::from_str(&asked)?;
-                assert_eq!(asked["question_id"], id);
-                assert_eq!(asked["question"], text);
-                assert_eq!(asked["blocker"], reason);
-                assert_eq!(asked["option_ids"], json!(["retry_now", "other_approach", "retry_later"]));
-                Ok(id)
+                    |r| r.get::<_, String>(0),
+                )?)?;
+                assert_eq!(report["reason"], reason);
+                assert_eq!(report["evidence"]["consultation"]["assessment"], sixth);
+                Ok(owner)
             })
             .unwrap();
         drop(store);
         store = reopen();
         store
             .write(|db| {
-                // The startup recovery path must preserve this exact question;
-                // even an unresolved effect cannot turn it back into a retry.
+                // The startup recovery path keeps the runtime's pause; an unresolved
+                // effect cannot turn it back into a retry.
                 recover_task_tx(
                     db,
                     "t",
-                    "WAITING_USER",
+                    "PAUSED",
                     "owner".into(),
                     1,
                     false,
@@ -4597,14 +4589,15 @@ mod restart_tests {
                     Some("boot-after-interruption"),
                     false,
                 )?;
-                assert_eq!(domain::task_tx(db, "t")?, (TaskState::WaitingUser, 4));
+                assert_eq!(domain::task_tx(db, "t")?, (TaskState::Paused, 4));
                 assert!(automatic::owed(db, "t")?.is_none());
-                assert!(waits::answer_tx(db, "t", &question, "retry_now", "text", None)?);
-                assert!(!waits::answer_tx(db, "t", &question, "retry_now", "text", None)?);
+                // The owner's Resume: a fresh repair continuation that settles the
+                // unknown effect for re-verification.
+                let version = domain::pause_version_tx(db, "t")?;
+                domain::owner_pause_tx(db, "t", &owner_epoch, "resume-runtime-pause", true, version)?;
                 let event = automatic::owed(db, "t")?.unwrap().event;
                 let resumed = automatic::resume_tx(db, "t", event)?.unwrap();
-                assert_eq!(resumed["owner_question"], question);
-                assert_eq!(resumed["owner_choice"], "retry_now");
+                assert_eq!(resumed["strategy"], "repair");
                 assert_eq!(resumed["uncertainty"][0]["operation"], "project_write");
                 assert!(automatic::resume_tx(db, "t", event)?.is_none());
                 assert_eq!(domain::task_tx(db, "t")?, (TaskState::Planning, 4));
@@ -4616,7 +4609,7 @@ mod restart_tests {
                 )?;
                 assert_eq!((outcome.as_str(), settlement.as_str()), ("unknown", "runtime_reverify"));
 
-                // The answer opens a fresh window without consuming a rung or a sighting.
+                // The Resume opens a fresh window without consuming a rung or a sighting.
                 assert_eq!(domain::stop_tx(db, "t", reason)?, TaskState::Recovering);
                 let owed = automatic::owed(db, "t")?.unwrap();
                 assert_eq!(owed.evidence["loop"]["count"], 1);
@@ -4626,7 +4619,7 @@ mod restart_tests {
             .unwrap();
         assert_eq!(count(&store, "AUTOMATIC_PAUSED"), 5);
         assert_eq!(count(&store, "AUTOMATIC_RESUMED"), 8);
-        assert_eq!(count(&store, "USER_QUESTION_REQUESTED"), 1);
+        assert_eq!(count(&store, "USER_QUESTION_REQUESTED"), 0);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

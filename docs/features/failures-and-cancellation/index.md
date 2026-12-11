@@ -227,7 +227,9 @@ Replacement requires evidence that superseded work has settled. The Rust recover
   approach. Without real progress, the third identical interruption starts a cooldown;
   each recurrence schedules the next one. The first five waits are 5, 15, 30,
   60 and 60 minutes. On the sixth series, the runtime records the reason and
-  asks the owner instead of scheduling another cooldown. The question survives
+  hands the stop to the bounded technical recovery consultation instead of
+  scheduling another cooldown; when that finds nothing more to try, the runtime
+  [pauses the task itself](#the-runtimes-own-pause). The pause survives
   restart. Real progress such as a completed node or passed check resets the
   series; accepting a new plan by itself does not. On resumption, the runtime
   re-verifies uncertain effects rather than replaying the interrupted prompt.
@@ -257,7 +259,8 @@ Replacement requires evidence that superseded work has settled. The Rust recover
   restarts of one node lineage since the task last made progress (`TASK_PROGRESS`),
   was reopened or the owner chose Retry are counted (`restart_retry` on
   `ASSIGNMENT_RETRIED`); after 3 the next restart waits like an exhausted lineage
-  (`infrastructure_wait`, one `LOOP_BROKEN`) and the owner is asked. At a service stop
+  (`infrastructure_wait`, one `LOOP_BROKEN`), and after 2 such waits the runtime
+  pauses the task with its report. At a service stop
   the runtime records, once per running worker, what its retained copy changed and
   the engine session it held (`ASSIGNMENT_CHECKPOINT_RECORDED`, `engine_session`);
   the retry reports `observed_session: saved` when such a session is on record, and
@@ -268,33 +271,29 @@ Replacement requires evidence that superseded work has settled. The Rust recover
   reach a safe point: a turn cannot be held inside the stop bound, so the stop ends
   it and the checkpoint carries what was recorded.
 
-  **Owner question after a persistent infrastructure failure.** When a worker node's
+  **Runtime decision after a persistent infrastructure failure.** When a worker node's
   infrastructure budget is spent (6 ordinary retries of a lineage, 6 route failures, or
-  the restart cap) the runtime opens one owner question (`USER_QUESTION_REQUESTED` with
-  `runtime_infra`, dedup key `runtime:infra:...`) with fixed options it owns, no model
-  call: Retry now (`retry_now`: `OWNER_RETRY_REQUESTED` lifts every pending delay),
-  Pause the task (`pause`, the option's `after: pause`) and Close as is (`close_as_is`,
-  the owner's uncertified close). The task keeps its state, independent nodes run on and
-  the node keeps waiting on its growing delay. No second question opens while one is
-  open; after an answer, a further loss asks again. Waiting for engine capacity
-  (`capacity_unavailable`) is a process matter and opens no question: the node keeps
-  waiting on the growing delay and the runtime records
-  `CAPACITY_WAIT_DECIDED_BY_RUNTIME` (`decision: keep_waiting`) once per node lineage. The answer is recorded as
-  `INFRASTRUCTURE_QUESTION_ANSWERED`. While such a question is open in the store, the
-  Workspace decision projection shows it `pending` with `decisions.answer` allowed, in
-  whatever non-terminal state the task kept (`EXECUTING` included); only a paused task
-  shows it without operations until Resume. The answer resolves the question by its own
-  id, so a later question of the task does not make it unanswerable. An unanswered runtime question (any `runtime:infra:`
-  key, including the stall and dependency-no-progress questions) never outlives what it
-  reports: the runtime marks it superseded (the owner sees the quiet withdrawn line) and
-  records `RUNTIME_QUESTION_WITHDRAWN` with the reason `plan_superseded` (a later plan
-  revision was accepted), `node_not_in_plan` or `condition_cleared` (its node completed,
-  or the task made progress after a task-wide stall question). The check runs on
+  the restart cap) the runtime decides by itself and opens no owner question. It keeps
+  retrying the node on the growing delay and records that decision once per series
+  (`INFRASTRUCTURE_WAIT_DECIDED_BY_RUNTIME`, `decision: retry_on_growing_delay`); the
+  task keeps its state and independent nodes run on. After 3 such waits (5, 10 and 20
+  minutes; 2 for restarts) the next loss [pauses the task](#the-runtimes-own-pause) with
+  a report (`situation: worker_infrastructure`, the node, the failure class and what was
+  tried). The owner's Resume starts a fresh budget: the lineage, restart and route counts
+  restart after it. Waiting for engine capacity (`capacity_unavailable`) is a process
+  matter that is never paused: the node keeps waiting on the growing delay and the
+  runtime records `CAPACITY_WAIT_DECIDED_BY_RUNTIME` (`decision: keep_waiting`) once per
+  node lineage. A runtime question an earlier version left open in a store (any
+  `runtime:infra:` key, including the former stall and dependency-no-progress questions)
+  stays answerable: its answer is recorded as `INFRASTRUCTURE_QUESTION_ANSWERED`, the
+  Workspace decision projection shows it `pending` with `decisions.answer` allowed in
+  whatever non-terminal state the task kept, and it never outlives what it reports: the
+  runtime marks it superseded and records `RUNTIME_QUESTION_WITHDRAWN` with the reason
+  `plan_superseded`, `node_not_in_plan` or `condition_cleared` (its node completed, or
+  the task made progress after a task-wide stall question). The check runs on
   `PLAN_ACCEPTED`, on every `TASK_PROGRESS`, in the stall sweep and once per store at
-  service start, so a question left stale by an earlier run disappears on the next
-  start. This is the only owner question the runtime words
-  itself (the guard `owner_question_requires_model_author` exempts exactly the payloads
-  that carry `runtime_infra`). A model that lost the same node lineage twice
+  service start. The guard `owner_question_requires_model_author` exempts exactly the
+  payloads that carry `runtime_infra`. A model that lost the same node lineage twice
   is routed away from on the next dispatch (another model when one is usable,
   preferably another engine) without raising the tier. A quality retry
   (`result_refused`, `degenerate_turn`, `indeterminate`) escalates the node, and
@@ -625,14 +624,15 @@ state. The runtime's own bounds, in the order a stuck task meets them:
 | State or wait | What bounds it | Exit |
 | --- | --- | --- |
 | One coordinator or worker turn that acts without effect | `tool_loop`, `tool_calls` and `silence` above, and the text rules; every trip is a degenerate turn | the turn is cancelled and retried once in a fresh session, then on another model, then a continuation on an escalated rung |
-| PLANNING, RECONCILING, RECOVERING (coordinator turns) | 3 `NATIVE_COORDINATOR_CONTINUED` turns since the last `PLAN_ACCEPTED`, `VERIFICATION_*`, `REPLAN_REQUEST_ACCEPTED`, owner answer, owner steering, `AUTOMATIC_RESUMED` or `OWNER_TASK_RESUMED`; 128 runtime steps in all (`native_progress_limit`) | `coordinator_no_progress_limit`: the first sighting repairs, the second moves the coordinator to another model (`reassign`), the third is the runtime's own owner question (`LOOP_BROKEN` `ask_owner`, answers Continue / close as is, no model call). `native_progress_limit` is an owner stop question |
+| PLANNING, RECONCILING, RECOVERING (coordinator turns) | 3 `NATIVE_COORDINATOR_CONTINUED` turns since the last `PLAN_ACCEPTED`, `VERIFICATION_*`, `REPLAN_REQUEST_ACCEPTED`, owner answer, owner steering, `AUTOMATIC_RESUMED` or `OWNER_TASK_RESUMED`; 128 runtime steps in all (`native_progress_limit`) | `coordinator_no_progress_limit`: the first sighting repairs, the second moves the coordinator to another model (`reassign`), the third goes to the bounded technical recovery consultation and then the runtime's own pause (`LOOP_BROKEN` `runtime_pause`, no owner question). `native_progress_limit` is an owner stop question |
 | EXECUTING (waiting for workers) | each worker turn is bounded as above; a lost process ends the turn at once (transport close), a live but silent one after 20 minutes of silence; a slot or scope wait has the scheduler's 30-minute `scheduler_capacity_timeout` (not while the holder is observed alive) | the node is replaced on the lost-worker path (`ASSIGNMENT_RETRIED`), then the strategy ladder |
-| REVIEWING | reviewers are workers: the same bounds; a fix and review round ends on unchanged files or repeated findings (`review_no_progress`) | continuation on the next rung; the loop guard asks the owner when every rung was used |
+| REVIEWING | reviewers are workers: the same bounds; a fix and review round ends on unchanged files or repeated findings (`review_no_progress`) | continuation on the next rung; the loop guard pauses the task with its report when every rung and the consultation were used |
 | VERIFYING | the runtime's own commands run until they exit (no time limit by design); an environment failure is rerun then waited; a timeout, memory-pressure or failing-test outcome is rerun once, alone on the host (a passing rerun of a test is a recorded flake); a command that fails identically on the task's base revision is a broken verifier and goes to the coordinator; a product failure in an owned file is a targeted repair, at most two per command | the owner's Stop ends a command; a check that fails the same way repeatedly reaches the loop guard |
 | WAITING_USER | the owner's question (its card and notification are the visible state); no model call while it is open | the owner's answer, Continue, close as is, or Stop |
 | Obstacle holds (access, external outage) | an owner action card or the runtime's recheck at 1, 2, 5, 10 and then every 30 minutes, without model calls | resolved by the owner or the recheck; the owner can dismiss |
 | Provider route, capacity and quota holds | a recorded hold with its own expiry or probe; a waiting worker shows `waiting_for_engine_capacity` | the hold ends by itself or the owner changes the route |
-| Infrastructure interruptions | 3 identical interruptions pause with back-off; a sixth coordinator-turn series asks the owner | resume after 5, 15, 30, then 60 minutes; the owner's answer |
+| Infrastructure interruptions | 3 identical interruptions pause with back-off; a sixth coordinator-turn series goes to the consultation, then the runtime's own pause | resume after 5, 15, 30, then 60 minutes; the owner's Resume or message |
+| The runtime's own pause | bounded series of strategies used up (see below) | the owner's Resume or message; no model call while paused |
 | Sprint impact check, revision review | a coordinator turn (bounded as above) and a mandatory independent review | the owner's Apply or Reject in Hybrid and Manual sprints |
 
 What no runtime bound ends: a verification or worker command that is still
@@ -641,6 +641,44 @@ and an unanswered owner question (by design the task waits for the owner). The
 engine's token use during one turn is reported only when the prompt ends, so no
 per-turn token budget can be enforced; the call, repetition and silence bounds
 stand in for it.
+
+### The runtime's own pause
+
+A process matter is never an owner question. When the runtime's strategies for one
+situation are used up, it pauses the task itself with a recorded report
+(`cortex_core::lifecycle::runtime_pause`). Before that it always tries its next
+strategy through the existing transitions, with bounded totals:
+
+| Situation | Strategies tried first | Pause |
+| --- | --- | --- |
+| A stop that took every rung of the strategy ladder (verification, review, goal, worker, coordinator no-progress) | repair, escalated route, senior consultation, reassignment; then the technical recovery consultation, which may grant at most 2 retries with new guidance per loop (`CONSULTATION_RETRY_LIMIT`) | the consultation's `ask_owner`, its 4th attempt without a decision (`CONSULTATION_ATTEMPT_LIMIT`), or the next exhaustion after 2 granted retries |
+| The no-progress verification guard (`verification_no_progress`) | the repair cycles the guard counted | at once, without a consultation |
+| The sixth series of identical coordinator interruptions, the path limit, the replan limit, two coordinator turns without a first plan, a verifier environment that keeps failing | the waits and retries described above, then the technical recovery consultation | as for the ladder |
+| A persistent infrastructure failure of a worker node | the retry budget, then 3 growing waits (2 for restarts) | the next loss |
+| A dependency decision without progress | two coordinator decision turns, then one replan of the step | the next dead end of the same node |
+| A coordinator planning turn without a plan after the ladder's consultation | the ladder up to the consultation | at once |
+| A stall (no driver, no recorded wait, nothing recorded for 10 minutes) | one technical stop (`task_stalled`) that hands the task to its coordinator | the next stall |
+
+The pause records:
+
+- `TASK_PAUSED_BY_RUNTIME` with the situation, the reason, the node, what was tried,
+  what stays blocked, the evidence (for a ladder loop its key, count, the stop text and
+  the consultation's assessment) and the plain-language message;
+- a runtime notice in the task's conversation (`workspace_runtime_notice`, a system
+  row) with the same message in the task's language;
+- for a loop, a fresh `repair` continuation (`runtime_pause: true`) and `LOOP_BROKEN`
+  with the action `runtime_pause`;
+- the pause itself through the same record an owner pause writes
+  (`OWNER_TASK_PAUSED`, `initiator: runtime`, `runtimePause`): open waits are kept and
+  Resume restores exactly the saved state.
+
+Nothing runs while the task is paused. The owner continues it by Resume or by sending
+a message (a message resumes a paused task and is delivered as steering). Resume of a
+runtime pause (`OWNER_TASK_RESUMED` with `runtime_pause`) is owner input: every loop
+window, the infrastructure lineage and restart counts, the dependency replan and the
+coordinator return and replan budgets start afresh, so the runtime gets one more
+bounded round; for the no-progress guard it runs exactly one more cycle, while a
+message is new steering and starts a new guard window.
 
 ### Continuing an interrupted worker
 

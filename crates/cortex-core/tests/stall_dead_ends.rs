@@ -1,7 +1,9 @@
 //! Dead ends never loop silently: two coordinator turns that ended without a decision on
 //! one wait snapshot start no third turn and return the task to its coordinator for a
-//! replan; a second such dead end of the same node asks the owner; a task with no next
-//! action is found by the stall watchdog; a resume asks instead of restarting the same loop.
+//! replan; a second such dead end of the same node pauses the task with the runtime's
+//! report; a task with no next action is found by the stall watchdog, handed to the
+//! technical stop once and then paused; a resume never restarts the same loop. None of
+//! these is an owner question.
 mod support;
 use cortex_core::{
     channels::{self, Principal},
@@ -11,8 +13,23 @@ use cortex_core::{
     CoreResult, Store,
 };
 use rusqlite::Transaction;
-use serde_json::json;
+use serde_json::{json, Value};
 use support::*;
+
+fn open_questions(db: &Transaction<'_>) -> CoreResult<i64> {
+    Ok(db.query_row(
+        "SELECT count(*) FROM pending_questions WHERE task_id='t' AND status='open'",
+        [],
+        |r| r.get(0),
+    )?)
+}
+fn reports(db: &Transaction<'_>) -> CoreResult<Vec<Value>> {
+    let rows = db
+        .prepare("SELECT payload_json FROM runtime_events WHERE task_id='t' AND type=? ORDER BY id")?
+        .query_map([lifecycle::runtime_pause::EVENT], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.iter().map(|r| serde_json::from_str(r).unwrap()).collect())
+}
 
 fn setup() -> (Project, Store, OwnerEpoch) {
     let p = Project::new();
@@ -78,75 +95,18 @@ fn replanned_once(db: &Transaction<'_>) -> CoreResult<()> {
 /// Owner store 2026-12-11 (task t_977ec5b7…, revision 10): the `evidence` worker parked
 /// on a checkpoint whose needed result was a repair outside its scope, both decision
 /// turns ended without a decision and the runtime asked the owner a stall question.
-/// The runtime now hands the checkpoint to its coordinator as a replan instead.
+/// The runtime hands the checkpoint to its coordinator as a replan; a repeat after that
+/// replan pauses the task with the runtime's report, and Resume allows a fresh replan.
 #[test]
-fn two_empty_dependency_turns_replan_the_task_through_its_coordinator() {
-    let (_project, store, owner) = setup();
-    store
-        .write(|db| {
-            node(db, "pin_pilot_visuals")?;
-            let mut wait = json!({"wait_id":"ww_repair","task_id":"t","revision":1,
-                "node_id":"pin_pilot_visuals","kind":"dependency","status":"parked",
-                "checkpoint":{"blocker_evidence":"scenarios.rs:411 expected a 52px phone row but observed 53px; native UI is outside this assignment's authorized changes",
-                    "needed_result":"Repair the 53px phone row in the native UI, then rerun the identical fixture capture"}});
-            lifecycle::waits::change_tx(db, &mut wait)?;
-            let prompt = dependency::prompt(db, "t", dependency::pending(db, "t")?.unwrap())?;
-            let snapshot = prompt["decision_snapshot"].as_str().unwrap().to_owned();
-            for repair in [false, true] {
-                assert!(dependency::pending(db, "t")?.is_some(), "turn (repair={repair}) may start");
-                let channel = channels::issue_tx(
-                    db,
-                    "t",
-                    &owner,
-                    Principal::DependencyHandoff { wait: "ww_repair", snapshot: &snapshot, repair },
-                )?;
-                channels::revoke_tx(db, &channel.channel_id)?;
-                dependency::unresolved_turn(db, "t", "ww_repair", &snapshot, repair)?;
-            }
-            assert!(dependency::pending(db, "t")?.is_none(), "no third identical turn");
-            assert!(dependency::no_progress_tx(db, "t")?, "the runtime acts on the dead end");
-            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Recovering);
-            let open: i64 = db.query_row(
-                "SELECT count(*) FROM pending_questions WHERE task_id='t' AND status='open'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(open, 0, "the owner is not asked while the coordinator can replan");
-            let returned: serde_json::Value = serde_json::from_str(&db.query_row(
-                "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='RETURNED_TO_COORDINATOR'",
-                [],
-                |r| r.get::<_, String>(0),
-            )?)
-            .unwrap();
-            assert_eq!(returned["reason"], dependency::REPLAN_REASON);
-            assert_eq!(returned["handoff"]["node"], "pin_pilot_visuals");
-            assert_eq!(returned["dependency"]["wait_id"], "ww_repair");
-            assert_eq!(returned["dependency"]["decision_snapshot"], snapshot.as_str());
-            assert!(returned["dependency"]["checkpoint"]["needed_result"]
-                .as_str()
-                .unwrap()
-                .contains("Repair the 53px phone row"));
-            let recorded: i64 = db.query_row(
-                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='DEPENDENCY_NO_PROGRESS'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(recorded, 1);
-            Ok(())
-        })
-        .unwrap();
-}
-
-#[test]
-fn a_repeated_dependency_dead_end_after_the_replan_asks_the_owner() {
+fn a_repeated_dependency_dead_end_after_the_replan_is_paused_by_the_runtime() {
     let (_project, store, owner) = setup();
     store
         .write(|db| {
             replanned_once(db)?;
             let snapshot = two_empty_turns(db, &owner)?;
             assert!(dependency::pending(db, "t")?.is_none(), "no third turn, even hours later");
-            assert!(dependency::no_progress_tx(db, "t")?, "the owner question opens");
-            assert!(!dependency::no_progress_tx(db, "t")?, "asked once");
+            assert!(dependency::no_progress_tx(db, "t")?, "the runtime pauses the task");
+            assert!(!dependency::no_progress_tx(db, "t")?, "paused once");
             let events: i64 = db.query_row(
                 "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='DEPENDENCY_NO_PROGRESS'
                  AND json_extract(payload_json,'$.decision_snapshot')=?",
@@ -154,26 +114,24 @@ fn a_repeated_dependency_dead_end_after_the_replan_asks_the_owner() {
                 |r| r.get(0),
             )?;
             assert_eq!(events, 1);
-            let (text, options): (String, String) = db.query_row(
-                "SELECT text,options_json FROM pending_questions WHERE task_id='t' AND status='open'",
+            assert_eq!(open_questions(db)?, 0, "no owner question");
+            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
+            let report = reports(db)?;
+            assert_eq!(report.len(), 1);
+            assert_eq!(report[0]["situation"], "dependency_no_progress");
+            assert_eq!(report[0]["node"], "pin_pilot_visuals");
+            assert_eq!(report[0]["tried"].as_array().unwrap().len(), 2);
+            assert!(report[0]["message"].as_str().unwrap().contains("waits on a dependency"));
+            // The owner's Resume is new input: the runtime replans the step again.
+            let version = domain::pause_version_tx(db, "t")?;
+            domain::owner_pause_tx(db, "t", &owner, "resume-1", true, version)?;
+            let returned: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='RETURNED_TO_COORDINATOR'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )?;
-            assert!(text.contains("not progressing"));
-            let options: serde_json::Value = serde_json::from_str(&options).unwrap();
-            assert_eq!(options.as_array().unwrap().len(), 4);
-            assert_eq!(options[2]["after"], "pause");
-            assert_eq!(options[3]["action"], "close_as_is");
-            // The owner's retry is new input: a fresh decision is allowed.
-            let saved: serde_json::Value = serde_json::from_str(&db.query_row(
-                "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='USER_QUESTION_REQUESTED'",
-                [],
-                |r| r.get::<_, String>(0),
-            )?)
-            .unwrap();
-            infrastructure_answer_tx(db, "t", &saved, "retry_now", Some(0))?;
-            assert!(dependency::pending(db, "t")?.is_some());
-            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Executing);
+            assert_eq!(returned, 2, "a fresh replan after Resume");
+            assert_ne!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
             Ok(())
         })
         .unwrap();
@@ -209,7 +167,7 @@ fn no_owner_question_while_independent_work_is_still_running() {
 }
 
 #[test]
-fn resume_with_an_empty_decision_asks_instead_of_restarting_the_loop() {
+fn resume_with_an_empty_decision_pauses_instead_of_restarting_the_loop() {
     let (_project, store, owner) = setup();
     store
         .write(|db| {
@@ -219,19 +177,20 @@ fn resume_with_an_empty_decision_asks_instead_of_restarting_the_loop() {
             let version = domain::pause_version_tx(db, "t")?;
             domain::owner_pause_tx(db, "t", &owner, "resume-1", true, version)?;
             assert!(dependency::pending(db, "t")?.is_none(), "resume starts no identical turn");
-            let open: i64 = db.query_row(
-                "SELECT count(*) FROM pending_questions WHERE task_id='t' AND status='open'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(open, 1, "the resumed task asks immediately");
+            assert_eq!(open_questions(db)?, 0);
+            assert_eq!(
+                domain::task_tx(db, "t")?.0,
+                cortex_core::TaskState::Paused,
+                "the resumed task is paused again by the runtime with its report"
+            );
+            assert_eq!(reports(db)?.len(), 1);
             Ok(())
         })
         .unwrap();
 }
 
 #[test]
-fn a_task_with_no_next_action_is_escalated_by_the_stall_watchdog() {
+fn a_task_with_no_next_action_is_stopped_then_paused_by_the_stall_watchdog() {
     let (_project, store, _owner) = setup();
     store
         .write(|db| {
@@ -249,27 +208,36 @@ fn a_task_with_no_next_action_is_escalated_by_the_stall_watchdog() {
                 |r| r.get(0),
             )?;
             assert_eq!(detected, 1);
-            let options: String = db.query_row(
-                "SELECT options_json FROM pending_questions WHERE task_id='t' AND status='open'",
+            assert_eq!(open_questions(db)?, 0, "no owner question");
+            let action: String = db.query_row(
+                "SELECT json_extract(payload_json,'$.action') FROM runtime_events WHERE task_id='t' AND type='STALL_DETECTED'",
                 [],
                 |r| r.get(0),
             )?;
-            for label in ["Retry now", "Replan", "Pause", "Close as is"] {
-                assert!(options.contains(label), "{label}");
-            }
-            // The owner-visible question is itself the wait: nothing repeats.
-            assert!(!stall::stalled(db, "t", later + 3600, stall::STALL_SECS)?);
-            assert!(!stall::detect_tx(db, "t", later + 3600, stall::STALL_SECS)?);
+            assert_eq!(action, "technical_stop", "the runtime's next strategy first");
+            assert_ne!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
+            // The continuation ran and the task is idle again: the runtime pauses it.
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',blocker=NULL WHERE task_id='t'", [])?;
+            let again = later + stall::STALL_SECS + 60;
+            assert!(stall::detect_tx(db, "t", again, stall::STALL_SECS)?);
+            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
+            let report = reports(db)?;
+            assert_eq!(report.len(), 1);
+            assert_eq!(report[0]["situation"], "stall");
+            assert_eq!(open_questions(db)?, 0);
+            // The paused task is itself the recorded state: nothing repeats.
+            assert!(!stall::stalled(db, "t", again + 3600, stall::STALL_SECS)?);
+            assert!(!stall::detect_tx(db, "t", again + 3600, stall::STALL_SECS)?);
             Ok(())
         })
         .unwrap();
 }
 
-/// The fixed option labels of a runtime question are English whatever the task language
-/// (the body stays in the task's language); a question already open in an owner store with
-/// Russian labels still resolves when answered by one of those labels.
+/// The runtime's pause report is written in the task's language; a runtime question an
+/// earlier version left open in an owner store with Russian labels still resolves when
+/// answered by one of those labels.
 #[test]
-fn russian_task_gets_english_option_labels_and_old_russian_labels_still_answer() {
+fn russian_task_gets_a_russian_report_and_old_russian_labels_still_answer() {
     let (_project, store, owner) = setup();
     store
         .write(|db| {
@@ -277,28 +245,9 @@ fn russian_task_gets_english_option_labels_and_old_russian_labels_still_answer()
             replanned_once(db)?;
             two_empty_turns(db, &owner)?;
             assert!(dependency::no_progress_tx(db, "t")?);
-            let (text, options): (String, String) = db.query_row(
-                "SELECT text,options_json FROM pending_questions WHERE task_id='t' AND status='open'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            assert!(text.contains("не продвигается"), "the body stays Russian: {text}");
-            let options: serde_json::Value = serde_json::from_str(&options).unwrap();
-            let labels: Vec<_> = options
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|o| o["label"].as_str().unwrap())
-                .collect();
-            assert_eq!(
-                labels,
-                [
-                    "Retry now (allow it to try again)",
-                    "Replan the step",
-                    "Pause the task",
-                    "Close as is"
-                ]
-            );
+            let report = reports(db)?.pop().unwrap();
+            let text = report["message"].as_str().unwrap();
+            assert!(text.contains("ждёт зависимость") && text.contains("приостановил"), "the report is Russian: {text}");
             let choice = |db: &Transaction<'_>, id: &str| -> CoreResult<String> {
                 Ok(db.query_row(
                     "SELECT json_extract(payload_json,'$.choice') FROM runtime_events
@@ -325,7 +274,7 @@ fn russian_task_gets_english_option_labels_and_old_russian_labels_still_answer()
 }
 
 #[test]
-fn a_coordinator_turn_without_a_plan_after_the_consultation_asks_the_owner() {
+fn a_coordinator_turn_without_a_plan_after_the_consultation_is_paused_by_the_runtime() {
     use lifecycle::automatic::consultation_dead_end_tx;
     let (_project, store, _owner) = setup();
     store
@@ -337,27 +286,15 @@ fn a_coordinator_turn_without_a_plan_after_the_consultation_asks_the_owner() {
             // No coordinator turn has ended since the resume.
             assert!(!consultation_dead_end_tx(db, "t")?);
             event_tx(db, "t", "NATIVE_COORDINATOR_CONTINUED", json!({"state":"PLANNING"}))?;
-            assert!(consultation_dead_end_tx(db, "t")?, "the owner question opens");
-            let (options, ids): (String, String) = db.query_row(
-                "SELECT q.options_json,json_extract(e.payload_json,'$.option_ids') FROM pending_questions q,
-                 runtime_events e WHERE q.task_id='t' AND q.status='open' AND e.type='USER_QUESTION_REQUESTED'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let options: serde_json::Value = serde_json::from_str(&options).unwrap();
-            let labels: Vec<_> = options.as_array().unwrap().iter().map(|o| o["label"].as_str().unwrap()).collect();
-            assert_eq!(labels, ["Retry now", "Pause the task", "Close as is"]);
-            assert_eq!(options[1]["after"], "pause");
-            assert_eq!(options[2]["action"], "close_as_is");
-            assert_eq!(ids, r#"["retry_now","pause","close_as_is"]"#);
-            // Asked once; the open question keeps the driver ended.
-            assert!(consultation_dead_end_tx(db, "t")?);
-            let asked: i64 = db.query_row(
-                "SELECT count(*) FROM pending_questions WHERE task_id='t'",
-                [],
-                |r| r.get(0),
-            )?;
-            assert_eq!(asked, 1);
+            assert!(consultation_dead_end_tx(db, "t")?, "the runtime pauses the task");
+            assert_eq!(open_questions(db)?, 0);
+            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Paused);
+            let report = reports(db)?;
+            assert_eq!(report.len(), 1);
+            assert_eq!(report[0]["situation"], "consultation_no_plan");
+            // Paused once: a paused task is not planning, nothing more is recorded.
+            assert!(!consultation_dead_end_tx(db, "t")?);
+            assert_eq!(reports(db)?.len(), 1);
             Ok(())
         })
         .unwrap();
