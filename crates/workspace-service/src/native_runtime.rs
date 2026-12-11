@@ -3305,6 +3305,7 @@ impl Runtime {
                 liveness::liveness_nudge();
             }
             runtime.reconcile_after_merge_driver(&task).await;
+            runtime.follow_finish_update(&task);
         }));
         Ok(())
     }

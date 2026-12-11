@@ -378,10 +378,26 @@ export function sprintOutputWait(sprint: Sprint | null, taskId: string, pending?
   return pending?.taskId === taskId && pending.rank === null ? deliverableWaitText(pending.reason) : null;
 }
 
+/** A Finish that brought its moved target into the task branch, while Cortex updates the task:
+ *  the coordinator resolves the stopped merge (asking the owner in the conversation only for a
+ *  product decision), then fresh review and verification run. Null once the fresh result is ready,
+ *  and whenever the existing merge controls are the way forward (a handoff that returned, a request
+ *  that could not be confirmed or was not sent). */
+export function finishUpdateState(task: Task): { kind: "question" | "updating"; target: string; text: string } | null {
+  const merge = task.merge, target = merge?.finishUpdate?.target;
+  if (!merge || !target || task.status === "done" || task.status === "closed_unverified") return null;
+  if (task.status === "needs_you") return { kind: "question", target, text: "Waiting for your answer in the conversation" };
+  const resolving = !merge.finished && task.conflict !== "none" && merge.handoff?.state === "active";
+  const checking = merge.finished && merge.freshChecks?.state === "requested" && task.status !== "review" && task.status !== "ready_to_merge";
+  return resolving || checking ? { kind: "updating", target, text: `Updating from ${target}…` } : null;
+}
+
 /** Observed phases of a working task that are not running work. */
 const QUIET_PHASES = new Set(["waiting", "recovery", "unknown"]);
 function statusFact(task: Task, filesWait: TaskView["filesWait"], ctx: { target: string; running: number; title: (id: string) => string; sprint: Sprint | null; ready: (id: string) => boolean; pending?: SprintOrderPending | null; held?: boolean }): Fact {
   if (task.status === "closed_unverified") return { text: "Closed by you · Not verified", tone: "st-idle", icon: "alert" };
+  const updating = finishUpdateState(task);
+  if (updating) return updating.kind === "question" ? { text: updating.text, tone: "st-warn", icon: "question" } : { text: updating.text, tone: "st-run", icon: "loader", spin: true };
   const handoff = task.merge?.handoff?.state;
   if (task.conflict !== "none" && (task.merge?.gitState === "unknown" || handoff === "unknown" || handoff === "dispatch_unknown"))
     return { text: "Merge outcome unconfirmed", tone: "st-warn", icon: "alert" };

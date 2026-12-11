@@ -76,6 +76,20 @@ fn long_holder(state: &Path, name: &str) -> Option<Refused> {
         )
     })
 }
+/// How long an owner Git action waits for a background fetch of the same repository.
+pub const BACKGROUND_WAIT: Duration = Duration::from_secs(60);
+/// A live long holder that named itself a background holder (see `try_long_background`).
+fn background_holder(state: &Path, name: &str) -> bool {
+    let Ok(note) = read_json(&note_path(state, name), Value::Null) else {
+        return false;
+    };
+    let Some(pid) = note["pid"].as_u64().and_then(|p| i32::try_from(p).ok()) else {
+        return false;
+    };
+    let alive = unsafe { libc::kill(pid, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    alive && pid > 0 && note["background"] == true
+}
 pub struct Lock(File, Option<PathBuf>);
 impl Lock {
     /// Short holders only keep this lock for a read-modify-write of saved state, so a
@@ -121,29 +135,81 @@ impl Lock {
     ) -> Result<Self> {
         Self::new(state, name)?.named(state, name, code, message)
     }
-    pub fn try_long(
+    /// `try_long` for a background holder that only refreshes tracking refs (the
+    /// background fetch). Its note says so, and an owner Git action waits for it
+    /// (`long_after_background`) instead of being refused.
+    pub fn try_long_background(
         state: &Path,
         name: &str,
         code: &'static str,
         message: &'static str,
     ) -> Result<Option<Self>> {
         Self::try_new(state, name)?
-            .map(|lock| lock.named(state, name, code, message))
+            .map(|lock| lock.named_as(state, name, code, message, true))
             .transpose()
     }
-    fn named(
-        mut self,
+    /// `long` for an owner Git action: behind a background holder (a background fetch)
+    /// it waits, bounded by `BACKGROUND_WAIT` and without any other lock held, instead
+    /// of being refused. Any other long holder (a merge, commit, pull or push) still
+    /// refuses at once, so one Git-changing owner action per repository holds.
+    pub async fn long_after_background(
         state: &Path,
         name: &str,
         code: &'static str,
         message: &'static str,
     ) -> Result<Self> {
+        Self::long_after_background_for(state, name, code, message, BACKGROUND_WAIT).await
+    }
+    pub(crate) async fn long_after_background_for(
+        state: &Path,
+        name: &str,
+        code: &'static str,
+        message: &'static str,
+        wait: Duration,
+    ) -> Result<Self> {
+        let file = open_lock(state, name)?;
+        let started = Instant::now();
+        loop {
+            if try_flock(&file)? {
+                return Self(file, None).named(state, name, code, message);
+            }
+            let background = background_holder(state, name);
+            if !background || started.elapsed() >= wait {
+                if let Some(refusal) = long_holder(state, name) {
+                    return Err(refusal);
+                }
+            }
+            // A short holder, or a long one that has not written its note yet.
+            if !background && started.elapsed() >= Duration::from_secs(25) {
+                return Err(refuse("machine_busy", "Machine state is busy."));
+            }
+            tokio::time::sleep(Duration::from_millis(if background { 50 } else { 5 })).await;
+        }
+    }
+    fn named(
+        self,
+        state: &Path,
+        name: &str,
+        code: &'static str,
+        message: &'static str,
+    ) -> Result<Self> {
+        self.named_as(state, name, code, message, false)
+    }
+    fn named_as(
+        mut self,
+        state: &Path,
+        name: &str,
+        code: &'static str,
+        message: &'static str,
+        background: bool,
+    ) -> Result<Self> {
         debug_assert!(LONG_CODES.contains(&code));
         let note = note_path(state, name);
-        write_json(
-            &note,
-            &json!({"pid":std::process::id(),"code":code,"message":message}),
-        )?;
+        let mut held = json!({"pid":std::process::id(),"code":code,"message":message});
+        if background {
+            held["background"] = json!(true);
+        }
+        write_json(&note, &held)?;
         self.1 = Some(note);
         Ok(self)
     }

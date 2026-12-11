@@ -33,12 +33,13 @@ pub(in crate::machine) async fn run(
     let sprint_id = params["sprintId"]
         .as_str()
         .ok_or_else(|| refuse("invalid_sprint", "Unknown sprint."))?;
-    let _repo = Lock::long(
+    let _repo = Lock::long_after_background(
         state,
         &super::super::git::repo_lock(root),
         "integration_in_progress",
         REPO_BUSY,
-    )?;
+    )
+    .await?;
     let saved = super::super::native::product(state, project)?;
     let sprint = saved["sprints"]
         .as_array()

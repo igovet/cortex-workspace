@@ -1243,6 +1243,7 @@ async fn pull_request_fixture(scenario: &str) {
         external_checkout_id: None,
         owned_worktree: true,
         commit_accepted: false,
+        update_first: false,
     };
     assert_eq!(
         effects::apply(&plan, &mut unresolved, &mut g)
@@ -2297,6 +2298,7 @@ async fn finish_accepted_worktree(at_acceptance: bool) {
         external_checkout_id: None,
         owned_worktree: true,
         commit_accepted: !at_acceptance,
+        update_first: false,
     };
     assert_eq!(
         effects::apply(&plan, &mut product, &mut Git::new())
@@ -2326,4 +2328,195 @@ async fn finish_accepted_worktree(at_acceptance: bool) {
         saved["acceptance"]["branchCommit"]["sha"],
         git(&wt, &["rev-parse", "HEAD"])
     );
+}
+
+/// Finish while the target moved on: the confirmation commits the accepted result,
+/// brings the target into the task branch and never touches the target. A clean merge
+/// is a finished task merge waiting for its fresh checks; a conflict stays in the task
+/// worktree for the coordinator. Neither can be squashed before a fresh result.
+#[tokio::test]
+async fn finish_brings_a_moved_target_into_the_task_branch_before_any_squash() {
+    for conflicting in [false, true] {
+        finish_with_moved_target(conflicting).await;
+    }
+}
+async fn finish_with_moved_target(conflicting: bool) {
+    let env = Env::new("moved-target");
+    let (wt, record) = accepted_worktree(&env);
+    // `main` moves on after acceptance (another task merged into it).
+    let (file, text) = if conflicting {
+        ("a.txt", "main change\n")
+    } else {
+        ("c.txt", "main file\n")
+    };
+    fs::write(env.root.join(file), text).unwrap();
+    git(&env.root, &["add", "."]);
+    git(&env.root, &["commit", "-q", "-m", "Main moved"]);
+    let target = git(&env.root, &["rev-parse", "main"]);
+    let mut product =
+        json!({"tasks":{"t1":record},"sprints":[],"drafts":{},"messages":[],"comments":{}});
+    settings::write_json(&product_path(&env.state, "p1").unwrap(), &product).unwrap();
+    let params = json!({"confirmed":true,"taskId":"t1","digest":"d","method":"squash",
+        "message":"Owner squash","deleteWorktree":true});
+    let verified = json!({"resultId":"r1","version":2});
+    let plan = effects::Plan {
+        root: &env.root,
+        project: "p1",
+        state: &env.state,
+        task: "t1",
+        path: &wt,
+        source: "task",
+        target: "main",
+        method: "squash",
+        message: "Owner squash",
+        params: &params,
+        verified: &verified,
+        pending_paths: vec![],
+        target_tree: Some(env.root.clone()),
+        automatic: false,
+        already_landed: false,
+        verified_no_effect: false,
+        external_commit: None,
+        external_checkout_id: None,
+        owned_worktree: true,
+        commit_accepted: true,
+        update_first: true,
+    };
+    let reply = effects::apply(&plan, &mut product, &mut Git::new())
+        .await
+        .unwrap();
+    assert_eq!(reply["done"], false, "{reply}");
+    assert_eq!(reply["updating"], true, "{reply}");
+    assert!(reply["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Finish is available again"));
+    // The target is untouched and the worktree folder stays until a real squash.
+    assert_eq!(git(&env.root, &["rev-parse", "main"]), target);
+    assert!(wt.exists());
+    let saved = env.overlay();
+    assert!(saved["acceptance"].is_null());
+    assert_eq!(saved["merge"]["finishUpdate"]["target"], "main");
+    assert_eq!(saved["merge"]["conflictId"], reply["conflictId"]);
+    let accepted = git(
+        &wt,
+        &[
+            "log",
+            "-1",
+            "--format=%H",
+            "--author=Fixture",
+            "--grep=Accepted result v2",
+        ],
+    );
+    assert!(
+        !accepted.is_empty(),
+        "the accepted result was committed first"
+    );
+    if conflicting {
+        assert_eq!(reply["handback"], "conflict");
+        assert_eq!(saved["conflict"], "conflict");
+        assert_eq!(saved["merge"]["gitState"], "stopped");
+        assert_eq!(saved["merge"]["finished"], false);
+        assert_eq!(
+            git(&wt, &["diff", "--name-only", "--diff-filter=U"]),
+            "a.txt"
+        );
+        let request =
+            crate::machine::merge_control::finish_update_request(&saved, "p1", "e1").unwrap();
+        assert_eq!(request["action"], "handoff_merge");
+    } else {
+        assert_eq!(reply["handback"], "fresh_checks");
+        assert_eq!(saved["conflict"], "none");
+        assert_eq!(saved["merge"]["finished"], true);
+        assert_eq!(saved["merge"]["freshChecks"]["state"], "not_requested");
+        assert!(saved["status"].is_null(), "no longer Ready to merge");
+        assert_eq!(saved["changesBaseRevision"], target);
+        // One merge commit whose parents are the accepted commit and the target.
+        assert_eq!(
+            git(&wt, &["show", "-s", "--format=%P", "HEAD"]),
+            format!("{accepted} {target}")
+        );
+        assert_eq!(
+            saved["merge"]["freshChecks"]["revision"],
+            git(&wt, &["rev-parse", "HEAD"])
+        );
+        assert_clean(&wt);
+        let request =
+            crate::machine::merge_control::finish_update_request(&saved, "p1", "e1").unwrap();
+        assert_eq!(request["action"], "request_merge_checks");
+    }
+}
+
+/// An owner integration waits for a background fetch of the repository instead of being
+/// refused; any other long holder still refuses it at once.
+#[tokio::test]
+async fn an_owner_git_action_waits_for_a_background_fetch_but_not_for_a_merge() {
+    let env = Env::new("fetch-wait");
+    let name = crate::machine::git::repo_lock(&env.root);
+    let fetch = Lock::try_long_background(
+        &env.state,
+        &name,
+        "git_in_progress",
+        "A background fetch of this repository is running.",
+    )
+    .unwrap()
+    .unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(fetch);
+    });
+    let started = std::time::Instant::now();
+    let held = Lock::long_after_background(&env.state, &name, "integration_in_progress", REPO_BUSY)
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+    release.await.unwrap();
+    // A merge in progress (an ordinary long holder) refuses a second owner action at once.
+    let started = std::time::Instant::now();
+    let refused =
+        Lock::long_after_background(&env.state, &name, "integration_in_progress", REPO_BUSY)
+            .await
+            .err()
+            .unwrap();
+    assert_eq!(refused.code, "integration_in_progress");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    drop(held);
+    // A background fetch that outlasts the bound is reported, never waited on forever.
+    let _fetch = Lock::try_long_background(&env.state, &name, "git_in_progress", "Fetch running.")
+        .unwrap()
+        .unwrap();
+    let refused = Lock::long_after_background_for(
+        &env.state,
+        &name,
+        "integration_in_progress",
+        REPO_BUSY,
+        std::time::Duration::from_millis(200),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refused.code, "git_in_progress");
+}
+
+/// Deleting the worktree folder is offered when its only local work is the accepted result
+/// that Finish commits first; ignored files, other edits or a committed acceptance are not.
+#[tokio::test]
+async fn the_folder_can_go_when_its_only_local_work_is_the_accepted_result() {
+    let env = Env::new("cleanup-after-commit");
+    let (wt, mut record) = accepted_worktree(&env);
+    let all_local = |record: Value| async move {
+        crate::machine::task_facts_git::accepted_result_is_all_local_work(&record, &mut Git::new())
+            .await
+    };
+    // The fixture keeps an ignored file, which a commit never takes.
+    assert!(!all_local(record.clone()).await);
+    fs::remove_file(wt.join("ignored.log")).unwrap();
+    record["acceptedRevision"] =
+        json!(crate::machine::legacy_source::capture_for_acceptance(&wt).unwrap());
+    assert!(all_local(record.clone()).await);
+    let mut committed = record.clone();
+    committed["acceptance"]["committedDigest"] = json!("x");
+    assert!(!all_local(committed).await);
+    fs::write(wt.join("a.txt"), "edited after acceptance\n").unwrap();
+    assert!(!all_local(record).await);
 }

@@ -150,12 +150,13 @@ async fn run(
     }
     // The same order as every other holder of both: the repository lock is taken
     // here, after the close released the machine lock.
-    let _repo = Lock::long(
+    let _repo = Lock::long_after_background(
         state,
         &super::git::repo_lock(root),
         "integration_in_progress",
         REPO_BUSY,
-    )?;
+    )
+    .await?;
     // Rework may have won the repository lock while this close examined
     // its files. A pre-rework close can never commit in the new working cycle.
     let mut current = super::native::product(state, project)?;

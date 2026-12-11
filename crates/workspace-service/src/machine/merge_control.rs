@@ -1,5 +1,7 @@
 //! Owner controls for a single retained task merge. This overlay does not advance
 //! the runtime lifecycle or claim that a recorded request reached an engine.
+/// The runtime's next request for a merge that the owner's Finish started.
+pub(crate) use super::integration::finish_update::next_request as finish_update_request;
 use super::{git, integration, native::*, settings, task_merge};
 use cortex_core::workspace::control::Binding;
 use serde_json::{json, Value};

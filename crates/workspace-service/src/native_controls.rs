@@ -4077,6 +4077,74 @@ impl Runtime {
         }
     }
 
+    /// Continue a merge that the owner's Finish started (`integration::finish_update`):
+    /// hand a stopped merge to the task's coordinator, or request fresh review and
+    /// verification of a finished one, through the same control route as the owner's
+    /// Hand to the app and Request fresh checks. `None` when nothing is owed.
+    pub(crate) async fn continue_finish_update(
+        self: &Arc<Self>,
+        project: &str,
+        draft: &str,
+    ) -> io::Result<Option<Value>> {
+        let Some(state) = self.host.workspace_state.clone() else {
+            return Ok(None);
+        };
+        let (p, d) = (project.to_owned(), draft.to_owned());
+        let execution: Option<String> = self
+            .host
+            .executor
+            .read(move |db| {
+                Ok(db
+                    .query_row(
+                        "SELECT execution_id FROM workspace_tasks WHERE project_id=? AND task_id=?",
+                        (&p, &d),
+                        |row| row.get(0),
+                    )
+                    .optional()?)
+            })
+            .map_err(err)?
+            .await
+            .map_err(|_| failure("native_host_closed"))?
+            .map_err(err)?;
+        let Some(execution) = execution else {
+            return Ok(None);
+        };
+        let record = crate::machine::native_product(&state, project)
+            .map_err(|e| failure(e.code))?["tasks"][draft]
+            .clone();
+        let Some(request) =
+            crate::machine::merge_control::finish_update_request(&record, project, &execution)
+        else {
+            return Ok(None);
+        };
+        self.control_input(project.to_owned(), request, None)
+            .await
+            .map(Some)
+    }
+
+    /// After a coordinator turn on a merge settles: a merge that Finish started moves on
+    /// to its fresh checks without waiting for the owner. Runs once the control lane
+    /// this reconciliation holds is released.
+    pub(crate) fn follow_finish_update(self: &Arc<Self>, runtime: &str) {
+        if self.host.workspace_state.is_none() || *self.stop.borrow() {
+            return;
+        }
+        let (this, task) = (self.clone(), runtime.to_owned());
+        tokio::spawn(async move {
+            let read = this.host.executor.read(move |db| {
+                Ok(db.query_row(
+                    "SELECT w.project_id,w.task_id FROM workspace_tasks w JOIN workspace_executions e
+                     ON e.execution_id=w.execution_id AND e.task_id=w.task_id WHERE e.runtime_task_id=?",
+                    [&task], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)),
+                ).optional()?)
+            });
+            let Ok(read) = read else { return };
+            if let Ok(Ok(Some((project, draft)))) = read.await {
+                let _ = this.continue_finish_update(&project, &draft).await;
+            }
+        });
+    }
+
     /// A recovery hold that requires the legacy owner-initiated relaunch.
     async fn held_for_recovery(&self, task: &str) -> CoreResult<bool> {
         let task = task.to_owned();
@@ -4312,6 +4380,7 @@ impl Runtime {
             runtime.driver_ended(&task, &cancelled).await;
             done.send_replace(true);
             runtime.reconcile_after_merge_driver(&task).await;
+            runtime.follow_finish_update(&task);
         })
         .await;
         Ok(())

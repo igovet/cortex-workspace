@@ -163,6 +163,8 @@ export type MergeState = MergeSeed & {
     manifest: { sourceRevision: string; targetRevision: string; paths: string[]; complete: boolean; truncated: boolean };
   } | null;
   freshChecks?: { state: "not_requested" | "request_unknown" | "requested"; revision: string; requestId?: string } | null;
+  /** Set when the owner's Finish brought its moved target into the task branch: Cortex continues the update on its own. */
+  finishUpdate?: { target: string; targetRevision?: string; at?: number } | null;
   source: string; into: string; startedAt: number | null; handedAt: number | null; finishedAt: number | null;
   guidance: string | null; step: number; failure: string | null; finished: boolean;
   before: { status: TaskStatus; acceptance: Acceptance | null; result: Result | null; digest: string | null }; mock?: true;
@@ -237,7 +239,7 @@ export type Task = {
   merge: MergeState | null; resolvedBy: "cortex" | "you" | null;
   integration: Integration | null;
   /** `noChanges`: the machine found an answer-only result that changed no files, so there is nothing to commit. `pending`: its files are still being checked (no facts yet); `refreshing`: these are the last facts, being checked again. */
-  integrationFacts?: { targetBranch: string; alreadyInTarget: boolean; sameBranch?: boolean; commitAvailable?: boolean; noChanges?: boolean; pendingPaths?: string[]; otherUncommitted?: boolean; deleteWorktree?: { available: boolean; default: boolean; reason?: string }; reason?: string | null; pushStatus: "pushed" | "not_pushed" | "unknown" | null; pending?: boolean; refreshing?: boolean };
+  integrationFacts?: { targetBranch: string; alreadyInTarget: boolean; sameBranch?: boolean; commitAvailable?: boolean; noChanges?: boolean; pendingPaths?: string[]; otherUncommitted?: boolean; deleteWorktree?: { available: boolean; default: boolean; reason?: string; afterCommit?: boolean }; behindTarget?: number; reason?: string | null; pushStatus: "pushed" | "not_pushed" | "unknown" | null; pending?: boolean; refreshing?: boolean };
   closedAs: "as_is" | "cancel" | "external" | "unconfirmed" | null; notVerifiedByCortex: boolean;
   doneAt: number | null;
   /** Archiving keeps the pre-stop state and never certifies an unfinished result. */

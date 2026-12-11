@@ -39,6 +39,9 @@ pub(super) struct Plan<'a> {
     /// The task's own worktree still holds its accepted result uncommitted: commit it
     /// on the task branch before the squash or pull request.
     pub commit_accepted: bool,
+    /// An owner squash of the task's own worktree whose target moved on: the target is
+    /// brought into the task branch first (`finish_update`), never squashed unverified.
+    pub update_first: bool,
 }
 
 fn helper(name: &str) -> bool {
@@ -255,10 +258,11 @@ const OWNED: &[&str] = &[
     "acceptance",
     "automaticReady",
     "prAttempt",
+    "resolvedBy",
 ];
 /// Only this task's record changes; the rest of the saved product is re-read under a
 /// short machine lock, so owner edits made while Git ran are kept.
-fn save(plan: &Plan<'_>, product: &Value) -> Result<()> {
+pub(super) fn save(plan: &Plan<'_>, product: &Value) -> Result<()> {
     settings::save_task(
         plan.state,
         plan.project,
@@ -345,7 +349,7 @@ fn done(record: &mut Value, method: &str, plan: &Plan<'_>, source_head: &str) {
         record["integration"]["committed"] = json!(!plan.already_landed);
     }
 }
-fn fresh(plan: &Plan<'_>) -> Value {
+pub(super) fn fresh(plan: &Plan<'_>) -> Value {
     json!({"resultId":plan.verified["resultId"],"version":plan.verified["version"]})
 }
 pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -> Result<Value> {
@@ -423,6 +427,21 @@ pub(super) async fn apply(plan: &Plan<'_>, product: &mut Value, git: &mut Git) -
                 format!("The accepted changes were committed on {}. Push this branch from Git, then create the pull request.", plan.source),
             ));
         }
+    }
+    if plan.update_first
+        && !git
+            .success(
+                path,
+                &[
+                    "merge-base",
+                    "--is-ancestor",
+                    &format!("refs/heads/{}", plan.target),
+                    "HEAD",
+                ],
+            )
+            .await?
+    {
+        return super::finish_update::bring_in(plan, product, git).await;
     }
     // A PR names the already-pushed source. Merging or committing here would
     // change the SHA matched by the owner's acceptance and Push witness.

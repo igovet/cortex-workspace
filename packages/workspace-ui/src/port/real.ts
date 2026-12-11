@@ -3617,7 +3617,10 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
         }
         return ok();
       }
-      case "integrate": { const reply = await machine("product.integrate", task(command.taskId), { taskId: command.taskId, method: command.method, confirmed: command.confirmed, digest: command.digest, targetBranch: command.targetBranch, message: command.method === "pr" ? command.title ?? "" : command.message ?? "", body: command.message ?? "", draft: command.draft, deleteWorktree: command.deleteWorktree }); return withCleanup(ok(), reply, "Integration recorded."); }
+      case "integrate": { const reply = await machine("product.integrate", task(command.taskId), { taskId: command.taskId, method: command.method, confirmed: command.confirmed, digest: command.digest, targetBranch: command.targetBranch, message: command.method === "pr" ? command.title ?? "" : command.message ?? "", body: command.message ?? "", draft: command.draft, deleteWorktree: command.deleteWorktree }) as { updating?: boolean; reason?: string } | null;
+        // The target moved on: the confirmation brought it into the task branch, and Cortex now updates the task.
+        if (reply?.updating) return { ...ok(), outcome: "updating_from_target", message: reply.reason ?? "" };
+        return withCleanup(ok(), reply, "Integration recorded."); }
       case "set_target":
         if (command.taskId) { await taskCall(task(command.taskId), { action: "target", taskId: command.taskId, branch: command.branch }); return ok(); }
         await sprintPatch(await projectOfSprint(command.sprintId!), command.sprintId!, { targetBranch: command.branch });

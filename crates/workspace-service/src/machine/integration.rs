@@ -3,6 +3,7 @@
 //! nothing is ever delegated to another runtime.
 pub(super) mod conflicts;
 mod effects;
+pub(super) mod finish_update;
 mod sprint;
 mod update;
 use super::{
@@ -545,12 +546,14 @@ async fn integrate(
     }
     // One Git-changing owner action per repository, from admission to the recorded
     // outcome: a second one is refused at once, never interleaved or queued.
-    let _repo = Lock::long(
+    // A background fetch of the repository is waited for (bounded), never a refusal.
+    let _repo = Lock::long_after_background(
         state,
         &super::git::repo_lock(root),
         "integration_in_progress",
         REPO_BUSY,
-    )?;
+    )
+    .await?;
     // Bringing the target into the task branch is its own admission, under the same
     // repository lock; it never touches the target.
     if !automatic && params["method"] == "update" {
@@ -956,6 +959,10 @@ async fn integrate(
             "Install and sign in to GitHub CLI (gh) to create a pull request.",
         ));
     }
+    // The owner confirmed a squash of the task's own worktree while its target moved
+    // on: the confirmation first brings the target into the task branch (see
+    // `effects::apply`); the target itself is never touched before fresh checks.
+    let mut update_first = false;
     if binding.is_some() && method == "squash" {
         if params
             .get("deleteWorktree")
@@ -982,7 +989,10 @@ async fn integrate(
             )
             .await?
         {
-            return Err(refuse("review_required", "Update the task branch from the target, then run fresh checks and review it before squash."));
+            if automatic || !own_worktree {
+                return Err(refuse("review_required", "Update the task branch from the target, then run fresh checks and review it before squash."));
+            }
+            update_first = true;
         }
     }
     let same = |a: &Path, b: &Path| {
@@ -1102,6 +1112,7 @@ async fn integrate(
         external_checkout_id,
         owned_worktree: binding.is_some(),
         commit_accepted,
+        update_first,
     };
     let outcome = effects::apply(&plan, &mut product, git).await;
     // An overlay failure after Git is ambiguous, not safe to rerun.

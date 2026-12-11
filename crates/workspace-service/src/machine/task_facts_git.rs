@@ -609,8 +609,15 @@ pub async fn read(root: &Path, record: &Value, task: &str, git: &mut Git) -> Res
         if let Some(project) = id.split_once(":wt:").map(|(project, _)| project) {
             use cortex_core::workspace::worktrees;
             if let Err(error) = worktrees::cleanup_preflight(&store, project, task) {
-                facts["deleteWorktree"] =
-                    json!({"available":false,"default":true,"reason":error.code()});
+                // The only local work is the accepted result that the confirmation commits
+                // first: the folder can go once that commit and the squash succeed.
+                facts["deleteWorktree"] = if error.code() == "worktree_dirty"
+                    && accepted_result_is_all_local_work(record, git).await
+                {
+                    json!({"available":true,"default":true,"afterCommit":true})
+                } else {
+                    json!({"available":false,"default":true,"reason":error.code()})
+                };
             } else {
                 facts["deleteWorktree"] = json!({"available":true,"default":true});
             }
@@ -621,6 +628,59 @@ pub async fn read(root: &Path, record: &Value, task: &str, git: &mut Git) -> Res
         fields.remove("repairPaths");
     }
     Ok(facts)
+}
+
+/// Whether everything uncommitted in a task's own worktree is exactly its accepted result,
+/// still uncommitted, which Finish commits on the task branch before the squash
+/// (`commit_accepted`): no other operation, no ignored files and the accepted content.
+pub(super) async fn accepted_result_is_all_local_work(record: &Value, git: &mut Git) -> bool {
+    let Some(path) = record["checkout"]["path"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+    else {
+        return false;
+    };
+    let Some(accepted) = record["acceptedRevision"].as_str().map(str::to_owned) else {
+        return false;
+    };
+    if record["status"] != "ready_to_merge"
+        || !record["acceptance"].is_object()
+        || record["acceptance"]["committedDigest"].is_string()
+        || record["acceptance"]["branchCommit"]["state"] == "refused"
+        || !git.operation(&path).await.is_ok_and(|op| op.is_null())
+    {
+        return false;
+    }
+    // Ignored files are local work too, and a commit never takes them. The runtime's
+    // empty scratch root (`.tmp`) is not.
+    let Ok(ignored) = git
+        .out(
+            &path,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--ignored=matching",
+                "--untracked-files=all",
+            ],
+        )
+        .await
+    else {
+        return false;
+    };
+    let scratch_empty = std::fs::read_dir(path.join(".tmp")).is_ok_and(|mut d| d.next().is_none());
+    if ignored
+        .split('\0')
+        .any(|row| row.starts_with("!! ") && !(scratch_empty && row == "!! .tmp/"))
+    {
+        return false;
+    }
+    let probe = path.clone();
+    tokio::task::spawn_blocking(move || super::legacy_source::capture_for_acceptance(&probe).ok())
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|current| current == accepted)
 }
 
 pub(super) async fn read_for_finish(
@@ -732,6 +792,19 @@ async fn inspect(
     if git.out(&path, &["branch", "--show-current"]).await?.trim() == target {
         same_branch(root, &path, record, task, target, git, facts).await?;
         return Ok(());
+    }
+    // How far the target moved on since the task branch last took it in (the Finish
+    // dialog's comparison with the target).
+    if let Ok(count) = git
+        .out(
+            &path,
+            &["rev-list", "--count", &format!("HEAD..refs/heads/{target}")],
+        )
+        .await
+    {
+        if let Ok(count) = count.trim().parse::<u64>() {
+            facts["behindTarget"] = json!(count);
+        }
     }
     cross_branch(&path, record, target, git, facts).await
 }

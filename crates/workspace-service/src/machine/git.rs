@@ -2672,7 +2672,7 @@ impl Git {
         let Some(_permit) = admit() else {
             return skipped("host_busy");
         };
-        let Some(_repo) = Lock::try_long(
+        let Some(_repo) = Lock::try_long_background(
             state,
             &repo_lock(root),
             "git_in_progress",
@@ -3134,12 +3134,13 @@ impl Git {
         // Network and hook-running actions name themselves: a second Git action on this
         // project is then refused at once with that reason instead of waiting.
         let _lock = match action {
-            "fetch" | "pull" | "push" => Lock::long(state, &git_lock, "git_in_progress",
-                "A fetch, pull or push of this project is still running. Try again when it finishes.")?,
-            "commit" | "revert_commit" | "git_init" => Lock::long(state, &git_lock, "git_in_progress",
-                "A commit in this project is still running. Try again when it finishes.")?,
-            "pull_continue" | "pull_abort" => Lock::long(state, &git_lock, "git_in_progress",
-                "A pull of this project is still being continued or aborted. Try again when it finishes.")?,
+            // A background fetch is waited for (bounded); any other holder refuses.
+            "fetch" | "pull" | "push" => Lock::long_after_background(state, &git_lock, "git_in_progress",
+                "A fetch, pull or push of this project is still running. Try again when it finishes.").await?,
+            "commit" | "revert_commit" | "git_init" => Lock::long_after_background(state, &git_lock, "git_in_progress",
+                "A commit in this project is still running. Try again when it finishes.").await?,
+            "pull_continue" | "pull_abort" => Lock::long_after_background(state, &git_lock, "git_in_progress",
+                "A pull of this project is still being continued or aborted. Try again when it finishes.").await?,
             _ => Lock::new(state, &git_lock)?,
         };
         if action == "git_init" {

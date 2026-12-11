@@ -161,6 +161,60 @@ it.each([
   expect(active()!.textContent).not.toContain("Commit the worktree changes before merging");
 });
 
+it("offers deleting the worktree folder when its only local work is the accepted result committed at confirmation", () => {
+  const h = mount(true, "", [], undefined, false, { available: true, default: true, afterCommit: true });
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  const input = active()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  expect(input.disabled).toBe(false);
+  expect(input.checked).toBe(true);
+  expect(document.getElementById(input.getAttribute("aria-describedby")!)?.textContent).toContain("Removed after the accepted result is committed and merged");
+  button("Confirm merge into main").click();
+  expect(h.script.commands.at(-1)?.payload).toMatchObject({ type: "integrate", deleteWorktree: true });
+});
+
+it("compares with a moved target and confirms in one click, then says Cortex is updating the task", async () => {
+  const h = mount(true, "", [], undefined, false, { available: true, default: true, afterCommit: true });
+  const updated = structuredClone(h.state);
+  updated.tasks[0].integrationFacts = { ...updated.tasks[0].integrationFacts!, behindTarget: 11 };
+  h.script.emit(projection("2", updated));
+  await settle();
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  expect(active()!.textContent).not.toContain("Not compared with");
+  expect(active()!.textContent).toContain("Behind main by 11 commits");
+  expect(active()!.querySelector("[data-finish-update]")?.textContent).toContain("into the task branch first");
+  const confirm = button("Confirm merge into main");
+  expect(confirm.getAttribute("aria-disabled")).toBeNull();
+  confirm.click();
+  expect(h.script.commands.at(-1)?.payload).toMatchObject({ type: "integrate", method: "squash" });
+  h.script.receipt(true, undefined, "updating_from_target", "main moved on.");
+  await settle();
+  // The dialog stays open and says what happens; there is nothing disabled to press.
+  expect(active()).not.toBeNull();
+  expect(active()!.querySelector("[data-finish-updating]")?.textContent).toContain("Updating from main…");
+  expect(active()!.textContent).toContain("Finish will be available when the new result is ready");
+  expect(button("Confirm merge into main")).toBeUndefined();
+  button("Close").click();
+  expect(active()).toBeNull();
+});
+
+it.each([
+  { status: "working" as const, text: "Updating from main…", open: false },
+  { status: "needs_you" as const, text: "Waiting for your answer in the conversation", open: true },
+])("shows a Finish update in progress plainly ($status)", async c => {
+  const h = mount(true, "", [], undefined, false, { available: true, default: true });
+  const updated = structuredClone(h.state);
+  updated.tasks[0] = { ...updated.tasks[0], status: c.status, executionId: "e", conflict: "resolving", acceptance: null,
+    merge: { ...stoppedMerge(), into: "cw/task", finishUpdate: { target: "main" }, handoff: { state: "active", requestId: "finish-update-mc_1", executionId: "e", sourceRevision: "a", targetRevision: "b", manifest: { sourceRevision: "a", targetRevision: "b", paths: ["a.txt"], complete: true, truncated: false } } } };
+  h.script.emit(projection("2", updated));
+  await settle();
+  h.open({ kind: "merge", taskId: "t", how: "squash" });
+  const note = active()!.querySelector("[data-finish-updating]");
+  expect(note?.textContent).toContain(c.text);
+  expect(active()!.querySelector('button[aria-disabled="true"]')).toBeNull();
+  expect(!!button("Open the conversation")).toBe(c.open);
+  if (c.open) { button("Open the conversation").click(); expect(h.ws.go).toHaveBeenCalled(); }
+});
+
 it("words the worktree actions in English whatever the locale", () => {
   expect(workspaceCopy("deleteWorktreeFolder", "ru-RU")).toBe("Delete worktree folder");
   expect(workspaceCopy("closeDeleteWorktreeFolder", "ru")).toBe("Close and delete worktree folder");

@@ -10,7 +10,7 @@ import { createRequestFeedback, REQUESTING, RequestStatus } from "./request-feed
 import { I, MenuItem, Modal, Pop, useWantOverview } from "./kit";
 import { ActionBar, Row, Whole } from "./layout";
 import { behindTarget, checksLine, conflictFacts, fileName, mergeControls, finishBlocked, noCommitReason, needsOverride, repoOf, targetOptions, taskCheckout, worktreeWork } from "./review-model";
-import { automaticFinishTarget, automaticFinishOffer, clock, ownerHold, sameBranch } from "./selectors";
+import { automaticFinishTarget, automaticFinishOffer, clock, finishUpdateState, ownerHold, sameBranch } from "./selectors";
 import { same as sameData } from "./stable";
 import { acceptBlocked } from "./review-model";
 import { CHECK_ICON } from "./worker";
@@ -141,6 +141,8 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   const [message, setMessage] = createSignal(initialMessage);
   const [drop, setDrop] = createSignal<boolean>();
   const cleanup = () => t().integrationFacts?.deleteWorktree;
+  // Uncommitted files that are exactly the accepted result do not block deletion: the confirmation commits
+  // them first, and the folder is removed only after that commit and the squash succeed.
   const cleanupOff = () => ws.demo ? undefined : cleanup()?.available === true && !!checkout() ? undefined
     : cleanup()?.reason === "worktree_dirty" ? "The worktree has uncommitted or untracked files."
     : cleanup()?.reason === "active_execution" ? "Wait for the task and its workers to stop."
@@ -189,7 +191,13 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
   }));
   const def = () => view().project.defaultBranch;
   const setTarget = (branch: string) => ws.run({ type: "set_target", taskId: t().id, branch: branch === def() ? null : branch });
-  const behind = () => behindTarget(checkout(), target());
+  // The service's comparison of the task branch with this target, else the checkout's own.
+  const behind = () => (t().integrationFacts?.targetBranch === target() ? t().integrationFacts?.behindTarget : undefined) ?? behindTarget(checkout(), target());
+  // A squash of the task's own worktree whose target moved on brings the target in first; Cortex then re-verifies.
+  const updatesFirst = () => !same() && how() === "squash" && isBound() && !!behind();
+  // Cortex is updating the task after a Finish: nothing to confirm until the new result is ready.
+  const [started, setStarted] = createSignal<string>();
+  const updating = () => finishUpdateState(t()) ?? (started() ? { kind: "updating" as const, target: target(), text: `Updating from ${target()}…` } : null);
   // Its own confirmation: the update changes the reviewed tree and withdraws an acceptance, so it is never one press here.
   const update = () => ws.open({ kind: "update", taskId: t().id });
   // A result without acceptance is accepted for exactly this version on confirmation, then merged;
@@ -249,6 +257,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
         setRefusal({ outcome: done.outcome, message: done.message, digest: result.digest, version: result.version, target: destination });
         if (ws.store.receipt()?.requestId === done.requestId) ws.store.clearReceipt();
       }
+      if (done.ok && done.outcome === "updating_from_target") { setStarted(done.message || "Updating"); return; }
       if (done.ok) props.onClose();
     })().finally(() => { working = false; }), control);
   };
@@ -304,6 +313,7 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
           <div class="chk"><I n={behind() ? "alert" : "check-circle"} s={14} class={behind() ? "st-warn" : "st-ok"} /><span>{behind() ? <>Behind <span class="mono">{target()}</span> by {behind()} commit{behind() === 1 ? "" : "s"}</> : <>Up to date with <span class="mono">{target()}</span></>}</span>
             {/* Only where the machine offers it, for a task with a worktree of its own; a control that always fails is not shown. */}
             <Show when={behind() && isWorktree() && ws.can(capabilityOf("update_from_target"))}><span class="src"><button class="btn btn-line btn-sm ws-pre-btn" onClick={update}>Update from {target()}…</button></span></Show></div>
+          <Show when={updatesFirst()}><p class="cap muted" data-finish-update>Confirm brings <span class="mono">{target()}</span> into the task branch first. Cortex then runs fresh review and verification, resolving any conflict through the task's coordinator; <span class="mono">{target()}</span> is not changed until the new result is merged.</p></Show>
         </Show>
         <Show when={files() !== null} fallback={<div class="chk"><I n="help" s={14} class="faint" /><span>{ws.t("noCheckoutState")}</span></div>}>
           <div class="chk"><I n={files() ? "alert" : "check-circle"} s={14} class={files() ? "st-warn" : "st-ok"} /><span>{isWorktree() ? "Worktree" : "Project folder"} {files() ? `has ${files()} uncommitted file${files() === 1 ? "" : "s"}` : "is clean"}</span><span class="src">{checkoutNote()}</span></div>
@@ -324,21 +334,29 @@ function Merge(props: { d: Of<"merge">; onClose: () => void }) {
       </div>}>
         <div class="ws-fields">
           <label class="fld"><span class="lab">Commit message</span><textarea class="inp" rows="3" ref={el => autoGrow(el, message)} value={message()} onInput={e => { edited.add("message"); setMessage(e.currentTarget.value); }} /></label>
-          <Show when={isWorktree() && !same()}><label class="ck"><input type="checkbox" checked={removeFolder()} disabled={!!cleanupOff()} aria-labelledby={`${cleanupReasonId}-label`} aria-describedby={cleanupReasonId} onChange={e => setDrop(e.currentTarget.checked)} /><span><span id={`${cleanupReasonId}-label`}>{ws.t("deleteWorktreeFolder")}</span><span id={cleanupReasonId} class="hint ws-block">{cleanupOff() ?? "Removes the clean folder and keeps its branch."}</span></span></label></Show>
+          <Show when={isWorktree() && !same()}><label class="ck"><input type="checkbox" checked={removeFolder()} disabled={!!cleanupOff()} aria-labelledby={`${cleanupReasonId}-label`} aria-describedby={cleanupReasonId} onChange={e => setDrop(e.currentTarget.checked)} /><span><span id={`${cleanupReasonId}-label`}>{ws.t("deleteWorktreeFolder")}</span><span id={cleanupReasonId} class="hint ws-block">{cleanupOff() ?? (cleanup()?.afterCommit ? "Removed after the accepted result is committed and merged. Its branch is kept." : "Removes the clean folder and keeps its branch.")}</span></span></label></Show>
         </div>
       </Show>
       </Show>
     </div>
-    <Show when={currentRefusal() || needsReview()}><div class="dlg-b ws-stale" role="group" aria-label="Review required">
+    <Show when={updating()}>{u => <div class="dlg-b ws-stale" role="status" aria-label="Updating the task" data-finish-updating>
+      <span>{u().kind === "question"
+        ? <>Cortex is updating this task from <span class="mono">{u().target}</span>. {u().text}: the task's coordinator needs a decision about the conflicting changes. Finish will be available when the new result is ready.</>
+        : <>{u().text} Cortex brought <span class="mono">{u().target}</span> into the task branch and is checking the updated result again. Finish will be available when the new result is ready.</>}</span>
+      <Show when={u().kind === "question"}><button class="btn btn-line btn-sm" onClick={() => { props.onClose(); ws.go({ name: "task", machine: view().machine.id, task: t().id }); }}>Open the conversation</button></Show>
+    </div>}</Show>
+    <Show when={!updating() && (currentRefusal() || needsReview())}><div class="dlg-b ws-stale" role="group" aria-label="Review required">
       <span role="alert">{currentRefusal()?.message ?? t().reviewActions?.reason}</span>
       <Show when={!needsReview() && rerunnable().length > 0}><button class="btn btn-line btn-sm" data-action="rerun-checks" {...ws.needs("rerun_check")} onClick={recheck}>Rerun checks</button></Show>
       <button class="btn btn-line btn-sm" onClick={seeChecks}>Review changes and checks</button>
     </div></Show>
     <RequestStatus text={ws.store.pendingTask("accept_result", props.d.taskId) ? REQUESTING.accept_result : undefined} />
-    <ActionBar place="dialog" hint={same() ? "Nothing is committed until you confirm." : pending() ? "Nothing is accepted or merged until you confirm." : "Nothing happens until you confirm."}>
+    <Show when={updating()}><ActionBar place="dialog" hint="Nothing reaches the target until the new result is merged.">
+      <button class="btn btn-primary btn-lg" data-autofocus onClick={() => props.onClose()}>Close</button></ActionBar></Show>
+    <Show when={!updating()}><ActionBar place="dialog" hint={same() ? "Nothing is committed until you confirm." : pending() ? "Nothing is accepted or merged until you confirm." : "Nothing happens until you confirm."}>
       <button class="btn btn-line btn-lg" data-autofocus onClick={() => props.onClose()}>Cancel</button>
       <button class="btn btn-primary btn-lg" aria-label={label()} aria-disabled={blocked() ? "true" : undefined} data-why={blocked() ?? undefined} onClick={e => { if (!blocked()) confirm(e); }}>
-        <Show when={same() || how() === "squash"} fallback={label()}>{same() ? "Confirm commit to " : pending() ? `Accept v${t().result?.version} and merge into ` : "Confirm merge into "}<span class="l-branch">{target()}</span></Show></button></ActionBar>
+        <Show when={same() || how() === "squash"} fallback={label()}>{same() ? "Confirm commit to " : pending() ? `Accept v${t().result?.version} and merge into ` : "Confirm merge into "}<span class="l-branch">{target()}</span></Show></button></ActionBar></Show>
   </>;
 }
 

@@ -183,6 +183,7 @@ export const STATUS_TEXT: Record<string, string> = {
   worktree_branch_occupied: "The selected branch is already checked out. Free that branch or edit the task’s working folder.",
   worktree_head_unborn: "A separate worktree needs a commit. Make the first commit or choose Project folder.",
   worktree_dirty: "The worktree contains uncommitted, untracked, or ignored files.",
+  worktree_removed: "This task was merged and its worktree folder was deleted, so it is closed for good. Start a new task for further changes.",
   worktree_cleanup_unconfirmed: "Refresh and inspect the worktree before attempting cleanup again.",
   unsafe_worktree_root: "Choose a safe worktree location outside registered project folders in machine settings.",
   contradictory_evidence: "The recorded evidence contradicts itself",

@@ -1675,6 +1675,48 @@ rerun checks and accept the new result. For a pull request, the confirmation
 commits the accepted changes and then answers `push_required`, because this action
 never pushes: push the branch from Git and create the pull request again.
 
+The Finish dialog compares the task branch with the chosen target
+(`integrationFacts.behindTarget`, counted when facts are read) and shows **Behind
+<target> by N commits** or **Up to date**. When the target moved on, **Confirm**
+still works in one click for a squash of the task's own worktree. In the same
+admission the service commits the accepted result as above, then brings the target
+into the task branch with one merge commit (`git merge --no-ff`, never a reset,
+stash or change of the target), and records the merge with `merge.finishUpdate`:
+
+- A clean merge is recorded as a finished task merge. The runtime at once requests
+  fresh review and verification of the merged revision from the task's
+  coordinator, through the same route as **Request fresh checks**.
+- A merge that stops at conflicts stays in the task worktree and is handed to the
+  task's coordinator, through the same route as **Hand to the app**. The
+  coordinator resolves mechanical conflicts itself. When both sides changed the
+  same behaviour and the correct logic is a product decision, it asks the owner an
+  ordinary question in the task conversation, naming the affected files, what the
+  task side and the target side do, and its recommendation. When the coordinator's
+  turn settles, the runtime commits the resolved merge and requests fresh review
+  and verification on its own.
+
+Recorded checks are bound to the reviewed content, so they are not rerun over the
+merged tree; the fresh review and verification produce a new result instead.
+Meanwhile the dialog and the task status say **Updating from <target>…**, or
+**Waiting for your answer in the conversation** while a question is open, and the
+dialog offers no Confirm. Finish is available again when the new result is
+ready; the target is changed only by that later squash. A handoff that comes back
+unresolved, or a request that could not be confirmed, keeps the usual merge
+controls.
+
+**Delete worktree folder** is also available when the worktree's only local work is
+the uncommitted accepted result (same content witness, no ignored files, no Git
+operation in progress). The folder is removed only after the commit and the squash
+succeed; a refused or failed squash deletes nothing. A task merged with its
+worktree folder deleted is closed for good: rework is refused with
+`worktree_removed`, and further changes start a new task.
+
+An owner Git action on a repository (Finish, Update from target, a sprint merge,
+a close commit, fetch, pull, push or commit) waits up to 60 seconds for a
+background fetch of that repository instead of being refused. Another merge,
+commit, pull or push in progress still refuses it at once, so one Git-changing
+owner action per repository holds.
+
 ### A branch held by a separate worktree
 
 Git refuses to check out a branch that a separate worktree has checked out. When Cortex created that worktree, the

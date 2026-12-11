@@ -45,6 +45,9 @@ pub(crate) fn error(code: &'static str) -> Refused {
             "The task's coordinator could not be started. Check its model settings and try again."
         }
         "payload_conflict" => "This send already has different content.",
+        "worktree_removed" => {
+            "This task was merged and its worktree folder was deleted, so it is closed for good. Start a new task for further changes."
+        }
         _ => "The task could not be returned for rework.",
     };
     refuse(code, message)
@@ -55,6 +58,13 @@ fn closed(record: &Value) -> bool {
         record["status"].as_str(),
         Some("done" | "closed_unverified")
     )
+}
+
+/// Merged by Finish with its worktree folder deleted: closed for good, never reopened.
+pub(crate) fn finished_for_good(record: &Value) -> bool {
+    record["status"] == "done"
+        && record["integration"]["method"] == "squash"
+        && record["integration"]["worktreeCleanup"] == "removed"
 }
 
 fn archived(record: &Value) -> bool {
@@ -303,6 +313,8 @@ fn project_on_scoped(
             Err(CoreError::Refused("task_archived"))
         } else if record["purged"] == true {
             Err(CoreError::Refused("invalid_task"))
+        } else if finished_for_good(record) {
+            Err(CoreError::Refused("worktree_removed"))
         } else if active_merge(record) {
             Err(CoreError::Refused("merge_in_progress"))
         } else {
@@ -545,6 +557,9 @@ pub(crate) fn preflight(
             if !closed(record) || record["purged"] == true {
                 return Err(CoreError::Refused("task_not_closed"));
             }
+            if finished_for_good(record) {
+                return Err(CoreError::Refused("worktree_removed"));
+            }
             if active_merge(record) {
                 return Err(CoreError::Refused("merge_in_progress"));
             }
@@ -574,6 +589,9 @@ pub(crate) fn preflight(
             }
             if record["purged"] == true {
                 return Err(CoreError::Refused("invalid_task"));
+            }
+            if finished_for_good(record) {
+                return Err(CoreError::Refused("worktree_removed"));
             }
             if active_merge(record) {
                 return Err(CoreError::Refused("merge_in_progress"));
