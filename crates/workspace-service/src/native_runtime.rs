@@ -296,6 +296,7 @@ pub fn service_stop_cause(cause: &str, stopping: bool) -> &str {
         | "worker_refusal"
         | "native_turn_degenerate"
         | "dependency_checkpoint"
+        | "external_job_watch"
         | "owner_stopped"
         | "native_task_interrupted" => cause,
         _ => "native_service_stopped",
@@ -420,6 +421,7 @@ pub(crate) fn start_coordinator(
 mod admission;
 mod auto_route;
 mod escalation;
+mod job_watch;
 mod liveness;
 pub(crate) mod release_qualification;
 mod routes;
@@ -1553,6 +1555,15 @@ impl Runtime {
                             continue;
                         }
                     }
+                }
+                if step["jobWatchWait"] == true {
+                    let mut cancelled = cancelled.clone();
+                    tokio::select! {
+                        _ = self.wake.notified() => {},
+                        _ = cancelled.changed() => {},
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
+                    }
+                    continue;
                 }
                 if step["dependencyDecisionWait"] == true
                     || step["preservedWait"] == true

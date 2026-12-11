@@ -1,5 +1,6 @@
 //! Durable observation of an existing external job by a trusted host reader.
 use super::{domain, event_tx, field, projection_tx, request_tx, valid_tx};
+use super::external_job_watch as watch;
 use crate::{error::refuse, CoreError, CoreResult, TaskState};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
@@ -22,6 +23,19 @@ fn relative_status_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// A probe reason is kept only when it is a short token without prose.
+pub(super) fn sanitize_reason(given: Option<&str>) -> Option<String> {
+    given
+        .filter(|reason| {
+            !reason.is_empty()
+                && reason.len() <= 80
+                && reason
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+        .map(str::to_owned)
+}
+
 /// The event identifies the wait transition; the generation also fences
 /// overlapping probes that started before a silent timing update.
 pub fn external_job_probe_version(wait: &Value) -> CoreResult<(i64, i64)> {
@@ -38,7 +52,9 @@ pub fn restore_external_job_poll(
     event_id: i64,
     wait: &mut Value,
 ) -> CoreResult<()> {
-    if wait["kind"] != "external_job" || wait["status"] != "open" {
+    if wait["kind"] != "external_job"
+        || !matches!(wait["status"].as_str(), Some("open" | "watching"))
+    {
         return Ok(());
     }
     let installed: bool = db.query_row(
@@ -76,7 +92,7 @@ pub(super) fn clear_poll_checkpoint_tx(db: &Transaction<'_>, wait: &mut Value) -
     Ok(())
 }
 
-fn record_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
+pub(super) fn record_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
     let task = field(wait, "task_id")?.to_owned();
     clear_poll_checkpoint_tx(db, wait)?;
     wait.as_object_mut()
@@ -87,7 +103,7 @@ fn record_tx(db: &Transaction<'_>, wait: &mut Value) -> CoreResult<()> {
     Ok(())
 }
 
-fn exact_tx(
+pub(super) fn exact_tx(
     db: &Transaction<'_>,
     task: &str,
     assignment: &str,
@@ -111,7 +127,10 @@ fn exact_tx(
 }
 
 fn reply(wait: &Value) -> Value {
-    let admissible = matches!(wait["status"].as_str(), Some("open" | "ready" | "resuming"));
+    let admissible = matches!(
+        wait["status"].as_str(),
+        Some("open" | "ready" | "resuming" | "watching" | "woken")
+    );
     let outcome = &wait["external_job_outcome"];
     let state = if matches!(wait["status"].as_str(), Some("cancelled" | "orphaned")) {
         wait["status"].clone()
@@ -129,8 +148,15 @@ fn reply(wait: &Value) -> Value {
     if !outcome.is_null() {
         reply["external_job_outcome"] = outcome.clone();
     }
+    if wait["watch"] == true {
+        reply["watch"] = json!(true);
+    }
     if state == "waiting" {
-        reply["message"] = json!("End this turn. Cortex will resume the assignment with the retained external-job observation or deadline.");
+        reply["message"] = json!(if wait["watch"] == true {
+            "End this turn. Cortex parks this assignment with no live session, watches the job itself, and starts a fresh attempt with the retained observation only on a terminal or changed status or at the safety deadline."
+        } else {
+            "End this turn. Cortex will resume the assignment with the retained external-job observation or deadline."
+        });
     }
     reply
 }
@@ -176,6 +202,68 @@ pub fn request_external_job_renewing_tx(
     timeout_seconds: u64,
     overall_seconds: u64,
 ) -> CoreResult<Value> {
+    request_inner(
+        db,
+        identity,
+        channel,
+        session,
+        path,
+        run_id,
+        key,
+        timeout_seconds,
+        overall_seconds,
+        None,
+    )
+}
+
+/// The watch form: the runtime itself watches the status file until a terminal or
+/// changed status, or the safety deadline (`safety_seconds`, at most
+/// [`watch::MAX_SECONDS`]), with no per-window wake. After the worker's turn ends the
+/// node parks with no live session. `probe_root` is the checkout the status path
+/// resolves in, recorded by the runtime for its own prober.
+pub fn request_external_job_watch_tx(
+    db: &Transaction<'_>,
+    identity: &crate::channels::Identity,
+    channel: &str,
+    session: &str,
+    path: &str,
+    run_id: &str,
+    key: &str,
+    safety_seconds: u64,
+    probe_root: &str,
+) -> CoreResult<Value> {
+    if identity.stage.as_deref() != Some("execution")
+        || probe_root.is_empty()
+        || !(1..=watch::MAX_SECONDS).contains(&safety_seconds)
+    {
+        return refuse("invalid_external_job_wait");
+    }
+    request_inner(
+        db,
+        identity,
+        channel,
+        session,
+        path,
+        run_id,
+        key,
+        safety_seconds,
+        safety_seconds,
+        Some(probe_root),
+    )
+}
+
+fn request_inner(
+    db: &Transaction<'_>,
+    identity: &crate::channels::Identity,
+    channel: &str,
+    session: &str,
+    path: &str,
+    run_id: &str,
+    key: &str,
+    timeout_seconds: u64,
+    overall_seconds: u64,
+    watch_root: Option<&str>,
+) -> CoreResult<Value> {
     if identity.role != "worker"
         || !matches!(identity.stage.as_deref(), Some("execution" | "review"))
     {
@@ -186,8 +274,9 @@ pub fn request_external_job_renewing_tx(
     }
     if !relative_status_path(path)
         || !bounded_id(run_id)
-        || !(1..=MAX_TIMEOUT_SECONDS).contains(&timeout_seconds)
-        || !(timeout_seconds..=MAX_OVERALL_SECONDS).contains(&overall_seconds)
+        || (watch_root.is_none()
+            && (!(1..=MAX_TIMEOUT_SECONDS).contains(&timeout_seconds)
+                || !(timeout_seconds..=MAX_OVERALL_SECONDS).contains(&overall_seconds)))
     {
         return refuse("invalid_external_job_wait");
     }
@@ -216,6 +305,11 @@ pub fn request_external_job_renewing_tx(
         "deadline_ms":now + timeout_seconds as i64 * 1_000,"next_probe_ms":now,
         "window_ms":timeout_seconds as i64 * 1_000,
         "overall_deadline_ms":now + overall_seconds as i64 * 1_000,"renewals":0});
+    if let Some(root) = watch_root {
+        wait["watch"] = json!(true);
+        wait["probe_root"] = json!(root);
+        wait["probe_interval_ms"] = json!(watch::PROBE_INTERVAL_MS);
+    }
     if !valid_tx(db, &wait)? {
         return refuse("stale_worker_authority");
     }
@@ -225,8 +319,12 @@ pub fn request_external_job_renewing_tx(
         channel,
         key,
         "external_job_wait",
-        &json!({"path":path,"run_id":run_id,"timeout_seconds":timeout_seconds,
-            "overall_timeout_seconds":overall_seconds}),
+        &if watch_root.is_some() {
+            json!({"path":path,"run_id":run_id,"watch":true,"overall_timeout_seconds":overall_seconds})
+        } else {
+            json!({"path":path,"run_id":run_id,"timeout_seconds":timeout_seconds,
+                "overall_timeout_seconds":overall_seconds})
+        },
         || {
             let mut writer_needs_observer = false;
             for old in projection_tx(db, task)? {
@@ -309,15 +407,23 @@ fn observe_at_tx(
     let Some(mut wait) = exact_tx(db, task, assignment, wait_id)? else {
         return Ok(None);
     };
+    let parked = wait["watch"] == true && wait["status"] == "watching";
     if wait["kind"] != "external_job"
-        || wait["status"] != "open"
+        || !(wait["status"] == "open" || parked)
         || wait["wait_id"] != wait_id
         || external_job_probe_version(&wait)? != expected_probe
         || wait["continuation_required"] == true
         || domain::task_tx(db, task)?.0 == TaskState::Paused
-        || !valid_tx(db, &wait)?
+        || !(if parked {
+            watch::valid_tx(db, &wait)?
+        } else {
+            valid_tx(db, &wait)?
+        })
     {
         return Ok(None);
+    }
+    if wait["watch"] == true {
+        return watch::observe_tx(db, wait, expected_probe, state, reason, now);
     }
     let deadline = wait["deadline_ms"]
         .as_i64()
@@ -327,17 +433,7 @@ fn observe_at_tx(
     // plain deadline outcome is for an unconfirmed job or the overall deadline.
     let overall = wait["overall_deadline_ms"].as_i64().unwrap_or(deadline);
     let renewable = now >= deadline && now < overall;
-    let sanitized = |given: Option<&str>| -> Option<String> {
-        given
-            .filter(|reason| {
-                !reason.is_empty()
-                    && reason.len() <= 80
-                    && reason
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-            })
-            .map(str::to_owned)
-    };
+    let sanitized = sanitize_reason;
     let (state, reason) = if now >= deadline
         && !(renewable && matches!(state, "running" | "success" | "failure" | "error"))
     {
@@ -959,5 +1055,160 @@ mod tests {
         }
         let legacy = request(&db, "ci/legacy.json", "run-1", "legacy").unwrap();
         assert_eq!(legacy["overall_deadline_ms"], legacy["deadline_ms"]);
+    }
+
+    fn watch(db: &Transaction<'_>, key: &str, safety: u64) -> CoreResult<Value> {
+        request_external_job_watch_tx(
+            db,
+            &worker(false),
+            "channel",
+            "session",
+            "ci/status.json",
+            "run-9",
+            key,
+            safety,
+            "/project",
+        )
+    }
+
+    fn open_watch(db: &Transaction<'_>) -> (String, i64, Value) {
+        let original = watch(db, "watch", 7 * 86_400).unwrap();
+        let wait_id = original["wait_id"].as_str().unwrap().to_owned();
+        let deadline = original["deadline_ms"].as_i64().unwrap();
+        let wait = exact_tx(db, "t", "a", &wait_id).unwrap().unwrap();
+        (wait_id, deadline, wait)
+    }
+
+    fn watched(db: &Transaction<'_>, id: &str, wait: &Value, state: &str, now: i64) -> Value {
+        observe_at_tx(
+            db,
+            "t",
+            "a",
+            id,
+            external_job_probe_version(wait).unwrap(),
+            state,
+            Some("probe"),
+            now,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_watch_is_bounded_and_records_the_runtime_probe_root() {
+        let mut db = connection();
+        let db = db.transaction().unwrap();
+        for safety in [0, watch::MAX_SECONDS + 1] {
+            assert_eq!(
+                watch(&db, "bad", safety).unwrap_err().code(),
+                "invalid_external_job_wait"
+            );
+        }
+        let review = Identity {
+            stage: Some("review".into()),
+            ..worker(true)
+        };
+        assert_eq!(
+            request_external_job_watch_tx(
+                &db, &review, "channel", "session", "ci/status.json", "run-9", "k", 60, "/project",
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_external_job_wait"
+        );
+        assert_eq!(
+            request_external_job_watch_tx(
+                &db, &worker(false), "channel", "session", "ci/status.json", "run-9", "k", 60, "",
+            )
+            .unwrap_err()
+            .code(),
+            "invalid_external_job_wait"
+        );
+        // Defaults and the longest watch are accepted; there is no per-window renewal.
+        assert_eq!(watch::DEFAULT_SECONDS, 7 * 86_400);
+        assert_eq!(watch::MAX_SECONDS, 14 * 86_400);
+        let (id, deadline, wait) = open_watch(&db);
+        assert_eq!(wait["watch"], true);
+        assert_eq!(wait["probe_root"], "/project");
+        assert_eq!(wait["overall_deadline_ms"], deadline);
+        assert_eq!(wait["window_ms"], 7 * 86_400_000);
+        assert_eq!(wait["probe_interval_ms"], watch::PROBE_INTERVAL_MS);
+        assert_eq!(
+            request_external_job_watch_tx(
+                &db, &worker(false), "channel", "session", "ci/status.json", "run-9", "watch",
+                7 * 86_400, "/project",
+            )
+            .unwrap()["wait_id"],
+            id
+        );
+        assert_eq!(
+            super::super::check_mutation_tx(&db, "t", "a").unwrap_err().code(),
+            "worker_waiting_for_external_job"
+        );
+    }
+
+    #[test]
+    fn a_watch_ignores_pending_and_running_reads_until_a_decisive_change() {
+        let mut db = connection();
+        let db = db.transaction().unwrap();
+        let (id, deadline, mut wait) = open_watch(&db);
+        let start = deadline - 7 * 86_400_000;
+        // Unconfirmed, then confirmed running for six days at the slow cadence: the wait stays
+        // open, never delivers, and unchanged reads add no events.
+        wait = watched(&db, &id, &wait, "pending", start + 1_000);
+        assert_eq!(wait["next_probe_ms"], start + 1_000 + watch::PROBE_INTERVAL_MS);
+        let mut now = start + 61_000;
+        wait = watched(&db, &id, &wait, "pending", now);
+        wait = watched(&db, &id, &wait, "running", now + 60_000);
+        assert_eq!(wait["watch_confirmed"], true);
+        let before = events(&db, "WORKER_WAIT_CHANGED");
+        for hour in 1..=(6 * 24) {
+            now = start + hour * 3_600_000;
+            wait = watched(&db, &id, &wait, "running", now);
+            assert_eq!(wait["status"], "open", "hour {hour}");
+            assert!(wait["external_job_outcome"].is_null());
+        }
+        assert_eq!(events(&db, "WORKER_WAIT_CHANGED"), before);
+        assert!(super::super::claim_tx(&db, "t", "a", "session").unwrap().is_none());
+        assert_eq!(wait["renewals"], 0);
+    }
+
+    #[test]
+    fn a_watch_wakes_on_a_terminal_record_a_changed_status_or_its_safety_deadline() {
+        for (observed, expected) in [
+            ("success", "success"),
+            ("failure", "failure"),
+            ("error", "error"),
+        ] {
+            let mut db = connection();
+            let db = db.transaction().unwrap();
+            let (id, deadline, wait) = open_watch(&db);
+            let done = watched(&db, &id, &wait, observed, deadline - 86_400_000);
+            assert_eq!(done["status"], "ready");
+            assert_eq!(done["external_job_outcome"]["state"], expected);
+        }
+        // A confirmed running job that no longer reads running is a changed status.
+        let mut db = connection();
+        let db = db.transaction().unwrap();
+        let (id, deadline, wait) = open_watch(&db);
+        let start = deadline - 7 * 86_400_000;
+        let running = watched(&db, &id, &wait, "running", start + 1_000);
+        let changed = watched(&db, &id, &running, "pending", start + 61_000);
+        assert_eq!(changed["status"], "ready");
+        assert_eq!(changed["external_job_outcome"]["state"], "changed");
+        assert_eq!(changed["external_job_outcome"]["previous"], "running");
+        assert_eq!(changed["external_job_outcome"]["observed"], "pending");
+        // An unconfirmed job at the safety deadline wakes with the deadline outcome.
+        let mut db = connection();
+        let db = db.transaction().unwrap();
+        let (id, deadline, wait) = open_watch(&db);
+        let pending = watched(&db, &id, &wait, "pending", deadline - 61_000);
+        let last = watched(&db, &id, &pending, "running", deadline - 1);
+        assert_eq!(last["status"], "open");
+        let done = watched(&db, &id, &last, "running", deadline);
+        assert_eq!(done["status"], "ready");
+        assert_eq!(done["external_job_outcome"]["state"], "deadline");
+        let delivery = super::super::claim_tx(&db, "t", "a", "session").unwrap().unwrap();
+        assert!(delivery["answer"].as_str().unwrap().contains("deadline"));
     }
 }

@@ -98,7 +98,7 @@ pub fn request(
     )
 }
 
-fn settled_receipts(db: &Connection, task: &str, channel: &str) -> CoreResult<Option<Vec<Value>>> {
+pub(super) fn settled_receipts(db: &Connection, task: &str, channel: &str) -> CoreResult<Option<Vec<Value>>> {
     let mut stmt = db.prepare(
         "SELECT request_key,operation,result_json FROM runtime_requests WHERE task_id=? AND actor=?
          AND operation IN ('command_run','project_write','project_edit','project_mkdir','project_delete',
@@ -713,6 +713,8 @@ pub fn awaiting_decision(db: &Connection, task: &str, revision: i64) -> CoreResu
         }
     }
     Ok(blocked)
+    // A node whose external job the runtime still watches has no live session and no claim.
+    blocked.extend(super::external_job_watch::holding_nodes(db, task, revision)?);
 }
 
 pub fn consume(

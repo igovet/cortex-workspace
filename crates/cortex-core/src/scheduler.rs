@@ -582,6 +582,7 @@ pub fn claim_ready_batch_tx(
             )?;
         }
         crate::lifecycle::waits::dependency::consume(db, task, revision, &node, &assignment)?;
+        crate::lifecycle::waits::external_job_watch::consume(db, task, revision, &node, &assignment)?;
         claimed.push(assignment);
         slots -= 1;
     }

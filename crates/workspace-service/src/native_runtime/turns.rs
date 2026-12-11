@@ -957,6 +957,9 @@ impl Runtime {
                             }
                             _ if driver.worker_refused() => return Ok("worker_refusal"),
                             SessionWait::DependencyCheckpoint => return Ok("dependency_checkpoint"),
+                            // The worker has asked the runtime to watch the job: end the
+                            // engine session; the node parks with no live session.
+                            SessionWait::ExternalJobWatch => return Ok("external_job_watch"),
                             SessionWait::DependencyPending(wait) => {
                                 let producer = wait["producer"].as_str();
                                 let unresolved = wait["unresolved_plan"].as_str();

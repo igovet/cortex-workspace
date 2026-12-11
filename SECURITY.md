@@ -4886,6 +4886,15 @@ A completed restatement is shown without a notice. If the correction fails,
 echoes the prompt or exceeds its buffer, the original prose is used instead.
 A failed correction does not retry the original task turn.
 Structured coordinator chat submissions are checked against the selected
+A watch (`external_job_wait` with `watch`) is runtime-owned: the execution worker's
+engine session ends and its node parks with no live session or channel authority. The
+service's prober reads the status file with the same bounded reader from the checkout the
+runtime recorded at the request, never from a path the model supplies later, and its
+observations bind to the exact wait event and poll generation. It starts no job and
+grants no continuation right: a terminal record, a changed status or the safety deadline
+releases the node, and the next attempt is a fresh, ordinarily authorised assignment
+that only reads the retained observation as context.
+
 language, while reports and other guarded publications outside chat use English.
 For new sprint members, the runtime carries the sprint chat language separately from the English plan text; later explicit task language choices take precedence.
 A structured publication refusal identifies the field for correction; that check does not rewrite

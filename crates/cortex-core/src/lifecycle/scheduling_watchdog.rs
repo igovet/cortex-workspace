@@ -25,7 +25,7 @@ pub const MAX_GAP_SECS: i64 = 30 * 60;
 const OWN: &str = "'TASK_SCHEDULING_WATCHDOG','NATIVE_TASK_CONTINUED'";
 /// Worker wait statuses that name who wakes them (the runtime resumes a `ready` or
 /// `resuming` wait itself, so those are work owed, not a wait).
-const WAITING: &[&str] = &["open", "checkpoint"];
+const WAITING: &[&str] = &["open", "checkpoint", "watching"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Check {

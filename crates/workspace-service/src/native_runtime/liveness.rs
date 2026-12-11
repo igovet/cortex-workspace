@@ -60,6 +60,15 @@ impl Runtime {
         let mut recovered = 0;
         let mut next: Option<i64> = None;
         for (task, owner) in tasks {
+            // A parked external-job watch is probed by the runtime itself, driven or not.
+            match self.probe_job_watches(&task, &owner).await {
+                Ok(Some(wait)) => next = Some(next.map_or(wait, |n| n.min(wait))),
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "workspace-service: external-job watch probe did not settle ({})",
+                    error.code()
+                ),
+            }
             // The scheduling watchdog looks at driven and driverless tasks alike.
             match self.scheduling_watchdog(&task, &owner).await {
                 Ok(Some(wait)) => next = Some(next.map_or(wait, |n| n.min(wait))),

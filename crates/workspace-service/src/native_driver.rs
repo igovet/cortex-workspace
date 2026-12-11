@@ -168,6 +168,11 @@ pub(crate) fn assignment_brief(
     {
         item["dependency_continuation"] = checkpoint;
     }
+    if let Some(watch) =
+        lifecycle::waits::external_job_watch::continuation(db, task, revision, node, assignment)?
+    {
+        item["external_job_watch_continuation"] = watch;
+    }
     let retained_dependencies =
         lifecycle::waits::dependency::retained_results(db, task, revision, node, assignment)?;
     if !retained_dependencies.is_empty() {
@@ -218,6 +223,7 @@ pub(crate) fn review_reading(
 }
 fn retry_stopped_workers(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResult<bool> {
     lifecycle::waits::dependency::park_settled(db, task, None)?;
+    lifecycle::waits::external_job_watch::park_settled(db, task, None)?;
     lifecycle::waits::cancel_lost_tx(db, task)?;
     let now = cortex_core::now();
     let mut preserved_wait = false;
@@ -834,6 +840,11 @@ impl NativeHost {
                         if assignments.is_empty() && !active && !lifecycle::obstacles::parked(db,&t)?.is_empty() {
                             return Ok(json!({"state":current,"revision":revision,"assignments":[],"obstacleWait":true,"retryNotBefore":retry_at}));
                         }
+                        if assignments.is_empty() && lifecycle::waits::external_job_watch::parked(db, &t)? {
+                            // A parked external-job watch has no live session; the runtime's
+                            // own prober wakes it.
+                            return Ok(json!({"state":current,"revision":revision,"assignments":[],"jobWatchWait":true}));
+                        }
                         if assignments.is_empty() && lifecycle::waits::dependency::decision_stalled(db, &t)? {
                             return Ok(json!({"state":current,"revision":revision,"assignments":[],"dependencyDecisionWait":true}));
                         }
@@ -1156,6 +1167,7 @@ impl NativeHost {
 
 pub(super) mod review_packet;
 pub(super) mod verification;
+mod verifier_base;
 use verification::Verified;
 
 #[cfg(test)]

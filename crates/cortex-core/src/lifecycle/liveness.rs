@@ -111,6 +111,10 @@ pub fn verdict(db: &Connection, task: &str) -> CoreResult<Verdict> {
     {
         return Ok(Verdict::Waiting("owner_action"));
     }
+    if state == TaskState::Executing && super::waits::external_job_watch::parked(db, task)? {
+        // The runtime's own prober wakes a parked external-job watch.
+        return Ok(Verdict::Waiting("external_job_watch"));
+    }
     let graph = nodes(db, task, revision)?;
     Ok(Verdict::Violation(match state {
         TaskState::Executing => graph.execution_reason(),

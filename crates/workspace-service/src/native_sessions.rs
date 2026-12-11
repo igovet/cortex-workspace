@@ -2756,6 +2756,8 @@ pub(crate) enum SessionWait {
     ExternalJob(Duration),
     /// An open external-job watch: the turn ends and the runtime parks the node.
     ExternalJobWatch,
+    /// An open external-job watch: the turn ends and the runtime parks the node.
+    ExternalJobWatch,
     DependencyCheckpoint,
     DependencyPending(Value),
     Ready,
@@ -4708,6 +4710,9 @@ impl SessionDriver {
             }
             if wait["kind"] == "dependency" && wait["status"] == "checkpoint" {
                 return Ok((SessionWait::DependencyCheckpoint, None));
+                if wait["watch"] == true {
+                    return Ok((SessionWait::ExternalJobWatch, None));
+                }
             }
             if wait["kind"] == "external_job" && wait["status"] == "open" {
                 if wait["watch"] == true {
@@ -5542,6 +5547,7 @@ async fn settle(
         }
         let worker: Option<(String, String)> = db.query_row(
             "SELECT task_id,attempt_id FROM trusted_channels WHERE channel_id=? AND role='worker'",
+                waits::external_job_watch::park_settled(db, &task, Some(&c.channel_id))?;
             [&c.channel_id], |r| Ok((r.get(0)?,r.get(1)?)),
         ).optional()?;
         if let Some((task, attempt)) = worker {
@@ -7506,6 +7512,26 @@ impl CorePolicy {
                             )
                             .map_err(engine_error_to_core)?;
                             if !offered.iter().any(|tool| tool["name"] == "project_read") {
+                            if arguments["watch"].as_bool() == Some(true) {
+                                if arguments.get("timeout_seconds").is_some() {
+                                    return Err(CoreError::Refused("invalid_external_job_wait"));
+                                }
+                                return waits::request_external_job_watch_tx(
+                                    db,
+                                    &i,
+                                    &c.channel_id,
+                                    session,
+                                    arguments["path"]
+                                        .as_str()
+                                        .ok_or(CoreError::Refused("external_job_path_refused"))?,
+                                    waits_ref(&arguments, "run_id")?,
+                                    waits_ref(&arguments, "request_key")?,
+                                    arguments["overall_timeout_seconds"]
+                                        .as_u64()
+                                        .unwrap_or(waits::EXTERNAL_JOB_WATCH_DEFAULT_SECONDS),
+                                    &root.to_string_lossy(),
+                                );
+                            }
                                 return Err(CoreError::Refused("tool_not_offered"));
                             }
                             let session = i

@@ -312,6 +312,36 @@ failed or unconfirmed (pending) probe at a window's end, or the overall deadline
 Workers do not poll with `sleep`: `command_run` refuses a command that only sleeps or
 sleeps longer than 60 seconds (`long_sleep_command_refused`, directly, past `env`/`timeout`
 wrappers or inside an `sh`/`bash` script) and points to `external_job_wait`.
+### Long jobs: the watch form
+
+A job that runs for hours or days does not need a live engine session or an hourly model
+turn. An execution worker (not a review worker) passes `watch: true` and ends its turn
+after the waiting reply. `timeout_seconds` is not used; `overall_timeout_seconds` is the
+safety deadline (default 7 days, at most 14 days, counted from the request).
+
+- **Parked, not live.** After the turn ends the runtime ends the engine session and parks
+  the node: no session, no slot, no claim. The node returns to pending, the scheduler holds
+  it, and the wait records `EXTERNAL_JOB_WATCH_PARKED`. This is not a lost worker and not
+  an ordinary retry: the `ASSIGNMENT_RETRIED` record (`reason` `external_job_watch`) is
+  marked as an owner-wait continuation, so no retry budget or quality count includes it.
+  An isolated checkout stays bound and is re-bound to the next attempt.
+- **Runtime prober.** The service, not a session, reads the status file from the
+  checkout the watch recorded, with the same bounded artifact reader as a live wait, about
+  once a minute. Only a changed observation adds an event; unchanged reads update the
+  retained checkpoint. The schedule is stored, so a restarted service finds the same watch
+  and keeps probing. An owner pause holds probing; a stop, a cancelled task or a plan
+  revision change retires the watch.
+- **Wake.** A pending (unconfirmed) or running read never wakes the worker, at any
+  duration. The wait ends on a terminal record (`success`, `failure` or `error`), a
+  changed status (after the first confirmed `running`, a read that is no longer running,
+  outcome `changed` with the previous and observed states), or the safety deadline
+  (outcome `deadline`). A job that never reports before the deadline wakes with
+  `deadline`.
+- **Resume.** The wake releases the node (`EXTERNAL_JOB_WATCH_WOKEN`); the scheduler starts
+  a fresh attempt of the same node. Its brief carries `external_job_watch_continuation`
+  with the retained outcome and last observation. The status is the producer's stated
+  state, not verification.
+
 When the overall deadline is reached, the live read-only worker can open another
 window for the same status path and run using a new request key. Reusing the
 earlier key returns the earlier receipt. When the source is missing or depends

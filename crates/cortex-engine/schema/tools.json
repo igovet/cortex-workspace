@@ -8825,7 +8825,7 @@
     "efe8a3cba35fbaff8b07bf0dd079b79d719e0aea9b3522db5b66f6bae90c8ef7": {
       "name": "external_job_wait",
       "title": "Wait for an external job",
-      "description": "Observe a status file for an existing external job. A waiting reply means end the turn now. While the producer’s status keeps reading running, Cortex renews each observation window itself without resuming you, until the overall deadline (overall_timeout_seconds, reported as overall_deadline_ms). Cortex resumes the assignment with a terminal observation, a failed or unconfirmed probe at a window’s end, or the overall deadline. Retry the identical wait to read an already retained terminal observation. After a deadline has been delivered, only a read-only observer can open a fresh window for the same job with a new request_key; a writing worker is refused and requests a read-only observation route instead. Do not poll a job with sleep commands: a command that only sleeps or sleeps longer than 60 seconds is refused. This tool reports the producer’s stated status. It cannot start, restart, or cancel the job or attest verification.",
+      "description": "Observe a status file for an existing external job. A waiting reply means end the turn now. While the producer’s status keeps reading running, Cortex renews each observation window itself without resuming you, until the overall deadline (overall_timeout_seconds, reported as overall_deadline_ms). Cortex resumes the assignment with a terminal observation, a failed or unconfirmed probe at a window’s end, or the overall deadline. With watch true (execution assignments only), Cortex instead ends your engine session and parks the assignment, watches the file itself, and starts a fresh attempt of the same assignment with the retained observation only when the job reaches a terminal status (success, failure or error), when a job it had confirmed running reads as unconfirmed or changed, or at the safety deadline; use watch for jobs that run for hours or days, never poll or sleep. Retry the identical wait to read an already retained terminal observation. After a deadline has been delivered, only a read-only observer can open a fresh window for the same job with a new request_key; a writing worker is refused and requests a read-only observation route instead. Do not poll a job with sleep commands: a command that only sleeps or sleeps longer than 60 seconds is refused. This tool reports the producer’s stated status. It cannot start, restart, or cancel the job or attest verification.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -8859,14 +8859,19 @@
             "minimum": 1,
             "maximum": 3600,
             "default": 600,
-            "description": "Length of one observation window in seconds. While the job reads running, Cortex opens the next window itself without resuming you. Omit to use 600 seconds."
+            "description": "Length of one observation window in seconds. While the job reads running, Cortex opens the next window itself without resuming you. Omit to use 600 seconds. Not allowed with watch."
           },
           "overall_timeout_seconds": {
             "type": "integer",
             "minimum": 1,
-            "maximum": 86400,
+            "maximum": 1209600,
             "default": 21600,
-            "description": "Overall limit in seconds across automatic window renewals, counted from this request, at least timeout_seconds. You are resumed no later than this deadline. Omit to use 21600 seconds (6 hours)."
+            "description": "Overall limit in seconds across automatic window renewals, counted from this request, at least timeout_seconds. You are resumed no later than this deadline. Omit to use 21600 seconds (6 hours); at most 86400 (24 hours) without watch. With watch this is the safety deadline: omit to use 604800 seconds (7 days); at most 1209600 (14 days)."
+          },
+          "watch": {
+            "type": "boolean",
+            "default": false,
+            "description": "True for a job that runs for hours or days: end your turn after the waiting reply; the runtime parks the assignment with no live session, probes the file about once a minute, and resumes you in a fresh attempt only on a terminal status, a changed status (a job it had confirmed running no longer reads running) or the safety deadline. Pending or running reads never wake you. Requires an execution assignment and omits timeout_seconds."
           }
         }
       }

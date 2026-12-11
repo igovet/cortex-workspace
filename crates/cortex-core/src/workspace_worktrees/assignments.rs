@@ -1235,6 +1235,9 @@ fn parked_bound_assignment(
     }
     let Some(predecessor) =
         crate::lifecycle::waits::dependency::parked_predecessor(db, task, revision, node)?
+            .or(crate::lifecycle::waits::external_job_watch::parked_predecessor(
+                db, task, revision, node,
+            )?)
     else {
         return Ok(None);
     };

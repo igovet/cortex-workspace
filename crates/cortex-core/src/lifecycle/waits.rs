@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 mod command;
 pub mod dependency;
 mod external_job;
+pub mod external_job_watch;
 pub(crate) mod legacy_mediation;
 pub mod mediation;
 pub mod question_consultation;
@@ -18,9 +19,14 @@ pub use command::{
     check_command_lease_tx, command_wait_history, has_settled_command, refresh_command_tx,
     request_command_tx,
 };
+pub use external_job_watch::{
+    DEFAULT_SECONDS as EXTERNAL_JOB_WATCH_DEFAULT_SECONDS,
+    MAX_SECONDS as EXTERNAL_JOB_WATCH_MAX_SECONDS,
+};
 pub use external_job::{
     external_job_probe_version, external_job_wait_history, observe_external_job_tx,
-    request_external_job_renewing_tx, request_external_job_tx, restore_external_job_poll,
+    request_external_job_renewing_tx, request_external_job_tx, request_external_job_watch_tx,
+    restore_external_job_poll,
     DEFAULT_OVERALL_SECONDS as EXTERNAL_JOB_DEFAULT_OVERALL_SECONDS,
     MAX_OVERALL_SECONDS as EXTERNAL_JOB_MAX_OVERALL_SECONDS,
 };
@@ -62,6 +68,7 @@ pub(super) fn holds_automatic_continuation(db: &Connection, task: &str) -> CoreR
     for wait in projection_tx(db, task)? {
         if restart_question_current(db, &wait)?
             || (active(&wait) && !terminated_command_delivery(db, task, &wait)?)
+            || (wait["watch"] == true && matches!(wait["status"].as_str(), Some("watching" | "woken")))
         {
             return Ok(true);
         }
@@ -1158,7 +1165,10 @@ pub fn cancel_tx(
         if (active(&w)
             || restart_question(&w)
             || w["kind"] == "dependency"
-                && matches!(w["status"].as_str(), Some("signalled" | "parked")))
+                && matches!(w["status"].as_str(), Some("signalled" | "parked"))
+            || w["kind"] == "external_job"
+                && w["watch"] == true
+                && matches!(w["status"].as_str(), Some("watching" | "woken")))
             && assignment.is_none_or(|a| w["assignment_ref"] == a)
         {
             // The loss-retry can run after boot already orphaned the question.
