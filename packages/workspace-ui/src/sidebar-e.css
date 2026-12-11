@@ -15,7 +15,7 @@
 .sidebar-e .nav.sb-tab { flex-direction: column; justify-content: center; gap: 1px; height: 42px; padding: 0 2px; font-size: 11px; line-height: 14px; text-align: center; }
 .sidebar-e .sb-tab-i { position: relative; display: inline-flex; }
 .sidebar-e .sb-tab-i > .i { width: 16px; height: 16px; }
-.sidebar-e .sb-tab .count { position: absolute; top: -3px; left: calc(100% + 2px); min-width: 14px; padding: 0 4px; border-radius: 7px; background: var(--bg-tab-strip); color: var(--fg-2); font: 600 10px/14px var(--font); text-align: center; font-variant-numeric: tabular-nums; }
+.sidebar-e .nav.sb-tab .count { position: absolute; top: -3px; left: calc(100% + 2px); min-width: 14px; padding: 0 4px; border-radius: 7px; background: var(--bg-tab-strip); color: var(--fg-2); font: 600 10px/14px var(--font); text-align: center; font-variant-numeric: tabular-nums; }
 .sidebar-e .nav.sb-tab[aria-current="page"] .count { background: var(--bg-raised); color: var(--fg); }
 /* The list head: Projects / Active work with sort and Add project, always in view above the scrolling list. */
 .sidebar-e .sb-view-head { flex: none; gap: 2px; height: 36px; margin-top: 4px; padding: 2px 8px; border: 0; border-bottom: 1px solid var(--line); box-sizing: border-box; justify-content: flex-start; }
