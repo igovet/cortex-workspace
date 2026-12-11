@@ -46,15 +46,41 @@ fn main() {
     service_main();
 }
 
-#[tokio::main]
-async fn service_main() {
+/// The async runtime is built here, not by `#[tokio::main]`: dropping a runtime waits
+/// without bound for every blocking thread it started (a stalled read, a child wait),
+/// which can hold a stopping service until systemd's SIGKILL. After an orderly stop the
+/// runtime is released within `RELEASE_BOUND` and the process exits.
+fn service_main() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            eprintln!("workspace-service: startup_or_service_failed");
+            std::process::exit(1);
+        }
+    };
+    let Some(progress) = runtime.block_on(service_entry()) else {
+        return;
+    };
+    let release = std::time::Instant::now();
+    runtime.shutdown_timeout(workspace_service::shutdown_progress::RELEASE_BOUND);
+    progress.note("runtime_release", "done", release.elapsed());
+    progress.note("exit", "done", std::time::Duration::ZERO);
+}
+
+/// The stage log of an orderly stop, `None` for every other ending.
+type Stopped = Option<std::sync::Arc<workspace_service::shutdown_progress::Progress>>;
+
+async fn service_entry() -> Stopped {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("release-qualification"))
     {
         if let Err(e) = release_cli::execute(std::env::args_os().skip(2).collect()).await {
             eprintln!("{e}");
             std::process::exit(1);
         }
-        return;
+        return None;
     }
     if std::env::args().nth(1).as_deref() == Some("project-release") {
         let args: Vec<_> = std::env::args().skip(2).collect();
@@ -84,13 +110,16 @@ async fn service_main() {
         };
         std::process::exit(if ok { 0 } else { 1 });
     }
-    if run().await.is_err() {
-        // Never publish child diagnostics, environment or command lines.
-        eprintln!("workspace-service: startup_or_service_failed");
-        std::process::exit(1);
+    match run().await {
+        Ok(stopped) => stopped,
+        Err(_) => {
+            // Never publish child diagnostics, environment or command lines.
+            eprintln!("workspace-service: startup_or_service_failed");
+            std::process::exit(1);
+        }
     }
 }
-async fn run() -> std::io::Result<()> {
+async fn run() -> std::io::Result<Stopped> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // The same shipped binary is the ancestry-authenticated secret-free MCP relay.
     // Its broker validates endpoint ownership/token/engine ancestry before forwarding.
@@ -192,26 +221,56 @@ async fn run() -> std::io::Result<()> {
         let _ = tokio::task::spawn_blocking(workspace_service::native_command_budget::sweep_stale)
             .await;
     }
-    let server = tokio::spawn(service.clone().serve());
+    let mut server = tokio::spawn(service.clone().serve());
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        result=server=>result.map_err(|_|std::io::Error::other("server_failed"))?,
-        _=term.recv()=>{drop(renewal);bounded_stop(&service).await},
-        _=tokio::signal::ctrl_c()=>{drop(renewal);bounded_stop(&service).await},
+        result = &mut server => {
+            // A `service.stop` request ends the serve loop after its own orderly stop;
+            // the runtime is then released under the same bound.
+            let progress = service.stop_progress();
+            return result
+                .map_err(|_| std::io::Error::other("server_failed"))?
+                .map(|()| progress.begun().then_some(progress));
+        }
+        _ = term.recv() => (),
+        _ = tokio::signal::ctrl_c() => (),
     }
+    let progress = service.stop_progress();
+    // The stop clock and the last-resort exit start with the signal.
+    workspace_service::shutdown_progress::arm_forced_exit(progress.clone());
+    drop(renewal);
+    bounded_stop(&service).await?;
+    // The serve loop ends its connections and background passes once the stop settled.
+    progress
+        .stage(
+            "server_loop",
+            std::time::Duration::from_secs(1),
+            &mut server,
+        )
+        .await;
+    server.abort();
+    drop(service);
+    Ok(Some(progress))
 }
 
-/// Orderly stop within the unit's stop timeout (`TimeoutStopSec=30s`). Commands still
-/// running in budgeted slices are killed first (kernel writes only), so settling them
-/// never waits on a running build; whatever the slower shutdown steps have not finished
-/// when the bound ends is left to the next start, which recovers it from the store.
+/// Orderly stop within the unit's stop timeout (`TimeoutStopSec=30s`), one logged stage
+/// at a time (`shutdown_progress`). Commands still running in budgeted slices are killed
+/// first (kernel writes only), so settling them never waits on a running build; whatever
+/// the slower stages have not finished when their bounds end is left to the next start,
+/// which recovers it from the store.
 async fn bounded_stop(service: &Service) -> std::io::Result<()> {
-    const SHUTDOWN_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+    let progress = service.stop_progress();
+    let slices = std::time::Instant::now();
     workspace_service::native_command_budget::settle_all();
-    match tokio::time::timeout(SHUTDOWN_BOUND, service.stop()).await {
+    progress.note("command_slices", "done", slices.elapsed());
+    match tokio::time::timeout(progress.remaining(), service.stop()).await {
         Ok(result) => result,
         Err(_) => {
-            eprintln!("workspace-service: shutdown_bound_reached");
+            progress.note(
+                progress.current(),
+                "stop_bound_reached",
+                std::time::Duration::ZERO,
+            );
             Ok(())
         }
     }
@@ -304,6 +363,27 @@ mod tests {
         assert!(preflight_mode(&args, true).is_err());
     }
     use std::{fs, os::unix::fs::DirBuilderExt};
+
+    /// The released runtime abandons a blocking thread that never returns (a stalled read,
+    /// a child wait) instead of holding the stopping process until systemd's SIGKILL.
+    #[test]
+    fn the_runtime_release_does_not_wait_for_a_stalled_blocking_thread() {
+        use workspace_service::shutdown_progress::RELEASE_BOUND;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        runtime.block_on(async {
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = stalled.recv();
+            }));
+        });
+        let started = std::time::Instant::now();
+        runtime.shutdown_timeout(RELEASE_BOUND);
+        assert!(started.elapsed() < RELEASE_BOUND + std::time::Duration::from_secs(1));
+        drop(release);
+    }
 
     #[test]
     fn an_extracted_runtime_without_opt_in_is_not_an_installed_bundle() {

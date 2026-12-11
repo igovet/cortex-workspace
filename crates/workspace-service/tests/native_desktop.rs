@@ -7319,7 +7319,7 @@ async fn binary_journey(scenario: &str) {
         || scenario.starts_with("command-restart-")
         || matches!(
             scenario,
-            "question" | "question-term" | "hold" | "hold-ambiguous"
+            "question" | "question-term" | "hold" | "hold-ambiguous" | "hold-term"
         ) {
         " codex-acp-fixture-restart"
     } else {
@@ -7333,6 +7333,13 @@ async fn binary_journey(scenario: &str) {
         )
     } else {
         String::new()
+    };
+    // The stop-budget journey's engine ignores SIGTERM (an ignored disposition survives
+    // exec), like an adapter that does not end on the service's termination request.
+    let register = if scenario == "hold-term" {
+        format!("{register}trap '' TERM\n")
+    } else {
+        register
     };
     std::fs::write(
         &wrapper,
@@ -7420,7 +7427,7 @@ async fn binary_journey(scenario: &str) {
     if scenario != "complete" {
         std::fs::write(
             f.0.join("project/scenario.txt"),
-            if matches!(scenario, "paused" | "hold-ambiguous") {
+            if matches!(scenario, "paused" | "hold-ambiguous" | "hold-term") {
                 "hold"
             } else if checkpoint_pause {
                 // The first and dependent third workers publish results; the
@@ -8062,7 +8069,7 @@ async fn binary_journey(scenario: &str) {
     }
     if scenario != "complete" {
         let signal = match scenario {
-            "hold" | "hold-ambiguous" | "paused" | "paused-checkpoint" => {
+            "hold" | "hold-ambiguous" | "hold-term" | "paused" | "paused-checkpoint" => {
                 "SELECT EXISTS(SELECT 1 FROM delegation_provisioning WHERE role_id='worker-general' AND status='ready')"
             }
             "review-hold" => {
@@ -8079,7 +8086,7 @@ async fn binary_journey(scenario: &str) {
         restart_signal(&store, signal).await;
         if matches!(
             scenario,
-            "hold" | "hold-ambiguous" | "paused" | "review-hold"
+            "hold" | "hold-ambiguous" | "hold-term" | "paused" | "review-hold"
         ) {
             let marker = if scenario != "review-hold" {
                 "worker-entered"
@@ -8093,6 +8100,162 @@ async fn binary_journey(scenario: &str) {
             })
             .await
             .unwrap();
+        }
+        if scenario == "hold-term" {
+            // A worker is mid-turn on an engine that ignores SIGTERM and outlives its
+            // session (the exit gate holds it). The service's SIGTERM stop must end by
+            // itself well inside the unit's 30-second stop timeout, exit cleanly, log its
+            // stages and record the interrupted attempt as a runtime restart; the next
+            // start then recovers the assignment.
+            let project = f.0.join("project").canonicalize().unwrap();
+            let gate = project.join(".git/restart-peer-exit-gate");
+            std::fs::write(&gate, "").unwrap();
+            let restart_event_before: i64 = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT coalesce(max(rowid),0) FROM runtime_events",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            let last_attempt: i64 = store
+                .read(|db| {
+                    Ok(db.query_row(
+                        "SELECT coalesce(max(rowid),0) FROM delegation_provisioning",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap();
+            let pid = child.id().unwrap() as i32;
+            let signalled = std::time::Instant::now();
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            let status = tokio::time::timeout(
+                workspace_service::shutdown_progress::FORCED_EXIT,
+                child.wait(),
+            )
+            .await
+            .expect("the stop outlived the forced-exit bound")
+            .unwrap();
+            let took = signalled.elapsed();
+            let log = std::fs::read_to_string(f.0.join("state/service-stderr.log")).unwrap();
+            let stages: Vec<&str> = log
+                .lines()
+                .filter(|l| l.starts_with("workspace-service: shutdown stage="))
+                .collect();
+            assert!(
+                status.success(),
+                "SIGTERM stop exit {status} after {took:?}: {stages:#?}"
+            );
+            assert!(
+                took < workspace_service::shutdown_progress::STOP_BOUND
+                    + workspace_service::shutdown_progress::RELEASE_BOUND
+                    + Duration::from_secs(1),
+                "SIGTERM stop took {took:?}: {stages:#?}"
+            );
+            for stage in [
+                "begin",
+                "command_slices",
+                "quiesce",
+                "activations",
+                "native_runtimes",
+                "service_settled",
+                "server_loop",
+                "runtime_release",
+                "exit",
+            ] {
+                assert!(
+                    stages
+                        .iter()
+                        .any(|l| l.contains(&format!("shutdown stage={stage} "))),
+                    "stage {stage} not logged: {stages:#?}"
+                );
+            }
+            assert!(
+                stages.iter().any(|l| l.contains(" jobs_drained=")),
+                "no per-project drain line: {stages:#?}"
+            );
+            assert!(!stages.iter().any(|l| l.contains("outcome=forced_exit")));
+            // The interrupted worker's attempt ended as the runtime's restart.
+            store
+                .read(|db| {
+                    let (cause, class): (String, String) = db.query_row(
+                        "SELECT json_extract(e.payload_json,'$.cause'),
+                                json_extract(e.payload_json,'$.failure_class')
+                         FROM runtime_events e JOIN delegation_provisioning p
+                           ON p.attempt_id=json_extract(e.payload_json,'$.attempt')
+                         WHERE e.type='ATTEMPT_ENDED' AND p.role_id='worker-general'
+                         ORDER BY e.id DESC LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    assert_eq!(
+                        (cause.as_str(), class.as_str()),
+                        ("native_service_stopped", "runtime_restart"),
+                        "{stages:#?}"
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            // Release the held engine; nothing of the old service may stay behind.
+            std::fs::remove_file(&gate).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let held = std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+                        entry.file_name().to_string_lossy().parse::<u32>().is_ok()
+                            && std::fs::read_link(entry.path().join("cwd"))
+                                .is_ok_and(|cwd| cwd.starts_with(&project))
+                    });
+                    if !held {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("old fixture peers did not exit after the gate was released");
+            // The next start recovers the assignment and replays no old session.
+            child = spawn_service();
+            restart_signal(
+                &store,
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE id>{restart_event_before}
+                     AND type IN ('NATIVE_RECOVERY_RESUMED','NATIVE_RECOVERY_REQUIRED',
+                                  'AUTOMATIC_CONTINUATION','ASSIGNMENT_RETRIED'))"
+                ),
+            )
+            .await;
+            store
+                .read(|db| {
+                    assert_eq!(
+                        db.query_row(
+                            "SELECT count(*) FROM delegation_provisioning WHERE rowid<=? AND status='ready'",
+                            [last_attempt],
+                            |r| r.get::<_, i64>(0)
+                        )?,
+                        0,
+                        "an interrupted session was replayed"
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            let pid = child.id().unwrap() as i32;
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            assert!(
+                tokio::time::timeout(
+                    workspace_service::shutdown_progress::FORCED_EXIT,
+                    child.wait()
+                )
+                .await
+                .expect("the second stop outlived the forced-exit bound")
+                .unwrap()
+                .success()
+            );
+            println!(
+                "service SIGTERM with a worker mid-turn on an engine ignoring SIGTERM: stopped in {took:?} with every stage logged, attempt ended as runtime_restart, recovered on the next start"
+            );
+            return;
         }
         if scenario == "paused" || checkpoint_pause {
             let live_checkpoint = checkpoint_pause.then(|| {
@@ -10855,12 +11018,21 @@ fn main() {
                 .expect("active steering regressions timed out");
         });
     }
+    if mode == "service-stop-budget-probe" {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(90), binary_journey("hold-term"))
+                .await
+                .expect("service stop budget journey timed out");
+        });
+        return;
+    }
     if mode == "binary_journey" {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             for scenario in [
                 "paused-checkpoint",
                 "hold",
                 "hold-ambiguous",
+                "hold-term",
                 "command-restart-lost",
             ] {
                 tokio::time::timeout(Duration::from_secs(90), binary_journey(scenario))
@@ -11007,6 +11179,7 @@ fn main() {
             "complete",
             "hold",
             "hold-ambiguous",
+            "hold-term",
             "review-hold",
             "verify-slow",
             "question",

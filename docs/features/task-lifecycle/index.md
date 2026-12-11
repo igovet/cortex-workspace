@@ -110,7 +110,21 @@ is a preference, not a guarantee of the kernel's victim choice.
 On SIGTERM or Ctrl-C the service first kills every budgeted slice (kernel writes only),
 then runs the orderly stop under a 20-second bound (the units use `TimeoutStopSec=30s`);
 what the bound does not finish is recovered from the store at the next start, so a slow
-step can no longer hold the service until SIGKILL.
+step can no longer hold the service until SIGKILL. At stop entry every live runtime stops
+admitting drivers, recovery jobs and followers, and the liveness, sprint and supervision
+passes end; an activation that finishes opening during the stop starts no recovery. The
+stop then runs bounded stages in order: remote tunnel, waiting activations (3 s), the
+runtime drains of all projects together (their running drivers record their attempt end
+as `native_service_stopped`, class `runtime_restart`; a job still running at the drain
+deadline is aborted; the stop-time worker checkpoint keeps its own 2 s), then projection
+readers, code language servers, voice and terminals. Each stage writes one line to the
+service log, `workspace-service: shutdown stage=<name> outcome=<done|bound_reached>
+stage_ms=<n> elapsed_ms=<n>`, plus one `jobs_drained=… jobs_aborted=… checkpoint=…` line
+per project, so a slow stop names the stage that held it. The async runtime is then
+released within 2 seconds, abandoning blocking threads that never return (a stalled read
+or child wait, which previously kept the process alive after a finished stop), and a
+watchdog thread exits the process with status 1 at 25 seconds (`outcome=forced_exit`)
+should anything block every runtime thread.
 
 Starting a new budgeted slice also yields to memory pressure: while the launch-admission
 observations below (PSI stalls, the quiet window after one, and the heavy-command

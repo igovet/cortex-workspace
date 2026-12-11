@@ -2092,7 +2092,11 @@ impl Service {
         let mut jobs = Jobs::default();
         let mut seen = BTreeSet::new();
         let mut schedule = Schedule::default();
-        while !*shutdown.borrow_and_update() {
+        // A stop ends the pass loop at entry, not when the stop has settled: no
+        // recovery or dispatch starts while the runtimes drain.
+        while !*shutdown.borrow_and_update()
+            && !self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        {
             let native: Vec<(String, Arc<Runtime>)> = self
                 .state
                 .lock()

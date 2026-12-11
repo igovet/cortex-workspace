@@ -1323,6 +1323,10 @@ impl Runtime {
         job: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
         let mut jobs = self.jobs.lock().await;
+        // Shutdown entry ends recovery admission: the next start recovers from the store.
+        if *self.stop.borrow() {
+            return;
+        }
         jobs.retain(|j| !j.is_finished());
         jobs.push(tokio::spawn(job));
     }
@@ -3458,31 +3462,110 @@ impl Runtime {
         }
     }
 
-    pub(crate) async fn shutdown(&self) {
+    /// Shutdown entry: from now on no driver, recovery job or follower is admitted, and
+    /// every running driver observes the stop.
+    pub(crate) fn begin_stop(&self) {
         self.stop.send_replace(true);
-        let _serial = self.controls.lock().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn shutdown(&self) {
+        // Unbounded for fixtures that settle every job themselves.
+        self.shutdown_until(tokio::time::Instant::now() + Duration::from_secs(24 * 60 * 60))
+            .await;
+    }
+
+    /// The runtime's part of the service stop, ended by `deadline`: the running drivers
+    /// and jobs drain (each records its own attempt ending as a runtime restart), then
+    /// the stop-time checkpoint of the live worker copies is written. A job still
+    /// running when the drain's share of the deadline ends is aborted and left to the
+    /// next start's recovery; the checkpoint keeps its own share of the deadline.
+    pub(crate) async fn shutdown_until(&self, deadline: tokio::time::Instant) -> StopSummary {
+        /// The share of the deadline kept for the checkpoint write.
+        const CHECKPOINT: Duration = Duration::from_secs(2);
+        self.begin_stop();
+        let drain_deadline = deadline
+            .checked_sub(CHECKPOINT)
+            .filter(|at| *at > tokio::time::Instant::now())
+            .unwrap_or_else(tokio::time::Instant::now);
+        let mut summary = StopSummary::default();
+        let serial = tokio::time::timeout_at(drain_deadline, self.controls.lock())
+            .await
+            .ok();
+        summary.control_lock = serial.is_some();
         // Jobs are taken out before they are awaited: a job that ends by starting a
         // continuation follower (which registers itself) must not wait on this lock.
-        loop {
+        'drain: loop {
             let jobs: Vec<_> = self.jobs.lock().await.drain(..).collect();
             if jobs.is_empty() {
                 break;
             }
-            for job in jobs {
-                let _ = job.await;
+            let mut jobs = jobs.into_iter();
+            while let Some(mut job) = jobs.next() {
+                match tokio::time::timeout_at(drain_deadline, &mut job).await {
+                    Ok(_) => summary.drained += 1,
+                    Err(_) => {
+                        for job in std::iter::once(job).chain(jobs) {
+                            job.abort();
+                            summary.aborted += 1;
+                        }
+                        let late: Vec<_> = self.jobs.lock().await.drain(..).collect();
+                        for job in late {
+                            job.abort();
+                            summary.aborted += 1;
+                        }
+                        break 'drain;
+                    }
+                }
             }
         }
-        // The live workers have ended and their copies are retained. Record what each
-        // changed so the replacement after the restart continues from it. Bounded: a
-        // slow observation never delays the stop; the replacement observes the copy
-        // itself when no stop-time record exists.
+        // Record what each live worker copy changed so the replacement after the restart
+        // continues from it. Bounded: a slow observation never delays the stop; the
+        // replacement observes the copy itself when no stop-time record exists.
         let checkpoint = self
             .host
             .executor
             .write(|db| cortex_core::worker_checkpoint::record_running_tx(db, "service_stop"));
-        if let Ok(pending) = checkpoint {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pending).await;
-        }
+        let now = tokio::time::Instant::now();
+        let checkpoint_deadline = (now + CHECKPOINT)
+            .min(deadline)
+            .max(now + Duration::from_millis(500));
+        summary.checkpoint = match checkpoint {
+            Ok(pending) => match tokio::time::timeout_at(checkpoint_deadline, pending).await {
+                Ok(Ok(Ok(_))) => "recorded",
+                Ok(_) => "failed",
+                Err(_) => "bound_reached",
+            },
+            Err(_) => "unavailable",
+        };
+        drop(serial);
+        summary
+    }
+}
+
+/// What one runtime's stop did, for the stop's stage log.
+#[derive(Debug, Default)]
+pub(crate) struct StopSummary {
+    pub(crate) drained: usize,
+    pub(crate) aborted: usize,
+    pub(crate) control_lock: bool,
+    pub(crate) checkpoint: &'static str,
+}
+
+impl std::fmt::Display for StopSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "jobs_drained={} jobs_aborted={} control_lock={} checkpoint={}",
+            self.drained,
+            self.aborted,
+            if self.control_lock {
+                "held"
+            } else {
+                "bound_reached"
+            },
+            self.checkpoint
+        )
     }
 }
 impl NativeHost {

@@ -121,6 +121,59 @@ async fn driver_reconciliation_leaves_a_queued_control_lock_on_shutdown() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A service stop never waits past its deadline for a job that does not end (a driver
+/// mid-turn on an engine that never answers, a control that holds the lock): the job is
+/// aborted, the stop-time checkpoint is still written, and no recovery job is admitted
+/// once the stop began.
+#[tokio::test]
+async fn a_stop_bounds_jobs_that_never_end_and_admits_no_recovery() {
+    let root = std::env::temp_dir().join(format!("stop-bound-{}", crate::identity().unwrap()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.clone();
+    let runtime = tokio::task::spawn_blocking(move || {
+        Runtime::open(&path, "project", Arc::new(UnqualifiedRoutes))
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let (dropped, observed) = tokio::sync::oneshot::channel::<()>();
+    runtime
+        .spawn_recovery(async move {
+            let _dropped = dropped;
+            std::future::pending::<()>().await;
+        })
+        .await;
+    // A control that never releases its lock while the stop runs.
+    let held = runtime.controls.lock().await;
+    let started = tokio::time::Instant::now();
+    let summary = runtime
+        .shutdown_until(started + Duration::from_millis(2500))
+        .await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "stop took {took:?}");
+    assert_eq!((summary.drained, summary.aborted), (0, 1), "{summary}");
+    assert!(!summary.control_lock, "{summary}");
+    assert_eq!(summary.checkpoint, "recorded", "{summary}");
+    // The aborted job was dropped, not left running.
+    assert!(tokio::time::timeout(Duration::from_secs(1), observed)
+        .await
+        .is_ok());
+    drop(held);
+    // Shutdown entry ended recovery admission.
+    let (ran, never) = tokio::sync::oneshot::channel::<()>();
+    runtime
+        .spawn_recovery(async move {
+            let _ = ran.send(());
+        })
+        .await;
+    assert!(
+        never.await.is_err(),
+        "a recovery job started after the stop"
+    );
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 // A turn whose state read fails still signals the batch (siblings must not keep running).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_state_read_after_a_turn_still_signals_the_batch() {

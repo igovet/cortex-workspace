@@ -125,6 +125,7 @@ pub mod remote_policy;
 pub mod service_tmp;
 mod session_bus;
 pub mod short_text_engine;
+pub mod shutdown_progress;
 pub mod side_chat_files;
 mod storage_retention;
 pub mod store_locations;
@@ -311,6 +312,8 @@ pub struct Service {
     remote: std::sync::OnceLock<remote::Remote>,
     /// Desktop notifications for owner moments, raised by the service itself (see `notifier`).
     notifier: notifier::Notifier,
+    /// Stage log and bounds of the orderly stop (`shutdown_progress`).
+    stop_progress: Arc<shutdown_progress::Progress>,
 }
 fn identity() -> io::Result<String> {
     let mut bytes = [0; 16];
@@ -431,6 +434,7 @@ impl Service {
             voice: Mutex::new(voice::Manager::default()),
             remote: std::sync::OnceLock::new(),
             notifier: Default::default(),
+            stop_progress: Arc::default(),
         });
         Ok(service)
     }
@@ -944,6 +948,9 @@ impl Service {
                 .and_then(|result| result.map_err(local::core_failure))
             };
             let opened = match opened {
+                // A stop that began while the store opened starts no recovery: the
+                // opened runtime is dropped and the next start recovers the project.
+                Ok(_) if self.stopping.load(Ordering::SeqCst) => Err(failure("service_stopping")),
                 Ok(mut runtime) => {
                     runtime.workspace_updates = Some(self.events.clone());
                     let runtime = Arc::new(runtime);
@@ -965,6 +972,11 @@ impl Service {
             state.activating.remove(id);
             match opened {
                 Ok(runtime) => {
+                    // Opened after the stop collected its runtimes (its activation stage
+                    // ran out): admit nothing more here either.
+                    if self.stopping.load(Ordering::SeqCst) {
+                        runtime.begin_stop();
+                    }
                     state.native.insert(id.into(), runtime);
                     state.failures.remove(id);
                     drop(state);
@@ -1038,7 +1050,11 @@ impl Service {
     }
     async fn supervise(self: Arc<Self>) {
         let mut shutdown = self.shutdown.subscribe();
-        while !*shutdown.borrow_and_update() {
+        // A stop ends the pass loop at entry, not when the stop has settled: no
+        // recovery or dispatch starts while the runtimes drain.
+        while !*shutdown.borrow_and_update()
+            && !self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        {
             // Nothing waiting to be restarted: look again rarely instead of every second.
             let every = if self.recover().await { SUPERVISE_EVERY } else { SUPERVISE_IDLE };
             tokio::select! {
@@ -1231,21 +1247,107 @@ impl Service {
         }
         self.finish_stop().await
     }
+    /// The stage log and bounds of this service's orderly stop.
+    pub fn stop_progress(&self) -> Arc<shutdown_progress::Progress> {
+        self.stop_progress.clone()
+    }
+    /// The orderly stop, one bounded stage at a time (`shutdown_progress`). The live
+    /// runtimes stop admitting work at entry; their drains come before the auxiliary
+    /// stages so restart evidence is recorded first. Whatever a stage bound cuts short is
+    /// left to the next start, which recovers it from the store.
     async fn finish_stop(&self) -> io::Result<()> {
+        use shutdown_progress::STOP_BOUND;
+        const AUXILIARY: Duration = Duration::from_secs(2);
+        const ACTIVATIONS: Duration = Duration::from_secs(3);
+        /// Left for the stages after the runtime drains.
+        const AFTER_RUNTIMES: Duration = Duration::from_secs(5);
+        let progress = self.stop_progress.clone();
+        progress.begin();
+        // Shutdown entry: no runtime admits a new driver, recovery job or follower, and
+        // the background passes (liveness, sprints, supervision) end at their next wake.
+        let native: Vec<_> = self.state.lock().await.native.values().cloned().collect();
+        for runtime in &native {
+            runtime.begin_stop();
+        }
+        progress.note("quiesce", "done", Duration::ZERO);
         // Remote devices lose their tunnel first; the persisted on/off flag is kept.
         if let Some(remote::Remote::Running(host)) = self.remote.get() {
-            host.shutdown().await;
+            progress
+                .stage("remote", progress.within(AUXILIARY), host.shutdown())
+                .await;
         }
-        self.core.shutdown().await;
-        self.code_lsp.close(None).await;
-        self.voice.lock().await.stop().await;
-        self.terminals.lock().await.stop().await;
-        let _activations = self.native_activation.write().await;
-        let native: Vec<_> = self.state.lock().await.native.values().cloned().collect();
-        for runtime in native {
-            runtime.shutdown().await;
-        }
+        // An activation in progress finishes opening (or sees the stop and drops its
+        // runtime) before the runtimes are collected.
+        let activations = progress
+            .stage(
+                "activations",
+                progress.within(ACTIVATIONS),
+                self.native_activation.write(),
+            )
+            .await;
+        let native: Vec<_> = self
+            .state
+            .lock()
+            .await
+            .native
+            .iter()
+            .map(|(id, runtime)| (id.clone(), runtime.clone()))
+            .collect();
+        let budget = progress
+            .remaining()
+            .saturating_sub(AFTER_RUNTIMES)
+            .max(Duration::from_secs(1));
+        let deadline = tokio::time::Instant::now() + budget;
+        let drains = futures::future::join_all(native.iter().map(|(id, runtime)| {
+            let progress = progress.clone();
+            async move {
+                let summary = runtime.shutdown_until(deadline).await;
+                progress.detail(&format!("project={id} {summary}"));
+            }
+        }));
+        // The runtimes bound their own drains; the extra second only covers the log lines.
+        progress
+            .stage(
+                "native_runtimes",
+                progress.within(budget + Duration::from_secs(1)),
+                drains,
+            )
+            .await;
+        drop(activations);
+        progress
+            .stage(
+                "projection_readers",
+                progress.within(AUXILIARY),
+                self.core.shutdown(),
+            )
+            .await;
+        progress
+            .stage(
+                "code_lsp",
+                progress.within(AUXILIARY),
+                self.code_lsp.close(None),
+            )
+            .await;
+        progress
+            .stage("voice", progress.within(Duration::from_secs(1)), async {
+                self.voice.lock().await.stop().await
+            })
+            .await;
+        progress
+            .stage("terminals", progress.within(Duration::from_secs(1)), async {
+                self.terminals.lock().await.stop().await
+            })
+            .await;
         let _ = self.shutdown.send_replace(true);
+        progress.note(
+            "service_settled",
+            if progress.elapsed() < STOP_BOUND {
+                "done"
+            } else {
+                "bound_reached"
+            },
+            Duration::ZERO,
+        );
         Ok(())
     }
     pub async fn serve(self: Arc<Self>) -> io::Result<()> {

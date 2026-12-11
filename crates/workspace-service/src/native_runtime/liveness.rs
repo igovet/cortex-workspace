@@ -195,7 +195,11 @@ impl crate::Service {
         let mut last: BTreeMap<String, Instant> = BTreeMap::new();
         let mut all = true;
         let mut safety = Instant::now() + LIVENESS_SAFETY;
-        while !*shutdown.borrow_and_update() {
+        // A stop ends the pass loop at entry, not when the stop has settled: no
+        // recovery or dispatch starts while the runtimes drain.
+        while !*shutdown.borrow_and_update()
+            && !self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        {
             let native: Vec<(String, Arc<Runtime>)> = self
                 .state
                 .lock()
