@@ -397,6 +397,31 @@ cause. That wait holds only the copy's dependents: a failed node of the same
 task still takes its failure route at once (see
 [failures and cancellation](../failures-and-cancellation/index.md#recovery-cancels-only-live-assignments)).
 
+When the task then returns to planning, a copy whose accepted result waits only
+for such a busy destination is no checkout question. The plan check records
+`ASSIGNMENT_WORKTREE_TRANSFER_KEPT` (`decided_by: runtime`,
+`outcome: transfer_required`, the `destination_holders` and the deferral it
+answers), lets the plan be judged and keeps the copy bound across the new plan
+revision. Work that depends on the copy, overlaps its files or repeats its node
+waits for the transfer; disjoint work runs. The next execution pass transfers the
+copy once the destination is free, and task completion still requires it. The
+coordinator capsule lists the copy as `transfer_pending`
+(`assignment_checkouts_settled_by_runtime`). A later real refusal (a conflict the
+resolver cannot settle, an unknown edit, a switched branch, a refused output)
+ends the record (`ASSIGNMENT_WORKTREE_TRANSFER_REFUSED`) and follows the
+coordinator consultation below. If the earlier sprint task's only overlapping
+work has not started and the scheduler holds that node for this task, the two
+would wait for each other; the completed transfer then lands first
+(`ASSIGNMENT_WORKTREE_WAIT_CYCLE_RESOLVED`) and the unstarted node starts on the
+combined destination.
+
+A copy provisioned from a checkout with uncommitted files carries those files as
+its seed (recorded in the baseline journal). Only the worker's own changes against
+that seed are transferred or checked against the node's scope: an unchanged seeded
+file is never transferred, so newer edits of the checkout stay. A seeded file the
+worker itself changed outside its scope is still refused as
+`assignment_worktree_outside_scope`.
+
 The number of supported changes has no fixed cap in the ordinary route. Cortex
 prepares per-file diffs and applies them in one Git operation. The ordinary
 reader still limits each file whose bytes it reads for the patch to 4 MiB. Git
@@ -494,7 +519,28 @@ instead; discard is irreversible.
 
 #### Retained checkout decisions
 
-When checking a retained worker checkout, Cortex recognizes reproducible directories from files written by their tools. It checks the signature in `CACHEDIR.TAG` for tagged caches such as Cargo build output, the environment configuration and interpreter for Python virtual environments, and installation metadata against the tracked lockfile for npm packages. These ignored files stay in the source checkout even when the destination has no installation. A declared output inside a cache still requires reconciliation. Changes to tracked source and dependency manifests follow the ordinary transfer rules.
+When checking a retained worker checkout, Cortex recognizes reproducible directories from files written by their tools. It checks the signature in `CACHEDIR.TAG` for tagged caches such as Cargo build output, the environment configuration and interpreter for Python virtual environments, and installation metadata against the tracked lockfile for npm packages. These ignored files stay in the source checkout even when the destination has no installation. Changes to tracked source and dependency manifests follow the ordinary transfer rules.
+
+An ignored file the task declared as its output (named in its scope, objective,
+result, goal, plan or report artifacts, for example a built APK) is carried by the
+runtime itself, also inside a cache and without an owner decision. It is copied to
+the same path in the destination when the destination has no such file, or when
+the destination holds a version the runtime wrote there itself (an earlier
+`ASSIGNMENT_WORKTREE_IGNORED_OUTPUT_COPIED`, or a copy of an interrupted
+transfer); each copy is recorded with its fingerprint and the version it replaced.
+A different destination version the runtime cannot account for is not overwritten:
+both versions are kept (the source version in the retained copy, which cleanup
+then keeps) and the transfer of the source files continues.
+
+A copy whose node failed or was cancelled holds no accepted work and never reaches
+an owner question. The runtime keeps it separately itself
+(`ASSIGNMENT_WORKTREE_RETIRED`, reason `runtime_retained_unaccepted_checkout`,
+`closed_by: runtime`): nothing from it is transferred, its folder and branch stay
+(cleanup never removes it, and purge refuses while it exists), and the coordinator
+capsule lists it as `kept_separately` so the plan delivers that work again. An
+owner decision already in force for such a copy from an earlier question still
+applies. Only a copy holding accepted work that cannot be transferred for a real
+reason can still reach the owner.
 
 For certain earlier isolated checkouts with a confirmed worker exit and a
 failure before integration began, Workspace can offer **Keep the worktree and

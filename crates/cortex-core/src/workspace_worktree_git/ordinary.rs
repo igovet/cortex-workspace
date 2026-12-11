@@ -361,6 +361,25 @@ pub(in crate::workspace) fn ignored_version(
     observe_file(root, &File::open(root)?, path, None, false, true).map(|(version, _)| version)
 }
 
+/// Copy one ignored regular file to the same path below `target`, creating missing
+/// directories without following links, and return the copied fingerprint.
+pub(in crate::workspace) fn copy_ignored(
+    source: &Path,
+    target: &Path,
+    path: &str,
+) -> CoreResult<Option<Fingerprint>> {
+    let target_fd = File::open(target)?;
+    observe_file(
+        source,
+        &File::open(source)?,
+        path,
+        Some((target, &target_fd)),
+        false,
+        true,
+    )
+    .map(|(version, _)| version)
+}
+
 /// A cancelled checkout can be retired only after accounting for ignored files
 /// outside its assigned scope too. Stop at the first unretained path.
 pub(in crate::workspace) fn require_retained_ignored(

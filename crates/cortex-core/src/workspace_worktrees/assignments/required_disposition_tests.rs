@@ -45,11 +45,6 @@ fn required_disposition_leaves_unobserved_ignored_output_with_its_source() {
     store
         .write(|db| {
             db.execute(
-                "UPDATE runtime_nodes SET status='cancelled',result_json=NULL
-            WHERE task_id='fixture' AND revision=1 AND node_id='first'",
-                [],
-            )?;
-            db.execute(
                 "UPDATE runtime_tasks SET revision=2 WHERE task_id='fixture'",
                 [],
             )?;
@@ -59,6 +54,7 @@ fn required_disposition_leaves_unobserved_ignored_output_with_its_source() {
         .unwrap();
     integrate_ready(&store, "fixture", &owner).unwrap();
     assert!(coordinator_checkout_question(&store, &owner).is_some());
+    cancel_after_question(&store);
     store
         .write(|db| {
             let (question, answer): (String, String) = db.query_row(
@@ -131,16 +127,8 @@ fn exercise_required_disposition(conflict: bool, failed: bool) {
     fs::write(source.path().join("alpha.txt"), "retained work\n").unwrap();
     settle(&store, "a1");
     store.write(|db| {
-        if failed {
-            db.execute("UPDATE runtime_nodes SET status='failed',result_json='{\"report_ref\":\"old_failure\"}'
-                WHERE task_id='fixture' AND revision=1 AND node_id='first'", [])?;
-        } else {
-            db.execute("UPDATE runtime_nodes SET status='cancelled',assignment_ref=NULL,result_json=NULL
-                WHERE task_id='fixture' AND revision=1 AND node_id='first'", [])?;
-            event_tx(db, "fixture", "ASSIGNMENT_RETRIED", json!({
-                "previous_assignment":"a1","node":"first","revision":1,"failure_class":"runtime_restart"
-            }))?;
-        }
+        // The first node's result was accepted; only copies holding accepted work reach
+        // a new owner decision (a failed or cancelled attempt is kept separately unasked).
         db.execute("UPDATE runtime_tasks SET revision=2 WHERE task_id='fixture'", [])?;
         event_tx(db, "fixture", "PLAN_ACCEPTED", json!({"revision":2}))?;
         for (node, scope) in [("independent", r#"["beta.txt"]"#), ("overlapping", r#"["alpha.txt"]"#)] {
@@ -154,6 +142,15 @@ fn exercise_required_disposition(conflict: bool, failed: bool) {
     }).unwrap();
     integrate_ready(&store, "fixture", &owner).unwrap();
     assert!(coordinator_checkout_question(&store, &owner).is_some());
+    if failed {
+        // A store from an earlier release: the node later failed with the owner's
+        // checkout question already open, so that decision stays the owner's.
+        store.write(|db| {
+            db.execute("UPDATE runtime_nodes SET status='failed',result_json='{\"report_ref\":\"old_failure\"}'
+                WHERE task_id='fixture' AND revision=1 AND node_id='first'", [])?;
+            Ok(())
+        }).unwrap();
+    }
     let open = |db: &Connection| -> CoreResult<(String, String)> {
         Ok(db.query_row(
             "SELECT id,json_extract(options_json,'$[1].label') FROM pending_questions
@@ -311,8 +308,8 @@ fn exercise_required_disposition(conflict: bool, failed: bool) {
                 [&question], |row| row.get::<_, i64>(0),
             )?, 1);
         } else {
-            assert_eq!(status, "cancelled");
-            assert_eq!(result, None);
+            assert_eq!(status, "completed");
+            assert_eq!(result.as_deref(), Some("{}"));
         }
         assert_eq!(db.query_row(
             "SELECT count(*) FROM runtime_events WHERE task_id='fixture' AND type='ASSIGNMENT_WORKTREE_INTEGRATED'",
@@ -368,7 +365,11 @@ enum IgnoredCase {
 
 fn exercise_required_cache_custody(case: IgnoredCase) {
     let declared_artifact = case == IgnoredCase::Declared;
-    let blocked = !matches!(case, IgnoredCase::Retain | IgnoredCase::ApprovePair);
+    // A declared output is carried into the destination by the runtime itself.
+    let blocked = !matches!(
+        case,
+        IgnoredCase::Retain | IgnoredCase::ApprovePair | IgnoredCase::Declared
+    );
     let fixture = Fixture::new();
     let (store, trees, owner) = setup(&fixture);
     let root = store.key().checkout_root();
@@ -474,11 +475,6 @@ fn exercise_required_cache_custody(case: IgnoredCase) {
     store
         .write(|db| {
             db.execute(
-                "UPDATE runtime_nodes SET status='cancelled',result_json=NULL
-            WHERE task_id='fixture' AND revision=1 AND node_id='first'",
-                [],
-            )?;
-            db.execute(
                 "UPDATE runtime_tasks SET revision=2,goal=? WHERE task_id='fixture'",
                 [if declared_artifact {
                     format!("Deliver {kept}")
@@ -492,6 +488,7 @@ fn exercise_required_cache_custody(case: IgnoredCase) {
         .unwrap();
     integrate_ready(&store, "fixture", &owner).unwrap();
     assert!(coordinator_checkout_question(&store, &owner).is_some());
+    cancel_after_question(&store);
     store
         .write(|db| {
             let (question, answer): (String, String) = db.query_row(
@@ -578,7 +575,11 @@ fn exercise_required_cache_custody(case: IgnoredCase) {
             b"kept apart"
         );
     }
-    assert!(!root.join(cache_item).exists());
+    if declared_artifact {
+        assert_eq!(fs::read(root.join(cache_item)).unwrap(), b"kept apart");
+    } else {
+        assert!(!root.join(cache_item).exists());
+    }
     let key = store.key().clone();
     drop(store);
     let store = Store::open(key, OpenMode::Initialize).unwrap();
@@ -631,6 +632,14 @@ fn exercise_required_cache_custody(case: IgnoredCase) {
                 _ => 2,
             };
             assert_eq!(counts, (questions, i64::from(!blocked), 1));
+            let copied: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='fixture'
+                 AND type='ASSIGNMENT_WORKTREE_IGNORED_OUTPUT_COPIED'
+                 AND json_extract(payload_json,'$.path')=? AND json_extract(payload_json,'$.replaced') IS NULL",
+                [cache_item],
+                |row| row.get(0),
+            )?;
+            assert_eq!(copied, i64::from(declared_artifact));
             if case == IgnoredCase::ApprovePair {
                 assert_eq!(
                     fs::read(source.path().join(image)).unwrap(),
@@ -641,6 +650,21 @@ fn exercise_required_cache_custody(case: IgnoredCase) {
         })
         .unwrap();
 }
+/// An earlier release asked about the copy while its result was accepted; the node
+/// was cancelled afterwards. The owner's open decision stays in force.
+fn cancel_after_question(store: &Store) {
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_nodes SET status='cancelled',result_json=NULL
+                 WHERE task_id='fixture' AND revision=1 AND node_id='first'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn coordinator_checkout_question(store: &Store, owner: &ownership::OwnerEpoch) -> Option<String> {
     use crate::channels::{self, Principal};
     store.write(|db| {

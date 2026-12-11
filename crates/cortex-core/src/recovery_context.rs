@@ -1149,6 +1149,14 @@ pub fn snapshot_untrimmed_for(
                 "note":"The previous result remains in its assignment checkout. Keep its exact file scope and delivered outcome statements on the corresponding execution responsibility. The runtime can integrate the previous result before starting workers after it checks custody, process exit and the destination. Use the retained report to plan only remaining implementation and checks. Do not copy the checkout or redo completed implementation."
             });
         }
+        let settled_checkouts =
+            crate::workspace::worktrees::assignments::busy_transfer::planning_summary(db, task)?;
+        if !settled_checkouts.is_empty() {
+            context["assignment_checkouts_settled_by_runtime"] = json!({
+                "copies":settled_checkouts,
+                "note":"The runtime settled these assignment copies itself; nobody is asked about them. A transfer_pending copy holds an accepted result whose transfer waits for a busy destination: the runtime transfers it when the destination is free, and work that depends on it or overlaps its files waits for that transfer. Do not plan that result again. A kept_separately copy holds a failed or cancelled attempt: its folder and branch stay, nothing from it is in the project, and its node's work is planned like any unfinished work."
+            });
+        }
         if let Some(drift) = crate::lifecycle::completion::latest_completion_drift(db, task)? {
             context["completion_drift"] = json!({
                 "comparison_evidence":drift,

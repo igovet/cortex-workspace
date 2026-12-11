@@ -599,6 +599,11 @@ pub(super) fn ask_tx(
         // no owner question. The cleanup pass removes the folder and branch.
         return Ok(true);
     }
+    // A failed or cancelled attempt holds no accepted work: the runtime keeps its copy
+    // separately (folder and branch stay) and lists it for the coordinator.
+    if super::busy_transfer::retain_unaccepted_tx(db, task, assignment)? {
+        return Ok(true);
+    }
     consultation::request(db, task, assignment, reason)
 }
 
@@ -840,7 +845,8 @@ pub(crate) fn require_purge_safe(db: &Connection, task: &str) -> CoreResult<()> 
         "SELECT json_extract(payload_json,'$.retained_path') FROM runtime_events
          WHERE task_id=? AND actor='runtime'
            AND ((type='ASSIGNMENT_WORKTREE_RETIRED'
-                 AND json_extract(payload_json,'$.reason') IN ('owner_retained_checkout','coordinator_retained_checkout'))
+                 AND json_extract(payload_json,'$.reason') IN ('owner_retained_checkout','coordinator_retained_checkout',
+                   'runtime_retained_unaccepted_checkout'))
               OR type='ASSIGNMENT_WORKTREE_IGNORED_RETAINED')",
     )?;
     let mut rows = query.query([task])?;

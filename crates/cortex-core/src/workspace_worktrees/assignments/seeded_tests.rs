@@ -101,25 +101,32 @@ fn a_copy_holding_only_its_seeded_checkout_state_is_closed_by_the_runtime_withou
     );
 }
 
-#[test]
-fn a_seeded_copy_whose_worker_changed_a_seeded_file_is_not_closed_unasked() {
-    let fixture = Fixture::new();
-    let (store, _trees, held, plan) =
-        seeded_fixture(&fixture, Some(("beta.txt", "worker edit on top of the seed\n")));
-    assert!(held.is_some(), "a change to a seeded file is work");
-    assert!(removal_events(&store, "ASSIGNMENT_WORKTREE_RETIRED").is_empty());
-    assert!(removal_events(&store, "ASSIGNMENT_WORKTREE_DISCARD_DECIDED").is_empty());
-    assert!(store.read(|db| unsettled(db, "fixture")).unwrap());
+/// A cancelled attempt's work beyond the seed is not closed as a seed; the runtime keeps
+/// it separately (folder and branch stay) without asking the owner.
+fn assert_kept_separately(store: &Store, held: Option<serde_json::Value>, plan: &Worktree) {
+    assert!(held.is_none(), "the plan is judged: {held:?}");
+    assert_eq!(open_questions(store), 0);
+    let retired = removal_events(store, "ASSIGNMENT_WORKTREE_RETIRED");
+    assert_eq!(retired.len(), 1, "{retired:?}");
+    assert_eq!(retired[0]["reason"], busy_transfer::UNACCEPTED);
+    assert_eq!(retired[0]["folder_left_in_place"], true);
+    assert!(removal_events(store, "ASSIGNMENT_WORKTREE_DISCARD_DECIDED").is_empty());
     assert!(plan.path.exists());
+    assert!(branch_exists(store.key().checkout_root(), &plan.branch));
 }
 
 #[test]
-fn a_seeded_copy_with_a_change_beside_the_seed_is_not_closed_unasked() {
+fn a_seeded_copy_whose_worker_changed_a_seeded_file_is_not_closed_as_its_seed() {
+    let fixture = Fixture::new();
+    let (store, _trees, held, plan) =
+        seeded_fixture(&fixture, Some(("beta.txt", "worker edit on top of the seed\n")));
+    assert_kept_separately(&store, held, &plan);
+}
+
+#[test]
+fn a_seeded_copy_with_a_change_beside_the_seed_is_not_closed_as_its_seed() {
     let fixture = Fixture::new();
     let (store, _trees, held, plan) =
         seeded_fixture(&fixture, Some(("alpha.txt", "worker result\n")));
-    assert!(held.is_some(), "a change outside the seed is work");
-    assert!(removal_events(&store, "ASSIGNMENT_WORKTREE_RETIRED").is_empty());
-    assert!(store.read(|db| unsettled(db, "fixture")).unwrap());
-    assert!(plan.path.exists());
+    assert_kept_separately(&store, held, &plan);
 }

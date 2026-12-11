@@ -94,6 +94,14 @@ fn approved_pair(
     )?)
 }
 
+/// A declared output the runtime copies into the destination itself: the source
+/// version and the destination version it replaces (none when the path is absent).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct OutputCopy {
+    pub(super) source: (u32, String),
+    pub(super) replaces: Option<(u32, String)>,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Custody {
     pub(super) path: std::path::PathBuf,
@@ -102,6 +110,115 @@ pub(super) struct Custody {
     pub(super) entries: usize,
     pub(super) inventory_sha256: String,
     pub(super) keep_both: BTreeMap<String, Pair>,
+    pub(super) copies: BTreeMap<String, OutputCopy>,
+}
+
+impl Custody {
+    /// The kept pairs and the planned copies still match the observed files. A copy
+    /// already applied (the destination equals the source) still matches.
+    pub(super) fn recheck(&self, source: &Path, target: &Path) -> CoreResult<bool> {
+        if !recheck_pairs(&self.keep_both, source, target)? {
+            return Ok(false);
+        }
+        for (path, copy) in &self.copies {
+            if ordinary::ignored_version(source, path)?.as_ref() != Some(&copy.source) {
+                return Ok(false);
+            }
+            let current = ordinary::ignored_version(target, path)?;
+            if current != copy.replaces && current.as_ref() != Some(&copy.source) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Copy every planned declared output and return the applied copies.
+    pub(super) fn copy_outputs(&self, source: &Path, target: &Path) -> CoreResult<bool> {
+        for (path, copy) in &self.copies {
+            if ordinary::ignored_version(target, path)?.as_ref() == Some(&copy.source) {
+                continue;
+            }
+            if ordinary::copy_ignored(source, target, path)?.as_ref() != Some(&copy.source)
+                || ordinary::ignored_version(target, path)?.as_ref() != Some(&copy.source)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+enum DeclaredOutput {
+    /// The destination already holds the same file.
+    Present,
+    Copy(OutputCopy),
+    KeepBoth(Pair),
+    /// Not a regular file on one side, or a link on the destination path.
+    Unsupported,
+}
+
+/// Classify an ignored file the task declared as its output. It is copied when the
+/// destination has no such file or holds a version the runtime wrote there itself
+/// (an earlier copy, or a copy of an interrupted transfer); a different version the
+/// runtime cannot account for is kept apart in the copy.
+fn declared_output(
+    db: &Connection,
+    source: &Path,
+    target: &Path,
+    source_fd: &File,
+    target_fd: &File,
+    path: &str,
+) -> CoreResult<DeclaredOutput> {
+    if ordinary::ignored_link(source_fd, path)?.is_some()
+        || ordinary::ignored_link(target_fd, path)?.is_some()
+    {
+        return Ok(DeclaredOutput::Unsupported);
+    }
+    let Some(from) = ordinary::ignored_version(source, path)? else {
+        return Ok(DeclaredOutput::Unsupported);
+    };
+    if ordinary::identical_ignored(source, target, source_fd, target_fd, path)? {
+        return Ok(DeclaredOutput::Present);
+    }
+    let current = match ordinary::ignored_version(target, path) {
+        Ok(current) => current,
+        Err(_) => return Ok(DeclaredOutput::Unsupported),
+    };
+    let Some(current) = current else {
+        return Ok(DeclaredOutput::Copy(OutputCopy {
+            source: from,
+            replaces: None,
+        }));
+    };
+    let root = crate::digest(target.as_os_str().as_encoded_bytes());
+    let fingerprint = serde_json::to_string(&current)?;
+    let runtime_written: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE actor='runtime'
+           AND type='ASSIGNMENT_WORKTREE_IGNORED_OUTPUT_COPIED'
+           AND json_extract(payload_json,'$.target_root_sha256')=?1
+           AND json_extract(payload_json,'$.path')=?2
+           AND json_extract(payload_json,'$.fingerprint')=json(?3))
+         OR EXISTS(SELECT 1 FROM runtime_events i WHERE i.actor='runtime'
+           AND i.type='ASSIGNMENT_WORKTREE_INTEGRATING'
+           AND json_extract(i.payload_json,'$.ignored_copies_root')=?1
+           AND json_type(i.payload_json,'$.ignored_copies.' || json_quote(?2)) IS NOT NULL
+           AND NOT EXISTS(SELECT 1 FROM runtime_events done WHERE done.task_id=i.task_id
+             AND done.actor='runtime' AND done.id>i.id
+             AND done.type IN ('ASSIGNMENT_WORKTREE_INTEGRATED','ASSIGNMENT_WORKTREE_IGNORED_OUTPUT_COPIED')
+             AND json_extract(done.payload_json,'$.checkout_id')=json_extract(i.payload_json,'$.checkout_id')))",
+        (&root, path, &fingerprint),
+        |row| row.get(0),
+    )?;
+    if runtime_written {
+        return Ok(DeclaredOutput::Copy(OutputCopy {
+            source: from,
+            replaces: Some(current),
+        }));
+    }
+    Ok(match Pair::observe(source, target, path)? {
+        Some(pair) => DeclaredOutput::KeepBoth(pair),
+        None => DeclaredOutput::Unsupported,
+    })
 }
 
 pub(super) fn recheck_pairs(
@@ -210,6 +327,33 @@ pub(super) fn observe(
         baseline,
         delta,
         unclassified,
+        false,
+    )
+}
+
+/// Only the ignored files the task declared as its outputs, for a transfer that does
+/// not take custody of other ignored files. Anything else is left as before.
+pub(super) fn observe_declared(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    source: &Worktree,
+    target: &Path,
+    scope: &[String],
+    baseline: &OrdinaryBaseline,
+    delta: &ordinary::Baseline,
+) -> CoreResult<Option<Custody>> {
+    observe_inner(
+        db,
+        task,
+        assignment,
+        source,
+        Some(target),
+        scope,
+        baseline,
+        delta,
+        &mut None,
+        true,
     )
 }
 
@@ -231,6 +375,7 @@ pub(super) fn observe_reproducible_only(
         baseline,
         &ordinary::Baseline::new(),
         &mut None,
+        false,
     )
 }
 
@@ -244,6 +389,7 @@ fn observe_inner(
     baseline: &OrdinaryBaseline,
     delta: &ordinary::Baseline,
     unclassified: &mut Option<Unclassified>,
+    declared_only: bool,
 ) -> CoreResult<Option<Custody>> {
     let mut journal = match baseline {
         OrdinaryBaseline::Journal { .. } => Some(db.prepare(
@@ -261,6 +407,7 @@ fn observe_inner(
     let mut entries = 0;
     let mut directories_truncated = false;
     let mut keep_both = BTreeMap::new();
+    let mut copies = BTreeMap::new();
     ordinary::require_retained_ignored(&source.path, |path| {
         let mut block = |reason, keep_both| {
             *unclassified = Some(Unclassified {
@@ -291,6 +438,9 @@ fn observe_inner(
             return Ok(true);
         }
         if RelativePath::new(path).is_err() {
+            if declared_only {
+                return Ok(true);
+            }
             return block("unsafe_ignored_path", None);
         }
         let package_location = path
@@ -311,7 +461,45 @@ fn observe_inner(
             .any(|entry| !matches!(entry.as_str(), "." | "**") && policy::scope_covers(entry, path))
             || declared.references.iter().any(|entry| entry.contains(path))
         {
-            return block("declared_output", None);
+            if roots.is_none() {
+                roots = Some((
+                    File::open(&source.path)?,
+                    target.map(File::open).transpose()?,
+                ));
+            }
+            let (source_fd, target_fd) = roots.as_ref().expect("checkout descriptors opened");
+            let (Some(target), Some(target_fd)) = (target, target_fd.as_ref()) else {
+                return block("declared_output", None);
+            };
+            match declared_output(db, &source.path, target, source_fd, target_fd, path)? {
+                DeclaredOutput::Present => {}
+                DeclaredOutput::Copy(copy) => {
+                    copies.insert(path.to_owned(), copy);
+                }
+                DeclaredOutput::KeepBoth(pair) => {
+                    keep_both.insert(path.to_owned(), pair);
+                }
+                DeclaredOutput::Unsupported if declared_only => return Ok(true),
+                DeclaredOutput::Unsupported => return block("declared_output", None),
+            }
+            let retained_at = Path::new(path)
+                .parent()
+                .and_then(Path::to_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(".")
+                .to_owned();
+            if directories.len() < 64 || directories.contains(&retained_at) {
+                directories.insert(retained_at);
+            } else {
+                directories_truncated = true;
+            }
+            digest.update((path.len() as u64).to_le_bytes());
+            digest.update(path.as_bytes());
+            entries += 1;
+            return Ok(true);
+        }
+        if declared_only {
+            return Ok(true);
         }
         if roots.is_none() {
             roots = Some((
@@ -394,5 +582,6 @@ fn observe_inner(
         entries,
         inventory_sha256: format!("{:x}", digest.finalize()),
         keep_both,
+        copies,
     }))
 }

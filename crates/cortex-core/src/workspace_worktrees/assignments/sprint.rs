@@ -226,6 +226,7 @@ fn ordinary_peer_blocks(
     peer: &Peer,
     batch: &Batch,
     paths: &[String],
+    waiter: Option<&str>,
 ) -> CoreResult<bool> {
     if !matches!(peer.state.as_str(), "EXECUTING" | "REVIEWING" | "VERIFYING") {
         return Ok(true);
@@ -240,15 +241,24 @@ fn ordinary_peer_blocks(
             })
     };
     let mut nodes = db.prepare(
-        "SELECT assignment_ref,scope_json FROM runtime_nodes
+        "SELECT assignment_ref,scope_json,node_id,status FROM runtime_nodes
          WHERE task_id=? AND revision=? AND stage='execution' AND status IN ('pending','running')",
     )?;
     let mut rows = nodes.query((&peer.task, peer.revision))?;
     while let Some(row) = rows.next()? {
         let assignment: Option<String> = row.get(0)?;
         let raw: String = row.get(1)?;
+        let node: String = row.get(2)?;
+        let status: String = row.get(3)?;
         let scope = policy::effective_scope_tx(db, &peer.task, assignment.as_deref(), &raw)?;
         if scope_blocks(&scope) {
+            if status == "pending" && assignment.is_none() {
+                if let Some(waiter) = waiter {
+                    if waits_only_on(db, peer, &node, waiter)? {
+                        continue;
+                    }
+                }
+            }
             return Ok(true);
         }
     }
@@ -294,6 +304,14 @@ fn ordinary_peer_blocks(
     )?)
 }
 
+/// A peer's unstarted node is ready by its dependencies and the scheduler holds its
+/// claim for `waiter` (the same blocker a stop or wait would name for that node).
+fn waits_only_on(db: &Connection, peer: &Peer, node: &str, waiter: &str) -> CoreResult<bool> {
+    Ok(policy::write_conflict(db, &peer.task)?.is_some_and(|conflict| {
+        conflict["node"] == node && conflict["holder_task"] == waiter
+    }))
+}
+
 /// Tasks admitted earlier into this task's sprint batch that have not released their
 /// writers yet: the ordinary integration lets them go first on overlapping paths.
 pub(super) fn unreleased_earlier_peers(db: &Connection, task: &str) -> CoreResult<Vec<String>> {
@@ -331,14 +349,43 @@ pub(super) fn require_ordinary_integration(
     for peer in &peers[..position] {
         if peer.released {
             released.push(peer.task.clone());
-        } else if !paths.is_empty() && ordinary_peer_blocks(db, peer, &batch, paths)? {
-            return refuse("assignment_worktree_target_busy");
+        } else if !paths.is_empty() && ordinary_peer_blocks(db, peer, &batch, paths, None)? {
+            // The earlier member may itself wait for this task: its only overlapping work
+            // is unstarted and the scheduler holds that node for this task. Neither could
+            // move, so this completed transfer lands first and the unstarted node then
+            // starts on the combined destination.
+            if ordinary_peer_blocks(db, peer, &batch, paths, Some(task))? {
+                return refuse("assignment_worktree_target_busy");
+            }
+            record_cycle(db, task, &peer.task, &batch.batch_id)?;
         }
     }
     // Only writers actually released by the sprint can authorize
     // intervening working-file provenance. A branch advance is checked per
     // transferred path against the committed tip by the integration itself.
     Ok(released)
+}
+
+fn record_cycle(db: &Connection, task: &str, holder: &str, batch: &str) -> CoreResult<()> {
+    let recorded: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND actor='runtime'
+           AND type='ASSIGNMENT_WORKTREE_WAIT_CYCLE_RESOLVED'
+           AND json_extract(payload_json,'$.holder')=?2 AND json_extract(payload_json,'$.batch_id')=?3)",
+        (task, holder, batch),
+        |row| row.get(0),
+    )?;
+    if !recorded {
+        crate::lifecycle::event_tx(
+            db,
+            task,
+            "ASSIGNMENT_WORKTREE_WAIT_CYCLE_RESOLVED",
+            serde_json::json!({
+                "holder":holder,"batch_id":batch,
+                "order":"completed_transfer_before_unstarted_peer_node",
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn shares_with(

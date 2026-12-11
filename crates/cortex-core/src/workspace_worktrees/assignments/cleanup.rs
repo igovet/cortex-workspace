@@ -108,7 +108,7 @@ const SELECT: &str = "SELECT w.task_id,w.revision,w.assignment_ref,w.state,w.pla
   EXISTS(SELECT 1 FROM runtime_events r WHERE r.task_id=w.task_id AND r.actor='runtime'
     AND r.type='ASSIGNMENT_WORKTREE_RETIRED'
     AND json_extract(r.payload_json,'$.checkout_id')=json_extract(w.plan_json,'$.id')
-    AND json_extract(r.payload_json,'$.reason')='owner_retained_checkout'),
+    AND json_extract(r.payload_json,'$.reason') IN ('owner_retained_checkout','runtime_retained_unaccepted_checkout')),
   EXISTS(SELECT 1 FROM attempt_process_registry q WHERE q.task_id=w.task_id AND q.terminated_at IS NULL)
     OR EXISTS(SELECT 1 FROM trusted_channels c WHERE c.task_id=w.task_id AND c.revoked_at IS NULL),
   EXISTS(SELECT 1 FROM runtime_events r WHERE r.task_id=w.task_id AND r.actor='runtime' AND r.type='ASSIGNMENT_WORKTREE_REMOVING'

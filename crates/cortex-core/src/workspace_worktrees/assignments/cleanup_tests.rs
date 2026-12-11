@@ -351,11 +351,8 @@ fn discard_fixture_with(
                 .success());
         }
     }
+    // The node's result was accepted: only accepted work reaches an owner decision.
     store.write(|db| {
-        db.execute("UPDATE runtime_nodes SET status='cancelled',assignment_ref=NULL,result_json=NULL
-            WHERE task_id='fixture' AND revision=1 AND node_id='first'", [])?;
-        event_tx(db, "fixture", "ASSIGNMENT_RETRIED", json!({
-            "previous_assignment":"a1","node":"first","revision":1,"failure_class":"runtime_restart"}))?;
         db.execute("UPDATE runtime_tasks SET revision=2 WHERE task_id='fixture'", [])?;
         event_tx(db, "fixture", "PLAN_ACCEPTED", json!({"revision":2}))?;
         db.execute("INSERT INTO runtime_nodes VALUES ('fixture',2,'overlapping','worker-backend-dev','Work',

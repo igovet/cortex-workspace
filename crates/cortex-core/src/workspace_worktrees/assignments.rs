@@ -9,6 +9,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path};
 
+#[path = "assignments/busy_transfer.rs"]
+pub(crate) mod busy_transfer;
 #[path = "assignments/cleanup.rs"]
 pub mod cleanup;
 #[path = "assignments/disposition.rs"]
@@ -347,6 +349,13 @@ pub(crate) fn hold_submission_tx(
         if state != "bound" || disposition::required_on(db, task, Some(assignment))? {
             continue;
         }
+        // An accepted result waiting only for a busy destination keeps its transfer
+        // required by the runtime: no owner question, and the plan is judged.
+        if busy_transfer::keep_tx(db, task, assignment)?
+            || busy_transfer::kept_on(db, task, Some(assignment))?
+        {
+            continue;
+        }
         // A copy the runtime cannot observe right now (for example a folder on a volume
         // that is not mounted) keeps its record; the plan is held, never refused for it.
         let asked = match disposition::ask_tx(db, task, assignment, reason) {
@@ -372,7 +381,7 @@ pub(crate) fn hold_submission_tx(
     }
     // Every copy was settled by the runtime itself (nothing unique, or only the state seeded
     // at provisioning): the plan is judged now instead of being held for another round.
-    if question.is_none() && !unreachable && !unsettled(db, task)? {
+    if question.is_none() && !unreachable && !unsettled_except_kept(db, task)? {
         return Ok(None);
     }
     if question.is_none() {
@@ -425,6 +434,25 @@ pub(crate) fn hold_submission_tx(
             .collect::<Vec<_>>(),
         "message":message}),
     ))
+}
+
+/// Unsettled copies other than those whose transfer the runtime keeps behind a busy
+/// destination; those wait on the execution pass, never on the plan.
+fn unsettled_except_kept(db: &Connection, task: &str) -> CoreResult<bool> {
+    let rows = db
+        .prepare(&format!(
+            "SELECT w.assignment_ref FROM assignment_worktrees w
+             WHERE w.task_id=? AND w.state!='integrated' AND {}",
+            recovery::NOT_RETIRED,
+        ))?
+        .query_map([task], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for assignment in rows {
+        if !busy_transfer::kept_on(db, task, Some(&assignment))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn ordinary_unsettled(db: &Connection, task: &str) -> CoreResult<bool> {
@@ -1726,7 +1754,8 @@ pub(crate) fn pending_dependencies(
             return Ok(true);
         }
         let disposition_wait = disposition::pending_on(db, task, Some(&assignment))?
-            || disposition::required_on(db, task, Some(&assignment))?;
+            || disposition::required_on(db, task, Some(&assignment))?
+            || busy_transfer::kept_on(db, task, Some(&assignment))?;
         if (disposition_wait || recovery::waiting_compatible(db, task, &assignment)?)
             && disposition::scopes_disjoint(
                 db,
@@ -1776,16 +1805,18 @@ fn completed_scope_for(
     let required = disposition::required_on(db, task, Some(assignment))?;
     let planning_settlement =
         required && consultation::planning_settlement(db, task)?.as_deref() == Some(assignment);
+    // A transfer the runtime kept behind a busy destination lands in a later plan too.
+    let kept = busy_transfer::kept_on(db, task, Some(assignment))?;
     let (revision, scope, plan, witness): (i64, String, String, String) = db.query_row(
         &format!("SELECT n.revision,n.scope_json,w.plan_json,w.witness_json
          FROM assignment_worktrees w
          JOIN runtime_nodes n ON n.task_id=w.task_id AND n.revision=w.revision
            AND n.node_id=w.node_id AND {match_node}
          JOIN runtime_tasks t
-           ON t.task_id=w.task_id AND (t.revision=n.revision OR ((?7 OR ?8 OR ?9) AND n.revision<t.revision))
+           ON t.task_id=w.task_id AND (t.revision=n.revision OR ((?7 OR ?8 OR ?9 OR ?11) AND n.revision<t.revision))
          JOIN task_owners o ON o.task_id=w.task_id
          WHERE n.task_id=?1 AND w.assignment_ref=?2 AND o.owner_ref=?3 AND o.epoch=?4
-           AND (w.owner_epoch=o.epoch OR ((?6 OR ?7 OR ?8 OR ?9) AND w.owner_epoch<o.epoch)
+           AND (w.owner_epoch=o.epoch OR ((?6 OR ?7 OR ?8 OR ?9 OR ?11) AND w.owner_epoch<o.epoch)
              OR (w.owner_epoch<o.epoch AND w.revision=t.revision AND EXISTS(
                SELECT 1 FROM runtime_events deferred WHERE deferred.task_id=w.task_id
                AND deferred.actor='runtime' AND deferred.type='ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED'
@@ -1830,7 +1861,7 @@ fn completed_scope_for(
                           AND coalesce(json_extract(done.payload_json,'$.receipt.tool_call_ref'),
                             json_extract(done.payload_json,'$.ref'))=json_extract(started.payload_json,'$.ref')))))",
          match_node = recovery::MATCH_NODE, not_retired = recovery::NOT_RETIRED),
-        (task, assignment, &owner.owner, owner.epoch, expected_state, preserved_conflict, recover, required, observing_intent, planning_settlement),
+        (task, assignment, &owner.owner, owner.epoch, expected_state, preserved_conflict, recover, required, observing_intent, planning_settlement, kept),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     ).optional()?.ok_or(CoreError::Refused("assignment_worktree_not_settled"))?;
     let source = serde_json::from_str(&plan)?;
@@ -2518,7 +2549,15 @@ fn integrate_ordinary(
                 &mut unclassified,
             )?
         } else {
-            None
+            // Ignored files the task declared as its outputs (built packages and similar)
+            // are carried by the runtime itself even without the owner's custody choice.
+            // An observation the runtime cannot complete leaves them as before.
+            retained_ignored::observe_declared(
+                db, task, assignment, source, target, scope, baseline, &delta,
+            )
+            .ok()
+            .flatten()
+            .filter(|custody| !custody.copies.is_empty() || !custody.keep_both.is_empty())
         };
         Ok((delta, custody))
     });
@@ -2648,7 +2687,7 @@ fn integrate_ordinary(
         };
         effect.check(target)?;
         if let Some(custody) = custody.as_ref() {
-            if !retained_ignored::recheck_pairs(&custody.keep_both, &source.path, target)? {
+            if !custody.recheck(&source.path, target)? {
                 return refuse("assignment_worktree_target_busy");
             }
         }
@@ -2669,6 +2708,8 @@ fn integrate_ordinary(
             "recovery":{"source_owner_epoch":source_owner,"preparing_owner_epoch":owner.epoch,
                 "target_ref":source.ordinary_target_ref,"before":before,"after":after,"three_way":merged},
             "ignored_keep_both":custody.as_ref().map(|custody| &custody.keep_both),
+            "ignored_copies":custody.as_ref().map(|custody| &custody.copies),
+            "ignored_copies_root":custody.as_ref().map(|_| crate::digest(target.as_os_str().as_encoded_bytes())),
             "removed_paths":delta.iter().filter(|(_, fingerprint)| fingerprint.is_none())
                 .map(|(path, _)| path).collect::<Vec<_>>(),
             "conflict_id":resolution.map(|(conflict, _)| &conflict["conflict_id"])
@@ -2721,7 +2762,7 @@ fn integrate_ordinary(
             return refuse("assignment_worktree_outcome_unknown");
         }
         if let Some(custody) = custody.as_ref() {
-            if !retained_ignored::recheck_pairs(&custody.keep_both, &source.path, target)? {
+            if !custody.recheck(&source.path, target)? {
                 return refuse("assignment_worktree_outcome_unknown");
             }
         }
@@ -2731,8 +2772,21 @@ fn integrate_ordinary(
             return refuse("assignment_worktree_outcome_unknown");
         }
         if let Some(custody) = custody.as_ref() {
-            if !retained_ignored::recheck_pairs(&custody.keep_both, &source.path, target)? {
+            if !custody.recheck(&source.path, target)? {
                 return refuse("assignment_worktree_outcome_unknown");
+            }
+        }
+        if let Some(custody) = custody.as_ref() {
+            if !custody.copy_outputs(&source.path, target)? {
+                return refuse("assignment_worktree_outcome_unknown");
+            }
+            let root = crate::digest(target.as_os_str().as_encoded_bytes());
+            for (path, copy) in &custody.copies {
+                event_tx(db, task, "ASSIGNMENT_WORKTREE_IGNORED_OUTPUT_COPIED", json!({
+                    "revision":revision,"assignment_ref":assignment,"checkout_id":source.id,
+                    "target_root_sha256":root,"path":path,"fingerprint":copy.source,
+                    "replaced":copy.replaces,"reason":"declared_output",
+                }))?;
             }
         }
         let mut observed_after = ordinary::Baseline::new();
@@ -3163,6 +3217,12 @@ fn integrate_ready_inner(
                 deferred = Some(CoreError::Refused("assignment_worktree_target_busy"));
             }
             Err(error) => {
+                if matches!(error, CoreError::Refused(_)) {
+                    store.write(|db| {
+                        ownership::check_tx(db, task, owner)?;
+                        busy_transfer::record_refusal(db, task, &assignment, error.code())
+                    })?;
+                }
                 if disposition::ask(store, task, owner, &assignment, error.code())? {
                     if preparing {
                         return Ok(());
@@ -3185,6 +3245,7 @@ fn integrate_ready_inner(
 mod tests {
     use super::*;
     include!("assignments/android_recovery_tests.rs");
+    include!("assignments/busy_transfer_tests.rs");
     include!("assignments/cleanup_tests.rs");
     include!("assignments/live_sibling_tests.rs");
     include!("assignments/missing_tests.rs");
@@ -3600,8 +3661,8 @@ mod tests {
             .is_some());
 
         let initial = store.write(|db| {
+            // a1's result stays accepted: only accepted work reaches the owner.
             db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='fixture'", [])?;
-            db.execute("UPDATE runtime_nodes SET status='cancelled',result_json=NULL WHERE assignment_ref='a1'", [])?;
             event_tx(db, "fixture", "NATIVE_DRIVER_STOPPED",
                 json!({"reason":"assignment_worktree_unsupported_patch"}))?;
             Ok(hold_submission_tx(db, "fixture")?.unwrap())
@@ -3763,8 +3824,10 @@ mod tests {
                 }
             };
             let receipt = store.write(|db| {
+                // The copy holds an accepted result: only accepted work reaches the owner.
                 db.execute("UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='fixture'", [])?;
-                db.execute("UPDATE runtime_nodes SET status='cancelled',result_json=NULL WHERE task_id='fixture'", [])?;
+                db.execute("UPDATE runtime_nodes SET status='cancelled',result_json=NULL
+                    WHERE task_id='fixture' AND assignment_ref IS NOT 'a1'", [])?;
                 event_tx(db, "fixture", "NATIVE_DRIVER_STOPPED", json!({"reason":reason}))?;
                 submit(db, "proposal")
             }).unwrap();

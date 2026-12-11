@@ -158,7 +158,9 @@ fn exercise_reproducible_checkout(blocker: Option<&str>) {
     integrate_ready(&store, "fixture", &owner).unwrap();
     store
         .read(|db| {
-            assert_eq!(pending_disposition(db, "fixture")?, blocker.is_some());
+            // A cancelled attempt never reaches the owner: a copy the runtime cannot
+            // retire is kept separately (folder and branch stay), unasked.
+            assert!(!pending_disposition(db, "fixture")?);
             if blocker.is_none() {
                 require_integrated(db, "fixture")?;
                 let retained: String = db.query_row(
@@ -179,7 +181,19 @@ fn exercise_reproducible_checkout(blocker: Option<&str>) {
                     "assignment_worktree_retained_checkout"
                 );
             } else {
-                assert!(require_integrated(db, "fixture").is_err());
+                let kept: String = db.query_row(
+                    "SELECT json_extract(payload_json,'$.reason') FROM runtime_events
+                     WHERE task_id='fixture' AND type='ASSIGNMENT_WORKTREE_RETIRED'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(kept, busy_transfer::UNACCEPTED);
+                assert_eq!(
+                    disposition::require_purge_safe(db, "fixture")
+                        .unwrap_err()
+                        .code(),
+                    "assignment_worktree_retained_checkout"
+                );
             }
             Ok(())
         })
