@@ -56,6 +56,63 @@ fn presentation(value: &Value) -> Value {
     shown
 }
 
+/// The permission card's explanation in plain words: what happens, where, and each
+/// proposed field (with its earlier value for an edit). The exact JSON preview stays the
+/// bound fingerprint input; the owner reads this instead.
+fn readable(preview: &Value) -> String {
+    fn shown(value: &Value) -> String {
+        match value {
+            Value::String(text) => text.clone(),
+            Value::Object(map) if map.len() == 1 && map.contains_key("kind") => match map["kind"].as_str() {
+                Some("main") => "the project folder".into(),
+                Some("worktree") => "its own worktree".into(),
+                other => other.unwrap_or("").into(),
+            },
+            Value::Array(items) => items.iter().map(shown).collect::<Vec<_>>().join(", "),
+            Value::Null => "(none)".into(),
+            other => other.to_string(),
+        }
+    }
+    let label = |key: &str| match key {
+        "title" => "Title".to_owned(),
+        "description" => "Description".to_owned(),
+        "checkout" => "Works in".to_owned(),
+        "attachments" => "Attachments".to_owned(),
+        other => {
+            let words = other.replace('_', " ");
+            let mut chars = words.chars();
+            chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+        }
+    };
+    let mut out = format!(
+        "{} in {}.",
+        preview["action"].as_str().unwrap_or("Change Workspace task"),
+        preview["project"]["name"].as_str().unwrap_or("this project")
+    );
+    if let Some(sprint) = preview["sprint"].as_object() {
+        out.push_str(&format!(" Sprint: {}.", sprint.get("title").and_then(Value::as_str).unwrap_or("")));
+    }
+    if let Some(effect) = preview["queue_effect"].as_str() {
+        out.push_str(&format!(" {effect}"));
+    }
+    let before = preview["before"].as_object();
+    if let Some(proposed) = preview["proposed"].as_object() {
+        // Title first, description last: the long text reads best at the end.
+        let mut keys = proposed.keys().cloned().collect::<Vec<_>>();
+        keys.sort_by_key(|k| (k != "title", k == "description", k.clone()));
+        for key in keys {
+            let now = shown(&proposed[&key]);
+            match before.and_then(|b| b.get(&key)).map(shown) {
+                Some(was) if was != now => out.push_str(&format!("\n\n{}: {was} → {now}", label(&key))),
+                Some(_) => {}
+                None if key == "description" => out.push_str(&format!("\n\n{}:\n{now}", label(&key))),
+                None => out.push_str(&format!("\n\n{}: {now}", label(&key))),
+            }
+        }
+    }
+    out
+}
+
 fn machine_error(error: native::Refused) -> CoreError {
     CoreError::Refused(error.code)
 }
@@ -639,7 +696,7 @@ pub(super) async fn execute(
     let card = json!({"toolCall":{"title":title}});
     let allowed = native_owner_decisions::ask(executor, &request.credential, None, None, &request.token, &card,
         json!({"role":request.identity.role,"operation":name,"paths":[],"reason":"explicit_owner_approval",
-            "why":serde_json::to_string_pretty(&selected.preview)?,"proposal_digest":selected.fingerprint})).await?;
+            "why":readable(&selected.preview),"proposal_digest":selected.fingerprint})).await?;
     if allowed != Owner::Allowed {
         return Err(NOT_APPROVED);
     }
@@ -654,6 +711,20 @@ mod tests {
 
     fn file(data: &str) -> Value {
         json!({"name":"brief.txt","mimeType":"text/plain","data":data})
+    }
+
+    #[test]
+    fn the_permission_card_explains_the_draft_in_words() {
+        let text = readable(&json!({"action":"Create saved draft","project":{"name":"Case Unsealed","id":"wp_1"},
+            "before":{},"proposed":{"checkout":{"kind":"main"},"description":"Destination: audio podcast.","title":"Topics"},
+            "queue_effect":"Does not start work or change sprint membership."}));
+        assert!(text.starts_with("Create saved draft in Case Unsealed. Does not start work"), "{text}");
+        assert!(text.contains("Title: Topics") && text.contains("Works in: the project folder"), "{text}");
+        assert!(text.ends_with("Description:\nDestination: audio podcast."), "{text}");
+        assert!(!text.contains('{'), "{text}");
+        let edit = readable(&json!({"action":"Edit saved draft","project":{"name":"P"},
+            "before":{"title":"Old","description":"Same"},"proposed":{"title":"New","description":"Same"}}));
+        assert!(edit.contains("Title: Old → New") && !edit.contains("Same"), "{edit}");
     }
 
     #[test]
