@@ -6739,9 +6739,20 @@ fn record_verification(
         if !scenarios.is_empty() {
             verification["failure_scenarios"] = json!(scenarios);
         }
-        let diagnostics = verification_diagnostics(db, task, &checks)?;
+        // What kind of failure each command showed (timeout, memory_pressure,
+        // test_failure, product), kept with its diagnostics.
+        let classes = super::verification_repair::failure_classes(db, task, &checks)?;
+        let mut diagnostics = verification_diagnostics(db, task, &checks)?;
+        for diagnostic in &mut diagnostics {
+            if let Some(class) = classes.iter().find(|c| c["argv"] == diagnostic["argv"]) {
+                diagnostic["class"] = class["class"].clone();
+            }
+        }
         if !diagnostics.is_empty() {
             verification["diagnostics"] = json!(diagnostics);
+        }
+        if !classes.is_empty() {
+            verification["failure_classes"] = json!(classes);
         }
     }
     let verification_event = event_tx(

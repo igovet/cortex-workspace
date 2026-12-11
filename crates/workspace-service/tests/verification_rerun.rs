@@ -42,6 +42,10 @@ impl Project {
                echo 'test tests::timing ... FAILED';\n\
                echo \"thread 'tests::timing' panicked at src/timing.rs:3:5:\";\n\
                echo 'independent assignment blocked: Elapsed(())'; exit 101;;\n\
+             flakytest) if [ -e state/flaky ]; then exit 0; fi; : > state/flaky;\n\
+               echo 'test tests::timing ... FAILED';\n\
+               echo \"thread 'tests::timing' panicked at src/a.rs:3:5:\";\n\
+               echo 'assertion failed: left == right'; exit 101;;\n\
              owned) echo 'test tests::a ... FAILED';\n\
                echo \"thread 'tests::a' panicked at src/a.rs:3:5:\";\n\
                echo 'assertion failed: left == right'; exit 101;;\n\
@@ -478,6 +482,37 @@ async fn a_timing_deadline_failure_is_rerun_once_and_passes_without_a_replan() {
     }
     close(h).await;
 }
+/// A test that fails once and passes on the runtime's rerun is a flaky test: the rerun
+/// runs alone, the flake is recorded with both receipts and its scenarios, and the
+/// verification passes without a repair cycle or a replan.
+#[tokio::test]
+async fn a_failing_test_that_passes_on_the_rerun_is_recorded_as_flaky_and_opens_no_repair() {
+    let p = Project::new("flakytest");
+    let (h, o, s) = verifying(&p, "flakytest").await;
+    reconcile(&h, &o).await;
+    if sandbox_ran(&s) {
+        assert_eq!(count(&s, "VERIFICATION_RERUN"), 1);
+        let rerun = latest(&s, "VERIFICATION_RERUN");
+        assert_eq!(rerun["class"], "test_failure");
+        assert_eq!(rerun["exclusive"], true);
+        assert_eq!(count(&s, "VERIFICATION_FLAKY_TEST"), 1);
+        let flaky = latest(&s, "VERIFICATION_FLAKY_TEST");
+        assert_eq!(flaky["argv"], json!(["/bin/sh", "check.sh", "flakytest"]));
+        assert_eq!(flaky["first_receipt"], rerun["first_receipt"]);
+        assert_ne!(flaky["first_receipt"], flaky["rerun_receipt"]);
+        assert!(flaky["scenarios"][0]
+            .as_str()
+            .unwrap()
+            .contains("tests::timing"));
+        assert_eq!(count(&s, "VERIFICATION_PASSED"), 1);
+        assert_eq!(count(&s, "VERIFICATION_FAILED"), 0);
+        assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 0);
+        assert_eq!(count(&s, "VERIFIER_BASE_CHECKED"), 0);
+        assert_ne!(state(&s), "PLANNING");
+    }
+    close(h).await;
+}
+
 
 /// A second branch `docs` beside the fixture's `work` (scope `src`), both completed
 /// in the accepted plan.
@@ -514,7 +549,23 @@ async fn an_assertion_failure_in_an_owned_file_is_repaired_by_that_branch_only()
     let _ = h.advance("t".into(), o.clone()).await;
     if sandbox_ran(&s) {
         assert_eq!(count(&s, "VERIFICATION_FAILED"), 1);
-        assert_eq!(count(&s, "VERIFICATION_RERUN"), 0);
+        // A failing test is rerun once, alone; its repeat failure counts.
+        assert_eq!(count(&s, "VERIFICATION_RERUN"), 1);
+        let rerun = latest(&s, "VERIFICATION_RERUN");
+        assert_eq!(rerun["class"], "test_failure");
+        assert_eq!(rerun["exclusive"], true);
+        assert_eq!(count(&s, "VERIFICATION_FLAKY_TEST"), 0);
+        assert_eq!(
+            latest(&s, "VERIFICATION_FAILED")["failure_classes"][0]["class"],
+            "test_failure"
+        );
+        // No Git base is recorded for this checkout: the base check is recorded as not
+        // made, never as a pass, and the failure takes the normal repair route.
+        let checked = latest(&s, "VERIFIER_BASE_CHECKED");
+        assert_eq!(checked["verdict"], "not_checked");
+        assert_eq!(checked["reason"], "no_recorded_base");
+        assert_eq!(count(&s, "VERIFIER_BASE_CHECKED"), 1);
+        assert_eq!(count(&s, "VERIFIER_BROKEN"), 0);
         assert_eq!(count(&s, "VERIFICATION_REPAIR_ASSIGNED"), 1);
         let repair = latest(&s, "VERIFICATION_REPAIR_ASSIGNED");
         assert_eq!(repair["fixes"], json!(["_fix_0_work"]), "{repair}");

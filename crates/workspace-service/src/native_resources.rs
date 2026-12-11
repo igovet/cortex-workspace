@@ -658,6 +658,19 @@ fn try_admit(
     work: Work,
     namespace: &str,
 ) -> CoreResult<Result<Permit, &'static str>> {
+    try_admit_mode(source, limits, work, namespace, false)
+}
+
+/// `exclusive` admits only while no other command holds a heavy slot (a rerun of a
+/// failure that may have come from contention): the decision is made under the same
+/// admission lock that counts the slots, after the same memory-pressure gate.
+fn try_admit_mode(
+    source: impl FnOnce() -> Host,
+    limits: Limits,
+    work: Work,
+    namespace: &str,
+    exclusive: bool,
+) -> CoreResult<Result<Permit, &'static str>> {
     // Bound concurrent measurements and starts across services of this user
     // ([`engine_start_slots`]). A later startup sees a fresh sample after a handshake.
     let slot = if work == Work::Engine {
@@ -679,7 +692,7 @@ fn try_admit(
     if let Some(reason) = limits.pressure(sample.memory, work) {
         return Ok(Err(reason));
     }
-    if work == Work::Heavy {
+    if work == Work::Heavy || (exclusive && work != Work::Engine) {
         let Some(_decision) = bind_slot(namespace, "command.admission")? else {
             return Ok(Err("heavy_command_slot"));
         };
@@ -689,12 +702,14 @@ fn try_admit(
         let mut slot = None;
         for index in 0..MAX_SLOTS {
             match bind_slot(namespace, &format!("command.{index}"))? {
-                Some(candidate) if slot.is_none() => slot = Some(candidate),
+                Some(candidate) if slot.is_none() && work == Work::Heavy => slot = Some(candidate),
                 Some(_) => {}
                 None => active += 1,
             }
         }
-        if active >= limits.heavy_slots(sample) {
+        if (exclusive && active > 0)
+            || (work == Work::Heavy && active >= limits.heavy_slots(sample))
+        {
             return Ok(Err("heavy_command_slot"));
         }
         return Ok(Ok(Permit {
@@ -724,7 +739,7 @@ fn slot_usage(namespace: &str, limits: Limits, host: Host) -> Option<(usize, u8)
 
 /// A refused heavy admission names how many slots are held and offered, so the owner sees
 /// slot usage in the wait and in the time breakdown.
-fn slot_wait(code: &'static str, namespace: &str, limits: Limits) -> WaitReason {
+fn slot_wait(code: &'static str, namespace: &str, limits: Limits, exclusive: bool) -> WaitReason {
     if code != "heavy_command_slot" {
         return code.into();
     }
@@ -732,7 +747,11 @@ fn slot_wait(code: &'static str, namespace: &str, limits: Limits) -> WaitReason 
         Some((active, offered)) => {
             let mut reason = WaitReason::new(
                 code,
-                format!("{active} of {offered} heavy command slots in use"),
+                if exclusive {
+                    format!("{active} heavy commands running; the rerun waits to run alone")
+                } else {
+                    format!("{active} of {offered} heavy command slots in use")
+                },
             );
             reason.observations = json!({"slots_in_use":active,"slots_offered":offered});
             reason
@@ -1395,6 +1414,24 @@ pub(super) async fn admit<F>(
 where
     F: Future<Output = CoreResult<()>> + Send,
 {
+    admit_mode(executor, task, assignment, epoch, work, false, authorize).await
+}
+
+/// [`admit`] with `exclusive` set for a rerun that must not share the host with another
+/// heavy command: it waits (same recorded wait, authority recheck and bound) until no heavy
+/// slot is held, and still honors the memory-pressure gate.
+pub(super) async fn admit_mode<F>(
+    executor: &Arc<StoreExecutor>,
+    task: &str,
+    assignment: Option<&str>,
+    epoch: i64,
+    work: Work,
+    exclusive: bool,
+    authorize: impl Fn() -> F,
+) -> CoreResult<Permit>
+where
+    F: Future<Output = CoreResult<()>> + Send,
+{
     let namespace = admission_namespace();
     let limits = Limits::host();
     wait_for_admission(executor, task, assignment, epoch, authorize, || {
@@ -1403,8 +1440,9 @@ where
         } else {
             Host::sample
         };
-        try_admit(source, limits, work, &namespace)
-            .map(|admitted| admitted.map_err(|code| slot_wait(code, &namespace, limits)))
+        try_admit_mode(source, limits, work, &namespace, exclusive).map(|admitted| {
+            admitted.map_err(|code| slot_wait(code, &namespace, limits, exclusive))
+        })
     })
     .await
 }
@@ -2289,6 +2327,47 @@ mod tests {
     }
 
     #[test]
+    fn an_exclusive_rerun_waits_until_no_other_heavy_command_holds_a_slot() {
+        let limits = Limits {
+            critical_kib: 512 * 1024,
+            heavy_kib: 1536 * 1024,
+            slots: Some(4),
+            auto_max: DEFAULT_AUTO_MAX,
+        };
+        let namespace = format!(
+            "cortex.test.{}.{}",
+            std::process::id(),
+            crate::native_effects::identity().unwrap()
+        );
+        let quiet = || sample(32, 0.0, 8, Some(0.0));
+        let exclusive = |work| try_admit_mode(quiet, limits, work, &namespace, true).unwrap();
+        // Alone on the host, both a heavy and a standard rerun are admitted.
+        drop(exclusive(Work::Heavy).ok().expect("alone on the host"));
+        assert!(eventually(|| exclusive(Work::Standard).ok()).is_some());
+        // Another heavy command, though slots remain free, holds the rerun back.
+        let other = try_admit(quiet, limits, Work::Heavy, &namespace)
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(exclusive(Work::Heavy).err(), Some("heavy_command_slot"));
+        assert_eq!(exclusive(Work::Standard).err(), Some("heavy_command_slot"));
+        // An ordinary admission still shares the free slots.
+        assert!(try_admit(quiet, limits, Work::Heavy, &namespace)
+            .unwrap()
+            .is_ok());
+        // The memory-pressure gate still applies to an exclusive rerun.
+        drop(other);
+        let low = || sample(1, 0.0, 8, Some(0.0));
+        assert_eq!(
+            try_admit_mode(low, limits, Work::Heavy, &namespace, true)
+                .unwrap()
+                .err(),
+            Some("memory_headroom")
+        );
+        assert!(eventually(|| exclusive(Work::Heavy).ok()).is_some());
+    }
+
+    #[test]
     fn mixed_project_launches_wait_through_pressure_and_share_recovery() {
         let limits = Limits {
             critical_kib: 512 * 1024,
@@ -2858,7 +2937,7 @@ some avg10=24.0
         assert!(try_admit(low, limits, Work::Light, &namespace).unwrap().is_ok());
         // The refused heavy admission reports the slots in use and offered.
         let reason = eventually(|| {
-            let reason = slot_wait("heavy_command_slot", &namespace, limits);
+            let reason = slot_wait("heavy_command_slot", &namespace, limits, false);
             (reason.detail == "1 of 1 heavy command slots in use").then_some(reason)
         })
         .expect("the refused heavy admission reports 1 of 1 slots in use");

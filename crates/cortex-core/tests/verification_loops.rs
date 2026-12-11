@@ -1383,3 +1383,159 @@ fn every_command_accepted_unverified_completes_without_a_passed_verification() {
         "verification_required"
     );
 }
+
+const BROKEN_OUTPUT: &str = "test a::b ... FAILED\nthread 'a::b' (7) panicked at src/a.rs:1:1:\nassertion failed: left == right\n";
+
+fn verifying(s: &Store) {
+    s.write(|db| {
+        db.execute(
+            "UPDATE runtime_tasks SET state='VERIFYING' WHERE task_id='t'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A plan-supplied command that fails the same way on the task's base revision is a
+/// broken verifier: the failure goes to the coordinator with the instruction to fix the
+/// verifier, and no branch repairs the product for it. Without that record the same
+/// failure is a targeted repair of the owning branch.
+#[test]
+fn a_verifier_that_fails_identically_on_the_base_goes_to_the_coordinator() {
+    use cortex_core::lifecycle::verification_repair as repair;
+    let (_p, s, o, e) = setup();
+    verifying(&s);
+    retain_output(&s, "c1", BROKEN_OUTPUT);
+    verify(&s, &o, &e, "c1", 1);
+    // (This fixture has no file owner, so the failure is unrouted for another reason.)
+    assert!(events(&s, "VERIFICATION_REPAIR_UNROUTED")
+        .iter()
+        .all(|e| e["reason"] != "verifier_broken"));
+    assert!(events(&s, "VERIFIER_BROKEN").is_empty());
+
+    // The command is checked once per task, whatever the verdict.
+    let (_p, s, o, e) = setup();
+    verifying(&s);
+    let argv = json!(["cargo", "test"]);
+    s.read(|db| {
+        assert!(!repair::base_checked(db, "t", &argv)?);
+        Ok(())
+    })
+    .unwrap();
+    let signature = vec!["test a::b :: assertion failed: left == right".to_owned()];
+    s.write(|db| {
+        repair::record_base_check_tx(
+            db,
+            "t",
+            1,
+            &argv,
+            Some(&"b".repeat(40)),
+            "identical",
+            None,
+            &signature,
+            Some(&json!({"exit_code":101})),
+        )
+    })
+    .unwrap();
+    s.read(|db| {
+        assert!(repair::base_checked(db, "t", &argv)?);
+        assert!(!repair::base_checked(db, "t", &json!(["cargo", "build"]))?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(events(&s, "VERIFIER_BASE_CHECKED")[0]["verdict"], "identical");
+    let broken = events(&s, "VERIFIER_BROKEN");
+    assert_eq!(broken.len(), 1);
+    assert_eq!(broken[0]["argv"], argv);
+    assert_eq!(broken[0]["base"], "b".repeat(40));
+    assert!(broken[0]["fingerprint"].as_str().unwrap().len() >= 16);
+
+    // The same failure again: not a branch repair, the coordinator is told.
+    retain_output(&s, "c2", BROKEN_OUTPUT);
+    verify(&s, &o, &e, "c2", 1);
+    assert!(events(&s, "VERIFICATION_REPAIR_ASSIGNED").is_empty());
+    let unrouted = events(&s, "VERIFICATION_REPAIR_UNROUTED");
+    assert_eq!(unrouted.len(), 1);
+    assert_eq!(unrouted[0]["reason"], "verifier_broken");
+    assert_eq!(unrouted[0]["detail"]["commands"], json!([argv]));
+    assert!(unrouted[0]["detail"]["instruction"]
+        .as_str()
+        .unwrap()
+        .contains("verifier itself is broken"));
+    s.read(|db| {
+        let context = cortex_core::recovery_context::snapshot(db, "t")?;
+        let repairs = &context["verification_failure"]["targeted_repairs"];
+        assert_eq!(repairs[0]["reason"], "verifier_broken", "{context}");
+        assert!(repairs[0]["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("do not change the product"));
+        Ok(())
+    })
+    .unwrap();
+    // The failure record carries the class of the failing command.
+    let failed = events(&s, "VERIFICATION_FAILED");
+    assert_eq!(failed[0]["failure_classes"][0]["class"], "unclassified");
+}
+
+/// A different failure of a command recorded as broken (the verifier was fixed and now
+/// shows another failure) is judged on its own.
+#[test]
+fn a_changed_failure_of_a_broken_verifier_is_not_the_recorded_breakage() {
+    use cortex_core::lifecycle::verification_repair as repair;
+    let (_p, s, o, e) = setup();
+    verifying(&s);
+    let argv = json!(["cargo", "test"]);
+    s.write(|db| {
+        repair::record_base_check_tx(
+            db,
+            "t",
+            1,
+            &argv,
+            Some(&"b".repeat(40)),
+            "identical",
+            None,
+            &["test other::case :: x".to_owned()],
+            None,
+        )
+    })
+    .unwrap();
+    retain_output(&s, "d1", BROKEN_OUTPUT);
+    verify(&s, &o, &e, "d1", 1);
+    assert!(events(&s, "VERIFICATION_REPAIR_UNROUTED")
+        .iter()
+        .all(|e| e["reason"] != "verifier_broken"));
+}
+
+/// A failing test that passed on the rerun is kept as evidence and opens no repair.
+#[test]
+fn a_flaky_test_and_its_rerun_are_recorded_with_their_class() {
+    use cortex_core::lifecycle::verification_repair as repair;
+    let (_p, s, _o, _e) = setup();
+    verifying(&s);
+    let argv = json!(["cargo", "test"]);
+    s.write(|db| {
+        repair::record_rerun_tx(db, "t", &argv, "test_failure", "test_failure", &json!("r1"))?;
+        repair::record_flaky_tx(
+            db,
+            "t",
+            &argv,
+            &json!("r1"),
+            &json!("r2"),
+            &["test a::b :: assertion failed".to_owned()],
+        )
+    })
+    .unwrap();
+    let rerun = &events(&s, "VERIFICATION_RERUN")[0];
+    assert_eq!(rerun["class"], "test_failure");
+    assert_eq!(rerun["exclusive"], true);
+    assert_eq!(rerun["first_receipt"], "r1");
+    let flaky = &events(&s, "VERIFICATION_FLAKY_TEST")[0];
+    assert_eq!(flaky["argv"], argv);
+    assert_eq!(flaky["first_receipt"], "r1");
+    assert_eq!(flaky["rerun_receipt"], "r2");
+    assert_eq!(flaky["scenarios"][0], "test a::b :: assertion failed");
+    assert!(events(&s, "VERIFICATION_REPAIR_ASSIGNED").is_empty());
+    assert_eq!(state(&s), "VERIFYING");
+}

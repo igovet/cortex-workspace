@@ -36,6 +36,15 @@ pub const ASSIGNED: &str = "VERIFICATION_REPAIR_ASSIGNED";
 pub const LIMIT_REACHED: &str = "VERIFICATION_REPAIR_LIMIT_REACHED";
 /// Recorded when a product failure has no branch that owns it.
 pub const UNROUTED: &str = "VERIFICATION_REPAIR_UNROUTED";
+/// Recorded when a failed command passed on its rerun: the flaky test is kept as
+/// evidence and no repair cycle opens.
+pub const FLAKY_TEST: &str = "VERIFICATION_FLAKY_TEST";
+/// Recorded once per command and task when the command was run against the task's base
+/// revision, whatever the verdict (including "not checked").
+pub const BASE_CHECKED: &str = "VERIFIER_BASE_CHECKED";
+/// Recorded when a plan-supplied command fails identically on the task's base revision:
+/// the verifier itself is broken, not the product.
+pub const VERIFIER_BROKEN: &str = "VERIFIER_BROKEN";
 /// Targeted repairs one failing command receives in a task before the coordinator
 /// replans with the failure history.
 pub const MAX_TARGETED_REPAIRS: usize = 2;
@@ -124,6 +133,271 @@ pub fn infrastructure_failure(observation: &Value) -> Option<&'static str> {
         137 => Some("killed"),
         _ => None,
     }
+}
+
+/// Output markers of a command that ran out of memory (matched on lower-cased text).
+const MEMORY_MARKERS: &[&str] = &[
+    "out of memory",
+    "memory allocation of",
+    "cannot allocate memory",
+    "oom-kill",
+    "oom_kill",
+    "oom killer",
+    "std::bad_alloc",
+    "signal: 9, sigkill",
+];
+
+/// The class of a failed verification command, judged from its retained observation:
+///
+/// - `timeout`: the command, a stage of it or a test hit a wall-clock limit
+///   ([`infrastructure_failure`] other than a bare kill);
+/// - `memory_pressure`: out-of-memory markers in the output, or the command was killed
+///   (exit 137 or SIGKILL) without a time limit;
+/// - `test_failure`: complete output whose failures are identified failing tests (no
+///   compile, lint or suite-level error);
+/// - `product`: any other complete failure (a compile error, a lint, a failure with no
+///   named test).
+///
+/// `None` for a pass, truncated or incomplete output, and environmental outcomes.
+pub fn classify(observation: &Value) -> Option<&'static str> {
+    if observation["failure"] == "command_timeout" {
+        return Some("timeout");
+    }
+    if observation["complete"] != true
+        || !observation["failure"].is_null()
+        || observation["output_truncated"] == true
+    {
+        return None;
+    }
+    let signal = observation["signal"].as_i64();
+    let code = observation["exit_code"]
+        .as_i64()
+        .or_else(|| signal.map(|s| 128 + s))?;
+    if code == 0 {
+        return None;
+    }
+    let text = output(observation);
+    let lower = text.to_lowercase();
+    if MEMORY_MARKERS.iter().any(|m| lower.contains(m)) {
+        return Some("memory_pressure");
+    }
+    match infrastructure_failure(observation) {
+        Some("killed") => return Some("memory_pressure"),
+        Some(_) => return Some("timeout"),
+        None => {}
+    }
+    if code == 137 || signal == Some(9) {
+        return Some("memory_pressure");
+    }
+    let scenarios = diagnosis::scenarios(&text);
+    let compile_error = lower.contains("error[e")
+        || lower.contains("could not compile")
+        || lower.contains("error ts")
+        || lower.contains("error: aborting due to");
+    // Scenarios are `test <name>`; a vitest `FAIL` line names a test only when it has
+    // the `file > test` form, a bare file or suite line is a suite-level error.
+    let named_test = |s: &String| {
+        s.strip_prefix("test ")
+            .is_some_and(|name| !name.starts_with("fail ") || name.contains(" > "))
+    };
+    if !scenarios.is_empty() && !compile_error && scenarios.iter().all(named_test) {
+        return Some("test_failure");
+    }
+    Some("product")
+}
+
+/// The class when the failure is one the runtime reruns once before it counts
+/// (`timeout`, `memory_pressure`, `test_failure`); `None` for a product failure, a pass
+/// and anything incomplete.
+pub fn rerun_class(observation: &Value) -> Option<&'static str> {
+    classify(observation).filter(|class| *class != "product")
+}
+
+/// The failing-scenario signature that compares two runs of one command: its
+/// scenarios, else the normalized error lines of its output with `roots` (the
+/// checkout the command ran in) removed. Empty when the output names no failure.
+pub fn failure_signature(observation: &Value, roots: &[String]) -> Vec<String> {
+    let text = output(observation);
+    let scenarios = diagnosis::scenarios(&text);
+    if !scenarios.is_empty() {
+        return scenarios;
+    }
+    let mut lines: BTreeSet<String> = text
+        .lines()
+        .filter(|l| l.to_lowercase().contains("error"))
+        .map(|l| {
+            let mut l = l.to_owned();
+            for root in roots.iter().filter(|r| !r.is_empty()) {
+                l = l.replace(root.trim_end_matches('/'), "");
+            }
+            loop_guard::normalize(&l)
+        })
+        .filter(|l| !l.is_empty())
+        .collect();
+    while lines.len() > 20 {
+        lines.pop_last();
+    }
+    lines.into_iter().collect()
+}
+
+/// How a command's run on the task's base revision compares with its failure now:
+/// `identical` (the same failing scenarios, so the verifier is broken), `base_passes`,
+/// `differs` or `inconclusive` (the base run was incomplete, truncated, or named nothing).
+pub fn base_verdict(
+    current: &Value,
+    current_roots: &[String],
+    base: &Value,
+    base_roots: &[String],
+) -> (&'static str, Vec<String>) {
+    if base["complete"] != true
+        || !base["failure"].is_null()
+        || base["output_truncated"] == true
+        || base["exit_code"].as_i64().is_none()
+    {
+        return ("inconclusive", Vec::new());
+    }
+    if base["exit_code"] == 0 {
+        return ("base_passes", Vec::new());
+    }
+    if !matches!(classify(base), Some("product" | "test_failure")) {
+        return ("inconclusive", Vec::new());
+    }
+    let (now, then) = (
+        failure_signature(current, current_roots),
+        failure_signature(base, base_roots),
+    );
+    if !now.is_empty() && now == then && current["exit_code"] == base["exit_code"] {
+        ("identical", now)
+    } else {
+        ("differs", then)
+    }
+}
+
+/// The identity of one broken verifier: its command and the failure it shows.
+pub fn verifier_fingerprint(argv: &Value, signature: &[String]) -> String {
+    loop_guard::key("verifier_broken", "", &format!("{argv}|{}", signature.join("\n")))
+}
+
+/// The instruction the coordinator receives for a verifier that fails the same way on
+/// the task's base revision.
+pub const BROKEN_INSTRUCTION: &str = "This verification command fails identically on the task's base revision, before any change of this task. The verifier itself is broken: fix or replace the command in the plan's verification (or the project's test setup it depends on), and do not change the product to satisfy it.";
+
+/// Whether the task already ran `argv` against its base revision.
+pub fn base_checked(db: &Connection, task: &str, argv: &Value) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2
+           AND json_extract(payload_json,'$.argv')=json(?3))",
+        (task, BASE_CHECKED, argv.to_string()),
+        |r| r.get(0),
+    )?)
+}
+
+/// Record the one base-revision check of `argv`. `verdict` is one of
+/// [`base_verdict`]'s, or `not_checked` with `reason` when an exact base run was not
+/// possible (no recorded base, no Git, the run could not start); nothing is inferred.
+/// An `identical` verdict also records [`VERIFIER_BROKEN`].
+#[allow(clippy::too_many_arguments)]
+pub fn record_base_check_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    revision: i64,
+    argv: &Value,
+    base: Option<&str>,
+    verdict: &str,
+    reason: Option<&str>,
+    signature: &[String],
+    base_receipt: Option<&Value>,
+) -> CoreResult<()> {
+    let fingerprint = (verdict == "identical").then(|| verifier_fingerprint(argv, signature));
+    event_tx(
+        db,
+        task,
+        BASE_CHECKED,
+        json!({"revision":revision,"argv":argv,"base":base,"verdict":verdict,"reason":reason,
+            "fingerprint":fingerprint,"base_receipt":base_receipt}),
+    )?;
+    if let Some(fingerprint) = fingerprint {
+        event_tx(
+            db,
+            task,
+            VERIFIER_BROKEN,
+            json!({"revision":revision,"argv":argv,"base":base,"fingerprint":fingerprint,
+                "scenarios":signature,"instruction":BROKEN_INSTRUCTION}),
+        )?;
+    }
+    Ok(())
+}
+
+/// Records that the runtime reruns `argv` once, alone on the host, because its first
+/// outcome was of `class` (`reason` is the finer cause, such as `test_deadline`).
+pub fn record_rerun_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    argv: &Value,
+    class: &str,
+    reason: &str,
+    first_receipt: &Value,
+) -> CoreResult<()> {
+    let (_, revision) = domain::task_tx(db, task)?;
+    event_tx(
+        db,
+        task,
+        "VERIFICATION_RERUN",
+        json!({"revision":revision,"argv":argv,"reason":reason,"class":class,
+            "exclusive":true,"first_receipt":first_receipt}),
+    )?;
+    Ok(())
+}
+
+/// Records a command that failed as a test failure and passed on its rerun. It is
+/// evidence of a flaky test; no repair cycle opens for it.
+pub fn record_flaky_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    argv: &Value,
+    first_receipt: &Value,
+    rerun_receipt: &Value,
+    scenarios: &[String],
+) -> CoreResult<()> {
+    let (_, revision) = domain::task_tx(db, task)?;
+    event_tx(
+        db,
+        task,
+        FLAKY_TEST,
+        json!({"revision":revision,"argv":argv,"first_receipt":first_receipt,
+            "rerun_receipt":rerun_receipt,"scenarios":scenarios}),
+    )?;
+    Ok(())
+}
+
+/// The class of each failed check of a verification (by retained receipt), for the
+/// failure record.
+pub fn failure_classes(db: &Connection, task: &str, checks: &[Value]) -> CoreResult<Vec<Value>> {
+    let mut out = Vec::new();
+    for check in checks {
+        if check["complete"] == true && check["exit_code"] == 0 {
+            continue;
+        }
+        let seen = observation(db, task, check["receipt_ref"].as_str().unwrap_or(""))?;
+        let class = classify(&seen).unwrap_or("unclassified");
+        out.push(json!({"argv":check["argv"],"class":class}));
+    }
+    Ok(out)
+}
+
+/// Whether `argv` failing with `signature` is a verifier recorded as broken in the task.
+fn broken_verifier(
+    db: &Connection,
+    task: &str,
+    argv: &Value,
+    signature: &[String],
+) -> CoreResult<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=?1 AND type=?2
+           AND json_extract(payload_json,'$.argv')=json(?3) AND json_extract(payload_json,'$.fingerprint')=?4)",
+        (task, VERIFIER_BROKEN, argv.to_string(), verifier_fingerprint(argv, signature)),
+        |r| r.get(0),
+    )?)
 }
 
 /// Project-relative source files named where a failure is reported: a panic location,
@@ -332,7 +606,7 @@ pub fn route_tx(
             );
         }
         let seen = observation(db, task, check["receipt_ref"].as_str().unwrap_or(""))?;
-        if infrastructure_failure(&seen).is_some()
+        if rerun_class(&seen).is_some()
             && !rerun_in_run(db, task, revision, &check["argv"], event)?
         {
             pending_infrastructure.push(check["argv"].clone());
@@ -348,6 +622,25 @@ pub fn route_tx(
             event,
             "infrastructure_only",
             json!({"commands":pending_infrastructure}),
+        );
+    }
+    // A command that fails identically on the task's base revision is a broken verifier:
+    // the coordinator fixes the verifier, no branch repairs the product for it.
+    let mut broken = Vec::new();
+    for (check, seen) in &product {
+        let signature = failure_signature(seen, &roots(db, task, check)?);
+        if !signature.is_empty() && broken_verifier(db, task, &check["argv"], &signature)? {
+            broken.push(check["argv"].clone());
+        }
+    }
+    if !broken.is_empty() {
+        return unrouted_tx(
+            db,
+            task,
+            revision,
+            event,
+            "verifier_broken",
+            json!({"commands":broken,"instruction":BROKEN_INSTRUCTION}),
         );
     }
     let prior = prior_repairs(db, task)?;
@@ -607,6 +900,11 @@ pub fn history(db: &Connection, task: &str) -> CoreResult<Vec<Value>> {
                     json!({"event":id,"type":kind,"verification_event":v["verification_event"],
                     "commands":v["commands"],"limit":v["limit"]})
                 }
+                _ if v["reason"] == "verifier_broken" => {
+                    json!({"event":id,"type":kind,"verification_event":v["verification_event"],
+                    "reason":v["reason"],"commands":v["detail"]["commands"],
+                    "instruction":v["detail"]["instruction"]})
+                }
                 _ => json!({"event":id,"type":kind,"verification_event":v["verification_event"],
                     "reason":v["reason"]}),
             })
@@ -672,6 +970,102 @@ mod tests {
         truncated["output_truncated"] = json!(true);
         assert_eq!(infrastructure_failure(&truncated), None);
         assert_eq!(infrastructure_failure(&observed(0, "")), None);
+    }
+
+    #[test]
+    fn a_failed_command_is_classified_by_what_its_output_shows() {
+        let test = "test a::b ... FAILED\nthread 'a::b' (1) panicked at src/a.rs:1:1:\nassertion `left == right` failed\n";
+        assert_eq!(classify(&observed(101, test)), Some("test_failure"));
+        let vitest = " FAIL  tests/ui.test.ts > suite > case\nAssertionError: expected 1 to be 2\n";
+        assert_eq!(classify(&observed(1, vitest)), Some("test_failure"));
+        // A suite-level failure and a compile error are product failures.
+        let suite = " FAIL  tests/ui.test.ts [ tests/ui.test.ts ]\nError: Failed to resolve import\n";
+        assert_eq!(classify(&observed(1, suite)), Some("product"));
+        let compile = "error[E0308]: mismatched types\n  --> src/lib.rs:3:5\ntest x ... FAILED\n";
+        assert_eq!(classify(&observed(101, compile)), Some("product"));
+        assert_eq!(classify(&observed(1, "lint failed\n")), Some("product"));
+        // Wall-clock limits.
+        assert_eq!(classify(&observed(124, "")), Some("timeout"));
+        assert_eq!(
+            classify(&json!({"complete":false,"failure":"command_timeout"})),
+            Some("timeout")
+        );
+        let elapsed = "test t ... FAILED\nthread 't' (1) panicked at src/a.rs:1:1:\nElapsed(())\n";
+        assert_eq!(classify(&observed(101, elapsed)), Some("timeout"));
+        // Memory: a kill, or out-of-memory markers whatever the exit code.
+        assert_eq!(classify(&observed(137, "")), Some("memory_pressure"));
+        let mut killed = observed(1, "");
+        killed["exit_code"] = Value::Null;
+        killed["signal"] = json!(9);
+        assert_eq!(classify(&killed), Some("memory_pressure"));
+        for marker in [
+            "memory allocation of 8589934592 bytes failed\n",
+            "error: process didn't exit successfully: (signal: 9, SIGKILL: kill)\n",
+            "fatal: Cannot allocate memory\n",
+            "FATAL ERROR: JavaScript heap out of memory\n",
+            "Memory cgroup out of memory: oom-kill:constraint=CONSTRAINT_MEMCG\n",
+        ] {
+            assert_eq!(classify(&observed(134, marker)), Some("memory_pressure"), "{marker}");
+        }
+        // Passes, truncated output and environmental failures are not classified.
+        assert_eq!(classify(&observed(0, "")), None);
+        let mut truncated = observed(101, test);
+        truncated["output_truncated"] = json!(true);
+        assert_eq!(classify(&truncated), None);
+        assert_eq!(classify(&json!({"complete":false,"failure":"program_not_found"})), None);
+        // Reruns cover everything except a product failure.
+        assert_eq!(rerun_class(&observed(101, test)), Some("test_failure"));
+        assert_eq!(rerun_class(&observed(137, "")), Some("memory_pressure"));
+        assert_eq!(rerun_class(&observed(1, "lint failed\n")), None);
+    }
+
+    #[test]
+    fn a_base_run_is_judged_by_the_same_failure_scenarios() {
+        let failing = "test a::b ... FAILED\nthread 'a::b' (1) panicked at /work/head/src/a.rs:1:1:\nassertion failed: x == 1\n";
+        let base_same = "test a::b ... FAILED\nthread 'a::b' (9) panicked at /work/base/src/a.rs:1:1:\nassertion failed: x == 1\n";
+        let other = "test c::d ... FAILED\nthread 'c::d' (9) panicked at src/c.rs:1:1:\nassertion failed: y\n";
+        let head = ["/work/head".to_owned()];
+        let base = ["/work/base".to_owned()];
+        let (verdict, signature) =
+            base_verdict(&observed(101, failing), &head, &observed(101, base_same), &base);
+        assert_eq!(verdict, "identical");
+        assert_eq!(signature.len(), 1);
+        assert_eq!(
+            base_verdict(&observed(101, failing), &head, &observed(101, other), &base).0,
+            "differs"
+        );
+        assert_eq!(
+            base_verdict(&observed(101, failing), &head, &observed(0, ""), &base).0,
+            "base_passes"
+        );
+        // A base run that did not complete, or hit a limit, proves nothing.
+        assert_eq!(
+            base_verdict(&observed(101, failing), &head, &observed(124, ""), &base).0,
+            "inconclusive"
+        );
+        let mut incomplete = observed(101, base_same);
+        incomplete["complete"] = json!(false);
+        assert_eq!(
+            base_verdict(&observed(101, failing), &head, &incomplete, &base).0,
+            "inconclusive"
+        );
+        // Without a named scenario the normalized error lines, minus the checkout, compare.
+        let compile = |root: &str| format!("error[E0308]: mismatched types\n  --> {root}/src/lib.rs:3:5\n");
+        assert_eq!(
+            base_verdict(
+                &observed(101, &compile("/work/head")),
+                &head,
+                &observed(101, &compile("/work/base")),
+                &base
+            )
+            .0,
+            "identical"
+        );
+        // Output that names no failure at all cannot be compared.
+        assert_eq!(
+            base_verdict(&observed(1, "bad\n"), &head, &observed(1, "bad\n"), &base).0,
+            "differs"
+        );
     }
 
     #[test]

@@ -3581,9 +3581,12 @@ impl NativeHost {
             crate::native_cargo::Mode::Ordinary,
             None,
             Some((source_digest, receipt_version)),
+            false,
         )
         .await
     }
+    /// `exclusive` admits the command only while no other command holds a heavy slot
+    /// (a rerun of a failure that may have come from contention).
     pub(super) async fn owner_verify_mode(
         &self,
         task: &str,
@@ -3595,6 +3598,7 @@ impl NativeHost {
             usize,
         )>,
         rerun_source: Option<(&str, Value)>,
+        exclusive: bool,
     ) -> CoreResult<Value> {
         let intent = run.as_ref().map(|(intent, _)| intent.clone());
         let shared = crate::native_shared_verification::selection(argv)?;
@@ -3628,10 +3632,11 @@ impl NativeHost {
                 ownership::check_tx(db, &initial_task, &initial_owner)?;
                 domain::task_tx(db, &initial_task)
             })?).await?;
-            let permit = crate::native_resources::admit(
+            let permit = crate::native_resources::admit_mode(
                 &self.executor, task, None, owner.epoch,
                 if shared.is_some() { crate::native_resources::Work::Light }
                 else { crate::native_resources::Work::command(argv) },
+                exclusive,
                 || async {
                     if *cancel.borrow() {
                         return Err(CoreError::Refused("owner_stopped"));

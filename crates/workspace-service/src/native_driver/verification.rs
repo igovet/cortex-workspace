@@ -1,6 +1,7 @@
 //! Bound, supervised verification and retry of environmental failures.
 use super::*;
 use crate::native_cargo::Mode as CargoMode;
+use cortex_core::lifecycle::verification_repair;
 use cortex_core::ports::CommandObservation;
 use sha2::{Digest, Sha256};
 
@@ -128,12 +129,16 @@ impl NativeHost {
     /// (`VERIFICATION_ENVIRONMENT_WAIT`, no replan and no ladder rung) and is run again
     /// after bounded backoff, after which the runtime asks the owner one question.
     /// A repeated write-denied diagnostic on unchanged inputs stops automatic retries.
-    /// An infrastructure-like failure (`verification_repair::infrastructure_failure`:
-    /// a wall-clock limit, a kill, every failing test on a timing deadline) of a run
-    /// with no other failure is rerun once, only that command; only a repeat failure
-    /// counts. After a targeted verification repair the previously failed commands run
-    /// first and a repeated failure among them ends the run; the full set must still
-    /// pass. A real failure stays a failure; nothing unverified is recorded as passed.
+    /// A failure that may come from the host (`verification_repair::classify`: a
+    /// `timeout`, `memory_pressure` or `test_failure`) of a run with no other failure is
+    /// rerun once, only that command and alone on the host; a test that passes on the
+    /// rerun is recorded as flaky (`VERIFICATION_FLAKY_TEST`) and only a repeat failure
+    /// counts. The first product or test failure of a command in the task is also run
+    /// once on the task's base revision (`verifier_base`): an identical failure there
+    /// records a broken verifier (`VERIFIER_BROKEN`). After a targeted verification repair
+    /// the previously failed commands run first and a repeated failure among them ends the
+    /// run; the full set must still pass. A real failure stays a failure; nothing
+    /// unverified is recorded as passed.
     pub(super) async fn verify_plan(
         &self,
         task: &str,
@@ -307,6 +312,7 @@ impl NativeHost {
         let mut final_snapshot = e.clone();
         let mut keys = Vec::new();
         let mut observed_failure = false;
+        let mut failures: Vec<(Vec<String>, Value)> = Vec::new();
         let mut all_exits_observed = true;
         for (position, index) in order.iter().copied().enumerate() {
             let argv = commands[index].clone();
@@ -330,7 +336,7 @@ impl NativeHost {
             let key = format!("{run}:{index}");
             let (mut receipt, mut environment, mut stale) = self
                 .verification_run(
-                    task, owner, &intent, index, &key, &argv, &bound, &digest, mode,
+                    task, owner, &intent, index, &key, &argv, &bound, &digest, mode, false,
                 )
                 .await?;
             let mut key = key;
@@ -359,25 +365,27 @@ impl NativeHost {
                 key = format!("{run}:{index}:rerun");
                 (receipt, environment, stale) = self
                     .verification_run(
-                        task, owner, &intent, index, &key, &argv, &bound, &digest, mode,
+                        task, owner, &intent, index, &key, &argv, &bound, &digest, mode, false,
                     )
                     .await?;
                 receipts.push(receipt["tool_call_ref"].clone());
             }
-            // An infrastructure-like failure (a wall-clock limit, a kill, every failing
-            // test on a timing deadline) of a run with no other failure yet is rerun
-            // once, only this command. The rerun is admitted through the same
-            // resource gate as every verification command, so it starts only when
-            // the host is not under memory pressure. Only a repeat failure counts.
-            if let (Some(reason), None, None, false, 1) = (
-                cortex_core::lifecycle::verification_repair::infrastructure_failure(
-                    &receipt["observation"],
-                ),
+            // A failure that may come from the host rather than the work (a timeout, a
+            // memory kill or out-of-memory, a failing test) of a run with no other
+            // failure yet is rerun once, only this command, alone on the host: it
+            // starts only when no other heavy command holds a heavy slot and the host
+            // is not under memory pressure. A failing test that passes on the rerun is
+            // recorded as flaky and opens no repair cycle; only a repeat failure counts.
+            if let (Some(class), None, None, false, 1) = (
+                verification_repair::rerun_class(&receipt["observation"]),
                 environment,
                 stale.as_ref(),
                 observed_failure,
                 receipts.len(),
             ) {
+                let reason = verification_repair::infrastructure_failure(&receipt["observation"])
+                    .unwrap_or(class);
+                let first_observation = receipt["observation"].clone();
                 let (t, o, a, first) = (
                     task.to_owned(),
                     owner.clone(),
@@ -387,16 +395,31 @@ impl NativeHost {
                 let checking = intent.clone();
                 recv(self.executor.write(move |db| {
                     checking.check(db, &t, &o)?;
-                    completion::record_verification_rerun_tx(db, &t, &a, reason, &first)
+                    verification_repair::record_rerun_tx(db, &t, &a, class, reason, &first)
                 })?)
                 .await?;
                 key = format!("{run}:{index}:rerun");
                 (receipt, environment, stale) = self
                     .verification_run(
-                        task, owner, &intent, index, &key, &argv, &bound, &digest, mode,
+                        task, owner, &intent, index, &key, &argv, &bound, &digest, mode, true,
                     )
                     .await?;
                 receipts.push(receipt["tool_call_ref"].clone());
+                if class == "test_failure"
+                    && environment.is_none()
+                    && receipt["observation"]["complete"] == true
+                    && receipt["observation"]["exit_code"] == 0
+                {
+                    let (t, o, a) = (task.to_owned(), owner.clone(), json!(argv));
+                    let (first, second) = (receipts[0].clone(), receipts[1].clone());
+                    let scenarios = verification_repair::failure_signature(&first_observation, &[]);
+                    let checking = intent.clone();
+                    recv(self.executor.write(move |db| {
+                        checking.check(db, &t, &o)?;
+                        verification_repair::record_flaky_tx(db, &t, &a, &first, &second, &scenarios)
+                    })?)
+                    .await?;
+                }
             }
             if let Some(first_build) = stale {
                 let current = self.execution_checkout(task, owner).await?;
@@ -446,6 +469,7 @@ impl NativeHost {
                         &bound,
                         &digest,
                         CargoMode::Rebuild,
+                        false,
                     )
                     .await?;
                 receipts.push(receipt["tool_call_ref"].clone());
@@ -591,6 +615,9 @@ impl NativeHost {
                     .as_i64()
                     .is_some_and(|code| (1..126).contains(&code));
             observed_failure |= failed_here;
+            if failed_here {
+                failures.push((argv.clone(), observation.clone()));
+            }
             keys.push((index, key.clone()));
             let witness = matching_peer_witness(before_peer, after_peer, &receipt);
             let checking = intent.clone();
@@ -632,6 +659,12 @@ impl NativeHost {
             if failed_here && position < prioritized {
                 break;
             }
+        }
+        // The first product or test failure of a plan-supplied command in the task is run
+        // once against the task's base revision before the failure is recorded.
+        for (argv, observation) in &failures {
+            self.check_verifier_base(task, owner, &intent, &checkout, revision, argv, observation)
+                .await?;
         }
         let keys = canonical_keys(&keys);
         let t = task.to_owned();
@@ -698,10 +731,19 @@ impl NativeHost {
         bound: &str,
         digest: &Option<String>,
         mode: CargoMode,
+        exclusive: bool,
     ) -> CoreResult<(Value, Option<&'static str>, Option<String>)> {
         let run = &intent.run;
         let mut receipt = match self
-            .owner_verify_mode(task, owner, argv, mode, Some((intent.clone(), index)), None)
+            .owner_verify_mode(
+                task,
+                owner,
+                argv,
+                mode,
+                Some((intent.clone(), index)),
+                None,
+                exclusive,
+            )
             .await
         {
             Ok(r) => r,
