@@ -8,10 +8,8 @@
 pub mod app_state;
 pub mod platform;
 
-/// The shared window under the Android shell, created without a backend selection.
-pub fn build_window() -> workspace_slint_ui::ConceptEWindow {
-    workspace_slint_ui::new_window()
-}
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod phone;
 
 /// Whether the system animation setting asks for reduced motion.
 ///
@@ -160,64 +158,11 @@ fn android_main(app: android_activity::AndroidApp) {
         }
     };
 
-    use std::sync::Arc;
-    use workspace_client_core::{
-        bootstrap::{Event, StartupState},
-        transport::RemoteConfig,
-    };
-
-    let state_dir = app.internal_data_path();
-    slint::android::init(app).expect("initialise the Slint Android backend");
-    let window = build_window();
-    workspace_slint_ui::set_reduced_motion(&window, reduced);
-    let activity = Arc::new(());
-    let alive = Arc::downgrade(&activity);
-    let client = state_dir.and_then(|root| {
-        app_state::start(RemoteConfig::new(root.join("workspace")), move |event| {
-            let alive = alive.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if alive.upgrade().is_some() {
-                    // There are no bound machine, project, or pairing widgets yet.
-                    if let Event::State(state) = event {
-                        match state {
-                            StartupState::Unpaired => log::info!("Workspace is unpaired"),
-                            StartupState::PairingSelectionRequired => {
-                                log::info!("Workspace needs a paired machine selection")
-                            }
-                            StartupState::Unavailable => {
-                                log::warn!("Workspace client state unavailable")
-                            }
-                            StartupState::Connection(info) => {
-                                log::info!("Workspace connection: {:?}", info.state)
-                            }
-                        }
-                    }
-                }
-            });
-        })
-        .ok()
-    });
-    if client.is_none() {
-        log::warn!("Workspace client state unavailable");
-    }
-    log::info!("window built; entering the Slint event loop");
-    let result = slint::ComponentHandle::run(&window);
-    drop(activity);
-    if client.is_some_and(|client| client.shutdown().is_err()) {
-        log::warn!("Workspace client worker stopped unexpectedly");
-    }
-    result.expect("run the Concept E window");
+    phone::run(app, reduced).expect("run the Android phone window");
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn window_builds_with_the_testing_backend() {
-        i_slint_backend_testing::init_no_event_loop();
-        let window = super::build_window();
-        assert_eq!(workspace_slint_ui::message_count(&window), 0);
-    }
-
     #[test]
     fn hash_memory_is_stable_and_separates_inputs() {
         let data: Vec<u8> = (0..40u8).collect();

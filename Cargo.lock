@@ -1392,17 +1392,19 @@ version = "1.0.6"
 dependencies = [
  "android-activity 0.6.1",
  "android_logger",
+ "chrono",
+ "fontique",
  "i-slint-backend-testing",
  "jni 0.22.4",
  "log",
  "serde_json",
  "slint",
+ "slint-build",
  "tempfile",
  "tokio",
  "workspace-client",
  "workspace-client-core",
  "workspace-remote",
- "workspace-slint-ui",
 ]
 
 [[package]]

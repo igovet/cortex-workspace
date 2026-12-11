@@ -1,0 +1,421 @@
+import { Palette } from "std-widgets.slint";
+import { Theme, Typography, Metrics } from "../../../crates/workspace-slint-ui/ui/design_system.slint";
+import { KitButton, KitField, ButtonVariant } from "../../../crates/workspace-slint-ui/ui/kit/controls/index.slint";
+import { ShellIcons } from "../../../crates/workspace-slint-ui/ui/shell/icons.slint";
+
+export { Theme }
+export enum Screen { boot, unavailable, connect, camera, paste, opening, compare, failed, home, machines, settings }
+export struct MachineRow { id: string, name: string, line: string, refusal: string, active: bool }
+export struct ProjectRow { name: string, activity: string }
+
+component Copy inherits Text {
+    font-family: Typography.ui-family;
+    font-size: 15px;
+    color: Theme.text;
+    wrap: word-wrap;
+}
+
+component Note inherits Rectangle {
+    in property <string> text;
+    in property <bool> live;
+    border-radius: Metrics.control-radius;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: Theme.input-surface;
+    VerticalLayout {
+        padding: 10px;
+        Copy {
+            text: root.text;
+            font-size: 13px;
+            color: Theme.secondary;
+            accessible-live-region: root.live ? polite : off;
+        }
+    }
+}
+
+component Step inherits HorizontalLayout {
+    in property <string> number;
+    in property <string> text;
+    spacing: 12px;
+    Rectangle {
+        width: 22px;
+        height: 22px;
+        border-width: 1px;
+        border-color: Theme.line;
+        border-radius: 11px;
+        background: Theme.input-surface;
+        Copy { text: root.number; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    Copy { text: root.text; }
+}
+
+component Action inherits KitButton {
+    height: Metrics.phone-option;
+    touch-layout: true;
+    variant: ButtonVariant.line;
+}
+
+component MachineList inherits VerticalLayout {
+    in property <[MachineRow]> rows;
+    callback select(string);
+    for row in rows: Rectangle {
+        min-height: 56px;
+        border-width: 1px;
+        border-color: Theme.line;
+        border-radius: 8px;
+        background: row.active ? Theme.selected-surface : Theme.canvas;
+        accessible-role: button;
+        accessible-label: row.name + ", " + row.line + (row.active ? ", selected" : "");
+        accessible-action-default => { root.select(row.id); }
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 12px;
+            Copy { width: 22px; text: row.active ? "✓" : ""; vertical-alignment: center; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 3px;
+                Copy { text: row.name; font-weight: 500; wrap: no-wrap; overflow: elide; }
+                Copy { text: row.line; font-size: 13px; color: Theme.muted; }
+                if row.refusal != "": Copy { text: row.refusal; font-size: 13px; color: Theme.muted; }
+            }
+        }
+        TouchArea { clicked => { root.select(row.id); } }
+    }
+}
+
+export component PhoneWindow inherits Window {
+    title: "Cortex Native";
+    preferred-width: 390px;
+    preferred-height: 820px;
+    background: Theme.canvas;
+    default-font-family: Typography.ui-family;
+    init => { Theme.dark = PhoneTheme.dark; }
+
+    in property <Screen> screen: Screen.boot;
+    in property <bool> sheet;
+    in property <bool> drawer;
+    in property <bool> can-back;
+    in property <string> pairing-message;
+    in property <string> phone-message;
+    in property <string> machine-name;
+    in property <string> fingerprint;
+    in property <bool> waiting;
+    in-out property <string> link;
+    in-out property <string> draft-name;
+    in property <[MachineRow]> machines;
+    in property <[ProjectRow]> projects;
+    in property <[string]> attention;
+    in property <bool> loading;
+    in property <bool> confirmed;
+    in property <bool> attention-ready;
+    in property <string> issue;
+    in property <string> offline;
+    in property <bool> can-retry: true;
+    in property <bool> notifications;
+    in property <string> notification-issue;
+    in property <length> top-inset: self.safe-area-insets.top;
+    in property <length> left-inset: self.safe-area-insets.left;
+    in property <length> right-inset: self.safe-area-insets.right;
+    in property <length> bottom-inset: self.safe-area-insets.bottom;
+    in property <length> keyboard-bottom: self.virtual-keyboard-size.height > 0px
+        ? max(0px, self.height - self.virtual-keyboard-position.y) : 0px;
+    out property <length> usable-height: page.height;
+
+    callback back();
+    callback camera();
+    callback paste();
+    callback pair(string);
+    callback compare(string);
+    callback add();
+    callback select(string);
+    callback open-machines();
+    callback open-menu();
+    callback settings();
+    callback retry();
+    callback toggle-notifications();
+
+    private property <string> header: screen == Screen.home ? "Home"
+        : screen == Screen.machines ? "Machines"
+        : screen == Screen.settings ? "Settings"
+        : screen == Screen.camera ? "Scan QR code"
+        : screen == Screen.paste ? "Paste pairing link"
+        : "Add machine";
+    private property <bool> show-bar: screen != Screen.boot && screen != Screen.unavailable
+        && (screen != Screen.connect || can-back);
+    private property <bool> has-foot: screen == Screen.connect || screen == Screen.camera
+        || screen == Screen.paste || screen == Screen.compare || screen == Screen.failed
+        || screen == Screen.machines;
+
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Back && root.can-back) { return accept; }
+            reject
+        }
+        key-released(event) => {
+            if (event.text == Key.Back && root.can-back) {
+                root.back();
+                return accept;
+            }
+            reject
+        }
+
+        page := VerticalLayout {
+            x: root.left-inset;
+            y: root.top-inset;
+            width: max(0px, parent.width - self.x - root.right-inset);
+            height: max(0px, parent.height - self.y - max(root.bottom-inset, root.keyboard-bottom));
+            if root.show-bar: Rectangle {
+                height: Metrics.stack-bar-height;
+                HorizontalLayout {
+                    padding-left: 4px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    KitButton {
+                        icon-only: true;
+                        width: Metrics.control-touch;
+                        height: Metrics.control-touch;
+                        touch-layout: true;
+                        label: root.screen == Screen.home ? "Menu"
+                            : root.screen == Screen.opening || root.screen == Screen.compare ? "Cancel" : "Back";
+                        icon-path: root.screen == Screen.home ? ShellIcons.panel-left
+                            : root.screen == Screen.opening || root.screen == Screen.compare ? ShellIcons.close : ShellIcons.back;
+                        visible: root.can-back || root.screen == Screen.home;
+                        activated => { if (root.screen == Screen.home) { root.open-menu(); } else { root.back(); } }
+                    }
+                    Copy { text: root.header; font-size: 16px; font-weight: 600; vertical-alignment: center; wrap: no-wrap; overflow: elide; }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+            }
+            if root.screen == Screen.home && root.offline != "": Rectangle {
+                min-height: 44px;
+                background: Theme.input-surface;
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    Copy { text: root.offline; font-size: 13px; vertical-alignment: center; accessible-live-region: polite; }
+                    if root.can-retry: KitButton { label: "Retry"; touch-layout: true; activated => { root.retry(); } }
+                }
+            }
+
+            body := Flickable {
+                vertical-stretch: 1;
+                content-width: self.width;
+                content-height: max(self.height, content.preferred-height);
+                changed height => {
+                    if (root.keyboard-bottom > 0px && root.screen == Screen.compare) {
+                        self.content-y = min(0px, self.height - content.preferred-height);
+                    } else { self.content-y = 0px; }
+                }
+                content := VerticalLayout {
+                    y: (root.screen == Screen.connect || root.screen == Screen.opening || root.screen == Screen.boot
+                        || root.screen == Screen.camera || root.screen == Screen.failed || root.screen == Screen.unavailable)
+                        ? max(0px, (body.height - self.preferred-height) / 2) : 0px;
+                    width: body.width;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 24px;
+                    padding-bottom: 24px;
+                    spacing: 16px;
+
+                    if root.screen == Screen.boot: Copy { text: "Loading…"; horizontal-alignment: center; accessible-live-region: polite; }
+                    if root.screen == Screen.unavailable: VerticalLayout {
+                        spacing: 16px;
+                        Copy { text: "The app could not start"; font-size: 26px; font-weight: 600; }
+                        Copy { text: root.phone-message; color: Theme.muted; }
+                        Action { label: "Try again"; variant: ButtonVariant.primary; activated => { root.retry(); } }
+                    }
+                    if root.screen == Screen.connect: VerticalLayout {
+                        spacing: 20px;
+                        Copy { text: "Connect to your machine"; font-size: 26px; font-weight: 600; }
+                        Copy { text: "This phone works with projects on a computer running the desktop app. Nothing runs on the phone itself."; color: Theme.muted; }
+                        VerticalLayout {
+                            spacing: 16px;
+                            Step { number: "1"; text: "On the computer, open Settings, then Remote access."; }
+                            Step { number: "2"; text: "Turn on Allow remote access. It shows a QR code."; }
+                            Step { number: "3"; text: "Copy the pairing link and confirm on the computer."; }
+                        }
+                    }
+                    if root.screen == Screen.camera || root.screen == Screen.failed: Copy {
+                        text: root.pairing-message;
+                        accessible-live-region: assertive;
+                    }
+                    if root.screen == Screen.paste: VerticalLayout {
+                        spacing: 8px;
+                        Copy { text: "Pairing link"; font-size: 13px; color: Theme.muted; }
+                        KitField {
+                            label: "Pairing link";
+                            placeholder: "cortex-pair:…";
+                            height: 44px;
+                            touch-layout: true;
+                            mono: true;
+                            text <=> root.link;
+                            error: root.pairing-message;
+                            accepted(value) => { root.pair(value); }
+                            init => { self.focus-control(); }
+                        }
+                        if root.pairing-message != "": Copy { text: root.pairing-message; color: Theme.diff-delete; font-size: 13px; }
+                        Copy { text: "On the computer, press Copy link under the QR code in Settings, Remote access. The link works once."; font-size: 13px; color: Theme.muted; }
+                    }
+                    if root.screen == Screen.opening: Note { live: true; text: "Reaching the computer…"; }
+                    if root.screen == Screen.compare: VerticalLayout {
+                        spacing: 16px;
+                        Copy { text: root.machine-name; font-weight: 600; }
+                        Copy { text: "Both sides show a fingerprint. Continue only if they are exactly the same."; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Note { horizontal-stretch: 1; text: "This phone sees\n" + root.fingerprint; }
+                            Note { horizontal-stretch: 1; text: "On the computer\nThe same value shows next to Allow."; }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Copy { text: "Name for this machine"; color: Theme.muted; font-size: 13px; }
+                            KitField { label: "Name for this machine"; height: 44px; touch-layout: true; enabled: !root.waiting; text <=> root.draft-name; }
+                        }
+                        if root.pairing-message != "": Copy { text: root.pairing-message; color: Theme.diff-delete; }
+                        if root.waiting: Note { live: true; text: "Waiting for you to press Allow on the computer. No project data has been sent."; }
+                    }
+                    if root.screen == Screen.machines || root.screen == Screen.settings: VerticalLayout {
+                        spacing: 8px;
+                        if root.screen == Screen.settings: Copy { text: "Machines"; font-size: 12px; font-weight: 600; color: Theme.muted; }
+                        MachineList { rows: root.machines; select(id) => { root.select(id); } }
+                        if root.screen == Screen.settings: Action { label: "Add machine"; icon-path: ShellIcons.plus; activated => { root.add(); } }
+                        if root.screen == Screen.settings: Copy { text: "This phone"; font-size: 12px; font-weight: 600; color: Theme.muted; }
+                        if root.screen == Screen.settings: Action {
+                            label: root.notifications ? "Phone notifications: On" : "Phone notifications: Off";
+                            activated => { root.toggle-notifications(); }
+                        }
+                        if root.screen == Screen.settings && root.notification-issue != "": Note { text: root.notification-issue; }
+                    }
+                    if root.screen == Screen.home: VerticalLayout {
+                        spacing: 16px;
+                        if root.issue != "": Note { live: true; text: root.issue; }
+                        if root.issue != "" && root.offline == "": Action { label: "Retry"; activated => { root.retry(); } }
+                        if root.loading && !root.confirmed: Copy { text: "Loading projects…"; accessible-live-region: polite; }
+                        if root.confirmed && root.projects.length == 0: Note {
+                            text: "No projects on this machine yet\nAdd a repository to start working here.";
+                        }
+                        if root.projects.length > 0: VerticalLayout {
+                            spacing: 8px;
+                            Copy { text: "Needs you"; font-weight: 600; }
+                            if root.attention.length == 0: Note {
+                                text: root.attention-ready ? "Nothing needs you on this machine."
+                                    : root.loading ? "Loading what waits on you…" : "What waits on you could not be read.";
+                            }
+                            for name in root.attention: Note { text: name; }
+                            Copy { text: "Projects  " + root.projects.length; font-weight: 600; }
+                            for project in root.projects: Rectangle {
+                                min-height: 52px;
+                                border-width: 1px;
+                                border-color: Theme.line;
+                                border-radius: Metrics.control-radius;
+                                background: Theme.raised;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+                                    Copy { text: project.name; font-weight: 500; }
+                                    if project.activity != "": Copy { text: project.activity; color: Theme.muted; font-size: 13px; }
+                                }
+                            }
+                        }
+                    }
+                    if root.phone-message != "" && root.screen != Screen.unavailable: Note { text: root.phone-message; }
+                }
+            }
+
+            if root.has-foot: VerticalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-top: 12px;
+                padding-bottom: 20px;
+                spacing: 10px;
+                if root.screen == Screen.connect || root.screen == Screen.failed: Action {
+                    label: "Scan QR code";
+                    variant: ButtonVariant.primary;
+                    activated => { root.camera(); }
+                }
+                if root.screen == Screen.camera || root.screen == Screen.connect || root.screen == Screen.failed: Action {
+                    label: "Paste pairing link";
+                    variant: root.screen == Screen.camera ? ButtonVariant.primary : ButtonVariant.line;
+                    activated => { root.paste(); }
+                }
+                if root.screen == Screen.paste: Action {
+                    label: "Continue";
+                    variant: ButtonVariant.primary;
+                    enabled: root.link != "";
+                    activated => { root.pair(root.link); }
+                }
+                if root.screen == Screen.compare && !root.waiting: Action {
+                    label: "The fingerprints match";
+                    variant: ButtonVariant.primary;
+                    activated => { root.compare(root.draft-name); }
+                }
+                if root.screen == Screen.compare: Action { label: "Cancel"; activated => { root.back(); } }
+                if root.screen == Screen.machines: Action { label: "Add machine"; icon-path: ShellIcons.plus; activated => { root.add(); } }
+            }
+        }
+
+        if root.drawer || root.sheet: Rectangle {
+            background: Theme.scrim;
+            TouchArea { clicked => { root.back(); } }
+            if root.drawer && !root.sheet: Rectangle {
+                x: page.x;
+                y: page.y;
+                width: min(320px, page.width - Metrics.control-touch);
+                height: page.height;
+                background: Theme.sidebar;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    alignment: start;
+                    Action { label: "Home"; icon-path: ShellIcons.home; activated => { root.back(); } }
+                    Action { label: root.machine-name; icon-path: ShellIcons.monitor; activated => { root.open-machines(); } }
+                    for row in root.machines: Copy { visible: row.active; text: row.line; color: Theme.muted; font-size: 13px; }
+                    Action { label: "Settings"; activated => { root.settings(); } }
+                }
+            }
+            if root.sheet: Rectangle {
+                x: page.x;
+                y: root.height - self.height;
+                width: page.width;
+                height: min(page.height * 0.8, sheet-content.preferred-height + root.bottom-inset);
+                background: Theme.canvas;
+                border-radius: 20px;
+                border-width: 1px;
+                border-color: Theme.line;
+                TouchArea {}
+                Flickable {
+                    width: parent.width;
+                    height: max(0px, parent.height - root.bottom-inset);
+                    content-width: self.width;
+                    content-height: sheet-content.preferred-height;
+                    sheet-content := VerticalLayout {
+                        width: parent.width;
+                        padding: 16px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            Copy { text: "Machines"; vertical-alignment: center; font-weight: 600; }
+                            KitButton { label: "Manage"; touch-layout: true; activated => { root.settings(); } }
+                        }
+                        MachineList { rows: root.machines; select(id) => { root.select(id); } }
+                        Action { label: "Add machine"; icon-path: ShellIcons.plus; activated => { root.add(); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export global PhoneTheme {
+    in property <bool> reduced-motion;
+    // The OS palette is the webview's default appearance too.
+    changed reduced-motion => { Theme.reduced-motion = self.reduced-motion; }
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    changed dark => { Theme.dark = self.dark; }
+}

@@ -14,15 +14,19 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 workspace-client-core = { path = "../../crates/workspace-client-core", default-features = false, features = ["remote"] }
-workspace-slint-ui = { path = "../../crates/workspace-slint-ui" }
+slint = { workspace = true, features = ["std", "compat-1-2", "accessibility"] }
+chrono = "=0.4.45"
+serde_json = "=1.0.154"
+
+[build-dependencies]
+slint-build.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Match the shared UI: load the runtime library without requiring fontconfig.pc.
+fontique = { workspace = true, features = ["fontconfig-dlopen"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-slint = { workspace = true, features = [
-    "std",
-    "compat-1-2",
-    "accessibility",
-    "backend-android-activity-06",
-] }
+slint = { workspace = true, features = ["backend-android-activity-06"] }
 android-activity = { workspace = true, features = ["native-activity"] }
 jni = { workspace = true }
 log = { workspace = true }
@@ -30,7 +34,6 @@ android_logger = { workspace = true }
 
 [dev-dependencies]
 i-slint-backend-testing = { workspace = true }
-serde_json = "=1.0.154"
 tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "sync", "macros", "time"] }
 workspace-client = { path = "../../crates/workspace-client" }

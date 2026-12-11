@@ -130,6 +130,57 @@
         }
       ]
     },
+    "android-native": {
+      "if": "github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 60,
+      "permissions": {
+        "contents": "read"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "with": {
+            "ref": "${{ github.sha }}",
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Install Android and Kotlin build prerequisites",
+          "run": "rustup target add aarch64-linux-android\n\"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager\" 'platforms;android-36' 'build-tools;36.1.0' 'ndk;28.2.13676358'\ncurl -fsSL https://services.gradle.org/distributions/gradle-8.14.3-bin.zip -o \"$RUNNER_TEMP/gradle.zip\"\ncurl -fsSL https://services.gradle.org/distributions/gradle-8.14.3-bin.zip.sha256 -o \"$RUNNER_TEMP/gradle.sha256\"\n(cd \"$RUNNER_TEMP\"; echo \"$(cat gradle.sha256)  gradle.zip\" | sha256sum -c -; unzip -q gradle.zip)"
+        },
+        {
+          "name": "Restore the signing keystore (fail closed without it)",
+          "env": {
+            "ANDROID_KEYSTORE_BASE64": "${{ secrets.ANDROID_KEYSTORE_BASE64 }}",
+            "ANDROID_KEYSTORE_PASSWORD": "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}"
+          },
+          "run": "[ -n \"$ANDROID_KEYSTORE_BASE64\" ] && [ -n \"$ANDROID_KEYSTORE_PASSWORD\" ] || { echo \"Android signing secrets are not set: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD (and optionally ANDROID_KEY_ALIAS). Create the keystore with scripts/build-android-apk.sh --init-signing.\" >&2; exit 1; }\numask 077\nprintf \"%s\" \"$ANDROID_KEYSTORE_BASE64\" | base64 -d > \"$RUNNER_TEMP/release.jks\"\n[ -s \"$RUNNER_TEMP/release.jks\" ]"
+        },
+        {
+          "name": "Build and sign native APK",
+          "env": {
+            "CORTEX_ANDROID_KEYSTORE_PASSWORD": "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}",
+            "CORTEX_ANDROID_KEY_ALIAS": "${{ secrets.ANDROID_KEY_ALIAS || 'cortex-workspace' }}"
+          },
+          "run": "export JAVA_HOME=\"$JAVA_HOME_17_X64\"\nexport NDK_HOME=\"$ANDROID_HOME/ndk/28.2.13676358\"\nexport BUILD_TOOLS_DIR=\"$ANDROID_HOME/build-tools/36.1.0\"\nexport KOTLIN_LIB_DIR=\"$RUNNER_TEMP/gradle-8.14.3/lib\"\nexport CORTEX_ANDROID_KEYSTORE=\"$RUNNER_TEMP/release.jks\"\nbash scripts/build-android-native-apk.sh --release"
+        },
+        {
+          "name": "Remove the keystore",
+          "if": "always()",
+          "run": "rm -f \"$RUNNER_TEMP/release.jks\""
+        },
+        {
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "workspace-android-native-release",
+            "path": ".workspace-build/slint-android/*.apk*",
+            "if-no-files-found": "error",
+            "retention-days": 14
+          }
+        }
+      ]
+    },
     "publish": {
       "needs": [
         "build",

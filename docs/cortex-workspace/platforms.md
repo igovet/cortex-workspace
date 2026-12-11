@@ -1,5 +1,15 @@
 # Platform policy
 
+## Native Android preview
+
+The separate Slint client in `apps/cortex-workspace-slint-android` uses application ID `dev.cortex.workspace.development.native` and label **Cortex Native**. Its distinct ID lets it install alongside the webview Android app, even when both use the same release signing key. Its notification channels are `cortex_native_ongoing`, `cortex_native_answer`, `cortex_native_done`, and `cortex_native_failure`.
+
+With the pinned Rust toolchain, Android SDK/NDK, JDK 17 and Kotlin compiler jars available, run `bash scripts/build-android-native-apk.sh` for the debug arm64 and x86_64 APK at `.workspace-build/slint-android/cortex-workspace-native-debug-arm64-x86_64.apk`. Run `bash scripts/build-android-native-apk.sh --release` with the release signing configuration for `.workspace-build/slint-android/cortex-workspace-native-release-arm64.apk`. Each has a SHA-256 sidecar. The release workflow uploads the native APK as `workspace-android-native-release`; it is not yet published to GitHub releases. The existing publisher's single-APK check is unchanged.
+
+The native phone shell supports pairing by pasted `cortex-pair:` link, fingerprint comparison and desktop approval, machine switching, the Home read surface, notifications, safe-area insets, keyboard avoidance and Back navigation. The QR camera route falls back to pasting the link. A speech recognizer bridge is present, but there is no user-facing dictation button yet.
+
+Project pages, task conversation, the composer with Attach, Voice and Queue, questions, sprints, Archive and phone settings are not yet built natively. Device behavior and full phone parity remain to be qualified.
+
 **Status: platform policy. The Ubuntu desktop is implemented and checked in containers with the checks recorded below (no-paid; fake engines). Not verified: a real Ubuntu desktop session and GPU, the different-OS-user connection, paid live runs and a published release. Android has an app (`apps/cortex-workspace-android/`) and a build script, built once as a debug APK on the development machine; it is not verified on a physical device or emulator. macOS and Windows are not implemented. No platform is qualified for release.**
 
 The Tauri stack named below is the one that ships today. [ADR 0015](adr/0015-native-rust-slint-stack.md) supersedes it with native Rust and Slint clients, to replace it once every screen is ported and verified.

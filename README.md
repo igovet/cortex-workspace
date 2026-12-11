@@ -110,7 +110,7 @@ bottom sheet, and result questions retain the selected result version.
 
 In a Workspace task, **Side chat** (or Ctrl+Shift+J) opens a floating window for your own questions about the task. It knows the task (description, state, reports, recent messages, its diff, its folder's branch facts and its files through read-only tools; a refused tool call never drops the answer) but never enters the task's conversation, never reaches its coordinator and never changes the task. Drag it by its header, resize it from its corner, collapse it with Esc to a pill or close it; on a phone it is a bottom sheet. It starts on the task's model and effort, and you can pick another for the chat only. Its history is kept per task in the machine's private state. In both the task side chat and questions about a saved result, scrolling up pauses following. Press **Latest** to return to the newest exchange. See [task side chat](docs/features/side-chat/index.md).
 
-In Workspace Settings, **Auto configuration** (profile bar, every section) opens a floating chat that belongs to the machine, not to any project: choose minimal spend, balance or quality first, and a model picked automatically for that goal reconfigures which models do what, which coordinate, availability and defaults from your accounts' plans, using only the models you switched on under Orchestration, Models. Write any message to refine it. Every apply shows its exact before and after difference with Undo. See [settings assistant](docs/features/settings-assistant/index.md).
+In Workspace Settings, **Auto configuration** (profile bar, every section) opens a floating chat that belongs to the machine, not to any project: choose which models take part (OpenCode models stay manual-only unless you tick them for automation, and the preview shows what the goal actually automates), then pick minimal spend, balance or quality first, or write what you want changed; without a goal a message starts from Balanced, and a new message replaces an unconfirmed preview. The service builds a complete profile locally (providers, who does which work with a backup, the coordinator, tiers and efforts, quota windows, connection caps and narrower MCP usage) and shows it next to your current settings and `infinity`. Nothing changes until you confirm it; the target is the active settings or an inactive named profile, and Undo restores the previous values while nothing changed since. A message is answered by an assistant model you pick yourself (or Auto), and that choice only runs the text. Turning a model off, or its provider dropping it, also removes every reference to it from your routing and saved profiles, and the panel lists each cleanup. See [settings assistant](docs/features/settings-assistant/index.md).
 
 Workspace reserves room for saving task drafts and active-task model or effort changes while a sprint is running. If a new draft is saved but joining the sprint is not confirmed, refresh the project and check for the existing draft before retrying. See [Workspace project actions](docs/features/workspaces-and-integration/index.md).
 
@@ -1512,8 +1512,10 @@ legacy project-local store. To remove a home store, list it with
 The [native Slint clients](docs/cortex-workspace/architecture.md#native-slint-client-startup)
 start the shared Rust client separately from the webview app. They read machine-level
 data without opening a project or task. The desktop shell shows project and machine
-summaries, including connection status; the Android window does not yet bind machine
-or project records. Neither window offers pairing controls. The shared Slint design
+summaries, including connection status, but does not offer pairing controls. The
+[native Android preview](docs/cortex-workspace/platforms.md#native-android-preview)
+pairs using a pasted `cortex-pair:` link, fingerprint comparison and approval on the
+desktop; it supports machine switching and shows projects on Home. The shared Slint design
 system (tokens, component kit, Markdown rendering, motion and the "Made with Slint"
 About block) is described in the [native design system](docs/cortex-workspace/native-design-system.md).
 

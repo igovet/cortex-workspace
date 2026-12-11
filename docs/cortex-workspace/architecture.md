@@ -20,8 +20,11 @@ reads the paired registry there, uses its sole entry or a previously saved machi
 choice, and opens the phone-profile paired transport. Empty storage reports
 `Unpaired` without attempting a connection. With multiple paired machines and no
 valid saved choice it waits for an explicit choice; it does not select the first
-entry or probe unrelated machines. Pairing UI and migration of webview data are
-not part of this bootstrap.
+entry or probe unrelated machines. The native Android preview pairs by a pasted
+`cortex-pair:` link: it shows the fingerprint for comparison, waits for desktop
+approval, then offers machine switching and the Home project list ([platform
+policy](platforms.md#native-android-preview)). Migration of webview data is not part
+of this bootstrap.
 
 Both shells draw with the shared Slint design system of `crates/workspace-slint-ui`: tokens, the component kit, the Markdown renderer, motion rules and the About block ([native design system](native-design-system.md)).
 
@@ -33,7 +36,8 @@ reads require explicit keys. The core resolves the transport, decodes replies an
 updates the store on background threads. Each shell posts typed events to the Slint
 event loop; the desktop applies machine and project changes as row inserts, removes
 and updates on `VecModel`, without a reset or an unchanged-read notification.
-The current windows do not render those rows. Closing a window cancels client
+The desktop shell shows project and machine summaries; the Android preview renders
+the paired machine and its projects on Home. Closing a window cancels client
 streams and joins the workers; it does not stop the machine service or its tasks.
 
 ## Local desktop slice (built)
