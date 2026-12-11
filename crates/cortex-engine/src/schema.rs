@@ -656,7 +656,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
         tools.retain(|t| active_steering_read(t["name"].as_str().unwrap_or_default()));
         tools.push(json!({
             "name":"runtime_recovery_decide",
-            "description":"Decide this exact technical recovery in the current task. If only the owner can decide, select ask_owner and author the complete question and choices in the task language. Use the exact action IDs in the prompt in the listed order and describe each consequence accurately. The tool records the decision without performing the action or granting consent.",
+            "description":"Decide this exact technical recovery in the current task. If only the owner can decide, select ask_owner and author the complete question and choices in the task language. Use each exact action ID in the prompt once, preferably in the listed order (the runtime restores that order), and describe each consequence accurately. The tool records the decision without performing the action or granting consent.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["decision","reason"],
                 "if":{"properties":{"decision":{"enum":["ask_owner"]}},"required":["decision"]},
                 "then":{"required":["question"]},"else":{"not":{"required":["question"]}},

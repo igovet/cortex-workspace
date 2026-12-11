@@ -118,25 +118,60 @@ impl TechnicalRecoveryQuestion {
             .collect()
     }
 
-    fn validate(&self, allowed: &[String]) -> CoreResult<()> {
+    /// Checks the question against the actions the active recovery request
+    /// admits. The action set must match exactly; only a different order is
+    /// repaired (stable, each option keeps its own label and detail, and the
+    /// recommendation names an action, not a position). Every other problem
+    /// has its own diagnostic naming the field.
+    fn validate(&mut self, allowed: &[String]) -> CoreResult<()> {
         let bounded = |text: &str, max| !text.trim().is_empty() && text.chars().count() <= max;
-        if allowed.is_empty()
-            || self.action_ids() != allowed
-            || self
-                .recommended
-                .as_ref()
-                .is_some_and(|action| !allowed.contains(action))
-            || !bounded(&self.text, 240)
-            || self.text.contains(['\n', '\r'])
-            || self.options.iter().any(|option| {
-                !bounded(&option.label, 1000)
-                    || option
-                        .detail
-                        .as_deref()
-                        .is_some_and(|detail| !bounded(detail, 1000))
-            })
-        {
+        if allowed.is_empty() {
             return refuse("technical_recovery_invalid_question");
+        }
+        let received: Vec<String> = self.options.iter().map(|o| o.action.clone()).collect();
+        if received != allowed {
+            let mut seen = std::collections::BTreeSet::new();
+            let problem = if !received.iter().all(|a| seen.insert(a)) {
+                Some("duplicate_action")
+            } else if received.iter().any(|a| !allowed.contains(a)) {
+                Some("unsupported_action")
+            } else if allowed.iter().any(|a| !received.contains(a)) {
+                Some("missing_action")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                return Err(CoreError::RecoveryQuestionActions {
+                    problem,
+                    expected: allowed.to_vec(),
+                    received,
+                });
+            }
+            self.options.sort_by_key(|option| {
+                allowed
+                    .iter()
+                    .position(|a| *a == option.action)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        if self
+            .recommended
+            .as_ref()
+            .is_some_and(|action| !allowed.contains(action))
+        {
+            return refuse("technical_recovery_question_recommended");
+        }
+        if !bounded(&self.text, 240) || self.text.contains(['\n', '\r']) {
+            return refuse("technical_recovery_question_text");
+        }
+        if self.options.iter().any(|option| {
+            !bounded(&option.label, 1000)
+                || option
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| !bounded(detail, 1000))
+        }) {
+            return refuse("technical_recovery_question_option_text");
         }
         let mut labels = std::collections::BTreeSet::new();
         if self
@@ -144,7 +179,7 @@ impl TechnicalRecoveryQuestion {
             .iter()
             .any(|option| !labels.insert(option.label.trim()))
         {
-            return refuse("technical_recovery_invalid_question");
+            return refuse("technical_recovery_question_duplicate_labels");
         }
         if let Some(description) = &self.description {
             crate::lifecycle::waits::question_description(
@@ -293,7 +328,7 @@ pub fn record_technical_recovery_tx(
                 return refuse("technical_recovery_owner_decision_required");
             }
             let question = if decision == "ask_owner" {
-                let question: TechnicalRecoveryQuestion =
+                let mut question: TechnicalRecoveryQuestion =
                     serde_json::from_value(arguments["question"].clone())
                         .map_err(|_| CoreError::Refused("technical_recovery_question_required"))?;
                 question.validate(&technical_question_actions(db, task, &request)?)?;
@@ -779,5 +814,67 @@ mod recommendation_tests {
             marked(&question(&["retry", "ask_owner"], Some("ask_owner"))),
             [false, true]
         );
+    }
+
+    fn labelled(actions: &[&str]) -> TechnicalRecoveryQuestion {
+        let options: Vec<_> = actions
+            .iter()
+            .map(|a| json!({"action":a,"label":format!("Label {a}"),"detail":format!("Detail {a}")}))
+            .collect();
+        serde_json::from_value(json!({"text":"Q?","options":options,"recommended":actions[0]})).unwrap()
+    }
+    fn allowed(actions: &[&str]) -> Vec<String> {
+        actions.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn reversed_actions_are_reordered_with_their_labels_and_details() {
+        let mut q = labelled(&["ask_owner", "retry"]);
+        q.validate(&allowed(&["retry", "ask_owner"])).unwrap();
+        assert_eq!(q.action_ids(), ["retry", "ask_owner"]);
+        let stored = q.stored_options();
+        assert_eq!(stored[0]["label"], "Label retry");
+        assert_eq!(stored[0]["detail"], "Detail retry");
+        assert_eq!(stored[1]["label"], "Label ask_owner");
+        // The author's recommendation follows its action, not its position.
+        assert_eq!(stored[1]["recommended"], true);
+        assert!(stored[0].get("recommended").is_none());
+    }
+
+    #[test]
+    fn action_set_mismatches_name_the_field_and_the_expected_ids() {
+        use crate::CoreError;
+        for (given, problem) in [
+            (&["retry", "bogus"][..], "unsupported_action"),
+            (&["retry", "retry"][..], "duplicate_action"),
+            (&["retry"][..], "missing_action"),
+        ] {
+            let mut q = labelled(given);
+            match q.validate(&allowed(&["retry", "ask_owner"])).unwrap_err() {
+                CoreError::RecoveryQuestionActions { problem: p, expected, received } => {
+                    assert_eq!(p, problem);
+                    assert_eq!(expected, ["retry", "ask_owner"]);
+                    assert_eq!(received, given);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn text_and_label_problems_keep_their_own_codes() {
+        let ids = allowed(&["retry", "ask_owner"]);
+        let mut q = labelled(&["retry", "ask_owner"]);
+        q.text = "two\nlines".into();
+        assert_eq!(q.validate(&ids).unwrap_err().code(), "technical_recovery_question_text");
+        let mut q = labelled(&["retry", "ask_owner"]);
+        q.options[0].label = "  ".into();
+        assert_eq!(q.validate(&ids).unwrap_err().code(), "technical_recovery_question_option_text");
+        let mut q = labelled(&["retry", "ask_owner"]);
+        q.options[1].label = q.options[0].label.clone();
+        assert_eq!(q.validate(&ids).unwrap_err().code(), "technical_recovery_question_duplicate_labels");
+        let mut q = labelled(&["retry", "ask_owner"]);
+        q.recommended = Some("other".into());
+        assert_eq!(q.validate(&ids).unwrap_err().code(), "technical_recovery_question_recommended");
     }
 }

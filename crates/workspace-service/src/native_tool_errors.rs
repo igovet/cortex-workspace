@@ -160,6 +160,11 @@ fn field(code: &str) -> Option<&'static str> {
         "invalid_question_headline" => "question",
         "invalid_question_description" => "description",
         "question_recommendation_invalid" => "recommended",
+        "technical_recovery_question_actions" => "question.options[].action",
+        "technical_recovery_question_recommended" => "question.recommended",
+        "technical_recovery_question_text" => "question.text",
+        "technical_recovery_question_option_text" => "question.options[]",
+        "technical_recovery_question_duplicate_labels" => "question.options[].label",
         "unknown_model_hint" => "model",
         "unknown_command_ref" => "tool_call_ref",
         "unknown_large_output_ref" => "large_output_id",
@@ -314,6 +319,10 @@ fn hint(code: &str) -> &'static str {
         "invalid_question_batch" | "invalid_question_form" => "Ask 1 to 8 self-contained questions, each with 2 to 8 distinct options.",
         "invalid_question_headline" => "Use one line of at most 240 characters for a question with a description.",
         "invalid_question_description" => "Supply a nonblank description. The headline, blank line and description together must fit in 4000 UTF-16 code units.",
+        "technical_recovery_question_recommended" => "Set question.recommended to one of the action ids this recovery request admits, or omit it.",
+        "technical_recovery_question_text" => "Use one nonblank line of at most 240 characters for question.text.",
+        "technical_recovery_question_option_text" => "Each question.options[] label (and detail, when given) must be nonblank and at most 1000 characters.",
+        "technical_recovery_question_duplicate_labels" => "Give each question.options[] entry a distinct label.",
         "question_recommendation_invalid" => "Set recommended to the 1-based position of one of this question's options.",
         "file_missing" => "The path does not exist. Read the parent directory with project_read and use an existing path.",
         "symlink_refused" => "A path component is a symbolic link; Cortex file tools never follow links.",
@@ -607,6 +616,16 @@ pub(crate) fn core_detail(error: &CoreError) -> Option<Value> {
             "eligible_states":["PLANNING","RECONCILING"],
             "hint":"Ask unresolved owner decisions before submitting a plan, or after the runtime returns the task to RECONCILING."
         }),
+        CoreError::RecoveryQuestionActions {
+            problem,
+            expected,
+            received,
+        } => json!({
+            "code":code,"field":"question.options[].action","problem":problem,
+            "expected_actions":expected,"received_actions":received,
+            "hint":format!("question.options[].action must list exactly these action ids, each once: {}. Received: {}. Keep one option per expected action, with your own label and detail.",
+                expected.join(", "), received.join(", "))
+        }),
         CoreError::IndirectRequiredReport { node, entry } => json!({
             "code":code,"field":format!("plan.tasks[{node}].required_reports[{entry}].from_node"),
             "hint":"The referenced node must appear in this task's direct dependencies. Add it there or reference a report from a direct dependency."
@@ -833,6 +852,32 @@ mod tests {
             if code != "active_plan_not_expected" {
                 assert_eq!(body["next"], SILENT_RETRY, "{code}");
             }
+        }
+    }
+
+    #[test]
+    fn recovery_question_action_mismatch_names_field_and_expected_ids() {
+        let detail = core_detail(&CoreError::RecoveryQuestionActions {
+            problem: "duplicate_action",
+            expected: vec!["retry".into(), "ask_owner".into()],
+            received: vec!["ask_owner".into(), "ask_owner".into()],
+        })
+        .unwrap();
+        let body = &detail["structuredContent"];
+        assert_eq!(body["field"], "question.options[].action");
+        assert_eq!(body["expected_actions"], json!(["retry", "ask_owner"]));
+        assert_eq!(body["received_actions"], json!(["ask_owner", "ask_owner"]));
+        assert!(body["hint"].as_str().unwrap().contains("retry, ask_owner"));
+        let generic = hint("definitely_not_a_code");
+        for code in [
+            "technical_recovery_question_text",
+            "technical_recovery_question_option_text",
+            "technical_recovery_question_duplicate_labels",
+            "technical_recovery_question_recommended",
+        ] {
+            let r = reply(code);
+            assert_ne!(r["structuredContent"]["hint"], generic, "{code}");
+            assert!(r["structuredContent"]["field"].is_string(), "{code}");
         }
     }
 

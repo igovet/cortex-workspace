@@ -64,6 +64,12 @@ pub enum CoreError {
         proposed: usize,
         maximum: usize,
     },
+    #[error("technical_recovery_question_actions")]
+    RecoveryQuestionActions {
+        problem: &'static str,
+        expected: Vec<String>,
+        received: Vec<String>,
+    },
     #[error("native_turn_outcome_unknown")]
     PromptOutcomeUnknown(PromptFailure),
     #[error("external_stop_pending")]
@@ -98,6 +104,7 @@ impl CoreError {
             Self::IndirectRequiredReport { .. } => "invalid_required_reports",
             Self::PlanContextLimit { .. } => "invalid_plan_context",
             Self::PlanOutcomeLimit { .. } => "plan_outcome_limit",
+            Self::RecoveryQuestionActions { .. } => "technical_recovery_question_actions",
             Self::SynthesisCheckNames { code, .. } => code,
             Self::PromptOutcomeUnknown(_) => "native_turn_outcome_unknown",
             Self::ExternalStopPending { .. } => "external_stop_pending",

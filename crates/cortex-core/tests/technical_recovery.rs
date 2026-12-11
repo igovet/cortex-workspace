@@ -170,16 +170,31 @@ fn path_limit_waits_for_a_channel_bound_coordinator_decision_after_restart() {
                 ).unwrap_err().code(),
                 "technical_recovery_question_required",
             );
+            let expected = automatic::consultation_question_actions(db, "t", &request)?;
+            let options = |actions: Vec<&str>| {
+                actions
+                    .into_iter()
+                    .map(|action| json!({"action":action,"label":format!("Choose {action}")}))
+                    .collect::<Vec<_>>()
+            };
+            let question = |options| json!({"decision":"ask_owner","reason":"Path observation remains blocked.",
+                "question":{"text":"May I change the checkout setup?",
+                "description":"The path inventory exceeds the observation limit.","options":options}});
+            // A refused call rolls back, as it does in the service's own transaction.
+            db.execute_batch("SAVEPOINT refused")?;
+            let unsupported = channels::record_technical_recovery_tx(
+                db, &identity, &channel.channel_id,
+                &question(options(vec!["retry", "not_an_action"])),
+            ).unwrap_err();
+            assert!(matches!(unsupported, cortex_core::CoreError::RecoveryQuestionActions {
+                problem: "unsupported_action", .. }));
+            db.execute_batch("ROLLBACK TO refused; RELEASE refused")?;
+            // The same action ids in reverse order are accepted and stored in the required order.
             channels::record_technical_recovery_tx(
                 db,
                 &identity,
                 &channel.channel_id,
-                &json!({"decision":"ask_owner","reason":"Path observation remains blocked.",
-                    "question":{"text":"May I change the checkout setup?",
-                    "description":"The path inventory exceeds the observation limit.",
-                    "options":automatic::consultation_question_actions(db, "t", &request)?
-                        .into_iter().map(|action| json!({"action":action,"label":format!("Choose {action}")}))
-                        .collect::<Vec<_>>()}}),
+                &question(options(expected.iter().rev().copied().collect())),
             )?;
             channels::revoke_tx(db, &channel.channel_id)?;
             db.execute(
@@ -196,6 +211,11 @@ fn path_limit_waits_for_a_channel_bound_coordinator_decision_after_restart() {
             assert_eq!(count, 1);
             let text: String = db.query_row("SELECT text FROM pending_questions WHERE status='open'", [], |row| row.get(0))?;
             assert_eq!(text, "May I change the checkout setup?");
+            let stored: String = db.query_row("SELECT options_json FROM pending_questions WHERE status='open'", [], |row| row.get(0))?;
+            let labels: Vec<String> = serde_json::from_str::<Vec<serde_json::Value>>(&stored)?
+                .iter().map(|o| o["label"].as_str().unwrap().to_owned()).collect();
+            let wanted: Vec<String> = expected.iter().map(|a| format!("Choose {a}")).collect();
+            assert_eq!(labels, wanted);
             Ok(())
         })
         .unwrap();
