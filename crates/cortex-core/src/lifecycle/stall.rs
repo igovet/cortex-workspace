@@ -80,6 +80,7 @@ pub fn detect_tx(
 /// One pass for a task without a live driver: the dependency decision that ended
 /// without progress, then the general stall.
 pub fn sweep_tx(db: &Transaction<'_>, task: &str, now: i64, threshold: i64) -> CoreResult<bool> {
+    super::stale_questions::withdraw_stale_tx(db, task)?;
     let dependency = super::waits::dependency::no_progress_tx(db, task)?;
     Ok(detect_tx(db, task, now, threshold)? || dependency)
 }

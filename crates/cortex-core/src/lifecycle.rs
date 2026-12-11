@@ -40,6 +40,7 @@ pub mod skill_proposals;
 pub mod sprint_impact;
 pub mod sprint_planning;
 pub mod steering;
+pub mod stale_questions;
 pub mod stall;
 pub mod stop_notice;
 pub mod waits;
@@ -147,6 +148,11 @@ pub fn event_tx(db: &Connection, task: &str, kind: &str, mut payload: Value) -> 
     for marker in obstacles::progress_for(db, kind, &payload)? {
         db.execute("INSERT INTO runtime_events(task_id,type,actor,payload_json,created_at) VALUES (?,'TASK_PROGRESS','runtime',?,?)",
             (task,serde_json::to_string(&marker)?,crate::now()))?;
+    }
+    // A runtime question about a superseded plan revision, a node that left the plan or a
+    // condition that cleared is withdrawn as soon as the plan or the progress changes.
+    if kind == "PLAN_ACCEPTED" || kind == "TASK_PROGRESS" {
+        stale_questions::withdraw_stale_tx(db, task)?;
     }
     // An owner change of a sprint member may require re-checking its sprint.
     sprint_impact::note_tx(db, task, kind, id, &payload)?;

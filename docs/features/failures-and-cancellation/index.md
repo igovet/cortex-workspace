@@ -277,7 +277,15 @@ Replacement requires evidence that superseded work has settled. The Rust recover
   the owner's uncertified close). The task keeps its state, independent nodes run on and
   the node keeps waiting on its growing delay. No second question opens while one is
   open; after an answer, a further loss asks again. The answer is recorded as
-  `INFRASTRUCTURE_QUESTION_ANSWERED`. This is the only owner question the runtime words
+  `INFRASTRUCTURE_QUESTION_ANSWERED`. An unanswered runtime question (any `runtime:infra:`
+  key, including the stall and dependency-no-progress questions) never outlives what it
+  reports: the runtime marks it superseded (the owner sees the quiet withdrawn line) and
+  records `RUNTIME_QUESTION_WITHDRAWN` with the reason `plan_superseded` (a later plan
+  revision was accepted), `node_not_in_plan` or `condition_cleared` (its node completed,
+  or the task made progress after a task-wide stall question). The check runs on
+  `PLAN_ACCEPTED`, on every `TASK_PROGRESS`, in the stall sweep and once per store at
+  service start, so a question left stale by an earlier run disappears on the next
+  start. This is the only owner question the runtime words
   itself (the guard `owner_question_requires_model_author` exempts exactly the payloads
   that carry `runtime_infra`). A model that lost the same node lineage twice
   is routed away from on the next dispatch (another model when one is usable,

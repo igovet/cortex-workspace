@@ -262,3 +262,106 @@ fn a_stop_records_the_held_engine_session_and_the_retry_reports_it_saved() {
     let retried = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
     assert_eq!(retried["observed_session"], "absent");
 }
+
+fn node(db: &Transaction<'_>, revision: i64, id: &str, status: &str) {
+    db.execute(
+        "INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+         VALUES ('t',?,?,'worker-backend-dev','work','[]','[\".\"]','execution',?)",
+        (revision, id, status),
+    )
+    .unwrap();
+}
+fn ask(s: &Store, node_id: &str, class: &str) -> String {
+    s.write(|db| {
+        assert!(ask_owner_stall_tx(db, "t", node_id, class)?);
+        Ok(())
+    })
+    .unwrap();
+    open_questions(s).pop().unwrap().0
+}
+fn status(s: &Store, id: &str) -> String {
+    s.read(|db| Ok(db.query_row("SELECT status FROM pending_questions WHERE id=?", [id], |r| r.get(0))?))
+        .unwrap()
+}
+
+/// A runtime question about a plan revision that a later plan superseded is withdrawn
+/// by the plan acceptance itself, with a recorded reason.
+#[test]
+fn a_superseded_revision_withdraws_its_runtime_question() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        node(db, 1, "settings_client_contract", "pending");
+        Ok(())
+    })
+    .unwrap();
+    let id = ask(&s, "settings_client_contract", "dependency_no_progress");
+    assert_eq!(status(&s, &id), "open");
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET revision=2", [])?;
+        node(db, 2, "other", "pending");
+        event_tx(db, "t", "PLAN_ACCEPTED", json!({"revision":2}))?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(status(&s, &id), "superseded");
+    let e = events(&s, "RUNTIME_QUESTION_WITHDRAWN");
+    assert_eq!((e[0]["question_id"].as_str(), e[0]["reason"].as_str()), (Some(id.as_str()), Some("plan_superseded")));
+}
+
+/// In the same revision the question stays while its node is unfinished and goes when the
+/// node completes; a task-wide stall question goes when the task makes progress.
+#[test]
+fn a_cleared_condition_withdraws_its_runtime_question() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        node(db, 1, "a", "pending");
+        Ok(())
+    })
+    .unwrap();
+    let node_q = ask(&s, "a", "dependency_no_progress");
+    s.write(|db| {
+        event_tx(db, "t", "TASK_PROGRESS", json!({}))?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(status(&s, &node_q), "open", "progress elsewhere does not clear a node's question");
+    s.write(|db| {
+        db.execute("UPDATE runtime_nodes SET status='completed' WHERE node_id='a'", [])?;
+        event_tx(db, "t", "TASK_PROGRESS", json!({}))?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(status(&s, &node_q), "superseded");
+    let task_q = ask(&s, "", "stall");
+    s.write(|db| {
+        event_tx(db, "t", "TASK_PROGRESS", json!({}))?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(status(&s, &task_q), "superseded");
+}
+
+/// A store that already holds a stale question (an earlier run) is repaired by the
+/// startup pass; a current question is kept.
+#[test]
+fn the_startup_pass_withdraws_questions_left_stale_in_a_store() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        node(db, 1, "gone", "pending");
+        Ok(())
+    })
+    .unwrap();
+    let stale = ask(&s, "gone", "dependency_no_progress");
+    s.write(|db| {
+        db.execute("UPDATE runtime_tasks SET revision=3", [])?;
+        node(db, 3, "live", "pending");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(status(&s, &stale), "open", "no hook fired: the store is stale");
+    let current = ask(&s, "live", "dependency_no_progress");
+    let n = s.write(|db| cortex_core::lifecycle::stale_questions::withdraw_stale_all_tx(db)).unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(status(&s, &stale), "superseded");
+    assert_eq!(status(&s, &current), "open");
+}

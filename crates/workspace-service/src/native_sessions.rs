@@ -536,7 +536,10 @@ impl NativeHost {
         if !shared {
             executor
                 .write(|db| {
-                    cortex_core::permission_decisions::withdraw_all_open_tx(db, "service_restarted")
+                    cortex_core::permission_decisions::withdraw_all_open_tx(db, "service_restarted")?;
+                    // A runtime question about a superseded revision or a cleared condition left
+                    // open by an earlier run is withdrawn too.
+                    cortex_core::lifecycle::stale_questions::withdraw_stale_all_tx(db)
                 })?
                 .blocking_recv()
                 .map_err(|_| CoreError::Refused("session_host_closed"))??;
