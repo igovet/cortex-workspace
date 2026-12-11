@@ -673,6 +673,26 @@ pub(super) fn outstanding(
     {
         return Ok(Some(found));
     }
+    // A missing capability needs an observed failure of this attempt; without one the
+    // worker keeps its session and continues (bounded, `capability_claim`).
+    if stage == "execution" && !assignment.is_empty() {
+        let refused = tool_refused(&c.channel_id);
+        if store.read(|db| {
+            lifecycle::capability_claim::refuse_tx(
+                db,
+                &i.task,
+                &i.attempt,
+                assignment,
+                args,
+                refused,
+            )
+        })? {
+            return Ok(Some((
+                lifecycle::capability_claim::UNOBSERVED_CODE,
+                Vec::new(),
+            )));
+        }
+    }
     if stage == "review" {
         let (unread, _) = predecessor_reading(store, c, i, args)?;
         if !unread.is_empty() {
@@ -787,6 +807,27 @@ static REFUSAL_DETAILS: std::sync::Mutex<
     std::collections::BTreeMap<String, (&'static str, Vec<String>)>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 const REFUSAL_ITEM_LIMIT: usize = 32;
+/// Channels on which a tool call other than `result_submit` was refused or failed
+/// in this service process: an observed failure for `capability_claim`.
+static TOOL_REFUSALS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+/// Bound on [`TOOL_REFUSALS`]; beyond it the oldest knowledge is dropped (the store's
+/// own observations still apply).
+const TOOL_REFUSAL_CHANNELS: usize = 4096;
+/// Note that a tool call on `channel` was refused or failed.
+pub(crate) fn note_tool_refusal(channel: &str) {
+    if let Ok(mut set) = TOOL_REFUSALS.lock() {
+        if set.len() >= TOOL_REFUSAL_CHANNELS && !set.contains(channel) {
+            set.clear();
+        }
+        set.insert(channel.to_owned());
+    }
+}
+fn tool_refused(channel: &str) -> bool {
+    TOOL_REFUSALS
+        .lock()
+        .is_ok_and(|set| set.contains(channel))
+}
 fn check_text(text: &str, limit: usize) -> String {
     text.chars()
         .take(limit)
@@ -2088,6 +2129,7 @@ pub(super) fn correctable(code: &str) -> bool {
             | "review_private_handoff_check_invalid"
             | "assignment_blocker_required"
             | "tool_blocker_evidence_required"
+            | "capability_blocker_unobserved"
             | "objective_partial_blocker_required"
             | "review_goal_coverage_required"
     )
@@ -2215,6 +2257,7 @@ pub(super) fn submission_refusal(
         "review_private_handoff_check_invalid" => "Use check_id only once, for the matching private_handoff_review ID in the review packet. Use its ID as item and tool_unavailable as blocker. Report every unread file separately.",
         "assignment_blocker_required" => "A failed assignment needs blocker: the dead end (kind and concrete detail) you cannot clear within your role and permissions. If you can still finish the work, finish it and submit the completed result instead.",
         "tool_blocker_evidence_required" => "For tool_unavailable, name the exact tool, operation or host capability in blocker.capability. In blocker.detail, describe how you observed its absence or the refusal it returned, and why you cannot proceed with the tools you have. If the remaining work is still possible, continue in this session.",
+        "capability_blocker_unobserved" => "Nothing ended this assignment: the runtime observed no failed tool call, refusal, denied permission, failed command or resource wait in this attempt, your tools are available and the session continues. Continue the assignment now and submit the completed result. If a tool really failed, call it again and, if it fails again, submit failed with that exact call and the error it returned in blocker.detail.",
         "objective_partial_blocker_required" => "objective_status partial (with the undone parts in remaining) is accepted only at a dead end, as assignment_outcome failed with its blocker. Finish the remaining parts listed in missing in this session and submit objective_status complete; only a part you genuinely cannot do goes back as a failed assignment.",
         "review_goal_coverage_required" => "An approval answers, in goal_coverage, every outcome of the review packet goal (listed in missing) exactly once: delivered true only when the reviewed work delivers it as the goal states it. Approving a stage that leaves an outcome undelivered is fine: report it as delivered false.",
         "invalid_replacement_proposal" => "A replacement proposal must name one criterion, a distinct verified exit-0 receipt on the current checkout, and a concrete reason. The runtime keeps the original failed evidence; correct the proposal or submit assignment_outcome failed with a blocker. Only the independent reviewer can decide equivalence.",
@@ -2261,6 +2304,7 @@ pub(super) fn submission_refusal(
         | "sprint_review_findings_required" => Some("findings"),
         "assignment_blocker_required" => Some("blocker"),
         "tool_blocker_evidence_required" => Some("blocker.capability"),
+        "capability_blocker_unobserved" => Some("blocker"),
         "objective_partial_blocker_required" => Some("objective_status"),
         "review_goal_coverage_required" => Some("goal_coverage"),
         "invalid_replacement_decision"
@@ -2707,6 +2751,9 @@ fn relieve(
             | "review_findings_reference"
             | "sprint_review_findings_required"
             | "tool_blocker_evidence_required"
+            // Bounded by its own count (`capability_claim::REFUSAL_LIMIT`): at the
+            // limit the claim is recorded unchanged, never rewritten.
+            | "capability_blocker_unobserved"
     ) {
         return Ok(None);
     }
@@ -4218,6 +4265,47 @@ mod refusal_limit_tests {
         );
         args["blocker"] = json!({"kind":"tool_unavailable","capability":"project test runner",
             "detail":"The command returned executable not found. The scoped tools cannot install it."});
+        // A named capability still needs an observed failure of this attempt.
+        let unobserved = lifecycle::capability_claim::UNOBSERVED_CODE;
+        assert_eq!(
+            validate_result(&store, &c, &i, &args, &evidence)
+                .unwrap_err()
+                .code(),
+            unobserved
+        );
+        // A refused tool call on this channel is that observation.
+        note_tool_refusal(&c.channel_id);
+        assert!(validate_result(&store, &c, &i, &args, &evidence).is_ok());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Owner store 2026-12-11: a worker failed with `tool_unavailable` "Execution
+    /// capacity" although nothing had failed. The refusal keeps the session and tells
+    /// it its tools are available; after two such refusals the claim is recorded as is.
+    #[test]
+    fn an_evidence_free_capability_blocker_is_refused_twice_then_recorded() {
+        let (root, store, c, i) = fixture("execution");
+        let code = lifecycle::capability_claim::UNOBSERVED_CODE;
+        let evidence = EvidenceSnapshot::default();
+        let args = json!({"report":"# Work\n\nThe source is read.","summary":"Work remains.",
+            "assignment_outcome":"failed","objective_status":"partial",
+            "remaining":["Implement and verify the change"],"checks":[],
+            "blocker":{"kind":"tool_unavailable","capability":"Execution capacity",
+                "detail":"This execution ended before implementation and verification could be completed; no technical access refusal was observed."}});
+        for _ in 0..lifecycle::capability_claim::REFUSAL_LIMIT {
+            let error = validate_result(&store, &c, &i, &args, &evidence).unwrap_err();
+            assert_eq!(error.code(), code);
+            assert!(correctable(code));
+            assert!(relieve(&store, &c, &i, &args, code).unwrap().is_none());
+            record_refusal(&store, &c, &i, code, None, &[]).unwrap();
+        }
+        let reply = refusal_reply_with(code, None);
+        let message = reply["structuredContent"]["message"].as_str().unwrap();
+        assert_eq!(reply["structuredContent"]["recorded"], false);
+        assert_eq!(reply["structuredContent"]["field"], "blocker");
+        assert!(message.contains("Nothing ended this assignment"), "{message}");
+        assert!(message.contains("your tools are available"), "{message}");
         assert!(validate_result(&store, &c, &i, &args, &evidence).is_ok());
         drop(store);
         std::fs::remove_dir_all(root).unwrap();

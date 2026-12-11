@@ -9580,6 +9580,24 @@ async fn failed_writer_terminal_reply_is_observed() -> bool {
             )
             .await
             .unwrap();
+        // The attempt observed the missing tool (a command diagnostic of its channel),
+        // so its capability blocker is accepted at once (`capability_claim`).
+        p.store()
+            .write(|db| {
+                let channel: String = db.query_row(
+                    "SELECT channel_id FROM trusted_channels WHERE task_id=? AND assignment_id=?",
+                    (task, &assignment),
+                    |r| r.get(0),
+                )?;
+                cortex_core::lifecycle::event_tx(
+                    db,
+                    task,
+                    "NATIVE_COMMAND_DIAGNOSTIC",
+                    json!({"channel_id":channel,"class":"command_not_found","phase":"command_call"}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
         let result = with_sections(
             json!({"assignment_outcome":"failed","objective_status":"partial",
             "blocker":{"kind":"tool_unavailable","capability":"fixture writer","detail":"The fixture writer is missing from the command path."},

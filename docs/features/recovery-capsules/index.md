@@ -44,8 +44,11 @@ bounded by construction and never stops a task for size:
   recovery event can record that the outcome remains unknown. The journal
   preserves that disposition, and an outcome must come from its retained
   evidence.
-- Only a worker capsule carries `capacity` (its task's capacity reservations);
-  a coordinator capsule omits the section, which no coordinator decision uses.
+- No capsule carries capacity reservations or other scheduling bookkeeping. A
+  worker capsule's `attempts` keeps only its own attempt's identity (attempt,
+  assignment, role) and a count of the others; channel, engine session, owner
+  epoch and provisioning step stay in the store. A worker that read reserved
+  capacity rows took them for exhausted capacity and gave up.
 - The full capsule is sent once per context generation (session open, session
   replacement, observed compaction). Later prompts in the same generation whose
   engine confirmed the full capsule carry a one-line reference with the task

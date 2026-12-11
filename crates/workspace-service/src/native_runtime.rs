@@ -2680,6 +2680,20 @@ impl Runtime {
                 node[field]=json!(list);
                 node["lost_routes"]=json!(lost);
             }
+            // A model whose attempt in this task failed with a capability blocker the
+            // runtime never observed (`capability_claim`) is routed away from for the
+            // next execution attempt when another eligible route exists, preferably on
+            // another engine. A replanned node may carry a new name, so the whole task
+            // since its last reopening counts.
+            if !reviewing{
+                let unobserved=cortex_core::lifecycle::capability_claim::unobserved_routes_tx(db,&t)?;
+                if !unobserved.is_empty(){
+                    let mut list=node["avoid_routes"].as_array().cloned().unwrap_or_default();
+                    list.extend(unobserved.iter().cloned());
+                    node["avoid_routes"]=json!(list);
+                    node["unobserved_blocker_routes"]=json!(unobserved);
+                }
+            }
             // What a restart left with an unknown outcome is re-verified by the fresh attempt.
             let reverify:Option<String>=db.query_row("SELECT json_extract(payload_json,'$.reverify') FROM runtime_events
                 WHERE task_id=? AND type='ASSIGNMENT_RETRIED' AND json_extract(payload_json,'$.node')=? AND json_extract(payload_json,'$.revision')=?

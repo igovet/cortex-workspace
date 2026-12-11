@@ -832,8 +832,8 @@ fn per_call_chatter_never_fills_retained_decisions_and_coordinators_get_no_capac
     );
     let own = s.read(|db| snapshot_for(db, "t", Some("a0"))).unwrap();
     assert!(
-        own["capacity"].is_array(),
-        "a worker capsule keeps its capacity"
+        own.get("capacity").is_none(),
+        "a worker capsule carries no capacity reservations either"
     );
 }
 
@@ -1219,4 +1219,27 @@ fn owed_plan_input_refusals_are_bounded_and_then_waived() {
     assert_eq!(events, 1);
     // The counter restarts after the waiver.
     assert!(!s.write(|db| waive_exhausted_owed_plan_inputs(db, "t")).unwrap());
+}
+
+/// Owner store 2026-12-11: a worker capsule listed raw capacity reservations
+/// (`"kind":"worker","state":"reserved"`) and its own provisioning record, and the
+/// worker gave up on "Execution capacity". A worker capsule keeps only its own
+/// attempt's identity.
+#[test]
+fn a_worker_capsule_carries_no_scheduling_bookkeeping() {
+    let mut context = json!({
+        "attempts":[
+            {"attempt":"xa_own","assignment":"a0","role":"worker-general","channel":"ch_1",
+             "engine_session":"s","owner_epoch":1,"status":"ready","step":"ready"},
+            {"attempt":"xa_other","assignment":"a1","role":"worker-general","channel":"ch_2",
+             "engine_session":"s2","owner_epoch":1,"status":"ready","step":"ready"}
+        ]
+    });
+    trim_for_worker(&mut context, "a0");
+    assert_eq!(
+        context["attempts"],
+        json!([{"attempt":"xa_own","assignment":"a0","role":"worker-general"},
+            {"other_attempts":1,"note":"current_nodes carries each node's assignment and status"}])
+    );
+    assert!(context.get("capacity").is_none());
 }
