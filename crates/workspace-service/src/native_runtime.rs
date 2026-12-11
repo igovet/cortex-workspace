@@ -62,6 +62,11 @@ struct SteeringSnapshot {
 /// Deadline for a live steering reply, not for its supervised cleanup.
 const ACTIVE_STEERING_TURN_BOUND: std::time::Duration = std::time::Duration::from_secs(600);
 const OWNER_DECISION_TURN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+/// Whole-turn budget of a dependency decision coordinator. The route's own deadline
+/// (30 s) bounds single engine protocol requests; a decision turn reads the worker's
+/// checkpoint and reports first, and a 30 s cut ended every real turn without a
+/// decision (owner store 2026-12-11: two turns cut at 30 s, then a stall question).
+const DEPENDENCY_DECISION_TURN_BOUND: std::time::Duration = std::time::Duration::from_secs(600);
 /// Pauses before each retry of a runtime transition that failed in the store.
 const STORAGE_RETRY_PAUSES: [std::time::Duration; 3] = [
     std::time::Duration::from_secs(1),
@@ -331,6 +336,22 @@ fn an_engine_ended_by_the_service_stop_is_a_runtime_restart() {
     assert!(cortex_core::scheduler::retry::infrastructure_class(
         "runtime_restart"
     ));
+}
+
+/// Owner store 2026-12-11: both dependency decision turns ended at 30 s, the route's
+/// protocol deadline, while the coordinator was still reading the worker's reports.
+#[cfg(test)]
+#[test]
+fn a_dependency_decision_turn_outlasts_the_route_protocol_deadline() {
+    struct Plain;
+    impl NativeRoutes for Plain {
+        fn route(&self, _: &Path, _: &str) -> CoreResult<crate::native_sessions::SessionRoute> {
+            Err(CoreError::Refused("unused"))
+        }
+    }
+    let budget = Plain.dependency_decision_timeout(Path::new("/"));
+    assert_eq!(budget, DEPENDENCY_DECISION_TURN_BOUND);
+    assert!(budget >= Duration::from_secs(300), "{budget:?}");
 }
 
 #[cfg(test)]

@@ -277,7 +277,11 @@ Replacement requires evidence that superseded work has settled. The Rust recover
   the owner's uncertified close). The task keeps its state, independent nodes run on and
   the node keeps waiting on its growing delay. No second question opens while one is
   open; after an answer, a further loss asks again. The answer is recorded as
-  `INFRASTRUCTURE_QUESTION_ANSWERED`. An unanswered runtime question (any `runtime:infra:`
+  `INFRASTRUCTURE_QUESTION_ANSWERED`. While such a question is open in the store, the
+  Workspace decision projection shows it `pending` with `decisions.answer` allowed, in
+  whatever non-terminal state the task kept (`EXECUTING` included); only a paused task
+  shows it without operations until Resume. The answer resolves the question by its own
+  id, so a later question of the task does not make it unanswerable. An unanswered runtime question (any `runtime:infra:`
   key, including the stall and dependency-no-progress questions) never outlives what it
   reports: the runtime marks it superseded (the owner sees the quiet withdrawn line) and
   records `RUNTIME_QUESTION_WITHDRAWN` with the reason `plan_superseded` (a later plan

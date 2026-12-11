@@ -1461,8 +1461,12 @@ pub fn answer_selected_tx(
             "assignment_ref":w["assignment_ref"],"answer_source":source}),
         )?;
     } else {
-        let saved:Option<String>=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=? AND type='USER_QUESTION_REQUESTED' ORDER BY id DESC LIMIT 1",
-            [task],|r|r.get(0)).optional()?;
+        // The opening of this exact question: a later question of the task (another
+        // runtime or coordinator question) must not make this one unanswerable.
+        let saved:Option<String>=db.query_row("SELECT payload_json FROM runtime_events WHERE task_id=?1 AND type='USER_QUESTION_REQUESTED'
+            AND (json_extract(payload_json,'$.question_id')=?2 OR EXISTS(SELECT 1 FROM json_each(json_extract(payload_json,'$.questions'))
+                WHERE json_extract(value,'$.question_id')=?2)) ORDER BY id DESC LIMIT 1",
+            (task,question),|r|r.get(0)).optional()?;
         let saved: Value =
             serde_json::from_str(&saved.ok_or(CoreError::Refused("runtime_question_missing"))?)?;
         let members = if saved["questions"].is_array() {

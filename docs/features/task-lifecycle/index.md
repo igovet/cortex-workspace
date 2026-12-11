@@ -1250,15 +1250,26 @@ owner (the continuation, the question, the owner) already names who acts next.
 The runtime never repeats an identical turn forever and never waits without someone who
 acts next.
 
-- **Empty dependency decisions.** A parked dependency wait whose coordinator ended two
-  turns (the first and its one repair) on the same decision snapshot without deciding gets
-  no third turn, however long it has been. The runtime records `DEPENDENCY_NO_PROGRESS`
-  once for that snapshot and opens its own owner question with fixed options: Retry now
-  (allow the step to try again), Replan the step, Pause the task and Close as is. Retry
-  now and Replan are new input and allow a fresh decision (Replan also hands the work to
-  the coordinator through the ordinary technical stop `owner_requested_replan` and records
-  `OWNER_REPLAN_REQUESTED`). Pausing and resuming the task never restarts the same loop:
-  the resume asks at once when the decision had already ended without progress.
+- **Empty dependency decisions.** Each dependency decision turn has a 10-minute budget of
+  its own; the route's 30-second deadline bounds only single engine protocol requests, not
+  the turn. A parked dependency wait whose coordinator ended two turns (the first and its
+  one repair) on the same decision snapshot without deciding gets no third turn, however
+  long it has been. The runtime records `DEPENDENCY_NO_PROGRESS` once for that snapshot
+  and, while no independent worker is still running, returns the task to its coordinator
+  for a replan: `RETURNED_TO_COORDINATOR` with reason `dependency_no_progress` names the
+  parked node in `handoff` and carries the wait, snapshot and the worker's checkpoint
+  (blocker, needed result, completed work) in `dependency`. The revision's waits and nodes
+  are cancelled as for any return, and the planning coordinator adds the step the
+  checkpoint needs, for example a repair outside the parked worker's scope, keeping
+  retained independent results. The owner is asked only as a last resort: when the runtime
+  already replanned a dependency dead end of the same node since the owner's last answer
+  or message, or the coordinator return budget is spent. That question has fixed options:
+  Retry now (allow the step to try again), Replan the step, Pause the task and Close as is.
+  Retry now and Replan are new input and allow a fresh decision (Replan also hands the work
+  to the coordinator through the ordinary technical stop `owner_requested_replan` and
+  records `OWNER_REPLAN_REQUESTED`). Pausing and resuming the task never restarts the same
+  loop: the resume replans or asks at once when the decision had already ended without
+  progress.
 - **Stall watchdog.** A task in `PLANNING`, `EXECUTING` or `RECOVERING` whose process holds
   no driver, that records nothing for 10 minutes (`CORTEX_STALL_SECS` overrides), shows no
   open question and has no recorded wait records `STALL_DETECTED` and opens the same

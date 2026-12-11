@@ -1327,6 +1327,19 @@ pub fn return_to_coordinator_tx(
     task: &str,
     reason: &str,
 ) -> CoreResult<bool> {
+    return_to_coordinator_for_tx(db, task, reason, None, Value::Null)
+}
+
+/// [`return_to_coordinator_tx`] for one named execution node: the handoff describes
+/// that node (not the newest failed one) and `extra` fields join the recorded
+/// `RETURNED_TO_COORDINATOR` payload, so the replanning coordinator sees why.
+pub fn return_to_coordinator_for_tx(
+    db: &Transaction<'_>,
+    task: &str,
+    reason: &str,
+    node: Option<&str>,
+    extra: Value,
+) -> CoreResult<bool> {
     let (state, revision) = task_tx(db, task)?;
     if state.terminal() || state == TaskState::Paused {
         return refuse("task_not_resumable");
@@ -1360,10 +1373,10 @@ pub fn return_to_coordinator_tx(
         .query_row(
             "SELECT role,objective,assignment_ref,result_json,status
              FROM runtime_nodes
-             WHERE task_id=? AND revision=? AND stage='execution'
+             WHERE task_id=? AND revision=? AND stage='execution' AND (?3 IS NULL OR node_id=?3)
              ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'cancelled' THEN 1 ELSE 2 END,
                       rowid DESC LIMIT 1",
-            (task, revision),
+            rusqlite::params![task, revision, node],
             |r| {
                 let role: String = r.get(0)?;
                 let objective: String = r.get(1)?;
@@ -1391,6 +1404,14 @@ pub fn return_to_coordinator_tx(
     let mut payload = json!({"reason":reason});
     if let Some(handoff) = handoff {
         payload["handoff"] = handoff;
+    }
+    if let Some(node) = node {
+        payload["handoff"]["node"] = json!(node);
+    }
+    if let Value::Object(extra) = extra {
+        for (key, value) in extra {
+            payload[key] = value;
+        }
     }
     event_tx(db, task, "RETURNED_TO_COORDINATOR", payload)?;
     waits::cancel_tx(db, task, None, "returned_to_coordinator", "cancelled")?;

@@ -51,6 +51,64 @@ mod coordinator_card_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Owner store 2026-12-11: the runtime's stall question was open in the store while
+    /// the task kept EXECUTING, but the card read `superseded` with no operation, so
+    /// nobody could answer the question the task waited for.
+    #[test]
+    fn an_open_runtime_stall_question_is_pending_and_answerable_while_executing() {
+        let root = std::env::temp_dir().join(format!("runtime-stall-card-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let key = crate::ProjectKey::new(&root, crate::StoreChannel::Dev).unwrap();
+        let store = Store::open(key, crate::OpenMode::Initialize).unwrap();
+        let owner = lifecycle::TaskMachine::new(&store).create("t", "g", "o").unwrap();
+        let binding = Binding {
+            task: "t".into(),
+            draft: "d".into(),
+            session: "s".into(),
+            owner: owner.clone(),
+            version: 1,
+            execution_version: 1,
+            goal: "g".into(),
+        };
+        store.write(|db| {
+            db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=10 WHERE task_id='t'", [])?;
+            db.execute(
+                "INSERT INTO runtime_nodes(task_id,revision,node_id,role,objective,dependencies_json,scope_json,stage,status)
+                 VALUES ('t',10,'evidence','worker-frontend-dev','objective','[]','[\"src\"]','execution','pending')",
+                [],
+            )?;
+            assert!(crate::scheduler::retry::ask_owner_stall_tx(db, "t", "evidence", "dependency_no_progress")?);
+            let id: String = db.query_row(
+                "SELECT id FROM pending_questions WHERE task_id='t' AND status='open'", [], |r| r.get(0))?;
+            let card = decisions_tx(db, &binding)?.remove(0);
+            assert_eq!(card["status"], "pending", "the store says open: {card}");
+            assert_eq!(card["allowedOperations"], json!(["decisions.answer"]));
+            assert_eq!(card["askedBy"], "runtime");
+            assert_eq!(card["blocker"], "task_stalled");
+            // A later question of the task does not make this one unanswerable.
+            lifecycle::event_tx(db, "t", "USER_QUESTION_REQUESTED",
+                json!({"question_id":"pq_later","question":"Later?","options":["A"],"coordinator":true}))?;
+            assert!(waits::answer_selected_tx(db, "t", &id, "Retry now (allow it to try again)", "text", Some("s"), Some(0))?);
+            let card = decisions_tx(db, &binding)?.remove(0);
+            assert_eq!(card["status"], "answered");
+            let retried: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='OWNER_RETRY_REQUESTED'", [], |r| r.get(0))?;
+            assert_eq!(retried, 1, "retry_now is executed by the runtime");
+            assert_eq!(domain::task_tx(db, "t")?.0, TaskState::Executing);
+            // A question the runtime withdrew reads as withdrawn, as in the store.
+            assert!(crate::scheduler::retry::ask_owner_stall_tx(db, "t", "evidence", "dependency_no_progress")?);
+            db.execute("UPDATE runtime_nodes SET status='completed' WHERE task_id='t' AND node_id='evidence'", [])?;
+            assert_eq!(lifecycle::stale_questions::withdraw_stale_tx(db, "t")?, 1);
+            let cards = decisions_tx(db, &binding)?;
+            let withdrawn = cards.iter().find(|c| c["status"] != "answered").unwrap();
+            assert_eq!(withdrawn["status"], "superseded");
+            assert_eq!(withdrawn["allowedOperations"], json!([]));
+            Ok(())
+        }).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn deferred_owner_answer_preserves_the_question_and_resumes_planning() {
         let root = std::env::temp_dir().join(format!("deferred-answer-{}", uuid::Uuid::new_v4()));
@@ -1996,7 +2054,15 @@ fn decision_items(db: &Transaction<'_>, b: &Binding, open_only: bool) -> CoreRes
             &&saved["questionIds"].as_array().is_some_and(|ids|ids.contains(&json!(id))));
         let checkout_disposition = dedup.starts_with(crate::workspace::worktrees::assignments::disposition::DEDUP_PREFIX);
         let node_question = dedup.starts_with("obstacle:") || checkout_disposition;
-        let valid=if checkout_disposition {
+        // The runtime's own fixed-option question (a stalled step, a dependency without
+        // progress, a persistent infrastructure failure) leaves the task in its state
+        // while it waits. Its store row is its truth: the runtime withdraws a stale one
+        // (`stale_questions`), so an open one is pending and answerable.
+        let runtime_question = dedup.starts_with(crate::scheduler::retry::INFRASTRUCTURE_QUESTION_PREFIX)
+            && assignment.is_none() && w.is_none() && !state.terminal();
+        let valid=if runtime_question {
+            true
+        } else if checkout_disposition {
             crate::workspace::worktrees::assignments::disposition::question_is_current(db,&b.task,&id)?
         } else if node_question {
             lifecycle::obstacles::node_question_is_current(db,&b.task,&id)?

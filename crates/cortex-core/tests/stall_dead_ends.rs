@@ -1,6 +1,7 @@
 //! Dead ends never loop silently: two coordinator turns that ended without a decision on
-//! one wait snapshot start no third turn and ask the owner; a task with no next action
-//! is found by the stall watchdog; a resume asks instead of restarting the same loop.
+//! one wait snapshot start no third turn and return the task to its coordinator for a
+//! replan; a second such dead end of the same node asks the owner; a task with no next
+//! action is found by the stall watchdog; a resume asks instead of restarting the same loop.
 mod support;
 use cortex_core::{
     channels::{self, Principal},
@@ -62,11 +63,86 @@ fn two_empty_turns(db: &Transaction<'_>, owner: &OwnerEpoch) -> CoreResult<Strin
     Ok(snapshot)
 }
 
+/// The runtime already replanned this node's dependency dead end once (since the
+/// owner's last input): the next one goes to the owner.
+fn replanned_once(db: &Transaction<'_>) -> CoreResult<()> {
+    event_tx(
+        db,
+        "t",
+        "RETURNED_TO_COORDINATOR",
+        json!({"reason":dependency::REPLAN_REASON,"dependency":{"node":"pin_pilot_visuals"}}),
+    )?;
+    Ok(())
+}
+
+/// Owner store 2026-12-11 (task t_977ec5b7…, revision 10): the `evidence` worker parked
+/// on a checkpoint whose needed result was a repair outside its scope, both decision
+/// turns ended without a decision and the runtime asked the owner a stall question.
+/// The runtime now hands the checkpoint to its coordinator as a replan instead.
 #[test]
-fn two_empty_dependency_turns_end_the_loop_and_ask_the_owner() {
+fn two_empty_dependency_turns_replan_the_task_through_its_coordinator() {
     let (_project, store, owner) = setup();
     store
         .write(|db| {
+            node(db, "pin_pilot_visuals")?;
+            let mut wait = json!({"wait_id":"ww_repair","task_id":"t","revision":1,
+                "node_id":"pin_pilot_visuals","kind":"dependency","status":"parked",
+                "checkpoint":{"blocker_evidence":"scenarios.rs:411 expected a 52px phone row but observed 53px; native UI is outside this assignment's authorized changes",
+                    "needed_result":"Repair the 53px phone row in the native UI, then rerun the identical fixture capture"}});
+            lifecycle::waits::change_tx(db, &mut wait)?;
+            let prompt = dependency::prompt(db, "t", dependency::pending(db, "t")?.unwrap())?;
+            let snapshot = prompt["decision_snapshot"].as_str().unwrap().to_owned();
+            for repair in [false, true] {
+                assert!(dependency::pending(db, "t")?.is_some(), "turn (repair={repair}) may start");
+                let channel = channels::issue_tx(
+                    db,
+                    "t",
+                    &owner,
+                    Principal::DependencyHandoff { wait: "ww_repair", snapshot: &snapshot, repair },
+                )?;
+                channels::revoke_tx(db, &channel.channel_id)?;
+                dependency::unresolved_turn(db, "t", "ww_repair", &snapshot, repair)?;
+            }
+            assert!(dependency::pending(db, "t")?.is_none(), "no third identical turn");
+            assert!(dependency::no_progress_tx(db, "t")?, "the runtime acts on the dead end");
+            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Recovering);
+            let open: i64 = db.query_row(
+                "SELECT count(*) FROM pending_questions WHERE task_id='t' AND status='open'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(open, 0, "the owner is not asked while the coordinator can replan");
+            let returned: serde_json::Value = serde_json::from_str(&db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE task_id='t' AND type='RETURNED_TO_COORDINATOR'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+            .unwrap();
+            assert_eq!(returned["reason"], dependency::REPLAN_REASON);
+            assert_eq!(returned["handoff"]["node"], "pin_pilot_visuals");
+            assert_eq!(returned["dependency"]["wait_id"], "ww_repair");
+            assert_eq!(returned["dependency"]["decision_snapshot"], snapshot.as_str());
+            assert!(returned["dependency"]["checkpoint"]["needed_result"]
+                .as_str()
+                .unwrap()
+                .contains("Repair the 53px phone row"));
+            let recorded: i64 = db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE task_id='t' AND type='DEPENDENCY_NO_PROGRESS'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(recorded, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_repeated_dependency_dead_end_after_the_replan_asks_the_owner() {
+    let (_project, store, owner) = setup();
+    store
+        .write(|db| {
+            replanned_once(db)?;
             let snapshot = two_empty_turns(db, &owner)?;
             assert!(dependency::pending(db, "t")?.is_none(), "no third turn, even hours later");
             assert!(dependency::no_progress_tx(db, "t")?, "the owner question opens");
@@ -97,6 +173,7 @@ fn two_empty_dependency_turns_end_the_loop_and_ask_the_owner() {
             .unwrap();
             infrastructure_answer_tx(db, "t", &saved, "retry_now", Some(0))?;
             assert!(dependency::pending(db, "t")?.is_some());
+            assert_eq!(domain::task_tx(db, "t")?.0, cortex_core::TaskState::Executing);
             Ok(())
         })
         .unwrap();
@@ -136,6 +213,7 @@ fn resume_with_an_empty_decision_asks_instead_of_restarting_the_loop() {
     let (_project, store, owner) = setup();
     store
         .write(|db| {
+            replanned_once(db)?;
             two_empty_turns(db, &owner)?;
             domain::owner_pause_tx(db, "t", &owner, "pause-1", false, 0)?;
             let version = domain::pause_version_tx(db, "t")?;
@@ -196,6 +274,7 @@ fn russian_task_gets_english_option_labels_and_old_russian_labels_still_answer()
     store
         .write(|db| {
             event_tx(db, "t", "NATIVE_TASK_SETTINGS", json!({"settings":{"language":"ru"}}))?;
+            replanned_once(db)?;
             two_empty_turns(db, &owner)?;
             assert!(dependency::no_progress_tx(db, "t")?);
             let (text, options): (String, String) = db.query_row(

@@ -12,6 +12,11 @@ pub trait NativeRoutes: Send + Sync {
         OWNER_DECISION_TURN_BOUND
     }
 
+    #[doc(hidden)]
+    fn dependency_decision_timeout(&self, _root: &Path) -> std::time::Duration {
+        DEPENDENCY_DECISION_TURN_BOUND
+    }
+
     fn default_language(&self) -> Option<String> {
         None
     }

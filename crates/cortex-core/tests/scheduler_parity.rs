@@ -2640,11 +2640,18 @@ fn dependency_coordinator_restart_reconciles_exact_attempt_before_repair() {
                         [&next.channel_id],
                     )?;
                     // Two turns ended without a decision on this snapshot: the
-                    // runtime starts no third identical turn and asks the owner.
+                    // runtime starts no third identical turn. Its one replan of this
+                    // node was already used, so it asks the owner.
                     assert!(
                         dependency::pending(db, "t")?.is_none(),
                         "no third identical coordinator turn"
                     );
+                    event_tx(
+                        db,
+                        "t",
+                        "RETURNED_TO_COORDINATOR",
+                        json!({"reason":dependency::REPLAN_REASON,"dependency":{"node":"consumer"}}),
+                    )?;
                     assert!(dependency::no_progress_tx(db, "t")?);
                 }
                 event_tx(db, "t", "USER_STEERING", json!({}))?;

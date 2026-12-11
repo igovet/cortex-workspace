@@ -2301,9 +2301,13 @@ A missing decision keeps the node parked. After an unresolved decision turn,
 the runtime admits one scoped coordinator repair for the same plan, graph and
 owner input. It can reuse a producer or add a step that verifies the missing
 prerequisite. The repair uses the existing checkpoint and dependencies, so
-independent work can continue. After a repair ends without a decision, the
-same task coordinator receives the checkpoint again once the process has settled.
-Retries start one minute apart and back off to thirty minutes. A new owner message or a changed
+independent work can continue. A decision launch that never started its engine
+session is started again once its process has settled. Each decision turn has a
+10-minute budget. After
+two turns on one snapshot end without a decision, the runtime returns the task to
+its coordinator for a replan with the checkpoint (`dependency_no_progress`, see
+[dead ends](../task-lifecycle/index.md#dead-ends-always-reach-the-owner)); the owner
+is asked only when that replan was already used for the node. A new owner message or a changed
 graph lets the runtime reconsider the dependency. Earlier parked checkpoints
 with a recorded unresolved decision are eligible for the same repair.
 A failed producer follows the existing recovery path.

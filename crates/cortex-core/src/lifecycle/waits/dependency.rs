@@ -248,7 +248,7 @@ pub fn pending(db: &Connection, task: &str) -> CoreResult<Option<Value>> {
             let (attempts, clean_startup_failures, settled) =
                 decision_launches(db, task, field(&wait, "wait_id")?, digest)?;
             // The same snapshot already had its turns without a decision: never
-            // another identical turn. `no_progress_tx` escalates to the owner.
+            // another identical turn. `no_progress_tx` replans, then asks the owner.
             if decision_turns(db, task, field(&wait, "wait_id")?, digest)? >= NO_PROGRESS_TURNS {
                 continue;
             }
@@ -355,11 +355,20 @@ pub fn release_runtime_fixed_tx(db: &Transaction<'_>, task: &str) -> CoreResult<
     Ok(released)
 }
 
+/// Reason of the runtime's replan of a dependency checkpoint that its decision
+/// coordinator could not resolve (`RETURNED_TO_COORDINATOR`).
+pub const REPLAN_REASON: &str = "dependency_no_progress";
+
 /// A wait whose coordinator turns ended without a decision, `NO_PROGRESS_TURNS` times
 /// on one snapshot, is never silently retried: the runtime records
-/// `DEPENDENCY_NO_PROGRESS` once per snapshot and asks the owner (fixed options). The
-/// owner's answer or any new input changes the snapshot and allows a fresh decision.
-/// Returns whether a question was opened by this call.
+/// `DEPENDENCY_NO_PROGRESS` once per snapshot and returns the task to its coordinator
+/// for a replan ([`REPLAN_REASON`]): the checkpoint (for example a repair outside the
+/// parked worker's scope) becomes a planning input and the coordinator adds the
+/// repair step. Only when that replan was already used for the same node since the
+/// owner's last input, or the coordinator return budget is spent, does the runtime ask
+/// the owner (fixed options). The owner's answer or any new input changes the
+/// snapshot and allows a fresh decision. Returns whether this call replanned the task
+/// or opened a question.
 pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     let (state, revision) = domain::task_tx(db, task)?;
     if state != TaskState::Executing {
@@ -407,6 +416,19 @@ pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
                     "turns":NO_PROGRESS_TURNS}),
             )?;
         }
+        if !replanned_since_owner_input(db, task, &node)?
+            && domain::return_to_coordinator_for_tx(
+                db,
+                task,
+                REPLAN_REASON,
+                Some(&node),
+                json!({"dependency":{"wait_id":id,"node":node,"revision":revision,
+                    "decision_snapshot":snapshot,"checkpoint":wait["checkpoint"]}}),
+            )?
+        {
+            // The revision's waits and nodes are cancelled: nothing else to decide here.
+            return Ok(true);
+        }
         opened |= crate::scheduler::retry::ask_owner_stall_tx(
             db,
             task,
@@ -415,6 +437,26 @@ pub fn no_progress_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
         )?;
     }
     Ok(opened)
+}
+
+/// Whether the runtime already replanned a dependency checkpoint of this node (by its
+/// base name, across revisions) since the owner's last answer or message: a second
+/// one goes to the owner instead of looping through replans.
+fn replanned_since_owner_input(db: &Connection, task: &str, node: &str) -> CoreResult<bool> {
+    let base = crate::scheduler::retry::node_base(node);
+    let nodes = db
+        .prepare(
+            "SELECT json_extract(payload_json,'$.dependency.node') FROM runtime_events
+             WHERE task_id=?1 AND type='RETURNED_TO_COORDINATOR' AND json_extract(payload_json,'$.reason')=?2
+               AND id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?1
+                 AND type IN ('USER_STEERING','USER_ANSWER_RECEIVED','WORKER_USER_ANSWER_RECEIVED','TASK_REOPENED')),0)",
+        )?
+        .query_map((task, REPLAN_REASON), |r| r.get::<_, Option<String>>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(nodes
+        .iter()
+        .flatten()
+        .any(|n| crate::scheduler::retry::node_base(n) == base))
 }
 
 /// Read the exact snapshot's repair admission and any coordinator with a live

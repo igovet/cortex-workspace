@@ -570,13 +570,18 @@ impl Runtime {
         let is_worker = assignment.is_some();
         let technical_start = matches!(role, SessionRole::TechnicalRecovery { .. })
             .then(|| tokio::time::Instant::now() + route.deadline);
-        let peer_deadline = matches!(
-            role,
-            SessionRole::PeerCoordination { .. }
-                | SessionRole::DependencyHandoff { .. }
-                | SessionRole::SharedConflict { .. }
-        )
-        .then(|| tokio::time::Instant::now() + route.deadline);
+        // A dependency decision gets its own whole-turn budget: the route deadline
+        // bounds one protocol request, not a turn that must read reports first.
+        let peer_deadline = match &role {
+            SessionRole::DependencyHandoff { .. } => Some(
+                tokio::time::Instant::now()
+                    + self.routes.dependency_decision_timeout(&self.host.root),
+            ),
+            SessionRole::PeerCoordination { .. } | SessionRole::SharedConflict { .. } => {
+                Some(tokio::time::Instant::now() + route.deadline)
+            }
+            _ => None,
+        };
         let decision = match &role {
             SessionRole::OwnerDecision { obstacle } => Some((
                 obstacle.clone(),

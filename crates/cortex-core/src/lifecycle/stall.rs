@@ -86,7 +86,7 @@ pub fn sweep_tx(db: &Transaction<'_>, task: &str, now: i64, threshold: i64) -> C
 }
 
 /// After the owner resumed a task: a decision that already ended without progress is
-/// asked about now, never restarted into the same loop.
+/// replanned or asked about now, never restarted into the same loop.
 pub fn on_resume_tx(db: &Transaction<'_>, task: &str) -> CoreResult<bool> {
     super::waits::dependency::no_progress_tx(db, task)
 }
