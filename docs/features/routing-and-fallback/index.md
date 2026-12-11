@@ -1299,6 +1299,14 @@ routes offer one (`unobserved_blocker_routes` on the routed node). A replanned
 node can carry a new id, so the whole task counts. A pin or an owner list with no
 other usable route keeps the route.
 
+A model that lost the same node lineage twice to infrastructure (`lost_routes` on
+the routed node) is avoided the same way. An owner pause (`owner_paused`) and a
+service stop or restart (`runtime_restart`) never count as such a loss, including
+an engine the service stop terminated before the service saw its own stop signal
+(see [service restarts](../failures-and-cancellation/index.md#service-restarts)):
+the retried node keeps its route and its saved session stays the continuation
+candidate.
+
 A reviewer's route avoids the models of the execution nodes it judges (and prefers
 another engine) whenever the usable routes offer one; see
 [orchestration](../orchestration/index.md#coordinator-return-budget) for the recorded

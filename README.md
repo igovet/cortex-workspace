@@ -108,7 +108,7 @@ surface, while model and effort changes remain in the composer and do not send
 the current draft. On narrow screens the composer keeps the same controls in a
 bottom sheet, and result questions retain the selected result version.
 
-In a Workspace task, **Side chat** (or Ctrl+Shift+J) opens a floating window for your own questions about the task. It knows the task (description, state, reports, recent messages, its diff and its files through read-only tools) but never enters the task's conversation, never reaches its coordinator and never changes the task. Drag it by its header, resize it from its corner, collapse it with Esc to a pill or close it; on a phone it is a bottom sheet. It starts on the task's model and effort, and you can pick another for the chat only. Its history is kept per task in the machine's private state. In both the task side chat and questions about a saved result, scrolling up pauses following. Press **Latest** to return to the newest exchange. See [task side chat](docs/features/side-chat/index.md).
+In a Workspace task, **Side chat** (or Ctrl+Shift+J) opens a floating window for your own questions about the task. It knows the task (description, state, reports, recent messages, its diff, its folder's branch facts and its files through read-only tools; a refused tool call never drops the answer) but never enters the task's conversation, never reaches its coordinator and never changes the task. Drag it by its header, resize it from its corner, collapse it with Esc to a pill or close it; on a phone it is a bottom sheet. It starts on the task's model and effort, and you can pick another for the chat only. Its history is kept per task in the machine's private state. In both the task side chat and questions about a saved result, scrolling up pauses following. Press **Latest** to return to the newest exchange. See [task side chat](docs/features/side-chat/index.md).
 
 In Workspace Settings, **Auto configuration** (profile bar, every section) opens a floating chat that belongs to the machine, not to any project: choose minimal spend, balance or quality first, and a model picked automatically for that goal reconfigures which models do what, which coordinate, availability and defaults from your accounts' plans, using only the models you switched on under Orchestration, Models. Write any message to refine it. Every apply shows its exact before and after difference with Undo. See [settings assistant](docs/features/settings-assistant/index.md).
 
@@ -410,7 +410,10 @@ latest-rerun closures, explicit probe retractions and supported invocation
 corrections; unknown or trivial passed claims stay unverified, and an open failed
 check is refused naming the check, its receipt and the gap that keeps it open.
 A missing receipt is reported as an evidence gap. A nonzero exit is reported
-when the retained receipt establishes that exit.
+when the retained receipt establishes that exit. A receipt an earlier attempt left
+(a dependency continuation, a restart checkpoint or a resumed session) is history:
+continuation briefs say so, citing it keeps the check unverified as
+`foreign_attempt` with the rule, and accepting replies list such unverified claims.
 A worker who corrects a test driver can submit the original failures and a
 verified result from the corrected driver for independent review. The reviewer
 decides whether that result demonstrates the specific criterion. The task
@@ -607,6 +610,8 @@ worker result refusals leave running commands available for the worker to use.
 If the live command monitor ends before filing a receipt, a waiting worker can
 still receive the supervisor's recorded result.
 Long-running worker host requests can return a pending reply before launch. The same assignment receives the final receipt after the operation settles.
+A launch whose memory or launch-contention admission timed out settles as a no-launch
+receipt whose reply says that nothing ran and how to retry with a fresh `request_key`.
 An independently updated external status artifact lets an assignment wait for its exact run without polling.
 Review repair keeps its budget through replans. New work after a verified stage
 and an owner decision can earn its own budget through independent review.
@@ -929,14 +934,14 @@ See [Result links](docs/cortex-workspace/local-task-execution.md#result-links).
 A plan whose execution assignments all have read-only authority can start collecting evidence before Workspace inventories the checkout. Workspace records the missing baseline and requires a fresh observation before it dispatches a writer or releases a host command.
 
 Plain project folders support tasks and result acceptance without Git: a folder in no repository is observed by walking it (same hashing, exclusions and bounds as a repository; nothing is ignored), so baseline, review change lists, verification and completion work there, while a repository Git cannot read still stops the task with a stop question naming that cause. Opening plain folders and reading files or snapshots does not require an installed Git executable. Git initialization is explicit and requires Git;
-local Commit, squash merge and task closure need no remote. Local-only repositories omit network controls and push/PR wording; generated commit messages are English independently of conversation language. Task actions open the actual checkout in the detected editor, with a visible reason when unavailable. Worktree settings allow writable external `.cortex/worktrees` folders, retain refused drafts with a persistent reason, and never move existing checkouts. Diagnostics list each failing check and its recovery steps, including in Copy report. Accept binds the reviewed runtime-evidence version while displaying its result number; late progress/transcript updates do not invalidate unchanged work. Refused or unconfirmed acceptance stays beside the result with a **Refresh result** action, even after its toast closes. Refresh result rereads that project's review state and keeps the confirmed sidebar on screen.
+local Commit, squash merge and task closure need no remote. Accepting a result of a task in its own worktree commits exactly the accepted content on the task branch, so Finish squashes real history; an older uncommitted acceptance is committed on Finish confirmation, and a worktree changed since acceptance is refused ([details](docs/cortex-workspace/local-task-execution.md#accepted-results-in-a-separate-worktree)). Local-only repositories omit network controls and push/PR wording; generated commit messages are English independently of conversation language. Task actions open the actual checkout in the detected editor, with a visible reason when unavailable. Worktree settings allow writable external `.cortex/worktrees` folders, retain refused drafts with a persistent reason, and never move existing checkouts. Diagnostics list each failing check and its recovery steps, including in Copy report. Accept binds the reviewed runtime-evidence version while displaying its result number; late progress/transcript updates do not invalidate unchanged work. Refused or unconfirmed acceptance stays beside the result with a **Refresh result** action, even after its toast closes. Refresh result rereads that project's review state and keeps the confirmed sidebar on screen.
 Workspace can rerun a stopped runtime check while the task awaits the owner.
 The rerun uses the recorded command on the same observed checkout. A changed
 checkout requires a fresh result.
 Independent reviewers can check which files from their review packet still need
 reading, including files that changed after the packet was prepared. The
 review submission binds its own fresh evidence.
-When an independent review requests changes and identifies an undelivered outcome deferred beyond the current assignments, the coordinator can ask the owner about that outcome while other repairs run. The decision and completed repair reports return to planning before another full review.
+When an independent review requests changes and identifies an undelivered outcome deferred beyond the current assignments, the coordinator can ask the owner about that outcome while other repairs run. The decision and completed repair reports return to planning before another review. A review after a repair cycle is scoped to the earlier findings and the repair delta; a new finding about code an earlier review already passed at the same bytes becomes a follow-up note for the coordinator unless it is a confirmed correctness or security defect. See [scoped re-review](docs/features/orchestration/index.md#scoped-re-review-after-a-repair-cycle).
 An executing writer can request more paths while a queued review waits for
 that writer to finish. The runtime still checks those paths against active
 review and competing writers before granting the request.
@@ -1568,8 +1573,10 @@ versions. The embedded runtime identity is unchanged; see
 [build ordering and reproducibility](docs/cortex-workspace/platforms.md#debian-build-ordering-and-reproducibility).
 Install with `sudo apt install ./cortex-workspace-dev_*.deb` (or the release package), then launch the
 application: no checkout, settings clone or `service.env` is required. The package arranges service
-startup at login; the desktop starts its own unit in an existing session. Upgrade restarts active user
-units best effort, and removal leaves user data intact. Both channels include qualified Codex/Claude
+startup at login; the desktop starts its own unit in an existing session. Upgrade holds each user unit
+(a runtime mask) while files are replaced, so an open desktop window cannot start it half-installed,
+then starts the units that were running once, after configuration, best effort
+([upgrade quiescing](docs/project/packaging.md#upgrade-quiescing)); removal leaves user data intact. Both channels include qualified Codex/Claude
 adapters, their locked dependencies and checksum-verified Node 24.14.1 under `/usr/lib/<package>/engines`;
 first activation needs neither npm nor an adapter download. Native logins stay in `~/.codex` and
 `~/.claude`, never copied. Models still require account access and network; missing login or failed

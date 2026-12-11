@@ -4,6 +4,8 @@ Technical recovery accepts a decision only from the same task's authenticated co
 
 Workspace retains an ignored installation or build cache in its original checkout only after checking its metadata and the declared outputs of the assignment. A retained checkout remains protected from purge. Recording custody of a cache grants no verification credit. [Retained checkout decisions](docs/features/workspaces-and-integration/index.md#retained-checkout-decisions)
 
+The runtime itself copies an ignored file the assignment declared as its output into the destination only when the destination has no such file or holds a version the runtime wrote there itself; any other destination version is kept beside it, never overwritten. It keeps the copy of a failed or cancelled attempt separately without an owner question; nothing from it is transferred and it stays protected from purge. A completed copy that only waits for a busy destination keeps its transfer required without an owner decision and still transfers under the same scope, custody and destination checks. [Retained checkout decisions](docs/features/workspaces-and-integration/index.md#retained-checkout-decisions)
+
 A scoped coordinator decision can retain a cancelled optional checkout separately. Cortex checks the checkout and saved transfer requirements before recording retention. The checkout remains protected from purge and this decision grants no verification credit. [Retained checkout decisions](docs/features/workspaces-and-integration/index.md#retained-checkout-decisions)
 
 The coordinator may recommend retaining both exact versions of an ignored auxiliary file when scoped transfer is already required. Its scoped recovery tool grants no file permission. Workspace binds the decision to the current plan and checkout, checks both versions before applying the other changes, and protects the retained source from purge. [Retained checkout decisions](docs/features/workspaces-and-integration/index.md#retained-checkout-decisions)
@@ -120,7 +122,11 @@ Routine documentation synchronization does not grant file access or permit a har
 After a review finding, a follow-up packet identifies the prior review and any
 required file whose observed bytes changed since its confirmed read. Previously
 covered bytes can satisfy file coverage when their hashes still match. The
-independence and verification requirements still apply.
+independence and verification requirements still apply. A re-review's new
+finding about files an earlier review covered at the same bytes is a
+non-blocking follow-up note unless the reviewer marks it as a confirmed
+correctness or security defect with evidence; every file in the repair delta
+must still be read, and runtime verification still runs in full.
 
 English access-card labels and wrapped actions do not change permission checks or grant access. The accepted-result number shown on a task is not authority for Automatic finish consent: the service still validates the exact result version and digest. An access recheck never prompts for a sudo password.
 
@@ -180,6 +186,11 @@ and when the copy changed after the question was shown. The decision is
 recorded with a digest of the file list. Removal then uses the ordinary
 journaled path; with the patch option the diff is saved to the task's
 attachments first and a failed save keeps the copy.
+A copy whose only content is the uncommitted project state seeded into it at
+provisioning holds no work of its task. This means no commit and every file
+equal to the provisioning baseline journal. The runtime retires such a copy
+without asking and deletes nothing. Its folder is removed only by the ordinary
+unchanged-copy cleanup after the task is over.
 An independent task can isolate writes during a canonical review or verifier run.
 Before launch, the runtime verifies the Git base and streams supported dirty
 project inputs into the isolated checkout. The worker's declared scope controls
@@ -285,6 +296,8 @@ The Linux Workspace desktop provides a local WebKit inspector through a native k
 
 Ordinary Workspace Git Commit does not rerun or replace verification. For an accepted native result in the project folder, the service can retain the original result identity only when the commit is a direct child on the accepted branch, its full Git tree matches the accepted deliverable paths, bytes and Git file modes, and the resulting index and checkout are still current. The proof compares raw file bytes rather than relying on Git status or running filters. Incomplete observations, changed files and every unproven checkout keep the existing stale-result checks. Creating a pull request still needs owner confirmation and a separate push. Commit and squash generation sends bounded Git diffs and file lists, and Push generation sends bounded outgoing commit prose and aggregate change counts, to the configured provider. Git drafts do not send task prose. Owner-entered text is not translated, and the confirmation boundary is unchanged. Automatic applies the same witness to a commit made outside Workspace after acceptance,
 rechecks the target commit and accepted result, and records completion without staging or committing.
+
+Acceptance of a task that works in its own worktree commits the accepted result on the task branch, and Finish does the same for an older acceptance that was never committed. Only the exact accepted content is committed: a fresh content witness of the worktree must equal the one taken at acceptance, otherwise nothing is committed (`workspace_drift`). Ignored files and Workspace helper data are never staged, and a new file that looks like credentials (`.env`, private keys, `.netrc`, `.npmrc`, `credentials.json`, Terraform state) refuses the commit. A failed commit restores the previous staging selection. The commit never pushes; a pull request still needs a separate confirmed push. See [accepted results in a separate worktree](docs/cortex-workspace/local-task-execution.md#accepted-results-in-a-separate-worktree).
 
 Automatic finish consent names the exact sprint, result and branch. Without a saved target, consent binds to the branch checked out in the project folder, not the repository default. A different target or checkout is not covered. The approval allows no push or merge.
 
@@ -2948,7 +2961,13 @@ reference is rederived from runtime events, revision observations and output
 metadata, never accepted from a model or trusted
 merely because a stored result carries `closed_by`.
 A new result with an open failure is refused with `open_failed_check` before
-publication, request recording or channel revocation. Only an explicit
+publication, request recording or channel revocation. Only cited commands are
+checks: an uncited diagnostic or teardown run never blocks success. A cited
+check may state a nonzero `expected_exit_code` as its asserted success; the
+runtime verifies it against the recorded receipt (complete, that exact exit
+status, intact output, current binding, no later run of the same command with
+another status), so the statement grants no pass the receipt does not show, and a
+signal or incomplete receipt is never a pass. Only an explicit
 `assignment_outcome: "failed"` with a structured dead-end `blocker` (kind and
 concrete detail) intentionally submits that failed assignment; without the
 blocker it is refused with `assignment_blocker_required`. A review that leaves
@@ -3343,7 +3362,10 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   See [short model texts](docs/cortex-workspace/local-task-execution.md#short-model-texts).
 - A result question opened in the Workspace side chat is bound to the exact current
   result. The answer uses a separate read-only session and carries no authority
-  to mutate project files, reopen the work or change acceptance. The Latest control scrolls the selected chat locally. The ordinary
+  to mutate project files, reopen the work or change acceptance. On Claude and Codex
+  it reads the result's verified checkout exactly like the task side chat below (same
+  read-only tools, same containment), so file contents the model reads also leave the
+  machine; on other engines it answers from its prompt only. The Latest control scrolls the selected chat locally. The ordinary
   task composer sends follow-up instructions to the owning execution. Acceptance
   still requires current verification. See
   [questions about results](docs/cortex-workspace/local-task-execution.md#questions-about-results).
@@ -3356,9 +3378,16 @@ The Cortex Workspace desktop slice has a user-level machine service that owns th
   (`short_text_engine::side_answer`), with one difference: on Claude the session works in the task's
   checkout so Claude Code's native Read, Grep and Glob can read it, which means file contents the model
   chooses to read also leave the machine. WebFetch and WebSearch are removed as well as every mutating and
-  delegating tool; Cortex private state, credential files and paths outside the checkout ask
-  and every permission request is answered no; any tool call other than `read` or `search` discards the
-  answer, detected after it ran (the removed tools are the containment, not this check). Codex keeps its
+  delegating tool, and the session is offered only the built-in tools `Read`, `Grep` and `Glob`
+  (claude-agent-acp's explicit `tools` set, so the tool search and its deferred tools do not exist
+  either); Cortex private state, credential files and paths outside the checkout ask and every
+  permission request is answered no. A refused tool call does not discard the answer: the model gets
+  the tool error and answers without it. A tool call other than `read` or `search` that is reported as
+  completed discards the answer, detected after it ran (the offered tool set and the denied permissions
+  are the containment, not this check). Both side chats add read-only Git facts about the task folder
+  (its branch and commit, uncommitted changes, the project folder's and default branch, up to 20 local
+  branch names and commit counts against those two branches), read with Git queries that take no
+  optional locks. Codex keeps its
   native shell off, works in a private scratch directory and gets exactly one MCP server through the
   hardened launcher: the side chat's read-only project files server (`side_chat_files`, started from the
   service binary, rooted at the checkout; `read_file`, `list_directory`, `search_files` only), which
@@ -4417,7 +4446,11 @@ digest are retained. A successful MCP envelope alone cannot certify a check: a
 passed worker check requires its own complete successful gateway-command receipt of
 the same attempt, with complete retained output and a nontrivial command; an
 engine-native call or a missing, foreign or insufficient reference keeps it
-`unverified` (see [check evidence](docs/features/orchestration/index.md#check-evidence)). A
+`unverified` (see [check evidence](docs/features/orchestration/index.md#check-evidence)).
+A receipt of an earlier attempt of the same task, handed on by a dependency
+continuation, a restart checkpoint or a resumed session, is history: citing it
+records `evidence_gap: foreign_attempt` with the eligibility rule, never a
+verified check, and the lookup reads only that task's receipts. A
 recorded failure is never dropped or downgraded; the runtime treats it as closed
 only after re-deriving, from its own receipts, an exact later passing rerun of the
 same command in the same attempt
