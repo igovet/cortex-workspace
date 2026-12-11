@@ -402,6 +402,13 @@ pub fn request(
                     )?,
                 });
             }
+            // Only a genuine owner decision reaches the owner: an ordinary question
+            // must declare its owner category and is refused when it is about the
+            // process (`owner_gate`). Skill proposals, scope reductions and the
+            // typed close decision carry their own runtime-owned contracts.
+            if proposal.is_none() && scope.is_none() && owner_action.is_none() {
+                forms.iter().try_for_each(super::owner_gate::check)?;
+            }
             // A purely technical member that carries the coordinator's own
             // recommendation is decided by the runtime and recorded for the owner;
             // only the remaining members are asked, together as one batch.

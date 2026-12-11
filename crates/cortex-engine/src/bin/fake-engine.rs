@@ -676,6 +676,26 @@ fn contract_defaults(mut params: Value, mode: &str) -> Value {
         Some("result_submit") if arguments["objective_status"].is_null() => {
             arguments["objective_status"] = json!("complete");
         }
+        // Fixture owner questions are product choices, declared as the contract requires.
+        Some("ask_question" | "user_question_request")
+            if ["skill_proposal", "scope_reduction", "worker_question_ref", "owner_action"]
+                .iter()
+                .all(|key| arguments.get(*key).is_none()) =>
+        {
+            let declare = |form: &mut Value| {
+                if form.get("question").is_some()
+                    && form.get("decision_kind").is_none()
+                    && form.get("owner_decision_kind").is_none()
+                {
+                    form["owner_decision_kind"] = json!("product_choice");
+                    form["why_only_owner"] = json!("Fixture owner choice.");
+                }
+            };
+            match arguments.get_mut("questions").and_then(Value::as_array_mut) {
+                Some(items) => items.iter_mut().for_each(declare),
+                None => declare(arguments),
+            }
+        }
         _ => {}
     }
     params
@@ -751,7 +771,7 @@ fn reconciliation_fixture(mode: &str, scenario: &str, context: &Value) -> Option
             "How should we finish?"
         };
         return Some(
-            json!({"name":"user_question_request","arguments":{"question":question,"recommended":1,"options":["Explain and finish","Plan changes"],"request_key":"reconcile-question"}}),
+            json!({"name":"user_question_request","arguments":{"question":question,"recommended":1,"options":["Explain and finish","Plan changes"],"request_key":"reconcile-question","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."}}),
         );
     }
     if context["revision"] == 1 && !has("REPLAN_REQUEST_ACCEPTED") {
@@ -2937,7 +2957,7 @@ pub async fn main() {
                                 "text":"Language fixture complete.","request_key":"language-synthesis"}}),
                             (Some("PLANNING"), Some(0)) if !raw.contains("Language fixture answer") =>
                                 json!({"name":"user_question_request","arguments":{"question":"Which option?",
-                                    "options":["Language fixture answer","Other option"],"recommended":1,"request_key":"language-question"}}),
+                                    "options":["Language fixture answer","Other option"],"recommended":1,"request_key":"language-question","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."}}),
                             (Some("PLANNING"), Some(revision @ 0..=2)) => {
                                 let node = ["first", "second", "third"][revision as usize];
                                 if raw.contains("The independent review approved the stage, but these goal outcomes are not delivered:") {
@@ -3053,10 +3073,10 @@ pub async fn main() {
                             let question = if context["revision"] == 2 {
                                 json!({"question":"How should the Android recovery continue?",
                                     "options":["Start a separate task","Investigate the runtime","Try again in this task"],
-                                    "recommended":1,"request_key":"android-existing-question"})
+                                    "recommended":1,"request_key":"android-existing-question","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."})
                             } else {
                                 json!({"question":"Bootstrap fixture?", "options":["Continue","Stop"],
-                                    "recommended":1,"request_key":"android-bootstrap-question"})
+                                    "recommended":1,"request_key":"android-bootstrap-question","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."})
                             };
                             json!({"name":"user_question_request","arguments":question})
                         }
@@ -3212,7 +3232,7 @@ pub async fn main() {
                             .is_some_and(|a| a.iter().any(|e| e["type"] == "VERIFICATION_FAILED"))
                     {
                         json!({"name":"user_question_request","arguments":{"question":"The owner stopped verification. How should we continue?",
-                            "recommended":2,"options":["Keep the stopped result","Plan another check"],"request_key":"stopped-verification"}})
+                            "recommended":2,"options":["Keep the stopped result","Plan another check"],"request_key":"stopped-verification","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."}})
                     } else if mode == "desktop-coordinator" && full_scenario == "incoming-legacy-open" {
                         json!({"name":"answer_submit","arguments":{
                             "text":"The new session can answer without changing the old project.",
@@ -3364,21 +3384,21 @@ pub async fn main() {
                                     || raw.contains("Second guidance"))
                         );
                         wire::write_frame(&mut output,&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Guidance observed in same worker session."}}}})).await.unwrap();
-                        json!({"name":"ask_question","arguments":{"question":"Guidance received; next?","recommended":1,"options":["Continue","Wait"],"request_key":"guidance-question"}})
+                        json!({"name":"ask_question","arguments":{"question":"Guidance received; next?","recommended":1,"options":["Continue","Wait"],"request_key":"guidance-question","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."}})
                     } else if mode == "desktop-worker" && checkpoint
                         && assignment["node"] == "work" && *n == 1
                     {
                         json!({"name":"ask_question","arguments":{
                             "question":"Keep this output before pausing?",
                             "recommended":1,"options":[CHECKPOINT_ANSWER,"Discard the checkpoint output"],
-                            "request_key":"checkpoint-question"}})
+                            "request_key":"checkpoint-question","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."}})
                     } else if scenario.trim() == "batch" && *n == 1 {
                         json!({"name":"ask_question","arguments":{"questions":[
-                            {"recommended":2,"question":"Which output?","options":["Detailed","Brief"]},
-                            {"question":"Which language?","recommended":1,"options":["English","Russian"]}],"request_key":"batch"}})
+                            {"recommended":2,"question":"Which output?","options":["Detailed","Brief"],"owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."},
+                            {"question":"Which language?","recommended":1,"options":["English","Russian"],"owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."}],"request_key":"batch"}})
                     } else if matches!(scenario.trim(), "question" | "question-term" | "question-exit" | "question-compaction"
                         | "worker-question-coordinator-answer" | "worker-question-no-decision") && *n == 1 {
-                        json!({"name":"ask_question","arguments":{"recommended":2,"question":"Which output?","options":["Detailed","Brief"],"request_key":"question"}})
+                        json!({"name":"ask_question","arguments":{"recommended":2,"question":"Which output?","options":["Detailed","Brief"],"request_key":"question","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."}})
                     } else {
                         if scenario.trim() == "access-retry" {
                             assert_eq!(*n, 2);

@@ -365,3 +365,28 @@ fn the_startup_pass_withdraws_questions_left_stale_in_a_store() {
     assert_eq!(status(&s, &stale), "superseded");
     assert_eq!(status(&s, &current), "open");
 }
+
+/// Waiting for engine capacity is a process matter: past the budget the node keeps
+/// waiting on the growing delay and the runtime records that decision once, without
+/// an owner question.
+#[test]
+fn waiting_for_capacity_is_decided_by_the_runtime_without_an_owner_question() {
+    let (_p, s) = setup();
+    s.write(|db| {
+        for i in 0..INFRASTRUCTURE_RETRY_CAP {
+            event_tx(db,"t","ASSIGNMENT_RETRIED",json!({"failure_class":"capacity_unavailable","route_failure":true,
+                "node":"n","revision":1,"previous_assignment":format!("seed-{i}"),"retry":i+1}))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    lose_node(&s, "1", "capacity_unavailable", 1000.0);
+    let r = events(&s, "ASSIGNMENT_RETRIED").pop().unwrap();
+    assert_eq!(r["infrastructure_wait"], true, "{r}");
+    assert!(open_questions(&s).is_empty());
+    lose_node(&s, "2", "capacity_unavailable", 2000.0);
+    assert!(open_questions(&s).is_empty());
+    let decided = events(&s, CAPACITY_WAIT_DECIDED);
+    assert_eq!(decided.len(), 1);
+    assert_eq!(decided[0]["decision"], "keep_waiting");
+}

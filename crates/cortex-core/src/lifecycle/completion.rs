@@ -3260,7 +3260,10 @@ fn partial_coverage_tx(result: &mut Value, limits: &[Value]) -> bool {
                         gap[REQUIRED_GAP].as_u64().unwrap_or(0)),
                 )
             };
-            json!({"item":item,"blocker":"tool_unavailable","reason":reason})
+            // The number of required files the gap names lets the runtime review
+            // them in further coverage slices (`review::coverage_chunk_tx`).
+            json!({"item":item,"blocker":"tool_unavailable","reason":reason,
+                REQUIRED_GAP:gap[REQUIRED_GAP].as_u64().unwrap_or(0)})
         })
         .collect();
     result["reviewer_verdict"] = result["verdict"].take();
@@ -4046,7 +4049,7 @@ fn record_result(
                         task,
                         "REVIEW_PARTIAL_COVERAGE",
                         json!({"assignment_ref":assignment,"not_covered":result["not_covered"],
-                            "message":"The review approved a change whose required files it did not all read. It is recorded as INCOMPLETE and not approved: a follow-up review covers the unread files, and the owner decides about any that stay unread."}),
+                            "message":"The review approved a change whose required files it did not all read. It is recorded as INCOMPLETE and not approved: further review slices cover the unread files until every required file is reviewed."}),
                     )?;
                 }
                 match result["checks"].as_array_mut() {

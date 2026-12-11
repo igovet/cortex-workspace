@@ -1567,6 +1567,108 @@ fn an_approval_with_required_files_beyond_the_list_is_not_recorded_as_approved()
         .starts_with("3 required changed files"));
 }
 
+/// Owner store 2026-12-11: a review left 506 required files beyond its list, one
+/// follow-up slice met the same gap and the coordinator asked the owner whether to
+/// continue in parts. A coverage gap is the runtime's to settle: it schedules further
+/// review slices while each slice leaves fewer required files uncovered, outside the
+/// review-cycle budget, and never routes the gap as an owner decision. When a slice
+/// makes no progress the gap takes the ordinary technical dead-end route.
+#[test]
+fn a_coverage_gap_is_reviewed_in_further_slices_without_an_owner_question() {
+    let hash = "c".repeat(64);
+    let (_p, s, e) = review_with_packet(
+        json!({"files":[{"path":"src/a.rs","change":"modified","by":["n"],"required":true,
+        "current_sha256":hash}],"total":4,"complete":true,"attribution_complete":true,"required":4,
+        "more":{"count":3,"required":3,"by_folder":[{"folder":"gen","files":3}]}}),
+    );
+    read_completely(&s, "src/a.rs", &hash);
+    approve(&s, &e).unwrap();
+    let count = |kind: &str| {
+        s.read(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM runtime_events WHERE type=?",
+                [kind],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    let recorded: Value = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT result_json FROM runtime_nodes WHERE node_id='_review_1'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .map(|raw| serde_json::from_str(&raw).unwrap())
+        .unwrap();
+    assert_eq!(recorded["not_covered"][0]["required_files"], 3, "{recorded}");
+    s.write(|db| review::advance_tx(db, "t")).unwrap();
+    assert_eq!(state(&s), TaskState::Reviewing.as_str());
+    let slices = |s: &Store| -> Vec<Value> {
+        s.read(|db| {
+            let mut statement = db.prepare(
+                "SELECT payload_json FROM runtime_events WHERE type='REVIEW_RERUN' ORDER BY id",
+            )?;
+            let rows = statement
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows
+                .iter()
+                .map(|raw| serde_json::from_str(raw).unwrap())
+                .collect())
+        })
+        .unwrap()
+    };
+    let first = slices(&s);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["coverage_chunk"], true);
+    assert_eq!(first[0]["required_gap"], 3);
+    // Each slice that leaves fewer required files uncovered gets another slice, even
+    // though it is itself a follow-up review.
+    let complete_slice = |s: &Store, node: &str, gap: i64| {
+        s.write(|db| {
+            let result = json!({"verdict":"INCOMPLETE","reviewer_verdict":"APPROVE",
+                "review_partial_coverage":true,"report_ref":format!("report-{node}"),
+                "not_covered":[{"item":"Required changed files beyond the review list",
+                    "blocker":"tool_unavailable","required_files":gap,
+                    "reason":format!("{gap} required changed files were not in the review's individual file list, so the review could not read them")}]});
+            db.execute(
+                "UPDATE runtime_nodes SET status='completed',result_json=? WHERE task_id='t' AND node_id=?",
+                (result.to_string(), node),
+            )?;
+            review::advance_tx(db, "t")
+        })
+        .unwrap();
+    };
+    let second = first[0]["rerun"].as_str().unwrap().to_owned();
+    complete_slice(&s, &second, 2);
+    let after = slices(&s);
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[1]["required_gap"], 2);
+    assert_eq!(after[1]["slice"], 2);
+    assert_eq!(state(&s), TaskState::Reviewing.as_str());
+    // A slice that covers nothing new ends the slices: no owner decision, no question.
+    let third = after[1]["rerun"].as_str().unwrap().to_owned();
+    complete_slice(&s, &third, 2);
+    assert_eq!(slices(&s).len(), 2);
+    assert_ne!(state(&s), TaskState::Verifying.as_str());
+    let routed: Value = s
+        .read(|db| {
+            Ok(db.query_row(
+                "SELECT payload_json FROM runtime_events WHERE type='REVIEW_DEAD_END_ROUTED' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .map(|raw| serde_json::from_str(&raw).unwrap())
+        .unwrap();
+    assert_eq!(routed["blocked"][0]["blocker"], "tool_unavailable", "{routed}");
+    assert_eq!(count("USER_QUESTION_REQUESTED"), 0);
+    assert_eq!(count("OWNER_DECISION_REQUIRED"), 0);
+}
+
 /// A later review round need not re-read a file an earlier completed review of
 /// the task read at the same bytes (owner store 2026-11-22: every fix round
 /// re-required ~80 unchanged files and the review hit its cycle limit). A file

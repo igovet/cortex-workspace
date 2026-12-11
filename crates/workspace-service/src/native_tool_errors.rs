@@ -160,6 +160,8 @@ fn field(code: &str) -> Option<&'static str> {
         "invalid_question_headline" => "question",
         "invalid_question_description" => "description",
         "question_recommendation_invalid" => "recommended",
+        "owner_decision_kind_required" => "owner_decision_kind",
+        "owner_question_process_matter" => "question",
         "technical_recovery_question_actions" => "question.options[].action",
         "technical_recovery_question_recommended" => "question.recommended",
         "technical_recovery_question_text" => "question.text",
@@ -324,6 +326,8 @@ fn hint(code: &str) -> &'static str {
         "technical_recovery_question_option_text" => "Each question.options[] label (and detail, when given) must be nonblank and at most 1000 characters.",
         "technical_recovery_question_duplicate_labels" => "Give each question.options[] entry a distinct label.",
         "question_recommendation_invalid" => "Set recommended to the 1-based position of one of this question's options.",
+        "owner_decision_kind_required" => "No question was opened. An owner question needs owner_decision_kind (product_choice, spending, access, destructive_action, legal_safety or ambiguous_goal) and why_only_owner. If none fits, it is not the owner's decision: decide it yourself (or set decision_kind technical with your recommendation) and continue.",
+        "owner_question_process_matter" => cortex_core::lifecycle::owner_gate::HINT,
         "file_missing" => "The path does not exist. Read the parent directory with project_read and use an existing path.",
         "symlink_refused" => "A path component is a symbolic link; Cortex file tools never follow links.",
         "regular_file_required" | "regular_unlinked_file_required" => "The path must be one regular file (not a directory or symbolic link). A hard-linked regular file is allowed: reads use its bytes and a write replaces the directory entry, never the shared inode.",
@@ -430,7 +434,9 @@ pub(crate) const SILENT_RETRY: &str = "Correct the call as described and send it
 /// Whether a refusal is a correctable call error whose fix is a repeated call, as
 /// opposed to a decision, a wait or an outcome to inspect (those hints say so).
 fn silent_retry(code: &str) -> bool {
-    const EXCLUDED: [&str; 7] = [
+    const EXCLUDED: [&str; 9] = [
+        "owner_decision_kind_required",
+        "owner_question_process_matter",
         "active_plan_not_expected",
         "active_plan_replan_pending",
         "rule_file_protected",

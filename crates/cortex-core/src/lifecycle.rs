@@ -20,6 +20,7 @@ pub mod node_review;
 pub mod obstacles;
 pub mod outcome_readiness;
 pub mod outcome_review;
+pub mod owner_gate;
 mod peer_verification;
 pub mod owner_retirement;
 pub mod pinned_checks;

@@ -1,0 +1,267 @@
+//! The owner-question gate. The owner decides only what nobody else can: product or
+//! creative choices with real trade-offs, spending money or paid scope beyond the
+//! task, credentials, accounts or access the runtime cannot obtain, destructive or
+//! irreversible actions outside the task, legal or safety matters, and genuinely
+//! ambiguous goals. Everything about the process (review coverage, splitting work,
+//! retries, worktrees, uncommitted files, file counts, verification scope, engine or
+//! model choice, waiting for capacity) is decided by the runtime and its models.
+//!
+//! A model-authored owner question that is not declared `technical` must name its
+//! category in `owner_decision_kind` and say in `why_only_owner` why nobody else can
+//! decide. A question without that declaration, or whose wording is about an internal
+//! process subject, is refused back to its author, who decides and continues.
+use crate::{error::refuse, CoreResult};
+use serde_json::Value;
+
+/// The categories an owner question may declare (`owner_decision_kind`).
+pub const OWNER_DECISION_KINDS: [&str; 6] = [
+    "product_choice",
+    "spending",
+    "access",
+    "destructive_action",
+    "legal_safety",
+    "ambiguous_goal",
+];
+
+/// Refusal of a question without a valid declaration.
+pub const KIND_REQUIRED: &str = "owner_decision_kind_required";
+/// Refusal of a question about an internal process subject.
+pub const PROCESS_MATTER: &str = "owner_question_process_matter";
+
+/// Lowercase phrases that name an internal process subject. They are narrow on
+/// purpose: each one is about how the work is organised, never about the product.
+const PROCESS_PHRASES: &[&str] = &[
+    "review coverage",
+    "coverage gap",
+    "uncovered file",
+    "files uncovered",
+    "left uncovered",
+    "not covered by the review",
+    "unread file",
+    "files unread",
+    "files were not read",
+    "were not reviewed",
+    "not reviewed individually",
+    "beyond the review list",
+    "independent review",
+    "the review could not",
+    "the review did not",
+    "review in parts",
+    "review in chunks",
+    "split the review",
+    "split the work",
+    "continue in parts",
+    "in smaller parts",
+    "uncommitted",
+    "worktree",
+    "work tree",
+    "retry limit",
+    "recovery limit",
+    "replan limit",
+    "return budget",
+    "review budget",
+    "review cycle",
+    "which engine",
+    "which model",
+    "another engine",
+    "another model",
+    "engine capacity",
+    "wait for capacity",
+    "verification scope",
+    "how many files",
+    // Russian wording of the same subjects.
+    "независимая проверка",
+    "независимой проверк",
+    "независимую проверк",
+    "охват проверки",
+    "проверка охватила",
+    "не охвачен",
+    "не прочитан",
+    "файлов, подлежащих проверке",
+    "по частям",
+    "незакоммич",
+    "не закоммич",
+    "рабочее дерево",
+    "рабочих деревьев",
+    "лимит повтор",
+    "лимит восстановлен",
+    "лимит перепланир",
+    "какую модель",
+    "другую модель",
+    "какой движок",
+    "другой движок",
+    "ёмкост",
+    "объём проверки",
+];
+
+/// What the refused author is told (also the refusal hint of the service).
+pub const HINT: &str = "Decide this yourself and continue; the owner only decides product or creative choices with real trade-offs, spending money or paid scope beyond the task, credentials, accounts or access the runtime cannot obtain, destructive or irreversible actions outside the task, legal or safety matters, and genuinely ambiguous goals. Review coverage, splitting work, retries, worktrees, uncommitted files, file counts, verification scope, engine or model choice and waiting for capacity are process matters the runtime and you settle.";
+
+/// The internal process subject this text names, if any.
+pub fn process_subject(text: &str) -> Option<&'static str> {
+    let text = text.to_lowercase();
+    PROCESS_PHRASES
+        .iter()
+        .copied()
+        .find(|phrase| text.contains(phrase))
+}
+
+fn form_text(form: &Value) -> String {
+    let mut text = String::new();
+    for key in ["question", "description", "why_only_owner"] {
+        if let Some(s) = form[key].as_str() {
+            text.push_str(s);
+            text.push('\n');
+        }
+    }
+    for option in form["options"].as_array().into_iter().flatten() {
+        match option {
+            Value::String(s) => text.push_str(s),
+            other => {
+                for key in ["label", "detail", "description"] {
+                    if let Some(s) = other[key].as_str() {
+                        text.push_str(s);
+                        text.push(' ');
+                    }
+                }
+            }
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// Admit one owner question form, or refuse it: a declared owner category must be
+/// one of [`OWNER_DECISION_KINDS`], and wording about an internal process subject is
+/// refused. A form declared `technical` is the runtime's to decide and is not gated.
+pub fn check(form: &Value) -> CoreResult<()> {
+    if form["decision_kind"] == "technical" {
+        return Ok(());
+    }
+    if form.get("owner_decision_kind").is_some_and(|kind| {
+        !kind
+            .as_str()
+            .is_some_and(|k| OWNER_DECISION_KINDS.contains(&k))
+    }) {
+        return refuse(KIND_REQUIRED);
+    }
+    if process_subject(&form_text(form)).is_some() {
+        return refuse(PROCESS_MATTER);
+    }
+    Ok(())
+}
+
+/// The tool-boundary contract of a model-authored owner question: unless it is
+/// `technical`, it names its owner category and why only the owner can decide, and
+/// it passes [`check`].
+pub fn require_declaration(form: &Value) -> CoreResult<()> {
+    if form["decision_kind"] == "technical" {
+        return Ok(());
+    }
+    // Whether to close the task is always the owner's own decision; its wording is
+    // still checked (`check`) unless the runtime types it as the close decision.
+    let closes = |text: &str| {
+        super::reconciliation::close_choice(&super::reconciliation::close_normalized(text))
+    };
+    let close = form["question"].as_str().is_some_and(closes)
+        || form["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|option| super::waits::option_label(option).is_some_and(closes));
+    if close {
+        return Ok(());
+    }
+    let declared = form["owner_decision_kind"]
+        .as_str()
+        .is_some_and(|kind| OWNER_DECISION_KINDS.contains(&kind));
+    let why = form["why_only_owner"]
+        .as_str()
+        .is_some_and(|why| !why.trim().is_empty());
+    if !declared || !why {
+        return refuse(KIND_REQUIRED);
+    }
+    check(form)
+}
+
+fn forms(args: &Value) -> Vec<&Value> {
+    match args["questions"].as_array() {
+        Some(items) => items.iter().collect(),
+        None => vec![args],
+    }
+}
+
+/// [`check`] every form of a request: a batch in `questions`, else the request itself.
+pub fn check_request(args: &Value) -> CoreResult<()> {
+    forms(args).into_iter().try_for_each(check)
+}
+
+/// [`require_declaration`] for every form of a model's ordinary owner question.
+/// Skill proposals, scope reductions, the typed close decision and a forwarded worker
+/// proposal carry their own runtime-owned contracts and are not gated.
+pub fn require_request(args: &Value) -> CoreResult<()> {
+    if ["skill_proposal", "scope_reduction", "owner_action", "worker_question_ref"]
+        .iter()
+        .any(|key| args.get(*key).is_some())
+    {
+        return Ok(());
+    }
+    forms(args).into_iter().try_for_each(require_declaration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_live_coverage_question_is_a_process_matter() {
+        let form = json!({"question":"Продолжаем работу над «Тихим режимом» по частям или останавливаемся на подготовке?",
+            "description":"Независимая проверка охватила основные материалы, однако 506 файлов, подлежащих проверке, остались за её пределами.",
+            "options":["Продолжить работу по частям","Закрыть задачу"],
+            "owner_decision_kind":"ambiguous_goal","why_only_owner":"Scope of the episode."});
+        assert_eq!(check(&form).unwrap_err().code(), PROCESS_MATTER);
+    }
+
+    #[test]
+    fn process_subjects_are_refused_in_english() {
+        for question in [
+            "The review left 506 required files uncovered: continue?",
+            "Keep the uncommitted files in the checkout?",
+            "Remove the old worktree copies?",
+            "Should I retry with another model?",
+        ] {
+            let form = json!({"question":question,"options":["Yes","No"],
+                "owner_decision_kind":"product_choice","why_only_owner":"Owner preference."});
+            assert_eq!(check(&form).unwrap_err().code(), PROCESS_MATTER, "{question}");
+        }
+    }
+
+    #[test]
+    fn an_undeclared_question_is_refused() {
+        let form = json!({"question":"Which colour should the logo use?","options":["Blue","Green"]});
+        assert_eq!(require_request(&form).unwrap_err().code(), KIND_REQUIRED);
+        check(&form).unwrap();
+        let form = json!({"question":"Which colour should the logo use?","options":["Blue","Green"],
+            "owner_decision_kind":"process","why_only_owner":"Owner preference."});
+        assert_eq!(check(&form).unwrap_err().code(), KIND_REQUIRED);
+        let form = json!({"question":"Which colour should the logo use?","options":["Blue","Green"],
+            "owner_decision_kind":"product_choice"});
+        assert_eq!(require_request(&form).unwrap_err().code(), KIND_REQUIRED);
+    }
+
+    #[test]
+    fn a_genuine_owner_decision_is_admitted() {
+        let form = json!({"question":"Which colour should the logo use?","options":["Blue","Green"],
+            "owner_decision_kind":"product_choice","why_only_owner":"Brand colour is a creative choice."});
+        require_request(&form).unwrap();
+        let batch = json!({"questions":[form,
+            {"question":"Buy the stock photo licence for $40?","options":["Buy","Skip"],
+             "owner_decision_kind":"spending","why_only_owner":"It costs money."}]});
+        require_request(&batch).unwrap();
+        require_request(&json!({"question":"Run the full suite?","options":["Yes","No"],"decision_kind":"technical"})).unwrap();
+        require_request(&json!({"skill_proposal":{},"question":"Create it?","options":["Create the skill","Not now"]})).unwrap();
+        // Closing the task is the owner's decision without a declared category.
+        require_request(&json!({"question":"Close the task?","options":["Close task","Continue"]})).unwrap();
+    }
+}

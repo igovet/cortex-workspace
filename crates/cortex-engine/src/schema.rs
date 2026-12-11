@@ -44,6 +44,25 @@ fn nested_sandbox_note(tool: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+/// The owner-decision declaration of a model-authored owner question: the runtime
+/// refuses an undeclared question and one about the process (`owner_gate` in
+/// cortex-core), so the author decides process matters itself.
+fn owner_decision_fields(schema: &mut Value) {
+    let kind = json!({
+        "type":"string","enum":["product_choice","spending","access","destructive_action","legal_safety","ambiguous_goal"],
+        "description":"Required unless decision_kind is technical: why only the owner can decide. product_choice: a product or creative choice with real trade-offs; spending: money or paid scope beyond the task; access: credentials, accounts or access the runtime cannot obtain; destructive_action: a destructive or irreversible action outside the task; legal_safety: a legal or safety matter; ambiguous_goal: the goal itself is genuinely ambiguous. Process matters (review coverage, splitting work, retries, worktrees, uncommitted files, file counts, verification scope, engine or model choice, waiting for capacity) are never owner questions: decide them yourself; the runtime refuses such a question."
+    });
+    let why = json!({"type":"string","minLength":1,"maxLength":400,
+        "description":"Required with owner_decision_kind: one sentence on why nobody but the owner can make this decision."});
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        properties.insert("owner_decision_kind".to_owned(), kind.clone());
+        properties.insert("why_only_owner".to_owned(), why.clone());
+    }
+    if let Some(items) = schema["properties"]["questions"]["items"]["properties"].as_object_mut() {
+        items.insert("owner_decision_kind".to_owned(), kind);
+        items.insert("why_only_owner".to_owned(), why);
+    }
+}
 /// Unknown roles fail closed. Non-review stages share execution contracts.
 pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Result<Vec<Value>> {
     let key = if role == "coordinator" {
@@ -453,6 +472,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             if let Some(items) = schema["properties"]["questions"]["items"]["properties"].as_object_mut() {
                 items.insert("decision_kind".to_owned(), kind);
             }
+            owner_decision_fields(schema);
             let normal = json!({"if":schema["if"],"then":schema["then"],"else":schema["else"]});
             for key in ["if", "then", "else"] {
                 schema.as_object_mut().unwrap().remove(key);
@@ -477,6 +497,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             if let Some(items) = schema["properties"]["questions"]["items"]["properties"].as_object_mut() {
                 items.insert("decision_kind".to_owned(), kind);
             }
+            owner_decision_fields(schema);
         }
     }
     if stage == Some("review") {
@@ -710,6 +731,7 @@ pub fn catalogue(role: &str, profile: Option<&str>, stage: Option<&str>) -> Resu
             json!("Meaningful choices, with labels and any details in the resolved task language.");
         question["inputSchema"]["properties"]["recommended"]["description"] =
             json!("One recommended choice, by its 1-based position in options.");
+        owner_decision_fields(&mut question["inputSchema"]);
         question["description"] = json!("Ask the owner about this turn's scoped decision. For a live worker proposal, select its exact worker_question_ref and let the runtime publish the retained questions. For a failed node, ask one concrete question in the task language with context, meaningful options and one recommendation. End the turn after the call commits.");
         tools.retain(|t| active_steering_read(t["name"].as_str().unwrap_or_default()));
         for t in &mut tools {
@@ -1604,6 +1626,35 @@ pub fn validate(schema: &Value, v: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Every model-authored owner question advertises its owner-decision declaration
+    /// (`owner_decision_kind`, `why_only_owner`), alone and in a batch.
+    #[test]
+    fn owner_questions_advertise_the_owner_decision_declaration() {
+        let declared = json!({"question":"Which tier first?","options":["Monthly","Yearly"],"recommended":2,
+            "request_key":"tier","owner_decision_kind":"product_choice","why_only_owner":"A product choice."});
+        let batch = json!({"request_key":"batch","questions":[{"question":"Which tier first?",
+            "options":["Monthly","Yearly"],"recommended":2,"owner_decision_kind":"spending",
+            "why_only_owner":"It costs money."},{"question":"Which logo colour?",
+            "options":["Blue","Green"],"recommended":1,"owner_decision_kind":"product_choice",
+            "why_only_owner":"A creative choice."}]});
+        for (role, profile, stage, name) in [
+            ("coordinator", None, None, "user_question_request"),
+            ("coordinator", None, Some("owner_decision"), "user_question_request"),
+            ("worker", Some("worker-general"), Some("execution"), "ask_question"),
+        ] {
+            let tools = catalogue(role, profile, stage).unwrap();
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            let kinds = &tool["inputSchema"]["properties"]["owner_decision_kind"]["enum"];
+            assert_eq!(kinds.as_array().map(Vec::len), Some(6), "{role} {stage:?}");
+            validate(&tool["inputSchema"], &declared).unwrap();
+            if stage != Some("owner_decision") {
+                validate(&tool["inputSchema"], &batch).unwrap();
+            }
+            let invalid = json!({"question":"Which tier first?","options":["Monthly","Yearly"],
+                "recommended":2,"request_key":"tier","owner_decision_kind":"process"});
+            assert!(validate(&tool["inputSchema"], &invalid).is_err());
+        }
+    }
     use serde_json::json;
     #[test]
     fn result_blocker_requires_exact_tool_capability() {
