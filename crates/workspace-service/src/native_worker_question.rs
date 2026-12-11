@@ -418,6 +418,8 @@ impl CorePolicy {
             .find(|tool| tool["name"] == "ask_question")
             .ok_or(Error::Refused("tool_refused"))?;
         cortex_engine::schema::validate(&tool["inputSchema"], arguments)?;
+        // Only a genuine owner decision goes on to the coordinator and the owner.
+        cortex_core::lifecycle::owner_gate::require_request(arguments).map_err(tool_error)?;
         let mismatch =
             crate::native_publication_language::mismatch_field("en", "ask_question", arguments);
         // Retry from another broker connection must check the receipt after the first turn.

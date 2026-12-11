@@ -1683,6 +1683,18 @@ fn decision_for_channel(db: &Connection, task: &str, channel: &str) -> CoreResul
         .ok_or(crate::CoreError::Refused("owner_decision_not_current"))
 }
 
+/// Whether the coordinator's owner question on this decision channel is its own
+/// (not the localized copy of a retained worker question): the tool boundary then
+/// requires its owner-decision declaration (`owner_gate::require_request`).
+pub fn decision_question_is_authored(
+    db: &Connection,
+    task: &str,
+    channel: &str,
+) -> CoreResult<bool> {
+    let trigger = decision_for_channel(db, task, channel)?;
+    Ok(trigger.mediation.is_none() && trigger.worker_proposal.is_none())
+}
+
 pub fn has_retained_worker_question(
     db: &Connection,
     task: &str,
@@ -1761,6 +1773,10 @@ pub fn ask_decision_with_language_tx(
             let trigger = decision_for_channel(db, task, channel)?;
             if trigger.worker_proposal.is_some() {
                 return refuse("worker_question_reference_required");
+            }
+            // A localized worker question passed the gate when the worker asked it.
+            if trigger.mediation.is_none() {
+                super::owner_gate::check(arguments)?;
             }
             let question = arguments["question"].as_str().unwrap_or_default().trim();
             let options = arguments["options"]
@@ -2754,14 +2770,21 @@ pub fn resolve_environment_actions_tx(
 /// Plans wait for the owner's answer: while an owner decision is open and the
 /// coordinator has not asked about it, a new plan is refused (`owner_question_required`).
 pub fn require_owner_question_tx(db: &Transaction<'_>, task: &str) -> CoreResult<()> {
-    let pending: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runtime_events s WHERE s.task_id=?1 AND s.type='OWNER_DECISION_REQUIRED'
-         AND json_extract(s.payload_json,'$.assignment_ref') IS NULL
-         AND NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.id>s.id AND e.type IN
-             ('USER_QUESTION_REQUESTED','USER_ANSWER_RECEIVED','USER_STEERING','WORKER_USER_ANSWER_RECEIVED','TASK_REOPENED')))",
-        [task],
-        |r| r.get(0),
-    )?;
+    let details = db
+        .prepare(
+            "SELECT coalesce(json_extract(s.payload_json,'$.detail'),'') FROM runtime_events s
+             WHERE s.task_id=?1 AND s.type='OWNER_DECISION_REQUIRED'
+             AND json_extract(s.payload_json,'$.assignment_ref') IS NULL
+             AND NOT EXISTS(SELECT 1 FROM runtime_events e WHERE e.task_id=?1 AND e.id>s.id AND e.type IN
+                 ('USER_QUESTION_REQUESTED','USER_ANSWER_RECEIVED','USER_STEERING','WORKER_USER_ANSWER_RECEIVED','TASK_REOPENED'))",
+        )?
+        .query_map([task], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    // A decision about the process (`owner_gate`) is the coordinator's own: it plans
+    // instead of asking the owner.
+    let pending = details
+        .iter()
+        .any(|detail| super::owner_gate::process_subject(detail).is_none());
     if pending {
         return refuse("owner_question_required");
     }
@@ -2813,7 +2836,7 @@ pub fn capsule(db: &Connection, task: &str) -> CoreResult<Value> {
 /// The coordinator instruction of an `ask_owner` continuation.
 pub fn ask_owner_instruction(detail: &str) -> String {
     format!(
-        "A decision only the owner can make blocks the work ({}). Call user_question_request now with one question and concrete options (the alternatives named in the cited reports); do not plan, retry or escalate the blocked work before the owner answers. Unrelated work already finished stays done.",
+        "A decision only the owner can make blocks the work ({}). Call user_question_request now with one question and concrete options (the alternatives named in the cited reports); do not plan, retry or escalate the blocked work before the owner answers. Unrelated work already finished stays done. When it is a process matter rather than an owner decision (review coverage, splitting work, retries, worktrees, file counts, verification scope, engine or model choice), decide it yourself and plan the work instead.",
         if detail.trim().is_empty() { "see the cited reports" } else { detail.trim() }
     )
 }

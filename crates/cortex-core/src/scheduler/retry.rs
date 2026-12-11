@@ -97,6 +97,9 @@ pub const INFRASTRUCTURE_QUESTION_PREFIX: &str = "runtime:infra:";
 /// `pause` is the owner pause the card's `after` carries, `close_as_is` is the
 /// owner's uncertified close).
 pub const INFRASTRUCTURE_QUESTION_OPTIONS: [&str; 3] = ["retry_now", "pause", "close_as_is"];
+/// The runtime's record that a node waiting for engine capacity keeps waiting: never
+/// an owner question.
+pub const CAPACITY_WAIT_DECIDED: &str = "CAPACITY_WAIT_DECIDED_BY_RUNTIME";
 
 /// Restart-caused retries of `node`'s lineage since the last progress, reopen or
 /// owner retry request.
@@ -157,6 +160,28 @@ fn ask_owner_infrastructure_tx(
         return Ok(false);
     }
     let key = loop_key("worker_infrastructure", node, class);
+    if class == "capacity_unavailable" {
+        // Waiting for engine capacity is the runtime's own decision, never an owner
+        // question: the node keeps waiting on the growing delay and the decision is
+        // recorded once for the owner to see.
+        let recorded: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id=? AND type=?
+               AND json_extract(payload_json,'$.key')=?)",
+            (task, CAPACITY_WAIT_DECIDED, &key),
+            |r| r.get(0),
+        )?;
+        if !recorded {
+            event_tx(
+                db,
+                task,
+                CAPACITY_WAIT_DECIDED,
+                json!({"key":key,"node":node_base(node),"class":class,"count":count,
+                    "revision":revision,"decided_by":"runtime",
+                    "decision":"keep_waiting","reason":"capacity_wait_is_a_process_matter"}),
+            )?;
+        }
+        return Ok(false);
+    }
     let prefix = format!("{INFRASTRUCTURE_QUESTION_PREFIX}{key}:");
     let (open, asked): (bool, i64) = db.query_row(
         "SELECT coalesce(max(status='open'),0),count(*) FROM pending_questions

@@ -141,7 +141,33 @@ fn call(name: &str, mut args: Value) -> String {
     if name == "plan_submit" && args.get("plan").is_some() {
         fixture_choices::fill_plan_choices(&mut args["plan"]);
     }
+    if matches!(name, "ask_question" | "user_question_request") {
+        declare_owner_decision(&mut args);
+    }
     format!("call:{}", json!({"name":name,"arguments":args}))
+}
+/// Fixture owner questions are product choices: declare it the way the advertised
+/// contract requires, unless the fixture declared something itself.
+fn declare_owner_decision(args: &mut Value) {
+    fn fill(form: &mut Value) {
+        if form.get("question").is_some()
+            && form.get("decision_kind").is_none()
+            && form.get("owner_decision_kind").is_none()
+        {
+            form["owner_decision_kind"] = json!("product_choice");
+            form["why_only_owner"] = json!("Fixture owner choice.");
+        }
+    }
+    if ["skill_proposal", "scope_reduction", "worker_question_ref", "owner_action"]
+        .iter()
+        .any(|key| args.get(*key).is_some())
+    {
+        return;
+    }
+    match args.get_mut("questions").and_then(Value::as_array_mut) {
+        Some(items) => items.iter_mut().for_each(fill),
+        None => fill(args),
+    }
 }
 /// Standalone host fixtures drive the scoped coordinator explicitly. A service
 /// Runtime normally dispatches this same consultation while the worker turn runs.
@@ -6484,7 +6510,7 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
     let invalid = format!(
         "call:{}",
         json!({"name":"ask_question",
-            "arguments":{"recommended":3,"question":"Which output?","options":["Detailed","Brief"],"request_key":"out-of-list"},
+            "arguments":{"recommended":3,"question":"Which output?","options":["Detailed","Brief"],"request_key":"out-of-list","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."},
             "__fixture_expect":{"/result/isError":true,"/result/structuredContent/code":"question_recommendation_invalid"}
         })
     );
@@ -6502,7 +6528,7 @@ async fn worker_question_answer_exact_delivery_and_native_denial() {
         "call:{}",
         json!({
             "name":"ask_question",
-            "arguments":{"recommended":1,"question":"Is the existing output usable?","options":["Use it","Replace it"],"request_key":"internal"},
+            "arguments":{"recommended":1,"question":"Is the existing output usable?","options":["Use it","Replace it"],"request_key":"internal","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."},
             "__fixture_expect":{"/result/isError":false,
                 "/result/structuredContent/status":"answered_by_coordinator",
                 "/result/structuredContent/answer_source":"coordinator",
@@ -11853,7 +11879,7 @@ async fn native_workspace_binding_projects_activity_and_scoped_skills() {
         .read(|db| Ok(db.query_row("SELECT coalesce(max(seq),-1) FROM (SELECT seq FROM host_transcript UNION ALL SELECT seq FROM host_updates)", [], |r| r.get(0))?))
         .unwrap();
     let ask = json!({"name":"user_question_request","arguments":{"question":"Which layout?",
-        "recommended":1,"options":["Split","Single"],"request_key":"midstream"},
+        "recommended":1,"options":["Split","Single"],"request_key":"midstream","owner_decision_kind":"product_choice","why_only_owner":"Fixture owner choice."},
         "__fixture_before":["Findings: the layout ","has two "],
         "__fixture_after":["options and ","one risk."]});
     assert_eq!(
@@ -15253,11 +15279,11 @@ async fn recovery_project_operations_and_structured_tool_errors() {
         "ask_question",
         json!({"request_key":"topics","questions":[
         {"question":"Run paid checks?","recommended":2,"options":["Yes","No"],"topic":"Paid checks"},
-        {"question":"Which model?","recommended":1,"options":["Small","Large"]}]}),
+        {"question":"Which size?","recommended":1,"options":["Small","Large"]}]}),
         json!({"/result/isError":false,"/result/structuredContent/questions/0/topic":"Paid checks",
             "/result/structuredContent/questions/0/recommended":2,
             "/result/structuredContent/questions/1/recommended":1,
-            "/result/structuredContent/questions/1/question":"Which model?"}),
+            "/result/structuredContent/questions/1/question":"Which size?"}),
         "end_turn",
     ))
     .await;

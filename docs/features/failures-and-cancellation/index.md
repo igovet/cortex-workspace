@@ -276,7 +276,10 @@ Replacement requires evidence that superseded work has settled. The Rust recover
   Pause the task (`pause`, the option's `after: pause`) and Close as is (`close_as_is`,
   the owner's uncertified close). The task keeps its state, independent nodes run on and
   the node keeps waiting on its growing delay. No second question opens while one is
-  open; after an answer, a further loss asks again. The answer is recorded as
+  open; after an answer, a further loss asks again. Waiting for engine capacity
+  (`capacity_unavailable`) is a process matter and opens no question: the node keeps
+  waiting on the growing delay and the runtime records
+  `CAPACITY_WAIT_DECIDED_BY_RUNTIME` (`decision: keep_waiting`) once per node lineage. The answer is recorded as
   `INFRASTRUCTURE_QUESTION_ANSWERED`. While such a question is open in the store, the
   Workspace decision projection shows it `pending` with `decisions.answer` allowed, in
   whatever non-terminal state the task kept (`EXECUTING` included); only a paused task

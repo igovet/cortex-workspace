@@ -8430,12 +8430,20 @@ impl CorePolicy {
                             }
                             "user_question_request" if i.role == "coordinator"
                                 && i.stage.as_deref() == Some(lifecycle::obstacles::DECISION_STAGE) => {
-                                lifecycle::obstacles::ask_decision_with_language_tx(
-                                    db, &i.task, &c.channel_id, key, &arguments, display_in_task_language,
-                                )
+                                // Only a declared, genuine owner decision reaches the owner.
+                                let authored = lifecycle::obstacles::decision_question_is_authored(db, &i.task, &c.channel_id)
+                                    .unwrap_or(false);
+                                (if authored { lifecycle::owner_gate::require_request(&arguments) } else { Ok(()) })
+                                    .and_then(|()| {
+                                    lifecycle::obstacles::ask_decision_with_language_tx(
+                                        db, &i.task, &c.channel_id, key, &arguments, display_in_task_language,
+                                    )
+                                })
                             }
                             "user_question_request" if i.role == "coordinator" => {
-                                lifecycle::skill_proposals::request(db, &root, &i.task, &c.channel_id, key, &arguments)
+                                lifecycle::owner_gate::require_request(&arguments).and_then(|()| {
+                                    lifecycle::skill_proposals::request(db, &root, &i.task, &c.channel_id, key, &arguments)
+                                })
                             }
                             "verification_submit" if i.role=="coordinator" => lifecycle::reconciliation::submit_verification_tx(db,&i.task,&c.channel_id,key,&arguments),
                             "replan_request" | "scope_request" | "escalation_request" => lifecycle::domain::propose_replan_tx(db,&i.task,&c.channel_id,key,&name,&arguments),

@@ -947,14 +947,23 @@ INCOMPLETE (`review_partial_coverage: true`, the reviewer's own verdict kept as
 `reviewer_verdict`, a `REVIEW_PARTIAL_COVERAGE` event) with a `not_covered` item
 naming the unread files, under the `tool_unavailable` blocker, so the task does not
 advance to verification. The `unverified` runtime check `Changed files the reviewer
-did not read` still discloses them. The INCOMPLETE routing then applies: one
-follow-up review slice covers the unread files (the lineage's earlier refusals do
-not excuse them in that slice), and a slice that again leaves them unread goes to
-the owner, whose accept-as-is decision is the explicit scope exception that lets
-the task continue with the files disclosed as unverified. The same holds for
+did not read` still discloses them. Each such `not_covered` item carries
+`required_files`, the number of required files it leaves uncovered. The runtime
+then reviews them in further review slices by itself, never as an owner question:
+each slice is a `REVIEW_RERUN` with `coverage_chunk: true`, `required_gap` and
+`slice`, routed like the earlier follow-up review (the lineage's earlier refusals do
+not excuse its files). Slices continue while each leaves fewer required files
+uncovered, up to the number of 200-file packets the first gap needs plus two and at
+most 16 per revision; they record `REVIEW_CYCLE_RESET` (`reason: coverage_chunk`)
+so they never use the revision's review-cycle budget. Completion still requires every
+required file reviewed. A slice that covers nothing new ends the slices: the gap
+stays a `tool_unavailable` dead end (`REVIEW_DEAD_END_ROUTED`) and takes the
+technical continuation ladder, never an owner decision. The same holds for
 required changed files beyond the packet's individual list (200 files) once the
 task's own files are known; the follow-up packet lists the files no earlier
-completed review read first, so a large change is reviewed in slices. A count of
+completed review read first, so a large change is reviewed in slices (owner store
+2026-12-11: 506 required files beyond the list met one follow-up and the owner was
+asked whether to continue in parts). A count of
 unattributed changes beyond the list stays a disclosed limit only (owner store
 2026-11-21: one review was refused five times for 32 small generated SVG files and
 the task waited on the owner). A coverage refusal also delivers: its `inline_reads` holds the current pages of the missing changed files (continuing after the lines this channel already read, at most about 64 KB per refusal, never a protected path or a file outside the reviewer's read scope), read on the reviewer's channel and recorded exactly as the same `project_read` would be, so the next identical submission passes; a `review_predecessor_reports_required` refusal delivers the required reports through their last page the same way (the `REPORT_PAGE_READ` receipt). A `read_batch` page is cut to fit the batch's inline item bound so a batched read always records its coverage. The count belongs to the review lineage and the file's exact

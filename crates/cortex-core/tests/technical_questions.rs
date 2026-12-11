@@ -205,3 +205,44 @@ fn an_equivalent_question_is_not_opened_while_one_is_pending() {
     assert!(ask(&s, &p, "t", "q2", args).is_err());
     assert_eq!(open_questions(&s, "t"), 1);
 }
+
+/// Owner store 2026-12-11: the coordinator asked the owner whether to continue in
+/// parts because the independent review left 506 required files uncovered. A process
+/// question is refused back to its author with nothing opened or recorded; a genuine
+/// owner decision with its declared category is asked.
+#[test]
+fn a_process_question_is_refused_and_a_genuine_owner_decision_is_asked() {
+    use cortex_core::lifecycle::owner_gate;
+    let p = Project::new();
+    let s = p.open();
+    TaskMachine::new(&s).create("t", "goal", "owner").unwrap();
+    planning(&s, "t");
+    for (key, question) in [
+        (
+            "coverage",
+            "The independent review left 506 required files uncovered. Continue in parts or stop?",
+        ),
+        ("uncommitted", "Commit the uncommitted files before closing?"),
+        ("worktree", "Keep the worktree copy of the old attempt?"),
+    ] {
+        let args = json!({"question":question,"options":["Continue","Stop"],"recommended":1,
+            "owner_decision_kind":"ambiguous_goal","why_only_owner":"The scope is unclear."});
+        let refused = ask(&s, &p, "t", key, args).unwrap_err();
+        assert_eq!(refused.code(), owner_gate::PROCESS_MATTER, "{question}");
+    }
+    // The tool boundary also requires the declared category.
+    let undeclared = json!({"question":"Which tier first?","options":["Monthly","Yearly"]});
+    assert_eq!(
+        owner_gate::require_request(&undeclared).unwrap_err().code(),
+        owner_gate::KIND_REQUIRED
+    );
+    assert_eq!(open_questions(&s, "t"), 0);
+    assert!(events(&s, "t", "USER_QUESTION_REQUESTED").is_empty());
+    let genuine = json!({"question":"Which subscription tier should the pricing page lead with?",
+        "options":["Monthly","Yearly"],"recommended":2,
+        "owner_decision_kind":"product_choice","why_only_owner":"Pricing emphasis is a product choice."});
+    owner_gate::require_request(&genuine).unwrap();
+    let reply = ask(&s, &p, "t", "genuine", genuine).unwrap();
+    assert_eq!(reply["state"], "WAITING_USER", "{reply}");
+    assert_eq!(open_questions(&s, "t"), 1);
+}
