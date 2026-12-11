@@ -146,6 +146,34 @@ describe("a background update keeps every screen as the owner left it", () => {
     });
   });
 
+  it("Work details: the open Run details, its Spend and the panel's scroll, also when a read comes back without the spend", async () => {
+    const spent = (state: WorkspaceState, on: boolean) => {
+      const task = state.tasks.find(t => t.id === "c-work")!;
+      task.spend = on ? { workingMs: 5_160_000, workingSince: null, lastProgressAt: null, stalledSince: null, sessions: 102, turns: 158, reportedTurns: 158,
+        tokens: 152_600_000, lastFailures: [], engines: [], timeBreakdown: { wallMs: 5_160_000, observedAt: 0, openCategory: null, truncated: false,
+          categories: [{ key: "coordinator", ms: 5_160_000, count: 1 }], counts: { assignments: 1, reviewStarts: 0, retries: 0, refusals: 0, verificationFailures: 0 } } } : undefined;
+      return state;
+    };
+    const p = await mount("/m/<M>/t/c-work/workers", spent(world(), true));
+    const overview = $<HTMLElement>(".work-dock-overview")!;
+    const fold = all<HTMLDetailsElement>(".work-fold").find(f => f.querySelector("summary")?.textContent?.includes("Run details"))!;
+    fold.querySelector("summary")!.click(); await settle();
+    const spend = $<HTMLElement>("[data-spend]", fold)!;
+    expect(all(".ws-metric dd:first-of-type", spend).map(n => n.textContent)).toEqual(["1 h 26 min", "102", "158", "152.6M"]);
+    const time = all<HTMLDetailsElement>(".work-fold").find(f => f.querySelector("summary")?.textContent?.includes("Where the time went"))!;
+    scrolledTo(overview, 600);
+    // A read of other tasks' facts carries this task without its spend: what was recorded stays on screen, and nothing moves.
+    p.emit(projection("2", spent(world(), false))); await settle();
+    expect($(".work-dock-overview")).toBe(overview);
+    expect(fold.open).toBe(true);
+    expect($("[data-spend]", fold)).toBe(spend);
+    expect(time.isConnected).toBe(true);
+    expect(overview.scrollTop).toBe(600);
+    p.emit(projection("3", spent(news("c-work"), true))); await settle();
+    expect($("[data-spend]", fold)).toBe(spend);
+    expect(overview.scrollTop).toBe(600);
+  });
+
   it("Work details: the selected worker, its opened goal and step, and the stream's scroll", async () => {
     const p = await mount("/m/<M>/t/c-work/workers/w-be2");
     $<HTMLButtonElement>(".ws-head-toggle")!.click(); await settle();

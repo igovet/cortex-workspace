@@ -1,4 +1,5 @@
 import { ProjectCiEvidence } from "./project-release";
+import { keepScroll } from "./keep-scroll";
 import { ReleaseChecks } from "./release-qualification";
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { capabilityOf, FEATURES, isAnswered, isOpen, type Activity, type CommandReceipt, type Decision, type OwnerHoldAction, type TimelineEntry, type Worker } from "@cortex/workspace-domain";
@@ -2004,7 +2005,7 @@ export function TaskPage(props: { id: string }) {
 function WorkOverview(props: { model: Accessor<SessionModel>; now: number; route: TaskRoute; onRoster: () => void }) {
   const ws = useWs();
   const first = createTaskFirstView(ws, props.model, "workers", () => [factsRead(ws, props.model())]);
-  return <section class="work-dock-overview" aria-label="Work details" aria-busy={first.loading() || undefined}>
+  return <section class="work-dock-overview" ref={el => keepScroll(el, () => props.model().view.id)} aria-label="Work details" aria-busy={first.loading() || undefined}>
     <Show when={!first.loading()} fallback={<Skeleton kind="list" label="Loading the workers…" />}>
       <TaskWorkDetails m={props.model()} now={props.now} progress={progressLine(props.model(), false)} roster={
         <button type="button" class="work-fold-link work-dock-roster-open" aria-label="Open worker directory" onClick={props.onRoster}>

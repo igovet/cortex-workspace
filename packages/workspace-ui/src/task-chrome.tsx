@@ -1,7 +1,7 @@
 import { taskBranch } from "./task-branch";
 import { externalWaiters, recordedCoordinatorRoute } from "./session-model";
-import { createEffect, createMemo, createSignal, on, Show, type JSX } from "solid-js";
-import { capabilityOf, effectiveProfile, taskRenamable, type Activity, type CommandReceipt, type Task, type Worker } from "@cortex/workspace-domain";
+import { createEffect, createMemo, createSignal, Index, on, Show, type JSX } from "solid-js";
+import { capabilityOf, effectiveProfile, taskRenamable, type Activity, type CommandReceipt, type Task, type TaskSpend, type Worker } from "@cortex/workspace-domain";
 import { asOf, automaticAcceptanceHold, clock, dayClock, engineLimits, finishHandoff, humanStatus, nothingToCommit, ownerHold, sameBranch, windowTitle, sprintModeLabel, sprintTitle, type TaskView } from "./selectors";
 import { useWs } from "./ctx";
 import { taskActionsFor } from "./task-actions-model";
@@ -16,12 +16,13 @@ import { behindTarget, checksLine, conflictLine, finishBlocked, mergeControls, t
 import { pauseSettingsPage, checkedResult, checksOf, closeBlocked, closeConsequences, contextLine, duration, elapsedOf, externalDoneBlocked, externalExitPending, languageLabel, modeLabel, pausedExternalClose, pausedExternalCloseBlocked, resumeState, sessionModel, stateChip, stoppedAt, stopLabel, taskSettings, tokens, unconfirmedState, usesMachineRoute, workerLabel, workerState, type SessionModel } from "./session-model";
 import { StopCommand, VERIFICATION } from "./worker";
 import { archiveBlocked, ARCHIVE_STOP_UNCONFIRMED } from "./git-actions-model";
-import { spendRows, StallBadge, useLiveSpend } from "./task-spend";
+import { spendDetailRows, spendMetrics, SpendMetrics, StallBadge, useLiveSpend } from "./task-spend";
+import { Kv } from "./kv";
 import { breakdownView, TimeBreakdownView } from "./time-breakdown";
 import { CheckRows } from "./review";
 import { WorkFold } from "./work-dock";
 import { LoadingStrip } from "./skeleton";
-import { autoOf, autoRouteRows, autoText } from "./auto-route";
+import { autoOf, autoRouteFacts, autoText, escalationParts } from "./auto-route";
 import { PROFILE_SOURCE_WORD, ProfileMenu, profileName } from "./profile-pick";
 
 const useModel = (id: () => string) => {
@@ -149,13 +150,6 @@ export function TaskActions(props: { view: TaskView; git?: JSX.Element; place?: 
   </>;
 }
 
-/** A row with nothing to say is left out, never shown as an empty line. */
-// Keyed by each row's label: the rows are built afresh on every read, and a row rebuilt for nothing drops the text the owner selected in it.
-const Kv = (props: { rows: [string, string, boolean?][] }) => {
-  // A label shown twice (two engines' windows of one name) keeps one row each.
-  const rows = () => { const seen = new Map<string, number>(); return props.rows.filter(r => r[1]).map(r => { const n = seen.get(r[0]) ?? 0; seen.set(r[0], n + 1); return { key: `${r[0]}#${n}`, r }; }); };
-  return <dl class="kv"><Keyed each={rows()} by={x => x.key}>{x => <><dt>{x().r[0]}</dt><dd class={x().r[2] ? "mono" : undefined}>{x().r[1]}</dd></>}</Keyed></dl>;
-};
 /**
  * The Work details overview. Current workers is always the last block: a running command appearing or ending under a worker
  * changes only that block's height, so nothing above it moves. The task plan lives with the conversation, not here.
@@ -165,8 +159,16 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
   const m = () => props.m;
   const [stopping, setStopping] = createSignal<{ worker: Worker; item: Activity } | null>(null);
   const t = () => m().view.task;
-  const spend = useLiveSpend(t);
-  const taskSpendRows = createMemo(() => spendRows(spend()));
+  // What a task spent only grows: a read that came back without it (one that read other tasks' facts) is no news, and dropping
+  // it took the Spend section and the time fold out and back, so the panel's height jumped under the owner's scroll.
+  const steadySpend = createMemo<{ id: string; spend: TaskSpend | undefined }>(prev => {
+    const task = t();
+    return task.spend || prev?.id !== task.id ? { id: task.id, spend: task.spend } : prev;
+  });
+  const spentTask = () => ({ ...t(), spend: steadySpend().spend });
+  const spend = useLiveSpend(spentTask);
+  const taskSpendMetrics = createMemo(() => spendMetrics(spend()));
+  const taskSpendRows = createMemo(() => spendDetailRows(spend()));
   const autoModelLabel = (engine: string | null, id: string) => {
     const catalogue = m().view.machine.config.catalogue as Record<string, { models: { id: string; label: string }[] } | undefined>;
     return (engine ? catalogue[engine]?.models.find(x => x.id === id)?.label : undefined) ?? id;
@@ -281,8 +283,8 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
           <button class="btn btn-line btn-sm ws-mt8" type="button" onClick={() => { if (!ws.panels.terminalOpen()) ws.toggleTerminal(); }}>Open terminal here</button>
         </Show>
       </WorkFold></Show>
-      <Show when={t().spend?.timeBreakdown}>{b =>
-        <WorkFold label="Where the time went" icon="hourglass" value={breakdownView(b(), ws.store.clock())?.summary} defer><TimeBreakdownView task={t()} /></WorkFold>}</Show>
+      <Show when={steadySpend().spend?.timeBreakdown}>{b =>
+        <WorkFold label="Where the time went" icon="hourglass" value={breakdownView(b(), ws.store.clock())?.summary} defer><TimeBreakdownView task={spentTask()} /></WorkFold>}</Show>
       <WorkFold label="Run details" icon="settings" defer>
         <Show when={m().view.sprint}>{s => <div class="ins-sec"><div class="ins-h"><span>Sprint</span></div>
           <Kv rows={[["Sprint", sprintTitle(s())], ["Run mode", sprintModeLabel[s().runMode]], ["Blocks", `${blocks()} task${blocks() === 1 ? "" : "s"}`]]} /></div>}</Show>
@@ -301,10 +303,15 @@ export function TaskWorkDetails(props: { m: SessionModel; now: number; progress:
           </div></div>
         {/* Cortex Adaptive Auto: what the runtime resolved for the coordinator, and why. */}
         <Show when={t().coordinatorResolution}>{r =>
-          <div class="ins-sec" data-auto-route=""><div class="ins-h"><span>Auto routing</span></div><Kv rows={autoRouteRows(r(), autoModelLabel)} /></div>}</Show>
+          <div class="ins-sec" data-auto-route=""><div class="ins-h"><span>Auto routing</span></div><Kv rows={autoRouteFacts(r(), autoModelLabel)} />
+            <Show when={r().escalations.length}><div class="kv-sub">{r().escalations.length > 1 ? `Escalations · ${r().escalations.length}` : "Escalation"}</div>
+              <ol class="ws-escalations"><Index each={r().escalations}>{e => {
+                const parts = () => escalationParts(e(), id => autoModelLabel(r().resolution?.selection?.engine ?? null, id));
+                return <li><span class="ws-escalation-route">{parts().route}</span><span class="ws-escalation-note">{parts().note}</span></li>;
+              }}</Index></ol></Show></div>}</Show>
         {/* What the task spent, as its engines reported it (`native_progress`). */}
-        <Show when={taskSpendRows().length > 0}>
-          <div class="ins-sec"><div class="ins-h"><span>Spend</span></div><Kv rows={taskSpendRows()} /></div>
+        <Show when={taskSpendMetrics().length > 0}>
+          <div class="ins-sec" data-spend=""><div class="ins-h"><span>Spend</span></div><SpendMetrics metrics={taskSpendMetrics()} /><Kv rows={taskSpendRows()} /></div>
         </Show>
         <Show when={usage().length > 0}>
           <div class="ins-sec"><div class="ins-h"><span>Usage</span></div><Kv rows={usage()} /></div>

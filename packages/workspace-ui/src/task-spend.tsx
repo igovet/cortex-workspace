@@ -1,4 +1,4 @@
-import { createSignal, Show } from "solid-js";
+import { createSignal, Index, Show } from "solid-js";
 import { engineLabel, type EngineKey, type Task, type TaskSpend } from "@cortex/workspace-domain";
 import { useWs } from "./ctx";
 import { createTicker } from "./freshness";
@@ -29,11 +29,22 @@ function tokenText(tokens: number | null, reported: number, turns: number): stri
   return reported < turns ? `${spendCount(tokens)}, reported for ${reported} of ${plural(turns, "turn")}` : spendCount(tokens);
 }
 
-/** The rows of a task's Spend section. A task with nothing recorded yet has none. */
-export function spendRows(spend: TaskSpend | undefined): [string, string][] {
-  if (!spend || (spend.workingMs === 0 && spend.sessions === 0 && spend.turns === 0)) return [];
-  const rows: [string, string][] = [["Time working", spendDuration(spend.workingMs)], ["Engine sessions", String(spend.sessions)], ["Turns", String(spend.turns)],
-    ["Tokens", tokenText(spend.tokens, spend.reportedTurns, spend.turns)]];
+const spent = (spend: TaskSpend | undefined): spend is TaskSpend => !!spend && !(spend.workingMs === 0 && spend.sessions === 0 && spend.turns === 0);
+/** A headline figure of the Spend section: a short value, and a note under it when the figure is partial. */
+export type SpendMetric = { label: string; value: string; note?: string };
+/** The headline figures of a task's Spend section, each short enough for one line of a metric tile. None before anything is recorded. */
+export function spendMetrics(spend: TaskSpend | undefined): SpendMetric[] {
+  if (!spent(spend)) return [];
+  const tokens: SpendMetric = spend.tokens === null ? { label: "Tokens", value: "—", note: "Not reported" }
+    : spend.reportedTurns < spend.turns ? { label: "Tokens", value: spendCount(spend.tokens), note: `Reported for ${spend.reportedTurns} of ${plural(spend.turns, "turn")}` }
+    : { label: "Tokens", value: spendCount(spend.tokens) };
+  return [{ label: "Time working", value: spendDuration(spend.workingMs) }, { label: "Sessions", value: String(spend.sessions) },
+    { label: "Turns", value: String(spend.turns) }, tokens];
+}
+/** The Spend rows under the headline figures: each engine and model, the last progress, what the last attempts hit and the next retry. */
+export function spendDetailRows(spend: TaskSpend | undefined): [string, string][] {
+  if (!spent(spend)) return [];
+  const rows: [string, string][] = [];
   for (const e of spend.engines) {
     const name = e.engine ? `${engineLabel(e.engine as EngineKey)} · ${e.modelLabel ?? e.model}` : "Unattributed";
     const tokens = e.tokens === null ? "tokens not reported" : `${tokenText(e.tokens, e.reportedTurns, e.turns)} tokens`;
@@ -43,6 +54,17 @@ export function spendRows(spend: TaskSpend | undefined): [string, string][] {
   if (spend.lastFailures.length) rows.push(["Last attempts hit", spend.lastFailures.join("; ")]);
   if (spend.retryNotBefore != null) rows.push(["Next retry", clock(spend.retryNotBefore)]);
   return rows;
+}
+/** The rows of a task's Spend section, as plain label and value pairs. A task with nothing recorded yet has none. */
+export function spendRows(spend: TaskSpend | undefined): [string, string][] {
+  if (!spent(spend)) return [];
+  return [["Time working", spendDuration(spend.workingMs)], ["Engine sessions", String(spend.sessions)], ["Turns", String(spend.turns)],
+    ["Tokens", tokenText(spend.tokens, spend.reportedTurns, spend.turns)], ...spendDetailRows(spend)];
+}
+/** The headline figures as a grid of tiles: two across in a narrow panel, four across in a wider one. Updated in place as the time ticks. */
+export function SpendMetrics(props: { metrics: SpendMetric[] }) {
+  return <dl class="ws-metrics" aria-label="Spend figures"><Index each={props.metrics}>{x =>
+    <div class="ws-metric"><dt>{x().label}</dt><dd class="tnum">{x().value}</dd><Show when={x().note}><dd class="ws-metric-note">{x().note}</dd></Show></div>}</Index></dl>;
 }
 
 /** One line for the top of Work details: "3 h 12 min working · 2 sessions · 42 turns · 1.2M tokens". */

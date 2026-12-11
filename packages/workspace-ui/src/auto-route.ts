@@ -105,6 +105,23 @@ export function escalationText(e: CoordinatorResolution["escalations"][number], 
  * escalation. A fact the runtime has not recorded is left out. `model` names a model id for display.
  */
 export function autoRouteRows(r: CoordinatorResolution, model: (engine: string | null, id: string) => string): [string, string][] {
+  const rows = autoRouteFacts(r, model), s = r.resolution?.selection ?? null;
+  r.escalations.forEach((e, i) => rows.push([r.escalations.length > 1 ? `Escalation ${i + 1}` : "Escalation", escalationText(e, id => model(s?.engine ?? null, id))]));
+  return rows;
+}
+/**
+ * One recorded escalation for a compact list: the route it moved ("Opus High → Opus Extra high") and, apart, what kind of
+ * step it was, what asked for it and why ("Effort · fix loop · Wider than described.").
+ */
+export function escalationParts(e: CoordinatorResolution["escalations"][number], model: (id: string) => string): { route: string; note: string } {
+  const kind = e.kind === "effort" ? "Effort" : e.kind === "model" ? "Model" : e.kind === "step" ? "Step up" : e.kind === "availability" ? "Availability" : "Route";
+  const end = (s: { model: string | null; effort: string | null }) =>
+    [s.model ? model(s.model) : null, s.effort ? effortLabel(s.effort) : null].filter(Boolean).join(" ") || "not recorded";
+  const by = e.requestedBy === "coordinator" ? "requested by the coordinator" : e.trigger ? e.trigger.replace(/_/g, " ") : null;
+  return { route: `${end(e.from)} → ${end(e.to)}`, note: [kind, by, e.reason].filter(Boolean).join(" · ") };
+}
+/** The facts of `autoRouteRows` without its escalations, which Run details lists on their own. */
+export function autoRouteFacts(r: CoordinatorResolution, model: (engine: string | null, id: string) => string): [string, string][] {
   const rows: [string, string][] = [["Mode", `${autoText(r)}${r.adaptiveEscalation ? ", adaptive escalation" : ""}`]];
   const res = r.resolution, s = res?.selection ?? null;
   if (!res) rows.push(["Resolved route", "Chosen when the task starts"]);
@@ -120,6 +137,5 @@ export function autoRouteRows(r: CoordinatorResolution, model: (engine: string |
   if (why) rows.push(["Selection reason", why]);
   const sure = confidenceText(r);
   if (sure) rows.push(["Classification confidence", sure]);
-  r.escalations.forEach((e, i) => rows.push([r.escalations.length > 1 ? `Escalation ${i + 1}` : "Escalation", escalationText(e, id => model(s?.engine ?? null, id))]));
   return rows;
 }

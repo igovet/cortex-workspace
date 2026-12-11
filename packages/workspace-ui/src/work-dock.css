@@ -63,6 +63,35 @@
 .work-dock-overview .ins-h > span + span { font-weight: 400; letter-spacing: 0; text-transform: none; }
 .work-dock-overview .kv { grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 6px 14px; margin: 0; font: 400 13px/1.5 var(--font); }
 .work-dock-overview .kv dd { text-align: end; }
+/* Label and value rows (Kv): a short value on its label's line, at the end and never wrapped, the label wrapping instead; a
+   long value (data-stack) under its label as left-aligned secondary text across the whole width. Never a narrow value column. */
+.kv.kv-split { display: flex; flex-direction: column; gap: 6px; max-width: 40rem; }
+.kv.kv-split > .kv-row { display: flex; align-items: baseline; gap: 2px 14px; min-width: 0; }
+.kv.kv-split > .kv-row > dt { flex: 1 1 0; min-width: 0; overflow-wrap: break-word; }
+.kv.kv-split > .kv-row > dd { flex: 0 0 auto; min-width: 0; max-width: 75%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal; text-align: end; }
+.kv.kv-split > .kv-row[data-stack] { flex-direction: column; align-items: stretch; }
+.kv.kv-split > .kv-row[data-stack] > dt { flex: none; min-width: 0; }
+.kv.kv-split > .kv-row[data-stack] > dd { max-width: none; color: var(--fg-2); text-align: start; white-space: normal; overflow-wrap: break-word; }
+.kv.kv-split > .kv-row[data-stack] > dd.mono { white-space: nowrap; }
+.kv-split + .ws-metrics, .ws-metrics + .kv-split { margin-top: 10px; }
+.ws-metrics + .kv-split:empty { display: none; }
+/* Nothing in Work details is wider than the panel: a status line wraps, and the profile picker and its button wrap and cut. */
+.work-dock-overview .cap > .st { white-space: normal; align-items: baseline; }
+.work-dock-overview .row:has(> .pick) { flex-wrap: wrap; min-width: 0; }
+.work-dock-overview .row > .pick { min-width: 0; max-width: 100%; }
+/* Recorded escalations: the route moved on one line, what asked for it and why under it. */
+.kv-sub { margin: 12px 0 4px; color: var(--fg-3); }
+.ws-escalations { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.ws-escalations > li { display: flex; flex-direction: column; min-width: 0; padding-inline-start: 10px; border-inline-start: 2px solid var(--line-strong); }
+.ws-escalation-route { color: var(--fg); overflow-wrap: break-word; }
+.ws-escalation-note { color: var(--fg-2); overflow-wrap: break-word; }
+/* Spend's headline figures: a grid of tiles, two across up to a wide panel and four across in one (a working time such as "21 h 26 min" needs a tile of about 110 px). */
+.ws-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 0; }
+@container work-dock (min-width: 600px) { .ws-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.ws-metric { display: flex; flex-direction: column; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--bg-raised); }
+.ws-metric > dt { color: var(--fg-3); font-size: var(--t-cap); line-height: var(--lh-ui); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ws-metric > dd { margin: 0; color: var(--fg); font-size: var(--t-ui); font-weight: var(--w-medium); line-height: var(--lh-tight); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ws-metric > dd.ws-metric-note { margin-top: 2px; color: var(--fg-2); font-size: var(--t-cap); font-weight: var(--w-regular); line-height: var(--lh-ui); white-space: normal; overflow-wrap: break-word; }
 .work-dock-worker {
   display: block;
   line-height: 1.5;
@@ -189,7 +218,7 @@
 .work-fold-value + .work-fold-chevron { margin-inline-start: 0; }
 .work-fold[open] > summary .work-fold-chevron { transform: rotate(90deg); }
 .work-fold-body { padding: 0 0 12px; overflow-wrap: anywhere; }
-.work-fold-body .kv dd { white-space: normal; overflow-wrap: anywhere; }
+.work-fold-body .kv:not(.kv-split) dd { white-space: normal; overflow-wrap: anywhere; }
 .work-check-source { color: var(--fg-2); font-size: var(--t-cap); margin: 2px 0 8px; }
 html[data-shell="phone"] .work-folds :is(.work-fold > summary, .work-fold-link) { min-height: 44px; }
 
