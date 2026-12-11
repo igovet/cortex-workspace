@@ -294,6 +294,23 @@ fn ordinary_peer_blocks(
     )?)
 }
 
+/// Tasks admitted earlier into this task's sprint batch that have not released their
+/// writers yet: the ordinary integration lets them go first on overlapping paths.
+pub(super) fn unreleased_earlier_peers(db: &Connection, task: &str) -> CoreResult<Vec<String>> {
+    let Some(batch) = batch(db, task)? else {
+        return Ok(Vec::new());
+    };
+    let peers = peers(db, task, &batch)?;
+    let Some(position) = peers.iter().position(|peer| peer.task == task) else {
+        return Ok(Vec::new());
+    };
+    Ok(peers[..position]
+        .iter()
+        .filter(|peer| !peer.released)
+        .map(|peer| peer.task.clone())
+        .collect())
+}
+
 pub(super) fn require_ordinary_integration(
     db: &Connection,
     task: &str,

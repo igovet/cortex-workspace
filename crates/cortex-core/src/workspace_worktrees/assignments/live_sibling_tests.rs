@@ -256,3 +256,36 @@ fn refused_transfer_without_live_siblings_is_not_deferred() {
     assert!(events_of(&store, "ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED").is_empty());
     assert_eq!(worktree_state(&store, "a1"), "bound");
 }
+
+/// A sibling whose node already failed is not live, even while its worker slot
+/// still waits for observed process exit: the refusal is not deferred behind it.
+#[test]
+fn refused_transfer_does_not_wait_for_a_failed_sibling() {
+    let fixture = Fixture::new();
+    let (store, trees, owner) = setup(&fixture);
+    let root = store.key().checkout_root().to_path_buf();
+    select_ordinary(&store, &["a1", "a2"]);
+    let emu = provision(&store, "fixture", &owner, "a1", &trees).unwrap();
+    provision(&store, "fixture", &owner, "a2", &trees).unwrap();
+    hold_live(&store, "a2");
+    store
+        .write(|db| {
+            db.execute(
+                "UPDATE runtime_nodes SET status='failed' WHERE assignment_ref='a2'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    fs::write(emu.path().join("alpha.txt"), "emulator evidence\n").unwrap();
+    settle(&store, "a1");
+    git(&root, &["checkout", "-q", "-b", "elsewhere"]);
+    assert_ne!(
+        integrate_ready(&store, "fixture", &owner)
+            .err()
+            .map(|error| error.code()),
+        Some("assignment_worktree_target_busy")
+    );
+    assert!(events_of(&store, "ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED").is_empty());
+    assert_eq!(worktree_state(&store, "a1"), "bound");
+}

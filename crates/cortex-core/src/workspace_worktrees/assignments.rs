@@ -2833,18 +2833,45 @@ fn defer_behind_live_writers(
     }
     store.write(|db| {
         ownership::check_tx(db, task, owner)?;
-        let mut live = db.prepare(
-            "SELECT DISTINCT assignment_ref FROM capacity_reservations
-             WHERE task_id=?1 AND kind='worker' AND state!='released'
-               AND assignment_ref IS NOT NULL AND assignment_ref!=?2
-             ORDER BY assignment_ref",
-        )?;
-        let live = live
-            .query_map((task, assignment), |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let live = live_sibling_workers(db, task, assignment)?;
         if live.is_empty() {
             return Ok(false);
         }
+        record_deferral(db, task, assignment, code, &live, &[])
+    })
+}
+
+/// Sibling workers of the task that are actually live: a worker slot still reserved
+/// for an assignment whose node is still running in the current revision. A failed,
+/// completed, cancelled or replaced node never counts, even while its slot waits for
+/// observed process exit.
+fn live_sibling_workers(db: &Connection, task: &str, assignment: &str) -> CoreResult<Vec<String>> {
+    let mut live = db.prepare(
+        "SELECT DISTINCT c.assignment_ref FROM capacity_reservations c
+         JOIN runtime_tasks t ON t.task_id=c.task_id
+         JOIN runtime_nodes n ON n.task_id=c.task_id AND n.revision=t.revision
+           AND n.assignment_ref=c.assignment_ref AND n.status='running'
+         WHERE c.task_id=?1 AND c.kind='worker' AND c.state!='released'
+           AND c.assignment_ref IS NOT NULL AND c.assignment_ref!=?2
+         ORDER BY c.assignment_ref",
+    )?;
+    let live = live
+        .query_map((task, assignment), |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(live)
+}
+
+/// Record, once per distinct cause, that a completed copy's transfer waits. The wait is
+/// durable and names what it waits for, so a pass that only polls is never silent.
+fn record_deferral(
+    db: &Connection,
+    task: &str,
+    assignment: &str,
+    code: &str,
+    live: &[String],
+    holders: &[String],
+) -> CoreResult<bool> {
+    {
         let Some(revision) = db
             .query_row(
                 "SELECT revision FROM assignment_worktrees WHERE task_id=? AND assignment_ref=?
@@ -2856,10 +2883,13 @@ fn defer_behind_live_writers(
         else {
             return Ok(false);
         };
-        let evidence = json!({
+        let mut evidence = json!({
             "revision":revision,"assignment_ref":assignment,"reason":code,
             "waiting_for":live,
         });
+        if !holders.is_empty() {
+            evidence["destination_holders"] = json!(holders);
+        }
         let previous: Option<String> = db
             .query_row(
                 "SELECT payload_json FROM runtime_events WHERE task_id=? AND actor='runtime'
@@ -2885,6 +2915,32 @@ fn defer_behind_live_writers(
             )?;
         }
         Ok(true)
+    }
+}
+
+/// A transfer refused because its destination is busy (the repository lock, a
+/// sprint peer that goes first, another task's writer or review) waits on the next
+/// pass. Record that wait with its live siblings and the other tasks of the sprint
+/// batch still ahead of it.
+fn record_busy_deferral(
+    store: &Store,
+    task: &str,
+    owner: &ownership::OwnerEpoch,
+    assignment: &str,
+) -> CoreResult<()> {
+    store.write(|db| {
+        ownership::check_tx(db, task, owner)?;
+        let live = live_sibling_workers(db, task, assignment)?;
+        let holders = sprint::unreleased_earlier_peers(db, task)?;
+        record_deferral(
+            db,
+            task,
+            assignment,
+            "assignment_worktree_target_busy",
+            &live,
+            &holders,
+        )
+        .map(|_| ())
     })
 }
 
@@ -3084,6 +3140,9 @@ fn integrate_ready_inner(
             Err(error) if error.code() == "assignment_worktree_target_busy" => {
                 // Each transfer has its own admission. A busy path leaves
                 // its source bound while independent results settle.
+                if !unfinished {
+                    record_busy_deferral(store, task, owner, &assignment)?;
+                }
                 deferred = Some(error);
             }
             Err(error)

@@ -1463,6 +1463,85 @@ mod lane_tests {
         fs::remove_dir_all(fixture).unwrap();
     }
 
+    /// A failed node is decided while a completed copy's transfer only waits for a busy
+    /// destination: the failure returns to the coordinator at once, both in a running
+    /// driver and in the first pass after a service start, and the copy stays bound.
+    #[tokio::test]
+    async fn failed_node_is_decided_while_a_completed_copy_waits_for_a_busy_destination() {
+        use crate::native_runtime::{Runtime, UnqualifiedRoutes};
+        use cortex_core::lifecycle::TaskMachine;
+        use std::{fs, sync::Arc};
+
+        for startup in [false, true] {
+            let fixture = std::env::temp_dir().join(format!(
+                "failed-busy-{startup}-{}",
+                crate::identity().unwrap()
+            ));
+            let root = fixture.join("project");
+            let state = fixture.join("state");
+            fs::create_dir(&fixture).unwrap();
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(&state).unwrap();
+            // Another holder keeps the destination busy for the whole test.
+            let repo = settings::Lock::try_new(&state, &git::repo_lock(&root))
+                .unwrap()
+                .unwrap();
+            let runtime = {
+                let (root, state) = (root.clone(), state.clone());
+                tokio::task::spawn_blocking(move || {
+                    let mut runtime =
+                        Runtime::open(&root, "project", Arc::new(UnqualifiedRoutes)).unwrap();
+                    Arc::get_mut(&mut runtime.host).unwrap().workspace_state = Some(state);
+                    Arc::new(runtime)
+                })
+                .await
+                .unwrap()
+            };
+            let owner = runtime.host.executor.publication(|store| {
+                let owner = TaskMachine::new(store).create("busy", "Busy", "owner")?;
+                store.write(|db| {
+                    db.execute("UPDATE runtime_tasks SET state='EXECUTING',revision=1 WHERE task_id='busy'", [])?;
+                    db.execute_batch("INSERT INTO runtime_nodes VALUES
+                        ('busy',1,'shell','worker-explorer','Shell','[]','[]','execution','completed','shell-assignment','{}'),
+                        ('busy',1,'emu','worker-explorer','Emulator','[]','[]','execution','failed','emu-assignment','{\"summary\":\"The emulator crashed.\"}'),
+                        ('busy',1,'qualify','worker-explorer','Qualify','[\"shell\",\"emu\"]','[]','execution','pending',NULL,NULL);")?;
+                    db.execute("INSERT INTO assignment_worktrees
+                        VALUES ('busy',1,'shell','shell-assignment',?,'bound','{}','{}',NULL,NULL)", [owner.epoch])?;
+                    Ok(())
+                })?;
+                Ok(owner)
+            }).unwrap().await.unwrap().unwrap();
+            if startup {
+                runtime.recover_fixture().await.unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                loop {
+                    let returned: bool = runtime.host.executor.read(|db| Ok(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runtime_events WHERE task_id='busy' AND type='RETURNED_TO_COORDINATOR')",
+                        [], |r| r.get(0))?)).unwrap().await.unwrap().unwrap();
+                    if returned {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "the started driver never decided the failed node");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            } else {
+                let step = runtime.host.advance("busy".into(), owner.clone()).await;
+                assert_ne!(step.as_ref().ok().map(|s| s["checkoutWait"].clone()), Some(json!(true)));
+            }
+            let (reason, copy): (String, String) = runtime.host.executor.read(|db| Ok(db.query_row(
+                "SELECT (SELECT json_extract(payload_json,'$.reason') FROM runtime_events WHERE task_id='busy'
+                    AND type='RETURNED_TO_COORDINATOR' ORDER BY id LIMIT 1),
+                    (SELECT state FROM assignment_worktrees WHERE task_id='busy' AND assignment_ref='shell-assignment')",
+                [], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap().await.unwrap().unwrap();
+            assert_eq!(reason, "worker_failed");
+            assert_eq!(copy, "bound");
+            runtime.shutdown().await;
+            drop(runtime);
+            drop(repo);
+            fs::remove_dir_all(fixture).unwrap();
+        }
+    }
+
     /// The first screen waits for the machine's settings. They are read from local files, so a repository inspection that holds
     /// every inspection slot (a slow Git call on a large or remote-backed project) must not make them wait or refuse.
     #[tokio::test]

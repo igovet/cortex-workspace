@@ -271,7 +271,18 @@ fn retry_stopped_workers(db: &rusqlite::Transaction<'_>, task: &str) -> CoreResu
 enum ExecutionPreparation {
     Ready,
     Inactive,
+    /// A completed copy is not settled yet (process or custody evidence pending).
     CheckoutWait,
+    /// A completed copy's transfer waits for a destination another holder uses (the
+    /// repository lock, a sprint peer that goes first, another task's writer). Nothing
+    /// was applied; the copy stays bound and only its dependents wait.
+    CheckoutBusy,
+}
+
+impl ExecutionPreparation {
+    fn waits(&self) -> bool {
+        matches!(self, Self::CheckoutWait | Self::CheckoutBusy)
+    }
 }
 
 fn prepare_execution(
@@ -293,12 +304,10 @@ fn prepare_execution(
     }
     match crate::machine::settle_assignment_checkouts(store, machine_state, task, owner) {
         Ok(()) => Ok(ExecutionPreparation::Ready),
-        Err(error)
-            if matches!(
-                error.code(),
-                "assignment_worktree_target_busy" | "assignment_worktree_not_settled"
-            ) =>
-        {
+        Err(error) if error.code() == "assignment_worktree_target_busy" => {
+            Ok(ExecutionPreparation::CheckoutBusy)
+        }
+        Err(error) if error.code() == "assignment_worktree_not_settled" => {
             Ok(ExecutionPreparation::CheckoutWait)
         }
         Err(error) => Err(error),
@@ -385,7 +394,7 @@ impl NativeHost {
                     lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
                 }
                 use cortex_core::workspace::worktrees::assignments;
-                let settlement_pending = preparation == ExecutionPreparation::CheckoutWait
+                let settlement_pending = preparation.waits()
                     || assignments::pending_disposition(db, &t)?
                     || assignments::required_disposition(db, &t)?;
                 if !settlement_pending
@@ -586,6 +595,7 @@ impl NativeHost {
             match state {
                 TaskState::PlanReady | TaskState::Executing | TaskState::Reviewing => {
                     let mut checkout_wait = false;
+                    let mut checkout_busy = false;
                     if state == TaskState::Executing {
                         let t = task.clone();
                         let o = owner.clone();
@@ -610,7 +620,8 @@ impl NativeHost {
                                 json!({"state":state,"revision":revision,"assignments":[],"sharedConflict":conflict}),
                             );
                         }
-                        checkout_wait = settled == ExecutionPreparation::CheckoutWait;
+                        checkout_wait = settled.waits();
+                        checkout_busy = settled == ExecutionPreparation::CheckoutBusy;
                         if !checkout_wait {
                             self.drive_ready_outcomes(&task, &owner).await?;
                         }
@@ -665,6 +676,14 @@ impl NativeHost {
                                 // The scheduler checks exact scopes and dependencies when claiming
                                 // independent work. Failure routing and review still need settlement.
                                 let settlement_pending = checkout_wait || checkout_decision;
+                                // A failed node is decided without waiting for a transfer that
+                                // only waits for a busy destination: that copy stays bound and
+                                // transfers on a later pass whatever the decision is. Only an
+                                // owner disposition, unsettled custody evidence or this task's
+                                // own interrupted transfer holds the failure route.
+                                let failure_held = checkout_decision
+                                    || (checkout_wait && !checkout_busy)
+                                    || checkouts::has_interrupted_integration(db, &t)?;
                                 if let Some(conflict) = cortex_core::workspace::worktrees::assignments::active_conflict(db, &t)? {
                                     let id = conflict["conflict_id"].as_str().ok_or(CoreError::Refused("invalid_shared_conflict"))?;
                                     let node = lifecycle::shared_conflict::designated_node(db, &t, id)?
@@ -707,7 +726,7 @@ impl NativeHost {
                                     }
                                 } else if failed && lifecycle::obstacles::has_local_handoff_failure(db,&t)? {
                                     lifecycle::obstacles::return_handoff_to_coordinator_tx(db, &t)?;
-                                } else if !active && (failed || owner_stopped) && !settlement_pending {
+                                } else if !active && (failed || owner_stopped) && !failure_held {
                                     let parked = lifecycle::obstacles::parked(db, &t)?;
                                     let refusal = failed && lifecycle::obstacles::unparked_failures_are_worker_refusals(db, &t)?;
                                     // A refusal never releases its dependents. Drain

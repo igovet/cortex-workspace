@@ -383,6 +383,19 @@ A refusal concerns only that copy. While another worker of the task is live,
 the copy waits bound and records `ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED`
 (`reason`, `waiting_for`) instead of stopping the task; see
 [failures and cancellation](../failures-and-cancellation/index.md#recovery-cancels-only-live-assignments).
+A live worker is one whose slot is still reserved and whose node is still
+running in the current plan revision. A failed, completed, cancelled or replaced
+node is never waited for, even while its slot waits for observed process exit.
+
+A transfer that only waits for a busy destination (the repository lock, an
+earlier task of the same sprint batch whose pending or running work may touch
+the same paths, or another task's writer or review) also stays bound and records
+`ASSIGNMENT_WORKTREE_INTEGRATION_DEFERRED` with `reason`
+`assignment_worktree_target_busy`, its live siblings in `waiting_for` and the
+unreleased earlier sprint tasks in `destination_holders`, once per distinct
+cause. That wait holds only the copy's dependents: a failed node of the same
+task still takes its failure route at once (see
+[failures and cancellation](../failures-and-cancellation/index.md#recovery-cancels-only-live-assignments)).
 
 The number of supported changes has no fixed cap in the ordinary route. Cortex
 prepares per-file diffs and applies them in one Git operation. The ordinary
