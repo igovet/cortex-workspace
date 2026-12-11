@@ -116,9 +116,9 @@ it("re-check resolves the real interrupted-turn shape without restarting the tas
   p.answer(world("recovery"));
   recheck().click(); await settle();
   expect(document.body.textContent).not.toContain("Task state not confirmed");
-  // A held turn that appears while the chat is open is drawn only once it lasts, so a brief one never flashes.
+  // The runtime continues an interrupted turn by itself within its 20 s grace; only a hold that outlasts it is drawn.
   expect(strip()?.textContent ?? "").not.toContain("This turn was interrupted");
-  await new Promise(r => setTimeout(r, 6100)); await settle();
+  await new Promise(r => setTimeout(r, 35100)); await settle();
   expect(strip().textContent).toContain("This turn was interrupted");
   expect(strip().textContent).toContain("Send a message to continue");
   expect(document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!.disabled).toBe(false);
@@ -129,7 +129,7 @@ it("re-check resolves the real interrupted-turn shape without restarting the tas
   expect(document.querySelector(".work-dock-overview")?.textContent).toContain("Interrupted");
   expect(document.body.textContent).not.toMatch(/turn_interrupted|Mark as handled|Working…|Next step is Review/);
   expect(p.commands).toHaveLength(0);
-}, 15000);
+}, 45000);
 
 it("a repeated unknown snapshot stays blocked and explains the next diagnostic step", async () => {
   const p = await mount();

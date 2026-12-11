@@ -1359,8 +1359,8 @@ export function Conversation(props: {
   const waiting = () => runtimeVisible() && factsReady() && stranded() && m().view.task.observedPhase !== "recovery"
     && !isAnswered(m().view.task)
     && (m().view.task.status === "needs_you" || m().view.task.conflict !== "none");
-  // An interruption the runtime continues by itself passes through a brief owner wait; only a wait that lasts is drawn.
-  const waitingShown = createSteady(() => waiting() || undefined, { showAfter: 6000 });
+  // The runtime continues an interrupted turn by itself within its 20 s grace; only a wait that outlasts it is drawn.
+  const waitingShown = createSteady(() => waiting() || undefined, { showAfter: 35000 });
   const currentResult = () => runtimeVisible() && factsReady() && !!m().view.task.result && !held() && !resultContinued() && !planning();
   const tailResult = () => currentResult() && !resultMarker() && !m().session.historyLater;
   const [resultControls, setResultControls] = createSignal<HTMLElement>();
@@ -1944,7 +1944,7 @@ export function TaskPage(props: { id: string }) {
   };
   const titleWhy: StripItem = { id: "title-why", tone: "info", icon: <I n="alert" s={14} class="st-warn" />, domId: taskWhyId(props.id), get text() { return titleBlock(m()) ?? ""; } };
   // The same brief owner wait during an interruption the runtime continues by itself: drawn only once it lasts.
-  const heldShown = createSteady(() => m().mode === "live" && !m().view.ownerDecision && m().view.task.observedPhase === "recovery" && run()?.kind === "held", { showAfter: 6000 });
+  const heldShown = createSteady(() => m().mode === "live" && !m().view.ownerDecision && m().view.task.observedPhase === "recovery" && run()?.kind === "held", { showAfter: 35000 });
   const status = createMemo<StripItem[]>(() => [
     ...(m().mode === "stopping" ? [stoppingItem] : []),
     ...(m().mode === "archived" ? [archived] : []),
