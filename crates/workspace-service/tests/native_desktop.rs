@@ -1867,7 +1867,7 @@ async fn coordinator_stops_exact_worker_and_replans() {
         count(
             "SELECT count(*) FROM runtime_requests WHERE request_key='stop-live-command'
         AND json_extract(result_json,'$.settled')=1 AND json_extract(result_json,'$.complete')=0
-        AND json_extract(result_json,'$.failure') IN ('owner_stopped','authority_changed')"
+        AND json_extract(result_json,'$.failure') IN ('runtime_stopped','authority_changed')"
         ),
         1
     );
@@ -9774,20 +9774,10 @@ async fn bound_worktree_journey(attachment_store: Option<&cortex_core::store::St
             assert_eq!(action["accept"], true, "{action}");
             let accept = call("product.task",json!({"action":"accept","taskId":draft,"version":action["version"],"digest":action["digest"]})).await;
             assert_eq!(accept["ok"], true, "{accept}");
-            let staged = call("git", json!({"action":"stage","checkoutId":w.id,"taskId":draft,"path":"work.txt","staged":true})).await;
-            assert_eq!(staged["ok"], true, "{staged}");
-            assert_eq!(
-                git(&w.path, &["diff", "--cached", "--name-only"]),
-                "work.txt"
-            );
+            // Acceptance commits the accepted result on the task branch itself.
+            assert!(git(&w.path, &["status", "--porcelain", "--", "work.txt"]).is_empty());
+            assert_eq!(git(&w.path, &["show", "HEAD:work.txt"]), label);
             assert!(git(&root, &["diff", "--cached", "--name-only"]).is_empty());
-            let committed = call(
-                "git",
-                json!({"action":"commit","checkoutId":w.id,"taskId":draft,
-                "message":"Task change"}),
-            )
-            .await;
-            assert_eq!(committed["ok"], true, "{committed}");
             let target = if label == "first" { "main" } else { "backup" };
             if label == "first" {
                 let refused = call("product.integrate",json!({"taskId":draft,"requestId":"bad-cleanup-type",
