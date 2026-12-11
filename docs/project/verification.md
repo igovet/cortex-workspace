@@ -1596,7 +1596,9 @@ observed RemoteDesktop pointer API, not DOM events, preload probes or accessible
 actions. The saved-plan-with-unloaded-tasks regression must leave Inbox, Archive,
 Settings and the sidebar usable. A separate fake-engine journey checks project
 registration/activation, description-only creation, real keyboard typing and OS
-clipboard text paste, an external GTK file drag through hit-testing, start, the
+clipboard text paste, an external GTK file drag through hit-testing (first
+observed: the composer's Attach files is enabled, so a composer that refuses
+files fails as `composer accepts attachments`, never as a missed drop), start, the
 visible coordinator question, opening a synthetic worker, Stop/Resume (Start,
 Stop and Resume are the action button of the group named Task composer; each
 press must show the exact opposite button there, the only button of that name in

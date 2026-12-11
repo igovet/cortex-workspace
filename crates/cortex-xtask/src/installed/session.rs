@@ -630,6 +630,14 @@ fn journey_phase(
             input.key("super+Right")?;
             sleep_ms(600);
         }
+        // A drop needs a composer that takes files: its Attach button is enabled only once the machine offers
+        // attachments for a ready project runtime. A disabled one refuses the drop, so this is observed first and a
+        // failure names it instead of a missing drop.
+        wait_secs("composer accepts attachments", 30, || {
+            Ok(input
+                .find("Attach files", &["push button", "button"], false)?
+                .is_some_and(|n| n.enabled))
+        })?;
         let target = input
             .find("Describe the task", &["entry"], false)?
             .ok_or("composer entry missing")?;

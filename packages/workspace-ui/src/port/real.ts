@@ -767,10 +767,13 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
   }
   // Hybrid and Automatic queues are advanced by the service, never by a screen read.
 
+  /** Whether each project's runtime answered ready on its last status read. */
+  const runtimeReady = new Map<string, boolean>();
   /** Why this project cannot be worked on now. The machine can be perfectly well: this is the project's own state. */
   async function issueOf(project: ProjectLocator): Promise<string | null> {
     if (project.activated === false || !serviceMethods.includes("projects.status")) return null;
     const status = await transport.request("projects.status", { projectId: project.projectId }) as { ready?: boolean; state?: string; reason?: string | null; message?: string };
+    runtimeReady.set(project.projectId, status?.ready === true);
     if (status?.ready === true) return null;
     if (typeof status?.message === "string" && status.message) return status.message;
     if (["starting","recovering"].includes(status?.state ?? "") && !status.reason) return null;
@@ -2464,7 +2467,15 @@ export function createRealPort(options: RealPortOptions): WorkspacePort & LocalC
     nativeSnapshots.delete(projectId);
     if (!project || !listed || (listed.activation != null) !== (project.activated !== false)) { listener({ kind: "refresh" }); return; }
     // Its runtime's status (starting, stopped, a missing folder) is the project's issue on screen, kept with its facts.
+    runtimeReady.delete(projectId);
     const issue = await issueOf(project).catch(() => undefined), held = sent.get(projectId);
+    // The machine offers drafts, starts and attachments only through a ready project runtime. When the last negotiation
+    // found none ready (still starting, or a runtime that came up later on its own: a retried activation after a refused
+    // first attempt, recovery after a restart), a project read would keep that empty offer, so the machine is reread.
+    if (runtimeReady.get(projectId) === true && negotiated && !WIRE_OPERATIONS.some(operation => offered.includes(operation))) {
+      listener({ kind: "refresh" });
+      return;
+    }
     if (issue !== undefined && held && (held.issue ?? null) !== issue) { const next = { ...held, issue }; sent.set(projectId, next); listener({ kind: "facts", facts: next }); }
     invalidated.add(projectId);
     listener({ kind: "refresh", projectId });
