@@ -760,7 +760,8 @@ pub fn continuation(
         .map(|w| json!({"wait_id":w["wait_id"],"checkpoint":w["checkpoint"],
             "command_receipts":w["command_receipts"],"dependency":w["producer_result"],
             "decision":w["decision"],
-            "instruction":"Resume at the checkpoint's next action. Inspect the producer's report and verify the result against the recorded criteria. Use retained receipts for earlier commands.",
+            "instruction":"Resume at the checkpoint's next action. Inspect the producer's report and verify the result against the recorded criteria. command_receipts are historical context from the parked attempt: do not repeat a command only to learn its outcome.",
+            "command_receipts_eligibility":crate::lifecycle::worker_checks::EARLIER_ATTEMPT_RECEIPT_RULE,
             "isolated_checkout_guidance":w["checkout_checkpoint"].is_object().then_some(
                 "Use dependency_result_read with this exact wait id and producer file path for canonical verified text. Use the producer report if no file observation is available. Commands in your isolated checkout do not read canonical producer bytes.")
         })))

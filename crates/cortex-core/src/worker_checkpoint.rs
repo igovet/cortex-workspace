@@ -221,7 +221,7 @@ pub fn continuation(
         "completed_commands_omitted":omitted,
         "file_operations_recorded":edits,
         "reports_already_read":reports.into_iter().take(REPORT_LIMIT).collect::<Vec<_>>(),
-        "rules":"You are continuing the same assignment after an interruption. Your isolated copy still holds your earlier changes: inspect them instead of redoing them. Do not rerun a command listed under completed_commands; its recorded outcome stands. Commands under unsettled_commands have no recorded outcome and may be checked once. Required reports are re-read for this attempt only to satisfy the result check."
+        "rules":"You are continuing the same assignment after an interruption. Your isolated copy still holds your earlier changes: inspect them instead of redoing them. Do not rerun a command listed under completed_commands only to learn its outcome; its recorded outcome stands as history. A check you cite as passed or failed in result_submit needs a receipt from this attempt: run that check once now and cite the fresh tool_call_ref (an earlier attempt's reference is recorded unverified with evidence_gap foreign_attempt). Commands under unsettled_commands have no recorded outcome and may be checked once. Required reports are re-read for this attempt only to satisfy the result check."
     });
     if let Some(changes) = changes.and_then(|c| serde_json::from_str::<Value>(&c).ok()) {
         checkpoint["changes_in_your_copy"] = changes;

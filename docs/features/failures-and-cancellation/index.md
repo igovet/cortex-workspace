@@ -643,7 +643,10 @@ brief carries `recovery_checkpoint`, built only from recorded state:
 `unsettled_commands` that have no recorded outcome, the count of recorded file
 operations, `reports_already_read`, a bounded summary of the changes in the kept
 copy (`changes_in_your_copy`, from `ASSIGNMENT_CHECKPOINT_RECORDED`), the recorded
-ending, and the rule not to rerun a command listed as completed. A second
+ending, and the rule not to rerun a command listed as completed only to learn its
+outcome. A check the replacement cites in `result_submit` still needs a receipt of
+its own attempt; an earlier attempt's reference is recorded unverified with
+`evidence_gap: foreign_attempt`. A second
 interruption keeps the earlier attempts' commands. A quality failure (a refused
 result, a degenerate turn) carries no checkpoint.
 

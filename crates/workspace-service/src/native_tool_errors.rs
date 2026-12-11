@@ -372,7 +372,7 @@ fn hint(code: &str) -> &'static str {
         "verification_executable_unavailable" => "The program was not found as an executable in the read-only verification environment. For a bare program name, the verification command searches existing project tool directories (.venv/bin, venv/bin, node_modules/.bin), then the owner's validated PATH entries (or system defaults if none are retained).",
         "invalid_verification_command" | "verification_shell_syntax" => "Supply one literal argv: no shell operators, redirections or command substitution.",
         "native_command_sandbox_unavailable" => "The command did not start: its supervisor could not prepare or confirm the sandbox before release. Nothing ran. This refusal does not authorize running on the host. Report the preparation blocker; a fresh contained attempt is appropriate only if the problem has cleared and the original receipt confirms it never launched.",
-        "command_admission_timeout" => "No command payload ran. Launch admission did not clear within the 30-second wait. Once memory pressure or launch contention has cleared, retry the same command with a fresh request_key.",
+        "command_admission_timeout" => COMMAND_ADMISSION_TIMEOUT,
         "project_mount_alias_refused" => "Use a path directly in the bound checkout; this path crosses a mount boundary.",
         "missing_parent_outside_assignment_scope" => "The target is within your scope, but a missing parent directory is outside it. The parent_depth counts path components from the checkout root, starting at 1. Ask the coordinator to authorize creation of the missing parents or arrange for them to exist before retrying.",
         "write_outside_assignment_scope" => "Use a target inside the current assignment scope or request access to an additional project path before retrying. Outside paths cannot be added to the assignment.",
@@ -395,6 +395,19 @@ fn hint(code: &str) -> &'static str {
         "review_read_budget" => "This review turn reached its call budget. End the turn. Committed file coverage remains available to the assignment.",
         "busy" | "storage_unavailable" | "session_host_closed" | "native_host_closed" => "The runtime store was briefly unavailable; nothing new is known about the outcome. Retry the identical call once, then report it.",
         _ => "No change was made by this refusal unless the code says the outcome is unknown. Correct the call according to the code and the tool's live description.",
+    }
+}
+
+/// Why a launch admission timeout ran nothing and how to retry it: the refusal's
+/// hint and the `message` of its settled no-launch receipt.
+const COMMAND_ADMISSION_TIMEOUT: &str = "No command payload ran. Launch admission did not clear within the 30-second wait. Once memory pressure or launch contention has cleared, retry the same command with a fresh request_key. Each wait spends up to 30 seconds of the turn: check the time left in the prompt's limits section, do other authorized work between retries, and if admission keeps timing out, report it as a blocker citing this receipt.";
+
+/// The guidance a settled no-launch receipt carries for its `cause`, when the
+/// cause has one (a cause recorded as `refused:<code>` names the same code).
+pub(crate) fn not_started_guidance(cause: &str) -> Option<&'static str> {
+    match cause.strip_prefix("refused:").unwrap_or(cause) {
+        "command_admission_timeout" => Some(COMMAND_ADMISSION_TIMEOUT),
+        _ => None,
     }
 }
 

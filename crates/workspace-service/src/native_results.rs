@@ -441,6 +441,11 @@ fn validate_result_with(
             worker_checks::attribute_foreign(db, &i.task, assignment, &mut checks, &runs)
         })?;
     }
+    // An earlier attempt's receipt is named as such, with its eligibility rule,
+    // instead of reading as an unknown reference.
+    store.read(|db| {
+        worker_checks::classify_earlier_attempt_refs(db, &i.task, &c.channel_id, &mut checks)
+    })?;
     validate_replacement_proposals(
         &checks,
         submitted,
@@ -919,6 +924,13 @@ fn unresolved_check_items(checks: &[Value], runs: &[lifecycle::worker_checks::Ru
                     | "ref_already_cited",
                 ),
             ) => "the cited receipt is missing, ambiguous, duplicated or outside this attempt",
+            (_, Some("foreign_attempt")) => {
+                items.push(format!(
+                    "{label} [{reference}]: an earlier attempt's receipt. {}.",
+                    lifecycle::worker_checks::EARLIER_ATTEMPT_RECEIPT_RULE
+                ));
+                continue;
+            }
             _ => "the retained evidence does not verify the check",
         }
         .to_owned();
@@ -935,6 +947,22 @@ fn unresolved_check_items(checks: &[Value], runs: &[lifecycle::worker_checks::Ru
         items.push(format!("{label} [{reference}]: {reason}{disclosed}"));
     }
     items
+}
+/// A reply that accepts (or would accept) a result names each claimed pass the
+/// runtime records as unverified, with why, so the downgrade is never silent.
+fn note_unverified_claims(reply: &mut Value, checks: &[Value]) {
+    let downgraded: Vec<Value> = checks
+        .iter()
+        .filter(|c| c["claimed_outcome"] == "passed" && c["outcome"] == "unverified")
+        .cloned()
+        .collect();
+    if downgraded.is_empty() {
+        return;
+    }
+    reply["unverified_claims"] = json!(bounded_check_items(unresolved_check_items(
+        &downgraded,
+        &[]
+    )));
 }
 fn names_check_items(code: &str) -> bool {
     FAILED_CHECK_CODES.contains(&code)
@@ -2878,7 +2906,7 @@ pub(super) fn check_only(
     // Validation stashes the repair findings of a scope refusal for the next real
     // refusal record: keep an earlier real stash and drop the check's own.
     let earlier_stash = review_carry::take(&credential.channel_id);
-    let verdict = (|| -> CoreResult<()> {
+    let verdict = (|| -> CoreResult<Vec<Value>> {
         if args["assignment_outcome"] != "failed" {
             store.read(|db| {
                 cortex_core::lifecycle::shared_conflict::require_submission(db, &i)
@@ -2913,20 +2941,22 @@ pub(super) fn check_only(
             }
         }
         report_structure(store, &i, args)?;
-        Ok(())
+        Ok(checks)
     })();
     let _ = review_carry::take(&credential.channel_id);
     if !earlier_stash.is_empty() {
         review_carry::stash(&credential.channel_id, &earlier_stash);
     }
     match verdict {
-        Ok(()) => {
+        Ok(checks) => {
             if let Ok(mut details) = REFUSAL_DETAILS.lock() {
                 details.remove(&credential.channel_id);
             }
-            Ok(json!({"check_only":true,"submitted":false,"would_accept":true,
+            let mut value = json!({"check_only":true,"submitted":false,"would_accept":true,
                 "not_checked":CHECK_ONLY_NOT_CHECKED,
-                "message":"Nothing was submitted. The content checks the real result_submit runs first found nothing to refuse; submit again without check_only to record the result."}))
+                "message":"Nothing was submitted. The content checks the real result_submit runs first found nothing to refuse; submit again without check_only to record the result."});
+            note_unverified_claims(&mut value, &checks);
+            Ok(value)
         }
         Err(error) if correctable(error.code()) => {
             let code = error.code();
@@ -3628,6 +3658,7 @@ fn submit_once(
             }
             let mut receipt = json!({"outcome":"recorded","report_ref":report.report_id,"assignment_ref":assignment,
                 "certified":false});
+            note_unverified_claims(&mut receipt, &checks);
             if let Some(structure) = &structure {
                 receipt["report_structure"] = structure.clone();
             }
@@ -4605,4 +4636,30 @@ fn replacement_candidate_work_set_refusal_names_the_submitted_field() {
     );
     assert_eq!(reply["structuredContent"]["actual_binding"], "work_set");
     assert_eq!(reply["structuredContent"]["required_binding"], "checkout");
+}
+
+/// Owner stores 2026-12-11: a successor cited its predecessor's receipts as passed
+/// checks; the preview said would_accept with no evidence note and the recorded reply
+/// was silent while both checks became unverified. Both replies now name them.
+#[cfg(test)]
+#[test]
+fn accepting_replies_name_claimed_passes_kept_unverified() {
+    let checks = [
+        json!({"name":"Editorial binding rerun","outcome":"unverified","claimed_outcome":"passed",
+            "evidence_gap":"foreign_attempt","tool_call_ref":"native-command:08fdbef69075-243c171f2c34"}),
+        json!({"name":"Unit tests","outcome":"passed","evidence_strength":"verified",
+            "tool_call_ref":"native-command:aaaaaaaaaaaa-bbbbbbbbbbbb"}),
+    ];
+    let mut reply = json!({"outcome":"recorded"});
+    note_unverified_claims(&mut reply, &checks);
+    let items = reply["unverified_claims"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{reply}");
+    let item = items[0].as_str().unwrap();
+    assert!(item.starts_with(
+        "Editorial binding rerun [native-command:08fdbef69075-243c171f2c34]: an earlier attempt's receipt."
+    ));
+    assert!(item.contains("run it once in this attempt"), "{item}");
+    let mut clean = json!({"outcome":"recorded"});
+    note_unverified_claims(&mut clean, &checks[1..]);
+    assert!(clean.get("unverified_claims").is_none());
 }

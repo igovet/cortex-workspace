@@ -128,6 +128,10 @@ fn an_interrupted_workers_replacement_receives_its_checkpoint_and_recorded_comma
         .as_str()
         .unwrap()
         .contains("Do not rerun a command listed under completed_commands"));
+    // Restart recovery states the same receipt eligibility as a dependency continuation.
+    let rules = checkpoint["rules"].as_str().unwrap();
+    assert!(rules.contains("needs a receipt from this attempt"), "{rules}");
+    assert!(rules.contains("evidence_gap foreign_attempt"));
 
     // A second interruption keeps the first attempt's commands.
     s.write(|db| {

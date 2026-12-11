@@ -2786,7 +2786,7 @@ impl SessionDriver {
     pub(crate) fn continuation_note(&self) -> Option<Value> {
         self.resumed.as_ref().map(|(kind, from)| {
             json!({"kind":kind.as_str(),"continued_from_assignment":from,"note":kind.note(),
-                "rules":"Earlier turns in this session are history only: nothing in them is run again and recorded command outcomes stand. Your tools and channel are new for this attempt; use only the tools listed now and the identifiers in this brief."})
+                "rules":"Earlier turns in this session are history only: nothing in them is run again and recorded command outcomes stand as history. Your tools and channel are new for this attempt; use only the tools listed now and the identifiers in this brief. A tool_call_ref from an earlier turn is not a receipt of this attempt: result_submit records a check citing it as unverified (evidence_gap foreign_attempt), so run a check you cite once in this attempt."})
         })
     }
     fn provider_refusal(

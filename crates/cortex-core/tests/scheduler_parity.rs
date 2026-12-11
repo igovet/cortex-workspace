@@ -2321,6 +2321,56 @@ fn early_dependency_checkpoint_releases_only_after_settlement_and_resumes_once()
                 brief["command_receipts"][0]["large_output_id"],
                 "lo_checkpoint"
             );
+            // The brief labels the inherited receipts as history and states when a
+            // fresh check receipt is required and which tool reads the retained output.
+            assert!(brief["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("historical context"));
+            let rule = brief["command_receipts_eligibility"].as_str().unwrap();
+            assert!(rule.contains("read_large_output"), "{rule}");
+            assert!(rule.contains("only with a receipt from a command this attempt ran"));
+            assert!(rule.contains("foreign_attempt"));
+            // The successor cites the inherited receipt as a passed check: the
+            // runtime keeps it unverified and names it as an earlier attempt's
+            // receipt with the eligibility rule, never as an unknown reference.
+            let successor = channels::issue_tx(
+                db,
+                "t",
+                &owner,
+                Principal::Worker {
+                    assignment: &resumed[0],
+                },
+            )?;
+            let inherited = brief["command_receipts"][0]["tool_call_ref"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let claims = [
+                json!({"name":"callers","outcome":"passed","tool_call_ref":inherited}),
+                json!({"name":"guess","outcome":"passed","tool_call_ref":"native-command:unknown"}),
+            ];
+            let runs =
+                cortex_core::lifecycle::worker_checks::load_runs(db, "t", &successor.channel_id)?;
+            assert!(runs.is_empty());
+            let mut checks = cortex_core::lifecycle::worker_checks::evaluate(&claims, &runs, None)?;
+            cortex_core::lifecycle::worker_checks::classify_earlier_attempt_refs(
+                db,
+                "t",
+                &successor.channel_id,
+                &mut checks,
+            )?;
+            assert_eq!(checks[0]["outcome"], "unverified");
+            assert_eq!(checks[0]["claimed_outcome"], "passed");
+            assert_eq!(checks[0]["evidence_gap"], "foreign_attempt");
+            assert!(checks[0]["blocker"]
+                .as_str()
+                .unwrap()
+                .contains("run it once in this attempt"));
+            assert_eq!(checks[1]["evidence_gap"], "tool_call_ref_unknown");
+            // The parked attempt's own channel still resolves its receipt.
+            let own = cortex_core::lifecycle::worker_checks::load_runs(db, "t", &worker_channel)?;
+            assert_eq!(own.len(), 1);
             event_tx(
                 db,
                 "t",

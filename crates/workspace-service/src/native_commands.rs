@@ -139,6 +139,15 @@ pub(super) fn settle_unrecorded_tx(
     if let Some(cause) = cause {
         // Why the payload never left preparation: a fixed reason code.
         object.insert("cause".to_owned(), json!(cause));
+        // The reply itself says that nothing ran and how to retry, so a model
+        // paces its retries instead of repeating them back to back.
+        if let Some(guidance) = (!started)
+            .then(|| crate::native_tool_errors::not_started_guidance(cause))
+            .flatten()
+        {
+            object.insert("message".to_owned(), json!(guidance));
+            object.insert("retry_request_key".to_owned(), json!("fresh"));
+        }
     }
     if operation == "outside_command" {
         value["output_complete"] = json!(false);

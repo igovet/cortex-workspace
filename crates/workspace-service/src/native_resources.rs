@@ -1559,6 +1559,8 @@ impl CommandFence {
 #[cfg(test)]
 tokio::task_local! {
     pub(super) static COMMAND_NAMESPACE_FIXTURE: String;
+    /// A shorter admission bound, so a test reaches the timeout without waiting 30 s.
+    pub(super) static COMMAND_ADMISSION_BOUND_FIXTURE: Duration;
 }
 
 #[cfg(test)]
@@ -1614,6 +1616,11 @@ where
     let namespace = COMMAND_NAMESPACE_FIXTURE
         .try_with(Clone::clone)
         .unwrap_or(namespace);
+    let bound = COMMAND_ADMISSION_BOUND;
+    #[cfg(test)]
+    let bound = COMMAND_ADMISSION_BOUND_FIXTURE
+        .try_with(|bound| *bound)
+        .unwrap_or(bound);
     let work = Work::command(argv);
     let planned = Destination::from(placement);
     let destination = payload_pid
@@ -1663,7 +1670,7 @@ where
         biased;
         code = wait_wire_launch_closed(wire_cancel) => Err(CoreError::Refused(code)),
         _ = wait_cancellation(owner_cancel) => Err(CoreError::Refused("owner_stopped")),
-        result = tokio::time::timeout(COMMAND_ADMISSION_BOUND, waiting) => {
+        result = tokio::time::timeout(bound, waiting) => {
             result.map_err(|_| CoreError::Refused("command_admission_timeout"))?
         },
     }

@@ -1512,7 +1512,15 @@ with its `claimed_outcome`/`evidence_gap`, and `closed_by` for a closed failure
 citing exit 0), `unexpected_exit` (a passed claim whose receipt did not end with its
 stated `expected_exit_code`), `expected_exit` (a failed claim whose receipt ended
 with its stated `expected_exit_code`), `command_unrecorded`, `trivial_command`, `revision_mismatch`,
-`later_run_failed`, `later_run_unresolved` (below).
+`later_run_failed`, `later_run_unresolved` (below), and `foreign_attempt`: an
+otherwise unknown reference that is a command receipt of another attempt of the
+same task (a dependency continuation's `command_receipts`, a restart checkpoint or a
+resumed session). `worker_checks::classify_earlier_attempt_refs` names it with the
+eligibility rule (`EARLIER_ATTEMPT_RECEIPT_RULE`) in the check's blocker; it never
+binds or verifies the earlier receipt, and receipts of other tasks are never
+consulted. A result receipt, and a `check_only` reply with `would_accept: true`,
+list each claimed pass the runtime records as unverified, with why, in
+`unverified_claims`.
 
 ### Verification runs after approval
 
@@ -2408,7 +2416,12 @@ and its checkout effects are settled. The runtime delivers the result to a
 healthy live session or restores the checkpoint in a fresh attempt of the same
 node. The worker receives the exact producer report reference and the retained
 verification criteria. The restored worker can page the complete command outputs
-referenced by its checkpoint using `read_large_output`. A restored isolated checkout keeps the observed
+referenced by its checkpoint using `read_large_output`. The brief labels the
+checkpoint's `command_receipts` as historical context and states their eligibility
+in `command_receipts_eligibility`: `result_submit` verifies a check only with a
+receipt from a command the current attempt ran, so a check the worker reports as
+verified is run once in the new attempt; cited as is, an earlier receipt is
+recorded unverified with `evidence_gap: foreign_attempt`. A restored isolated checkout keeps the observed
 checkpoint. Scoped producer file reads verify canonical content before
 returning it to the worker.
 

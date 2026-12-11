@@ -1409,6 +1409,53 @@ fn other_writer(
         )
         .optional()?)
 }
+/// The eligibility rule for a command receipt an earlier attempt produced (a
+/// dependency continuation's `command_receipts`, a restart checkpoint's
+/// `completed_commands`, or a reference remembered from a resumed session).
+pub const EARLIER_ATTEMPT_RECEIPT_RULE: &str = "An earlier attempt's receipt is history: it records what ran and how it ended, and read_large_output reads its retained output by large_output_id. result_submit verifies a check only with a receipt from a command this attempt ran; an earlier attempt's tool_call_ref in checks is recorded unverified (evidence_gap foreign_attempt). To report the check as verified, run it once in this attempt and cite the fresh receipt; otherwise keep it unverified and name the earlier reference in the report";
+
+/// A cited reference this attempt cannot resolve (`tool_call_ref_unknown`) that is
+/// a command receipt of another attempt of the same task becomes `foreign_attempt`,
+/// with the eligibility rule in its blocker. Nothing is bound or verified: the
+/// check keeps the outcome `evaluate` gave it, and receipts of other tasks are
+/// never consulted.
+pub fn classify_earlier_attempt_refs(
+    db: &Connection,
+    task: &str,
+    channel: &str,
+    checks: &mut [Value],
+) -> CoreResult<()> {
+    for check in checks.iter_mut() {
+        if check["evidence_gap"] != "tool_call_ref_unknown" {
+            continue;
+        }
+        let Some(reference) = check["tool_call_ref"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let earlier: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_requests r
+               JOIN trusted_channels c ON c.channel_id=r.actor AND c.task_id=r.task_id
+              WHERE r.task_id=?1 AND r.operation IN ('command_run','outside_command')
+                AND r.actor!=?2
+                AND c.attempt_id IS NOT (SELECT attempt_id FROM trusted_channels WHERE channel_id=?2)
+                AND coalesce(json_extract(r.result_json,'$.tool_call_ref'),
+                    json_extract(r.result_json,'$.reply.structuredContent.tool_call_ref'))=?3)",
+            (task, channel, &reference),
+            |r| r.get(0),
+        )?;
+        if !earlier {
+            continue;
+        }
+        check["evidence_gap"] = json!("foreign_attempt");
+        if check["outcome"] == "unverified" && check["claimed_outcome"] == "passed" {
+            check["blocker"] = json!(format!(
+                "Runtime kept this passed claim unverified: foreign_attempt; {EARLIER_ATTEMPT_RECEIPT_RULE}."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The runtime attributes a verified failed check that no passing rerun closed:
 /// when its own recorded output names project files, every one of them was written
 /// by another assignment or task and none lies in this assignment's work set (its

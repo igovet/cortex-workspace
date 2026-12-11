@@ -1696,3 +1696,144 @@ async fn ready_owner(
     })?)
     .await
 }
+
+#[cfg(test)]
+mod admission_timeout_reply_tests {
+    use super::*;
+    use cortex_core::{lifecycle::TaskMachine, ProjectKey, StoreChannel};
+    use std::{os::unix::fs::DirBuilderExt, time::Duration};
+
+    /// Owner stores 2026-12-11: launch admission timed out under memory pressure and
+    /// the settled no-launch reply of a direct outside_command and of a rerouted
+    /// command_run carried no guidance, so workers retried back to back. The reply
+    /// and its retained receipt now say that nothing ran and how to retry.
+    #[tokio::test]
+    async fn admission_timeout_reply_says_nothing_ran_and_how_to_retry() {
+        for (key, rerouted) in [
+            ("direct-host", None),
+            (
+                "rerouted-run",
+                Some(json!({"reason":"sandbox_unavailable","from":"command_run"})),
+            ),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "cortex-admission-{}",
+                crate::native_effects::identity().unwrap()
+            ));
+            std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let executor = Arc::new(
+                StoreExecutor::open(ProjectKey::new(&root, StoreChannel::Dev).unwrap()).unwrap(),
+            );
+            let credential = recv(
+                executor
+                    .publication(move |store| {
+                        let owner =
+                            TaskMachine::new(store).create("t", "admission fixture", "owner")?;
+                        store.write(|db| {
+                            db.execute(
+                                "UPDATE runtime_tasks SET state='PLANNING' WHERE task_id='t'",
+                                [],
+                            )?;
+                            let c = channels::issue_tx(
+                                db,
+                                "t",
+                                &owner,
+                                channels::Principal::Coordinator,
+                            )?;
+                            channels::bind_session_tx(db, &c, "fixture-session")?;
+                            access::switch_tx(db, "t", "auto", "fixture-auto", "acp_set_mode")?;
+                            db.execute(
+                                "INSERT INTO runtime_requests VALUES ('t',?,?,'outside_command','fixture',?)",
+                                (
+                                    key,
+                                    &c.channel_id,
+                                    json!({"complete":false,"mode":"auto"}).to_string(),
+                                ),
+                            )?;
+                            Ok(c)
+                        })
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let namespace = format!("cortex.test.{}", crate::native_effects::identity().unwrap());
+            let held = crate::native_resources::hold_command_cycle_for_test(&namespace);
+            let args = json!({"argv":["/usr/bin/touch","effect"],"request_key":key});
+            let monitor = monitor_outside_command(
+                executor.clone(),
+                credential.clone(),
+                crate::native_commands::Running::default(),
+                root.clone(),
+                args,
+                "auto".into(),
+                rerouted.clone(),
+                false,
+                crate::native_commands::OutsideWait {
+                    dispatch_approval: None,
+                    started: None,
+                    wire_cancel: None,
+                    rule: "outside_command".into(),
+                    decider: "mode:auto".into(),
+                },
+                "t".into(),
+            );
+            let reply = tokio::time::timeout(
+                Duration::from_secs(20),
+                crate::native_resources::COMMAND_NAMESPACE_FIXTURE.scope(
+                    namespace,
+                    crate::native_resources::COMMAND_ADMISSION_BOUND_FIXTURE
+                        .scope(Duration::from_millis(400), monitor),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            drop(held);
+            assert!(!root.join("effect").exists(), "{key}");
+            // The settled no-launch receipt is kept as the reply ...
+            assert_eq!(reply["settled"], true, "{key}: {reply}");
+            assert_eq!(reply["launched"], false);
+            assert_eq!(reply["failure"], "command_not_started");
+            assert_eq!(reply["outcome"], "not_started");
+            assert_eq!(reply["cause"], "command_admission_timeout");
+            // ... and the reply itself says that no payload ran and how to retry.
+            let message = reply["message"].as_str().unwrap();
+            assert!(message.contains("No command payload ran"), "{message}");
+            assert!(message.contains("memory pressure or launch contention"));
+            assert!(message.contains("fresh request_key"));
+            assert!(message.contains("limits section"));
+            assert_eq!(reply["retry_request_key"], "fresh");
+            // A repeated delivery of the same request is answered from this retained
+            // receipt, guidance included.
+            let retained = recv(
+                executor
+                    .read(move |db| {
+                        let raw: String = db.query_row(
+                            "SELECT result_json FROM runtime_requests WHERE task_id='t' AND request_key=?",
+                            [key],
+                            |r| r.get(0),
+                        )?;
+                        Ok(serde_json::from_str::<Value>(&raw)?)
+                    })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(retained["settled"], true);
+            assert_eq!(retained["reply"]["structuredContent"], reply);
+            assert_eq!(retained["reply"]["isError"], false);
+            assert_eq!(
+                serde_json::from_str::<Value>(
+                    retained["reply"]["content"][0]["text"].as_str().unwrap()
+                )
+                .unwrap()["message"],
+                reply["message"]
+            );
+            tokio::task::spawn_blocking(move || drop(executor))
+                .await
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+}
